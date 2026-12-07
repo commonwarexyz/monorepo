@@ -165,7 +165,7 @@ pub struct Config<St: Store = ExowareStore> {
     pub genesis_balances: Vec<(Account, u64)>,
     /// Local submission pool cap per account.
     pub pool_max_per_account: usize,
-    /// Local submission pool global cap.
+    /// Local submission pool global cap (defaults to `max(256, 4 * max_transactions)`).
     pub pool_max_total: usize,
     /// Acknowledgement window shared by marshal and the executor.
     pub max_pending_acks: NonZeroUsize,
@@ -224,6 +224,10 @@ impl Config<ExowareStore> {
         key_epoch_length: NonZeroU64,
         genesis_balances: Vec<(Account, u64)>,
     ) -> Self {
+        let max_transactions = Report::clamp_entries(max_transactions);
+        // Hold four full blocks (two unexecuted ancestors, one proposal, one block of admission
+        // headroom), floored at 256 for small block caps.
+        let pool_max_total = max_transactions.saturating_mul(4).max(256);
         Self {
             signer,
             participants,
@@ -231,11 +235,11 @@ impl Config<ExowareStore> {
             session_addr,
             binding,
             tag_bits,
-            max_transactions: Report::clamp_entries(max_transactions),
+            max_transactions,
             key_epoch_length,
             genesis_balances,
             pool_max_per_account: DEFAULT_POOL_MAX_PER_ACCOUNT,
-            pool_max_total: 256,
+            pool_max_total,
             max_pending_acks: NZUsize!(DEFAULT_MAX_PENDING_ACKS),
             leader_timeout: Duration::from_secs(2),
             certification_timeout: Duration::from_secs(3),
@@ -1156,15 +1160,30 @@ mod tests {
 
     #[test]
     fn p2p_and_block_size_bounds_at_n50_cap() {
+        use crate::{
+            application::BUILT_CACHE_CAPACITY,
+            column::RETAINED_ROUNDS_PER_SENDER,
+            tag::{LOG2_TRANSACTIONS, SECURITY_BITS, Tags},
+            types::{Account, Submission, Transaction},
+        };
         use commonware_codec::{FixedSize as _, MaxEncodeSize as _};
         use commonware_consensus::{
             BoundedBlock as _, marshal::coding::types::coding_config_for_participants,
             simplex::types::Notarization,
         };
+        use commonware_cryptography::sha256::Digest as Sha256Digest;
 
         let n = 50usize;
         let cap = Report::MAX_ENTRIES;
-        let tb = tag::tag_bits(n as u32, 128, 32, Binding::None).unwrap();
+        let tb_proposer = tag::tag_bits(
+            n as u32,
+            SECURITY_BITS,
+            LOG2_TRANSACTIONS,
+            Binding::Proposer,
+        )
+        .unwrap();
+        let tb_none =
+            tag::tag_bits(n as u32, SECURITY_BITS, LOG2_TRANSACTIONS, Binding::None).unwrap();
         let report_max = Report::MAX_ENCODE_SIZE;
         let notarization_max =
             Notarization::<ConsensusScheme, BlockCommitment>::max_encode_size(n as u32);
@@ -1173,25 +1192,143 @@ mod tests {
             max_transactions: cap,
         };
         let block_max = Block::max_encode_size(&block_cfg);
-        let max_msg = max_p2p_message_size(n as u32, cap, tb) as usize;
-        let tx_payload_max = cap * (crate::types::Account::SIZE + 67);
-        let tx_vec_bytes = cap * size_of::<crate::types::Transaction>();
-        let col_max = Column::max_encode_size(tb, cap);
-        let built_8_blocks = 8 * n * col_max;
+        let max_msg_proposer = max_p2p_message_size(n as u32, cap, tb_proposer) as usize;
+        let max_msg_none = max_p2p_message_size(n as u32, cap, tb_none) as usize;
+        let tx_payload_max = cap * (Account::SIZE + 67);
+        let tx_vec_bytes = cap * size_of::<Transaction>();
+        let col_max_23 = Column::max_encode_size(tb_proposer, cap);
+        let col_max_25 = Column::max_encode_size(tb_none, cap);
+        let built_8_23 = BUILT_CACHE_CAPACITY * n * col_max_23;
+        let built_8_25 = BUILT_CACHE_CAPACITY * n * col_max_25;
+        let col_recv_4_23 = RETAINED_ROUNDS_PER_SENDER * n * col_max_23;
+        let col_recv_4_25 = RETAINED_ROUNDS_PER_SENDER * n * col_max_25;
         let coding = coding_config_for_participants(n as u16);
         let k = coding.minimum_shards.get() as usize;
         let shard_data_max = block_max.div_ceil(k);
         let per_peer_ring_16 = 16 * shard_data_max;
+        let all_peers_ring_49 = (n - 1) * per_peer_ring_16;
+        let digests_per_block = cap * Sha256Digest::SIZE;
+        let block_digests_16 = 16 * digests_per_block;
+        let reports_256 = 256 * report_max;
+        let prefix_tags_23 = n * Tags::max_encode_size(tb_proposer, cap);
+        let prefix_tags_25 = n * Tags::max_encode_size(tb_none, cap);
+        let prefix_own_25 = tx_vec_bytes
+            + digests_per_block
+            + tx_payload_max
+            + cap * Account::SIZE
+            + prefix_tags_25
+            + cap * size_of::<u32>();
+        let compact_summaries_8 = DEFAULT_MAX_PENDING_ACKS * 2 * digests_per_block;
+        let prefix_own_23 = tx_vec_bytes
+            + digests_per_block
+            + tx_payload_max
+            + cap * Account::SIZE
+            + prefix_tags_23
+            + cap * size_of::<u32>();
+        let cached_block_max = tx_vec_bytes + block_max;
+        let shard_records_16 = 16 * cached_block_max;
+        let compact_total = compact_summaries_8 + cached_block_max;
+        let sub_bytes_25 = size_of::<Submission>() + ((n as u32 * tb_none) as usize).div_ceil(8);
+        let pool_4blocks_payload = 4 * cap * sub_bytes_25;
+        let total_bounded_windows = all_peers_ring_49
+            + shard_records_16
+            + built_8_25
+            + col_recv_4_25
+            + block_digests_16
+            + prefix_own_25
+            + compact_total
+            + reports_256;
+
+        // Exact sizes at n = 50, cap = 262,144, k = 17, 23-bit (Proposer) and 25-bit (None) tags.
+        assert_eq!(cap, 262_144);
+        assert_eq!(tb_proposer, 23);
+        assert_eq!(tb_none, 25);
         assert_eq!(k, 17);
-        assert_eq!(report_max, 8_195);
-        assert_eq!(notarization_max, 575_350);
-        assert_eq!(tx_payload_max, 6_488_064);
-        assert_eq!(block_max, 7_065_517);
-        assert_eq!(max_msg, 7_640_885);
-        assert_eq!(tx_vec_bytes, 5_767_168);
-        assert_eq!(col_max, 188_473);
-        assert_eq!(built_8_blocks, 75_389_200);
-        assert_eq!(shard_data_max, 415_619);
-        assert_eq!(per_peer_ring_16, 6_649_904);
+        // Report: 3-byte varint for ((262_144 << 1) | 1 = 524_289) + 262_144 / 8 = 32,771 B.
+        assert_eq!(report_max, 32_771);
+        // Notarization: 50 * (32,771 report + 3,309 sig) + proposal and signers framing.
+        assert_eq!(notarization_max, 1_804_150);
+        // Worst-case transfers: 262,144 * 99 B = 25,952,256 B (24.75 MiB).
+        assert_eq!(tx_payload_max, 25_952_256);
+        // Compact block: header (2,103 B) + notarization (1,804,150 B) + transfers (25,952,256 B).
+        assert_eq!(block_max, 27_758_509);
+        // Largest p2p message: marshal backfill (block + 2 notarizations + 18 B framing).
+        assert_eq!(max_msg_proposer, 29_562_677);
+        assert_eq!(max_msg_none, 29_562_677);
+        // In-memory Vec<Transaction>: 262,144 * 88 B = 23,068,672 B (22.00 MiB).
+        assert_eq!(tx_vec_bytes, 23_068_672);
+        // Per-validator Column: Round (18) + Digest (32) + Tags max encode size.
+        assert_eq!(col_max_23, 753_721);
+        assert_eq!(col_max_25, 819_257);
+        // BuiltColumns (8 blocks * 50 cols) and Columns receiver (4 rounds * 50 senders).
+        assert_eq!(built_8_23, 301_488_400);
+        assert_eq!(built_8_25, 327_702_800);
+        assert_eq!(col_recv_4_23, 150_744_200);
+        assert_eq!(col_recv_4_25, 163_851_400);
+        // Shards engine: max shard ceil(27,758,509 / 17), 16/peer, 49 peers, 16 cached records.
+        assert_eq!(shard_data_max, 1_632_854);
+        assert_eq!(per_peer_ring_16, 26_125_664);
+        assert_eq!(all_peers_ring_49, 1_280_157_536);
+        assert_eq!(shard_records_16, 813_234_896);
+        // BlockDigests (16 * 8 MiB), Reports (256 * 32,771 B), PreparedPrefix, CompactState.
+        assert_eq!(digests_per_block, 8_388_608);
+        assert_eq!(block_digests_16, 134_217_728);
+        assert_eq!(reports_256, 8_389_376);
+        assert_eq!(prefix_own_23, 104_530_170);
+        assert_eq!(prefix_own_25, 107_806_970);
+        assert_eq!(compact_summaries_8, 134_217_728);
+        assert_eq!(compact_total, 185_044_909);
+        // Default 4-block pool payload (1,048,576 * 285 B) and total bounded windows (2.81 GiB).
+        assert_eq!(pool_4blocks_payload, 298_844_160);
+        assert_eq!(total_bounded_windows, 3_020_405_615);
+    }
+
+    #[test]
+    fn default_pool_caps_scale_with_block_cap() {
+        let mut rng = test_rng();
+        let signers: Vec<MlDsaPrivateKey<MlDsa65>> = (0..6)
+            .map(|_| MlDsaPrivateKey::<MlDsa65>::random(&mut rng))
+            .collect();
+        let participants: Set<ValidatorKey> = signers
+            .iter()
+            .map(|s| s.public_key())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let make = |max_txs: usize| {
+            Config::default_with(
+                signers[0].clone(),
+                participants.clone(),
+                "p".to_string(),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4000),
+                Binding::None,
+                25,
+                max_txs,
+                NZU64!(100),
+                Vec::new(),
+            )
+        };
+
+        assert_eq!(DEFAULT_POOL_MAX_PER_ACCOUNT, 65);
+        for (req, expected_max, expected_pool) in [
+            (16, 16, 256),
+            (64, 64, 256),
+            (1_000, 1_000, 4_000),
+            (
+                Report::MAX_ENTRIES,
+                Report::MAX_ENTRIES,
+                4 * Report::MAX_ENTRIES,
+            ),
+            (
+                Report::MAX_ENTRIES + 500,
+                Report::MAX_ENTRIES,
+                4 * Report::MAX_ENTRIES,
+            ),
+        ] {
+            let cfg = make(req);
+            assert_eq!(cfg.max_transactions, expected_max);
+            assert_eq!(cfg.pool_max_per_account, DEFAULT_POOL_MAX_PER_ACCOUNT);
+            assert_eq!(cfg.pool_max_total, expected_pool);
+        }
     }
 }

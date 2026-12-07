@@ -75,7 +75,7 @@ pub fn cases() -> &'static [BenchCase] {
             BenchCase {
                 txs: Report::MAX_ENTRIES,
                 senders: 16_000,
-                pool_entries: Report::MAX_ENTRIES * 12,
+                pool_entries: Report::MAX_ENTRIES * 3,
                 threads: BENCH_THREADS,
             },
         ],

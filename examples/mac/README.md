@@ -214,25 +214,37 @@ process.
 
 - Committee size is at least 6 validators (`N5f1`, `f = (n - 1) / 5`).
 - Block size is capped at 64 transactions per block in the demo binary, while the library ceiling
-  is `Report::MAX_ENTRIES` (65,536). At `n = 50` and the cap, worst-case sizes are 8,195 B per
-  `Report`, 6.19 MiB of transfers, 0.55 MiB per notarization, 6.74 MiB per compact `Block`, 7.29
-  MiB per p2p backfill message (block plus two notarizations), and 5.50 MiB for the in-memory
+  is `Report::MAX_ENTRIES` (262,144). At `n = 50` and the cap, worst-case sizes are 32,771 B
+  (32.00 KiB) per `Report`, 24.75 MiB (25,952,256 B) of transfers, 1.72 MiB (1,804,150 B) per
+  notarization, 26.47 MiB (27,758,509 B) per compact `Block`, 28.19 MiB (29,562,677 B) per p2p
+  backfill message (block plus two notarizations), and 22.00 MiB (23,068,672 B) for the in-memory
   transaction vector. Session batch frames carry 1..=16 submissions (`MAX_SUBMIT_BATCH`), with
   the server charging the full batch quota before decoding any submission. Every remote decode
   (p2p, blocks, shards, columns, reports, session frames, and published records) is bounded by
   configuration. One Exoware stream frame is bounded only by the Exoware SDK.
-- Validator memory and disk retention windows bound age rather than per-epoch count: 4 column
-  rounds per sender, 256 report rounds, notarizations at or above the last finalized view, durable
-  rejections for at most 3 key epochs `[T - 1, T + 1]`, 16 commitment records and 16 buffered
-  shards per peer (~0.40 MiB max shard data at `n = 50, k = 17`, ~6.34 MiB per peer) in
-  `shards::Engine`, 8 blocks of pre-encoded columns in `BuiltColumns` (~71.9 MiB at 23-bit
-  tags, ~78.1 MiB at 25-bit tags), 16 blocks of transaction digests in `BlockDigests` (up to 2
-  MiB per block at the cap, 32 MiB total), and one speculatively prepared prefix in `Application`
-  (at
-  most one block's transactions, incremental encoded body, packed columns, and the parent's
-  plus up to ten ancestors' excluded digest sets). Active traffic is bounded by pool caps and
-  session connection
-  and rate limits. The in-memory QMDB account index uses seeded
+- Validator memory and disk retention windows at `n = 50` and the 262,144-transfer cap (binary
+  MiB = 2^20 B, default 25-bit unbound tags unless noted):
+  - `shards::Engine`: 16 buffered shards per peer (1.56 MiB max shard data at `k = 17`, 24.92 MiB
+    per peer, 1.19 GiB across 49 peers) and 16 commitment records (775.56 MiB for 16 cached full
+    blocks, plus 77.86 MiB per locally proposed block whose 50 shards remain cached).
+  - `BuiltColumns`: 8 proposed blocks of 50 pre-encoded columns (312.52 MiB at 25-bit tags,
+    287.52 MiB at 23-bit tags).
+  - `Columns`: 4 column rounds per sender (156.26 MiB at 25-bit tags, 143.76 MiB at 23-bit tags).
+  - `BlockDigests`: 16 blocks of transaction digests (8.00 MiB per block, 128.00 MiB total).
+  - `Application` prepared prefix: 1 slot (102.81 MiB own data at 25-bit tags, 99.69 MiB at
+    23-bit tags, plus up to 88.00 MiB if all 11 ancestor digest slices miss `BlockDigests`).
+  - Compact ledger cache (when no store is configured): 1 parent input block (48.47 MiB) plus 8
+    in-flight execution summaries (16.00 MiB each, 128.00 MiB total).
+  - `Reports`: 256 report rounds (8.00 MiB for one local report per round).
+  - `NotarizationCache`: notarizations at or above the last finalized view (1.72 MiB each).
+  - `SharedPool`: defaults to 65 entries per account (one nonce window) and
+    `max(256, 4 * max_transactions)` total (1,048,576 entries at the cap, 285.00 MiB payload at
+    25-bit tags before map and slab overhead).
+- Together, these bounded windows sum to 2.81 GiB (2,880.48 MiB, or 3.09 GiB including the
+  default 4-block pool payload) at worst-case block density, before pool index overhead, active
+  notarizations, and cached shards on locally proposed blocks. Durable rejections are bounded in
+  age to 3 key epochs `[T - 1, T + 1]` rather than by per-epoch count. Session connection and
+  rate limits bound active traffic. The in-memory QMDB account index uses seeded
   `Hashed<EightCap>` (64-bit bucket keys, keeping lookups constant-time beyond hundreds of
   thousands of accounts). Executed blocks, marshal archives, and QMDB history are not pruned in
   this example.

@@ -474,7 +474,7 @@ mod tests {
             transactions: vec![(sample_tx(0), true); over_limit],
         };
         let encoded = block.encode();
-        // Even with a caller config above Report::MAX_ENTRIES, 8,193 entries must be rejected.
+        // Even with a caller config above Report::MAX_ENTRIES, MAX_ENTRIES + 1 must be rejected.
         assert!(PublishedBlock::decode_cfg(encoded, &(over_limit + 10)).is_err());
 
         let signed = SignedBlock::sign(block, &signer);

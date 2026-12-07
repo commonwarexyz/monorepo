@@ -28,19 +28,25 @@ enum Form {
 impl Report {
     /// Maximum number of transactions in one block that a report can cover.
     ///
+    /// Chosen so each consensus round amortizes fixed per-view latency at high throughput while
+    /// keeping single-block p2p messages, per-validator columns, shard rings, and retention
+    /// windows within bounded validator memory at `n = 50`.
+    ///
     /// This single cap bounds report, block, column, and p2p message sizes (binary MiB = 2^20 B):
-    /// - Worst-case [`Report`]: `3 + 65_536 / 8 = 8,195` bytes.
-    /// - At `n = 50` and the cap: worst-case transaction payload is `6.19 MiB` (6,488,064 B),
-    ///   each notarization is `0.55 MiB` (575,350 B), the largest compact [`crate::types::Block`]
-    ///   is `6.74 MiB` (7,065,517 B), and the largest p2p message is a marshal backfill response
-    ///   carrying a block plus two notarizations at `7.29 MiB` (7,640,885 B).
-    /// - Typical compact block with 4,000 active senders: ~2.5 MiB (~40 B/tx).
-    /// - In-memory footprint per in-flight block: `5.50 MiB` (5,767,168 B) for the transaction
-    ///   vector. The coded path also retains up to 16 commitment records and 16 buffered shards
-    ///   per peer (~0.40 MiB max shard data at `k = 17`, ~6.34 MiB per peer) in `shards::Engine`
-    ///   plus 8 proposed blocks of pre-encoded columns in [`crate::application::BuiltColumns`]
-    ///   (~71.9 MiB at 23-bit tags, ~78.1 MiB at 25-bit tags).
-    pub const MAX_ENTRIES: usize = 65_536;
+    /// - Worst-case [`Report`]: `3 + 262_144 / 8 = 32,771` bytes (32.00 KiB).
+    /// - At `n = 50` and the cap: worst-case transaction payload is `24.75 MiB` (25,952,256 B),
+    ///   each notarization is `1.72 MiB` (1,804,150 B), the largest compact [`crate::types::Block`]
+    ///   is `26.47 MiB` (27,758,509 B), and the largest p2p message is a marshal backfill response
+    ///   carrying a block plus two notarizations at `28.19 MiB` (29,562,677 B).
+    /// - Typical compact block with 4,000 active senders: ~10 MiB (~40 B/tx).
+    /// - In-memory footprint per in-flight block: `22.00 MiB` (23,068,672 B) for the transaction
+    ///   vector. The coded path also retains 16 commitment records and 16 buffered shards per peer
+    ///   (`1.56 MiB` max shard data at `k = 17`, `24.92 MiB` per peer, `1.19 GiB` across 49 peers)
+    ///   in `shards::Engine`, 8 proposed blocks of pre-encoded columns in
+    ///   [`crate::application::BuiltColumns`] (`287.52 MiB` at 23-bit tags, `312.52 MiB` at 25-bit
+    ///   tags), and 16 blocks of transaction digests in [`crate::application::BlockDigests`]
+    ///   (`8.00 MiB` per block, `128.00 MiB` total).
+    pub const MAX_ENTRIES: usize = 262_144;
 
     /// Clamps a configured per-block transaction limit to [`Self::MAX_ENTRIES`].
     pub const fn clamp_entries(max_transactions: usize) -> usize {
@@ -160,10 +166,20 @@ impl EncodeSize for Report {
     }
 }
 
+const fn varint_u64_len(mut v: u64) -> usize {
+    let mut len = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
+}
+
 impl MaxEncodeSize for Report {
-    // Largest bitmap encoding: 3-byte varint header for (MAX_ENTRIES << 1) | 1 = 131_073,
-    // plus MAX_ENTRIES / 8 = 8,192 bitmap bytes (8,195 bytes total).
-    const MAX_ENCODE_SIZE: usize = 3 + Self::MAX_ENTRIES.div_ceil(8);
+    // Largest bitmap encoding: varint header for (MAX_ENTRIES << 1) | 1 plus
+    // MAX_ENTRIES.div_ceil(8) bitmap bytes.
+    const MAX_ENCODE_SIZE: usize =
+        varint_u64_len(((Self::MAX_ENTRIES as u64) << 1) | 1) + Self::MAX_ENTRIES.div_ceil(8);
 }
 
 impl Read for Report {

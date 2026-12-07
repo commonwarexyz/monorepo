@@ -97,24 +97,45 @@
 //!
 //! # Limits
 //!
-//! Every remote decode is bounded by configuration. [`report::Report::MAX_ENTRIES`] (65,536) is
-//! the single per-block transaction ceiling. At `n = 50` and the cap, worst-case sizes are 8,195 B
-//! per report, 0.55 MiB per notarization, 6.19 MiB of transfers, 6.74 MiB per compact block, 7.29
-//! MiB per p2p backfill message ([`validator::max_p2p_message_size`]), and 5.50 MiB for the
-//! in-memory transaction vector. Session batches carry 1..=16 submissions
+//! Every remote decode is bounded by configuration. [`report::Report::MAX_ENTRIES`] (262,144) is
+//! the single per-block transaction ceiling. At `n = 50` and the cap, worst-case sizes are
+//! 32,771 B (32.00 KiB) per report, 1.72 MiB (1,804,150 B) per notarization, 24.75 MiB
+//! (25,952,256 B) of transfers, 26.47 MiB (27,758,509 B) per compact block, 28.19 MiB
+//! (29,562,677 B) per p2p backfill message ([`validator::max_p2p_message_size`]), and 22.00 MiB
+//! (23,068,672 B) for the in-memory transaction vector. Session batches carry 1..=16 submissions
 //! ([`session::wire::MAX_SUBMIT_BATCH`]) and charge the full batch quota before decoding any
-//! submission. Retention windows bound ephemeral and coded-path memory: 4 column rounds per
-//! sender, 256 report rounds, notarizations at or above the last finalized view, durable
-//! rejections for at most 3 key epochs `[T - 1, T + 1]`, 16 commitment records and 16 buffered
-//! shards per peer in `shards::Engine`, 8 blocks of pre-encoded columns in
-//! [`application::BuiltColumns`], 16 blocks of transaction digests in
-//! [`application::BlockDigests`] (up to 2 MiB per block at the cap, 32 MiB total), and one
-//! speculatively prepared prefix in
-//! [`application::Application`] (at most one block's transactions, incremental encoded body,
-//! packed columns, and the parent's plus up to ten ancestors' excluded digest sets). Pool caps
-//! and session connection and rate limits bound active
-//! traffic. Age bounds do not cap rejections recorded within an active key epoch. Executed
-//! blocks, marshal archives, and QMDB history are not pruned in this example.
+//! submission.
+//!
+//! Retention windows bound ephemeral and coded-path memory at `n = 50` and the cap (binary MiB =
+//! 2^20 B, 25-bit default unbound tags unless noted):
+//! - `shards::Engine`: 16 buffered shards per peer (`1.56 MiB` max shard data at `k = 17`,
+//!   `24.92 MiB` per peer, `1.19 GiB` across 49 peers) plus 16 commitment records (`775.56 MiB`
+//!   for 16 cached full blocks, plus `77.86 MiB` per locally proposed block whose 50 shards remain
+//!   cached).
+//! - [`application::BuiltColumns`]: 8 proposed blocks of 50 pre-encoded columns (`312.52 MiB` at
+//!   25-bit tags, `287.52 MiB` at 23-bit tags).
+//! - [`column::Columns`]: 4 column rounds per sender (`156.26 MiB` at 25-bit tags, `143.76 MiB`
+//!   at 23-bit tags).
+//! - [`application::BlockDigests`]: 16 blocks of transaction digests (`8.00 MiB` per block,
+//!   `128.00 MiB` total).
+//! - [`application::Application`] prepared prefix: 1 slot (`102.81 MiB` own data at 25-bit tags,
+//!   `99.69 MiB` at 23-bit tags, plus up to `88.00 MiB` if all 11 ancestor digest slices miss
+//!   [`application::BlockDigests`]).
+//! - Compact ledger cache (when no store is configured): 1 parent input block (`48.47 MiB`) plus
+//!   8 in-flight execution summaries (`16.00 MiB` each, `128.00 MiB` total).
+//! - [`scheme::Reports`]: 256 report rounds (`8.00 MiB` for one local report per round).
+//! - [`application::NotarizationCache`]: notarizations at or above the last finalized view
+//!   (`1.72 MiB` each).
+//! - [`pool::SharedPool`]: defaults to 65 entries per account (one nonce window) and
+//!   `max(256, 4 * max_transactions)` total (`1,048,576` entries at the cap, `285.00 MiB` payload
+//!   at 25-bit tags before map and slab overhead).
+//!
+//! Together, these bounded windows sum to `2.81 GiB` (`2,880.48 MiB`, or `3.09 GiB` including
+//! the default 4-block pool payload) at worst-case block density, before pool index overhead,
+//! active notarizations, and cached shards on locally proposed blocks. Durable rejections are
+//! bounded in age to 3 key epochs `[T - 1, T + 1]` rather than by per-epoch count. Session
+//! connection and rate limits bound active traffic. Executed blocks, marshal archives, and QMDB
+//! history are not pruned in this example.
 //!
 //! # Differences from the paper
 //!

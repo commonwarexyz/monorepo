@@ -274,7 +274,7 @@ struct FinalizedSummary {
 /// - `summaries` stores at most `max_summaries` in-flight heights (sized to marshal's
 ///   `max_pending_acks` window, asserted on insert and removed in `finalized`). Each entry's
 ///   `prune_digests` holds up to `2 * max_transactions` digests (settled non-rejected transfers
-///   plus own pending transfers when leading, about 4 MiB at `Report::MAX_ENTRIES`).
+///   plus own pending transfers when leading, 16 MiB at `Report::MAX_ENTRIES`).
 struct CompactState<M> {
     input_blocks: M,
     max_summaries: usize,

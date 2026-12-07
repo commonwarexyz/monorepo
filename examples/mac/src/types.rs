@@ -1814,6 +1814,44 @@ mod tests {
             assert!(Block::decode_cfg(Copying(&trailing), &cfg).is_err());
         }
 
+        // A block carrying Report::MAX_ENTRIES + 1 transfers must be rejected even when the
+        // caller supplies a BlockCfg larger than Report::MAX_ENTRIES.
+        let over_cap = Report::MAX_ENTRIES + 1;
+        let over_proposal = Proposal {
+            round: Round::new(Epoch::zero(), View::new(1)),
+            parent: View::zero(),
+            payload: test_commitment(Sha256Digest::from([0xcc; 32]), 6),
+        };
+        let (over_leader, _) = build_notarization(&mut rng, 6, &Report::empty(), over_proposal);
+        let over_block = Block::new(
+            SimplexContext {
+                round: Round::new(Epoch::zero(), View::new(1)),
+                leader: over_leader,
+                parent: (
+                    View::zero(),
+                    test_commitment(Sha256Digest::from([0xdd; 32]), 6),
+                ),
+            },
+            Height::new(1),
+            None,
+            vec![sample_tx(1); over_cap],
+        );
+        let over_encoded = over_block.encode();
+        for cfg_max in [Report::MAX_ENTRIES, over_cap + 10, usize::MAX] {
+            let err = Block::decode_cfg(
+                over_encoded.clone(),
+                &BlockCfg {
+                    participants: 6,
+                    max_transactions: cfg_max,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidLength(len) if len == over_cap),
+                "expected InvalidLength({over_cap}) for cfg_max={cfg_max}, got {err:?}"
+            );
+        }
+
         // Exact check of Block::max_encode_size formula so no term can be dropped silently.
         let exact_cfg = BlockCfg {
             participants: 6,
