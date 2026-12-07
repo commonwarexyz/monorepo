@@ -34,15 +34,28 @@ impl<C: Clock> Reporter for OutputReporter<C> {
     type Activity = Update<Block>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let Update { block, .. } = &activity;
-        self.application.ordered(block.reference());
+        let activity = match activity {
+            // The log has no batches to seal, so record boundaries carry nothing for it.
+            Update::Boundary {
+                acknowledgement, ..
+            } => {
+                acknowledgement.acknowledge();
+                return Feedback::Ok;
+            }
+            block => block,
+        };
+        if let Update::Block { block, .. } = &activity {
+            self.application.ordered(block.reference());
+        }
         match &mut self.sink {
             Some(sink) => sink.report(activity),
             None => {
-                let Update {
+                if let Update::Block {
                     acknowledgement, ..
-                } = activity;
-                acknowledgement.acknowledge();
+                } = activity
+                {
+                    acknowledgement.acknowledge();
+                }
                 Feedback::Ok
             }
         }

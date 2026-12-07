@@ -94,16 +94,31 @@ pub(super) struct Delivered {
     pub(super) block: Arc<TestBlock>,
 }
 
+/// One delivered record boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Closed {
+    /// The index the boundary follows.
+    pub(super) through: OutputIndex,
+    /// The commitment of the record that closed.
+    pub(super) record: D,
+    /// How many blocks were delivered before it.
+    pub(super) after: usize,
+}
+
 struct ApplicationState {
     delivered: Vec<Delivered>,
     pending: VecDeque<(OutputIndex, Exact)>,
+    boundaries: Vec<Closed>,
+    held: VecDeque<Exact>,
 }
 
-/// Records every update and acknowledges it at once or when the test says so.
+/// Records every update and acknowledges it at once or when the test says so. Boundaries are
+/// acknowledged at once unless the test holds them.
 #[derive(Clone)]
 pub(super) struct Application {
     state: Arc<Mutex<ApplicationState>>,
     auto: Arc<Mutex<bool>>,
+    hold: Arc<Mutex<bool>>,
 }
 
 impl Application {
@@ -112,9 +127,31 @@ impl Application {
             state: Arc::new(Mutex::new(ApplicationState {
                 delivered: Vec::new(),
                 pending: VecDeque::new(),
+                boundaries: Vec::new(),
+                held: VecDeque::new(),
             })),
             auto: Arc::new(Mutex::new(auto)),
+            hold: Arc::new(Mutex::new(false)),
         }
+    }
+
+    /// Returns every delivered boundary.
+    pub(super) fn boundaries(&self) -> Vec<Closed> {
+        self.state.lock().boundaries.clone()
+    }
+
+    /// Holds the acknowledgement of every later boundary until [`Self::release_boundary`].
+    pub(super) fn hold_boundaries(&self, hold: bool) {
+        *self.hold.lock() = hold;
+    }
+
+    /// Acknowledges the oldest held boundary, returning whether one was held.
+    pub(super) fn release_boundary(&self) -> bool {
+        let Some(acknowledgement) = self.state.lock().held.pop_front() else {
+            return false;
+        };
+        acknowledgement.acknowledge();
+        true
     }
 
     pub(super) fn delivered(&self) -> Vec<Delivered> {
@@ -140,12 +177,15 @@ impl Application {
 
     /// Forgets pending acknowledgements without acknowledging them (a crashed application).
     pub(super) fn forget_pending(&self) {
-        let pending = std::mem::take(&mut self.state.lock().pending);
-        std::mem::forget(pending);
+        let mut state = self.state.lock();
+        std::mem::forget(std::mem::take(&mut state.pending));
+        std::mem::forget(std::mem::take(&mut state.held));
     }
 
     pub(super) fn clear(&self) {
-        self.state.lock().delivered.clear();
+        let mut state = self.state.lock();
+        state.delivered.clear();
+        state.boundaries.clear();
     }
 }
 
@@ -153,11 +193,34 @@ impl Reporter for Application {
     type Activity = Update<TestBlock>;
 
     fn report(&mut self, update: Self::Activity) -> Feedback {
-        let Update {
-            index,
-            block,
-            acknowledgement,
-        } = update;
+        let (index, block, acknowledgement) = match update {
+            Update::Block {
+                index,
+                block,
+                acknowledgement,
+            } => (index, block, acknowledgement),
+            Update::Boundary {
+                through,
+                record,
+                acknowledgement,
+            } => {
+                let hold = *self.hold.lock();
+                let mut state = self.state.lock();
+                let after = state.delivered.len();
+                state.boundaries.push(Closed {
+                    through,
+                    record,
+                    after,
+                });
+                if hold {
+                    state.held.push_back(acknowledgement);
+                } else {
+                    drop(state);
+                    acknowledgement.acknowledge();
+                }
+                return Feedback::Ok;
+            }
+        };
         let auto = *self.auto.lock();
         let mut state = self.state.lock();
         state.delivered.push(Delivered { index, block });

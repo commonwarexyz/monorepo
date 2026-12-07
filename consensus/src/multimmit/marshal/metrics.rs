@@ -13,6 +13,8 @@ pub(crate) struct Metrics {
     pub(crate) delivered: Gauge,
     /// The highest output index durably acknowledged.
     pub(crate) acknowledged: Gauge,
+    /// Record boundaries delivered to the application.
+    pub(crate) boundaries: Counter,
     /// History records stored.
     pub(crate) records: Counter,
     /// L-QCs stored.
@@ -59,6 +61,7 @@ impl Metrics {
             ),
             acknowledged: context
                 .gauge("acknowledged", "Highest output index durably acknowledged"),
+            boundaries: context.counter("boundaries", "Record boundaries delivered"),
             records: context.counter("records", "History records stored"),
             lqcs: context.counter("lqcs", "L-QCs stored"),
             fetches: context.counter("fetches", "Block fetches issued to peers"),

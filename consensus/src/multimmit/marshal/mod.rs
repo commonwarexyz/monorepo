@@ -14,7 +14,9 @@
 //!    engine a [`Relay`] that broadcasts them.
 //! 5. The application receives one [`Update`] per block in [`OutputIndex`] order and acknowledges
 //!    each once it has durably applied it. An output's index is the sum of the producer-chain
-//!    heights once it is emitted, so it is the same on every node.
+//!    heights once it is emitted, so it is the same on every node. Between blocks it also receives
+//!    a [`Update::Boundary`] each time a tip-history record of the finalized leader chain closes,
+//!    at the same place on every node, and acknowledges it the same way.
 //! 6. [`ServiceHandle::abort`] stops marshal; [`ServiceHandle::join`] returns its failure.
 //!
 //! # What authorizes delivery
