@@ -1065,11 +1065,14 @@ impl IoBufsMut {
         );
         let mut offset = 0;
         self.for_each_chunk_mut(|buf| {
-            // Write without making a slice over `0..len`, which may hold
-            // bytes that `set_len` exposed and nothing has written yet.
+            // Write through the pointer, without a slice over `0..len`: those
+            // bytes may be ones that `set_len` exposed and nothing has written.
             let len = buf.len();
-            buf.clear();
-            buf.put_slice(&src[offset..offset + len]);
+            let chunk = &src[offset..offset + len];
+            // SAFETY: `buf` uniquely owns `len` writable bytes at its start,
+            // `chunk` holds exactly `len` bytes, and a borrowed slice cannot
+            // overlap a uniquely borrowed buffer.
+            unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), buf.as_mut_ptr(), len) };
             offset += len;
         });
     }
