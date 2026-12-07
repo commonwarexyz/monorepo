@@ -142,8 +142,8 @@
 //!
 //! 1. Uploads the latest binary and configuration to S3.
 //! 2. For each instance (up to `--concurrency` at a time, default 128):
-//!    a. Downloads the updated files from S3 (see [Instance Downloads](#instance-downloads)) next
-//!    to the current ones, so a failed download leaves the instance running.
+//!    a. [Downloads](#instance-downloads) the updated files next to the current ones, so a failed
+//!    download leaves the instance running.
 //!    b. Stops the `binary` service.
 //!    c. Moves the downloaded files into place.
 //!    d. Restarts the `binary` service.
@@ -269,45 +269,34 @@
 //! ## Instance Downloads
 //!
 //! Instances download everything they install from the bucket. By default, the deployer pre-signs
-//! each object URL with its own credentials (valid for 6 hours) and instances fetch it with `wget`.
+//! each URL with its own credentials (valid for 6 hours) and instances fetch it with `wget`. This
+//! only works when the deployer's local credentials are the ones AWS checks. It fails when an
+//! egress proxy re-signs the deployer's requests and the machine holds placeholder keys.
 //!
-//! Pre-signed URLs only work when the deployer's local credentials are the ones AWS checks. When
-//! they are not (for example, when an egress proxy re-signs the deployer's AWS requests and the
-//! machine holds only placeholder keys), name an existing IAM instance profile. Every instance
-//! (monitoring and binary) is then launched with that profile, the deployer hands out plain object
-//! URLs, and each instance signs its downloads with its role's temporary credentials, which it
-//! reads from the instance metadata service (IMDSv2, so it works when IMDSv1 is disabled).
+//! On such a machine, set `COMMONWARE_DEPLOYER_INSTANCE_PROFILE` to the name of an existing IAM
+//! instance profile. `aws create` launches every instance (monitoring and binary) with it and
+//! hands out plain object URLs. Each instance signs its downloads with its role's temporary
+//! credentials from the instance metadata service (IMDSv2). The variable belongs to the machine,
+//! not to the deployment's configuration. An empty value counts as unset, and a value that is not
+//! a profile name (`[A-Za-z0-9+=,.@_-]{1,128}`) fails `aws create`.
 //!
-//! `aws create` takes the profile from the `COMMONWARE_DEPLOYER_INSTANCE_PROFILE` environment
-//! variable. Whether pre-signed URLs work depends on the machine running the deployer, not on the
-//! deployment, so a machine whose requests an egress proxy signs sets the variable once for every
-//! deployment and the same configuration works on any machine. An empty variable counts as unset,
-//! and a name that is not a valid IAM instance profile name (`[A-Za-z0-9+=,.@_-]{1,128}`) fails
-//! `aws create`. It logs which profile it uses, or that instances download through pre-signed
-//! URLs.
+//! `aws create` records the profile (or none) in the deployment's `metadata.yaml`. `aws update`
+//! and `aws profile` follow that record, whatever the environment says later. A deployment
+//! without the record uses pre-signed URLs.
 //!
-//! This mode needs:
+//! Instance-profile mode requires:
 //!
-//! * An instance profile that already exists and has propagated. EC2 rejects an unknown or
-//!   newly created profile with `InvalidParameterValue`, which fails `aws create`.
-//! * `iam:PassRole` on the profile's role for the identity running the deployer (in addition to
-//!   `ec2:RunInstances`).
+//! * A profile that exists and has propagated. EC2 rejects an unknown or new one with
+//!   `InvalidParameterValue`, which fails `aws create`.
+//! * `iam:PassRole` on the profile's role for the identity running the deployer.
 //! * A role that trusts `ec2.amazonaws.com` and allows `s3:GetObject` on
-//!   `arn:aws:s3:::<bucket>/*`, where `<bucket>` is the name in
-//!   `$HOME/.commonware_deployer/bucket` (`commonware-deployer-*`). Add `s3:ListBucket` on the
-//!   bucket if missing objects should be retried as `404` rather than fail as `403`.
-//! * The bucket in `us-east-1`, the region instances sign their requests for. The deployer
-//!   checks this before using the bucket.
-//! * The instance metadata service enabled on the instances (the default; IMDSv1 may be
-//!   disabled) with a hop limit of at least 1.
-//! * A `curl` that signs custom headers such as the session token. This is verified with Ubuntu
-//!   24.04's curl 8.5.0, which the deployer's AMIs ship.
-//!
-//! `aws create` records the profile it used (or that it used none) in the deployment's
-//! `metadata.yaml`, and `aws update` and `aws profile` use that record, so a deployment keeps the
-//! download mode its instances were launched for whatever the environment says later.
-//! Deployments created by a deployer that predates the record (or without `metadata.yaml`) use
-//! pre-signed URLs.
+//!   `arn:aws:s3:::<bucket>/*` (`commonware-deployer-*`, named in
+//!   `$HOME/.commonware_deployer/bucket`). `s3:ListBucket` on the bucket turns a missing object
+//!   into a retried `404` instead of a failed `403`.
+//! * The bucket in `us-east-1`, the region instances sign for. The deployer checks this.
+//! * The instance metadata service enabled (IMDSv1 may be off) with a hop limit of at least 1.
+//! * A `curl` that signs custom headers such as the session token (verified with Ubuntu 24.04's
+//!   curl 8.5.0, which the deployer's AMIs ship).
 //!
 //! # Example Configuration
 //!
@@ -386,10 +375,18 @@ cfg_if::cfg_if! {
         /// Metadata persisted during deployment creation
         #[derive(Serialize, Deserialize)]
         pub struct Metadata {
+            /// Tag of the deployment
             pub tag: String,
+
+            /// Unix time of creation, in seconds
             pub created_at: u64,
+
+            /// Regions the deployment uses, the monitoring region included
             pub regions: Vec<String>,
+
+            /// Number of binary instances
             pub instance_count: usize,
+
             /// Instance profile every instance was launched with, which `update` and `profile`
             /// use instead of the environment.
             ///
