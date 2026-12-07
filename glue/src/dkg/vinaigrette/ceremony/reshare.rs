@@ -40,6 +40,29 @@ pub(crate) struct ReshareFaultConfig {
     pub inconsistent_old_dealer: bool,
 }
 
+/// Output returned by [`run_p2p_reshare`].
+pub struct ReshareOutput<P: Params, Pk: PublicKey> {
+    /// New epoch's distributed key share if this node belongs to the new committee.
+    pub share: Option<DistributedKeyShare<P>>,
+    /// Compact bitmask of the verified old-committee dealer positions whose contributions
+    /// produced the new epoch's shares (non-empty for new committee members).
+    pub dealer_mask: Vec<u8>,
+    /// Blame/telemetry report from the P2P ceremony.
+    pub report: P2pProtocolReport<Pk>,
+}
+
+/// Encodes sorted old-committee dealer local positions into a compact little-endian bitmask
+/// of length `n_old.div_ceil(8)`.
+pub fn encode_dealer_mask(n_old: usize, honest_old_pos: &[usize]) -> Vec<u8> {
+    let mut mask = vec![0u8; n_old.div_ceil(8)];
+    for &p in honest_old_pos {
+        if p < n_old {
+            mask[p / 8] |= 1u8 << (p % 8);
+        }
+    }
+    mask
+}
+
 /// Proactive epoch resharing from an old committee (under `MOld`) to an arbitrary new
 /// committee (under `MNew`), preserving the **exact same constant compact public key `cpk`**.
 ///
@@ -60,7 +83,7 @@ pub async fn run_p2p_reshare<E, Pk, P, MOld, MNew, S, R, B>(
     sender: S,
     receiver: R,
     blocker: B,
-) -> Result<(Option<DistributedKeyShare<P>>, P2pProtocolReport<Pk>), P2pError>
+) -> Result<ReshareOutput<P, Pk>, P2pError>
 where
     E: Clock + CryptoRng,
     Pk: PublicKey,
@@ -106,7 +129,7 @@ pub(crate) async fn run_p2p_reshare_with_fault<E, Pk, P, MOld, MNew, S, R, B>(
     receiver: R,
     blocker: B,
     fault: ReshareFaultConfig,
-) -> Result<(Option<DistributedKeyShare<P>>, P2pProtocolReport<Pk>), P2pError>
+) -> Result<ReshareOutput<P, Pk>, P2pError>
 where
     E: Clock + CryptoRng,
     Pk: PublicKey,
@@ -150,7 +173,7 @@ async fn run_p2p_reshare_inner<E, Pk, P, MOld, MNew, S, R, B>(
     receiver: R,
     blocker: B,
     #[cfg(test)] fault: ReshareFaultConfig,
-) -> Result<(Option<DistributedKeyShare<P>>, P2pProtocolReport<Pk>), P2pError>
+) -> Result<ReshareOutput<P, Pk>, P2pError>
 where
     E: Clock + CryptoRng,
     Pk: PublicKey,
@@ -195,7 +218,11 @@ where
     }
 
     let Some(my_new_idx) = my_new_pos else {
-        return Ok((None, chan.report()));
+        return Ok(ReshareOutput {
+            share: None,
+            dealer_mask: Vec::new(),
+            report: chan.report(),
+        });
     };
 
     // Receive shares from online old dealers (best-effort timed so <= f_old offline never hangs).
@@ -340,7 +367,12 @@ where
         pair_seeds,
     )?;
 
-    Ok((Some(key_share), chan.report()))
+    let dealer_mask = encode_dealer_mask(n_old, &honest_old_pos);
+    Ok(ReshareOutput {
+        share: Some(key_share),
+        dealer_mask,
+        report: chan.report(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -477,12 +477,13 @@ fn p2p_reshare_constant_cpk_growing_shrinking_byzantine_offline_and_disjoint() {
                 // Peer 0 cheated as an old dealer and was blocked by honest peers 1..7!
                 continue;
             }
-            let (opt_ks, rep) = outcome.expect("honest e1 peers must complete reshare");
+            let out = outcome.expect("honest e1 peers must complete reshare");
             assert!(
-                rep.blamed.contains(&bad0),
+                out.report.blamed.contains(&bad0),
                 "Byzantine old dealer 0 must be blamed"
             );
-            let ks = opt_ks.unwrap();
+            assert!(!out.dealer_mask.is_empty());
+            let ks = out.share.unwrap();
             assert_eq!(ks.cpk, genesis_cpk);
             e1_keys[g] = Some(ks);
         }
@@ -535,17 +536,17 @@ fn p2p_reshare_constant_cpk_growing_shrinking_byzantine_offline_and_disjoint() {
         let bad5 = all10.get(5).unwrap().clone();
         let mut e2_keys = Vec::with_capacity(4);
         for res in join_all(h2).await {
-            let (g, (opt_ks, rep)) = res.unwrap();
+            let (g, out) = res.unwrap();
             if (1..=4).contains(&g) {
                 assert!(
-                    rep.blamed.contains(&bad5),
+                    out.report.blamed.contains(&bad5),
                     "inconsistent old dealer 5 must be blamed"
                 );
-                let ks = opt_ks.unwrap();
+                let ks = out.share.unwrap();
                 assert_eq!(ks.cpk, genesis_cpk);
                 e2_keys.push(ks);
             } else {
-                assert!(opt_ks.is_none());
+                assert!(out.share.is_none());
             }
         }
 
@@ -594,15 +595,15 @@ fn p2p_reshare_constant_cpk_growing_shrinking_byzantine_offline_and_disjoint() {
         }
         let mut e3_keys = Vec::with_capacity(6);
         for res in join_all(h3).await {
-            let (g, (opt_ks, _)) = res.unwrap();
+            let (g, out) = res.unwrap();
             if new3.contains(&g) {
-                let ks = opt_ks.unwrap();
+                let ks = out.share.unwrap();
                 assert_eq!(ks.cpk, genesis_cpk);
                 assert_eq!(ks.degree, 1);
                 assert_eq!(ks.signing_threshold, 4);
                 e3_keys.push(ks);
             } else {
-                assert!(opt_ks.is_none());
+                assert!(out.share.is_none());
             }
         }
 
@@ -754,7 +755,7 @@ fn orchestrator_multi_epoch_constant_cpk_transition_end_to_end() {
                     )
                     .await
                     .unwrap()
-                    .0
+                    .share
                     .unwrap()
                 },
             ));
@@ -823,4 +824,1045 @@ fn orchestrator_multi_epoch_constant_cpk_transition_end_to_end() {
             h.await.expect("orchestrator must shut down cleanly");
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// BLS-parity EpochInfo, ReshareCertificate, SecretStore, Application, Actor,
+// and StateSync tests
+// ---------------------------------------------------------------------------
+
+mod parity_tests {
+    use super::*;
+    use crate::dkg::{
+        ParticipantsProvider,
+        fence::Fence,
+        network::Addresses,
+        types::EpochOutcome,
+        vinaigrette::{
+            EpochInfo, FileSecretStore, InMemorySecretStore, Payload, Registrar, ReshareBlock,
+            ReshareCertificate, SchemeInfo, SecretStore, cpk_hash, encode_dealer_mask,
+            reshare::{
+                Actor as ReshareActor, Application as ReshareApplication, Config as ReshareConfig,
+                EpochInfoResponse, Input as ReshareInput, Mailbox as ReshareMailbox,
+                Message as ReshareMessage, VerifyResponse,
+            },
+            types::{reshare_ack_payload, validate_dealer_mask},
+        },
+    };
+    use bytes::BufMut;
+    use commonware_actor::mailbox;
+    use commonware_codec::{
+        Buf, Decode as _, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
+    };
+    use commonware_consensus::{
+        Application as ConsensusApplication, Block, CertifiableBlock, Handoff, Heightable,
+        Reporter as _,
+        marshal::{Update, ancestry::Ancestry},
+        simplex::types::Context as SimplexContext,
+        types::{Epoch, Height, Round, View},
+    };
+    use commonware_cryptography::{
+        Digested, Digestible, Hasher as _,
+        ed25519::{PrivateKey, PublicKey, Signature},
+        sha256::{Digest as Sha256Digest, Sha256},
+        vinaigrette::dkg::deal_distributed_committee,
+    };
+    use commonware_p2p::Address;
+    use commonware_utils::{
+        N3f1, NZU32, NZU64, NZUsize, TestRng,
+        acknowledgement::{Acknowledgement, Exact},
+        ordered::Set,
+        sequence::Unit,
+        sync::Mutex,
+    };
+    use futures::FutureExt as _;
+    use std::{
+        collections::BTreeMap,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::Arc,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct MockBlock {
+        parent: Sha256Digest,
+        height: Height,
+        context: SimplexContext<Sha256Digest, PublicKey>,
+        payload: Option<Payload<PublicKey, Signature, Unit>>,
+    }
+
+    impl MockBlock {
+        fn new(
+            parent: Sha256Digest,
+            height: Height,
+            epoch: Epoch,
+            leader: PublicKey,
+            payload: Option<Payload<PublicKey, Signature, Unit>>,
+        ) -> Self {
+            Self {
+                parent,
+                height,
+                context: SimplexContext {
+                    round: Round::new(epoch, View::new(height.get() + 1)),
+                    leader,
+                    parent: (View::new(height.get()), parent),
+                },
+                payload,
+            }
+        }
+    }
+
+    impl Digestible for MockBlock {
+        type Digest = Sha256Digest;
+        fn digest(&self) -> Sha256Digest {
+            let mut h = Sha256::default();
+            h.update(self.parent.as_ref());
+            h.update(&self.height.get().to_le_bytes());
+            if let Some(p) = &self.payload {
+                h.update(&p.encode());
+            }
+            h.finalize().1
+        }
+    }
+
+    impl Heightable for MockBlock {
+        fn height(&self) -> Height {
+            self.height
+        }
+    }
+
+    impl Block for MockBlock {
+        fn parent(&self) -> Sha256Digest {
+            self.parent
+        }
+    }
+
+    impl CertifiableBlock for MockBlock {
+        type Context = SimplexContext<Sha256Digest, PublicKey>;
+        fn context(&self) -> Self::Context {
+            self.context.clone()
+        }
+    }
+
+    impl Write for MockBlock {
+        fn write(&self, writer: &mut impl BufMut) {
+            self.parent.write(writer);
+            self.height.write(writer);
+            self.context.write(writer);
+            self.payload.write(writer);
+        }
+    }
+
+    impl EncodeSize for MockBlock {
+        fn encode_size(&self) -> usize {
+            self.parent.encode_size()
+                + self.height.encode_size()
+                + self.context.encode_size()
+                + self.payload.encode_size()
+        }
+    }
+
+    impl Read for MockBlock {
+        type Cfg = std::num::NonZeroU32;
+        fn read_cfg(reader: &mut impl Buf, max: &Self::Cfg) -> Result<Self, CodecError> {
+            Ok(Self {
+                parent: Sha256Digest::read(reader)?,
+                height: Height::read(reader)?,
+                context: SimplexContext::read(reader)?,
+                payload: Option::<Payload<PublicKey, Signature, Unit>>::read_cfg(reader, max)?,
+            })
+        }
+    }
+
+    impl ReshareBlock for MockBlock {
+        type PublicKey = PublicKey;
+        type Signature = Signature;
+        type Directory = Unit;
+        fn payload(&self) -> Option<Payload<PublicKey, Signature, Unit>> {
+            self.payload.clone()
+        }
+    }
+
+    #[derive(Clone)]
+    struct SingleAncestry(Option<Digested<MockBlock>>);
+
+    impl futures::Stream for SingleAncestry {
+        type Item = Digested<MockBlock>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(self.0.take())
+        }
+    }
+
+    impl Ancestry<MockBlock> for SingleAncestry {
+        fn peek(&self) -> Option<&Digested<MockBlock>> {
+            self.0.as_ref()
+        }
+    }
+
+    type RecordedPayloads = Arc<Mutex<Vec<Option<Payload<PublicKey, Signature, Unit>>>>>;
+
+    #[derive(Clone)]
+    struct RecordingInnerApp {
+        proposed_payloads: RecordedPayloads,
+        verify_calls: Arc<Mutex<usize>>,
+        leader: PublicKey,
+    }
+
+    impl RecordingInnerApp {
+        fn new(leader: PublicKey) -> Self {
+            Self {
+                proposed_payloads: Arc::new(Mutex::new(Vec::new())),
+                verify_calls: Arc::new(Mutex::new(0)),
+                leader,
+            }
+        }
+    }
+
+    impl<E: Send> ConsensusApplication<E> for RecordingInnerApp {
+        type SigningScheme = Scheme<PublicKey, UovIp>;
+        type Context = SimplexContext<Sha256Digest, PublicKey>;
+        type Block = MockBlock;
+        type Input = ReshareInput<(), PrivateKey, Unit>;
+
+        async fn prepare(
+            &mut self,
+            _: (E, Self::Context),
+            ancestry: impl Ancestry<Self::Block>,
+            input: Self::Input,
+        ) -> Handoff<Digested<Self::Block>> {
+            let Some(parent) = ancestry.peek() else {
+                return Handoff::Wait;
+            };
+            let block = MockBlock::new(
+                parent.digest(),
+                parent.height().next(),
+                Epoch::zero(),
+                self.leader.clone(),
+                input.payload,
+            );
+            let digest = block.digest();
+            Handoff::Vote(Digested::precomputed(block, digest))
+        }
+
+        async fn propose(
+            &mut self,
+            (_, ctx): (E, Self::Context),
+            ancestry: impl Ancestry<Self::Block>,
+            input: Self::Input,
+        ) -> Option<Digested<Self::Block>> {
+            let parent = ancestry.peek()?;
+            self.proposed_payloads.lock().push(input.payload.clone());
+            let block = MockBlock::new(
+                parent.digest(),
+                parent.height().next(),
+                ctx.round.epoch(),
+                self.leader.clone(),
+                input.payload,
+            );
+            let digest = block.digest();
+            Some(Digested::precomputed(block, digest))
+        }
+
+        async fn verify(&mut self, _: (E, Self::Context), _: impl Ancestry<Self::Block>) -> bool {
+            *self.verify_calls.lock() += 1;
+            true
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScheduleProvider {
+        schedule: Arc<BTreeMap<Epoch, Set<PublicKey>>>,
+        fallback: Set<PublicKey>,
+    }
+
+    impl ParticipantsProvider for ScheduleProvider {
+        type PublicKey = PublicKey;
+        type Directory = Unit;
+
+        async fn participants(&mut self, epoch: Epoch) -> Set<PublicKey> {
+            self.schedule
+                .get(&epoch)
+                .cloned()
+                .unwrap_or_else(|| self.fallback.clone())
+        }
+
+        async fn directory(&mut self, _: Epoch, _: Set<PublicKey>) -> Unit {
+            Unit
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingRegistrar {
+        registered: Arc<Mutex<BTreeMap<Epoch, SchemeInfo<UovIp, PublicKey>>>>,
+    }
+
+    impl Registrar for RecordingRegistrar {
+        type Params = UovIp;
+        type PublicKey = PublicKey;
+
+        async fn register(&self, epoch: Epoch, info: SchemeInfo<UovIp, PublicKey>) {
+            self.registered.lock().insert(epoch, info);
+        }
+    }
+
+    fn make_signers(n: usize, seed_base: u64) -> (Vec<PrivateKey>, Set<PublicKey>) {
+        let mut signers: Vec<PrivateKey> = (0..n)
+            .map(|i| PrivateKey::from_seed(seed_base + i as u64))
+            .collect();
+        signers.sort_by_key(|s| s.public_key());
+        let set = Set::from_iter_dedup(signers.iter().map(|s| s.public_key()));
+        (signers, set)
+    }
+
+    #[test]
+    fn types_epoch_info_and_reshare_certificate_codec_and_verification() {
+        let (signers, players) = make_signers(4, 1000);
+        let cpk = vec![0x42u8; UovIp::CPK_BYTES];
+        let digest = cpk_hash(&cpk);
+        let ns = b"test_vinaigrette_ns";
+        let epoch = Epoch::new(1);
+        let mask = encode_dealer_mask(4, &[0, 1, 3]);
+        assert!(validate_dealer_mask::<N3f1>(4, &mask));
+        assert!(!validate_dealer_mask::<N3f1>(4, &[0xFF])); // trailing bits past n_old=4
+        assert!(!validate_dealer_mask::<N3f1>(4, &[0x01])); // only 1 <= old_deg=1
+        assert!(!validate_dealer_mask::<N3f1>(4, &[]));
+
+        let payload = reshare_ack_payload(ns, epoch, &digest, &players, &mask);
+        let sigs: Vec<(u32, Signature)> = (0..3)
+            .map(|i| (i as u32, signers[i].sign(ns, &payload)))
+            .collect();
+        let cert = ReshareCertificate::new(sigs.clone()).expect("unique indices");
+        assert!(cert.verify::<PublicKey, N3f1>(ns, epoch, &digest, &players, &mask));
+
+        // Reject below-quorum certificate (2 < 3 for N3f1 n=4).
+        let short_cert = ReshareCertificate::new(sigs[..2].to_vec()).unwrap();
+        assert!(!short_cert.verify::<PublicKey, N3f1>(ns, epoch, &digest, &players, &mask));
+
+        // Reject duplicate signer index.
+        assert!(ReshareCertificate::new(vec![sigs[0].clone(), sigs[0].clone()]).is_none());
+
+        // Reject tampered dealer_mask / epoch / cpk_hash.
+        let bad_mask = encode_dealer_mask(4, &[0, 1, 2]);
+        assert!(!cert.verify::<PublicKey, N3f1>(ns, epoch, &digest, &players, &bad_mask));
+        assert!(!cert.verify::<PublicKey, N3f1>(ns, Epoch::new(2), &digest, &players, &mask));
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 1;
+        assert!(!cert.verify::<PublicKey, N3f1>(ns, epoch, &bad_digest, &players, &mask));
+
+        // Roundtrip EpochInfo + Payload with Addresses directory and enforce exact directory match.
+        let addresses: Addresses<PublicKey> = players
+            .iter()
+            .enumerate()
+            .map(|(i, pk)| {
+                (
+                    pk.clone(),
+                    Address::Symmetric(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        9000 + i as u16,
+                    )),
+                )
+            })
+            .collect();
+        let info = EpochInfo {
+            outcome: EpochOutcome::Success,
+            epoch,
+            cpk_hash: digest,
+            participants: players.clone(),
+            players: players.clone(),
+            next_players: players,
+            dealer_mask: mask,
+            certificate: Some(cert),
+            directory: addresses,
+        };
+        let wrapped = Payload::EpochInfo(info.clone());
+        let encoded = wrapped.encode();
+        assert!(
+            encoded.len()
+                <= Payload::<PublicKey, Signature, Addresses<PublicKey>>::max_encode_size(NZU32!(
+                    4
+                ))
+        );
+        let decoded =
+            Payload::<PublicKey, Signature, Addresses<PublicKey>>::decode_cfg(encoded, &NZU32!(4))
+                .expect("decode addressed payload");
+        assert_eq!(decoded, wrapped);
+
+        // Directory with wrong peer set must fail decoding.
+        let mut bad_info = info;
+        let outsider = PrivateKey::from_seed(9999).public_key();
+        bad_info.directory = Addresses::from_iter([(
+            outsider,
+            Address::Symmetric(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999)),
+        )]);
+        assert!(
+            EpochInfo::<PublicKey, Signature, Addresses<PublicKey>>::decode_cfg(
+                bad_info.encode(),
+                &NZU32!(4)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn file_secret_store_roundtrip_and_prune() {
+        let executor = deterministic::Runner::default();
+        executor.start(|_| async move {
+            let mut rng = TestRng::new(77);
+            let shares =
+                deal_distributed_committee::<UovIp, N3f1, _>(&mut rng, 4, MacKeySize::Bits64)
+                    .unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "vinaigrette_secret_store_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut store = FileSecretStore::<UovIp>::open(&dir).unwrap();
+            store
+                .put_active_share(Epoch::new(0), shares[0].clone())
+                .await;
+            store
+                .put_pending_share(Epoch::new(1), vec![0x0f], shares[1].clone())
+                .await;
+            store
+                .put_active_share(Epoch::new(2), shares[2].clone())
+                .await;
+
+            // Reopen from disk to simulate crash restart.
+            let mut reopened = FileSecretStore::<UovIp>::open(&dir).unwrap();
+            assert_eq!(
+                reopened
+                    .get_active_share(Epoch::new(0))
+                    .await
+                    .unwrap()
+                    .o_share,
+                shares[0].o_share
+            );
+            assert_eq!(
+                reopened
+                    .get_pending_share(Epoch::new(1), &[0x0f])
+                    .await
+                    .unwrap()
+                    .o_share,
+                shares[1].o_share
+            );
+            assert!(
+                reopened
+                    .get_pending_share(Epoch::new(1), &[0x07])
+                    .await
+                    .is_none()
+            );
+
+            reopened.prune(Epoch::new(2)).await;
+            assert!(reopened.get_active_share(Epoch::new(0)).await.is_none());
+            assert!(
+                reopened
+                    .get_pending_share(Epoch::new(1), &[0x0f])
+                    .await
+                    .is_none()
+            );
+            assert!(reopened.get_active_share(Epoch::new(2)).await.is_some());
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn application_wrapper_enforces_vinaigrette_boundary_contract() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (_, players) = make_signers(4, 1100);
+            let leader = players.get(0).unwrap().clone();
+            let cpk = vec![0x11u8; UovIp::CPK_BYTES];
+            let boundary_info = EpochInfo::genesis(
+                &cpk,
+                players.clone(),
+                players.clone(),
+                players.clone(),
+                Unit,
+            );
+            let boundary_payload = Payload::EpochInfo(boundary_info);
+
+            // blocks_per_epoch = 3 => epoch 0 covers heights 0, 1, 2 (final block = 2).
+            let (tx, mut rx) = mailbox::new::<ReshareMessage<MockBlock, PrivateKey>>(
+                context.child("mb"),
+                NZUsize!(8),
+            );
+            let expected_payload = boundary_payload.clone();
+            context.child("responder").spawn(move |_| async move {
+                let mut call = 0usize;
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        ReshareMessage::EpochInfo { response, .. } => {
+                            call += 1;
+                            if call == 1 {
+                                let _ = response.send(EpochInfoResponse::Available(Some(
+                                    expected_payload.clone(),
+                                )));
+                            } else {
+                                let _ = response.send(EpochInfoResponse::Unavailable);
+                            }
+                        }
+                        ReshareMessage::VerifyEpochInfo {
+                            payload, response, ..
+                        } => {
+                            if payload.as_ref() == Some(&expected_payload) {
+                                let _ = response.send(VerifyResponse::Valid);
+                            } else if payload.is_none() {
+                                let _ = response.send(VerifyResponse::Unavailable);
+                            } else {
+                                let _ = response.send(VerifyResponse::Invalid);
+                            }
+                        }
+                        ReshareMessage::Finalized { response, .. } => response.acknowledge(),
+                    }
+                }
+            });
+
+            let inner = RecordingInnerApp::new(leader.clone());
+            let mut app =
+                ReshareApplication::new(inner.clone(), ReshareMailbox::new(tx), NZU64!(3));
+            let genesis = MockBlock::new(
+                Sha256::hash(&[b"gen"]),
+                Height::zero(),
+                Epoch::zero(),
+                leader.clone(),
+                None,
+            );
+            let gen_dig = Digested::precomputed(genesis.clone(), genesis.digest());
+            let ctx = genesis.context();
+
+            // Non-final prepare (height 1) proceeds with payload = None.
+            let h = app
+                .prepare(((), ctx.clone()), SingleAncestry(Some(gen_dig.clone())), ())
+                .await;
+            assert!(matches!(h, Handoff::Vote(_)));
+
+            // Final block prepare (parent height 1 -> child height 2) returns Handoff::Wait.
+            let b1 = MockBlock::new(
+                gen_dig.digest(),
+                Height::new(1),
+                Epoch::zero(),
+                leader.clone(),
+                None,
+            );
+            let b1_dig = Digested::precomputed(b1.clone(), b1.digest());
+            let h_final = app
+                .prepare(((), ctx.clone()), SingleAncestry(Some(b1_dig.clone())), ())
+                .await;
+            assert!(h_final.is_wait());
+
+            // Non-final propose carries None; final block propose carries boundary_payload.
+            let p1 = app
+                .propose(((), ctx.clone()), SingleAncestry(Some(gen_dig.clone())), ())
+                .await
+                .unwrap();
+            assert!(p1.inner().payload().is_none());
+            let p2 = app
+                .propose(((), ctx.clone()), SingleAncestry(Some(b1_dig.clone())), ())
+                .await
+                .unwrap();
+            assert_eq!(p2.inner().payload(), Some(boundary_payload.clone()));
+            // Second final-block propose hits Unavailable and returns None.
+            assert!(
+                app.propose(((), ctx.clone()), SingleAncestry(Some(b1_dig.clone())), ())
+                    .await
+                    .is_none()
+            );
+
+            // Verification rejects non-final block carrying a payload.
+            let bad_non_final = MockBlock::new(
+                gen_dig.digest(),
+                Height::new(1),
+                Epoch::zero(),
+                leader.clone(),
+                Some(boundary_payload.clone()),
+            );
+            let bad_dig = Digested::precomputed(bad_non_final.clone(), bad_non_final.digest());
+            assert!(
+                !app.verify(((), ctx.clone()), SingleAncestry(Some(bad_dig)))
+                    .await
+            );
+
+            // Verification accepts valid final block, rejects invalid, and stays pending on Unavailable.
+            assert!(
+                app.verify(((), ctx.clone()), SingleAncestry(Some(p2)))
+                    .await
+            );
+            let mut wrong_info = EpochInfo::genesis(
+                &vec![0x99u8; UovIp::CPK_BYTES],
+                players.clone(),
+                players.clone(),
+                players,
+                Unit,
+            );
+            wrong_info.epoch = Epoch::new(9);
+            let wrong_final = MockBlock::new(
+                b1_dig.digest(),
+                Height::new(2),
+                Epoch::zero(),
+                leader.clone(),
+                Some(Payload::EpochInfo(wrong_info)),
+            );
+            let wrong_dig = Digested::precomputed(wrong_final.clone(), wrong_final.digest());
+            assert!(
+                !app.verify(((), ctx.clone()), SingleAncestry(Some(wrong_dig)))
+                    .await
+            );
+
+            let empty_final =
+                MockBlock::new(b1_dig.digest(), Height::new(2), Epoch::zero(), leader, None);
+            let empty_dig = Digested::precomputed(empty_final.clone(), empty_final.digest());
+            assert!(
+                app.verify(((), ctx), SingleAncestry(Some(empty_dig)))
+                    .now_or_never()
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn reshare_actor_multi_epoch_success_failure_disjoint_and_restart_recovery() {
+        let executor = deterministic::Runner::timed(Duration::from_secs(90));
+        executor.start(|mut context| async move {
+            // 9 nodes total: committee A = {0..4}, committee B = {4..8} (disjoint!), observer = {8}.
+            let (all_signers, all_pks) = make_signers(9, 2000);
+            let comm_a = Set::from_iter_dedup((0..4).map(|i| all_pks.get(i).unwrap().clone()));
+            let comm_b = Set::from_iter_dedup((4..8).map(|i| all_pks.get(i).unwrap().clone()));
+            let blocks_per_epoch = NZU64!(3);
+            let ns = b"vinaigrette_e2e_reshare".to_vec();
+
+            // Deal Epoch 0 shares for committee A.
+            let mut rng = TestRng::new(2026);
+            let e0_shares =
+                deal_distributed_committee::<UovIp, N3f1, _>(&mut rng, 4, MacKeySize::Bits64)
+                    .unwrap();
+            let genesis_cpk = e0_shares[0].cpk.clone();
+
+            // Schedule:
+            //   Epoch 0: participants=A, players=A (refresh), next_players=B
+            //   Epoch 1: participants=A (after E0->E1 Success), players=B (we will force Failure!), next_players=B
+            //   Epoch 2: participants=A (carried forward from E1 Failure!), players=B (disjoint Success!), next_players=B
+            //   Epoch 3: participants=B!
+            let mut schedule = BTreeMap::new();
+            schedule.insert(Epoch::new(0), comm_a.clone());
+            schedule.insert(Epoch::new(1), comm_a.clone());
+            schedule.insert(Epoch::new(2), comm_b.clone());
+            schedule.insert(Epoch::new(3), comm_b.clone());
+            schedule.insert(Epoch::new(4), comm_b.clone());
+            let provider = ScheduleProvider {
+                schedule: Arc::new(schedule),
+                fallback: comm_b.clone(),
+            };
+
+            let genesis_info = EpochInfo::genesis(
+                &genesis_cpk,
+                comm_a.clone(),
+                comm_a.clone(),
+                comm_b.clone(),
+                Unit,
+            );
+
+            // Set up P2P network for all 9 nodes (channel 0 = reshare actor mux).
+            let (oracle, mut chans) = setup_network(&mut context, &all_pks, &[0], &[]).await;
+            let net_ch = chans.remove(0);
+
+            let mut mailboxes = Vec::with_capacity(9);
+            let mut apps = Vec::with_capacity(9);
+            let mut registrars = Vec::with_capacity(9);
+            let mut stores = Vec::with_capacity(9);
+            let mut gates = Vec::with_capacity(9);
+            let mut handles = Vec::with_capacity(9);
+
+            for (i, (tx, rx)) in net_ch.into_iter().enumerate() {
+                let store = InMemorySecretStore::<UovIp>::new();
+                if i < 4 {
+                    store.seed_active(Epoch::zero(), e0_shares[i].clone());
+                }
+                let registrar = RecordingRegistrar::default();
+                let (fence, gate) = Fence::new();
+                let pk = all_pks.get(i).unwrap().clone();
+                let (actor, mb) = ReshareActor::<_, MockBlock, _, N3f1, _, _, _, _>::new(
+                    context.child("reshare_actor").with_attribute("node", i),
+                    ReshareConfig {
+                        signer: all_signers[i].clone(),
+                        cpk: genesis_cpk.clone(),
+                        namespace: ns.clone(),
+                        initial_info: genesis_info.clone(),
+                        participants_provider: provider.clone(),
+                        secret_store: store.clone(),
+                        registrar: registrar.clone(),
+                        fence,
+                        blocker: oracle.control(pk.clone()),
+                        blocks_per_epoch,
+                        max_participants: NZU32!(16),
+                        mac_key_size: MacKeySize::Bits64,
+                        mailbox_size: NZUsize!(32),
+                        partition_prefix: format!("node_{i}"),
+                    },
+                );
+                handles.push(actor.start((tx, rx)));
+                let app = ReshareApplication::new(
+                    RecordingInnerApp::new(pk),
+                    mb.clone(),
+                    blocks_per_epoch,
+                );
+                mailboxes.push(mb);
+                apps.push(app);
+                registrars.push(registrar);
+                stores.push(store);
+                gates.push(gate);
+            }
+
+            // All 9 nodes must open Epoch 0 fence.
+            for gate in &mut gates {
+                gate.wait(Epoch::zero()).await.unwrap();
+            }
+
+            // --- EPOCH 0 -> EPOCH 1 (Success refresh A -> A) ---
+            // Wait for node 0 to propose Epoch 0 final block (height 2) with EpochOutcome::Success.
+            let parent_e0 = MockBlock::new(
+                Sha256::hash(&[b"b1"]),
+                Height::new(1),
+                Epoch::zero(),
+                all_pks.get(0).unwrap().clone(),
+                None,
+            );
+            let parent_e0_dig = Digested::precomputed(parent_e0.clone(), parent_e0.digest());
+            let deadline = context.current() + Duration::from_secs(15);
+            let final_e0 = loop {
+                let proposed = apps[0]
+                    .propose(
+                        ((), parent_e0.context()),
+                        SingleAncestry(Some(parent_e0_dig.clone())),
+                        (),
+                    )
+                    .await
+                    .expect("epoch 0 final block proposal");
+                if proposed
+                    .inner()
+                    .payload()
+                    .as_ref()
+                    .is_some_and(|p| p.epoch_info().outcome == EpochOutcome::Success)
+                {
+                    break proposed;
+                }
+                assert!(
+                    context.current() < deadline,
+                    "Epoch 0->1 reshare certificate timed out"
+                );
+                context.sleep(Duration::from_millis(25)).await;
+            };
+            let e1_info = final_e0.inner().payload().unwrap().into_epoch_info();
+            assert_eq!(e1_info.epoch, Epoch::new(1));
+            assert_eq!(e1_info.outcome, EpochOutcome::Success);
+            assert_eq!(e1_info.cpk_hash, cpk_hash(&genesis_cpk));
+            assert_eq!(e1_info.participants, comm_a);
+            assert_eq!(e1_info.players, comm_b);
+            assert!(e1_info.certificate.is_some());
+
+            // Every node (including disjoint future players 4..8 and pure observer 8!) must verify final_e0.
+            for app in &mut apps {
+                assert!(
+                    app.verify(
+                        ((), final_e0.inner().context()),
+                        SingleAncestry(Some(final_e0.clone()))
+                    )
+                    .await
+                );
+            }
+
+            // Node 0 already holds ready_cert, so it must REJECT a spurious Failure proposal.
+            let mut fake_fail = e1_info.clone();
+            fake_fail.outcome = EpochOutcome::Failure;
+            fake_fail.dealer_mask.clear();
+            fake_fail.certificate = None;
+            let fake_fail_blk = MockBlock::new(
+                parent_e0_dig.digest(),
+                Height::new(2),
+                Epoch::zero(),
+                all_pks.get(0).unwrap().clone(),
+                Some(Payload::EpochInfo(fake_fail)),
+            );
+            let fake_fail_dig =
+                Digested::precomputed(fake_fail_blk.clone(), fake_fail_blk.digest());
+            assert!(
+                !apps[0]
+                    .verify(
+                        ((), fake_fail_blk.context()),
+                        SingleAncestry(Some(fake_fail_dig))
+                    )
+                    .await
+            );
+
+            // Deliver finalized Epoch 0 final block to all 9 nodes; wait for Epoch 1 fence.
+            for (i, mb) in mailboxes.iter_mut().enumerate() {
+                let (ack, waiter) = Exact::handle();
+                assert!(mb.report(Update::Block(final_e0.clone(), ack)).accepted());
+                waiter.await.unwrap();
+                gates[i].wait(Epoch::new(1)).await.unwrap();
+            }
+            // Verify Epoch 1 active shares were promoted and differ from Epoch 0 shares (proactive refresh!).
+            for i in 0..4 {
+                let s1 = stores[i]
+                    .active(Epoch::new(1))
+                    .expect("epoch 1 share promoted");
+                assert_eq!(s1.cpk, genesis_cpk);
+                assert_ne!(s1.o_share, e0_shares[i].o_share);
+            }
+
+            // --- EPOCH 1 -> EPOCH 2 (Failure carry-forward!) ---
+            // Propose immediately at Epoch 1 final block (height 5) BEFORE background reshare completes
+            // so no ReshareCertificate exists yet -> deterministic EpochOutcome::Failure carrying A forward!
+            let parent_e1 = MockBlock::new(
+                final_e0.digest(),
+                Height::new(4),
+                Epoch::new(1),
+                all_pks.get(0).unwrap().clone(),
+                None,
+            );
+            let parent_e1_dig = Digested::precomputed(parent_e1.clone(), parent_e1.digest());
+            let final_e1 = apps[0]
+                .propose(
+                    ((), parent_e1.context()),
+                    SingleAncestry(Some(parent_e1_dig.clone())),
+                    (),
+                )
+                .await
+                .expect("epoch 1 final block proposal");
+            let e2_info = final_e1.inner().payload().unwrap().into_epoch_info();
+            assert_eq!(e2_info.epoch, Epoch::new(2));
+            assert_eq!(e2_info.outcome, EpochOutcome::Failure);
+            assert_eq!(
+                e2_info.participants, comm_a,
+                "Failure must carry committee A forward"
+            );
+            assert_eq!(e2_info.players, comm_b);
+            assert!(e2_info.certificate.is_none());
+            assert!(e2_info.dealer_mask.is_empty());
+
+            for app in &mut apps {
+                assert!(
+                    app.verify(
+                        ((), final_e1.inner().context()),
+                        SingleAncestry(Some(final_e1.clone()))
+                    )
+                    .await
+                );
+            }
+            for (i, mb) in mailboxes.iter_mut().enumerate() {
+                let (ack, waiter) = Exact::handle();
+                assert!(mb.report(Update::Block(final_e1.clone(), ack)).accepted());
+                waiter.await.unwrap();
+                gates[i].wait(Epoch::new(2)).await.unwrap();
+            }
+            // Epoch 2 must carry forward the EXACT Epoch 1 shares for committee A!
+            for store in stores.iter().take(4) {
+                let s1 = store.active(Epoch::new(1)).unwrap();
+                let s2 = store.active(Epoch::new(2)).unwrap();
+                assert_eq!(s2.o_share, s1.o_share);
+            }
+
+            // --- EPOCH 2 -> EPOCH 3 (Success DISJOINT committee A -> B!) ---
+            let parent_e2 = MockBlock::new(
+                final_e1.digest(),
+                Height::new(7),
+                Epoch::new(2),
+                all_pks.get(0).unwrap().clone(),
+                None,
+            );
+            let parent_e2_dig = Digested::precomputed(parent_e2.clone(), parent_e2.digest());
+            let deadline2 = context.current() + Duration::from_secs(15);
+            let final_e2 = loop {
+                let proposed = apps[0]
+                    .propose(
+                        ((), parent_e2.context()),
+                        SingleAncestry(Some(parent_e2_dig.clone())),
+                        (),
+                    )
+                    .await
+                    .expect("epoch 2 final block proposal");
+                if proposed
+                    .inner()
+                    .payload()
+                    .as_ref()
+                    .is_some_and(|p| p.epoch_info().outcome == EpochOutcome::Success)
+                {
+                    break proposed;
+                }
+                assert!(
+                    context.current() < deadline2,
+                    "Epoch 2->3 disjoint reshare certificate timed out"
+                );
+                context.sleep(Duration::from_millis(25)).await;
+            };
+            let e3_info = final_e2.inner().payload().unwrap().into_epoch_info();
+            assert_eq!(e3_info.epoch, Epoch::new(3));
+            assert_eq!(e3_info.outcome, EpochOutcome::Success);
+            assert_eq!(
+                e3_info.participants, comm_b,
+                "Disjoint committee B must now be active!"
+            );
+            assert_eq!(e3_info.cpk_hash, cpk_hash(&genesis_cpk));
+            assert!(e3_info.certificate.is_some());
+
+            for app in &mut apps {
+                assert!(
+                    app.verify(
+                        ((), final_e2.inner().context()),
+                        SingleAncestry(Some(final_e2.clone()))
+                    )
+                    .await
+                );
+            }
+            for (i, mb) in mailboxes.iter_mut().enumerate() {
+                let (ack, waiter) = Exact::handle();
+                assert!(mb.report(Update::Block(final_e2.clone(), ack)).accepted());
+                waiter.await.unwrap();
+                gates[i].wait(Epoch::new(3)).await.unwrap();
+            }
+
+            // Committee A (0..4) and observer (8) must now be Verifiers for Epoch 3;
+            // Disjoint Committee B (4..8) must now be Signers with constant genesis_cpk!
+            for registrar in registrars.iter().take(4) {
+                assert!(matches!(
+                    registrar.registered.lock().get(&Epoch::new(3)),
+                    Some(SchemeInfo::Verifier { .. })
+                ));
+            }
+            assert!(matches!(
+                registrars[8].registered.lock().get(&Epoch::new(3)),
+                Some(SchemeInfo::Verifier { .. })
+            ));
+            for (i, registrar) in registrars.iter().enumerate().take(8).skip(4) {
+                match registrar.registered.lock().get(&Epoch::new(3)) {
+                    Some(SchemeInfo::Signer { key_share, .. }) => {
+                        assert_eq!(key_share.cpk, genesis_cpk)
+                    }
+                    other => panic!("expected Signer for disjoint member {i}, got {other:?}"),
+                }
+            }
+
+            // --- CRASH RESTART RECOVERY ---
+            // Shut down node 4 and restart it from durable metadata + SecretStore (passing stale Epoch 0 initial_info).
+            drop(mailboxes);
+            drop(apps);
+            for h in handles {
+                h.abort();
+                let _ = h.await;
+            }
+            let (oracle_r, mut chans_r) = setup_network(&mut context, &all_pks, &[1], &[]).await;
+            let (tx4, rx4) = chans_r.remove(0).remove(4);
+            let reg4_restarted = RecordingRegistrar::default();
+            let (fence4_r, mut gate4_r) = Fence::new();
+            let (actor4_r, _mb4_r) = ReshareActor::<_, MockBlock, _, N3f1, _, _, _, _>::new(
+                context.child("reshare_actor_restarted"),
+                ReshareConfig {
+                    signer: all_signers[4].clone(),
+                    cpk: genesis_cpk.clone(),
+                    namespace: ns,
+                    initial_info: genesis_info,
+                    participants_provider: provider,
+                    secret_store: stores[4].clone(),
+                    registrar: reg4_restarted.clone(),
+                    fence: fence4_r,
+                    blocker: oracle_r.control(all_pks.get(4).unwrap().clone()),
+                    blocks_per_epoch,
+                    max_participants: NZU32!(16),
+                    mac_key_size: MacKeySize::Bits64,
+                    mailbox_size: NZUsize!(8),
+                    partition_prefix: "node_4".to_string(),
+                },
+            );
+            let h4_r = actor4_r.start((tx4, rx4));
+            // Must recover directly into Epoch 3 with Signer share intact!
+            gate4_r.wait(Epoch::new(3)).await.unwrap();
+            assert!(matches!(
+                reg4_restarted.registered.lock().get(&Epoch::new(3)),
+                Some(SchemeInfo::Signer { key_share, .. }) if key_share.cpk == genesis_cpk
+            ));
+            h4_r.abort();
+            let _ = h4_r.await;
+        });
+    }
+
+    #[test]
+    fn state_sync_plan_persists_floor_and_checkpoints_across_restart() {
+        use crate::dkg::vinaigrette::state_sync::{
+            Checkpoint, Config as PlanConfig, Plan as StateSyncPlan, StateSync,
+        };
+        use commonware_consensus::{
+            marshal::standard::Standard,
+            simplex::types::{Finalization, Proposal},
+        };
+
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (_, players) = make_signers(4, 3000);
+            let leader = players.get(0).unwrap().clone();
+            let mut rng = TestRng::new(3001);
+            let shares = deal_distributed_committee::<UovIp, N3f1, _>(&mut rng, 4, MacKeySize::Bits64).unwrap();
+            let cpk = shares[0].cpk.clone();
+            let info_e1 = EpochInfo {
+                outcome: EpochOutcome::Success,
+                epoch: Epoch::new(1),
+                cpk_hash: cpk_hash(&cpk),
+                participants: players.clone(),
+                players: players.clone(),
+                next_players: players.clone(),
+                dealer_mask: vec![0x0f],
+                certificate: None,
+                directory: Unit,
+            };
+            let boundary_block = MockBlock::new(
+                Sha256::hash(&[b"prev"]),
+                Height::new(2),
+                Epoch::zero(),
+                leader,
+                Some(Payload::EpochInfo(info_e1.clone())),
+            );
+            let commitment = boundary_block.digest();
+            let proposal = Proposal::new(Round::new(Epoch::new(1), View::new(1)), View::zero(), commitment);
+            // Create a valid dummy certificate via single-party UOV signature over proposal.
+            let cert = commonware_cryptography::vinaigrette::certificate::Certificate::<UovIp>::from_bytes(
+                vec![0xaa; UovIp::SIG_BYTES],
+            )
+            .unwrap();
+            let floor: Finalization<Scheme<PublicKey, UovIp>, Sha256Digest> = Finalization {
+                proposal,
+                certificate: cert,
+            };
+            let material = StateSync {
+                info: info_e1.clone(),
+                floor: floor.clone(),
+            };
+
+            type TestPlan = StateSyncPlan<Scheme<PublicKey, UovIp>, Standard<MockBlock>>;
+            let cfg = PlanConfig {
+                partition_prefix: "ss_test".to_string(),
+                max_participants: NZU32!(16),
+                block_codec_config: NZU32!(16),
+            };
+            let plan = TestPlan::init(context.child("plan1"), cfg.clone(), Some(material.clone())).await;
+            let cp = Checkpoint::<Scheme<PublicKey, UovIp>, Standard<MockBlock>>::new(
+                Digested::precomputed(boundary_block, commitment),
+                Some(floor),
+            );
+            plan.record_checkpoint(context.child("cp_rec"), Epoch::new(1), cp, Epoch::zero()).await;
+            plan.record_floor_height(context.child("fh"), Height::new(3)).await;
+
+            // Reopen from disk without passing fresh material: both state_sync and checkpoint must survive.
+            let reopened = TestPlan::init(context.child("plan2"), cfg, None).await;
+            let (loaded_mat, loaded_h) = reopened.state_sync().await.expect("state_sync persisted");
+            assert_eq!(loaded_mat, material);
+            assert_eq!(loaded_h, Some(Height::new(3)));
+            let loaded_cp = reopened.checkpoint(Epoch::new(1)).await.expect("checkpoint persisted");
+            assert_eq!(loaded_cp.info(), info_e1);
+
+            // resolve keeps material while recovered_epoch <= 1 and clears once recovered_epoch > 1.
+            assert!(reopened.resolve(context.child("res1"), Some(Epoch::new(1))).await.is_some());
+            assert!(reopened.resolve(context.child("res2"), Some(Epoch::new(2))).await.is_none());
+            assert!(reopened.state_sync().await.is_none());
+        });
+    }
 }
