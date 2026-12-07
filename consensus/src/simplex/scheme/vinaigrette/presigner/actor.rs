@@ -243,7 +243,8 @@ impl DispatcherState {
                     self.nullify_retries.remove(&v);
                     return;
                 }
-                let slot = SimplexSlot::new(Round::new(self.epoch, View::new(v)), VoteKind::Nullify);
+                let slot =
+                    SimplexSlot::new(Round::new(self.epoch, View::new(v)), VoteKind::Nullify);
                 if scheme.has_presignature(&slot) {
                     self.nullify_retries.remove(&v);
                     return;

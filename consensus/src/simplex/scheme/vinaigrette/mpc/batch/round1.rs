@@ -967,7 +967,9 @@ where
     } else if !round_disputed_dealers.is_empty()
         && round_disputed_dealers.len() <= layout.degree
         && !round_disputed_dealers.contains(&key_share.index)
-        && active_ids.len().saturating_sub(round_disputed_dealers.len())
+        && active_ids
+            .len()
+            .saturating_sub(round_disputed_dealers.len())
             >= key_share.signing_threshold
     {
         for &d in &round_disputed_dealers {

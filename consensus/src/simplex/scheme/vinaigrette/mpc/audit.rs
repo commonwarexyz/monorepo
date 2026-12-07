@@ -7,7 +7,10 @@ use super::{
 
 /// Computes the domain-separated commitment for an audit-seed share.
 pub fn audit_seed_commit(peer_id: usize, seed: &[u8; 16]) -> [u8; 32] {
-    hash32(AUDIT_COMMIT_DOMAIN, &[&(peer_id as u32).to_le_bytes(), seed])
+    hash32(
+        AUDIT_COMMIT_DOMAIN,
+        &[&(peer_id as u32).to_le_bytes(), seed],
+    )
 }
 
 /// Reveals previously committed 16-byte audit-seed shares AFTER all audited payloads and King

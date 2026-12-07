@@ -16,7 +16,6 @@ use super::{
     },
     round1::{BatchLayout, ConflictGraph, Round1Output, attribute_round1_dealers},
 };
-use std::collections::BTreeSet;
 use commonware_cryptography::{
     PublicKey,
     vinaigrette::{
@@ -28,6 +27,7 @@ use commonware_cryptography::{
 };
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_runtime::Clock;
+use std::collections::BTreeSet;
 
 /// Output of Steps 1-3 + active audit. Secret matrices are automatically zeroized on drop.
 pub(crate) struct Steps123Output {

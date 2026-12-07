@@ -259,18 +259,7 @@ impl<C, S: CertificateScheme> Certification<C, S> {
                 let assembled = scheme
                     .assemble(non_empty![@prior.chain(result.verified)], &strategy)
                     .expect("verified quorum must assemble");
-                if !fallback
-                    || scheme.verify_certificate::<_, D>(
-                        &mut rng,
-                        subject(&context),
-                        &assembled,
-                        &strategy,
-                    )
-                {
-                    Some(wrap(context, assembled))
-                } else {
-                    None
-                }
+                Some(wrap(context, assembled))
             } else {
                 verified.extend(
                     result

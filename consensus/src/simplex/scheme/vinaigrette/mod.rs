@@ -6,8 +6,8 @@
 //! [`Scheme`](commonware_cryptography::certificate::Scheme):
 //!
 //! - **Constant-size post-quantum certificates**: Recovered `Notarization`, `Nullification`,
-//!   and `Finalization` certificates are standard Classic UOV signatures (`200 B` for UOV-III,
-//!   `128 B` for UOV-Ip), independent of committee size.
+//!   and `Finalization` certificates are standard Classic UOV signatures (`209 B` for UOV-III,
+//!   `135 B` for UOV-Ip), independent of committee size.
 //! - **Arbitrary `2f + 1` online quorums**: Offline preprocessing yields `(t, n)` Shamir
 //!   presignatures over `GF(256)` keyed by [`SimplexSlot`] (`(Round, VoteKind)`), so any
 //!   `2f + 1` online validators form certificates even when up to `f` validators are offline.
@@ -623,7 +623,7 @@ mod tests {
 
     #[test_traced]
     fn simplex_vinaigrette_uov_ip_all_online() {
-        // NIST Level 1 UOV-Ip (128 B constant-size certificates) with compact 8 B MAC tags.
+        // NIST Round 3 Level 1 UOV-Ip (135 B constant-size certificates) with compact 8 B MAC tags.
         run_simplex_end_to_end::<UovIp>(5, 10, 0, None, MacTagConfig::Compact64);
     }
 
@@ -642,7 +642,7 @@ mod tests {
 
     #[test_traced]
     fn simplex_vinaigrette_uov_iii_default_all_online() {
-        // NIST Level 3 UOV-III (default secure parameter set, 200 B constant-size certificates).
+        // NIST Round 3 Level 3 UOV-III (default secure parameter set, 209 B constant-size certificates).
         run_simplex_end_to_end::<UovIII>(4, 6, 0, None, MacTagConfig::Compact64);
     }
 
