@@ -2401,6 +2401,7 @@ dependencies = [
  "cfg-if",
  "clap",
  "commonware-allocator",
+ "commonware-bench",
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
