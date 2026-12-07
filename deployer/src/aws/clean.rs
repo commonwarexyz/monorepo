@@ -15,6 +15,7 @@ pub async fn clean() -> Result<(), Error> {
         return Ok(());
     };
 
+    // Open the bucket in the monitoring region (where it is located)
     let bucket = Bucket::open(name).await;
     info!(%bucket, "cleaning S3 bucket");
 

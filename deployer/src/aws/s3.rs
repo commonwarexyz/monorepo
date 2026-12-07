@@ -314,6 +314,7 @@ impl Bucket {
 
     /// Ensures the S3 bucket exists, creating it in the client's region if necessary
     async fn ensure(&self) -> Result<(), Error> {
+        // The bucket belongs in the region the client signs its requests for
         let region = client_region(&self.client);
 
         // Check if bucket exists by trying to get its location
