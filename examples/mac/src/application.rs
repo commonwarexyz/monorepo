@@ -612,7 +612,7 @@ fn transpose_columns_with<S: Strategy>(
     }
     let total_col_bytes = Tags::packed_len(tag_bits, submissions.len());
     let col_indices: Vec<usize> = (0..n_participants).collect();
-    strategy.map_collect_vec(&col_indices, |&idx| {
+    strategy.map_collect_vec_with_multiplier(&col_indices, total_col_bytes, |&idx| {
         let mut out = Vec::with_capacity(total_col_bytes);
         for tile in &tiles {
             out.extend_from_slice(tile[idx].as_bytes());
@@ -686,9 +686,10 @@ fn encode_columns_with<S: Strategy>(
     col_tags: Vec<Tags>,
     strategy: &S,
 ) -> EncodedColumns {
+    let per_col_bytes = col_tags.first().map_or(0, |t| t.as_bytes().len());
     let indexed_tags: Vec<(usize, Tags)> = col_tags.into_iter().enumerate().collect();
     let encoded_cols: Vec<(ValidatorKey, IoBuf)> =
-        strategy.map_collect_vec(indexed_tags, |(idx, tags)| {
+        strategy.map_collect_vec_with_multiplier(indexed_tags, per_col_bytes, |(idx, tags)| {
             let col = Column {
                 round,
                 block: digest,
@@ -1483,26 +1484,31 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             let encoded = if prefix_col_tags.is_empty() {
                 encode_columns_with(&participants, round, digest, added_cols, &strategy)
             } else {
+                let combined_col_bytes = Tags::packed_len(tag_bits, prefix_len + added.len());
                 let pairs: Vec<(usize, (Tags, Tags))> = prefix_col_tags
                     .into_iter()
                     .zip(added_cols)
                     .enumerate()
                     .collect();
-                let encoded_cols: Vec<(ValidatorKey, IoBuf)> =
-                    strategy.map_collect_vec(pairs, |(idx, (mut base, extra))| {
-                        let tags = if base.is_empty() {
-                            extra
-                        } else {
-                            base.extend_from_tags(&extra);
-                            base
-                        };
-                        let col = Column {
-                            round,
-                            block: digest,
-                            tags,
-                        };
-                        (participants[idx].clone(), IoBuf::from(col.encode()))
-                    });
+                let encoded_cols: Vec<(ValidatorKey, IoBuf)> = strategy
+                    .map_collect_vec_with_multiplier(
+                        pairs,
+                        combined_col_bytes,
+                        |(idx, (mut base, extra))| {
+                            let tags = if base.is_empty() {
+                                extra
+                            } else {
+                                base.extend_from_tags(&extra);
+                                base
+                            };
+                            let col = Column {
+                                round,
+                                block: digest,
+                                tags,
+                            };
+                            (participants[idx].clone(), IoBuf::from(col.encode()))
+                        },
+                    );
                 Arc::new(encoded_cols)
             };
             (digested, encoded)
@@ -5389,5 +5395,258 @@ mod tests {
             rec_cache.get(&blk.digest()).unwrap().as_slice(),
             &[tx.digest()]
         );
+    }
+
+    #[test]
+    fn per_column_passes_supply_byte_work_multipliers() {
+        #[derive(Clone, Debug, Default)]
+        struct RecordingStrategy {
+            calls: Arc<Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl Strategy for RecordingStrategy {
+            fn spawn<F, T>(
+                &self,
+                _len: usize,
+                f: F,
+            ) -> impl core::future::Future<Output = T> + Send + 'static + use<F, T>
+            where
+                F: FnOnce(Self) -> T + Send + 'static,
+                T: Send + 'static,
+            {
+                let res = f(self.clone());
+                async move { res }
+            }
+
+            fn run<R, SEQ, PAR>(&self, len: usize, serial: SEQ, parallel: PAR) -> R
+            where
+                R: Send,
+                SEQ: FnOnce() -> R + Send,
+                PAR: FnOnce() -> R + Send,
+            {
+                Sequential.run(len, serial, parallel)
+            }
+
+            fn try_run<R, E, SEQ, PAR>(
+                &self,
+                len: usize,
+                serial: SEQ,
+                parallel: PAR,
+            ) -> Result<R, E>
+            where
+                R: Send,
+                E: Send,
+                SEQ: FnOnce() -> Result<R, E> + Send,
+                PAR: FnOnce() -> Result<R, E> + Send,
+            {
+                Sequential.try_run(len, serial, parallel)
+            }
+
+            fn fold_init<I, INIT, T, R, ID, F, RD>(
+                &self,
+                iter: I,
+                init: INIT,
+                identity: ID,
+                fold_op: F,
+                reduce_op: RD,
+            ) -> R
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                INIT: Fn() -> T + Send + Sync,
+                T: Send,
+                R: Send,
+                ID: Fn() -> R + Send + Sync,
+                F: Fn(R, &mut T, I::Item) -> R + Send + Sync,
+                RD: Fn(R, R) -> R + Send + Sync,
+            {
+                Sequential.fold_init(iter, init, identity, fold_op, reduce_op)
+            }
+
+            fn try_fold<I, R, E, ID, F, RD>(
+                &self,
+                iter: I,
+                identity: ID,
+                fold_op: F,
+                reduce_op: RD,
+            ) -> Result<R, E>
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                R: Send,
+                E: Send,
+                ID: Fn() -> R + Send + Sync,
+                F: Fn(R, I::Item) -> Result<R, E> + Send + Sync,
+                RD: Fn(R, R) -> R + Send + Sync,
+            {
+                Sequential.try_fold(iter, identity, fold_op, reduce_op)
+            }
+
+            fn map_init_collect_vec_with_multiplier<I, INIT, T, F, R>(
+                &self,
+                iter: I,
+                multiplier: usize,
+                init: INIT,
+                map_op: F,
+            ) -> Vec<R>
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                INIT: Fn() -> T + Send + Sync,
+                T: Send,
+                F: Fn(&mut T, I::Item) -> R + Send + Sync,
+                R: Send,
+            {
+                let items: Vec<I::Item> = iter.into_iter().collect();
+                self.calls.lock().push((items.len(), multiplier));
+                Sequential.map_init_collect_vec(items, init, map_op)
+            }
+
+            fn join<A, B, RA, RB>(&self, a: A, b: B) -> (RA, RB)
+            where
+                A: FnOnce() -> RA + Send,
+                B: FnOnce() -> RB + Send,
+                RA: Send,
+                RB: Send,
+            {
+                Sequential.join(a, b)
+            }
+
+            fn sort_by<T, C>(&self, items: &mut [T], compare: C)
+            where
+                T: Send,
+                C: Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,
+            {
+                Sequential.sort_by(items, compare)
+            }
+
+            fn sort_unstable_by<T, C>(&self, items: &mut [T], compare: C)
+            where
+                T: Send,
+                C: Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,
+            {
+                Sequential.sort_unstable_by(items, compare)
+            }
+        }
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_MULT_TEST", 6);
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let me = fix.participants[0].clone();
+        let strategy = RecordingStrategy::default();
+        let make_sub = |sender_byte: u8, nonce: u64| -> Submission {
+            let mut tags = Tags::new(25);
+            for v in 0..6u8 {
+                let key = crate::tag::TagKey::new([sender_byte.wrapping_add(v); 32]);
+                let tag = key.tag(
+                    Binding::None,
+                    Epoch::zero(),
+                    Participant::new(0),
+                    &Sha256Digest::from([nonce as u8; 32]),
+                    25,
+                );
+                tags.push(&tag);
+            }
+            Submission {
+                transaction: Transaction {
+                    account: Account::from_bytes([sender_byte; 32]),
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to: Account::from_bytes([99u8; 32]),
+                    amount: 1 + nonce,
+                },
+                tags,
+            }
+        };
+
+        // 1. transpose_columns_with gather pass (needs > 1 tile to run the gather pass).
+        let gather_len = TRANSPOSE_TILE_ROWS + 16;
+        let subs: Vec<(Sha256Digest, Arc<Submission>)> = (0..gather_len as u64)
+            .map(|i| {
+                let s = make_sub(1, i);
+                (s.transaction.digest(), Arc::new(s))
+            })
+            .collect();
+        let cols = transpose_columns_with(25, 6, &subs, &strategy);
+        let expected_gather = Tags::packed_len(25, gather_len);
+        assert_eq!(*strategy.calls.lock(), vec![(6, expected_gather)]);
+        strategy.calls.lock().clear();
+
+        // 2. encode_columns_with.
+        let _ = encode_columns_with(
+            &participants,
+            Round::new(Epoch::zero(), View::new(1)),
+            Sha256Digest::from([1u8; 32]),
+            cols,
+            &strategy,
+        );
+        assert_eq!(*strategy.calls.lock(), vec![(6, expected_gather)]);
+        strategy.calls.lock().clear();
+
+        // 3. Top-up Full pairs map in Application::propose.
+        deterministic::Runner::seeded(143).start(move |context| async move {
+            let genesis = Digested::compute(Block::genesis(test_coding_cfg()), &Sequential).await;
+            let parent = Digested::compute(
+                Block::new(
+                    SimplexContext {
+                        round: Round::new(Epoch::zero(), View::new(1)),
+                        leader: fix.participants[1].clone(),
+                        parent: (View::zero(), test_commitment(genesis.digest())),
+                    },
+                    Height::new(1),
+                    None,
+                    Vec::new(),
+                ),
+                &Sequential,
+            )
+            .await;
+            let parent_commit = test_commitment(parent.digest());
+            let parent_r = sign_empty_notarization(&fix, 1, 0, parent_commit);
+            let notarizations = NotarizationCache::new();
+            notarizations.insert(parent_r);
+            let pool = SharedPool::new(16, 64);
+            for i in 0..3u64 {
+                pool.insert(make_sub(10, i));
+            }
+            let mut app = Application::new(Config {
+                me: me.clone(),
+                participants,
+                scheme: fix.schemes[0].clone(),
+                engine_epoch: Epoch::zero(),
+                key_epocher: FixedEpocher::new(NZU64!(100)),
+                max_transactions: 16,
+                tag_bits: 25,
+                pool: pool.clone(),
+                checker: GateChecker::new(),
+                notarizations,
+                built: BuiltColumns::new(),
+                leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
+            })
+            .with_strategy(strategy.clone());
+
+            let ctx2 = SimplexContext {
+                round: Round::new(Epoch::zero(), View::new(2)),
+                leader: me,
+                parent: (View::new(1), parent_commit),
+            };
+            let _ = app
+                .prepare(
+                    (context.child("prep_mult"), ctx2.clone()),
+                    from_iter([parent.clone()]),
+                    (),
+                )
+                .await;
+            strategy.calls.lock().clear();
+
+            for i in 0..2u64 {
+                pool.insert(make_sub(20, i));
+            }
+            let _ = app
+                .propose((context.child("prop_mult"), ctx2), from_iter([parent]), ())
+                .await
+                .unwrap();
+            let calls = strategy.calls.lock().clone();
+            // The 2 added txs fit in one transpose tile, so only the combined 5-tx Full pairs map
+            // invokes map_collect_vec_with_multiplier.
+            assert_eq!(calls, vec![(6, Tags::packed_len(25, 5))]);
+        });
     }
 }
