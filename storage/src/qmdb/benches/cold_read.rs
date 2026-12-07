@@ -296,7 +296,7 @@ fn disk_delta(label: &str, before: DiskStats, after: DiskStats, elapsed_ms: f64)
 }
 
 fn config<E: Strategizer>(ctx: &E, args: &Args) -> AnyConfig<EightCap, Rayon> {
-    let page_size = args.logical.unwrap_or(paged::page_size(args.page));
+    let page_size = args.logical.unwrap_or_else(|| paged::page_size(args.page));
     let page_cache = CacheRef::new(page_size, NZUsize!(args.cache));
     AnyConfig {
         merkle: authenticated::Config {

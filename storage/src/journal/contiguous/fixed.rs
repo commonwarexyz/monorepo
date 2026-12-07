@@ -3769,7 +3769,7 @@ mod tests {
                     items.len(),
                     ITEMS_PER_BLOB.get() as usize * 100 + ITEMS_PER_BLOB.get() as usize / 2
                 );
-                items.sort();
+                items.sort_unstable();
                 for (i, pos) in items.iter().enumerate() {
                     assert_eq!(i as u64, *pos);
                 }
@@ -4098,7 +4098,7 @@ mod tests {
                     ITEMS_PER_BLOB.get() as usize * 100 + ITEMS_PER_BLOB.get() as usize / 2
                         - START_POS as usize
                 );
-                items.sort();
+                items.sort_unstable();
                 for (i, pos) in items.iter().enumerate() {
                     assert_eq!(i as u64, *pos - START_POS);
                 }

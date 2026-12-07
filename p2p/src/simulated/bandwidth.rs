@@ -302,7 +302,7 @@ impl<'a, P: Clone + Ord> Planner<'a, P> {
 
             // Step 3: freeze every flow touching the resources that just saturated so they are not
             // considered in the next iteration.
-            saturated.sort();
+            saturated.sort_unstable();
             saturated.dedup();
             for res_idx in saturated {
                 self.freeze(res_idx);

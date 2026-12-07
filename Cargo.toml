@@ -99,6 +99,9 @@ undocumented_unsafe_blocks = "deny"
 multiple_inherent_impl = "deny"
 unused_async = "warn"
 large_futures = "warn"
+implicit_clone = "warn"
+or_fun_call = "warn"
+stable_sort_primitive = "warn"
 # This generates false positives for methods that are correct, and the contortions
 # to avoid triggering this method make the code worse.
 suspicious_op_assign_impl = "allow"

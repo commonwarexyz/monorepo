@@ -35,7 +35,7 @@ fn rust_min_stack() -> Option<usize> {
 pub(crate) fn system_thread_stack_size() -> usize {
     *SYSTEM_THREAD_STACK_SIZE.get_or_init(|| {
         rust_min_stack()
-            .or(system_thread_stack_size_impl())
+            .or_else(system_thread_stack_size_impl)
             .unwrap_or(RUST_DEFAULT_THREAD_STACK_SIZE)
     })
 }

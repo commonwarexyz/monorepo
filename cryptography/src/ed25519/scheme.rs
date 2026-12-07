@@ -19,7 +19,7 @@ use core::{
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::borrow::{Cow, ToOwned};
+use std::borrow::Cow;
 use zeroize::Zeroizing;
 
 const CURVE_NAME: &str = "ed25519";
@@ -45,7 +45,7 @@ impl crate::Signer for PrivateKey {
 
     fn public_key(&self) -> Self::PublicKey {
         self.key.expose(|key| Self::PublicKey {
-            key: key.verification_key().to_owned(),
+            key: key.verification_key(),
         })
     }
 }

@@ -216,9 +216,9 @@ impl crate::Storage for Storage {
             Some(name) => {
                 partitions
                     .get_mut(partition)
-                    .ok_or(crate::Error::PartitionMissing(partition.into()))?
+                    .ok_or_else(|| crate::Error::PartitionMissing(partition.into()))?
                     .remove(name)
-                    .ok_or(crate::Error::BlobMissing(partition.into(), hex(name)))?;
+                    .ok_or_else(|| crate::Error::BlobMissing(partition.into(), hex(name)))?;
                 generations
                     .current
                     .remove(&(partition.to_string(), name.to_vec()));
@@ -226,7 +226,7 @@ impl crate::Storage for Storage {
             None => {
                 partitions
                     .remove(partition)
-                    .ok_or(crate::Error::PartitionMissing(partition.into()))?;
+                    .ok_or_else(|| crate::Error::PartitionMissing(partition.into()))?;
                 generations.remove_partition(partition);
             }
         }
@@ -239,7 +239,7 @@ impl crate::Storage for Storage {
         let partitions = self.partitions.lock();
         let partition = partitions
             .get(partition)
-            .ok_or(crate::Error::PartitionMissing(partition.into()))?;
+            .ok_or_else(|| crate::Error::PartitionMissing(partition.into()))?;
         let mut results = Vec::with_capacity(partition.len());
         for name in partition.keys() {
             results.push(name.clone());
@@ -311,13 +311,10 @@ impl Blob {
         let mut partitions = self.partitions.lock();
         let partition = partitions
             .get_mut(&self.partition)
-            .ok_or(crate::Error::PartitionMissing(self.partition.clone()))?;
+            .ok_or_else(|| crate::Error::PartitionMissing(self.partition.clone()))?;
         let content = partition
             .get_mut(&self.name)
-            .ok_or(crate::Error::BlobMissing(
-                self.partition.clone(),
-                hex(&self.name),
-            ))?;
+            .ok_or_else(|| crate::Error::BlobMissing(self.partition.clone(), hex(&self.name)))?;
         *content = new_content;
         Ok(())
     }

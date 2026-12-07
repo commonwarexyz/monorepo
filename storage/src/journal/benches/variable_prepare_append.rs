@@ -51,7 +51,7 @@ fn bench_size<const SIZE: usize>(c: &mut Criterion) {
                     continue;
                 }
 
-                let level = compression.map_or("none".into(), |level| level.to_string());
+                let level = compression.map_or_else(|| "none".into(), |level| level.to_string());
                 c.bench_function(
                     &format!(
                         "{}/items={items} size={SIZE} compression={level} random={random}",

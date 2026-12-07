@@ -728,7 +728,7 @@ fn print_simulation_results(result: &Simulation, task_content: &str) {
     // Emit results
     let dsl_lines: Vec<String> = task_content.lines().map(|s| s.to_string()).collect();
     let mut wait_lines: Vec<usize> = result.steps.all.keys().cloned().collect();
-    wait_lines.sort();
+    wait_lines.sort_unstable();
     let mut wait_idx = 0;
     for (i, line) in dsl_lines.iter().enumerate() {
         println!("{}", line.yellow());
@@ -784,7 +784,7 @@ fn print_aggregated_results(results: &[Simulation], task_content: &str) {
     let (observations, proposer_observations) = aggregate_simulation_results(results);
     let dsl_lines: Vec<String> = task_content.lines().map(|s| s.to_string()).collect();
     let mut wait_lines: Vec<usize> = observations.keys().cloned().collect();
-    wait_lines.sort();
+    wait_lines.sort_unstable();
     let mut wait_idx = 0;
     for (i, line) in dsl_lines.iter().enumerate() {
         println!("{}", line.green());

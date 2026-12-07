@@ -889,18 +889,18 @@ mod tests {
         index.insert(b"\0\0", 2);
 
         let mut values = index.get(b"").copied().collect::<Vec<_>>();
-        values.sort();
+        values.sort_unstable();
         assert_eq!(values, vec![0, 1, 2]);
         let mut values = index.get(b"\0").copied().collect::<Vec<_>>();
-        values.sort();
+        values.sort_unstable();
         assert_eq!(values, vec![0, 1, 2]);
         let mut values = index.get(b"\0\0").copied().collect::<Vec<_>>();
-        values.sort();
+        values.sort_unstable();
         assert_eq!(values, vec![0, 1, 2]);
 
         index.retain(b"", |v| *v != 1);
         let mut values = index.get(b"").copied().collect::<Vec<_>>();
-        values.sort();
+        values.sort_unstable();
         assert_eq!(values, vec![0, 2]);
     }
 
@@ -1955,7 +1955,7 @@ mod tests {
         cursor.insert(999);
         drop(cursor);
         let mut values = index.get(b"key").copied().collect::<Vec<_>>();
-        values.sort();
+        values.sort_unstable();
         assert_eq!(values, vec![123, 456, 789, 999]);
     }
 

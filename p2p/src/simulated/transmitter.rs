@@ -1383,7 +1383,7 @@ mod tests {
             2,
             "flows failed to complete under repeated rebalances"
         );
-        delivered.sort();
+        delivered.sort_unstable();
         assert_eq!(delivered, vec![1, 10_000]);
         assert!(state.next().is_none());
     }
