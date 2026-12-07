@@ -21,7 +21,7 @@ use commonware_utils::futures::try_join_all;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fmt::Write as _,
+    fmt::{self, Write as _},
     io::Read,
     path::Path,
     time::Duration,
@@ -281,10 +281,17 @@ pub async fn create_client(region: Region) -> S3Client {
 /// The S3 bucket that caches the deployer's artifacts
 ///
 /// Every deployment launched from this machine shares the bucket named by [get_bucket_name].
+/// A bucket displays as its name.
 #[derive(Clone)]
 pub struct Bucket {
     client: S3Client,
     name: String,
+}
+
+impl fmt::Display for Bucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
 }
 
 impl Bucket {
@@ -293,17 +300,12 @@ impl Bucket {
         Self { client, name }
     }
 
-    /// Returns the bucket's name.
-    pub const fn name(&self) -> &str {
-        self.name.as_str()
-    }
-
     /// Ensures the S3 bucket exists, creating it if necessary
     pub async fn ensure(&self, region: &str) -> Result<(), Error> {
         // Check if bucket exists by trying to get its location
         match self.client.head_bucket().bucket(&self.name).send().await {
             Ok(_) => {
-                info!(bucket = self.name.as_str(), "bucket already exists");
+                info!(bucket = %self, "bucket already exists");
                 return Ok(());
             }
             Err(e) => {
@@ -317,7 +319,7 @@ impl Bucket {
                 let service_err = e.into_service_error();
                 if service_err.is_not_found() {
                     // 404: bucket doesn't exist, we need to create it
-                    debug!(bucket = self.name.as_str(), "bucket not found, will create");
+                    debug!(bucket = %self, "bucket not found, will create");
                 } else if status == Some(403) {
                     // 403 Forbidden (even when x-amz-bucket-region is present): access denied
                     return Err(Error::S3BucketForbidden {
@@ -328,7 +330,7 @@ impl Bucket {
                     // Non-403 redirect (e.g. 301) naming another region: bucket exists in a
                     // different region, so proceed with cross-region access
                     info!(
-                        bucket = self.name.as_str(),
+                        bucket = %self,
                         bucket_region = bucket_region.as_str(),
                         client_region = region,
                         "bucket exists in different region, using cross-region access"
@@ -357,7 +359,7 @@ impl Bucket {
         match request.send().await {
             Ok(_) => {
                 info!(
-                    bucket = self.name.as_str(),
+                    bucket = %self,
                     region = region,
                     "created bucket"
                 );
@@ -378,7 +380,7 @@ impl Bucket {
                 match &s3_err {
                     aws_sdk_s3::Error::BucketAlreadyExists(_)
                     | aws_sdk_s3::Error::BucketAlreadyOwnedByYou(_) => {
-                        info!(bucket = self.name.as_str(), "bucket already exists");
+                        info!(bucket = %self, "bucket already exists");
                     }
                     _ => {
                         return Err(Error::AwsS3 {
@@ -443,7 +445,7 @@ impl Bucket {
                 .await
             {
                 Ok(_) => {
-                    debug!(bucket = self.name.as_str(), key = key, "uploaded to S3");
+                    debug!(bucket = %self, key = key, "uploaded to S3");
                     return Ok(());
                 }
                 Err(e) => e,
@@ -460,7 +462,7 @@ impl Bucket {
             attempt = attempt.saturating_add(1);
             let backoff = Duration::from_millis(500 * (1 << attempt.min(10)));
             warn!(
-                bucket = self.name.as_str(),
+                bucket = %self,
                 key = key,
                 attempt,
                 ?backoff,
@@ -545,7 +547,7 @@ impl Bucket {
         }
 
         info!(
-            bucket = self.name.as_str(),
+            bucket = %self,
             prefix = prefix,
             count = deleted_count,
             "deleted objects from S3"
@@ -569,7 +571,7 @@ impl Bucket {
                 operation: super::S3Operation::DeleteBucket,
                 source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
             })?;
-        info!(bucket = self.name.as_str(), "deleted bucket");
+        info!(bucket = %self, "deleted bucket");
         Ok(())
     }
 }

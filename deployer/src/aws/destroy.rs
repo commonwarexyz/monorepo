@@ -68,12 +68,12 @@ pub async fn destroy(config: Option<&PathBuf>, tag: Option<&str>) -> Result<(), 
             s3::create_client(Region::new(MONITORING_REGION)).await,
             name,
         );
-        info!(bucket = bucket.name(), "cleaning up S3 deployment data");
+        info!(%bucket, "cleaning up S3 deployment data");
         let deployment_prefix = format!("{}/{}/", DEPLOYMENTS_PREFIX, &tag);
         match bucket.delete_prefix(&deployment_prefix).await {
             Ok(()) => {
                 info!(
-                    bucket = bucket.name(),
+                    %bucket,
                     prefix = deployment_prefix.as_str(),
                     "deleted S3 deployment data"
                 );
@@ -81,11 +81,11 @@ pub async fn destroy(config: Option<&PathBuf>, tag: Option<&str>) -> Result<(), 
             Err(e) => {
                 if is_no_such_bucket_error(&e) {
                     info!(
-                        bucket = bucket.name(),
+                        %bucket,
                         "bucket does not exist, skipping S3 cleanup"
                     );
                 } else {
-                    warn!(bucket = bucket.name(), %e, "failed to delete S3 deployment data, continuing with destroy");
+                    warn!(%bucket, %e, "failed to delete S3 deployment data, continuing with destroy");
                 }
             }
         }

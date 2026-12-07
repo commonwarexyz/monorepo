@@ -311,7 +311,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         s3::create_client(Region::new(MONITORING_REGION)).await,
         get_bucket_name(),
     );
-    info!(bucket = bucket.name(), "setting up S3 bucket");
+    info!(%bucket, "setting up S3 bucket");
     bucket.ensure(MONITORING_REGION).await?;
     let downloads = Downloads::new(bucket, access);
     downloads.check().await?;

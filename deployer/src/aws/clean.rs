@@ -21,17 +21,17 @@ pub async fn clean() -> Result<(), Error> {
         s3::create_client(Region::new(MONITORING_REGION)).await,
         name,
     );
-    info!(bucket = bucket.name(), "cleaning S3 bucket");
+    info!(%bucket, "cleaning S3 bucket");
 
     // Delete all objects and the bucket itself
     match bucket.delete().await {
         Ok(()) => {
-            info!(bucket = bucket.name(), "cleaned S3 bucket");
+            info!(%bucket, "cleaned S3 bucket");
         }
         Err(e) => {
             if is_no_such_bucket_error(&e) {
                 info!(
-                    bucket = bucket.name(),
+                    %bucket,
                     "bucket does not exist, nothing to clean"
                 );
             } else {
@@ -42,7 +42,7 @@ pub async fn clean() -> Result<(), Error> {
 
     // Delete the config file so a new bucket name is generated on next use
     delete_bucket_config();
-    info!(bucket = bucket.name(), "deleted bucket config");
+    info!(%bucket, "deleted bucket config");
 
     Ok(())
 }
