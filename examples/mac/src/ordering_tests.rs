@@ -3,8 +3,8 @@
 use crate::{
     CONSENSUS_NAMESPACE,
     application::{
-        Application, BuiltColumns, Config as AppConfig, LeaderReports, NotarizationCache,
-        TagChecker,
+        Application, BlockDigests, BuiltColumns, Config as AppConfig, LeaderReports,
+        NotarizationCache, TagChecker,
     },
     checker::{CheckEntry, Checker, Config as CheckerConfig, Mailbox as CheckerMailbox, Stopped},
     column::{ColumnSender, Columns, NetworkSender, ReceiverActor as ColumnReceiver},
@@ -907,6 +907,7 @@ async fn start_validator_with_fault(
     let notarizations = NotarizationCache::new();
     let built = BuiltColumns::new();
     let leader_reports = LeaderReports::new();
+    let block_digests = BlockDigests::new();
     let events = Arc::new(Mutex::new(NodeEvents::default()));
     let app = Application::new(AppConfig {
         me: me.clone(),
@@ -921,6 +922,7 @@ async fn start_validator_with_fault(
         notarizations: notarizations.clone(),
         built: built.clone(),
         leader_reports: leader_reports.clone(),
+        block_digests: block_digests.clone(),
     });
     let marshaled = Marshaled::new(
         vctx.child("marshaled"),
@@ -950,6 +952,7 @@ async fn start_validator_with_fault(
             columns: columns.clone(),
             checker: tag_checker,
             leader_reports,
+            block_digests,
         },
     );
     let gated = ObservedGated {

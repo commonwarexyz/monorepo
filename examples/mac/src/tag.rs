@@ -418,6 +418,33 @@ impl Tags {
         packed_bytes(bits, len)
     }
 
+    /// Wraps pre-packed column bytes whose trailing slack bits are already zeroed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bits` is outside `1..=256`, `data.len()` does not match `packed_len(bits, len)`,
+    /// or any trailing padding bit is non-zero.
+    pub(crate) fn from_packed_bytes(bits: u32, len: usize, data: Vec<u8>) -> Self {
+        assert!(
+            (1..=MAX_TAG_BITS).contains(&bits),
+            "tag length must be in 1..={MAX_TAG_BITS}"
+        );
+        assert_eq!(
+            data.len(),
+            packed_bytes(bits, len),
+            "packed tag byte length mismatch"
+        );
+        let rem = (len * bits as usize) % 8;
+        assert!(
+            rem == 0
+                || data
+                    .last()
+                    .is_none_or(|&b| b & ((1u8 << (8 - rem)) - 1) == 0),
+            "packed tag bytes must have zeroed trailing padding bits"
+        );
+        Self { bits, len, data }
+    }
+
     /// Builds a column of `count` tags by extracting `col_idx` from a contiguous `flat` matrix
     /// of `count` rows, each `row_bytes` bytes wide.
     ///
@@ -974,5 +1001,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn from_packed_bytes_enforces_invariants() {
+        // Valid inputs across aligned and unaligned bit widths round-trip identically.
+        for (bits, count) in [(1u32, 0usize), (1, 5), (13, 7), (25, 11), (64, 4)] {
+            let mut tags = Tags::new(bits);
+            for i in 0..count {
+                let raw = [(i as u8).wrapping_mul(37).wrapping_add(1); TAG_BYTES];
+                tags.push(&Tag::truncate(raw, bits));
+            }
+            let wrapped = Tags::from_packed_bytes(bits, count, tags.as_bytes().to_vec());
+            assert_eq!(wrapped, tags);
+        }
+
+        // Wrong byte length panics.
+        assert!(
+            std::panic::catch_unwind(|| {
+                Tags::from_packed_bytes(25, 2, vec![0u8; 6]);
+            })
+            .is_err()
+        );
+
+        // Non-zero trailing padding bits panic (25 * 1 = 25 bits -> 4 bytes, low 7 bits must be 0).
+        assert!(
+            std::panic::catch_unwind(|| {
+                Tags::from_packed_bytes(25, 1, vec![0u8, 0, 0, 0x01]);
+            })
+            .is_err()
+        );
+
+        // Out-of-range bit width panics.
+        assert!(
+            std::panic::catch_unwind(|| {
+                Tags::from_packed_bytes(0, 0, Vec::new());
+            })
+            .is_err()
+        );
     }
 }

@@ -53,7 +53,7 @@
 //!
 //! ```text
 //! Leader prepare (after own vote for parent, or on parent notarization):
-//!   pool.select_excluding_snapshot -> Checker + body parts + column transpose -> PreparedPrefix
+//!   pool.select_excluding_slices_snapshot -> Checker + body + column transpose -> PreparedPrefix
 //!   -> Handoff::Wait (block ready at max(certification, vote + build))
 //!
 //! Leader propose (once prepare answered Wait and parent is certified):
@@ -107,7 +107,9 @@
 //! sender, 256 report rounds, notarizations at or above the last finalized view, durable
 //! rejections for at most 3 key epochs `[T - 1, T + 1]`, 16 commitment records and 16 buffered
 //! shards per peer in `shards::Engine`, 8 blocks of pre-encoded columns in
-//! [`application::BuiltColumns`], and one speculatively prepared prefix in
+//! [`application::BuiltColumns`], 16 blocks of transaction digests in
+//! [`application::BlockDigests`] (up to 2 MiB per block at the cap, 32 MiB total), and one
+//! speculatively prepared prefix in
 //! [`application::Application`] (at most one block's transactions, incremental encoded body,
 //! packed columns, and the parent's plus up to ten ancestors' excluded digest sets). Pool caps
 //! and session connection and rate limits bound active

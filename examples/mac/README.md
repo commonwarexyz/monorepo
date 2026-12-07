@@ -52,7 +52,7 @@ digest, and coding config) plus the validator's MAC `Report`.
 
 ```text
 Leader prepare (after own vote for parent, or on parent notarization):
-  pool.select_excluding_snapshot -> Checker + body parts + column transpose -> PreparedPrefix
+  pool.select_excluding_slices_snapshot -> Checker + body + column transpose -> PreparedPrefix
   -> Handoff::Wait (block ready at max(certification, vote + build))
 
 Leader propose (once prepare answered Wait and parent is certified):
@@ -226,7 +226,9 @@ process.
   rejections for at most 3 key epochs `[T - 1, T + 1]`, 16 commitment records and 16 buffered
   shards per peer (~0.40 MiB max shard data at `n = 50, k = 17`, ~6.34 MiB per peer) in
   `shards::Engine`, 8 blocks of pre-encoded columns in `BuiltColumns` (~71.9 MiB at 23-bit
-  tags, ~78.1 MiB at 25-bit tags), and one speculatively prepared prefix in `Application` (at
+  tags, ~78.1 MiB at 25-bit tags), 16 blocks of transaction digests in `BlockDigests` (up to 2
+  MiB per block at the cap, 32 MiB total), and one speculatively prepared prefix in `Application`
+  (at
   most one block's transactions, incremental encoded body, packed columns, and the parent's
   plus up to ten ancestors' excluded digest sets). Active traffic is bounded by pool caps and
   session connection

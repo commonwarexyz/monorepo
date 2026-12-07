@@ -99,11 +99,14 @@ pub struct Pool {
     insert_epoch: u64,
     insert_log: VecDeque<(u64, Sha256Digest)>,
     processed_height: Height,
+    pruned_floor: Epoch,
 }
 
 /// Snapshot returned by [`SharedPool::select_excluding_snapshot`].
 pub(crate) struct PoolSelection {
     pub(crate) submissions: Vec<(Sha256Digest, Arc<Submission>)>,
+    pub(crate) acct_slots: Vec<u32>,
+    pub(crate) max_acct_slot: usize,
     pub(crate) removal_epoch: u64,
     pub(crate) insert_epoch: u64,
 }
@@ -127,6 +130,7 @@ impl Pool {
             insert_epoch: 0,
             insert_log: VecDeque::new(),
             processed_height: Height::zero(),
+            pruned_floor: Epoch::zero(),
         }
     }
 
@@ -169,6 +173,9 @@ impl Pool {
 
         let acct_slot = existing_acct.unwrap_or_else(|| self.alloc_account(account));
         let epoch = submission.transaction.epoch;
+        if epoch < self.pruned_floor {
+            self.pruned_floor = epoch;
+        }
         let sub = Arc::new(submission);
 
         self.insert_epoch += 1;
@@ -309,7 +316,33 @@ impl Pool {
                 any_excluded = true;
             }
         }
-        self.select_stamped(max, allowed_epochs, stamp, any_excluded, None)
+        self.select_stamped_with_slots(max, allowed_epochs, stamp, any_excluded, None)
+            .0
+    }
+
+    fn select_excluding_with_slots(
+        &mut self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        excluded_digests: impl IntoIterator<Item = Sha256Digest>,
+    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
+        if max == 0 || self.by_digest.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let stamp = self.next_exclude_gen();
+        let mut any_excluded = false;
+        for digest in excluded_digests {
+            if let Some(&(acct_slot, seq)) = self.by_digest.get(&digest) {
+                let acct = self.accounts[acct_slot as usize]
+                    .as_mut()
+                    .expect("live account slot");
+                let idx = seq.wrapping_sub(acct.base_seq) as usize;
+                acct.meta[idx].excluded_gen = stamp;
+                acct.excluded_gen = stamp;
+                any_excluded = true;
+            }
+        }
+        self.select_stamped_with_slots(max, allowed_epochs, stamp, any_excluded, None)
     }
 
     /// Probes `by_digest` in parallel for every digest in `excluded_digests`, returning packed
@@ -327,15 +360,57 @@ impl Pool {
         })
     }
 
+    /// Probes `by_digest` in parallel across multiple disjoint exclusion slices without
+    /// concatenating them into a single buffer.
+    fn probe_excluded_slices(
+        &self,
+        excluded_slices: &[&[Sha256Digest]],
+        strategy: &impl Strategy,
+    ) -> Vec<Vec<u64>> {
+        excluded_slices
+            .iter()
+            .filter(|slice| !slice.is_empty())
+            .map(|slice| self.probe_excluded(slice, strategy))
+            .collect()
+    }
+
     /// Applies pre-probed exclusion locations and runs the sequential round-robin scan,
     /// skipping entries inserted after `max_insert_seq` when provided.
-    fn stamp_and_select(
+    fn stamp_and_select_slices_with_slots(
+        &mut self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        hit_slices: &[Vec<u64>],
+        max_insert_seq: Option<u64>,
+    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
+        let stamp = self.next_exclude_gen();
+        let mut any_excluded = false;
+        for hits in hit_slices {
+            for &loc in hits {
+                if loc == NO_LOC {
+                    continue;
+                }
+                let acct_slot = (loc >> 32) as u32;
+                let seq = loc as u32;
+                let acct = self.accounts[acct_slot as usize]
+                    .as_mut()
+                    .expect("live account slot");
+                let idx = seq.wrapping_sub(acct.base_seq) as usize;
+                acct.meta[idx].excluded_gen = stamp;
+                acct.excluded_gen = stamp;
+                any_excluded = true;
+            }
+        }
+        self.select_stamped_with_slots(max, allowed_epochs, stamp, any_excluded, max_insert_seq)
+    }
+
+    fn stamp_and_select_with_slots(
         &mut self,
         max: usize,
         allowed_epochs: RangeInclusive<Epoch>,
         hits: &[u64],
         max_insert_seq: Option<u64>,
-    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
+    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
         let stamp = self.next_exclude_gen();
         let mut any_excluded = false;
         for &loc in hits {
@@ -352,7 +427,19 @@ impl Pool {
             acct.excluded_gen = stamp;
             any_excluded = true;
         }
-        self.select_stamped(max, allowed_epochs, stamp, any_excluded, max_insert_seq)
+        self.select_stamped_with_slots(max, allowed_epochs, stamp, any_excluded, max_insert_seq)
+    }
+
+    #[cfg(test)]
+    fn stamp_and_select(
+        &mut self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        hits: &[u64],
+        max_insert_seq: Option<u64>,
+    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
+        self.stamp_and_select_with_slots(max, allowed_epochs, hits, max_insert_seq)
+            .0
     }
 
     /// Like [`Self::select_excluding`], probing the digest index in parallel with `strategy`
@@ -368,22 +455,25 @@ impl Pool {
             return Vec::new();
         }
         if excluded_digests.is_empty() {
-            return self.select_stamped(max, allowed_epochs, 0, false, None);
+            return self
+                .select_stamped_with_slots(max, allowed_epochs, 0, false, None)
+                .0;
         }
         let hits = self.probe_excluded(excluded_digests, strategy);
-        self.stamp_and_select(max, allowed_epochs, &hits, None)
+        self.stamp_and_select_with_slots(max, allowed_epochs, &hits, None)
+            .0
     }
 
-    fn select_stamped(
+    fn select_stamped_with_slots(
         &self,
         max: usize,
         allowed_epochs: RangeInclusive<Epoch>,
         stamp: u32,
         any_excluded: bool,
         max_insert_seq: Option<u64>,
-    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
+    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
         if max == 0 || self.by_digest.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut cursors: Vec<(u32, usize)> = Vec::with_capacity(self.by_account.len());
         if !any_excluded {
@@ -416,7 +506,9 @@ impl Pool {
             cursors.extend(pipelined);
         }
 
-        let mut selected = Vec::with_capacity(max.min(self.by_digest.len()));
+        let cap = max.min(self.by_digest.len());
+        let mut selected = Vec::with_capacity(cap);
+        let mut acct_slots = Vec::with_capacity(cap);
         while !cursors.is_empty() {
             let mut write_idx = 0usize;
             for read_idx in 0..cursors.len() {
@@ -444,11 +536,12 @@ impl Pool {
                     }
                     let (digest, sub) = acct.data[cur].as_ref().expect("live entry data");
                     selected.push((*digest, Arc::clone(sub)));
+                    acct_slots.push(acct_slot);
                     picked = true;
                     break;
                 }
                 if selected.len() == max {
-                    return selected;
+                    return (selected, acct_slots);
                 }
                 if picked && idx < len {
                     cursors[write_idx] = (acct_slot, idx);
@@ -457,7 +550,68 @@ impl Pool {
             }
             cursors.truncate(write_idx);
         }
-        selected
+        (selected, acct_slots)
+    }
+
+    /// Collects the deduplicated digests of live top-up candidates in `allowed_epochs` from
+    /// entries inserted strictly after `since_insert_epoch` plus direct lookups of
+    /// `released_digests`.
+    pub(crate) fn collect_topup_candidate_digests(
+        &self,
+        allowed_epochs: RangeInclusive<Epoch>,
+        since_insert_epoch: u64,
+        released_digests: &[Sha256Digest],
+    ) -> HashSet<Sha256Digest, RandomState> {
+        if self.by_digest.is_empty() {
+            return HashSet::with_hasher(RandomState::new());
+        }
+        let (front, back) = self.insert_log.as_slices();
+        let start = if front
+            .last()
+            .is_some_and(|&(seq, _)| seq <= since_insert_epoch)
+        {
+            front.len() + back.partition_point(|&(seq, _)| seq <= since_insert_epoch)
+        } else {
+            front.partition_point(|&(seq, _)| seq <= since_insert_epoch)
+        };
+        let new_count = self.insert_log.len() - start;
+        if new_count == 0 && released_digests.is_empty() {
+            return HashSet::with_hasher(RandomState::new());
+        }
+        let mut out = HashSet::with_capacity_and_hasher(
+            new_count.saturating_add(released_digests.len()),
+            RandomState::new(),
+        );
+        for &digest in released_digests {
+            let Some(&(acct_slot, seq)) = self.by_digest.get(&digest) else {
+                continue;
+            };
+            let acct = self.accounts[acct_slot as usize]
+                .as_ref()
+                .expect("live account slot");
+            let idx = seq.wrapping_sub(acct.base_seq) as usize;
+            let meta = acct.meta[idx];
+            if meta.live
+                && meta.insert_seq <= since_insert_epoch
+                && allowed_epochs.contains(&meta.epoch)
+            {
+                out.insert(digest);
+            }
+        }
+        for &(log_seq, digest) in self.insert_log.range(start..) {
+            let Some(&(acct_slot, seq)) = self.by_digest.get(&digest) else {
+                continue;
+            };
+            let acct = self.accounts[acct_slot as usize]
+                .as_ref()
+                .expect("live account slot");
+            let idx = seq.wrapping_sub(acct.base_seq) as usize;
+            let meta = acct.meta[idx];
+            if meta.live && meta.insert_seq == log_seq && allowed_epochs.contains(&meta.epoch) {
+                out.insert(digest);
+            }
+        }
+        out
     }
 
     /// Selects up to `max` top-up candidates from entries inserted strictly after
@@ -649,7 +803,13 @@ impl Pool {
 
     /// Drops every submission whose epoch is strictly below `floor`, returning how many were
     /// removed.
+    ///
+    /// Skips the pool scan when `floor <= self.pruned_floor` because no live entry holds an
+    /// epoch below `self.pruned_floor`.
     pub fn prune_below(&mut self, floor: Epoch) -> usize {
+        if floor <= self.pruned_floor {
+            return 0;
+        }
         let mut removed = 0usize;
         let mut acct_slot = self.order_head;
         while acct_slot != NONE {
@@ -678,6 +838,7 @@ impl Pool {
             }
             acct_slot = next_acct;
         }
+        self.pruned_floor = floor;
         if removed > 0 {
             self.removal_epoch += 1;
             self.compact_insert_log();
@@ -1018,23 +1179,40 @@ impl SharedPool {
         excluded_digests: &[Sha256Digest],
         strategy: &impl Strategy,
     ) -> PoolSelection {
+        self.select_excluding_slices_snapshot(max, allowed_epochs, &[excluded_digests], strategy)
+    }
+
+    /// Like [`Self::select_excluding_snapshot`], probing multiple exclusion slices directly
+    /// without concatenating them into an intermediate vector.
+    pub(crate) fn select_excluding_slices_snapshot(
+        &self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        excluded_slices: &[&[Sha256Digest]],
+        strategy: &impl Strategy,
+    ) -> PoolSelection {
         if max == 0 {
             let pool = self.0.read();
             return PoolSelection {
                 submissions: Vec::new(),
+                acct_slots: Vec::new(),
+                max_acct_slot: 0,
                 removal_epoch: pool.removal_epoch(),
                 insert_epoch: pool.insert_epoch(),
             };
         }
-        if excluded_digests.is_empty() {
+        let any_excluded_input = excluded_slices.iter().any(|s| !s.is_empty());
+        if !any_excluded_input {
             let pool = self.0.read();
-            let submissions = if pool.by_digest.is_empty() {
-                Vec::new()
+            let (submissions, acct_slots) = if pool.by_digest.is_empty() {
+                (Vec::new(), Vec::new())
             } else {
-                pool.select_stamped(max, allowed_epochs, 0, false, None)
+                pool.select_stamped_with_slots(max, allowed_epochs, 0, false, None)
             };
             return PoolSelection {
                 submissions,
+                acct_slots,
+                max_acct_slot: pool.accounts.len(),
                 removal_epoch: pool.removal_epoch(),
                 insert_epoch: pool.insert_epoch(),
             };
@@ -1045,11 +1223,13 @@ impl SharedPool {
         // existing entries and are skipped during the stamped scan, so only removals that
         // compact or free slots bump removal_epoch and force a retry.
         for _ in 0..2 {
-            let (removal_before, snap_insert_epoch, hits) = {
+            let (removal_before, snap_insert_epoch, hit_slices) = {
                 let pool = self.0.read();
                 if pool.by_digest.is_empty() {
                     return PoolSelection {
                         submissions: Vec::new(),
+                        acct_slots: Vec::new(),
+                        max_acct_slot: 0,
                         removal_epoch: pool.removal_epoch(),
                         insert_epoch: pool.insert_epoch(),
                     };
@@ -1057,15 +1237,21 @@ impl SharedPool {
                 (
                     pool.removal_epoch,
                     pool.insert_epoch,
-                    pool.probe_excluded(excluded_digests, strategy),
+                    pool.probe_excluded_slices(excluded_slices, strategy),
                 )
             };
             let mut pool = self.0.write();
             if pool.removal_epoch == removal_before {
-                let submissions =
-                    pool.stamp_and_select(max, allowed_epochs, &hits, Some(snap_insert_epoch));
+                let (submissions, acct_slots) = pool.stamp_and_select_slices_with_slots(
+                    max,
+                    allowed_epochs,
+                    &hit_slices,
+                    Some(snap_insert_epoch),
+                );
                 return PoolSelection {
                     submissions,
+                    acct_slots,
+                    max_acct_slot: pool.accounts.len(),
                     removal_epoch: pool.removal_epoch(),
                     insert_epoch: snap_insert_epoch,
                 };
@@ -1073,13 +1259,32 @@ impl SharedPool {
         }
 
         let mut pool = self.0.write();
-        let submissions =
-            pool.select_excluding(max, allowed_epochs, excluded_digests.iter().copied());
+        let (submissions, acct_slots) = pool.select_excluding_with_slots(
+            max,
+            allowed_epochs,
+            excluded_slices.iter().flat_map(|s| s.iter().copied()),
+        );
         PoolSelection {
             submissions,
+            acct_slots,
+            max_acct_slot: pool.accounts.len(),
             removal_epoch: pool.removal_epoch(),
             insert_epoch: pool.insert_epoch(),
         }
+    }
+
+    /// Collects live top-up candidate digests under the shared read lock.
+    pub(crate) fn collect_topup_candidate_digests(
+        &self,
+        allowed_epochs: RangeInclusive<Epoch>,
+        since_insert_epoch: u64,
+        released_digests: &[Sha256Digest],
+    ) -> HashSet<Sha256Digest, RandomState> {
+        self.0.read().collect_topup_candidate_digests(
+            allowed_epochs,
+            since_insert_epoch,
+            released_digests,
+        )
     }
 
     /// Selects up to `max` top-up candidates under the shared read lock from entries inserted
@@ -1110,8 +1315,12 @@ impl SharedPool {
         self.0.write().on_executed(height, executed_digests);
     }
 
-    /// Drops submissions below `floor`.
+    /// Drops submissions below `floor`, returning immediately under a read lock when the floor
+    /// has not advanced past `pruned_floor`.
     pub fn prune_below(&self, floor: Epoch) -> usize {
+        if floor <= self.0.read().pruned_floor {
+            return 0;
+        }
         self.0.write().prune_below(floor)
     }
 
@@ -1413,10 +1622,56 @@ mod tests {
                     .map(|(d, _)| d)
                     .collect();
                 let got_shared: Vec<Sha256Digest> = shared
-                    .select_excluding_with_strategy(max, range, &excl_vec, &strategy)
+                    .select_excluding_with_strategy(max, range.clone(), &excl_vec, &strategy)
                     .into_iter()
                     .map(|(d, _)| d)
                     .collect();
+
+                // Split excl_vec into overlapping slices (plus an empty slice) to test the
+                // multi-slice selection path and verify the acct_slots <-> Account bijection.
+                let mid = excl_vec.len() / 2;
+                let overlap_end = (mid + 3).min(excl_vec.len());
+                let slice_a = &excl_vec[..overlap_end];
+                let slice_b = &excl_vec[mid..];
+                let empty_slice: &[Sha256Digest] = &[];
+                let snap = shared.select_excluding_slices_snapshot(
+                    max,
+                    range,
+                    &[empty_slice, slice_a, slice_b],
+                    &strategy,
+                );
+                assert_eq!(
+                    snap.submissions.len(),
+                    snap.acct_slots.len(),
+                    "acct_slots length mismatch at step {step}"
+                );
+                let mut slot_to_acct: HashMap<u32, Account> = HashMap::new();
+                let mut acct_to_slot: HashMap<Account, u32> = HashMap::new();
+                for ((_, sub), &slot) in snap.submissions.iter().zip(&snap.acct_slots) {
+                    assert!(
+                        (slot as usize) < snap.max_acct_slot,
+                        "acct_slot out of range at step {step}"
+                    );
+                    let acct = sub.transaction.account;
+                    if let Some(&prev_acct) = slot_to_acct.get(&slot) {
+                        assert_eq!(
+                            prev_acct, acct,
+                            "slot reused for two accounts at step {step}"
+                        );
+                    } else {
+                        slot_to_acct.insert(slot, acct);
+                    }
+                    if let Some(&prev_slot) = acct_to_slot.get(&acct) {
+                        assert_eq!(
+                            prev_slot, slot,
+                            "account mapped to two slots at step {step}"
+                        );
+                    } else {
+                        acct_to_slot.insert(acct, slot);
+                    }
+                }
+                let got_slices: Vec<Sha256Digest> =
+                    snap.submissions.into_iter().map(|(d, _)| d).collect();
                 assert_eq!(got_set, expected, "select mismatch at step {step}");
                 assert_eq!(
                     got_excl, expected,
@@ -1429,6 +1684,10 @@ mod tests {
                 assert_eq!(
                     got_shared, expected,
                     "shared select_excluding_with_strategy mismatch at step {step}"
+                );
+                assert_eq!(
+                    got_slices, expected,
+                    "shared select_excluding_slices_snapshot mismatch at step {step}"
                 );
             }
 
@@ -1901,5 +2160,32 @@ mod tests {
         expected_post_only.remove(&released_d);
         assert_eq!(got_post_only.len(), got_post_only_set.len());
         assert_eq!(got_post_only_set, expected_post_only);
+    }
+
+    #[test]
+    fn prune_below_skips_unchanged_floor_and_resets_on_older_insert() {
+        let pool = SharedPool::new(8, 32);
+        let s_e1 = make_sub(1, 1, 0);
+        let s_e3 = make_sub(2, 3, 0);
+        assert_eq!(pool.insert(s_e1), InsertResult::Inserted);
+        assert_eq!(pool.insert(s_e3), InsertResult::Inserted);
+
+        // Floor 0 and repeated floor 2 leave pruned_floor at 2 without extra removal_epoch bumps.
+        assert_eq!(pool.prune_below(Epoch::zero()), 0);
+        assert_eq!(pool.0.read().pruned_floor, Epoch::zero());
+        assert_eq!(pool.prune_below(Epoch::new(2)), 1);
+        assert_eq!(pool.0.read().pruned_floor, Epoch::new(2));
+        let rem_epoch = pool.removal_epoch();
+        assert_eq!(pool.prune_below(Epoch::new(2)), 0);
+        assert_eq!(pool.prune_below(Epoch::new(1)), 0);
+        assert_eq!(pool.removal_epoch(), rem_epoch);
+
+        // Inserting an older-epoch entry lowers pruned_floor so the next prune_below(2) removes it.
+        let late_e1 = make_sub(3, 1, 0);
+        assert_eq!(pool.insert(late_e1), InsertResult::Inserted);
+        assert_eq!(pool.0.read().pruned_floor, Epoch::new(1));
+        assert_eq!(pool.prune_below(Epoch::new(2)), 1);
+        assert_eq!(pool.0.read().pruned_floor, Epoch::new(2));
+        assert_eq!(pool.len(), 1);
     }
 }

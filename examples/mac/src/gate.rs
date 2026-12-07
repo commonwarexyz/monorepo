@@ -25,8 +25,8 @@
 
 use crate::{
     application::{
-        BuiltColumns, LeaderReports, NotarizationCache, TagChecker, check_column_and_record_report,
-        verify_public_block,
+        BlockDigests, BuiltColumns, LeaderReports, NotarizationCache, TagChecker,
+        check_column_and_record_report, verify_public_block,
     },
     column::{ColumnSender, Columns},
     session::server::Mailbox as SessionMailbox,
@@ -133,6 +133,8 @@ pub struct VoteGateConfig<
     pub checker: C,
     /// Staged leader reports populated by [`crate::application::Application`].
     pub leader_reports: LeaderReports,
+    /// Shared cache of per-block transaction digests populated when a follower column check starts.
+    pub block_digests: BlockDigests,
 }
 
 /// Production [`VoteGate`] enforcing the vote-waits-for-report protocol invariant on top of
@@ -153,6 +155,7 @@ pub struct MacVoteGate<
     columns: Columns,
     checker: C,
     leader_reports: LeaderReports,
+    block_digests: BlockDigests,
     strategy: S,
 }
 
@@ -169,6 +172,7 @@ impl<E, C: TagChecker, S: Strategy, M: BlockSubscriber> Clone for MacVoteGate<E,
             columns: self.columns.clone(),
             checker: self.checker.clone(),
             leader_reports: self.leader_reports.clone(),
+            block_digests: self.block_digests.clone(),
             strategy: self.strategy.clone(),
         }
     }
@@ -193,6 +197,7 @@ where
             columns: config.columns,
             checker: config.checker,
             leader_reports: config.leader_reports,
+            block_digests: config.block_digests,
             strategy: Sequential,
         }
     }
@@ -218,6 +223,7 @@ where
             columns: self.columns,
             checker: self.checker,
             leader_reports: self.leader_reports,
+            block_digests: self.block_digests,
             strategy,
         }
     }
@@ -319,6 +325,7 @@ where
         let max_transactions = self.max_transactions;
         let tag_bits = self.tag_bits;
         let checker = self.checker.clone();
+        let block_digests = self.block_digests.clone();
         let strategy = self.strategy.clone();
 
         self.context
@@ -368,6 +375,7 @@ where
                             prop,
                             b.inner(),
                             t,
+                            &block_digests,
                             &strategy,
                         );
                         let recorded = select! {
@@ -1210,6 +1218,7 @@ mod tests {
                     columns: columns.clone(),
                     checker,
                     leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
                 },
             );
 
@@ -1281,6 +1290,7 @@ mod tests {
                         stopped: false,
                     },
                     leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
                 },
             );
             let (inner_tx3, inner_rx3) = oneshot::channel();
@@ -1325,6 +1335,7 @@ mod tests {
                         stopped: false,
                     },
                     leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
                 },
             );
             let ctx1_b = SimplexContext {
@@ -1394,6 +1405,7 @@ mod tests {
                             stopped: false,
                         },
                         leader_reports: LeaderReports::new(),
+                        block_digests: BlockDigests::new(),
                     },
                 );
                 (gate, marshal, columns)
@@ -1550,6 +1562,7 @@ mod tests {
                         stopped: false,
                     },
                     leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
                 },
             );
             let (itx, irx) = oneshot::channel();
@@ -1584,6 +1597,7 @@ mod tests {
                         stopped: true,
                     },
                     leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
                 },
             );
             let (itx2, irx2) = oneshot::channel();
@@ -1638,6 +1652,7 @@ mod tests {
                         stopped: false,
                     },
                     leader_reports,
+                    block_digests: BlockDigests::new(),
                 },
             );
             let (inner_tx, inner_rx) = oneshot::channel();

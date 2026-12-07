@@ -37,12 +37,11 @@ use crate::{
     report::Report,
     tag::{Tag, Tags},
     types::{
-        Block, BlockCommitment, Column, CompactTxBody, ConsensusScheme, Submission, Transaction,
-        ValidatorKey, encode_transactions,
+        Account, Block, BlockCommitment, Column, CompactTxBody, ConsensusScheme, Submission,
+        Transaction, ValidatorKey,
     },
 };
 use ahash::RandomState;
-use bytes::Bytes;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     Handoff, Heightable as _,
@@ -50,11 +49,13 @@ use commonware_consensus::{
     simplex::types::{Context as SimplexContext, Notarization},
     types::{Epoch, EpochDelta, Epocher as _, FixedEpocher, Height, Round, View},
 };
-use commonware_cryptography::{Digested, Digestible as _, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{
+    Digest as _, Digested, Digestible as _, sha256::Digest as Sha256Digest,
+};
 use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{IoBuf, Spawner};
 use commonware_utils::{
-    Participant,
+    NZUsize, Participant,
     channel::{fallible::OneshotExt as _, oneshot},
     ordered::Set,
     sync::Mutex,
@@ -359,36 +360,59 @@ pub struct Config<C: TagChecker> {
     pub built: BuiltColumns,
     /// Shared staging cache for the leader's own reports before erasure coding completes.
     pub leader_reports: LeaderReports,
+    /// Shared cache of per-block transaction digests populated when a block is proposed or a
+    /// follower column check starts.
+    pub block_digests: BlockDigests,
 }
 
-struct OwnBlockDigestsState {
+/// Number of recent blocks whose transaction digests are retained so ancestry walks avoid
+/// re-hashing parent and grandparent transfers.
+const BLOCK_DIGESTS_CAPACITY: usize = 16;
+
+struct BlockDigestsState {
     order: VecDeque<Sha256Digest>,
-    entries: HashMap<Sha256Digest, Arc<[Sha256Digest]>>,
+    entries: HashMap<Sha256Digest, Arc<Vec<Sha256Digest>>>,
 }
 
-/// Bounded cache of transaction digests for this validator's recently proposed blocks,
-/// reused when walking own unexecuted ancestors without re-hashing.
+/// Bounded cache of per-block transaction digests shared between [`Application`] and
+/// [`crate::gate::MacVoteGate`].
+///
+/// Holds up to 16 recent blocks (evicted FIFO). An entry exists for any non-empty block proposed
+/// by this validator or for which a follower column check started (valid or not), because each
+/// entry maps a block digest to the SHA-256 digests of its own transfers in block order.
 #[derive(Clone)]
-struct OwnBlockDigests {
-    inner: Arc<Mutex<OwnBlockDigestsState>>,
+pub struct BlockDigests {
+    inner: Arc<Mutex<BlockDigestsState>>,
 }
 
-impl OwnBlockDigests {
-    fn new() -> Self {
+impl BlockDigests {
+    /// Creates an empty block transaction digest cache.
+    pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(OwnBlockDigestsState {
+            inner: Arc::new(Mutex::new(BlockDigestsState {
                 order: VecDeque::new(),
                 entries: HashMap::new(),
             })),
         }
     }
 
-    fn insert(&self, block_digest: Sha256Digest, tx_digests: Arc<[Sha256Digest]>) {
+    /// Hashes `block`'s own transfers and caches them under `block.digest()`.
+    pub fn record(&self, block: &Digested<Block>) {
+        let txs = block.inner().transactions();
+        if txs.is_empty() {
+            return;
+        }
+        let digests: Vec<Sha256Digest> = txs.iter().map(|tx| tx.digest()).collect();
+        self.insert(block.digest(), Arc::new(digests));
+    }
+
+    /// Stores `tx_digests` for `block_digest`, evicting the oldest entry past capacity.
+    pub(crate) fn insert(&self, block_digest: Sha256Digest, tx_digests: Arc<Vec<Sha256Digest>>) {
         let mut state = self.inner.lock();
         if state.entries.contains_key(&block_digest) {
             return;
         }
-        while state.order.len() >= BUILT_CACHE_CAPACITY {
+        while state.order.len() >= BLOCK_DIGESTS_CAPACITY {
             if let Some(oldest) = state.order.pop_front() {
                 state.entries.remove(&oldest);
             }
@@ -397,8 +421,15 @@ impl OwnBlockDigests {
         state.entries.insert(block_digest, tx_digests);
     }
 
-    fn get(&self, block_digest: &Sha256Digest) -> Option<Arc<[Sha256Digest]>> {
+    /// Returns the cached transaction digests for `block_digest`, if retained.
+    pub(crate) fn get(&self, block_digest: &Sha256Digest) -> Option<Arc<Vec<Sha256Digest>>> {
         self.inner.lock().entries.get(block_digest).cloned()
+    }
+}
+
+impl Default for BlockDigests {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -408,16 +439,13 @@ struct PreparedPrefix {
     height: Height,
     parent_leader_is_me: bool,
     walk_bounded: bool,
-    parent_digests: Arc<[Sha256Digest]>,
-    parent_digest_set: HashSet<Sha256Digest, RandomState>,
-    parent_has_duplicates: bool,
-    older_and_prefix_excluded: HashSet<Sha256Digest, RandomState>,
+    parent_digests: Arc<Vec<Sha256Digest>>,
+    older_excluded: Vec<Arc<Vec<Sha256Digest>>>,
     removal_epoch: u64,
     insert_epoch: u64,
     transactions: Vec<Transaction>,
-    tx_digests: Arc<[Sha256Digest]>,
+    tx_digests: Arc<Vec<Sha256Digest>>,
     body_parts: CompactTxBody,
-    encoded_body: Bytes,
     col_tags: Vec<Tags>,
     rejected: Vec<u32>,
 }
@@ -518,6 +546,10 @@ where
         .ok()
 }
 
+/// Rows per L2-sized transpose tile. Must be a multiple of 8 so every non-final tile ends on
+/// an exact byte boundary for any tag width in 1..=256.
+const TRANSPOSE_TILE_ROWS: usize = 1024;
+
 fn transpose_columns_with<S: Strategy>(
     tag_bits: u32,
     n_participants: usize,
@@ -528,53 +560,123 @@ fn transpose_columns_with<S: Strategy>(
         return (0..n_participants).map(|_| Tags::new(tag_bits)).collect();
     }
     let row_bytes = Tags::packed_len(tag_bits, n_participants);
-    let all_uniform = submissions
-        .iter()
-        .all(|(_, s)| s.tags.bits() == tag_bits && s.tags.len() == n_participants);
-    let indices: Vec<usize> = (0..n_participants).collect();
-    if all_uniform {
-        let mut flat = vec![0u8; submissions.len() * row_bytes];
-        for (r, (_, sub)) in submissions.iter().enumerate() {
-            let src = sub.tags.as_bytes();
-            let copy_len = src.len().min(row_bytes);
-            flat[r * row_bytes..r * row_bytes + copy_len].copy_from_slice(&src[..copy_len]);
-        }
-        strategy.map_collect_vec(&indices, |&idx| {
-            Tags::from_flat_column(tag_bits, idx, submissions.len(), row_bytes, &flat)
+    let tile_count = submissions.len().div_ceil(TRANSPOSE_TILE_ROWS);
+    let tile_ranges: Vec<std::ops::Range<usize>> = (0..tile_count)
+        .map(|t| {
+            let start = t * TRANSPOSE_TILE_ROWS;
+            start..(start + TRANSPOSE_TILE_ROWS).min(submissions.len())
         })
-    } else {
-        let sub_tags: Vec<&Tags> = submissions.iter().map(|(_, sub)| &sub.tags).collect();
-        strategy.map_collect_vec(&indices, |&idx| {
-            Tags::from_column_iter(tag_bits, idx, sub_tags.len(), sub_tags.iter().copied())
-        })
+        .collect();
+    // Transpose each L2-sized tile of rows in parallel so no full-block flat matrix is allocated
+    // or filled serially. Because TRANSPOSE_TILE_ROWS is a multiple of 8, every non-final tile
+    // ends on an exact byte boundary for any tag width in 1..=256.
+    let tiles: Vec<Vec<Tags>> = strategy.map_init_collect_vec(
+        &tile_ranges,
+        || Vec::<u8>::with_capacity(TRANSPOSE_TILE_ROWS * row_bytes),
+        |flat, range| {
+            let slice = &submissions[range.clone()];
+            let uniform = slice
+                .iter()
+                .all(|(_, s)| s.tags.bits() == tag_bits && s.tags.len() == n_participants);
+            if uniform {
+                flat.resize(slice.len() * row_bytes, 0);
+                for (r, (_, sub)) in slice.iter().enumerate() {
+                    let src = sub.tags.as_bytes();
+                    let copy_len = src.len().min(row_bytes);
+                    let dst = &mut flat[r * row_bytes..r * row_bytes + row_bytes];
+                    dst[..copy_len].copy_from_slice(&src[..copy_len]);
+                    if copy_len < row_bytes {
+                        dst[copy_len..].fill(0);
+                    }
+                }
+                (0..n_participants)
+                    .map(|idx| Tags::from_flat_column(tag_bits, idx, slice.len(), row_bytes, flat))
+                    .collect()
+            } else {
+                let sub_tags: Vec<&Tags> = slice.iter().map(|(_, sub)| &sub.tags).collect();
+                (0..n_participants)
+                    .map(|idx| {
+                        Tags::from_column_iter(
+                            tag_bits,
+                            idx,
+                            sub_tags.len(),
+                            sub_tags.iter().copied(),
+                        )
+                    })
+                    .collect()
+            }
+        },
+    );
+    if tiles.len() == 1 {
+        return tiles.into_iter().next().expect("single tile");
     }
+    let total_col_bytes = Tags::packed_len(tag_bits, submissions.len());
+    let col_indices: Vec<usize> = (0..n_participants).collect();
+    strategy.map_collect_vec(&col_indices, |&idx| {
+        let mut out = Vec::with_capacity(total_col_bytes);
+        for tile in &tiles {
+            out.extend_from_slice(tile[idx].as_bytes());
+        }
+        Tags::from_packed_bytes(tag_bits, submissions.len(), out)
+    })
 }
 
 fn extract_txs_and_entries<S: Strategy>(
     submissions: &[(Sha256Digest, Arc<Submission>)],
     own_idx: usize,
     strategy: &S,
-) -> (Vec<Transaction>, Vec<CheckEntry>, Arc<[Sha256Digest]>) {
-    let (transactions, entries): (Vec<Transaction>, Vec<CheckEntry>) = strategy
-        .map_collect_vec(submissions, |(tx_digest, sub)| {
-            let tag = sub.tags.get(own_idx).unwrap_or_else(Tag::zero);
-            (
-                sub.transaction,
-                (
-                    sub.transaction.epoch,
-                    sub.transaction.account,
-                    *tx_digest,
-                    tag,
-                ),
-            )
-        })
-        .into_iter()
-        .unzip();
-    let tx_digests: Arc<[Sha256Digest]> = submissions
-        .iter()
-        .map(|(tx_digest, _)| *tx_digest)
-        .collect();
-    (transactions, entries, tx_digests)
+) -> (Vec<Transaction>, Vec<CheckEntry>, Arc<Vec<Sha256Digest>>) {
+    let n = submissions.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new(), Arc::new(Vec::new()));
+    }
+    let zero_acct = Account::from_bytes([0u8; 32]);
+    let zero_tx = Transaction {
+        account: zero_acct,
+        epoch: Epoch::zero(),
+        nonce: 0,
+        to: zero_acct,
+        amount: 0,
+    };
+    let mut transactions = vec![zero_tx; n];
+    let mut entries = vec![(Epoch::zero(), zero_acct, Sha256Digest::EMPTY, Tag::zero()); n];
+    let mut tx_digests = vec![Sha256Digest::EMPTY; n];
+    strategy.run_batches(n, NZUsize!(256), 1, |batches| {
+        batches.map_collect_vec(
+            |ranges| {
+                let mut t_rem = transactions.as_mut_slice();
+                let mut e_rem = entries.as_mut_slice();
+                let mut d_rem = tx_digests.as_mut_slice();
+                ranges
+                    .into_iter()
+                    .map(|range| {
+                        let len = range.len();
+                        let (t_head, t_tail) = std::mem::take(&mut t_rem).split_at_mut(len);
+                        let (e_head, e_tail) = std::mem::take(&mut e_rem).split_at_mut(len);
+                        let (d_head, d_tail) = std::mem::take(&mut d_rem).split_at_mut(len);
+                        t_rem = t_tail;
+                        e_rem = e_tail;
+                        d_rem = d_tail;
+                        (range, t_head, e_head, d_head)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |(range, t_out, e_out, d_out)| {
+                for (((tx_digest, sub), t_dst), (e_dst, d_dst)) in submissions[range]
+                    .iter()
+                    .zip(t_out.iter_mut())
+                    .zip(e_out.iter_mut().zip(d_out.iter_mut()))
+                {
+                    let tx = sub.transaction;
+                    let tag = sub.tags.get(own_idx).unwrap_or_else(Tag::zero);
+                    *t_dst = tx;
+                    *e_dst = (tx.epoch, tx.account, *tx_digest, tag);
+                    *d_dst = *tx_digest;
+                }
+            },
+        )
+    });
+    (transactions, entries, Arc::new(tx_digests))
 }
 
 fn encode_columns_with<S: Strategy>(
@@ -600,53 +702,126 @@ fn encode_columns_with<S: Strategy>(
 fn record_excluded_ancestor_with<S: Strategy>(
     me: &ValidatorKey,
     n_participants: u32,
-    own_digests: &OwnBlockDigests,
+    block_digests: &BlockDigests,
     ancestor: &Digested<Block>,
     child_r: Option<&Notarization<ConsensusScheme, BlockCommitment>>,
     strategy: &S,
-    excluded: &mut Vec<Sha256Digest>,
+    excluded: &mut Vec<Arc<Vec<Sha256Digest>>>,
 ) {
     if ancestor.height() == Height::zero() || ancestor.inner().transactions().is_empty() {
         return;
     }
     let txs = ancestor.inner().transactions();
     if ancestor.inner().consensus_context().leader == *me {
-        if let Some(cached) = own_digests.get(&ancestor.digest()) {
-            excluded.extend_from_slice(&cached);
+        if let Some(cached) = block_digests.get(&ancestor.digest()) {
+            excluded.push(cached);
             return;
         }
-        let digests = strategy.map_collect_vec(txs, |tx| tx.digest());
-        excluded.extend(digests);
+        let digests = Arc::new(strategy.map_collect_vec(txs, |tx| tx.digest()));
+        excluded.push(digests);
         return;
     }
     if let Some(r) = child_r {
-        let statuses = crate::report::status(r.certificate.reports(), n_participants, txs.len());
-        if statuses.iter().all(|&ok| ok) {
-            let digests = strategy.map_collect_vec(txs, |tx| tx.digest());
-            excluded.extend(digests);
+        if crate::report::all_yes(r.certificate.reports(), n_participants, txs.len()) {
+            if let Some(cached) = block_digests.get(&ancestor.digest()) {
+                excluded.push(cached);
+            } else {
+                let digests = Arc::new(strategy.map_collect_vec(txs, |tx| tx.digest()));
+                excluded.push(digests);
+            }
         } else {
-            let indices: Vec<usize> = statuses
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, ok)| ok.then_some(i))
-                .collect();
-            let digests = strategy.map_collect_vec(&indices, |&i| txs[i].digest());
-            excluded.extend(digests);
+            let statuses =
+                crate::report::status(r.certificate.reports(), n_participants, txs.len());
+            let accepted: Vec<Sha256Digest> =
+                if let Some(cached) = block_digests.get(&ancestor.digest()) {
+                    cached
+                        .iter()
+                        .zip(&statuses)
+                        .filter_map(|(&d, &ok)| ok.then_some(d))
+                        .collect()
+                } else {
+                    let indices: Vec<usize> = statuses
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, ok)| ok.then_some(i))
+                        .collect();
+                    strategy.map_collect_vec(&indices, |&i| txs[i].digest())
+                };
+            if !accepted.is_empty() {
+                excluded.push(Arc::new(accepted));
+            }
         }
     }
 }
 
-fn build_parent_digest_set(
+/// Removes from `candidates` every digest present in `older_excluded`, any accepted position
+/// of `parent_digests`, or `prefix_digests`.
+///
+/// Scans flat digest slices in parallel against the small candidate set so `prepare` pays
+/// nothing to construct exclusion hash sets when no top-up occurs.
+fn filter_topup_candidates<S: Strategy>(
+    candidates: &mut HashSet<Sha256Digest, RandomState>,
+    older_excluded: &[Arc<Vec<Sha256Digest>>],
     parent_digests: &[Sha256Digest],
-) -> (HashSet<Sha256Digest, RandomState>, bool) {
-    let mut set = HashSet::with_capacity_and_hasher(parent_digests.len(), RandomState::new());
-    let mut has_duplicates = false;
-    for &d in parent_digests {
-        if !set.insert(d) {
-            has_duplicates = true;
+    parent_statuses: Option<&[bool]>,
+    prefix_digests: &[Sha256Digest],
+    strategy: &S,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let collect_hits = |slice: &[Sha256Digest], set: &HashSet<Sha256Digest, RandomState>| {
+        strategy.fold(
+            slice,
+            Vec::new,
+            |mut hits, d| {
+                if set.contains(d) {
+                    hits.push(*d);
+                }
+                hits
+            },
+            |mut a, b| {
+                a.extend(b);
+                a
+            },
+        )
+    };
+    for slice in older_excluded {
+        for d in collect_hits(slice, candidates) {
+            candidates.remove(&d);
+        }
+        if candidates.is_empty() {
+            return;
         }
     }
-    (set, has_duplicates)
+    for d in collect_hits(prefix_digests, candidates) {
+        candidates.remove(&d);
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let parent_hits = parent_statuses.map_or_else(
+        || collect_hits(parent_digests, candidates),
+        |statuses| {
+            strategy.fold(
+                0..parent_digests.len(),
+                Vec::new,
+                |mut hits, i| {
+                    if statuses[i] && candidates.contains(&parent_digests[i]) {
+                        hits.push(parent_digests[i]);
+                    }
+                    hits
+                },
+                |mut a, b| {
+                    a.extend(b);
+                    a
+                },
+            )
+        },
+    );
+    for d in parent_hits {
+        candidates.remove(&d);
+    }
 }
 
 fn report_from_rejected(total_len: usize, rejected: &[u32]) -> Report {
@@ -692,7 +867,7 @@ pub struct Application<C: TagChecker, S: Strategy = Sequential> {
     notarizations: NotarizationCache,
     built: BuiltColumns,
     leader_reports: LeaderReports,
-    own_digests: OwnBlockDigests,
+    block_digests: BlockDigests,
     prepared: PreparedCache,
     strategy: S,
 }
@@ -723,7 +898,7 @@ impl<C: TagChecker> Application<C, Sequential> {
             notarizations: config.notarizations,
             built: config.built,
             leader_reports: config.leader_reports,
-            own_digests: OwnBlockDigests::new(),
+            block_digests: config.block_digests,
             prepared: PreparedCache::new(),
             strategy: Sequential,
         }
@@ -748,7 +923,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             notarizations: self.notarizations,
             built: self.built,
             leader_reports: self.leader_reports,
-            own_digests: self.own_digests,
+            block_digests: self.block_digests,
             prepared: self.prepared,
             strategy,
         }
@@ -811,47 +986,52 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
         let me = self.me.clone();
         let n_participants =
             u32::try_from(self.participants.len()).expect("participant count fits u32");
-        let own_digests = self.own_digests.clone();
+        let block_digests = self.block_digests.clone();
         let pool = self.pool.clone();
         let max_transactions = self.max_transactions;
         let own_idx = self.my_index.get() as usize;
         let strategy = self.strategy.clone();
 
-        // Hash unexecuted ancestors, select the strict prefix, and unpack checker entries off
-        // the async worker thread in one blocking task.
+        // Look up or hash unexecuted ancestors, select the strict prefix, and unpack checker
+        // entries off the async worker thread in one blocking task.
         let (parent_digests, older_excluded, selection, extracted) =
             run_blocking(&context, "prepare_select", move || {
-                let parent_digests: Arc<[Sha256Digest]> = if parent.height() == Height::zero()
+                let parent_digests: Arc<Vec<Sha256Digest>> = if parent.height() == Height::zero()
                     || parent.inner().transactions().is_empty()
                 {
-                    Arc::from([])
-                } else if let Some(cached) = own_digests.get(&parent.digest()) {
+                    Arc::new(Vec::new())
+                } else if let Some(cached) = block_digests.get(&parent.digest()) {
                     cached
                 } else {
-                    strategy
-                        .map_collect_vec(parent.inner().transactions(), |tx| tx.digest())
-                        .into()
+                    Arc::new(
+                        strategy.map_collect_vec(parent.inner().transactions(), |tx| tx.digest()),
+                    )
                 };
-                let mut older_excluded: Vec<Sha256Digest> = Vec::new();
+                let mut older_excluded: Vec<Arc<Vec<Sha256Digest>>> =
+                    Vec::with_capacity(older_ancestors.len());
                 for (older, child_r) in &older_ancestors {
                     record_excluded_ancestor_with(
                         &me,
                         n_participants,
-                        &own_digests,
+                        &block_digests,
                         older,
                         child_r.as_ref(),
                         &strategy,
                         &mut older_excluded,
                     );
                 }
-                let mut excluded =
-                    Vec::with_capacity(parent_digests.len().saturating_add(older_excluded.len()));
-                excluded.extend_from_slice(&parent_digests);
-                excluded.extend_from_slice(&older_excluded);
-                let selection = pool.select_excluding_snapshot(
+                let mut excluded_slices: Vec<&[Sha256Digest]> =
+                    Vec::with_capacity(1 + older_excluded.len());
+                if !parent_digests.is_empty() {
+                    excluded_slices.push(&parent_digests);
+                }
+                for slice in &older_excluded {
+                    excluded_slices.push(slice);
+                }
+                let selection = pool.select_excluding_slices_snapshot(
                     max_transactions,
                     min_key_epoch..=block_key_epoch,
-                    &excluded,
+                    &excluded_slices,
                     &strategy,
                 );
                 let extracted = (!selection.submissions.is_empty())
@@ -861,35 +1041,17 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             .await?;
 
         let Some((transactions, entries, tx_digests)) = extracted else {
-            let parent_digests_for_set = Arc::clone(&parent_digests);
-            let (parent_digest_set, parent_has_duplicates, older_and_prefix_excluded) =
-                run_blocking(&context, "prepare_empty_sets", move || {
-                    let (parent_digest_set, parent_has_duplicates) =
-                        build_parent_digest_set(&parent_digests_for_set);
-                    let mut older_and_prefix_excluded =
-                        HashSet::with_capacity_and_hasher(older_excluded.len(), RandomState::new());
-                    older_and_prefix_excluded.extend(older_excluded);
-                    (
-                        parent_digest_set,
-                        parent_has_duplicates,
-                        older_and_prefix_excluded,
-                    )
-                })
-                .await?;
             return Some(PreparedPrefix {
                 height,
                 parent_leader_is_me,
                 walk_bounded,
                 parent_digests,
-                parent_digest_set,
-                parent_has_duplicates,
-                older_and_prefix_excluded,
+                older_excluded,
                 removal_epoch: selection.removal_epoch,
                 insert_epoch: selection.insert_epoch,
                 transactions: Vec::new(),
-                tx_digests: Arc::from([]),
+                tx_digests: Arc::new(Vec::new()),
                 body_parts: CompactTxBody::new(),
-                encoded_body: Bytes::from_static(&[0, 0]),
                 col_tags: (0..self.participants.len())
                     .map(|_| Tags::new(self.tag_bits))
                     .collect(),
@@ -897,53 +1059,31 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             });
         };
         let submissions = selection.submissions;
+        let acct_slots = selection.acct_slots;
+        let max_acct_slot = selection.max_acct_slot;
 
-        // Poll the checker alongside blocking body assembly, exclusion-set construction, and
-        // column transposes. Speculative tag checks rely on the pool admission invariant that
-        // every pooled submission already passed this validator's own MAC tag check at admission.
+        // Poll the checker alongside blocking body assembly and column transposes. Speculative
+        // tag checks rely on the pool admission invariant that every pooled submission already
+        // passed this validator's own MAC tag check at admission.
         let check_fut = self.checker.check_block(self.my_index, entries);
         let tag_bits = self.tag_bits;
         let n_participants_usize = self.participants.len();
         let strategy = self.strategy.clone();
-        let parent_digests_for_set = Arc::clone(&parent_digests);
-        let tx_digests_for_set = Arc::clone(&tx_digests);
         let body_and_cols_fut = run_blocking(&context, "prepare_body", move || {
-            let body_parts = CompactTxBody::from_transactions(&transactions);
-            let encoded_body = body_parts.encode();
+            let body_parts = CompactTxBody::from_transactions_with_slots(
+                &transactions,
+                &acct_slots,
+                max_acct_slot,
+                &strategy,
+            );
             let col_tags =
                 transpose_columns_with(tag_bits, n_participants_usize, &submissions, &strategy);
-            let (parent_digest_set, parent_has_duplicates) =
-                build_parent_digest_set(&parent_digests_for_set);
-            let mut older_and_prefix_excluded = HashSet::with_capacity_and_hasher(
-                older_excluded
-                    .len()
-                    .saturating_add(tx_digests_for_set.len()),
-                RandomState::new(),
-            );
-            older_and_prefix_excluded.extend(older_excluded);
-            older_and_prefix_excluded.extend(tx_digests_for_set.iter().copied());
-            (
-                transactions,
-                body_parts,
-                encoded_body,
-                col_tags,
-                parent_digest_set,
-                parent_has_duplicates,
-                older_and_prefix_excluded,
-            )
+            (transactions, body_parts, col_tags)
         });
         let (verdicts_res, body_and_cols_opt) =
             futures::future::join(check_fut, body_and_cols_fut).await;
         let verdicts = verdicts_res.ok()?;
-        let (
-            transactions,
-            body_parts,
-            encoded_body,
-            col_tags,
-            parent_digest_set,
-            parent_has_duplicates,
-            older_and_prefix_excluded,
-        ) = body_and_cols_opt?;
+        let (transactions, body_parts, col_tags) = body_and_cols_opt?;
         let rejected: Vec<u32> = verdicts
             .into_iter()
             .enumerate()
@@ -955,15 +1095,12 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             parent_leader_is_me,
             walk_bounded,
             parent_digests,
-            parent_digest_set,
-            parent_has_duplicates,
-            older_and_prefix_excluded,
+            older_excluded,
             removal_epoch: selection.removal_epoch,
             insert_epoch: selection.insert_epoch,
             transactions,
             tx_digests,
             body_parts,
-            encoded_body,
             col_tags,
             rejected,
         })
@@ -1077,43 +1214,54 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             }
 
             let me = self.me.clone();
-            let own_digests = self.own_digests.clone();
+            let block_digests = self.block_digests.clone();
             let pool = self.pool.clone();
             let max_transactions = self.max_transactions;
             let own_idx = self.my_index.get() as usize;
             let strategy = self.strategy.clone();
             run_blocking(&context, "propose_select", move || {
-                let mut excluded: Vec<Sha256Digest> =
-                    Vec::with_capacity(max_transactions.saturating_mul(2));
+                let mut excluded_arcs: Vec<Arc<Vec<Sha256Digest>>> =
+                    Vec::with_capacity(ancestors.len());
                 for (ancestor, child_r) in &ancestors {
                     record_excluded_ancestor_with(
                         &me,
                         n_participants,
-                        &own_digests,
+                        &block_digests,
                         ancestor,
                         child_r.as_ref(),
                         &strategy,
-                        &mut excluded,
+                        &mut excluded_arcs,
                     );
                 }
-                let submissions = pool.select_excluding_with_strategy(
+                let excluded_slices: Vec<&[Sha256Digest]> =
+                    excluded_arcs.iter().map(|s| s.as_slice()).collect();
+                let selection = pool.select_excluding_slices_snapshot(
                     max_transactions,
                     min_key_epoch..=block_key_epoch,
-                    &excluded,
+                    &excluded_slices,
                     &strategy,
                 );
-                if submissions.is_empty() {
+                if selection.submissions.is_empty() {
                     return None;
                 }
                 let (transactions, entries, tx_digests) =
-                    extract_txs_and_entries(&submissions, own_idx, &strategy);
-                Some((submissions, transactions, entries, tx_digests))
+                    extract_txs_and_entries(&selection.submissions, own_idx, &strategy);
+                Some((
+                    selection.submissions,
+                    selection.acct_slots,
+                    selection.max_acct_slot,
+                    transactions,
+                    entries,
+                    tx_digests,
+                ))
             })
             .await?
         };
 
         let round = consensus_context.round;
-        let Some((submissions, transactions, entries, tx_digests)) = selected_batch else {
+        let Some((submissions, acct_slots, max_acct_slot, transactions, entries, tx_digests)) =
+            selected_batch
+        else {
             let block = Block::new(consensus_context, height, notarization, Vec::new());
             let digested = Digested::compute(block, &self.strategy).await;
             let digest = digested.digest();
@@ -1138,7 +1286,13 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
         let participants = self.participants.clone();
         let strategy = self.strategy.clone();
         let build_fut = run_blocking(&context, "propose_cold_build", move || {
-            let encoded_body = encode_transactions(&transactions);
+            let encoded_body = CompactTxBody::from_transactions_with_slots(
+                &transactions,
+                &acct_slots,
+                max_acct_slot,
+                &strategy,
+            )
+            .into_encoded();
             let block = Block::with_encoded_body(
                 consensus_context,
                 height,
@@ -1157,7 +1311,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
         let verdicts = verdicts_res.ok()?;
         let (digested, encoded) = build_opt?;
         let digest = digested.digest();
-        self.own_digests.insert(digest, tx_digests);
+        self.block_digests.insert(digest, tx_digests);
         self.built.insert_encoded(digest, encoded);
 
         let report = if verdicts.iter().all(|&v| v) {
@@ -1201,50 +1355,51 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             let pool = self.pool.clone();
             let own_idx = self.my_index.get() as usize;
             let strategy = self.strategy.clone();
-            let older_and_prefix_excluded = std::mem::take(&mut prefix.older_and_prefix_excluded);
-            let parent_digest_set = std::mem::take(&mut prefix.parent_digest_set);
+            let older_excluded = std::mem::take(&mut prefix.older_excluded);
             let parent_digests = Arc::clone(&prefix.parent_digests);
-            let parent_has_duplicates = prefix.parent_has_duplicates;
+            let prefix_digests = Arc::clone(&prefix.tx_digests);
             let since_insert_epoch = prefix.insert_epoch;
             let r_for_topup = parent_has_rejection.then(|| notarization.clone()).flatten();
 
             run_blocking(&context, "propose_topup_select", move || {
-                let (released_digests, rejected_set) = if let Some(r) = r_for_topup {
+                let (parent_statuses, released_digests) = if let Some(r) = r_for_topup {
                     let statuses = crate::report::status(
                         r.certificate.reports(),
                         n_participants,
                         parent_digests.len(),
                     );
-                    let mut rejected_set: HashSet<Sha256Digest, RandomState> =
-                        HashSet::with_hasher(RandomState::new());
-                    let mut released = Vec::new();
-                    for (&digest, &ok) in parent_digests.iter().zip(&statuses) {
-                        if !ok && rejected_set.insert(digest) {
-                            released.push(digest);
-                        }
-                    }
-                    if parent_has_duplicates && !rejected_set.is_empty() {
-                        for (&digest, &ok) in parent_digests.iter().zip(&statuses) {
-                            if ok {
-                                rejected_set.remove(&digest);
-                            }
-                        }
-                        released.retain(|d| rejected_set.contains(d));
-                    }
-                    (released, rejected_set)
+                    let released: Vec<Sha256Digest> = parent_digests
+                        .iter()
+                        .zip(&statuses)
+                        .filter_map(|(&digest, &ok)| (!ok).then_some(digest))
+                        .collect();
+                    (Some(statuses), released)
                 } else {
-                    (Vec::new(), HashSet::with_hasher(RandomState::new()))
+                    (None, Vec::new())
                 };
 
+                let mut candidates = pool.collect_topup_candidate_digests(
+                    min_key_epoch..=block_key_epoch,
+                    since_insert_epoch,
+                    &released_digests,
+                );
+                filter_topup_candidates(
+                    &mut candidates,
+                    &older_excluded,
+                    &parent_digests,
+                    parent_statuses.as_deref(),
+                    &prefix_digests,
+                    &strategy,
+                );
+                if candidates.is_empty() {
+                    return None;
+                }
                 let added = pool.select_topup(
                     remaining,
                     min_key_epoch..=block_key_epoch,
                     since_insert_epoch,
                     &released_digests,
-                    |d| {
-                        older_and_prefix_excluded.contains(d)
-                            || (parent_digest_set.contains(d) && !rejected_set.contains(d))
-                    },
+                    |d| !candidates.contains(d),
                 );
                 if added.is_empty() {
                     return None;
@@ -1264,7 +1419,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             let strategy = self.strategy.clone();
             let prefix_height = prefix.height;
             let transactions = prefix.transactions;
-            let encoded_body = prefix.encoded_body;
+            let encoded_body = prefix.body_parts.into_encoded();
             let col_tags = prefix.col_tags;
             let (digested, encoded) = run_blocking(&context, "propose_finalize", move || {
                 let block = Block::with_encoded_body(
@@ -1283,7 +1438,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             .await?;
             let digest = digested.digest();
             if !prefix.tx_digests.is_empty() {
-                self.own_digests.insert(digest, prefix.tx_digests);
+                self.block_digests.insert(digest, prefix.tx_digests);
             }
             self.built.insert_encoded(digest, encoded);
             self.leader_reports.insert(round, digest, report);
@@ -1299,7 +1454,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             Vec::with_capacity(prefix.tx_digests.len() + added_digests.len());
         combined_digests.extend_from_slice(&prefix.tx_digests);
         combined_digests.extend_from_slice(&added_digests);
-        let combined_digests: Arc<[Sha256Digest]> = combined_digests.into();
+        let combined_digests = Arc::new(combined_digests);
 
         // Poll the checker alongside incremental body assembly, block hashing, and in-place
         // column extension and encoding.
@@ -1309,11 +1464,10 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
         let strategy = self.strategy.clone();
         let prefix_height = prefix.height;
         let mut transactions = prefix.transactions;
-        let mut body_parts = prefix.body_parts;
+        let body_parts = prefix.body_parts;
         let prefix_col_tags = prefix.col_tags;
         let build_fut = run_blocking(&context, "propose_topup_build", move || {
-            body_parts.append(&added_txs);
-            let encoded_body = body_parts.encode();
+            let encoded_body = body_parts.append_and_encode(&added_txs, &strategy);
             transactions.extend(added_txs);
             let block = Block::with_encoded_body(
                 consensus_context,
@@ -1358,7 +1512,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
         let (digested, encoded) = build_opt?;
         let digest = digested.digest();
         let report = report_from_prefix_and_added(prefix_len, &prefix.rejected, &added_verdicts);
-        self.own_digests.insert(digest, combined_digests);
+        self.block_digests.insert(digest, combined_digests);
         self.built.insert_encoded(digest, encoded);
         self.leader_reports.insert(round, digest, report);
         #[cfg(test)]
@@ -1415,7 +1569,9 @@ pub(crate) fn verify_public_block<R: CryptoRng, S: Strategy>(
     Some(proposer)
 }
 
-/// Checks `tags` against `block.transactions` through `checker` and inserts the resulting
+/// Checks `tags` against `block.transactions` through `checker`, records the block's
+/// transaction digests in `block_digests` before awaiting the checker (so an entry exists for any
+/// non-empty block whose column check started, valid or not), and inserts the resulting
 /// [`Report`] into `scheme.reports()` under `(round, commitment)`.
 ///
 /// Returns `false` if `tags` has the wrong length or bit width, or if `checker` has stopped.
@@ -1429,18 +1585,23 @@ pub(crate) async fn check_column_and_record_report<C: TagChecker, S: Strategy>(
     proposer: Participant,
     block: &Block,
     tags: &Tags,
+    block_digests: &BlockDigests,
     strategy: &S,
 ) -> bool {
     if tags.len() != block.transactions().len() || tags.bits() != tag_bits {
         return false;
     }
     let txs = block.transactions();
-    let indices: Vec<usize> = (0..txs.len()).collect();
-    let entries: Vec<CheckEntry> = strategy.map_collect_vec(&indices, |&i| {
+    let n = txs.len();
+    let entries: Vec<CheckEntry> = strategy.map_collect_vec(0..n, |i| {
         let tx = &txs[i];
         let tag = tags.get(i).unwrap_or_else(Tag::zero);
         (tx.epoch, tx.account, tx.digest(), tag)
     });
+    if n > 0 {
+        let tx_digests = Arc::new(strategy.map_collect_vec(&entries, |entry| entry.2));
+        block_digests.insert(block.digest(), tx_digests);
+    }
     let Ok(verdicts) = checker.check_block(proposer, entries).await else {
         return false;
     };
@@ -1525,7 +1686,7 @@ mod tests {
         simplex::types::{Proposal, Subject},
         types::Round,
     };
-    use commonware_cryptography::{Digest as _, certificate::Scheme as _};
+    use commonware_cryptography::certificate::Scheme as _;
     use commonware_runtime::{
         Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     };
@@ -1585,6 +1746,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: built.clone(),
                 leader_reports: leader_reports.clone(),
+                block_digests: BlockDigests::new(),
             });
 
             // View 0 parent (genesis): propose resolves immediately with notarization == None.
@@ -1698,6 +1860,7 @@ mod tests {
                 notarizations: NotarizationCache::new(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
 
             let genesis = Digested::compute(Block::genesis(test_coding_cfg()), &Sequential).await;
@@ -1767,6 +1930,7 @@ mod tests {
                     proposer,
                     b1.inner(),
                     &tags1,
+                    &BlockDigests::new(),
                     &Sequential,
                 )
                 .await
@@ -1834,6 +1998,7 @@ mod tests {
                     proposer,
                     b2.inner(),
                     &tags2,
+                    &BlockDigests::new(),
                     &Sequential,
                 )
                 .await
@@ -1883,6 +2048,7 @@ mod tests {
                     proposer,
                     b4.inner(),
                     &tags4,
+                    &BlockDigests::new(),
                     &Sequential,
                 )
                 .await
@@ -1968,6 +2134,7 @@ mod tests {
                 notarizations: cache.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
 
             let genesis = Digested::compute(Block::genesis(test_coding_cfg()), &Sequential).await;
@@ -2225,6 +2392,7 @@ mod tests {
                     Participant::new(2),
                     b2_ok.inner(),
                     &Tags::new(64),
+                    &BlockDigests::new(),
                     &Sequential,
                 )
                 .await
@@ -2312,6 +2480,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: leader_reports.clone(),
+                block_digests: BlockDigests::new(),
             });
 
             let sign_r = |view: u64, payload: BlockCommitment| {
@@ -2538,6 +2707,7 @@ mod tests {
                 notarizations: restart_notarizations.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             let rev_chain: VecDeque<Digested<Block>> = chain.iter().rev().cloned().collect();
 
@@ -2801,6 +2971,7 @@ mod tests {
                     notarizations,
                     built: BuiltColumns::new(),
                     leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
                 });
                 let ctx3 = SimplexContext {
                     round: Round::new(Epoch::zero(), View::new(3)),
@@ -2922,6 +3093,7 @@ mod tests {
                 notarizations,
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             let rev_chain: VecDeque<Digested<Block>> = chain.iter().rev().cloned().collect();
             let reads = Arc::new(AtomicUsize::new(0));
@@ -3036,6 +3208,7 @@ mod tests {
                 notarizations,
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             let rev_chain: VecDeque<Digested<Block>> = chain.iter().rev().cloned().collect();
             let ctx51 = SimplexContext {
@@ -3340,6 +3513,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: built.clone(),
                 leader_reports: leader_reports.clone(),
+                block_digests: BlockDigests::new(),
             });
 
             // Simulate one failed tag on sub_new_b so the staged report is non-empty and
@@ -3453,6 +3627,7 @@ mod tests {
                 notarizations,
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
 
             // Prepare speculatively on guessed_parent (which contains sub_a, so prepared body only
@@ -3563,6 +3738,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
 
             // (a) Matching (round, parent): prepare runs to completion and returns Wait before
@@ -3621,6 +3797,7 @@ mod tests {
                 notarizations: notarizations2.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             let (entered_rx2, release_tx2) = checker.arm_pause();
             let mut app_prep2 = app2.clone();
@@ -3722,6 +3899,7 @@ mod tests {
                 notarizations: NotarizationCache::new(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
 
             let reads = Arc::new(AtomicUsize::new(0));
@@ -3801,6 +3979,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: leader_reports.clone(),
+                block_digests: BlockDigests::new(),
             });
             let ctx2 = SimplexContext {
                 round: Round::new(Epoch::zero(), View::new(2)),
@@ -3858,6 +4037,7 @@ mod tests {
                 notarizations: notarizations_full.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             assert!(matches!(
                 app_full
@@ -3921,6 +4101,7 @@ mod tests {
                 notarizations: notarizations_own.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             let ctx_own = SimplexContext {
                 round: Round::new(Epoch::zero(), View::new(2)),
@@ -3998,6 +4179,7 @@ mod tests {
                 notarizations: notarizations_dup.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             let ctx_dup = SimplexContext {
                 round: Round::new(Epoch::zero(), View::new(2)),
@@ -4050,16 +4232,13 @@ mod tests {
                 height: Height::new(h),
                 parent_leader_is_me: false,
                 walk_bounded: false,
-                parent_digests: Arc::from([]),
-                parent_digest_set: HashSet::with_hasher(RandomState::new()),
-                parent_has_duplicates: false,
-                older_and_prefix_excluded: HashSet::with_hasher(RandomState::new()),
+                parent_digests: Arc::new(Vec::new()),
+                older_excluded: Vec::new(),
                 removal_epoch: 0,
                 insert_epoch: 0,
                 transactions: Vec::new(),
-                tx_digests: Arc::from([]),
+                tx_digests: Arc::new(Vec::new()),
                 body_parts: CompactTxBody::new(),
-                encoded_body: Bytes::from_static(&[0, 0]),
                 col_tags: Vec::new(),
                 rejected: Vec::new(),
             };
@@ -4213,6 +4392,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: leader_reports.clone(),
+                block_digests: BlockDigests::new(),
             });
 
             let ctx2 = SimplexContext {
@@ -4344,6 +4524,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: built.clone(),
                 leader_reports: leader_reports.clone(),
+                block_digests: BlockDigests::new(),
             });
 
             // Prefix entry fails own check, and second late entry fails own check: combined report
@@ -4424,6 +4605,7 @@ mod tests {
                 notarizations: notarizations_empty.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             assert!(matches!(
                 app_empty
@@ -4518,6 +4700,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
 
             let ctx_deep = SimplexContext {
@@ -4606,6 +4789,7 @@ mod tests {
                 notarizations: notarizations2.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
 
             let ctx_unbounded = SimplexContext {
@@ -4692,6 +4876,7 @@ mod tests {
                 notarizations: notarizations.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
 
             // Case 1: parent notarizes/certifies at t = 50 ms while slow prepare (200 ms) is
@@ -4762,6 +4947,7 @@ mod tests {
                 notarizations: notarizations2.clone(),
                 built: BuiltColumns::new(),
                 leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
             });
             let ctx3 = SimplexContext {
                 round: Round::new(Epoch::zero(), View::new(3)),
@@ -4801,5 +4987,407 @@ mod tests {
             assert_eq!(app2.prepare_stats(), (1, 1));
             assert_eq!(blk2.inner().transactions(), &[sub.transaction]);
         });
+    }
+
+    #[test]
+    fn filter_topup_candidates_rejects_older_ancestor_accepted_parent_and_prefix() {
+        let d_older = Sha256Digest::from([1u8; 32]);
+        let d_prefix = Sha256Digest::from([2u8; 32]);
+        let d_parent_ok = Sha256Digest::from([3u8; 32]);
+        let d_parent_dup = Sha256Digest::from([4u8; 32]);
+        let d_parent_rej = Sha256Digest::from([5u8; 32]);
+        let d_fresh = Sha256Digest::from([6u8; 32]);
+
+        // With rejecting parent R: d_parent_dup is accepted at pos 0 and rejected at pos 1,
+        // so it must be excluded, while d_parent_rej is rejected only and stays eligible.
+        let mut cands: HashSet<Sha256Digest, RandomState> =
+            HashSet::with_hasher(RandomState::new());
+        for d in [
+            d_older,
+            d_prefix,
+            d_parent_ok,
+            d_parent_dup,
+            d_parent_rej,
+            d_fresh,
+        ] {
+            cands.insert(d);
+        }
+        let older_arc = Arc::new(vec![d_older]);
+        filter_topup_candidates(
+            &mut cands,
+            std::slice::from_ref(&older_arc),
+            &[d_parent_dup, d_parent_dup, d_parent_ok, d_parent_rej],
+            Some(&[true, false, true, false]),
+            &[d_prefix],
+            &Sequential,
+        );
+        assert!(!cands.contains(&d_older));
+        assert!(!cands.contains(&d_prefix));
+        assert!(!cands.contains(&d_parent_ok));
+        assert!(!cands.contains(&d_parent_dup));
+        assert!(cands.contains(&d_parent_rej));
+        assert!(cands.contains(&d_fresh));
+
+        // With all-yes parent R (statuses = None): every parent digest is excluded.
+        let mut cands_all_yes: HashSet<Sha256Digest, RandomState> =
+            HashSet::with_hasher(RandomState::new());
+        for d in [d_older, d_prefix, d_parent_rej, d_fresh] {
+            cands_all_yes.insert(d);
+        }
+        filter_topup_candidates(
+            &mut cands_all_yes,
+            std::slice::from_ref(&older_arc),
+            &[d_parent_rej],
+            None,
+            &[d_prefix],
+            &Sequential,
+        );
+        assert_eq!(cands_all_yes.len(), 1);
+        assert!(cands_all_yes.contains(&d_fresh));
+
+        // Parallel 2-thread Rayon pass over several thousand digests so Rayon splits slices and
+        // invokes the fold reduce closures on older, prefix, and status-filtered parent scans.
+        let parallel = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(2)),
+        )
+        .unwrap();
+        let make_d = |tag: u8, idx: u32| -> Sha256Digest {
+            let mut raw = [0u8; 32];
+            raw[0] = tag;
+            raw[1..5].copy_from_slice(&idx.to_le_bytes());
+            Sha256Digest::from(raw)
+        };
+        let older_large = Arc::new((0..4096u32).map(|i| make_d(1, i)).collect());
+        let prefix_large: Vec<Sha256Digest> = (0..4096u32).map(|i| make_d(2, i)).collect();
+        let parent_large: Vec<Sha256Digest> = (0..4096u32).map(|i| make_d(3, i)).collect();
+        let parent_statuses: Vec<bool> = (0..4096u32).map(|i| i % 2 == 0).collect();
+
+        let mut par_cands: HashSet<Sha256Digest, RandomState> =
+            HashSet::with_hasher(RandomState::new());
+        let mut expected_kept: HashSet<Sha256Digest, RandomState> =
+            HashSet::with_hasher(RandomState::new());
+        for i in (0..4096u32).step_by(17) {
+            par_cands.insert(make_d(1, i));
+            par_cands.insert(make_d(2, i));
+            let pd = make_d(3, i);
+            par_cands.insert(pd);
+            if i % 2 == 1 {
+                expected_kept.insert(pd);
+            }
+            let fresh = make_d(4, i);
+            par_cands.insert(fresh);
+            expected_kept.insert(fresh);
+        }
+        filter_topup_candidates(
+            &mut par_cands,
+            std::slice::from_ref(&older_large),
+            &parent_large,
+            Some(&parent_statuses),
+            &prefix_large,
+            &parallel,
+        );
+        assert_eq!(par_cands, expected_kept);
+    }
+
+    #[test]
+    fn transpose_columns_with_tiled_matches_column_iter() {
+        let parallel = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(2)),
+        )
+        .unwrap();
+        let n_participants = 17usize;
+        let key = crate::tag::TagKey::new([0x5au8; 32]);
+        for (tag_bits, count) in [(13u32, 2100usize), (25, 2048), (25, 2500), (64, 1025)] {
+            let mut submissions = Vec::with_capacity(count);
+            for i in 0..count {
+                let acct = Account::from_bytes([(i & 0xff) as u8; 32]);
+                let tx = Transaction {
+                    account: acct,
+                    epoch: Epoch::zero(),
+                    nonce: i as u64,
+                    to: acct,
+                    amount: 1,
+                };
+                let digest = tx.digest();
+                let mut tags = Tags::new(tag_bits);
+                for v in 0..n_participants {
+                    let tag = key.tag(
+                        crate::tag::Binding::Proposer,
+                        Epoch::zero(),
+                        Participant::new(v as u32),
+                        &digest,
+                        tag_bits,
+                    );
+                    tags.push(&tag);
+                }
+                submissions.push((
+                    digest,
+                    Arc::new(Submission {
+                        transaction: tx,
+                        tags,
+                    }),
+                ));
+            }
+            let got = transpose_columns_with(tag_bits, n_participants, &submissions, &parallel);
+            assert_eq!(got.len(), n_participants);
+            let sub_tags: Vec<&Tags> = submissions.iter().map(|(_, s)| &s.tags).collect();
+            for (v, col) in got.iter().enumerate() {
+                let expected =
+                    Tags::from_column_iter(tag_bits, v, sub_tags.len(), sub_tags.iter().copied());
+                assert_eq!(
+                    *col, expected,
+                    "mismatch for tag_bits={tag_bits} count={count} col={v}"
+                );
+            }
+        }
+
+        // Mixed uniform first tile (0..1024) and non-uniform second tile (row 1200 short by 2).
+        let tag_bits = 25u32;
+        let count = 1500usize;
+        let mut mixed = Vec::with_capacity(count);
+        for i in 0..count {
+            let acct = Account::from_bytes([(i & 0xff) as u8; 32]);
+            let tx = Transaction {
+                account: acct,
+                epoch: Epoch::zero(),
+                nonce: i as u64,
+                to: acct,
+                amount: 1,
+            };
+            let digest = tx.digest();
+            let row_len = if i == 1200 {
+                n_participants - 2
+            } else {
+                n_participants
+            };
+            let mut tags = Tags::new(tag_bits);
+            for v in 0..row_len {
+                let tag = key.tag(
+                    crate::tag::Binding::Proposer,
+                    Epoch::zero(),
+                    Participant::new(v as u32),
+                    &digest,
+                    tag_bits,
+                );
+                tags.push(&tag);
+            }
+            mixed.push((
+                digest,
+                Arc::new(Submission {
+                    transaction: tx,
+                    tags,
+                }),
+            ));
+        }
+        let got_mixed = transpose_columns_with(tag_bits, n_participants, &mixed, &parallel);
+        let mixed_tags: Vec<&Tags> = mixed.iter().map(|(_, s)| &s.tags).collect();
+        for (v, col) in got_mixed.iter().enumerate() {
+            let expected =
+                Tags::from_column_iter(tag_bits, v, mixed_tags.len(), mixed_tags.iter().copied());
+            assert_eq!(*col, expected, "mixed-tile mismatch for col={v}");
+        }
+    }
+
+    #[test]
+    fn check_column_populates_block_digests_reused_by_foreign_ancestor() {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_APP_BD_TEST", 6);
+        deterministic::Runner::seeded(509).start(move |context| async move {
+            let (checker, checker_mb) = Checker::init(
+                context.child("chk"),
+                CheckerConfig {
+                    partition_prefix: "blk_digests".into(),
+                    binding: Binding::Proposer,
+                    tag_bits: 64,
+                    page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                    write_buffer: NZUsize!(4096),
+                    replay_buffer: NZUsize!(4096),
+                    mailbox_size: NZUsize!(64),
+                },
+            )
+            .await;
+            let _chk_h = checker.start();
+            let alice = Account::from_bytes([0x11; 32]);
+            let bob = Account::from_bytes([0x22; 32]);
+            let k0 = checker_mb.key(Epoch::zero(), alice).await.unwrap().unwrap();
+            let proposer = Participant::new(0);
+            let tx0 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to: bob,
+                amount: 10,
+            };
+            let tx1 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to: bob,
+                amount: 20,
+            };
+            let d0 = tx0.digest();
+            let d1 = tx1.digest();
+            let mut tags = Tags::new(64);
+            tags.push(&k0.tag(Binding::Proposer, Epoch::zero(), proposer, &d0, 64));
+            tags.push(&k0.tag(Binding::Proposer, Epoch::zero(), proposer, &d1, 64));
+
+            let genesis = Digested::compute(Block::genesis(test_coding_cfg()), &Sequential).await;
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let ctx = SimplexContext {
+                round,
+                leader: fix.participants[0].clone(),
+                parent: (View::zero(), test_commitment(genesis.digest())),
+            };
+            let blk = Digested::compute(
+                Block::new(ctx, Height::new(1), None, vec![tx0, tx1]),
+                &Sequential,
+            )
+            .await;
+            let commit = test_commitment(blk.digest());
+            let cache = BlockDigests::new();
+            assert!(cache.get(&blk.digest()).is_none());
+            assert!(
+                check_column_and_record_report(
+                    &fix.schemes[1],
+                    &checker_mb,
+                    64,
+                    round,
+                    commit,
+                    proposer,
+                    blk.inner(),
+                    &tags,
+                    &cache,
+                    &Sequential,
+                )
+                .await
+            );
+            let cached = cache
+                .get(&blk.digest())
+                .expect("vote-gate column check must populate BlockDigests");
+            assert_eq!(cached.as_slice(), &[d0, d1]);
+
+            let make_r = |r_round: Round, report: Report| {
+                let proposal = Proposal {
+                    round: r_round,
+                    parent: View::zero(),
+                    payload: commit,
+                };
+                let subject = Subject::Notarize {
+                    proposal: &proposal,
+                };
+                let mut atts = Vec::new();
+                for s in &fix.schemes {
+                    s.reports()
+                        .insert(proposal.round, proposal.payload.as_ref(), report.clone());
+                    atts.push(s.sign(subject).unwrap());
+                }
+                let cert = fix
+                    .verifier
+                    .assemble(non_empty![@atts], &Sequential)
+                    .unwrap();
+                Notarization {
+                    proposal,
+                    certificate: cert,
+                }
+            };
+
+            // Foreign ancestor exclusion reuses the cached Arc directly on an all-yes R.
+            let r_all_yes = make_r(Round::new(Epoch::zero(), View::new(2)), Report::empty());
+            let mut excluded = Vec::new();
+            record_excluded_ancestor_with(
+                &fix.participants[1],
+                6,
+                &cache,
+                &blk,
+                Some(&r_all_yes),
+                &Sequential,
+                &mut excluded,
+            );
+            assert_eq!(excluded.len(), 1);
+            assert!(Arc::ptr_eq(&excluded[0], &cached));
+
+            // Foreign ancestor with a rejection filters the cached slice without re-hashing.
+            let r_rej0 = make_r(
+                Round::new(Epoch::zero(), View::new(3)),
+                Report::new(&[false, true]),
+            );
+            let mut excluded_rej = Vec::new();
+            record_excluded_ancestor_with(
+                &fix.participants[1],
+                6,
+                &cache,
+                &blk,
+                Some(&r_rej0),
+                &Sequential,
+                &mut excluded_rej,
+            );
+            assert_eq!(excluded_rej.len(), 1);
+            assert_eq!(excluded_rej[0].as_slice(), &[d1]);
+        });
+    }
+
+    #[test]
+    fn block_digests_evicts_oldest_past_capacity_and_records_block() {
+        let cache = BlockDigests::new();
+        let keys: Vec<Sha256Digest> = (0..(BLOCK_DIGESTS_CAPACITY + 3))
+            .map(|i| Sha256Digest::from([i as u8 + 1; 32]))
+            .collect();
+        for (i, &k) in keys.iter().take(BLOCK_DIGESTS_CAPACITY).enumerate() {
+            cache.insert(k, Arc::new(vec![Sha256Digest::from([i as u8; 32])]));
+        }
+        // Duplicate insert for an already-present key does not evict or reorder.
+        cache.insert(keys[0], Arc::new(vec![Sha256Digest::from([0xff; 32])]));
+        assert_eq!(
+            cache.get(&keys[0]).unwrap().as_slice(),
+            &[Sha256Digest::from([0u8; 32])]
+        );
+        for &k in &keys[..BLOCK_DIGESTS_CAPACITY] {
+            assert!(cache.get(&k).is_some());
+        }
+
+        // Inserting 3 more entries evicts keys[0], keys[1], keys[2] in strict FIFO order.
+        for (offset, &k) in keys[BLOCK_DIGESTS_CAPACITY..].iter().enumerate() {
+            cache.insert(
+                k,
+                Arc::new(vec![Sha256Digest::from([100 + offset as u8; 32])]),
+            );
+            assert!(cache.get(&keys[offset]).is_none());
+            assert!(cache.get(&keys[offset + 1]).is_some());
+            assert!(cache.get(&k).is_some());
+        }
+
+        // Public record(&Digested<Block>) hashes and caches a non-empty block's transfers and
+        // skips empty blocks.
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_BD_REC_TEST", 6);
+        let genesis = futures::executor::block_on(Digested::compute(
+            Block::genesis(test_coding_cfg()),
+            &Sequential,
+        ));
+        let rec_cache = BlockDigests::new();
+        rec_cache.record(&genesis);
+        assert!(rec_cache.get(&genesis.digest()).is_none());
+
+        let tx = Transaction {
+            account: Account::from_bytes([0x33; 32]),
+            epoch: Epoch::zero(),
+            nonce: 7,
+            to: Account::from_bytes([0x44; 32]),
+            amount: 99,
+        };
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::zero(), View::new(1)),
+            leader: fix.participants[0].clone(),
+            parent: (View::zero(), test_commitment(genesis.digest())),
+        };
+        let blk = futures::executor::block_on(Digested::compute(
+            Block::new(ctx, Height::new(1), None, vec![tx]),
+            &Sequential,
+        ));
+        rec_cache.record(&blk);
+        assert_eq!(
+            rec_cache.get(&blk.digest()).unwrap().as_slice(),
+            &[tx.digest()]
+        );
     }
 }

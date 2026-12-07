@@ -24,6 +24,7 @@ use commonware_glue::{
     executor::Executed as ExecutorExecuted,
     transfers::{Account as TransferAccount, Change, Transfer},
 };
+use commonware_parallel::{Sequential, Strategy};
 use commonware_storage::{mmr, qmdb::sync::Target};
 use commonware_utils::{
     Participant,
@@ -594,53 +595,186 @@ const MAX_COMPACT_BLOCK_TX_SIZE: usize = Account::SIZE
 /// Minimum encoded bytes per transaction entry (four 1-byte varints plus 32-byte recipient).
 const MIN_COMPACT_BLOCK_ENTRY_SIZE: usize = 4 + Account::SIZE;
 
-/// Incremental builder for the canonical compact block body:
-/// `tx_count || sender_count || senders || entries`.
+/// Chunk size for parallel compact transaction entry encoding.
+const COMPACT_ENTRY_CHUNK: usize = 2048;
+
+/// Encoded canonical compact block body (`tx_count || sender_count || senders || entries`) with
+/// its sender table and entry offset retained for incremental suffix appends.
 ///
 /// Senders are assigned indices in first-appearance order, so appending suffix transactions
-/// leaves earlier entry bytes unchanged and requires one assembly copy on [`Self::encode`].
+/// leaves earlier entry bytes unchanged and requires one assembly copy on
+/// [`Self::append_and_encode`]. When no suffix is appended, [`Self::into_encoded`] hands off
+/// the pre-assembled [`Bytes`] without copying.
 pub(crate) struct CompactTxBody {
     tx_count: usize,
-    index_by_sender: HashMap<Account, u32, RandomState>,
     senders: Vec<Account>,
-    entries: Vec<u8>,
+    encoded: Bytes,
+    entries_offset: usize,
 }
 
 impl CompactTxBody {
-    /// Creates an empty compact body builder.
-    pub(crate) fn new() -> Self {
+    /// Creates an empty compact body.
+    pub(crate) const fn new() -> Self {
         Self {
             tx_count: 0,
-            index_by_sender: HashMap::with_hasher(RandomState::new()),
             senders: Vec::new(),
-            entries: Vec::new(),
+            encoded: Bytes::from_static(&[0, 0]),
+            entries_offset: 2,
         }
     }
 
-    /// Builds a compact body from `transactions` in first-appearance sender order.
-    pub(crate) fn from_transactions(transactions: &[Transaction]) -> Self {
+    /// Builds a compact body using dense per-account pool slot IDs (`acct_slots[i] < max_slot`)
+    /// so first-appearance sender indexing avoids 32-byte account hashing, then encodes entry
+    /// chunks in parallel with `strategy`.
+    pub(crate) fn from_transactions_with_slots<S: Strategy>(
+        transactions: &[Transaction],
+        acct_slots: &[u32],
+        max_slot: usize,
+        strategy: &S,
+    ) -> Self {
+        if transactions.is_empty() {
+            return Self::new();
+        }
+        assert_eq!(
+            transactions.len(),
+            acct_slots.len(),
+            "transactions and account slots length mismatch"
+        );
+        const UNASSIGNED: u32 = u32::MAX;
+        let mut slot_to_sender = vec![UNASSIGNED; max_slot];
+        let mut senders = Vec::with_capacity(transactions.len().min(max_slot));
+        let mut sender_indices = Vec::with_capacity(transactions.len());
+        for (tx, &slot) in transactions.iter().zip(acct_slots) {
+            let entry = &mut slot_to_sender[slot as usize];
+            let idx = if *entry == UNASSIGNED {
+                let next = u32::try_from(senders.len()).expect("sender table fits u32");
+                *entry = next;
+                senders.push(tx.account);
+                next
+            } else {
+                let existing = *entry;
+                assert_eq!(
+                    senders[existing as usize], tx.account,
+                    "account slot reused for distinct sender"
+                );
+                existing
+            };
+            sender_indices.push(idx);
+        }
+        Self::encode_from_indices(transactions, senders, &sender_indices, strategy)
+    }
+
+    /// Builds a compact body from `transactions` in first-appearance sender order, encoding entry
+    /// chunks in parallel with `strategy`.
+    pub(crate) fn from_transactions_with<S: Strategy>(
+        transactions: &[Transaction],
+        strategy: &S,
+    ) -> Self {
         if transactions.is_empty() {
             return Self::new();
         }
         let sender_cap = transactions.len().min(16_384);
-        let mut body = Self {
-            tx_count: 0,
-            index_by_sender: HashMap::with_capacity_and_hasher(sender_cap, RandomState::new()),
-            senders: Vec::with_capacity(sender_cap),
-            entries: Vec::with_capacity(transactions.len().saturating_mul(38)),
-        };
-        body.append(transactions);
-        body
+        let mut index_by_sender = HashMap::with_capacity_and_hasher(sender_cap, RandomState::new());
+        let mut senders = Vec::with_capacity(sender_cap);
+        let mut sender_indices = Vec::with_capacity(transactions.len());
+        for tx in transactions {
+            let idx = match index_by_sender.entry(tx.account) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let next = u32::try_from(senders.len()).expect("sender table fits u32");
+                    senders.push(tx.account);
+                    e.insert(next);
+                    next
+                }
+            };
+            sender_indices.push(idx);
+        }
+        Self::encode_from_indices(transactions, senders, &sender_indices, strategy)
     }
 
-    /// Appends `transactions` without re-encoding previously encoded entries.
-    pub(crate) fn append(&mut self, transactions: &[Transaction]) {
-        if transactions.is_empty() {
-            return;
+    fn encode_entry_chunks<S: Strategy>(
+        transactions: &[Transaction],
+        sender_indices: &[u32],
+        strategy: &S,
+    ) -> Vec<Vec<u8>> {
+        let ranges: Vec<std::ops::Range<usize>> = (0..transactions.len())
+            .step_by(COMPACT_ENTRY_CHUNK)
+            .map(|start| start..(start + COMPACT_ENTRY_CHUNK).min(transactions.len()))
+            .collect();
+        strategy.map_collect_vec(&ranges, |range| {
+            let mut buf = Vec::with_capacity(range.len().saturating_mul(38));
+            for (&idx, tx) in sender_indices[range.clone()]
+                .iter()
+                .zip(&transactions[range.clone()])
+            {
+                UInt(idx).write(&mut buf);
+                UInt(tx.epoch.get()).write(&mut buf);
+                UInt(tx.nonce).write(&mut buf);
+                tx.to.write(&mut buf);
+                UInt(tx.amount).write(&mut buf);
+            }
+            buf
+        })
+    }
+
+    fn encode_from_indices<S: Strategy>(
+        transactions: &[Transaction],
+        senders: Vec<Account>,
+        sender_indices: &[u32],
+        strategy: &S,
+    ) -> Self {
+        let chunks = Self::encode_entry_chunks(transactions, sender_indices, strategy);
+        let tx_count = u32::try_from(transactions.len()).expect("tx count fits u32");
+        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
+        let entries_len: usize = chunks.iter().map(Vec::len).sum();
+        let entries_offset = UInt(tx_count).encode_size()
+            + UInt(sender_count).encode_size()
+            + senders.len() * Account::SIZE;
+        let mut out = Vec::with_capacity(entries_offset + entries_len);
+        UInt(tx_count).write(&mut out);
+        UInt(sender_count).write(&mut out);
+        for sender in &senders {
+            sender.write(&mut out);
         }
-        self.entries.reserve(transactions.len().saturating_mul(38));
+        debug_assert_eq!(out.len(), entries_offset);
+        for chunk in &chunks {
+            out.extend_from_slice(chunk);
+        }
+        Self {
+            tx_count: transactions.len(),
+            senders,
+            encoded: Bytes::from(out),
+            entries_offset,
+        }
+    }
+
+    /// Consumes this builder and returns the already-assembled body bytes without copying.
+    pub(crate) fn into_encoded(self) -> Bytes {
+        self.encoded
+    }
+
+    /// Appends `transactions` to this prefix body without re-encoding prefix entries and returns
+    /// the combined canonical body bytes.
+    pub(crate) fn append_and_encode<S: Strategy>(
+        mut self,
+        transactions: &[Transaction],
+        strategy: &S,
+    ) -> Bytes {
+        if transactions.is_empty() {
+            return self.encoded;
+        }
+        let mut index_by_sender = HashMap::with_capacity_and_hasher(
+            self.senders
+                .len()
+                .saturating_add(transactions.len().min(4096)),
+            RandomState::new(),
+        );
+        for (i, &acct) in self.senders.iter().enumerate() {
+            index_by_sender.insert(acct, i as u32);
+        }
+        let mut added_indices = Vec::with_capacity(transactions.len());
         for tx in transactions {
-            let idx = match self.index_by_sender.entry(tx.account) {
+            let idx = match index_by_sender.entry(tx.account) {
                 std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let next = u32::try_from(self.senders.len()).expect("sender table fits u32");
@@ -649,34 +783,29 @@ impl CompactTxBody {
                     next
                 }
             };
-            UInt(idx).write(&mut self.entries);
-            UInt(tx.epoch.get()).write(&mut self.entries);
-            UInt(tx.nonce).write(&mut self.entries);
-            tx.to.write(&mut self.entries);
-            UInt(tx.amount).write(&mut self.entries);
+            added_indices.push(idx);
         }
-        self.tx_count += transactions.len();
-    }
-
-    /// Assembles the canonical `tx_count || sender_count || senders || entries` bytes with one
-    /// copy.
-    pub(crate) fn encode(&self) -> Bytes {
-        if self.tx_count == 0 {
-            return Bytes::from_static(&[0, 0]);
-        }
-        let tx_count = u32::try_from(self.tx_count).expect("tx count fits u32");
+        let added_chunks = Self::encode_entry_chunks(transactions, &added_indices, strategy);
+        let prev_entries = &self.encoded[self.entries_offset..];
+        let added_entries_len: usize = added_chunks.iter().map(Vec::len).sum();
+        let total_txs = self.tx_count + transactions.len();
+        let tx_count = u32::try_from(total_txs).expect("tx count fits u32");
         let sender_count = u32::try_from(self.senders.len()).expect("sender count fits u32");
         let total = UInt(tx_count).encode_size()
             + UInt(sender_count).encode_size()
             + self.senders.len() * Account::SIZE
-            + self.entries.len();
+            + prev_entries.len()
+            + added_entries_len;
         let mut out = Vec::with_capacity(total);
         UInt(tx_count).write(&mut out);
         UInt(sender_count).write(&mut out);
         for sender in &self.senders {
             sender.write(&mut out);
         }
-        out.extend_from_slice(&self.entries);
+        out.extend_from_slice(prev_entries);
+        for chunk in &added_chunks {
+            out.extend_from_slice(chunk);
+        }
         Bytes::from(out)
     }
 }
@@ -687,7 +816,7 @@ pub(crate) fn encode_transactions(transactions: &[Transaction]) -> Bytes {
     if transactions.is_empty() {
         return Bytes::from_static(&[0, 0]);
     }
-    CompactTxBody::from_transactions(transactions).encode()
+    CompactTxBody::from_transactions_with(transactions, &Sequential).into_encoded()
 }
 
 impl Write for Block {
@@ -2358,12 +2487,16 @@ mod tests {
             .collect();
         let mut combined_cross = prefix_127.clone();
         combined_cross.extend_from_slice(&suffix_cross);
-        let mut builder_cross = CompactTxBody::from_transactions(&prefix_127);
+        let parallel = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(commonware_utils::NZUsize!(2)),
+        )
+        .unwrap();
+        let slots_127: Vec<u32> = (0..127u32).map(|i| i * 2 + 1).collect();
+        let builder_cross =
+            CompactTxBody::from_transactions_with_slots(&prefix_127, &slots_127, 300, &parallel);
         assert_eq!(builder_cross.senders.len(), 127);
-        assert_eq!(builder_cross.encode(), encode_transactions(&prefix_127));
-        builder_cross.append(&suffix_cross);
-        assert_eq!(builder_cross.senders.len(), 152);
-        let encoded_cross = builder_cross.encode();
+        assert_eq!(builder_cross.encoded, encode_transactions(&prefix_127));
+        let encoded_cross = builder_cross.append_and_encode(&suffix_cross, &parallel);
         assert_eq!(encoded_cross, encode_transactions(&combined_cross));
         let decoded_cross = decode_transactions(&mut Copying(encoded_cross.as_ref()), 256).unwrap();
         assert_eq!(decoded_cross, combined_cross);
@@ -2378,23 +2511,36 @@ mod tests {
             (127, 20),
             (127, 64),
             (256, 256),
+            (4500, 2500),
         ] {
-            let mut make_tx = || Transaction {
-                account: sender_account(rng.random_range(0..200u16)),
-                epoch: Epoch::new(rng.random_range(0..=3)),
-                nonce: rng.random_range(0..10_000),
-                to: Account::from_bytes([rng.random_range(1..=200u8); 32]),
-                amount: rng.random_range(1..1_000_000),
+            let mut make_tx = || {
+                let id = rng.random_range(0..200u16);
+                let tx = Transaction {
+                    account: sender_account(id),
+                    epoch: Epoch::new(rng.random_range(0..=3)),
+                    nonce: rng.random_range(0..10_000),
+                    to: Account::from_bytes([rng.random_range(1..=200u8); 32]),
+                    amount: rng.random_range(1..1_000_000),
+                };
+                (tx, u32::from(id) * 3)
             };
-            let prefix: Vec<Transaction> = (0..prefix_len).map(|_| make_tx()).collect();
-            let suffix: Vec<Transaction> = (0..suffix_len).map(|_| make_tx()).collect();
+            let prefix_pairs: Vec<(Transaction, u32)> =
+                (0..prefix_len).map(|_| make_tx()).collect();
+            let prefix: Vec<Transaction> = prefix_pairs.iter().map(|(tx, _)| *tx).collect();
+            let prefix_slots: Vec<u32> = prefix_pairs.iter().map(|(_, s)| *s).collect();
+            let suffix: Vec<Transaction> = (0..suffix_len).map(|_| make_tx().0).collect();
             let mut combined = prefix.clone();
             combined.extend_from_slice(&suffix);
 
-            let mut builder = CompactTxBody::from_transactions(&prefix);
-            assert_eq!(builder.encode(), encode_transactions(&prefix));
-            builder.append(&suffix);
-            assert_eq!(builder.encode(), encode_transactions(&combined));
+            let builder =
+                CompactTxBody::from_transactions_with_slots(&prefix, &prefix_slots, 600, &parallel);
+            assert_eq!(builder.encoded, encode_transactions(&prefix));
+            assert_eq!(
+                builder.append_and_encode(&suffix, &parallel),
+                encode_transactions(&combined)
+            );
+            let builder_seq = CompactTxBody::from_transactions_with(&prefix, &Sequential);
+            assert_eq!(builder_seq.into_encoded(), encode_transactions(&prefix));
         }
     }
 }

@@ -11,7 +11,8 @@ use commonware_consensus::{
 use commonware_cryptography::{Digested, Digestible as _, sha256::Digest as Sha256Digest};
 use commonware_mac::{
     application::{
-        Application, BuiltColumns, Config as AppConfig, LeaderReports, NotarizationCache,
+        Application, BlockDigests, BuiltColumns, Config as AppConfig, LeaderReports,
+        NotarizationCache,
     },
     pool::{Pool, SharedPool},
     report,
@@ -85,6 +86,12 @@ fn bench_propose(c: &mut Criterion) {
             parent: (View::new(2), parent_commit),
         };
 
+        // Populate BlockDigests for grandparent and parent as MacVoteGate does when a follower
+        // column check starts before Application::prepare fires.
+        let block_digests = BlockDigests::new();
+        block_digests.record(&gp_digested);
+        block_digests.record(&parent_digested);
+
         // Cold Application::propose with parent notarization already available (no prior prepare).
         let cold_notarizations = NotarizationCache::new();
         cold_notarizations.insert(parent_notarization.clone());
@@ -101,6 +108,7 @@ fn bench_propose(c: &mut Criterion) {
             notarizations: cold_notarizations,
             built: BuiltColumns::new(),
             leader_reports: LeaderReports::new(),
+            block_digests: block_digests.clone(),
         })
         .with_strategy(strategy.clone());
 
@@ -123,6 +131,31 @@ fn bench_propose(c: &mut Criterion) {
                         app.propose((rt, ctx_i), from_iter([p, gp]), ()).await
                     });
                     black_box(blk.expect("propose returns block"))
+                });
+            },
+        );
+
+        // Speculative Application::prepare prefix build with two unexecuted ancestors (parent
+        // and grandparent) and the full pool.
+        c.bench_function(
+            &format!(
+                "{}::prepare_build/txs={} senders={} v={} t={}",
+                module_path!(),
+                case.txs,
+                case.senders,
+                VALIDATORS,
+                case.threads,
+            ),
+            |b| {
+                b.iter(|| {
+                    let mut app = cold_app.clone();
+                    let ctx_i = ctx.clone();
+                    let p = parent_digested.clone();
+                    let gp = gp_digested.clone();
+                    let handoff = checker.block_on("prep_build", move |rt| async move {
+                        app.prepare((rt, ctx_i), from_iter([p, gp]), ()).await
+                    });
+                    black_box(handoff)
                 });
             },
         );
@@ -155,6 +188,7 @@ fn bench_propose(c: &mut Criterion) {
                             notarizations: notarizations.clone(),
                             built: BuiltColumns::new(),
                             leader_reports: LeaderReports::new(),
+                            block_digests: block_digests.clone(),
                         })
                         .with_strategy(strategy.clone());
                         let ctx_i = ctx.clone();
@@ -222,6 +256,7 @@ fn bench_propose(c: &mut Criterion) {
                                 notarizations: notarizations.clone(),
                                 built: BuiltColumns::new(),
                                 leader_reports: LeaderReports::new(),
+                                block_digests: block_digests.clone(),
                             })
                             .with_strategy(strategy.clone());
                             let ctx_i = ctx.clone();
@@ -271,6 +306,28 @@ fn bench_propose(c: &mut Criterion) {
                         case.txs,
                         Epoch::zero()..=Epoch::zero(),
                         excluded_digests.iter().copied(),
+                    ))
+                });
+            },
+        );
+
+        // Parallel SharedPool::select_excluding_with_strategy with 2*txs exclusions.
+        c.bench_function(
+            &format!(
+                "{}::select_parallel/txs={} senders={} pool={} t={}",
+                module_path!(),
+                case.txs,
+                case.senders,
+                case.pool_entries,
+                case.threads,
+            ),
+            |b| {
+                b.iter(|| {
+                    black_box(shared_pool.select_excluding_with_strategy(
+                        case.txs,
+                        Epoch::zero()..=Epoch::zero(),
+                        &excluded_digests,
+                        &strategy,
                     ))
                 });
             },

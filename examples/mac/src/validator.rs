@@ -16,8 +16,8 @@
 use crate::{
     CONSENSUS_NAMESPACE, P2P_NAMESPACE,
     application::{
-        Application, BuiltColumns, Config as AppConfig, LeaderReports, NotarizationCache,
-        TagChecker,
+        Application, BlockDigests, BuiltColumns, Config as AppConfig, LeaderReports,
+        NotarizationCache, TagChecker,
     },
     checker::{Checker, Config as CheckerConfig, Mailbox as CheckerMailbox},
     column::{NetworkSender, ReceiverActor as ColumnReceiver},
@@ -938,6 +938,7 @@ where
     let notarizations = NotarizationCache::new();
     let built = BuiltColumns::new();
     let leader_reports = LeaderReports::new();
+    let block_digests = BlockDigests::new();
     let app = Application::new(AppConfig {
         me: me.clone(),
         participants: config.participants.clone(),
@@ -951,6 +952,7 @@ where
         notarizations: notarizations.clone(),
         built: built.clone(),
         leader_reports: leader_reports.clone(),
+        block_digests: block_digests.clone(),
     })
     .with_strategy(strategy.clone());
     let marshaled = Marshaled::new(
@@ -976,6 +978,7 @@ where
             columns,
             checker: tag_checker,
             leader_reports,
+            block_digests,
         },
     )
     .with_strategy(strategy.clone());
