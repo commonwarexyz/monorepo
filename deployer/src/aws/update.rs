@@ -4,7 +4,6 @@ use crate::aws::{
     CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, InstanceConfig, MONITORING_NAME,
     MONITORING_REGION, deployer_directory,
     ec2::{self, *},
-    instance_profile,
     s3::*,
     utils::*,
 };
@@ -44,9 +43,8 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
     }
 
     // Download the way the instances were launched for, whatever the environment says now
-    let instance_profile = instance_profile::deployed(&tag_directory, tag)?;
-    info!(?instance_profile, "loaded instance profile from metadata");
-    let access = ObjectAccess::for_instance_profile(instance_profile.as_deref());
+    let access = ObjectAccess::deployed(&tag_directory, tag)?;
+    info!(?access, "loaded download access from metadata");
 
     // Create a map from instance name to InstanceConfig for lookup
     let instance_map: HashMap<String, InstanceConfig> = config
@@ -58,7 +56,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
     // Upload updated binaries and configs to S3 and get their download URLs
     // Uses digest-based deduplication to avoid re-uploading identical files
     let bucket = Bucket::open(get_bucket_name()).await;
-    let downloads = Downloads::new(bucket, access).await?;
+    let downloads = Downloads::new(bucket, access.clone()).await?;
 
     // Upload unique binaries and configs (deduplicated by digest)
     info!("uploading unique binaries and configs to S3");
@@ -123,6 +121,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
 
     // Update each binary instance with limited concurrency to avoid SSH overload
     let private_key = private_key_path.to_str().unwrap();
+    let access = &access;
     stream::iter(binary_instances.into_iter().filter_map(|(name, ip)| {
         if instance_map.contains_key(&name) {
             let binary_url = instance_binary_urls[&name].clone();
@@ -150,7 +149,7 @@ async fn update_instance(
     ip: &str,
     binary_url: &str,
     config_url: &str,
-    access: ObjectAccess,
+    access: &ObjectAccess,
 ) -> Result<(), Error> {
     // Download the latest binary and config next to the running ones first, so a failed download
     // leaves the instance running its current version
@@ -180,7 +179,7 @@ async fn update_instance(
 
 /// Returns a command that downloads the binary and config to staging paths
 /// (`<file>.update`), verifies them, and makes the staged binary executable
-fn download_cmd(binary_url: &str, config_url: &str, access: ObjectAccess) -> String {
+fn download_cmd(binary_url: &str, config_url: &str, access: &ObjectAccess) -> String {
     let setup = access.download_setup();
     let download = access.download_command();
     format!(
@@ -221,7 +220,10 @@ mod tests {
 
     #[test]
     fn download_cmd_fails_when_a_download_fails() {
-        for access in [ObjectAccess::Presigned, ObjectAccess::InstanceProfile] {
+        for access in &[
+            ObjectAccess::Presigned,
+            ObjectAccess::InstanceProfile("instance-profile".to_string()),
+        ] {
             // A failed download can leave an empty or partial file behind.
             for (binary, config) in [("binary", "fail-empty"), ("fail-partial", "config")] {
                 let run = fake_downloads::run(
@@ -247,13 +249,17 @@ mod tests {
 
     #[test]
     fn download_cmd_uses_the_configured_access() {
-        let presigned = download_cmd("binary-url", "config-url", ObjectAccess::Presigned);
+        let presigned = download_cmd("binary-url", "config-url", &ObjectAccess::Presigned);
         assert!(presigned.contains(&format!(
             "\n{WGET} -O /home/ubuntu/binary.update 'binary-url' & pids=\"$pids $!\"\n{WGET} -O /home/ubuntu/config.conf.update 'config-url' & pids=\"$pids $!\"\n"
         )));
         assert!(!presigned.contains("s3_download"));
 
-        let role = download_cmd("binary-url", "config-url", ObjectAccess::InstanceProfile);
+        let role = download_cmd(
+            "binary-url",
+            "config-url",
+            &ObjectAccess::InstanceProfile("instance-profile".to_string()),
+        );
         assert!(role.contains("s3_download() {"));
         assert!(role.contains(
             "\ns3_download /home/ubuntu/binary.update 'binary-url' & pids=\"$pids $!\"\n"

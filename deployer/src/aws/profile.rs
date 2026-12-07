@@ -3,7 +3,6 @@
 use crate::aws::{
     CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, deployer_directory,
     ec2::{self, *},
-    instance_profile,
     s3::*,
     services::*,
     utils::{download_file, scp_download, ssh_execute},
@@ -62,9 +61,8 @@ pub async fn profile(
     let private_key = private_key_path.to_str().unwrap();
 
     // Download the way the instances were launched for, whatever the environment says now
-    let instance_profile = instance_profile::deployed(&tag_directory, tag)?;
-    info!(?instance_profile, "loaded instance profile from metadata");
-    let access = ObjectAccess::for_instance_profile(instance_profile.as_deref());
+    let access = ObjectAccess::deployed(&tag_directory, tag)?;
+    info!(?access, "loaded download access from metadata");
 
     // Query AWS to find the instance IP
     let ec2_client = ec2::create_client(Region::new(instance_region.clone())).await;
@@ -106,7 +104,7 @@ pub async fn profile(
 
     // Cache samply binary in S3 if needed and get its download URL
     let bucket = Bucket::create(get_bucket_name()).await?;
-    let downloads = Downloads::new(bucket, access).await?;
+    let downloads = Downloads::new(bucket, access.clone()).await?;
 
     // Cache samply archive in S3 and extract it on the instance
     let samply_s3_key = samply_bin_s3_key(SAMPLY_VERSION, arch);
@@ -144,7 +142,7 @@ pub async fn profile(
     ssh_execute(
         private_key,
         &instance_ip,
-        &profile_script(&samply_url, duration, access),
+        &profile_script(&samply_url, duration, &access),
     )
     .await?;
     info!("profile capture complete");
@@ -196,7 +194,7 @@ pub async fn profile(
 }
 
 /// Returns a script that installs samply if needed and records a profile of the binary
-fn profile_script(samply_url: &str, duration: u64, access: ObjectAccess) -> String {
+fn profile_script(samply_url: &str, duration: u64, access: &ObjectAccess) -> String {
     let setup = access.download_setup();
     let download = access.download_command();
     format!(
@@ -237,12 +235,16 @@ mod tests {
 
     #[test]
     fn profile_script_uses_the_configured_access() {
-        let presigned = profile_script("samply-url", 30, ObjectAccess::Presigned);
+        let presigned = profile_script("samply-url", 30, &ObjectAccess::Presigned);
         assert!(presigned.starts_with("set -e\n\n# Download and extract samply"));
         assert!(presigned.contains(&format!("    {WGET} -O /tmp/samply.tar.xz 'samply-url'\n")));
         assert!(!presigned.contains("s3_download"));
 
-        let role = profile_script("samply-url", 30, ObjectAccess::InstanceProfile);
+        let role = profile_script(
+            "samply-url",
+            30,
+            &ObjectAccess::InstanceProfile("instance-profile".to_string()),
+        );
         assert!(role.starts_with("set -e\n"));
         assert!(role.contains("s3_download() {"));
         assert!(role.contains("    s3_download /tmp/samply.tar.xz 'samply-url'\n"));

@@ -417,7 +417,6 @@ cfg_if::cfg_if! {
         mod create;
         pub mod ec2;
         mod images;
-        mod instance_profile;
         pub mod services;
         pub use create::create;
         mod update;

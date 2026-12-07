@@ -700,7 +700,7 @@ done
 /// Phase 1: Download files from S3 on monitoring instance
 pub(crate) fn install_monitoring_download_cmd(
     urls: &MonitoringUrls,
-    access: ObjectAccess,
+    access: &ObjectAccess,
 ) -> String {
     let setup = access.download_setup();
     let download = access.download_command();
@@ -925,7 +925,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {}
 }
 
 /// Phase 2: Download files from S3 on binary instances
-pub(crate) fn install_binary_download_cmd(urls: &InstanceUrls, access: ObjectAccess) -> String {
+pub(crate) fn install_binary_download_cmd(urls: &InstanceUrls, access: &ObjectAccess) -> String {
     let setup = access.download_setup();
     let download = access.download_command();
     let mut cmd = format!(
@@ -1527,7 +1527,7 @@ mod tests {
     #[test]
     fn test_monitoring_installs_node_exporter_dashboard() {
         let urls = monitoring_urls();
-        let download = install_monitoring_download_cmd(&urls, ObjectAccess::Presigned);
+        let download = install_monitoring_download_cmd(&urls, &ObjectAccess::Presigned);
         assert!(download.contains("-O /home/ubuntu/docker.tgz"));
         assert!(download.contains("-O /home/ubuntu/node-exporter-full.json"));
         assert!(download.contains("node-exporter-dashboard"));
@@ -1543,7 +1543,7 @@ mod tests {
     #[test]
     fn test_monitoring_installs_image_services() {
         let urls = monitoring_urls();
-        let download = install_monitoring_download_cmd(&urls, ObjectAccess::Presigned);
+        let download = install_monitoring_download_cmd(&urls, &ObjectAccess::Presigned);
         assert!(!download.contains("tracer.service"));
         assert!(!download.contains("prometheus.tar.gz"));
         assert!(!download.contains("grafana.deb"));
@@ -1631,7 +1631,7 @@ mod tests {
     #[test]
     fn test_binary_installs_image_helpers() {
         let urls = instance_urls();
-        let download = install_binary_download_cmd(&urls, ObjectAccess::Presigned);
+        let download = install_binary_download_cmd(&urls, &ObjectAccess::Presigned);
         assert!(download.contains("-O /home/ubuntu/promtail.yml"));
         assert!(download.contains("-O /home/ubuntu/docker.tgz"));
         assert!(download.contains("-O /home/ubuntu/logrotate.deb"));
@@ -1690,8 +1690,12 @@ mod tests {
         assert!(promtail.contains("filename: /var/lib/promtail/positions.yaml"));
     }
 
+    fn instance_profile() -> ObjectAccess {
+        ObjectAccess::InstanceProfile("instance-profile".to_string())
+    }
+
     /// Returns the download scripts for both instance kinds.
-    fn download_cmds(access: ObjectAccess) -> [String; 2] {
+    fn download_cmds(access: &ObjectAccess) -> [String; 2] {
         [
             install_monitoring_download_cmd(&monitoring_urls(), access),
             install_binary_download_cmd(&instance_urls(), access),
@@ -1708,7 +1712,7 @@ mod tests {
 
     #[test]
     fn test_presigned_downloads_use_wget() {
-        for script in download_cmds(ObjectAccess::Presigned) {
+        for script in download_cmds(&ObjectAccess::Presigned) {
             let lines = download_lines(&script);
             assert!(!lines.is_empty());
             for line in lines {
@@ -1719,7 +1723,7 @@ mod tests {
             }
             assert!(!script.contains("s3_download"));
         }
-        let script = install_binary_download_cmd(&instance_urls(), ObjectAccess::Presigned);
+        let script = install_binary_download_cmd(&instance_urls(), &ObjectAccess::Presigned);
         assert!(script.contains(&format!(
             "{WGET} -O /home/ubuntu/binary 'binary' & pids=\"$pids $!\"\n"
         )));
@@ -1727,7 +1731,7 @@ mod tests {
 
     #[test]
     fn test_instance_profile_downloads_use_role_credentials() {
-        for script in download_cmds(ObjectAccess::InstanceProfile) {
+        for script in download_cmds(&instance_profile()) {
             // The helper is defined once, before the first download.
             assert_eq!(script.matches("s3_download() {").count(), 1);
             let definition = script.find("s3_download() {").unwrap();
@@ -1739,7 +1743,7 @@ mod tests {
             }
             assert!(!script.contains("wget"));
         }
-        let [monitoring, binary] = download_cmds(ObjectAccess::InstanceProfile);
+        let [monitoring, binary] = download_cmds(&instance_profile());
         assert!(binary.contains("s3_download /home/ubuntu/binary 'binary' & pids=\"$pids $!\"\n"));
         assert!(binary.contains(&format!(
             "s3_download /home/ubuntu/images/{} 'image-url-{PROMTAIL_IMAGE}' & pids=\"$pids $!\"\n",
@@ -1753,7 +1757,7 @@ mod tests {
 
     #[test]
     fn test_download_scripts_fail_when_a_download_fails() {
-        for access in [ObjectAccess::Presigned, ObjectAccess::InstanceProfile] {
+        for access in &[ObjectAccess::Presigned, instance_profile()] {
             let run = fake_downloads::run(
                 "install-ok",
                 &install_binary_download_cmd(&instance_urls(), access),
@@ -1795,7 +1799,7 @@ mod tests {
 
     #[test]
     fn test_download_scripts_are_valid_bash() {
-        for access in [ObjectAccess::Presigned, ObjectAccess::InstanceProfile] {
+        for access in &[ObjectAccess::Presigned, instance_profile()] {
             for script in download_cmds(access) {
                 let status = std::process::Command::new("bash")
                     .args(["-n", "-c", &script])
