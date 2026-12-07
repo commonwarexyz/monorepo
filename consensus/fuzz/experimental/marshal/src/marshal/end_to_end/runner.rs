@@ -67,9 +67,9 @@ use super::{
     twins::{
         B, Ctx, ObservedMarshal, PublicKeyOf, SchemeOf,
         stack::{
-            DeferredMarshal, MarshalChoice, TwinsBlockBuilder, TwinsMarshal, genesis_block,
-            register_engine_networks, setup_network, setup_network_links, setup_validator_tapped,
-            start_engine_with,
+            DeferredMarshal, InlineMarshal, MarshalChoice, TwinsBlockBuilder, TwinsMarshal,
+            genesis_block, register_engine_networks, setup_network, setup_network_links,
+            setup_validator_tapped, start_engine_with,
         },
     },
 };
@@ -371,6 +371,19 @@ pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput)
     let _ = run_standard_disrupter::<P>(input, None, None, None);
 }
 
+/// [`fuzz_marshal_standard_disrupter`] with the inline wrapper instead of the
+/// deferred one: the same input, cluster, faults and checks. Crypto: `P`.
+/// Marshal: standard, inline.
+pub fn fuzz_marshal_standard_inline_disrupter<P: Simplex>(input: MarshalDisrupterInput) {
+    let _ = run_standard_disrupter_with::<P, InlineMarshal>(
+        MarshalChoice::Inline,
+        input,
+        None,
+        None,
+        None,
+    );
+}
+
 /// The cluster of [`fuzz_marshal_standard_disrupter`] with the byzantine node
 /// additionally acting as a faulty block-gossip leader on its pinned view.
 ///
@@ -451,6 +464,28 @@ pub(super) fn run_standard_disrupter<P: Simplex>(
     broadcast_fault: Option<MarshalBroadcastFault>,
     hook: Option<Hook<P>>,
 ) -> (String, Duration, HonestApps<P>) {
+    run_standard_disrupter_with::<P, DeferredMarshal>(
+        MarshalChoice::Deferred,
+        input,
+        poison,
+        broadcast_fault,
+        hook,
+    )
+}
+
+/// [run_standard_disrupter] with the honest nodes' marshal wrapper `M`, which
+/// `marshal` names.
+pub(super) fn run_standard_disrupter_with<P, M>(
+    marshal: MarshalChoice,
+    input: MarshalDisrupterInput,
+    poison: Option<CertificatePoison<PublicKeyOf<P>>>,
+    broadcast_fault: Option<MarshalBroadcastFault>,
+    hook: Option<Hook<P>>,
+) -> (String, Duration, HonestApps<P>)
+where
+    P: Simplex,
+    M: TwinsMarshal<P, SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>>>,
+{
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
@@ -545,13 +580,13 @@ pub(super) fn run_standard_disrupter<P: Simplex>(
         let rejects =
             <SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>> as TwinsBlockBuilder<P>>::rejects;
         let stack_label: Arc<str> =
-            format!("application={application_choice} marshal=deferred max_pending_acks=64").into();
+            format!("application={application_choice} marshal={marshal} max_pending_acks=64")
+                .into();
+        #[cfg(test)]
+        super::twins::stack::labels::record(&stack_label);
         let probe_input: Arc<str> = format!("{:?}", MarshalDisrupterInputDebug(&input)).into();
-        let certification_agreement = CertificationAgreementInvariant::new(
-            stack_label.clone(),
-            MarshalChoice::Deferred,
-            term_length,
-        );
+        let certification_agreement =
+            CertificationAgreementInvariant::new(stack_label.clone(), marshal, term_length);
 
         // Spawned marshal actors run until the root future completes; their
         // handles detach on drop (they do not abort), so we don't retain them.
@@ -691,8 +726,8 @@ pub(super) fn run_standard_disrupter<P: Simplex>(
                     DeliveryReporter::new(idx, node.application.clone(), None, stack_label.clone()),
                     input.handoff,
                 );
-            let builder = <DeferredMarshal as TwinsMarshal<P, _>>::create(
-                MarshalChoice::Deferred,
+            let builder = <M as TwinsMarshal<P, _>>::create(
+                marshal,
                 &validator_ctx,
                 application.clone(),
                 node.mailbox.clone(),
@@ -709,7 +744,7 @@ pub(super) fn run_standard_disrupter<P: Simplex>(
                     faulty_config,
                     rejects,
                     block_contexts.clone(),
-                    MarshalChoice::Deferred,
+                    marshal,
                     stack_label.clone(),
                 ),
             };
@@ -799,11 +834,17 @@ pub(super) fn run_standard_disrupter<P: Simplex>(
         #[cfg(test)]
         seams::push(seams::Event::CheckAllBlocks);
 
+        // Inline verifies under the consensus context, never the one a delivered
+        // block embeds, so only Deferred's deliveries answer for the
+        // application's verdict on the embedded context.
         invariants::check_all_blocks(
             &honest_apps,
             genesis_commitment,
             commonware_consensus::types::Height::zero(),
-            &|context| rejects(application_choice, faulty_config, context),
+            &|context| {
+                marshal == MarshalChoice::Deferred
+                    && rejects(application_choice, faulty_config, context)
+            },
             None,
         );
         (
@@ -1632,6 +1673,28 @@ mod tests {
         assert_adversary_acted(&[disrupter::ACTOR], || {
             fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(smoke_input(vec![0], 2));
         });
+    }
+
+    /// The inline entry builds the inline wrapper, the deferred entry the
+    /// deferred one, and the inline run passes its liveness check.
+    #[test]
+    fn standard_disrupter_entries_run_their_wrapper() {
+        crate::marshal::end_to_end::twins::stack::labels::take();
+        assert_adversary_acted(&[disrupter::ACTOR], || {
+            fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>(smoke_input(
+                vec![0],
+                2,
+            ));
+        });
+        assert_eq!(
+            crate::marshal::end_to_end::twins::stack::labels::take(),
+            ["application=always-accept marshal=inline max_pending_acks=64"],
+        );
+        fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(smoke_input(vec![0], 2));
+        assert_eq!(
+            crate::marshal::end_to_end::twins::stack::labels::take(),
+            ["application=always-accept marshal=deferred max_pending_acks=64"],
+        );
     }
 
     /// The extensions: three-view terms, a lookahead of two and `handoff`.

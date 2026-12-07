@@ -920,3 +920,22 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
         } => {},
     }
 }
+
+/// The stack labels the end-to-end runs on this thread built, for tests.
+#[cfg(test)]
+pub(crate) mod labels {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LABELS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(label: &str) {
+        LABELS.with(|labels| labels.borrow_mut().push(label.to_owned()));
+    }
+
+    /// Takes the labels recorded on this thread so far.
+    pub(crate) fn take() -> Vec<String> {
+        LABELS.with(|labels| std::mem::take(&mut *labels.borrow_mut()))
+    }
+}

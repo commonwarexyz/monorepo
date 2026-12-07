@@ -1,8 +1,9 @@
 //! Fuzz harnesses for the marshal mechanism.
 //!
 //! Each protocol driver is its own libFuzzer target. The general Twins driver
-//! shares one corpus across its application and wrapper variants by reserving
-//! the final byte of its raw entropy tape as a selector. The drivers:
+//! shares one corpus across its application and wrapper variants: the input's
+//! `marshal` field names the wrapper, and the final byte of its raw entropy
+//! tape selects the application and the other stack axes. The drivers:
 //!
 //! - [`ancestry_stream`]: walks the public ancestry stream, a clone of it,
 //!   and its prefix and fixed-sequence helpers over a block provider the input
@@ -25,6 +26,7 @@
 //!   in every run that the poisoned node retries or settles the poisoned view
 //!   within a bound.
 //!   Targets: `exp_marshal_e2e_standard_deferred_cert_mock_disrupter`,
+//!   `exp_marshal_e2e_standard_inline_cert_mock_disrupter`,
 //!   `exp_marshal_e2e_standard_deferred_cert_mock_poison`,
 //!   `exp_marshal_e2e_standard_deferred_cert_mock_poison_tape`,
 //!   `exp_marshal_e2e_standard_deferred_cert_mock_scenarios`,
@@ -52,7 +54,7 @@ pub mod store;
 
 pub use ancestry_stream::{AncestryStreamInput, fuzz_marshal_ancestry_stream};
 pub use end_to_end::{
-    DropRule, FloorStart, MarshalDisrupterInput, MarshalTwinsInput,
+    DropRule, FloorStart, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
     NotarizationBlockSplitScenarioInput, PreGstAction, Role, ScenarioTemplate,
     fuzz_marshal_coding_block_poison, fuzz_marshal_coding_block_poison_with_prefix,
     fuzz_marshal_coding_disrupter, fuzz_marshal_coding_disrupter_with_prefix,
@@ -65,7 +67,7 @@ pub use end_to_end::{
     fuzz_marshal_standard_disrupter, fuzz_marshal_standard_disrupter_with_prefix,
     fuzz_marshal_standard_inline_cert_mock_twins_split_header,
     fuzz_marshal_standard_inline_cert_mock_twins_split_header_with_prefix,
-    fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins,
-    fuzz_marshal_standard_twins_with_prefix, poison_tape,
+    fuzz_marshal_standard_inline_disrupter, fuzz_marshal_standard_scenarios,
+    fuzz_marshal_standard_twins, fuzz_marshal_standard_twins_with_prefix, poison_tape,
 };
 pub use store::{MarshalActorStoreInput, fuzz_marshal_actor_store};

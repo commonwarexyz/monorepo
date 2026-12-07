@@ -12,6 +12,7 @@ use super::{
         DropRule, MAX_ACTIONS, MAX_ADVANCE_MILLIS, MAX_LATENCY_MILLIS, PreGstAction, Role,
         ScenarioTemplate,
     },
+    twins::stack::MarshalChoice,
 };
 use arbitrary::Arbitrary;
 use commonware_consensus::{
@@ -28,6 +29,7 @@ use commonware_consensus_fuzz_core::{
     utils::{Partition, SetPartition},
 };
 use commonware_utils::NZU32;
+use std::fmt;
 
 const MIN_REQUIRED: u64 = 1;
 pub(super) const MAX_TWINS_ROUNDS: u8 = 6;
@@ -270,13 +272,57 @@ pub struct FloorStart {
     pub height: u8,
 }
 
+/// The marshal stack a Twins run builds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarshalMode {
+    /// Standard marshal behind the deferred wrapper.
+    StandardDeferred,
+    /// Standard marshal behind the inline wrapper.
+    StandardInline,
+    /// Coding marshal.
+    Coding,
+}
+
+impl MarshalMode {
+    /// The standard marshal wrapper of this mode; `None` for coding.
+    pub(crate) const fn standard(self) -> Option<MarshalChoice> {
+        match self {
+            Self::StandardDeferred => Some(MarshalChoice::Deferred),
+            Self::StandardInline => Some(MarshalChoice::Inline),
+            Self::Coding => None,
+        }
+    }
+}
+
+impl From<MarshalChoice> for MarshalMode {
+    fn from(choice: MarshalChoice) -> Self {
+        match choice {
+            MarshalChoice::Deferred => Self::StandardDeferred,
+            MarshalChoice::Inline => Self::StandardInline,
+        }
+    }
+}
+
+impl fmt::Display for MarshalMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.standard() {
+            Some(choice) => choice.fmt(formatter),
+            None => formatter.write_str("coding"),
+        }
+    }
+}
+
 /// Input for the end-to-end marshal Twins mutators.
 #[derive(Debug, Clone)]
 pub struct MarshalTwinsInput {
+    /// The marshal stack the run builds. Decoding gives a standard mode; the
+    /// coding and split-header entries set their own mode before the run.
+    pub marshal: MarshalMode,
     /// Byte tape used by the deterministic runtime and scenario sampler.
     ///
-    /// General Twins targets reserve the final byte for stack selection.
-    /// Focused regression targets use the complete tape.
+    /// The general standard and the coding Twins targets reserve the final
+    /// byte as their stack selector. Focused regression targets use the
+    /// complete tape.
     pub raw_bytes: Vec<u8>,
     /// Number of adversarial Twins rounds before the synchronous suffix.
     pub rounds: u8,
@@ -312,6 +358,12 @@ pub struct MarshalTwinsInput {
 
 impl Arbitrary<'_> for MarshalTwinsInput {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        // First, so that libFuzzer's short inputs reach both wrappers.
+        let marshal = if u.arbitrary()? {
+            MarshalMode::StandardInline
+        } else {
+            MarshalMode::StandardDeferred
+        };
         let rounds = u.int_in_range(1..=MAX_TWINS_ROUNDS)?;
         let case_selector = u.arbitrary()?;
         let sustained = u.arbitrary()?;
@@ -375,6 +427,7 @@ impl Arbitrary<'_> for MarshalTwinsInput {
             u.bytes(remaining)?.to_vec()
         };
         Ok(Self {
+            marshal,
             raw_bytes,
             rounds,
             case_selector,
@@ -395,6 +448,33 @@ impl Arbitrary<'_> for MarshalTwinsInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first byte gives the mode (its low bit picks the inline wrapper) and
+    /// nothing else; an exhausted input gives the deferred one.
+    #[test]
+    fn twins_mode_is_decoded_from_the_first_byte() {
+        let decode = |bytes: &[u8]| {
+            MarshalTwinsInput::arbitrary(&mut arbitrary::Unstructured::new(bytes)).unwrap()
+        };
+        assert_eq!(decode(&[]).marshal, MarshalMode::StandardDeferred);
+        let rest = [5, 0, 7, 1, 9, 3, 2, 8, 4, 6, 1, 0, 2, 2, 0xAB, 0xCD];
+        for (first, mode) in [
+            (0, MarshalMode::StandardDeferred),
+            (1, MarshalMode::StandardInline),
+            (2, MarshalMode::StandardDeferred),
+            (0xFF, MarshalMode::StandardInline),
+        ] {
+            let bytes: Vec<u8> = std::iter::once(first).chain(rest).collect();
+            let input = decode(&bytes);
+            assert_eq!(input.marshal, mode, "first byte {first}");
+            let deferred = decode(&std::iter::once(0).chain(rest).collect::<Vec<_>>());
+            assert_eq!(
+                format!("{input:?}").replacen(&format!("{mode:?}"), "StandardDeferred", 1),
+                format!("{deferred:?}"),
+                "first byte {first}"
+            );
+        }
+    }
 
     #[test]
     fn forged_run_band_sets_its_fields_for_exactly_its_bytes() {

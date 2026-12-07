@@ -85,6 +85,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exp_marshal_e2e_standard_inline_cert_mock_disrupter"
+path = "fuzz_targets/exp_marshal_e2e_standard_inline_cert_mock_disrupter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination"
 path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination.rs"
 test = false

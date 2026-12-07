@@ -2,7 +2,9 @@
 //! Twins, through the core Twins driver's hook.
 
 use super::*;
-use crate::marshal::end_to_end::{FloorStart, app::FaultTable, coding_stack::FaultScope};
+use crate::marshal::end_to_end::{
+    FloorStart, app::FaultTable, coding_stack::FaultScope, twins::stack::labels,
+};
 use commonware_consensus_fuzz_core::byzantine::TWIN_SECONDARY;
 
 type Mock = SimplexCertificateMock;
@@ -29,6 +31,7 @@ const TWINS: [Twins; 4] = [
 /// finds no attack layout for about a third of them, as without a prefix.
 fn twins_input(raw_bytes: Vec<u8>, rounds: u8) -> MarshalTwinsInput {
     MarshalTwinsInput {
+        marshal: MarshalMode::StandardDeferred,
         raw_bytes,
         rounds,
         case_selector: 0,
@@ -88,6 +91,12 @@ fn drive_twins<X: Prefix<Mock>>(
     if matches!(base, Twins::Deferred | Twins::Inline) {
         force_split_header(&mut input);
     }
+    input.marshal = match base {
+        Twins::Standard => input.marshal,
+        Twins::Deferred => MarshalMode::StandardDeferred,
+        Twins::Inline => MarshalMode::StandardInline,
+        Twins::Coding => MarshalMode::Coding,
+    };
     let hook = prefix.map(|prefix| plan_twins::<Mock>(&mut input, Box::new(prefix), observer));
     match base {
         Twins::Standard => run_standard_twins(input, hook),
@@ -153,6 +162,46 @@ fn twins_continuations_run_the_twin_pair() {
             "{base:?}: {:?}",
             byzantine::snapshot()
         );
+    }
+}
+
+/// Each trusted Twins entry builds the stack its input's `marshal` field names, which
+/// the split-header and coding entries set before the prefix is planned.
+#[test]
+fn twins_continuations_run_the_mode_of_their_field() {
+    for (base, marshal, expected) in [
+        (
+            Twins::Standard,
+            MarshalMode::StandardDeferred,
+            "marshal=deferred",
+        ),
+        (
+            Twins::Standard,
+            MarshalMode::StandardInline,
+            "marshal=inline",
+        ),
+        (
+            Twins::Deferred,
+            MarshalMode::StandardInline,
+            "marshal=deferred",
+        ),
+        (
+            Twins::Inline,
+            MarshalMode::StandardDeferred,
+            "marshal=inline",
+        ),
+        (Twins::Coding, MarshalMode::StandardInline, "marshal=coding"),
+    ] {
+        labels::take();
+        let input = MarshalTwinsInput {
+            marshal,
+            ..twins_input(vec![32, 3, 0], 2)
+        };
+        let watch = run_twins(base, input, Idle::new(3, 1));
+        assert!(watch.ok(), "{base:?}: {:?}", watch.checks());
+        let labels = labels::take();
+        assert_eq!(labels.len(), 1, "{base:?}: {labels:?}");
+        assert!(labels[0].contains(expected), "{base:?}: {labels:?}");
     }
 }
 
@@ -571,11 +620,14 @@ fn a_twins_prefix_past_its_budget_or_inside_a_read_is_ended() {
 #[test]
 fn the_twins_inline_epoch_boundary_is_safe() {
     // A minute of the honest replicas, B silent, reaches the epoch-0 boundary under the
-    // Inline wrapper (selector bit 1); the release, the twin pair and the window run there.
+    // Inline wrapper; the release, the twin pair and the window run there.
     let seen = BoundarySeen::default();
     let watch = run_twins(
         Twins::Standard,
-        twins_input(vec![4, 2, 0b10], 1),
+        MarshalTwinsInput {
+            marshal: MarshalMode::StandardInline,
+            ..twins_input(vec![4, 2, 0], 1)
+        },
         Boundary(seen.clone()),
     );
     assert!(watch.ok(), "{:?}", watch.checks());
