@@ -283,8 +283,8 @@ impl<B: Blob> Recovery<B> {
         let new_slot = old_slot.other();
 
         // Stage the new slot with a 0 length and the shrunken page CRC. A crash here can leave the
-        // new slot as it was, zeroed, or torn between the two. Its length then never exceeds the
-        // old slot's, so recovery keeps the old length.
+        // new slot as it was, staged, or torn between the two. None of those raises its length. If
+        // it did not exceed the old slot's before, recovery keeps the old length.
         let new_slot_offset = crc_start
             .checked_add(new_slot.offset() as u64)
             .ok_or(Error::OffsetOverflow)?;
