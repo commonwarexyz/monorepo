@@ -815,8 +815,17 @@ stability_scope!(BETA {
         /// Re-opening a removed blob's name creates a new, independent blob; handles opened
         /// before the removal continue to observe the removed blob's contents.
         ///
-        /// Mutating a removed blob (e.g. via [`Blob::write_at`], [`Blob::resize`], or
-        /// [`Blob::sync`]) is unspecified: implementations may succeed or return an error.
+        /// # Write-after-remove
+        ///
+        /// A handle opened before the removal still takes mutations. [`Blob::write_at`] without
+        /// [`WriteOptions::SYNC`] and [`Blob::resize`] act on the removed blob as they do on a
+        /// stored one, and its other handles observe them.
+        ///
+        /// Nothing written to a removed blob can become durable. [`Blob::sync`],
+        /// [`Blob::start_sync`] and [`Blob::write_at`] with [`WriteOptions::SYNC`] either succeed
+        /// or return [`Error::BlobMissing`]. The bytes of such a write are visible to the removed
+        /// blob's handles in both cases. A write whose offsets [`Blob::write_at`] rejects returns
+        /// [`Error::OffsetOverflow`] instead, as it does on a stored blob.
         ///
         /// # Reclamation
         ///
@@ -828,7 +837,8 @@ stability_scope!(BETA {
         /// # Errors
         ///
         /// Returns [`Error::PartitionMissing`] if `name` is `None` and the partition does not
-        /// exist.
+        /// exist. Returns [`Error::BlobMissing`] if `name` is `Some` and no such blob is stored,
+        /// whether or not its partition exists.
         fn remove(
             &self,
             partition: &str,
@@ -1052,6 +1062,12 @@ stability_scope!(BETA {
         ///
         /// Returns the same buffers with their chunk layout preserved.
         ///
+        /// # Errors
+        ///
+        /// Returns [`Error::BlobInsufficientLength`] if `len` is not zero and the range ends past
+        /// the end of the blob. A range whose end is not an offset a blob can have may fail with
+        /// another error instead.
+        ///
         /// # Panics
         ///
         /// Panics if `len` exceeds the total capacity of `bufs`.
@@ -1066,6 +1082,10 @@ stability_scope!(BETA {
         /// Read exactly `len` bytes at `offset`.
         ///
         /// To reuse a buffer(s), use [`Blob::read_at_buf`].
+        ///
+        /// # Errors
+        ///
+        /// Fails as [`Blob::read_at_buf`] does.
         fn read_at(
             &self,
             offset: u64,
@@ -1079,6 +1099,10 @@ stability_scope!(BETA {
         /// Without an error, every range is yielded exactly once. An error need not identify the
         /// ranges it affects, and those ranges may never be yielded, so treat any error as failing
         /// the call. Reads may begin before the stream is polled and continue after it is dropped.
+        ///
+        /// # Errors
+        ///
+        /// A range fails as it does for [`Blob::read_at_buf`].
         fn read_many(
             &self,
             ranges: &[(u64, usize)],
@@ -1104,7 +1128,13 @@ stability_scope!(BETA {
 
         /// Write every remaining byte in `bufs` to the blob at `offset`.
         ///
-        /// The buffers are treated as one logical byte sequence in chunk order.
+        /// The buffers are treated as one logical byte sequence in chunk order. An empty write
+        /// changes nothing, even past the end of the blob.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::OffsetOverflow`] if `offset` is not an offset a blob can have, or if
+        /// the write is not empty and its end is not one.
         fn write_at(
             &self,
             offset: u64,
@@ -2223,7 +2253,7 @@ mod tests {
 
             // Read data past file length (empty file)
             let result = blob.read_at(0, 10, ReadOptions::default()).await;
-            assert!(result.is_err());
+            assert!(matches!(result, Err(Error::BlobInsufficientLength)));
 
             // Write data to the blob
             let data = b"Hello, Storage!".to_vec();
@@ -2233,7 +2263,7 @@ mod tests {
 
             // Read data past file length (non-empty file)
             let result = blob.read_at(0, 20, ReadOptions::default()).await;
-            assert!(result.is_err());
+            assert!(matches!(result, Err(Error::BlobInsufficientLength)));
         })
     }
 

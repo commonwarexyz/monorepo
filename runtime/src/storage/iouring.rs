@@ -257,8 +257,11 @@ impl crate::Storage for Storage {
         let path = self.storage_directory.join(partition);
         let sync_path = if let Some(name) = name {
             let blob_path = path.join(hex(name));
-            fs::remove_file(blob_path)
-                .map_err(|_| Error::BlobMissing(partition.into(), hex(name)))?;
+            // Distinguish a missing blob from other filesystem failures.
+            fs::remove_file(blob_path).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
+                _ => Error::Io(error.into()),
+            })?;
 
             &path
         } else {
@@ -610,8 +613,11 @@ impl crate::Blob for Blob {
         options: WriteOptions,
     ) -> Result<(), Error> {
         let bufs = bufs.into();
+
+        // Reject a start a file cannot represent, even for an empty write.
         let offset = offset
             .checked_add(self.data_offset)
+            .filter(|start| *start <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
 
         if !bufs.has_remaining() {
@@ -1595,6 +1601,15 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), "blob missing: partition/6d697373696e67");
 
+            // A removal that fails for another reason is not reported as a missing blob.
+            std::fs::create_dir(storage_directory.join("partition").join(hex(b"directory")))
+                .unwrap();
+            let err = storage
+                .remove("partition", Some(b"directory"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Io(_)), "{err}");
+
             let _ = std::fs::remove_dir_all(&storage_directory);
         });
     }
@@ -1739,9 +1754,10 @@ mod tests {
                     // The physical offset must never become io_uring's current
                     // file-position sentinel, including writes needing restaging.
                     let offset = u64::MAX - blob.data_offset;
-                    blob.write_at(offset, IoBufs::default(), options)
-                        .await
-                        .unwrap();
+                    assert!(matches!(
+                        blob.write_at(offset, IoBufs::default(), options).await,
+                        Err(Error::OffsetOverflow)
+                    ));
                     let bufs = (0..chunks).map(|_| IoBuf::from(b"x")).collect::<IoBufs>();
                     assert!(matches!(
                         blob.write_at(offset, bufs, options).await,
