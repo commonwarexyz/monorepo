@@ -12,6 +12,15 @@
 //! - [`batch`]: Decomposed 4-step Direct King-DN presignature factory supporting both
 //!   [`MacMode::OptimisticNoMac`] and [`MacMode::PerVerifier`].
 //!
+//! # Fault-Model Attribution Guarantees
+//!
+//! - Under `N5f1` (`m > 4 * degree`), Reed-Solomon Berlekamp-Welch decoding provides full
+//!   identifiable abort and peer exclusion on every degree-`f` and degree-`2f` dispute.
+//! - Under `N3f1` (`m <= 4 * degree`), King equivocation, offline timeouts, and degree-`f`
+//!   share faults are attributed and excluded, while degree-`2f` disputes safely abort and
+//!   retry without risking rushing false blames (degree-`2f` RS parity `n - (2f + 1) = f < 2f`
+//!   detects corruption with soundness `1 - 2^-128` but cannot decode `f` Byzantine errors).
+//!
 //! Epoch DKG and proactive constant-`cpk` resharing ceremonies live in `commonware-glue`.
 
 pub mod audit;

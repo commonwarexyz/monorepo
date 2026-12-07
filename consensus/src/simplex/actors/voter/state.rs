@@ -201,6 +201,9 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D:
     certification_candidates: BTreeSet<View>,
     outstanding_certifications: BTreeSet<View>,
 
+    /// Views whose `Notarize` or `Finalize` vote was deferred while awaiting a presignature slot.
+    pending_slot_retries: BTreeMap<View, SystemTime>,
+
     current_view: Gauge,
     tracked_views: Gauge,
     issuance_window_probes: Counter,
@@ -245,6 +248,26 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                 .is_some_and(|floor| floor <= anchor)
     }
 
+    /// Schedules a bounded retry wakeup for `view` when a presignature slot is temporarily unavailable.
+    fn schedule_slot_retry(&mut self, view: View) {
+        let retry_at = self.context.current() + Duration::from_millis(25);
+        self.pending_slot_retries.entry(view).or_insert(retry_at);
+    }
+
+    /// Returns the earliest deferred presignature-slot retry above `last_finalized`, if any.
+    pub fn next_slot_retry(&self) -> Option<(View, SystemTime)> {
+        self.pending_slot_retries
+            .iter()
+            .filter(|&(&v, _)| v > self.last_finalized)
+            .min_by_key(|&(_, &t)| t)
+            .map(|(&v, &t)| (v, t))
+    }
+
+    /// Clears the scheduled presignature-slot retry for `view`.
+    pub fn clear_slot_retry(&mut self, view: View) {
+        self.pending_slot_retries.remove(&view);
+    }
+
     /// Returns the lowest tracked view at or above `from`.
     ///
     /// A cursor keeps the forward scans in [`Self::try_propose`] and
@@ -286,6 +309,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             failed_certifications: BTreeSet::new(),
             certification_candidates: BTreeSet::new(),
             outstanding_certifications: BTreeSet::new(),
+            pending_slot_retries: BTreeMap::new(),
             current_view,
             tracked_views,
             issuance_window_probes,
@@ -762,9 +786,11 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if self.scheme.me().and_then(|m| m.signer()).is_some() {
             let proposal = self.views.get(&view)?.proposal()?;
             if !self.scheme.can_sign::<D>(&Subject::Notarize { proposal }) {
+                self.schedule_slot_retry(view);
                 return None;
             }
         }
+        self.pending_slot_retries.remove(&view);
         let candidate = self
             .views
             .get_mut(&view)
@@ -819,8 +845,10 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if self.scheme.me().and_then(|m| m.signer()).is_some()
             && !self.scheme.can_sign::<D>(&Subject::Finalize { proposal })
         {
+            self.schedule_slot_retry(view);
             return None;
         }
+        self.pending_slot_retries.remove(&view);
         let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
         Finalize::sign(&self.scheme, candidate)
@@ -1492,6 +1520,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         let removed = replace(&mut self.views, kept).into_keys().collect();
         self.nullification_views = self.nullification_views.split_off(&min);
         self.nullify_views = self.nullify_views.split_off(&min);
+        self.pending_slot_retries = self.pending_slot_retries.split_off(&min);
 
         // Update metrics
         let _ = self.tracked_views.try_set(self.views.len());
