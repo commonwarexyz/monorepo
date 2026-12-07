@@ -708,7 +708,7 @@ impl Sim {
                 self.enqueue(byz, to, WireMsg::Single(stmt));
             }
             3 => {
-                // Far-future view spam (tests K = 16 budget).
+                // Far-future view spam (tests K = max(16, n) budget).
                 let future_v = View::new(max_cv + self.rng.random_range(1..60));
                 let to = self.rng.random_range(0..self.honest_count);
                 self.enqueue(
@@ -4249,4 +4249,342 @@ fn sim_n7_jumped_peer_statement_notarizes_skipped_views_direct_certify_faulty_ad
 #[test]
 fn sim_n7_jumped_peer_statement_notarizes_skipped_views_direct_certify_faulty_silent() {
     assert_jumped_peer_skipped_views("jumped_direct_faulty_silent", false, false);
+}
+
+/// Exercises n = 19 (Q = 13, W = 7, f = 6) with lagging honest node A stuck in cv = 2 while
+/// 11 fast honest peers plus 6 faulty peers advance views 2..=18. Only W - 1 = 6 fast peers'
+/// votes for view 3 reach A so view 3's linking tuple is held purely in volatile future-view
+/// slots. Jumped honest peer D decides view 18 before views 2..=17 arrive, prunes below 18,
+/// leads and decides view 19 (17 views above A's cv = 2), and advertises Finalized(y19).
+/// With K = max(16, 19) = 19, view 19's votes do not evict view 3 at A, so D's statement walks
+/// y19 -> c18 -> ... -> c3 -> c2 and A journals Record::Notarized(c2) listing D in its receipt.
+#[test]
+fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
+    for seed in 0..3u64 {
+        let mut sim = Sim::new(
+            280_000 + seed,
+            19,
+            0,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
+        // Cyclic leader rotation for views 1..=19:
+        //   v1 (cycle[0])          = A (honest lagging node, establishes common c1, all enter cv = 2)
+        //   v2..=12 (cycle[1..12]) = 11 fast honest nodes
+        //   v13..=18 (cycle[12..18]) = 6 faulty nodes
+        //   v19 (cycle[18])        = D (honest jumped node, decides c18, proposes and decides y19)
+        let cycle: Vec<usize> = (1..=19)
+            .map(|v| sim.nodes[0].state.leader(View::new(v)).get() as usize)
+            .collect();
+        let a_idx = cycle[0];
+        let fast_honest: Vec<usize> = cycle[1..12].to_vec();
+        let faulty_indices: Vec<usize> = cycle[12..18].to_vec();
+        let d_idx = cycle[18];
+        for &f_idx in &faulty_indices {
+            sim.nodes[f_idx].online = false;
+        }
+        let faulty_parts: Vec<Participant> = faulty_indices
+            .iter()
+            .map(|&i| Participant::from_usize(i))
+            .collect();
+        let mut honest = vec![a_idx];
+        honest.extend_from_slice(&fast_honest);
+        honest.push(d_idx);
+        let mut fast_and_a = vec![a_idx];
+        fast_and_a.extend_from_slice(&fast_honest);
+        // First 6 (= W - 1) fast peers whose view-3 votes reach A. The other 5 drop view-3 packets to A.
+        let v3_to_a_senders: BTreeSet<Participant> = fast_honest[..6]
+            .iter()
+            .map(|&i| Participant::from_usize(i))
+            .collect();
+
+        let deliver_all = |sim: &mut Sim,
+                           hold_d_inbound: bool,
+                           drop_v3_excess_to_a: bool,
+                           d_delayed: &mut Vec<InFlight>| {
+            let mut rounds = 0usize;
+            while !sim.pool.is_empty() && rounds < 4000 {
+                rounds += 1;
+                let batch = std::mem::take(&mut sim.pool);
+                for pkt in batch {
+                    if faulty_indices.contains(&pkt.to) {
+                        continue;
+                    }
+                    if hold_d_inbound && pkt.to == d_idx {
+                        d_delayed.push(pkt);
+                        continue;
+                    }
+                    if drop_v3_excess_to_a
+                        && pkt.to == a_idx
+                        && !v3_to_a_senders.contains(&pkt.from)
+                    {
+                        let stmt_is_v3 = |s: &Statement<Sha256Digest>| match s {
+                            Statement::Notarize(c)
+                            | Statement::Echo(c)
+                            | Statement::Notarized(c)
+                            | Statement::Finalize(c)
+                            | Statement::Finalized(c) => c.view() == View::new(3),
+                            Statement::Nullify(r) | Statement::Nullified(r) => {
+                                r.view() == View::new(3)
+                            }
+                            Statement::NullifiedBitmap(_) => false,
+                        };
+                        let is_v3 = match &pkt.msg {
+                            WireMsg::Single(stmt) => stmt_is_v3(stmt),
+                            WireMsg::Batch(b) => b.statements().iter().any(stmt_is_v3),
+                        };
+                        if is_v3 {
+                            continue;
+                        }
+                    }
+                    let out = match pkt.msg {
+                        WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
+                        WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
+                    };
+                    sim.process_outputs(pkt.to, out);
+                }
+            }
+        };
+
+        let answer_app = |sim: &mut Sim, nodes: &[usize], max_propose_view: Option<View>| -> bool {
+            let mut did = false;
+            for &idx in nodes {
+                if let Some(max_v) = max_propose_view
+                    && sim.nodes[idx]
+                        .pending_propose
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.round.view() <= max_v)
+                {
+                    let ctx = sim.nodes[idx].pending_propose.take().unwrap();
+                    let payload = sim.next_digest();
+                    let out = sim.nodes[idx]
+                        .state
+                        .proposed(ctx.round.view(), Some(payload));
+                    sim.process_outputs(idx, out);
+                    did = true;
+                }
+                if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
+                    && sim.has_ancestry_for_app(idx, &cid)
+                {
+                    sim.nodes[idx].pending_verify = None;
+                    let out = sim.nodes[idx].state.verified(vv, cid, true);
+                    sim.process_outputs(idx, out);
+                    did = true;
+                }
+                let ready_certs: Vec<(View, Sha256Digest)> = sim.nodes[idx]
+                    .pending_certify
+                    .iter()
+                    .filter(|&(&(_, payload), &round)| sim.can_certify_payload(idx, round, payload))
+                    .map(|(&k, _)| k)
+                    .collect();
+                for key in ready_certs {
+                    if let Some(r) = sim.nodes[idx].pending_certify.remove(&key) {
+                        let out = sim.nodes[idx].state.certified(r, key.1, true);
+                        sim.process_outputs(idx, out);
+                        did = true;
+                    }
+                }
+            }
+            did
+        };
+
+        let mut d_delayed: Vec<InFlight> = Vec::new();
+
+        // Phase 1: View 1 (leader A) establishes common finalized block c1 across all 13 honest nodes.
+        for _ in 0..50 {
+            deliver_all(&mut sim, false, false, &mut d_delayed);
+            let did = answer_app(&mut sim, &honest, Some(View::new(1)));
+            deliver_all(&mut sim, false, false, &mut d_delayed);
+            if !did && sim.pool.is_empty() {
+                break;
+            }
+        }
+        let c1 = sim.nodes[a_idx].state.highest_finalized().clone();
+        assert_eq!(c1.view(), View::new(1));
+        for &idx in &honest {
+            assert_eq!(sim.nodes[idx].state.highest_finalized(), &c1);
+            assert_eq!(sim.nodes[idx].state.current_view(), View::new(2));
+        }
+
+        // Phase 2: Views 2..=18 (11 fast honest leaders then 6 faulty leaders).
+        // Fast honest (11) + faulty (6) advance through c2..c18 while D's inbound is held,
+        // faulty send nothing to A, and only 6 (< W = 7) fast peers' view-3 votes reach A.
+        let mut last_block = c1.clone();
+        let mut c2_opt = None;
+        for view_num in 2..=18u64 {
+            let v = View::new(view_num);
+            let round = Round::new(sim.epoch, v);
+            let leader_idx = sim.nodes[a_idx].state.leader(v).get() as usize;
+
+            let c_v = if fast_honest.contains(&leader_idx) {
+                let ctx = sim.nodes[leader_idx]
+                    .pending_propose
+                    .take()
+                    .expect("fast honest leader must have pending_propose");
+                assert_eq!(ctx.round.view(), v);
+                let payload = sim.next_digest();
+                let prop_out = sim.nodes[leader_idx].state.proposed(v, Some(payload));
+                let cand = prop_out
+                    .iter()
+                    .find_map(|o| match o {
+                        Output::Broadcast(Vote::Notarize(c)) => Some(c.clone()),
+                        _ => None,
+                    })
+                    .expect("fast honest leader must broadcast Notarize");
+                sim.process_outputs(leader_idx, prop_out);
+                cand
+            } else {
+                assert!(faulty_indices.contains(&leader_idx));
+                let cand =
+                    Candidate::new(round, last_block.view(), last_block.id(), sim.next_digest());
+                sim.known_candidates.insert(cand.id(), cand.clone());
+                cand
+            };
+
+            deliver_all(&mut sim, true, true, &mut d_delayed);
+            for &target in &fast_honest {
+                for &fz in &faulty_parts {
+                    let o1 = sim.nodes[target]
+                        .state
+                        .vote(fz, Vote::Notarize(c_v.clone()));
+                    sim.process_outputs(target, o1);
+                    let o2 = sim.nodes[target]
+                        .state
+                        .vote(fz, Vote::Notarized(c_v.clone()));
+                    sim.process_outputs(target, o2);
+                }
+            }
+            for _ in 0..50 {
+                deliver_all(&mut sim, true, true, &mut d_delayed);
+                let did = answer_app(&mut sim, &fast_and_a, None);
+                deliver_all(&mut sim, true, true, &mut d_delayed);
+                if !did && sim.pool.is_empty() {
+                    break;
+                }
+            }
+            for &idx in &fast_honest {
+                assert_eq!(sim.nodes[idx].state.current_view(), View::new(view_num + 1));
+                assert_eq!(sim.nodes[idx].state.highest_finalized(), &c1);
+            }
+            assert_eq!(sim.nodes[a_idx].state.current_view(), View::new(2));
+            if view_num == 2 {
+                c2_opt = Some(c_v.clone());
+            }
+            last_block = c_v;
+        }
+        let c2 = c2_opt.expect("c2 must be constructed");
+        let c18 = last_block;
+
+        // Confirm A cast own Notarized(c2) (N(c2) = 12 < Q = 13) and has NO own vote in view 3.
+        assert!(
+            sim.nodes[a_idx]
+                .state
+                .own_votes(View::new(2))
+                .contains(&Vote::Notarized(c2.clone()))
+        );
+        assert!(
+            sim.nodes[a_idx].state.own_votes(View::new(3)).is_empty(),
+            "A must hold view 3 purely via volatile future-view votes from W - 1 = 6 peers"
+        );
+        assert!(!sim.nodes[a_idx].state.is_notarized(View::new(2), &c2.id()));
+
+        // Phase 3: Reordered inbound at D: 13 Finalize(c18) votes (11 fast honest + 2 faulty)
+        // arrive at D before views 2..=17, so D decides c18, prunes below 18, and enters cv = 19.
+        assert_eq!(sim.nodes[d_idx].state.current_view(), View::new(2));
+        for &idx in &fast_honest {
+            let out = sim.nodes[d_idx]
+                .state
+                .vote(Participant::from_usize(idx), Vote::Finalize(c18.clone()));
+            sim.process_outputs(d_idx, out);
+        }
+        for &fz in &faulty_parts[..2] {
+            let out = sim.nodes[d_idx].state.vote(fz, Vote::Finalize(c18.clone()));
+            sim.process_outputs(d_idx, out);
+        }
+        assert_eq!(sim.nodes[d_idx].state.highest_finalized(), &c18);
+        assert_eq!(sim.nodes[d_idx].state.current_view(), View::new(19));
+
+        // D is the honest leader of view 19 (17 views above A's cv = 2). D proposes y19 on c18,
+        // then fast honest + D + faulty advance view 19 and D decides y19 before emitting a summary.
+        let ctx19 = sim.nodes[d_idx]
+            .pending_propose
+            .take()
+            .expect("D must have pending_propose as leader of view 19");
+        assert_eq!(ctx19.round.view(), View::new(19));
+        let p19 = sim.next_digest();
+        let prop19 = sim.nodes[d_idx].state.proposed(View::new(19), Some(p19));
+        let y19 = prop19
+            .iter()
+            .find_map(|o| match o {
+                Output::Broadcast(Vote::Notarize(c)) => Some(c.clone()),
+                _ => None,
+            })
+            .expect("D must broadcast Notarize(y19)");
+        assert_eq!(y19.parent_id, c18.id());
+        sim.process_outputs(d_idx, prop19);
+        deliver_all(&mut sim, false, true, &mut d_delayed);
+
+        let mut fast_and_d = fast_honest.clone();
+        fast_and_d.push(d_idx);
+        for &target in &fast_and_d {
+            for &fz in &faulty_parts {
+                let o1 = sim.nodes[target]
+                    .state
+                    .vote(fz, Vote::Notarize(y19.clone()));
+                sim.process_outputs(target, o1);
+                let o2 = sim.nodes[target]
+                    .state
+                    .vote(fz, Vote::Notarized(y19.clone()));
+                sim.process_outputs(target, o2);
+            }
+        }
+        for _ in 0..50 {
+            deliver_all(&mut sim, false, true, &mut d_delayed);
+            let did = answer_app(&mut sim, &fast_and_d, None);
+            deliver_all(&mut sim, false, true, &mut d_delayed);
+            if !did && sim.pool.is_empty() {
+                break;
+            }
+        }
+        // One faulty Finalize(y19) to D only -> D decides y19 (floor = v19, 17 views above A's cv = 2).
+        let out_d_fin = sim.nodes[d_idx]
+            .state
+            .vote(faulty_parts[0], Vote::Finalize(y19.clone()));
+        sim.process_outputs(d_idx, out_d_fin);
+        deliver_all(&mut sim, false, true, &mut d_delayed);
+        assert_eq!(sim.nodes[d_idx].state.highest_finalized(), &y19);
+
+        // Deliver D's summary carrying Finalized(y19) to A.
+        let d_sum = sim.nodes[d_idx].state.summary_tick();
+        sim.process_outputs(d_idx, d_sum);
+        deliver_all(&mut sim, false, true, &mut d_delayed);
+
+        // D never cast any vote in skipped views 2..=17.
+        for v_num in 2..=17u64 {
+            assert!(
+                sim.nodes[d_idx]
+                    .state
+                    .own_votes(View::new(v_num))
+                    .is_empty()
+            );
+        }
+        sim.check_invariants();
+
+        // A must have kept view 3's linking tuple across the 17 future views (3..=19), walked
+        // y19 -> c18 -> ... -> c3 -> c2, and journaled Record::Notarized(c2) listing D.
+        let a_not_c2_signers: Option<Vec<u32>> =
+            sim.nodes[a_idx].journal.iter().find_map(|r| match r {
+                Record::Notarized { candidate, signers } if *candidate == c2 => {
+                    Some(signers.signers().iter().map(|p| p.get()).collect())
+                }
+                _ => None,
+            });
+        assert!(
+            a_not_c2_signers
+                .as_ref()
+                .is_some_and(|s| s.contains(&(d_idx as u32))),
+            "seed={seed}: expected A to journal Record::Notarized(c2) with D ({d_idx}) in its receipt (got {a_not_c2_signers:?}, A_cv={})",
+            sim.nodes[a_idx].state.current_view().get()
+        );
+    }
 }
