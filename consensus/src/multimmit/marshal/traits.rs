@@ -5,7 +5,7 @@
 
 use super::{Error, Floor, Mailbox, Update};
 use crate::{
-    marshal::{Delivery, Finalized, Floors, Ledger, Reported},
+    marshal::{Boundary, Delivery, Finalized, Floors, Ledger, Reported},
     multimmit::{
         scheme::Scheme,
         types::{Body, TransactionBlock},
@@ -13,11 +13,10 @@ use crate::{
     types::OutputIndex,
 };
 use commonware_cryptography::Hasher;
-use commonware_utils::{Acknowledgement as _, acknowledgement::Exact};
+use commonware_utils::acknowledgement::Exact;
 use std::num::NonZeroUsize;
 use tracing::debug;
 
-/// A record boundary is advisory to an engine-neutral consumer: converting it acknowledges it.
 impl<B: crate::Block> Delivery for Update<B> {
     type Block = B;
     type Acknowledgement = Exact;
@@ -35,11 +34,14 @@ impl<B: crate::Block> Delivery for Update<B> {
             }),
             Self::Final(block) => Reported::Final(block),
             Self::Boundary {
-                acknowledgement, ..
-            } => {
-                acknowledgement.acknowledge();
-                Reported::Advisory
-            }
+                through,
+                record,
+                acknowledgement,
+            } => Reported::Boundary(Boundary {
+                through,
+                id: record,
+                acknowledgement,
+            }),
         }
     }
 }
@@ -93,5 +95,32 @@ where
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::multimmit::{testing::TestBody, types::TransactionBlock};
+    use commonware_cryptography::Sha256;
+    use commonware_utils::Acknowledgement as _;
+    use futures::FutureExt as _;
+
+    #[test]
+    fn a_boundary_reports_as_one_with_its_acknowledgement() {
+        let (acknowledgement, waiter) = Exact::handle();
+        let record = Sha256::hash(&[b"record".as_slice()]);
+        let update = Update::<TransactionBlock<Sha256, TestBody>>::Boundary {
+            through: OutputIndex::new(7),
+            record,
+            acknowledgement,
+        };
+        let Reported::Boundary(boundary) = update.reported() else {
+            panic!("a boundary reports as a boundary");
+        };
+        assert_eq!(boundary.through, OutputIndex::new(7));
+        assert_eq!(boundary.id, record);
+        boundary.acknowledgement.acknowledge();
+        assert!(matches!(waiter.now_or_never(), Some(Ok(()))));
     }
 }

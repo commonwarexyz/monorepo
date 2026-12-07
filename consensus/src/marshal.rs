@@ -5,13 +5,14 @@
 //! without naming the engine:
 //!
 //! - [`Delivery`]: an item a marshal reports to its application, which may carry a [`Finalized`]
-//!   block or announce a final block before it is ordered (see [`Reported`]).
+//!   block, announce a final block before it is ordered, or mark a [`Boundary`] every node agrees
+//!   on (see [`Reported`]).
 //! - [`Ledger`]: the finalized stream's retention and acknowledgement window.
 //! - [`Floors`]: where a marshal can resume from, for state sync.
 //! - [`Linear`]: a stream that is one chain, whose blocks' heights are their indices.
 
 use crate::{Block, Roundable, types::OutputIndex};
-use commonware_cryptography::Digested;
+use commonware_cryptography::{Digested, Digestible};
 use commonware_utils::{Acknowledgement, acknowledgement::Exact};
 use std::{future::Future, num::NonZeroUsize};
 
@@ -40,6 +41,24 @@ pub trait Delivery: Send + 'static {
     fn reported(self) -> Reported<Self::Block, Self::Acknowledgement>;
 }
 
+/// A point in a marshal's stream, at the same place on every node.
+///
+/// A boundary follows the block at [`Self::through`] and precedes every later block. Consecutive
+/// boundaries may share an index. A consumer can use boundaries as a deterministic clock, for
+/// example to seal a batch of blocks that did not fill.
+#[derive(Clone, Debug)]
+pub struct Boundary<D, A = Exact> {
+    /// The index of the last block before the boundary, zero before any block.
+    pub through: OutputIndex,
+    /// Identifies the boundary: what the engine closes here, such as a Multimmit tip-history
+    /// record's commitment.
+    pub id: D,
+    /// Acknowledged once the consumer has durably processed the boundary.
+    ///
+    /// The marshal keeps redelivering the boundary after a restart until it is acknowledged.
+    pub acknowledgement: A,
+}
+
 /// What a [`Delivery`] item reports.
 #[derive(Clone, Debug)]
 pub enum Reported<B: Block, A = Exact> {
@@ -57,6 +76,10 @@ pub enum Reported<B: Block, A = Exact> {
     /// report again any block it has not yet delivered in the new run, including one a previous
     /// run delivered and the consumer already processed, so consumers must tolerate repeats.
     Final(Digested<B>),
+    /// A boundary in the stream, in order with the finalized blocks around it.
+    ///
+    /// A consumer that does not use boundaries acknowledges them as they arrive.
+    Boundary(Boundary<<B as Digestible>::Digest, A>),
     /// An advisory item that carries no block.
     Advisory,
 }
