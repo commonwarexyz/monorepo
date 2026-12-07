@@ -92,7 +92,7 @@ pub(crate) trait RingBlock: BuildableBlock {
 
 impl<C> RingBlock for MockBlock<Sha256Digest, C>
 where
-    C: Codec<Cfg = ()> + Clone + Send + Sync + 'static,
+    C: Codec<Cfg = ()> + Clone + Send + Sync,
     Self: BuildableBlock,
 {
     fn word(&self) -> u64 {
@@ -719,7 +719,7 @@ impl<A> Reporter for RingApp<A>
 where
     A: Application<deterministic::Context> + Reporter<Activity = Update<A::Block>>,
     A::Block: RingBlock<Context = A::Context>,
-    A::Context: Epochable + Viewable + Send + Sync,
+    A::Context: Viewable + Send + Sync,
 {
     type Activity = Update<A::Block>;
 
@@ -1020,7 +1020,7 @@ impl<A> Application<deterministic::Context> for RingPrimary<A>
 where
     A: Application<deterministic::Context, Input = ()>,
     A::Block: RingBlock<Context = A::Context>,
-    A::Context: Epochable + Viewable + Clone + Send + Sync,
+    A::Context: Viewable + Clone + Send + Sync,
 {
     type SigningScheme = A::SigningScheme;
     type Context = A::Context;
