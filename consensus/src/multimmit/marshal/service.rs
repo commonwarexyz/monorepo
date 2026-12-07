@@ -120,6 +120,8 @@ where
             history,
             ordered: genesis.tips().to_vec(),
             emitted: genesis.tips().to_vec(),
+            // The genesis record closes at index zero before delivery starts.
+            closed: true,
         },
         floor: None,
         base: history,

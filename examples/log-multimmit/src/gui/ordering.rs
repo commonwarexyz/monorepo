@@ -50,11 +50,19 @@ impl Reporter for OrderedReporter {
     type Activity = Update<Block>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let Update {
-            index,
-            block,
-            acknowledgement,
-        } = activity;
+        let (index, block, acknowledgement) = match activity {
+            Update::Block {
+                index,
+                block,
+                acknowledgement,
+            } => (index, block, acknowledgement),
+            Update::Boundary {
+                acknowledgement, ..
+            } => {
+                acknowledgement.acknowledge();
+                return Feedback::Ok;
+            }
+        };
         let reference = block.reference();
         let ordered = OrderedBlock {
             index: index.get(),
@@ -109,7 +117,7 @@ mod tests {
         for index in 1..=ORDERING_CAPACITY + 1 {
             let (acknowledgement, mut waiter) = Exact::handle();
             assert_eq!(
-                reporter.report(Update {
+                reporter.report(Update::Block {
                     index: OutputIndex::new(index as u64),
                     block: Arc::clone(&block),
                     acknowledgement,
