@@ -4,7 +4,10 @@ use crate::{
     WriteOptions, deterministic::AuditHasher,
 };
 use commonware_formatting::hex;
-use commonware_utils::sync::{Mutex, RwLock};
+use commonware_utils::{
+    Widen,
+    sync::{Mutex, RwLock},
+};
 use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
 
 pub mod open;
@@ -216,8 +219,7 @@ impl crate::Storage for Storage {
             Some(name) => {
                 partitions
                     .get_mut(partition)
-                    .ok_or(crate::Error::PartitionMissing(partition.into()))?
-                    .remove(name)
+                    .and_then(|blobs| blobs.remove(name))
                     .ok_or(crate::Error::BlobMissing(partition.into(), hex(name)))?;
                 generations
                     .current
@@ -429,6 +431,8 @@ impl crate::Blob for Blob {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, crate::Error> {
+        // Reject a length no buffer can hold before allocating.
+        std::alloc::Layout::array::<u8>(len).map_err(|_| crate::Error::OffsetOverflow)?;
         self.read_at_buf(offset, len, IoBufMut::with_capacity(len), options)
             .await
     }
@@ -446,6 +450,11 @@ impl crate::Blob for Blob {
         let offset = offset
             .checked_add(self.data_offset)
             .ok_or(crate::Error::OffsetOverflow)?;
+
+        // A zero-length read reads nothing, so it cannot run past the end of the blob.
+        if len == 0 {
+            return Ok(bufs);
+        }
         let offset: usize = offset
             .try_into()
             .map_err(|_| crate::Error::OffsetOverflow)?;
@@ -468,13 +477,24 @@ impl crate::Blob for Blob {
     ) -> Result<(), crate::Error> {
         let bufs = bufs.into();
         let sync = options.contains(WriteOptions::SYNC);
-        if sync && !bufs.has_remaining() {
-            return Ok(());
-        }
-        let buf = bufs.coalesce();
+
+        // Reject a start a file cannot represent, even for an empty write.
         let offset = offset
             .checked_add(self.data_offset)
+            .filter(|start| *start <= i64::MAX as u64)
             .ok_or(crate::Error::OffsetOverflow)?;
+
+        // An empty write changes nothing, even past the end of the blob.
+        if !bufs.has_remaining() {
+            return Ok(());
+        }
+
+        // Reject extents a file cannot represent, as the filesystem backends do.
+        offset
+            .checked_add(Widen::widen(bufs.len()))
+            .filter(|end| *end <= i64::MAX as u64)
+            .ok_or(crate::Error::OffsetOverflow)?;
+        let buf = bufs.coalesce();
         let offset: usize = offset
             .try_into()
             .map_err(|_| crate::Error::OffsetOverflow)?;
@@ -688,29 +708,6 @@ mod tests {
             let storage = crate::mocks::Storage::new();
             run_storage_tests(context, storage).await;
         });
-    }
-
-    #[tokio::test]
-    async fn test_empty_write_semantics() {
-        let storage = Storage::new();
-
-        let (plain, _) = storage.open("partition", b"plain").await.unwrap();
-        plain
-            .write_at(8, Vec::<u8>::new(), WriteOptions::default())
-            .await
-            .unwrap();
-        plain.sync().await.unwrap();
-        drop(plain);
-        let (_, plain_len) = storage.open("partition", b"plain").await.unwrap();
-        assert_eq!(plain_len, 8);
-
-        let (sync, _) = storage.open("partition", b"sync").await.unwrap();
-        sync.write_at(8, Vec::<u8>::new(), WriteOptions::SYNC)
-            .await
-            .unwrap();
-        drop(sync);
-        let (_, sync_len) = storage.open("partition", b"sync").await.unwrap();
-        assert_eq!(sync_len, 0);
     }
 
     #[tokio::test]

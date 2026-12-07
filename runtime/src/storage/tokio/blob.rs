@@ -307,8 +307,7 @@ impl Blob {
         mut offset: u64,
     ) -> Result<(), Error> {
         if !cache.is_disabled(&file.dont_cache_supported) {
-            file.read_exact_at(buf, offset)?;
-            return Ok(());
+            return Self::read_exact_cached(file, buf, offset);
         }
 
         while !buf.is_empty() {
@@ -333,15 +332,14 @@ impl Blob {
                     continue;
                 }
                 if cache.retry_cached(&file.dont_cache_supported, &err, true) {
-                    file.read_exact_at(buf, offset)?;
-                    return Ok(());
+                    return Self::read_exact_cached(file, buf, offset);
                 }
                 return Err(err.into());
             }
 
             let bytes_read = ret as usize;
             if bytes_read == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                return Err(Error::BlobInsufficientLength);
             }
             let (_, unread) = buf.split_at_mut(bytes_read);
             buf = unread;
@@ -354,8 +352,17 @@ impl Blob {
 
     #[cfg(not(target_os = "linux"))]
     fn read_exact_at(_: Cache, file: &Shared, buf: &mut [u8], offset: u64) -> Result<(), Error> {
-        file.read_exact_at(buf, offset)?;
-        Ok(())
+        Self::read_exact_cached(file, buf, offset)
+    }
+
+    /// Fill `buf` from `offset` through the page cache. A range that ends past the end of the
+    /// file fails with [Error::BlobInsufficientLength].
+    fn read_exact_cached(file: &Shared, buf: &mut [u8], offset: u64) -> Result<(), Error> {
+        file.read_exact_at(buf, offset)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::UnexpectedEof => Error::BlobInsufficientLength,
+                _ => error.into(),
+            })
     }
 
     fn write_single_at(file: &File, offset: u64, buf: &[u8]) -> Result<(), Error> {
@@ -628,8 +635,11 @@ impl crate::Blob for Blob {
         options: WriteOptions,
     ) -> Result<(), Error> {
         let bufs = bufs.into();
+
+        // Reject a start a file cannot represent, even for an empty write.
         let offset = offset
             .checked_add(self.data_offset)
+            .filter(|start| *start <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
         if !bufs.has_remaining() {
             return Ok(());
@@ -1556,10 +1566,7 @@ mod tests {
                 .read_many(&[(LEN as u64 - 100, 101)], ReadOptions::DONT_CACHE)
                 .try_collect::<Vec<_>>()
                 .await;
-            assert!(matches!(
-                result,
-                Err(Error::Io(ref err)) if err.kind() == std::io::ErrorKind::UnexpectedEof
-            ));
+            assert!(matches!(result, Err(Error::BlobInsufficientLength)));
 
             drop(blob);
             storage.remove("partition", None).await.unwrap();
@@ -1810,8 +1817,7 @@ mod tests {
                     assert!(
                         matches!(
                             blob.read_at(offset, len, options).await,
-                            Err(Error::Io(ref err))
-                                if err.kind() == std::io::ErrorKind::UnexpectedEof
+                            Err(Error::BlobInsufficientLength)
                         ),
                         "({offset}, {len}) {options:?}"
                     );
@@ -2097,14 +2103,20 @@ mod tests {
             let completed = storage.pending.completions();
 
             for options in [WriteOptions::default(), WriteOptions::SYNC] {
-                // Empty writes skip I/O but still reject overflow when adding the header offset.
-                blob.write_at(u64::MAX - header, IoBufs::default(), options)
+                // Empty writes skip I/O but still reject a start past the signed file extent,
+                // including one that overflows when adding the header offset.
+                blob.write_at(last - header, IoBufs::default(), options)
                     .await
                     .unwrap();
-                assert!(matches!(
-                    blob.write_at(u64::MAX, IoBufs::default(), options).await,
-                    Err(Error::OffsetOverflow)
-                ));
+                for offset in [last + 1 - header, u64::MAX - header, u64::MAX] {
+                    assert!(
+                        matches!(
+                            blob.write_at(offset, IoBufs::default(), options).await,
+                            Err(Error::OffsetOverflow)
+                        ),
+                        "offset={offset} options={options:?}"
+                    );
+                }
 
                 // Each nonempty write exceeds the signed file extent by one byte. Chunk counts
                 // cover one buffer, several buffers in one iovec batch, and more than one batch.
