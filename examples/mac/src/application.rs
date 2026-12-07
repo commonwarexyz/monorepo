@@ -2045,7 +2045,7 @@ pub(crate) async fn check_column_and_record_report<C: TagChecker, S: Strategy>(
 
 impl<E, C, S> commonware_consensus::Application<E> for Application<C, S>
 where
-    E: Spawner + CryptoRng + Send + 'static,
+    E: Spawner + CryptoRng,
     C: TagChecker,
     S: Strategy,
 {

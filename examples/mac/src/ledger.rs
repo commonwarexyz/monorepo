@@ -2390,8 +2390,9 @@ mod tests {
             .await;
 
             let source = MockInputSource::default();
+            let c1_context = context.child("c1");
             let (mut compact_ledger, pool_c, checker_c, _handles_c) = make_compact_test_ledger(
-                &context.child("c1"),
+                &c1_context,
                 "cmp_c1",
                 19_511,
                 participants.clone(),
@@ -2514,8 +2515,9 @@ mod tests {
 
             // Cold restart: fresh compact ledger with empty RAM cache executes height 4 on compact
             // parent height 3 (triggers exactly one source lookup), then height 5 hits the cache.
+            let c2_context = context.child("c2");
             let (mut restarted, _pool_r, _checker_r, _handles_r) = make_compact_test_ledger(
-                &context.child("c2"),
+                &c2_context,
                 "cmp_c2",
                 19_512,
                 participants.clone(),
@@ -2691,8 +2693,9 @@ mod tests {
 
             let source_w = MockInputSource::default();
             let source_c = MockInputSource::default();
+            let warm_context = context.child("warm");
             let (mut warm, _, _, _hw) = make_compact_test_ledger(
-                &context.child("warm"),
+                &warm_context,
                 "wc_warm",
                 19_530,
                 participants.clone(),
@@ -2702,8 +2705,9 @@ mod tests {
                 NZUsize!(4),
             )
             .await;
+            let cold_context = context.child("cold");
             let (mut cold, _, _, _hc) = make_compact_test_ledger(
-                &context.child("cold"),
+                &cold_context,
                 "wc_cold",
                 19_531,
                 participants.clone(),
