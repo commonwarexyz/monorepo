@@ -1,7 +1,7 @@
 //! AWS S3 SDK function wrappers for caching deployer artifacts
 
 use crate::aws::{
-    Error, InstanceConfig, deployer_directory,
+    Error, InstanceConfig, MONITORING_REGION, deployer_directory,
     utils::{MAX_SDK_ATTEMPTS, SDK_INITIAL_BACKOFF, SDK_MAX_BACKOFF},
 };
 use aws_config::BehaviorVersion;
@@ -21,7 +21,7 @@ use commonware_utils::futures::try_join_all;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fmt::Write as _,
+    fmt::{self, Write as _},
     io::Read,
     path::Path,
     time::Duration,
@@ -223,66 +223,6 @@ impl ObjectAccess {
         }
     }
 
-    /// Returns the URL an instance downloads `key` from.
-    pub async fn url(self, client: &S3Client, bucket: &str, key: &str) -> Result<String, Error> {
-        match self {
-            Self::Presigned => presign_url(client, bucket, key, PRESIGN_DURATION).await,
-            Self::InstanceProfile => Ok(object_url(bucket, client_region(client), key)),
-        }
-    }
-
-    /// Checks the bucket's region against the region instances sign their downloads for.
-    ///
-    /// In [Self::InstanceProfile] mode, instances sign each request for the region in its URL,
-    /// which is `client`'s region, so the bucket must be in that region. Pre-signed URLs carry
-    /// their own signature, so [Self::Presigned] mode checks nothing.
-    pub async fn check_bucket(self, client: &S3Client, bucket: &str) -> Result<(), Error> {
-        if self == Self::Presigned {
-            return Ok(());
-        }
-        let client_region = client_region(client);
-        match client.head_bucket().bucket(bucket).send().await {
-            Ok(output) => match output.bucket_region() {
-                Some(bucket_region) if bucket_region != client_region => {
-                    Err(Error::BucketRegionMismatch {
-                        bucket: bucket.to_string(),
-                        bucket_region: bucket_region.to_string(),
-                        client_region: client_region.to_string(),
-                    })
-                }
-                _ => Ok(()),
-            },
-            Err(e) => {
-                let status = e.raw_response().map(|response| response.status().as_u16());
-                if status == Some(403) {
-                    return Err(Error::S3BucketForbidden {
-                        bucket: bucket.to_string(),
-                        reason: super::BucketForbiddenReason::AccessDenied,
-                    });
-                }
-                // S3 names the bucket's region on wrong-region redirects (e.g. 301).
-                let bucket_region = e
-                    .raw_response()
-                    .and_then(|response| response.headers().get("x-amz-bucket-region"))
-                    .map(str::to_string);
-                match bucket_region {
-                    Some(bucket_region) if bucket_region != client_region => {
-                        Err(Error::BucketRegionMismatch {
-                            bucket: bucket.to_string(),
-                            bucket_region,
-                            client_region: client_region.to_string(),
-                        })
-                    }
-                    _ => Err(Error::AwsS3 {
-                        bucket: bucket.to_string(),
-                        operation: super::S3Operation::HeadBucket,
-                        source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
-                    }),
-                }
-            }
-        }
-    }
-
     /// Returns the shell command that, followed by `<path> '<url>'`, downloads the URL to the path.
     pub(crate) fn download_command(self) -> String {
         match self {
@@ -338,173 +278,315 @@ pub async fn create_client(region: Region) -> S3Client {
     S3Client::new(&config)
 }
 
-/// Ensures the S3 bucket exists, creating it if necessary
-pub async fn ensure_bucket_exists(
-    client: &S3Client,
-    bucket_name: &str,
-    region: &str,
-) -> Result<(), Error> {
-    // Check if bucket exists by trying to get its location
-    match client.head_bucket().bucket(bucket_name).send().await {
-        Ok(_) => {
-            info!(bucket = bucket_name, "bucket already exists");
-            return Ok(());
-        }
-        Err(e) => {
-            // Check HTTP status and region header before consuming the error
-            let status = e.raw_response().map(|r| r.status().as_u16());
-            let bucket_region = e
-                .raw_response()
-                .and_then(|r| r.headers().get("x-amz-bucket-region"))
-                .map(|s| s.to_string());
+/// The S3 bucket that caches the deployer's artifacts
+///
+/// Every deployment launched from this machine shares the bucket named by [get_bucket_name].
+/// A bucket displays as its name.
+#[derive(Clone)]
+pub struct Bucket {
+    client: S3Client,
+    name: String,
+}
 
-            let service_err = e.into_service_error();
-            if service_err.is_not_found() {
-                // 404: bucket doesn't exist, we need to create it
-                debug!(bucket = bucket_name, "bucket not found, will create");
-            } else if status == Some(403) {
-                // 403 Forbidden (even when x-amz-bucket-region is present): access denied
-                return Err(Error::S3BucketForbidden {
-                    bucket: bucket_name.to_string(),
-                    reason: super::BucketForbiddenReason::AccessDenied,
-                });
-            } else if let Some(bucket_region) = bucket_region.filter(|r| r != region) {
-                // Non-403 redirect (e.g. 301) naming another region: bucket exists in a different
-                // region, so proceed with cross-region access
-                info!(
-                    bucket = bucket_name,
-                    bucket_region = bucket_region.as_str(),
-                    client_region = region,
-                    "bucket exists in different region, using cross-region access"
-                );
+impl fmt::Display for Bucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl Bucket {
+    /// Returns the bucket `name`, reached through a client for the monitoring region.
+    ///
+    /// Makes no request, so a bucket that does not exist fails at its first operation.
+    pub async fn open(name: String) -> Self {
+        Self {
+            client: create_client(Region::new(MONITORING_REGION)).await,
+            name,
+        }
+    }
+
+    /// Returns the bucket `name`, creating it in the monitoring region if it does not exist.
+    pub async fn create(name: String) -> Result<Self, Error> {
+        let bucket = Self::open(name).await;
+        bucket.ensure().await?;
+        Ok(bucket)
+    }
+
+    /// Ensures the S3 bucket exists, creating it in the client's region if necessary
+    async fn ensure(&self) -> Result<(), Error> {
+        let region = client_region(&self.client);
+
+        // Check if bucket exists by trying to get its location
+        match self.client.head_bucket().bucket(&self.name).send().await {
+            Ok(_) => {
+                info!(bucket = %self, "bucket already exists");
                 return Ok(());
-            } else {
-                // Other error without a cross-region redirect: access denied
-                return Err(Error::S3BucketForbidden {
-                    bucket: bucket_name.to_string(),
-                    reason: super::BucketForbiddenReason::AccessDenied,
-                });
             }
-        }
-    }
+            Err(e) => {
+                // Check HTTP status and region header before consuming the error
+                let status = e.raw_response().map(|r| r.status().as_u16());
+                let bucket_region = e
+                    .raw_response()
+                    .and_then(|r| r.headers().get("x-amz-bucket-region"))
+                    .map(|s| s.to_string());
 
-    // Create the bucket (us-east-1 must not have a location constraint)
-    let mut request = client.create_bucket().bucket(bucket_name);
-    if region != "us-east-1" {
-        let location_constraint = BucketLocationConstraint::from(region);
-        let bucket_config = CreateBucketConfiguration::builder()
-            .location_constraint(location_constraint)
-            .build();
-        request = request.create_bucket_configuration(bucket_config);
-    }
-
-    match request.send().await {
-        Ok(_) => {
-            info!(bucket = bucket_name, region = region, "created bucket");
-            client
-                .wait_until_bucket_exists()
-                .bucket(bucket_name)
-                .wait(BUCKET_EXISTS_WAIT_TIMEOUT)
-                .await
-                .map_err(|e| Error::AwsS3 {
-                    bucket: bucket_name.to_string(),
-                    operation: super::S3Operation::HeadBucket,
-                    source: Box::new(aws_sdk_s3::Error::from(e)),
-                })?;
-        }
-        Err(e) => {
-            let service_err = e.into_service_error();
-            let s3_err = aws_sdk_s3::Error::from(service_err);
-            match &s3_err {
-                aws_sdk_s3::Error::BucketAlreadyExists(_)
-                | aws_sdk_s3::Error::BucketAlreadyOwnedByYou(_) => {
-                    info!(bucket = bucket_name, "bucket already exists");
-                }
-                _ => {
-                    return Err(Error::AwsS3 {
-                        bucket: bucket_name.to_string(),
-                        operation: super::S3Operation::CreateBucket,
-                        source: Box::new(s3_err),
+                let service_err = e.into_service_error();
+                if service_err.is_not_found() {
+                    // 404: bucket doesn't exist, we need to create it
+                    debug!(bucket = %self, "bucket not found, will create");
+                } else if status == Some(403) {
+                    // 403 Forbidden (even when x-amz-bucket-region is present): access denied
+                    return Err(Error::S3BucketForbidden {
+                        bucket: self.name.clone(),
+                        reason: super::BucketForbiddenReason::AccessDenied,
+                    });
+                } else if let Some(bucket_region) = bucket_region.filter(|r| r != region) {
+                    // Non-403 redirect (e.g. 301) naming another region: bucket exists in a
+                    // different region, so proceed with cross-region access
+                    info!(
+                        bucket = %self,
+                        bucket_region = bucket_region.as_str(),
+                        client_region = region,
+                        "bucket exists in different region, using cross-region access"
+                    );
+                    return Ok(());
+                } else {
+                    // Other error without a cross-region redirect: access denied
+                    return Err(Error::S3BucketForbidden {
+                        bucket: self.name.clone(),
+                        reason: super::BucketForbiddenReason::AccessDenied,
                     });
                 }
             }
         }
-    }
-    Ok(())
-}
 
-/// Checks if an object exists in S3
-pub async fn object_exists(client: &S3Client, bucket: &str, key: &str) -> Result<bool, Error> {
-    match client.head_object().bucket(bucket).key(key).send().await {
-        Ok(_) => Ok(true),
-        Err(e) => {
-            let service_err = e.into_service_error();
-            if matches!(service_err, HeadObjectError::NotFound(_)) {
-                Ok(false)
-            } else {
-                Err(Error::AwsS3 {
-                    bucket: bucket.to_string(),
-                    operation: super::S3Operation::HeadObject,
-                    source: Box::new(aws_sdk_s3::Error::from(service_err)),
-                })
+        // Create the bucket (us-east-1 must not have a location constraint)
+        let mut request = self.client.create_bucket().bucket(&self.name);
+        if region != "us-east-1" {
+            let location_constraint = BucketLocationConstraint::from(region);
+            let bucket_config = CreateBucketConfiguration::builder()
+                .location_constraint(location_constraint)
+                .build();
+            request = request.create_bucket_configuration(bucket_config);
+        }
+
+        match request.send().await {
+            Ok(_) => {
+                info!(
+                    bucket = %self,
+                    region = region,
+                    "created bucket"
+                );
+                self.client
+                    .wait_until_bucket_exists()
+                    .bucket(&self.name)
+                    .wait(BUCKET_EXISTS_WAIT_TIMEOUT)
+                    .await
+                    .map_err(|e| Error::AwsS3 {
+                        bucket: self.name.clone(),
+                        operation: super::S3Operation::HeadBucket,
+                        source: Box::new(aws_sdk_s3::Error::from(e)),
+                    })?;
+            }
+            Err(e) => {
+                let service_err = e.into_service_error();
+                let s3_err = aws_sdk_s3::Error::from(service_err);
+                match &s3_err {
+                    aws_sdk_s3::Error::BucketAlreadyExists(_)
+                    | aws_sdk_s3::Error::BucketAlreadyOwnedByYou(_) => {
+                        info!(bucket = %self, "bucket already exists");
+                    }
+                    _ => {
+                        return Err(Error::AwsS3 {
+                            bucket: self.name.clone(),
+                            operation: super::S3Operation::CreateBucket,
+                            source: Box::new(s3_err),
+                        });
+                    }
+                }
             }
         }
+        Ok(())
     }
-}
 
-/// Uploads a ByteStream to S3, retrying transient failures without limit.
-///
-/// Takes a closure that produces the ByteStream, allowing re-creation on retry. Connection
-/// failures, timeouts, throttling (`429`, `503 SlowDown`), and other `5xx` responses are
-/// retried. Any other refusal (such as `AccessDenied`, `SignatureDoesNotMatch`, or a checksum
-/// mismatch) cannot succeed on retry, so it is returned.
-async fn upload_with_retry<F, Fut>(
-    client: &S3Client,
-    bucket: &str,
-    key: &str,
-    make_body: F,
-) -> Result<(), Error>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<ByteStream, Error>>,
-{
-    let mut attempt = 0u32;
-    loop {
-        let body = make_body().await?;
-        let error = match client
-            .put_object()
-            .bucket(bucket)
+    /// Checks if an object exists in S3
+    pub async fn exists(&self, key: &str) -> Result<bool, Error> {
+        match self
+            .client
+            .head_object()
+            .bucket(&self.name)
             .key(key)
-            .body(body)
             .send()
             .await
         {
-            Ok(_) => {
-                debug!(bucket = bucket, key = key, "uploaded to S3");
-                return Ok(());
+            Ok(_) => Ok(true),
+            Err(e) => {
+                let service_err = e.into_service_error();
+                if matches!(service_err, HeadObjectError::NotFound(_)) {
+                    Ok(false)
+                } else {
+                    Err(Error::AwsS3 {
+                        bucket: self.name.clone(),
+                        operation: super::S3Operation::HeadObject,
+                        source: Box::new(aws_sdk_s3::Error::from(service_err)),
+                    })
+                }
             }
-            Err(e) => e,
-        };
-        if !is_retryable_upload_error(&error) {
-            // Like the other S3 operations, keep only the modeled error (code, message, and
-            // request IDs); the raw response, which can echo the request, is dropped.
-            return Err(Error::AwsS3 {
-                bucket: bucket.to_string(),
-                operation: super::S3Operation::PutObject,
-                source: Box::new(aws_sdk_s3::Error::from(error.into_service_error())),
-            });
         }
-        attempt = attempt.saturating_add(1);
-        let backoff = Duration::from_millis(500 * (1 << attempt.min(10)));
-        warn!(
-            bucket = bucket,
-            key = key,
-            attempt,
-            ?backoff,
-            error = %describe_upload_error(&error),
-            "upload failed, retrying"
+    }
+
+    /// Uploads a ByteStream to S3, retrying transient failures without limit.
+    ///
+    /// Takes a closure that produces the ByteStream, allowing re-creation on retry. Connection
+    /// failures, timeouts, throttling (`429`, `503 SlowDown`), and other `5xx` responses are
+    /// retried. Any other refusal (such as `AccessDenied`, `SignatureDoesNotMatch`, or a checksum
+    /// mismatch) cannot succeed on retry, so it is returned.
+    async fn upload<F, Fut>(&self, key: &str, make_body: F) -> Result<(), Error>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<ByteStream, Error>>,
+    {
+        let mut attempt = 0u32;
+        loop {
+            let body = make_body().await?;
+            let error = match self
+                .client
+                .put_object()
+                .bucket(&self.name)
+                .key(key)
+                .body(body)
+                .send()
+                .await
+            {
+                Ok(_) => {
+                    debug!(bucket = %self, key = key, "uploaded to S3");
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            if !is_retryable_upload_error(&error) {
+                // Like the other S3 operations, keep only the modeled error (code, message, and
+                // request IDs); the raw response, which can echo the request, is dropped.
+                return Err(Error::AwsS3 {
+                    bucket: self.name.clone(),
+                    operation: super::S3Operation::PutObject,
+                    source: Box::new(aws_sdk_s3::Error::from(error.into_service_error())),
+                });
+            }
+            attempt = attempt.saturating_add(1);
+            let backoff = Duration::from_millis(500 * (1 << attempt.min(10)));
+            warn!(
+                bucket = %self,
+                key = key,
+                attempt,
+                ?backoff,
+                error = %describe_upload_error(&error),
+                "upload failed, retrying"
+            );
+            tokio::time::sleep(backoff).await;
+        }
+    }
+
+    /// Generates a pre-signed URL for downloading an object from S3
+    #[must_use = "the pre-signed URL should be used to download the object"]
+    pub async fn presign(&self, key: &str, expires_in: Duration) -> Result<String, Error> {
+        let presigning_config = PresigningConfig::expires_in(expires_in)?;
+
+        let presigned_request = self
+            .client
+            .get_object()
+            .bucket(&self.name)
+            .key(key)
+            .presigned(presigning_config)
+            .await?;
+
+        Ok(presigned_request.uri().to_string())
+    }
+
+    /// Deletes all objects under a prefix in S3 using batch delete (up to 1000 objects per request)
+    pub async fn delete_prefix(&self, prefix: &str) -> Result<(), Error> {
+        let mut continuation_token: Option<String> = None;
+        let mut deleted_count = 0;
+
+        loop {
+            let mut request = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.name)
+                .prefix(prefix);
+
+            if let Some(token) = continuation_token {
+                request = request.continuation_token(token);
+            }
+
+            let response = request.send().await.map_err(|e| Error::AwsS3 {
+                bucket: self.name.clone(),
+                operation: super::S3Operation::ListObjects,
+                source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
+            })?;
+
+            // Collect object identifiers for batch delete
+            if let Some(objects) = response.contents {
+                let identifiers: Vec<ObjectIdentifier> = objects
+                    .into_iter()
+                    .filter_map(|obj| obj.key)
+                    .map(|key| ObjectIdentifier::builder().key(key).build())
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                if !identifiers.is_empty() {
+                    let count = identifiers.len();
+                    let delete = Delete::builder().set_objects(Some(identifiers)).build()?;
+
+                    self.client
+                        .delete_objects()
+                        .bucket(&self.name)
+                        .delete(delete)
+                        .send()
+                        .await
+                        .map_err(|e| Error::AwsS3 {
+                            bucket: self.name.clone(),
+                            operation: super::S3Operation::DeleteObjects,
+                            source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
+                        })?;
+
+                    deleted_count += count;
+                }
+            }
+
+            if response.is_truncated == Some(true) {
+                continuation_token = response.next_continuation_token;
+            } else {
+                break;
+            }
+        }
+
+        info!(
+            bucket = %self,
+            prefix = prefix,
+            count = deleted_count,
+            "deleted objects from S3"
         );
-        tokio::time::sleep(backoff).await;
+        Ok(())
+    }
+
+    /// Deletes all objects in the bucket and then the bucket itself
+    pub async fn delete(&self) -> Result<(), Error> {
+        // First delete all objects (no prefix means all objects)
+        self.delete_prefix("").await?;
+
+        // Then delete the bucket
+        self.client
+            .delete_bucket()
+            .bucket(&self.name)
+            .send()
+            .await
+            .map_err(|e| Error::AwsS3 {
+                bucket: self.name.clone(),
+                operation: super::S3Operation::DeleteBucket,
+                source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
+            })?;
+        info!(bucket = %self, "deleted bucket");
+        Ok(())
     }
 }
 
@@ -593,41 +675,6 @@ pub enum UploadSource<'a> {
     Static(&'static [u8]),
 }
 
-/// Caches content to S3 if it doesn't exist, then returns the URL instances download it from
-#[must_use = "the URL should be used to download the content"]
-pub async fn cache_and_url(
-    client: &S3Client,
-    bucket: &str,
-    key: &str,
-    source: UploadSource<'_>,
-    access: ObjectAccess,
-) -> Result<String, Error> {
-    if !object_exists(client, bucket, key).await? {
-        debug!(key = key, "not in S3, uploading");
-        match source {
-            UploadSource::File(path) => {
-                let path = path.to_path_buf();
-                upload_with_retry(client, bucket, key, || {
-                    let path = path.clone();
-                    async move {
-                        ByteStream::from_path(path)
-                            .await
-                            .map_err(|e| Error::Io(std::io::Error::other(e)))
-                    }
-                })
-                .await?;
-            }
-            UploadSource::Static(content) => {
-                upload_with_retry(client, bucket, key, || async {
-                    Ok(ByteStream::from_static(content))
-                })
-                .await?;
-            }
-        }
-    }
-    access.url(client, bucket, key).await
-}
-
 /// Computes the SHA256 hash of a file and returns it as a hex string.
 /// Uses spawn_blocking internally to avoid blocking the async runtime.
 pub async fn hash_file(path: &Path) -> Result<String, Error> {
@@ -666,115 +713,6 @@ pub async fn hash_files(
     .await
 }
 
-/// Generates a pre-signed URL for downloading an object from S3
-#[must_use = "the pre-signed URL should be used to download the object"]
-pub async fn presign_url(
-    client: &S3Client,
-    bucket: &str,
-    key: &str,
-    expires_in: Duration,
-) -> Result<String, Error> {
-    let presigning_config = PresigningConfig::expires_in(expires_in)?;
-
-    let presigned_request = client
-        .get_object()
-        .bucket(bucket)
-        .key(key)
-        .presigned(presigning_config)
-        .await?;
-
-    Ok(presigned_request.uri().to_string())
-}
-
-/// Deletes all objects under a prefix in S3 using batch delete (up to 1000 objects per request)
-pub async fn delete_prefix(client: &S3Client, bucket: &str, prefix: &str) -> Result<(), Error> {
-    let mut continuation_token: Option<String> = None;
-    let mut deleted_count = 0;
-
-    loop {
-        let mut request = client.list_objects_v2().bucket(bucket).prefix(prefix);
-
-        if let Some(token) = continuation_token {
-            request = request.continuation_token(token);
-        }
-
-        let response = request.send().await.map_err(|e| Error::AwsS3 {
-            bucket: bucket.to_string(),
-            operation: super::S3Operation::ListObjects,
-            source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
-        })?;
-
-        // Collect object identifiers for batch delete
-        if let Some(objects) = response.contents {
-            let identifiers: Vec<ObjectIdentifier> = objects
-                .into_iter()
-                .filter_map(|obj| obj.key)
-                .map(|key| ObjectIdentifier::builder().key(key).build())
-                .collect::<Result<Vec<_>, _>>()?;
-
-            if !identifiers.is_empty() {
-                let count = identifiers.len();
-                let delete = Delete::builder().set_objects(Some(identifiers)).build()?;
-
-                client
-                    .delete_objects()
-                    .bucket(bucket)
-                    .delete(delete)
-                    .send()
-                    .await
-                    .map_err(|e| Error::AwsS3 {
-                        bucket: bucket.to_string(),
-                        operation: super::S3Operation::DeleteObjects,
-                        source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
-                    })?;
-
-                deleted_count += count;
-            }
-        }
-
-        if response.is_truncated == Some(true) {
-            continuation_token = response.next_continuation_token;
-        } else {
-            break;
-        }
-    }
-
-    info!(
-        bucket = bucket,
-        prefix = prefix,
-        count = deleted_count,
-        "deleted objects from S3"
-    );
-    Ok(())
-}
-
-/// Deletes a bucket (must be empty first)
-pub async fn delete_bucket(client: &S3Client, bucket: &str) -> Result<(), Error> {
-    client
-        .delete_bucket()
-        .bucket(bucket)
-        .send()
-        .await
-        .map_err(|e| Error::AwsS3 {
-            bucket: bucket.to_string(),
-            operation: super::S3Operation::DeleteBucket,
-            source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
-        })?;
-    info!(bucket = bucket, "deleted bucket");
-    Ok(())
-}
-
-/// Deletes all objects in a bucket and then deletes the bucket itself
-pub async fn delete_bucket_and_contents(client: &S3Client, bucket: &str) -> Result<(), Error> {
-    // First delete all objects (no prefix means all objects)
-    delete_prefix(client, bucket, "").await?;
-
-    // Then delete the bucket
-    delete_bucket(client, bucket).await?;
-
-    Ok(())
-}
-
 /// Checks if an error is a "bucket does not exist" error
 pub fn is_no_such_bucket_error(error: &Error) -> bool {
     match error {
@@ -793,132 +731,234 @@ pub struct InstanceFileUrls {
     pub config_urls: HashMap<String, String>,
 }
 
-/// Uploads binary and config files for instances to S3 with digest-based deduplication.
-///
-/// This function:
-/// 1. Collects unique binary and config paths across all instances
-/// 2. Computes SHA256 digests for deduplication
-/// 3. Uploads unique files to S3 concurrently
-/// 4. Returns download URLs (see [ObjectAccess]) mapped by instance name
-///
-/// Files with identical content are uploaded only once, reducing bandwidth and storage.
-pub async fn upload_instance_files(
-    client: &S3Client,
-    bucket: &str,
-    tag: &str,
-    instances: &[InstanceConfig],
+/// A [Bucket] and how one deployment's instances download from it
+#[derive(Clone)]
+pub struct Downloads {
+    bucket: Bucket,
     access: ObjectAccess,
-) -> Result<InstanceFileUrls, Error> {
-    // Collect unique binary and config paths (dedup before hashing)
-    let mut unique_binary_paths: BTreeSet<String> = BTreeSet::new();
-    let mut unique_config_paths: BTreeSet<String> = BTreeSet::new();
-    for instance in instances {
-        unique_binary_paths.insert(instance.binary.clone());
-        unique_config_paths.insert(instance.config.clone());
+}
+
+impl Downloads {
+    /// Returns the downloads of instances that fetch from `bucket` with `access`.
+    ///
+    /// Fails if the instances could not use the URLs it hands out. In
+    /// [ObjectAccess::InstanceProfile] mode, instances sign each request for the region in its
+    /// URL, which is the bucket client's region, so the bucket must be in that region. Pre-signed
+    /// URLs carry their own signature, so [ObjectAccess::Presigned] mode checks nothing.
+    pub async fn new(bucket: Bucket, access: ObjectAccess) -> Result<Self, Error> {
+        let downloads = Self { bucket, access };
+        downloads.check_region().await?;
+        Ok(downloads)
     }
 
-    // Compute digests concurrently for unique files only
-    let unique_paths = unique_binary_paths
-        .iter()
-        .chain(unique_config_paths.iter())
-        .cloned();
-    info!(
-        count = unique_binary_paths.len() + unique_config_paths.len(),
-        "computing file digests"
-    );
-    let path_to_digest = hash_files(unique_paths).await?;
-
-    // Build dedup maps from digests
-    let mut binary_digests: BTreeMap<String, String> = BTreeMap::new(); // digest -> path
-    let mut config_digests: BTreeMap<String, String> = BTreeMap::new(); // digest -> path
-    let mut instance_binary_digest: HashMap<String, String> = HashMap::new(); // instance -> digest
-    let mut instance_config_digest: HashMap<String, String> = HashMap::new(); // instance -> digest
-    for instance in instances {
-        let binary_digest = path_to_digest[&instance.binary].clone();
-        let config_digest = path_to_digest[&instance.config].clone();
-        binary_digests.insert(binary_digest.clone(), instance.binary.clone());
-        config_digests.insert(config_digest.clone(), instance.config.clone());
-        instance_binary_digest.insert(instance.name.clone(), binary_digest);
-        instance_config_digest.insert(instance.name.clone(), config_digest);
+    /// Checks if an object exists in the bucket
+    pub async fn exists(&self, key: &str) -> Result<bool, Error> {
+        self.bucket.exists(key).await
     }
 
-    // Upload unique binaries and configs to S3 (deduplicated by digest)
-    let (binary_digest_to_url, config_digest_to_url): (
-        HashMap<String, String>,
-        HashMap<String, String>,
-    ) = tokio::try_join!(
-        async {
-            Ok::<_, Error>(
-                try_join_all(binary_digests.iter().map(|(digest, path)| {
-                    let client = client.clone();
-                    let bucket = bucket.to_string();
-                    let digest = digest.clone();
-                    let key = super::services::binary_s3_key(tag, &digest);
-                    let path = path.clone();
-                    async move {
-                        let url = cache_and_url(
-                            &client,
-                            &bucket,
-                            &key,
-                            UploadSource::File(path.as_ref()),
-                            access,
-                        )
-                        .await?;
-                        Ok::<_, Error>((digest, url))
+    /// Checks the bucket's region against the region instances sign their downloads for.
+    async fn check_region(&self) -> Result<(), Error> {
+        if self.access == ObjectAccess::Presigned {
+            return Ok(());
+        }
+        let Bucket { client, name } = &self.bucket;
+        let client_region = client_region(client);
+        match client.head_bucket().bucket(name).send().await {
+            Ok(output) => match output.bucket_region() {
+                Some(bucket_region) if bucket_region != client_region => {
+                    Err(Error::BucketRegionMismatch {
+                        bucket: name.clone(),
+                        bucket_region: bucket_region.to_string(),
+                        client_region: client_region.to_string(),
+                    })
+                }
+                _ => Ok(()),
+            },
+            Err(e) => {
+                let status = e.raw_response().map(|response| response.status().as_u16());
+                if status == Some(403) {
+                    return Err(Error::S3BucketForbidden {
+                        bucket: name.clone(),
+                        reason: super::BucketForbiddenReason::AccessDenied,
+                    });
+                }
+                // S3 names the bucket's region on wrong-region redirects (e.g. 301).
+                let bucket_region = e
+                    .raw_response()
+                    .and_then(|response| response.headers().get("x-amz-bucket-region"))
+                    .map(str::to_string);
+                match bucket_region {
+                    Some(bucket_region) if bucket_region != client_region => {
+                        Err(Error::BucketRegionMismatch {
+                            bucket: name.clone(),
+                            bucket_region,
+                            client_region: client_region.to_string(),
+                        })
                     }
-                }))
-                .await?
-                .into_iter()
-                .collect(),
-            )
-        },
-        async {
-            Ok::<_, Error>(
-                try_join_all(config_digests.iter().map(|(digest, path)| {
-                    let client = client.clone();
-                    let bucket = bucket.to_string();
-                    let digest = digest.clone();
-                    let key = super::services::config_s3_key(tag, &digest);
-                    let path = path.clone();
-                    async move {
-                        let url = cache_and_url(
-                            &client,
-                            &bucket,
-                            &key,
-                            UploadSource::File(path.as_ref()),
-                            access,
-                        )
-                        .await?;
-                        Ok::<_, Error>((digest, url))
-                    }
-                }))
-                .await?
-                .into_iter()
-                .collect(),
-            )
-        },
-    )?;
-
-    // Map instance names to URLs via their digests
-    let mut binary_urls: HashMap<String, String> = HashMap::new();
-    let mut config_urls: HashMap<String, String> = HashMap::new();
-    for instance in instances {
-        let binary_digest = &instance_binary_digest[&instance.name];
-        let config_digest = &instance_config_digest[&instance.name];
-        binary_urls.insert(
-            instance.name.clone(),
-            binary_digest_to_url[binary_digest].clone(),
-        );
-        config_urls.insert(
-            instance.name.clone(),
-            config_digest_to_url[config_digest].clone(),
-        );
+                    _ => Err(Error::AwsS3 {
+                        bucket: name.clone(),
+                        operation: super::S3Operation::HeadBucket,
+                        source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
+                    }),
+                }
+            }
+        }
     }
 
-    Ok(InstanceFileUrls {
-        binary_urls,
-        config_urls,
-    })
+    /// Returns the URL an instance downloads `key` from.
+    pub async fn url(&self, key: &str) -> Result<String, Error> {
+        match self.access {
+            ObjectAccess::Presigned => self.bucket.presign(key, PRESIGN_DURATION).await,
+            ObjectAccess::InstanceProfile => Ok(object_url(
+                &self.bucket.name,
+                client_region(&self.bucket.client),
+                key,
+            )),
+        }
+    }
+
+    /// Caches content to S3 if it doesn't exist, then returns the URL instances download it from
+    #[must_use = "the URL should be used to download the content"]
+    pub async fn cache(&self, key: &str, source: UploadSource<'_>) -> Result<String, Error> {
+        if !self.bucket.exists(key).await? {
+            debug!(key = key, "not in S3, uploading");
+            match source {
+                UploadSource::File(path) => {
+                    let path = path.to_path_buf();
+                    self.bucket
+                        .upload(key, || {
+                            let path = path.clone();
+                            async move {
+                                ByteStream::from_path(path)
+                                    .await
+                                    .map_err(|e| Error::Io(std::io::Error::other(e)))
+                            }
+                        })
+                        .await?;
+                }
+                UploadSource::Static(content) => {
+                    self.bucket
+                        .upload(key, || async { Ok(ByteStream::from_static(content)) })
+                        .await?;
+                }
+            }
+        }
+        self.url(key).await
+    }
+
+    /// Uploads binary and config files for instances to S3 with digest-based deduplication.
+    ///
+    /// This function:
+    /// 1. Collects unique binary and config paths across all instances
+    /// 2. Computes SHA256 digests for deduplication
+    /// 3. Uploads unique files to S3 concurrently
+    /// 4. Returns download URLs (see [ObjectAccess]) mapped by instance name
+    ///
+    /// Files with identical content are uploaded only once, reducing bandwidth and storage.
+    pub async fn upload_instance_files(
+        &self,
+        tag: &str,
+        instances: &[InstanceConfig],
+    ) -> Result<InstanceFileUrls, Error> {
+        // Collect unique binary and config paths (dedup before hashing)
+        let mut unique_binary_paths: BTreeSet<String> = BTreeSet::new();
+        let mut unique_config_paths: BTreeSet<String> = BTreeSet::new();
+        for instance in instances {
+            unique_binary_paths.insert(instance.binary.clone());
+            unique_config_paths.insert(instance.config.clone());
+        }
+
+        // Compute digests concurrently for unique files only
+        let unique_paths = unique_binary_paths
+            .iter()
+            .chain(unique_config_paths.iter())
+            .cloned();
+        info!(
+            count = unique_binary_paths.len() + unique_config_paths.len(),
+            "computing file digests"
+        );
+        let path_to_digest = hash_files(unique_paths).await?;
+
+        // Build dedup maps from digests
+        let mut binary_digests: BTreeMap<String, String> = BTreeMap::new(); // digest -> path
+        let mut config_digests: BTreeMap<String, String> = BTreeMap::new(); // digest -> path
+        let mut instance_binary_digest: HashMap<String, String> = HashMap::new(); // instance -> digest
+        let mut instance_config_digest: HashMap<String, String> = HashMap::new(); // instance -> digest
+        for instance in instances {
+            let binary_digest = path_to_digest[&instance.binary].clone();
+            let config_digest = path_to_digest[&instance.config].clone();
+            binary_digests.insert(binary_digest.clone(), instance.binary.clone());
+            config_digests.insert(config_digest.clone(), instance.config.clone());
+            instance_binary_digest.insert(instance.name.clone(), binary_digest);
+            instance_config_digest.insert(instance.name.clone(), config_digest);
+        }
+
+        // Upload unique binaries and configs to S3 (deduplicated by digest)
+        let (binary_digest_to_url, config_digest_to_url): (
+            HashMap<String, String>,
+            HashMap<String, String>,
+        ) = tokio::try_join!(
+            async {
+                Ok::<_, Error>(
+                    try_join_all(binary_digests.iter().map(|(digest, path)| {
+                        let downloads = self.clone();
+                        let digest = digest.clone();
+                        let key = super::services::binary_s3_key(tag, &digest);
+                        let path = path.clone();
+                        async move {
+                            let url = downloads
+                                .cache(&key, UploadSource::File(path.as_ref()))
+                                .await?;
+                            Ok::<_, Error>((digest, url))
+                        }
+                    }))
+                    .await?
+                    .into_iter()
+                    .collect(),
+                )
+            },
+            async {
+                Ok::<_, Error>(
+                    try_join_all(config_digests.iter().map(|(digest, path)| {
+                        let downloads = self.clone();
+                        let digest = digest.clone();
+                        let key = super::services::config_s3_key(tag, &digest);
+                        let path = path.clone();
+                        async move {
+                            let url = downloads
+                                .cache(&key, UploadSource::File(path.as_ref()))
+                                .await?;
+                            Ok::<_, Error>((digest, url))
+                        }
+                    }))
+                    .await?
+                    .into_iter()
+                    .collect(),
+                )
+            },
+        )?;
+
+        // Map instance names to URLs via their digests
+        let mut binary_urls: HashMap<String, String> = HashMap::new();
+        let mut config_urls: HashMap<String, String> = HashMap::new();
+        for instance in instances {
+            let binary_digest = &instance_binary_digest[&instance.name];
+            let config_digest = &instance_config_digest[&instance.name];
+            binary_urls.insert(
+                instance.name.clone(),
+                binary_digest_to_url[binary_digest].clone(),
+            );
+            config_urls.insert(
+                instance.name.clone(),
+                config_digest_to_url[config_digest].clone(),
+            );
+        }
+
+        Ok(InstanceFileUrls {
+            binary_urls,
+            config_urls,
+        })
+    }
 }
 
 /// Runs generated download scripts against fake downloaders.
@@ -1003,8 +1043,8 @@ curl() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ByteStream, ObjectAccess, S3_DOWNLOAD_FUNCTION, S3Client, describe_upload_error,
-        ensure_bucket_exists, object_url, upload_with_retry,
+        Bucket, ByteStream, Downloads, ObjectAccess, S3_DOWNLOAD_FUNCTION, S3Client,
+        describe_upload_error, object_url,
     };
     use crate::aws::{BucketForbiddenReason, Error, S3Operation};
     use aws_config::{BehaviorVersion, Region, retry::RetryConfig};
@@ -1053,6 +1093,13 @@ mod tests {
         S3Client::from_conf(config().build())
     }
 
+    fn bucket(client: S3Client) -> Bucket {
+        Bucket {
+            client,
+            name: BUCKET.to_string(),
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct InstantSleep;
 
@@ -1081,25 +1128,27 @@ mod tests {
         }
     }
 
-    fn client_with_bucket_region(status: u16, region: Option<&'static str>) -> S3Client {
+    fn bucket_with_region(status: u16, region: Option<&'static str>) -> Bucket {
         let connector = BucketRegion { status, region };
         let http_client = http_client_fn(move |_, _| SharedHttpConnector::new(connector.clone()));
-        S3Client::from_conf(
+        let client = S3Client::from_conf(
             config()
                 .http_client(http_client)
                 .retry_config(RetryConfig::disabled())
                 .sleep_impl(InstantSleep)
                 .build(),
-        )
+        );
+        bucket(client)
     }
 
-    async fn check_bucket(
+    async fn check(
         access: ObjectAccess,
         status: u16,
         region: Option<&'static str>,
     ) -> Result<(), Error> {
-        let client = client_with_bucket_region(status, region);
-        access.check_bucket(&client, BUCKET).await
+        Downloads::new(bucket_with_region(status, region), access)
+            .await
+            .map(|_| ())
     }
 
     /// Answers requests with `statuses` in order and counts them.
@@ -1133,10 +1182,11 @@ mod tests {
                 .retry_config(RetryConfig::disabled())
                 .build(),
         );
-        let result = upload_with_retry(&client, BUCKET, KEY, || async {
-            Ok(ByteStream::from_static(b"object bytes"))
-        })
-        .await;
+        let result = bucket(client)
+            .upload(KEY, || async {
+                Ok(ByteStream::from_static(b"object bytes"))
+            })
+            .await;
         (result, connector.requests.load(Ordering::Relaxed))
     }
 
@@ -1313,13 +1363,13 @@ mod tests {
 
     #[tokio::test]
     async fn instance_profile_requires_the_bucket_in_the_signing_region() {
-        check_bucket(ObjectAccess::InstanceProfile, 200, Some("us-east-1"))
+        check(ObjectAccess::InstanceProfile, 200, Some("us-east-1"))
             .await
             .unwrap();
 
         // HeadBucket reports the bucket's region on success and on a wrong-region redirect.
         for status in [200, 301] {
-            let error = check_bucket(ObjectAccess::InstanceProfile, status, Some("eu-west-1"))
+            let error = check(ObjectAccess::InstanceProfile, status, Some("eu-west-1"))
                 .await
                 .unwrap_err();
             assert!(
@@ -1334,7 +1384,7 @@ mod tests {
 
         // 403 Forbidden is always AccessDenied, even when x-amz-bucket-region matches or differs.
         for region in [Some("us-east-1"), Some("eu-west-1"), None] {
-            let error = check_bucket(ObjectAccess::InstanceProfile, 403, region)
+            let error = check(ObjectAccess::InstanceProfile, 403, region)
                 .await
                 .unwrap_err();
             assert!(
@@ -1350,22 +1400,19 @@ mod tests {
         }
 
         // Pre-signed downloads are left as they were.
-        check_bucket(ObjectAccess::Presigned, 301, Some("eu-west-1"))
+        check(ObjectAccess::Presigned, 301, Some("eu-west-1"))
             .await
             .unwrap();
-        check_bucket(ObjectAccess::Presigned, 403, Some("us-east-1"))
+        check(ObjectAccess::Presigned, 403, Some("us-east-1"))
             .await
             .unwrap();
     }
 
     #[tokio::test]
-    async fn ensure_bucket_exists_distinguishes_forbidden_from_cross_region_redirect() {
+    async fn ensure_distinguishes_forbidden_from_cross_region_redirect() {
         // 403 Forbidden must fail even when S3 includes x-amz-bucket-region.
         for region in [Some("us-east-1"), Some("eu-west-1"), None] {
-            let client = client_with_bucket_region(403, region);
-            let error = ensure_bucket_exists(&client, BUCKET, "us-east-1")
-                .await
-                .unwrap_err();
+            let error = bucket_with_region(403, region).ensure().await.unwrap_err();
             assert!(
                 matches!(
                     &error,
@@ -1379,14 +1426,14 @@ mod tests {
         }
 
         // A 301 redirect naming another region succeeds for cross-region access.
-        let client = client_with_bucket_region(301, Some("eu-west-1"));
-        ensure_bucket_exists(&client, BUCKET, "us-east-1")
+        bucket_with_region(301, Some("eu-west-1"))
+            .ensure()
             .await
             .unwrap();
     }
 
     #[tokio::test]
-    async fn ensure_bucket_exists_waits_after_creating_bucket() {
+    async fn ensure_waits_after_creating_bucket() {
         // 1: initial HeadBucket -> 404 (not found)
         // 2: CreateBucket -> 200
         // 3: waiter HeadBucket -> 404 (eventual consistency)
@@ -1406,12 +1453,10 @@ mod tests {
                 .sleep_impl(InstantSleep)
                 .build(),
         );
-        ensure_bucket_exists(&client, BUCKET, "us-east-1")
-            .await
-            .unwrap();
+        bucket(client).ensure().await.unwrap();
         assert_eq!(connector.requests.load(Ordering::Relaxed), 4);
 
-        // If the waiter fails (e.g. 403), ensure_bucket_exists returns Error::AwsS3.
+        // If the waiter fails (e.g. 403), ensure returns Error::AwsS3.
         let connector = Replay {
             statuses: Arc::new(vec![(404, ""), (200, ""), (403, "")]),
             requests: Arc::new(AtomicUsize::new(0)),
@@ -1427,9 +1472,7 @@ mod tests {
                 .sleep_impl(InstantSleep)
                 .build(),
         );
-        let error = ensure_bucket_exists(&client, BUCKET, "us-east-1")
-            .await
-            .unwrap_err();
+        let error = bucket(client).ensure().await.unwrap_err();
         assert!(
             matches!(
                 &error,
@@ -1458,21 +1501,21 @@ mod tests {
 
     #[tokio::test]
     async fn instance_profile_urls_are_not_presigned() {
-        let client = client();
-
-        let url = ObjectAccess::InstanceProfile
-            .url(&client, BUCKET, KEY)
-            .await
-            .unwrap();
+        let downloads = Downloads {
+            bucket: bucket(client()),
+            access: ObjectAccess::InstanceProfile,
+        };
+        let url = downloads.url(KEY).await.unwrap();
         assert_eq!(
             url,
             format!("https://{BUCKET}.s3.us-east-1.amazonaws.com/{KEY}")
         );
 
-        let url = ObjectAccess::Presigned
-            .url(&client, BUCKET, KEY)
-            .await
-            .unwrap();
+        let downloads = Downloads {
+            bucket: bucket(client()),
+            access: ObjectAccess::Presigned,
+        };
+        let url = downloads.url(KEY).await.unwrap();
         assert!(url.contains("X-Amz-Signature="), "{url}");
         assert!(url.contains("X-Amz-Expires=21600"), "{url}");
     }
