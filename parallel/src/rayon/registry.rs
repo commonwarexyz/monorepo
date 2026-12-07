@@ -334,9 +334,15 @@ impl Registry {
         }
     }
 
-    /// Queues a job under `placement`. An eligible worker of this registry pushes it onto its
-    /// own deque for that placement. Other callers use the placement's injector.
-    pub(super) fn place(&self, placement: Placement, job_ref: JobRef) {
+    /// Whether at least one worker in any group of this registry is idle, sleepy, or asleep.
+    #[inline]
+    pub(super) fn has_idle_workers(&self) -> bool {
+        self.groups.iter().any(|group| group.sleep.has_idle_workers())
+    }
+
+    /// Queues a job from `source` under `placement`. An eligible worker of this registry pushes
+    /// it onto its own deque for that placement. Other callers use the placement's injector.
+    pub(super) fn place(&self, placement: Placement, source: u64, job_ref: JobRef) {
         // SAFETY: a non-null pointer is this thread's worker state, which outlives the call.
         let worker_thread = unsafe { WorkerThread::current().as_ref() }
             .filter(|worker_thread| worker_thread.registry().id() == self.id());
@@ -346,13 +352,13 @@ impl Registry {
             // SAFETY: `worker_thread` is this thread's worker state, and the caller keeps the job
             // valid until it executes.
             Some((worker_thread, tag)) => unsafe { worker_thread.push_as(tag, job_ref) },
-            None => self.inject(placement, job_ref),
+            None => self.inject(placement, source, job_ref),
         }
     }
 
-    /// Pushes a job into the injector selected by `placement`, where an eligible idle worker
-    /// can take it.
-    pub(super) fn inject(&self, placement: Placement, injected_job: JobRef) {
+    /// Pushes a job from `source` into the injector selected by `placement`, where an eligible
+    /// idle worker can take it.
+    pub(super) fn inject(&self, placement: Placement, source: u64, injected_job: JobRef) {
         // It should not be possible for `state.terminate` to be true
         // here. It is only set to true when the user creates (and
         // drops) a `ThreadPool`; and, in that case, they cannot be
@@ -366,15 +372,19 @@ impl Registry {
 
         match placement {
             Placement::Local(group) => {
-                let queue_was_empty = self.injector.push(group, injected_job.tagged(Tag::Local));
+                let queue_was_empty =
+                    self.injector
+                        .push(group, source, injected_job.tagged(Tag::Local));
                 self.groups[group]
                     .sleep
                     .new_injected_jobs(1, queue_was_empty);
             }
             Placement::Wide { near } => {
-                let queue_was_empty = self
-                    .injector
-                    .push(self.injector.wide(), injected_job.tagged(Tag::Wide));
+                let queue_was_empty = self.injector.push(
+                    self.injector.wide(),
+                    source,
+                    injected_job.tagged(Tag::Wide),
+                );
                 self.new_injected_wide_job(near, queue_was_empty);
             }
         }
@@ -412,7 +422,7 @@ impl Registry {
     /// Runs `op` under `placement` and returns its result or propagates its panic. An eligible
     /// worker of this registry runs `op` inline. Other callers inject it and wait. The second
     /// argument to `op` is `true` when the job was injected and `false` when it runs inline.
-    pub(super) fn in_worker_placed<OP, R>(&self, placement: Placement, op: OP) -> R
+    pub(super) fn in_worker_placed<OP, R>(&self, placement: Placement, source: u64, op: OP) -> R
     where
         OP: FnOnce(&WorkerThread, bool) -> R + Send,
         R: Send,
@@ -421,26 +431,26 @@ impl Registry {
         unsafe {
             let worker_thread = WorkerThread::current();
             if worker_thread.is_null() {
-                return self.in_worker_cold(placement, op);
+                return self.in_worker_cold(placement, source, op);
             }
             let worker_thread = &*worker_thread;
             if worker_thread.registry().id() != self.id() {
-                return self.in_worker_cross(worker_thread, placement, op);
+                return self.in_worker_cross(worker_thread, placement, source, op);
             }
             match worker_thread.tag_for(placement) {
                 Some(tag) => worker_thread.run_as(tag, || op(worker_thread, false)),
-                None => self.in_worker_cross(worker_thread, placement, op),
+                None => self.in_worker_cross(worker_thread, placement, source, op),
             }
         }
     }
 
-    /// Injects `op` under `placement` and blocks until a worker has run it.
+    /// Injects `op` from `source` under `placement` and blocks until a worker has run it.
     ///
     /// # Safety
     ///
     /// The calling thread must not be a worker of any pool.
     #[cold]
-    unsafe fn in_worker_cold<OP, R>(&self, placement: Placement, op: OP) -> R
+    unsafe fn in_worker_cold<OP, R>(&self, placement: Placement, source: u64, op: OP) -> R
     where
         OP: FnOnce(&WorkerThread, bool) -> R + Send,
         R: Send,
@@ -467,7 +477,7 @@ impl Registry {
             // once it has executed.
             unsafe {
                 Context::suspend(|| {
-                    self.inject(placement, job.as_job_ref());
+                    self.inject(placement, source, job.as_job_ref());
                     job.latch.wait_and_reset();
                 });
 
@@ -476,8 +486,8 @@ impl Registry {
         })
     }
 
-    /// Injects `op` under `placement` and runs other eligible work on `current_thread` until a
-    /// worker has run it.
+    /// Injects `op` from `source` under `placement` and runs other eligible work on
+    /// `current_thread` until a worker has run it.
     ///
     /// # Safety
     ///
@@ -487,6 +497,7 @@ impl Registry {
         &self,
         current_thread: &WorkerThread,
         placement: Placement,
+        source: u64,
         op: OP,
     ) -> R
     where
@@ -512,7 +523,7 @@ impl Registry {
         // has executed, and `current_thread` is this thread's worker state.
         unsafe {
             Context::suspend(|| {
-                self.inject(placement, job.as_job_ref());
+                self.inject(placement, source, job.as_job_ref());
                 current_thread.wait_until(&job.latch);
             });
             job.into_result()

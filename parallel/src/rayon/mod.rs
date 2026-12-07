@@ -69,12 +69,13 @@
 //!   nested helping, and unwinding. The bridge's splitter sizes its split budget by the width
 //!   of the calling worker's placement. Removed `current_num_threads`.
 //! - Each group owns its Local injector and sleep states. All groups share a Wide injector.
-//!   Workers search eligible deques before taking the oldest incoming job across their group's
-//!   Local injector and the Wide injector.
+//!   Incoming queues schedule active caller sources in start-time fair order while keeping arrival
+//!   order within each source. Workers search eligible deques before taking the next fair incoming
+//!   job across their group's Local injector and the Wide injector.
 //! - Wide publication and idle exits propagate wakeups between groups. Native worker waits wake
 //!   the owning worker through its group and offset.
-//! - Internal placement methods run and spawn work within groups. Public pool operations remain
-//!   available.
+//! - Internal placement methods run and spawn work within groups, tag incoming work by caller
+//!   source, and query idle workers. Public pool operations remain available.
 //! - Added group eligibility, wake propagation, and placement-restoration tests, plus Loom
 //!   models of the wake protocol.
 //! - Added a busy-time meter for measured runs. Stack jobs run in their creator's context, and

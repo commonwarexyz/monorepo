@@ -207,6 +207,12 @@ impl Sleep {
         latch.wake_up();
     }
 
+    /// Whether at least one worker in this group is idle, sleepy, or asleep.
+    #[inline]
+    pub(super) fn has_idle_workers(&self) -> bool {
+        self.counters.load(Ordering::Relaxed).inactive_threads() != 0
+    }
+
     /// Notify the given thread that it should wake up (if it is
     /// sleeping).  When this method is invoked, we typically know the
     /// thread is asleep, though in rare cases it could have been

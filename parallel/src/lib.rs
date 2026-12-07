@@ -1819,6 +1819,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             T: Send,
             C: Fn(&T, &T) -> Ordering + Send + Sync,
         {
+            let source = policy::source_key(Location::caller(), items.len());
             self.execute(
                 items.len(),
                 items.len(),
@@ -1828,7 +1829,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     policy::RunExecution::Parallel => self
                         .groups
                         .pool()
-                        .install_in(placement, || parallel(items, compare)),
+                        .install_sourced(placement, source, || parallel(items, compare)),
                 },
             );
         }
@@ -1908,20 +1909,34 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
 
             // A pool with one worker always runs the job inline without measurement. With more
             // workers, a strategy without a policy always offloads. An adaptive strategy compares
-            // the job's estimated cost with the overhead of offloading it.
-            let (mut plan, policy) = if threads <= 1 {
-                (policy::SpawnPlan::fixed(policy::SpawnExecution::Inline), None)
+            // the job's estimated cost with the overhead of offloading it, and outside callers
+            // share a per-thread leaky inline burst budget.
+            let (mut plan, policy, outside_entered, outside_guard) = if threads <= 1 {
+                (
+                    policy::SpawnPlan::fixed(policy::SpawnExecution::Inline),
+                    None,
+                    None,
+                    None,
+                )
             } else {
                 self.policy.as_ref().map_or(
-                    (policy::SpawnPlan::fixed(policy::SpawnExecution::Offload), None),
+                    (
+                        policy::SpawnPlan::fixed(policy::SpawnExecution::Offload),
+                        None,
+                        None,
+                        None,
+                    ),
                     |policy| {
-                        let spawner = if own.is_some() {
-                            policy::Spawner::Worker
+                        if own.is_some() {
+                            let plan =
+                                policy.choose_spawn(caller, len, threads, policy::Spawner::Worker);
+                            (plan, Some(policy), None, None)
                         } else {
-                            policy::Spawner::Outside
-                        };
-                        let plan = policy.choose_spawn(caller, len, threads, spawner);
-                        (plan, Some(policy))
+                            let has_idle = self.groups.pool().has_idle_workers();
+                            let (plan, entered, guard) =
+                                policy.choose_outside_spawn(caller, len, threads, has_idle);
+                            (plan, Some(policy), entered, guard)
+                        }
                     },
                 )
             };
@@ -1929,10 +1944,21 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             match plan.execution {
                 policy::SpawnExecution::Inline => {
                     // Inline: run on the calling task and hand back a ready future.
+                    if let Some(entered) = outside_entered {
+                        let guard = policy::enter_outside_inline(entered, outside_guard);
+                        let result = f(self.clone());
+                        let elapsed = guard.finish();
+                        if plan.measure
+                            && let Some(policy) = policy
+                        {
+                            policy.record_spawn_inline(caller, len, threads, plan, elapsed);
+                        }
+                        return Either::Left(future::ready(result));
+                    }
                     let start = plan.measure.then(Instant::now);
                     let result = f(self.clone());
                     if let (Some(start), Some(policy)) = (start, policy) {
-                        policy.record_spawn_inline(caller, len, threads, start.elapsed());
+                        policy.record_spawn_inline(caller, len, threads, plan, start.elapsed());
                     }
                     Either::Left(future::ready(result))
                 }
@@ -1954,6 +1980,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     //                                       |
                     //           admitted, Local, full width +--> Local(H)
                     //                             otherwise +--> Wide
+                    let measure_round_trip = plan.measure;
                     let (queued, placement, lease) = match own {
                         Some(placement @ rayon::Placement::Local(group)) => {
                             (placement, placement, self.groups.lease(group))
@@ -1979,18 +2006,22 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             (wide, placement, lease.into_wide())
                         }
                     };
-                    let spawn_start = plan.measure.then(Instant::now);
+                    let spawn_start = measure_round_trip.then(Instant::now);
                     let (tx, mut rx) = oneshot::channel();
                     let s = self.clone();
                     let pool = self.groups.pool().clone();
                     let worker_pool = self.groups.pool().clone();
                     let clock = self.clock.clone();
-                    let recorder = if plan.measure {
+                    let worker_recorder = if plan.measure {
                         policy.cloned().map(|policy| (policy, caller, len, threads))
                     } else {
                         None
                     };
-                    let worker_recorder = recorder.clone();
+                    let recorder = if measure_round_trip {
+                        policy.map(|policy| policy.spawn_recorder(caller, len, threads, plan))
+                    } else {
+                        None
+                    };
                     let job = move || {
                         let job_start = worker_recorder.is_some().then(Instant::now);
 
@@ -2038,10 +2069,15 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             policy.record_spawn_job(caller, len, threads, plan, job);
                         }
                     };
-                    self.groups.pool().spawn_in(queued, move || {
+                    let source = policy::source_key(caller, len);
+                    self.groups.pool().spawn_sourced(queued, source, move || {
+                        let _in_flight = outside_guard;
                         let _lease = lease;
                         job();
                     });
+                    if own.is_none() && policy.is_some() {
+                        policy::end_outside_offload_setup();
+                    }
                     Either::Right(async move {
                         // Each poll checks membership because the future can move between threads.
                         let payload = future::poll_fn(|cx| {
@@ -2071,24 +2107,17 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                                 //
                                 // A late poll adds the delay after job completion to the sample.
                                 // That biases the choice toward inline, within the policy's budget.
-                                if let (
-                                    Some((policy, caller, len, threads)),
-                                    Some(job),
-                                    Some(start),
-                                ) = (recorder, job, spawn_start)
+                                if let (Some(recorder), Some(job), Some(start)) =
+                                    (recorder, job, spawn_start)
                                 {
-                                    policy.record_spawn_round_trip(
-                                        caller,
-                                        len,
-                                        threads,
-                                        plan,
-                                        start.elapsed(),
-                                        job,
-                                    );
+                                    recorder.record_round_trip(start.elapsed(), job);
                                 }
                                 value
                             }
-                            Err(payload) => panic::resume_unwind(payload),
+                            Err(payload) => {
+                                drop(recorder);
+                                panic::resume_unwind(payload);
+                            }
                         }
                     })
                 }
@@ -2209,11 +2238,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             RD: Fn(R, R) -> R + Send + Sync,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => {
                     Sequential.fold_init(items, init, identity, fold_op, reduce_op)
                 }
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::fold_init(items, &init, &identity, &fold_op, &reduce_op)
                 }),
             })
@@ -2227,9 +2257,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             T: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.map_collect_vec(items, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::map_collect_vec(items, &map_op)
                 }),
             })
@@ -2244,9 +2275,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             E: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.try_execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.try_map_collect_vec(items, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::try_map_collect_vec(items, &map_op)
                 }),
             })
@@ -2262,9 +2294,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             R: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.map_init_collect_vec(items, init, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::map_init_collect_vec(items, &init, &map_op)
                 }),
             })
@@ -2286,9 +2319,11 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             R: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            self.execute(items.len(), items.len().saturating_mul(multiplier), Body::Placed, |execution, placement| match execution {
+            let work = items.len().saturating_mul(multiplier);
+            let source = policy::source_key(Location::caller(), work);
+            self.execute(items.len(), work, Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.map_init_collect_vec(items, init, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::map_init_collect_vec(items, &init, &map_op)
                 }),
             })
@@ -2311,11 +2346,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             RD: Fn(R, R) -> R + Send + Sync,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.try_execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => {
                     Sequential.try_fold(items, identity, fold_op, reduce_op)
                 }
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::try_fold(items, &identity, &fold_op, &reduce_op)
                 }),
             })
@@ -2336,13 +2372,14 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 return rayon::join(a, b);
             }
 
+            let source = policy::source_key(Location::caller(), 1);
             // A strategy without a policy always joins on its pool under its own placement.
             if self.policy.is_none() {
-                return self.groups.pool().install_in(self.resolve_placement(), || rayon::join(a, b));
+                return self.groups.pool().install_sourced(self.resolve_placement(), source, || rayon::join(a, b));
             }
             self.execute(1, 1, Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => (a(), b()),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || rayon::join(a, b)),
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || rayon::join(a, b)),
             })
         }
 
@@ -3877,6 +3914,186 @@ mod test {
                 "a job over the inline budget ran on the calling task"
             );
         }
+    }
+
+    /// Even when overlapped submission inflates measured hand-off overhead past an individual
+    /// job's 350us cost, an outside thread's leaky inline budget drains after ~1ms and offloads
+    /// the remainder of a concurrent burst across pool workers, while sub-handoff jobs stay
+    /// inline.
+    #[test]
+    fn spawn_burst_offloads_across_workers_after_inline_budget() {
+        #[track_caller]
+        fn submit_medium(
+            strategy: &Rayon,
+        ) -> impl core::future::Future<Output = bool> + Send + 'static {
+            strategy.spawn(2 * 1024 * 1024, |_| {
+                rayon::spin(Duration::from_micros(350));
+                crate::rayon::current_thread_index().is_some()
+            })
+        }
+
+        let strategy = Rayon::with_pool(Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap(),
+        ));
+
+        // Run a first overlapped burst to train the adaptive entry, then run a second burst on a
+        // fresh thread and count how many jobs ran on pool workers.
+        let first: Vec<_> = (0..32).map(|_| submit_medium(&strategy)).collect();
+        let _ = futures::executor::block_on(futures::future::join_all(first));
+
+        let strategy_burst = strategy.clone();
+        let pooled = std::thread::spawn(move || {
+            let futures: Vec<_> = (0..32).map(|_| submit_medium(&strategy_burst)).collect();
+            futures::executor::block_on(futures::future::join_all(futures))
+                .into_iter()
+                .filter(|&on_pool| on_pool)
+                .count()
+        })
+        .join()
+        .unwrap();
+        assert!(
+            pooled >= 28,
+            "at least 28 of 32 medium burst jobs must offload across workers, pooled {pooled}"
+        );
+
+        // A small sequential call site on the same strategy learns and stays inline.
+        let run_small = || {
+            !futures::executor::block_on(
+                strategy.spawn(16, |_| crate::rayon::current_thread_index().is_some()),
+            )
+        };
+        for _ in 0..4 {
+            let _ = run_small();
+        }
+        let inline_count = (0..50).filter(|_| run_small()).count();
+        assert_eq!(
+            inline_count, 50,
+            "sub-handoff sequential site must stay inline"
+        );
+    }
+
+    /// An independent call site's offloaded spawn runs on the next worker turn instead of waiting
+    /// behind an earlier 32-job burst queued at another call site.
+    #[test]
+    fn spawn_fair_injector_serves_second_site_ahead_of_queued_burst() {
+        // Hold both workers of a 2-worker pool while queueing into the shared Wide injector, then
+        // release one worker so execution order matches injector pop order deterministically.
+        let strategy = Rayon::with_pool(Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap(),
+        ))
+        .without_policy();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let release_one = Arc::new(AtomicBool::new(false));
+        let release_all = Arc::new(AtomicBool::new(false));
+        for idx in 0..2 {
+            let held_tx = held_tx.clone();
+            let flag = if idx == 0 {
+                Arc::clone(&release_one)
+            } else {
+                Arc::clone(&release_all)
+            };
+            strategy.groups.pool().spawn(move || {
+                held_tx.send(()).unwrap();
+                while !flag.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            });
+        }
+        for _ in 0..2 {
+            held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut burst = Vec::new();
+        for seq in 0..32usize {
+            let order = Arc::clone(&order);
+            burst.push(strategy.spawn(1024, move |_| order.lock().push((1u8, seq))));
+        }
+        let peer_order = Arc::clone(&order);
+        let peer = strategy.spawn(8192, move |_| peer_order.lock().push((2u8, 0)));
+
+        release_one.store(true, Ordering::Release);
+        futures::executor::block_on(peer);
+        futures::executor::block_on(futures::future::join_all(burst));
+        release_all.store(true, Ordering::Release);
+
+        let snapshot = order.lock().clone();
+        let peer_pos = snapshot.iter().position(|&(site, _)| site == 2).unwrap();
+        assert_eq!(
+            peer_pos, 1,
+            "second call site must pop immediately after the lead burst item: {snapshot:?}"
+        );
+    }
+
+    /// Dropping an unpolled cold-start seed future re-arms the next call, and a concurrent cold
+    /// burst on a multi-group pool seeds hand-off overhead from the single lead call while still
+    /// training descendant placement without late-harvest tail inflation.
+    #[test]
+    fn spawn_cold_burst_and_dropped_seed_keep_overhead_unpoisoned() {
+        #[track_caller]
+        fn submit_cold(
+            strategy: &Rayon,
+        ) -> (
+            &'static Location<'static>,
+            impl core::future::Future<Output = usize> + Send + 'static,
+        ) {
+            (Location::caller(), strategy.spawn(64, |_| 7))
+        }
+
+        // Dropping the initial seed future leaves hand-off overhead empty and re-arms the next call
+        // at the same call site.
+        let strategy = parallel_strategy();
+        let call_same_site = || spawn_flagged(&strategy, false);
+        let (drop_loc, dropped) = call_same_site();
+        drop(dropped);
+        wait_until_asleep(strategy.groups.pool());
+        let policy = strategy.policy.as_ref().unwrap();
+        assert_eq!(
+            policy.spawn_overhead_estimates(drop_loc, 64, strategy.parallelism),
+            Some((None, None))
+        );
+        let (rearm_loc, completed) = call_same_site();
+        assert_eq!(rearm_loc, drop_loc);
+        assert_eq!(futures::executor::block_on(completed), 7);
+        let (rearmed_overhead, _) = policy
+            .spawn_overhead_estimates(drop_loc, 64, strategy.parallelism)
+            .unwrap();
+        assert!(rearmed_overhead.is_some());
+
+        // Submit 32 concurrent cold spawns on a 2-group pool, poll the lead seed promptly, and
+        // delay polling the remaining 31 futures by 25ms.
+        let grouped = synthetic(&[2, 2]);
+        grouped.groups.pool().broadcast(|_| {});
+        crate::topology::Groups::fake_domain(Some(0));
+        let mut loc = None;
+        let mut burst = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let (call_loc, fut) = submit_cold(&grouped);
+            loc = Some(call_loc);
+            burst.push(fut);
+        }
+        assert_eq!(futures::executor::block_on(burst.remove(0)), 7);
+        std::thread::sleep(Duration::from_millis(25));
+        for out in futures::executor::block_on(futures::future::join_all(burst)) {
+            assert_eq!(out, 7);
+        }
+        wait_until_asleep(grouped.groups.pool());
+        crate::topology::Groups::fake_domain(None);
+
+        let grouped_policy = grouped.policy.as_ref().unwrap();
+        let loc = loc.unwrap();
+        let (overhead_ns, _) = grouped_policy
+            .spawn_overhead_estimates(loc, 64, grouped.parallelism)
+            .unwrap();
+        assert!(
+            overhead_ns.unwrap() < 15_000_000,
+            "cold burst followers or placement seeds must not record 25ms harvest delay: {overhead_ns:?}"
+        );
+        assert!(
+            grouped_policy.spawn_placement_used(loc, 64, grouped.parallelism),
+            "admitted cold-burst roots must still train descendant placement"
+        );
     }
 
     fn policy_len(strategy: &Rayon) -> usize {
