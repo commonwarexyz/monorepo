@@ -6,7 +6,7 @@
 
 use crate::aws::{Error, INSTANCE_PROFILE_ENV, Metadata};
 use std::{ffi::OsStr, path::Path};
-use tracing::{info, warn};
+use tracing::warn;
 
 /// Maximum length of an IAM instance profile name
 const MAX_NAME_LENGTH: usize = 128;
@@ -54,17 +54,6 @@ pub(crate) fn deployed(tag_directory: &Path, tag: &str) -> Result<Option<String>
             Ok(None)
         }
         Err(err) => Err(err),
-    }
-}
-
-/// Logs how the instances of a deployment using `instance_profile` download their files.
-pub(crate) fn log(instance_profile: Option<&str>) {
-    match instance_profile {
-        Some(name) => info!(
-            instance_profile = name,
-            "instances download with the instance profile's role"
-        ),
-        None => info!("no instance profile, instances download through pre-signed URLs"),
     }
 }
 

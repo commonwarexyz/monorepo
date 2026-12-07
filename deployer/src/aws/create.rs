@@ -181,7 +181,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     validate_names(&config)?;
     validate_storage_config(&config)?;
     let instance_profile = instance_profile::from_env()?;
-    instance_profile::log(instance_profile.as_deref());
+    info!(?instance_profile, "read instance profile from environment");
     let access = ObjectAccess::for_instance_profile(instance_profile.as_deref());
 
     // Determine unique regions

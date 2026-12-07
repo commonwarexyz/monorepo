@@ -45,7 +45,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
 
     // Download the way the instances were launched for, whatever the environment says now
     let instance_profile = instance_profile::deployed(&tag_directory, tag)?;
-    instance_profile::log(instance_profile.as_deref());
+    info!(?instance_profile, "loaded instance profile from metadata");
     let access = ObjectAccess::for_instance_profile(instance_profile.as_deref());
 
     // Create a map from instance name to InstanceConfig for lookup
