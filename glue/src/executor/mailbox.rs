@@ -11,7 +11,7 @@ use commonware_consensus::{
     types::{Epoch, Height, OutputIndex},
 };
 use commonware_cryptography::{Digested, Digestible};
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Acknowledgement as _, channel::oneshot};
 use std::{collections::VecDeque, future::Future, num::NonZeroUsize};
 
 /// Called with an executed block.
@@ -110,6 +110,11 @@ impl<U: Delivery> Reporter for Inbox<U> {
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         match activity.reported() {
             Reported::Finalized(input) => self.sender.enqueue(Input(input)),
+            // The executor executes every input on its own, so boundaries carry nothing for it.
+            Reported::Boundary(boundary) => {
+                boundary.acknowledgement.acknowledge();
+                Feedback::Ok
+            }
             Reported::Final(_) | Reported::Advisory => Feedback::Ok,
         }
     }
