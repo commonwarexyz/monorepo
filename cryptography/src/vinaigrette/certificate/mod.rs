@@ -17,8 +17,8 @@
 //!   verification checks each pending signer's per-verifier Carter-Wegman linear MAC tag
 //!   locally in microseconds to pinpoint and report the exact malicious signer(s).
 //! - **Column-sliced per-verifier MAC tags and write-once safety**: Each verifier checks
-//!   only its own tag (`16 B` full tags for standalone `N3f1`, or short truncated tags
-//!   for `N5f1`) and records verdicts in a write-once check map per `(slot, signer)`,
+//!   only its own tag (`8 B` `Compact64` default, `16 B` `Full` for standalone `N3f1`, or
+//!   `4 B` `Short` for `N5f1`) and records verdicts in a write-once check map per `(slot, signer)`,
 //!   bounding any Byzantine signer to at most one guess per slot. Single-use signing slots
 //!   cache identical replays and reject conflicting subjects.
 //! - **Non-attributable**: Individual partial shares cannot be used as third-party fault
@@ -488,7 +488,9 @@ where
             reader.read_to_end(&mut raw)?;
         }
 
-        const MAX_WAL_PAYLOAD_LEN: usize = 4096;
+        // Upper bound covering SignedSlotRecord (32 B digest + PartialSignature + 2 B count +
+        // up to 255 * 17 B Full MacTags) plus generous Slot framing headroom.
+        let max_wal_payload_len: usize = 32 + PartialSignature::<P>::SIZE + 2 + 255 * 17 + 256;
         let mut state = PersistedSlotState::<P, Slot>::default();
         let mut cursor = 0usize;
         let mut records = 0usize;
@@ -496,7 +498,7 @@ where
             let kind = raw[cursor];
             let payload_len =
                 u32::from_le_bytes(raw[cursor + 1..cursor + 5].try_into().unwrap()) as usize;
-            if payload_len > MAX_WAL_PAYLOAD_LEN {
+            if payload_len > max_wal_payload_len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "corrupt WAL record payload length",
@@ -511,7 +513,7 @@ where
                 _ => {
                     // Only a torn trailing frame at EOF may be truncated; if more than one
                     // maximum frame remains, fail closed instead of silently discarding records.
-                    if raw.len() - cursor > 5 + MAX_WAL_PAYLOAD_LEN + 32 {
+                    if raw.len() - cursor > 5 + max_wal_payload_len + 32 {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "truncated or corrupt WAL frame before end of file",
@@ -3346,6 +3348,41 @@ mod tests {
         std::fs::write(&wal_path, &raw).unwrap();
         let err = FileSlotStore::<UovIp, u64>::open(&wal_path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+    #[test]
+    fn file_slot_store_roundtrips_max_committee_uov_iii_full_tags() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "vinaigrette_wal_uoviii_n255_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let wal_path = tmp_dir.join("slots.wal");
+        let store = FileSlotStore::<UovIII, u64>::open(&wal_path).unwrap();
+        let partial =
+            PartialSignature::<UovIII>::from_parts(&[0x55; UovIII::N], &[0x66; UovIII::SALT_BYTES])
+                .unwrap();
+        let tags: Vec<MacTag> = (0..255)
+            .map(|i| MacTag::from_slice(&[i as u8; 16]).unwrap())
+            .collect();
+        let record = SignedSlotRecord {
+            payload_digest: [0x11; 32],
+            partial,
+            tag_row: tags,
+        };
+        store.persist_signed(&42u64, &record).unwrap();
+        drop(store);
+
+        let reopened = FileSlotStore::<UovIII, u64>::open(&wal_path).unwrap();
+        let loaded = reopened
+            .load()
+            .unwrap()
+            .signed
+            .get(&42u64)
+            .cloned()
+            .expect("record reloaded");
+        assert_eq!(loaded.payload_digest, [0x11; 32]);
+        assert_eq!(loaded.tag_row.len(), 255);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

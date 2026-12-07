@@ -4,7 +4,7 @@
 //! - Partial signature: s_j = M_j * `[target; 1]` in GF(256)^N (~1-2 us via SIMD),
 //! - Per-verifier Carter-Wegman MAC row: tag_{j->v} = T_{j,v} * `[target; 1]` (~0.5 us per verifier).
 //!
-//! Any t = 2f + 1 partial signatures interpolate via Lagrange weights over GF(256) into a
+//! Any t = (n + f) / 2 + 1 partial signatures interpolate via Lagrange weights over GF(256) into a
 //! standard UOV signature (135 B for UOV-Ip, 209 B for UOV-III) verifiable by any unmodified
 //! UOV verifier.
 
