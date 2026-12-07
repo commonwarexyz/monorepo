@@ -5,6 +5,11 @@
 //! [`Expansion`]). A stronger or later horizon abandons the sweep in progress; the openings that
 //! follow skip what it already yielded.
 //!
+//! Every opened record also closes at a boundary: the index of the cut its opening reaches.
+//! Openings advance from cut to cut, so a record's boundary is the sum of its tips' heights on
+//! every node, whatever sweeps the node applied, and positions past it come only from steps
+//! queued after its opening.
+//!
 //! A position names a height and the authenticated tip whose ancestor fills it. Its exact block
 //! is found by walking parent links down from the tip through held headers, never by height
 //! alone: a height can hold rival blocks. The path walked from each tip is cached until the
@@ -57,6 +62,17 @@ impl<D: Digest> Slot<D> {
     pub(crate) const fn chain(&self) -> usize {
         self.position.chain().get() as usize
     }
+}
+
+/// Where an opened record closes: delivery reports it after the position at `through`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Boundary<D: Digest> {
+    /// The record's commitment.
+    pub(crate) record: D,
+    /// The record's tips.
+    pub(crate) tips: Arc<[BlockRef<D>]>,
+    /// The index of the cut the record's opening reaches.
+    pub(crate) through: u64,
 }
 
 /// The path walked down from one tip.
@@ -123,6 +139,8 @@ pub(crate) struct Order<D: Digest> {
     start: u64,
     /// Positions taken from the expansion and not yet dispatched, in index order.
     window: VecDeque<Slot<D>>,
+    /// Boundaries of queued openings not yet dispatched, in record order.
+    boundaries: VecDeque<Boundary<D>>,
     capacity: usize,
     /// Paths walked from the tips of positions not yet delivered.
     paths: HashMap<BlockRef<D>, Path<D>>,
@@ -139,6 +157,7 @@ impl<D: Digest> Order<D> {
             swept: None,
             start: ordinal,
             window: VecDeque::with_capacity(capacity),
+            boundaries: VecDeque::new(),
             capacity,
             paths: HashMap::new(),
         }
@@ -185,6 +204,23 @@ impl<D: Digest> Order<D> {
         self.opened = self.opened.split_off(&ordinal);
     }
 
+    /// Queues the boundary of the record of the cut the order started at, which delivery has not
+    /// reported yet.
+    pub(crate) fn push_start_boundary(&mut self, boundary: Boundary<D>) {
+        debug_assert!(self.boundaries.is_empty());
+        self.boundaries.push_front(boundary);
+    }
+
+    /// Returns the first undispatched boundary.
+    pub(crate) fn boundary(&self) -> Option<&Boundary<D>> {
+        self.boundaries.front()
+    }
+
+    /// Takes the first undispatched boundary.
+    pub(crate) fn pop_boundary(&mut self) -> Option<Boundary<D>> {
+        self.boundaries.pop_front()
+    }
+
     /// Returns the undispatched positions.
     pub(crate) const fn window(&self) -> &VecDeque<Slot<D>> {
         &self.window
@@ -228,6 +264,11 @@ impl<D: Digest> Order<D> {
                 .get(&self.queued)
                 .and_then(|cut| cut.open(commitment, &opened).ok());
             if let Some(cut) = cut {
+                self.boundaries.push_back(Boundary {
+                    record: commitment,
+                    tips: opened.tips().into(),
+                    through: cut.index(),
+                });
                 self.opened.insert(self.queued + 1, cut);
             }
             self.expansion.open(commitment, opened);
@@ -445,6 +486,30 @@ mod tests {
         assert!(order.exhausted());
         assert_eq!(order.cut().index(), 5);
         assert_eq!(order.cut().history(), first);
+    }
+
+    #[test]
+    fn each_opened_record_closes_where_its_opening_ends() {
+        let (first, opened) = record(genesis(), vec![block(0, 2, 0), block(1, 1, 0)]);
+        let (second, empty) = record(first, vec![block(0, 2, 0), block(1, 1, 0)]);
+        let records = HashMap::from([(1u64, (first, opened)), (2u64, (second, empty))]);
+        let mut order = Order::new(start(2), 0, 16, Lanes::none());
+        let proof = target(1, second, 2, vec![block(0, 3, 0), block(1, 1, 0)]);
+        order.feed(&proof, |ordinal| records.get(&ordinal).cloned(), |_| true);
+        // Both records close at the first record's tips: the second places nothing new.
+        let first_boundary = order.pop_boundary().unwrap();
+        assert_eq!((first_boundary.record, first_boundary.through), (first, 3));
+        let second_boundary = order.pop_boundary().unwrap();
+        assert_eq!(
+            (second_boundary.record, second_boundary.through),
+            (second, 3)
+        );
+        assert!(order.boundary().is_none());
+        // The sweep places its block after both boundaries.
+        assert_eq!(
+            drain(&mut order, |_| true),
+            vec![(0, 1), (1, 1), (0, 2), (0, 3)]
+        );
     }
 
     #[test]
