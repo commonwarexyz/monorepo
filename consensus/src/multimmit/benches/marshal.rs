@@ -134,9 +134,12 @@ impl Reporter for Acknowledge {
     type Activity = Update<Block>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let Update {
+        let (Update::Block {
             acknowledgement, ..
-        } = activity;
+        }
+        | Update::Boundary {
+            acknowledgement, ..
+        }) = activity;
         acknowledgement.acknowledge();
         Feedback::Ok
     }

@@ -125,6 +125,8 @@ fn floor_ack<S: Scheme, D: Digest>(floor: &Floor<S, D>, commitment: D) -> Ack<D>
         history: commitment,
         ordered: floor.history().tips().to_vec(),
         emitted: floor.emitted().to_vec(),
+        // The boundaries of the records the floor covers are part of the state it resumes after.
+        closed: true,
     }
 }
 
@@ -585,40 +587,23 @@ where
                         writing: None,
                     }));
                 };
-                let Some(record) = self.records.get(&history).cloned() else {
-                    if let Some(entry) = self.proofs.index().record(&history).copied() {
-                        self.read_part(PartKey::Record(history), entry.stored);
-                    }
-                    return Ok(Some(Waiter::Prune {
-                        below,
-                        reply,
-                        writing: None,
-                    }));
-                };
-                // Only records that emit nothing lie between a floor at the acknowledged index
-                // and the acknowledgement: move the acknowledgement forward to the floor so the
-                // chain from it never needs a dropped record.
+                // Only records that emit nothing lie between a floor at the acknowledged index and
+                // the acknowledgement, and their boundaries are not durably acknowledged yet. The
+                // chain from the acknowledgement needs those records, so keep them until it
+                // passes them.
                 let index_ordinal = self.proofs.index().ordinal(&history);
                 let ack_ordinal = self.proofs.index().ordinal(&durable.ack.history);
-                let ack = if index == durable.ack.index() && index_ordinal > ack_ordinal {
-                    Ack {
-                        history,
-                        ordered: record.tips().to_vec(),
-                        emitted: cut.boundary.clone(),
-                    }
-                } else {
-                    durable.ack.clone()
-                };
+                if index == durable.ack.index() && index_ordinal > ack_ordinal {
+                    let _ = reply.send(Ok(()));
+                    return Ok(None);
+                }
                 let state = State {
                     epoch: durable.epoch,
-                    ack,
+                    ack: durable.ack,
                     floor: Some(id),
                     base: history,
-                    retained: self.retained(durable.retained.clone(), &cut.boundary),
+                    retained: self.retained(durable.retained, &cut.boundary),
                 };
-                if self.acked.index() <= state.ack.index() && state.ack != durable.ack {
-                    self.acked = state.ack.clone();
-                }
                 self.write_meta(state.clone(), Writer::Prune);
                 Ok(Some(Waiter::Prune {
                     below,
