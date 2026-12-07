@@ -16,7 +16,7 @@ A test builds an input from bytes or from its parts, runs it with the planted fa
 | `DefaultRetention` | the safety check on kept views uses the default view retention, whatever the plan holds: a weaker check |
 | `DefaultOrder` | the safety checks that need the leader of a view get the elector with the default leader order, whatever the plan holds |
 | `Isolate` | every link of the network is removed before the engines start, so no block is finalized |
-| `ProgressCheck` | after the fixed time, the run fails with `no progress` when an honest engine finalized no block |
+| `ProgressCheck` | when the run ends, the run fails with `no progress` when an honest engine finalized no block |
 | `EditRecords(f)` | `f` runs when the run has ended, before the first safety check. It gets the recorder of each honest engine and the signing keys of the honest engines, and may add votes and certificates |
 | `EditStates(f)` | `f` runs before the safety checks that compare the honest engines. It gets the state of each honest engine as those checks read it, and may change it |
 | `FarVote(i)` | in the vote history that the state-bounds checks read, engine `i` has one more peer vote, far beyond the views that it may admit |
@@ -38,7 +38,7 @@ A test builds an input from bytes or from its parts, runs it with the planted fa
 | `run_reported(input, plants, out) -> Observation` | `run_planted`, with the report written to `out` |
 | `fuzz(input)` | the entry of the target: it applies the triage switch, then makes the run with no planted fault and no transcript, and writes the report to the standard output |
 | `describe(&input) -> String` | the text of the report |
-| `last_observation() -> Option<Observation>` | the record of the last run on this thread, filled up to the point that the run reached, also after a panic |
+| `last_observation() -> Option<Observation>` | the record of the last run on this thread, filled up to the point that the run reached, also after a panic. In a fuzzing build (`cfg(fuzzing)`), none after a run of `fuzz` that returned |
 | `Transcript::of(entries) -> Transcript` | the transcript of a list of entries: pure |
 | `old_target_run(input, values) -> String` | the run of the old target for one of its inputs, with the given engine values. It returns the auditor state. The old target is this call with every default |
 
