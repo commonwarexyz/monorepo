@@ -107,15 +107,36 @@ impl Read for OutputIndex {
     }
 }
 
-/// One complete block in the finalized application stream, at the next output index.
+/// One item marshal reports to the application, in stream order.
 #[derive(Clone, Debug)]
-pub struct Update<B: Block> {
-    /// Canonical index of the block in the finalized stream.
-    pub index: OutputIndex,
-    /// Complete block, including its protocol-defined header and opaque application body.
-    pub block: Arc<B>,
-    /// Acknowledged after the application has durably applied the block.
-    pub acknowledgement: Exact,
+pub enum Update<B: Block> {
+    /// One complete block in the finalized application stream, at the next output index.
+    Block {
+        /// Canonical index of the block in the finalized stream.
+        index: OutputIndex,
+        /// Complete block, including its protocol-defined header and opaque application body.
+        block: Arc<B>,
+        /// Acknowledged after the application has durably applied the block.
+        acknowledgement: Exact,
+    },
+    /// A tip-history record of the finalized leader chain closes here.
+    ///
+    /// Every finalized leader block commits one record, including a record that places no new
+    /// block, and every node reports the same boundaries at the same places in the stream. A
+    /// boundary follows the block at `through` and precedes every later block. Consecutive
+    /// boundaries share `through` when a record places nothing new. Applications can use
+    /// boundaries as a deterministic clock, for example to seal a batch of blocks that did not
+    /// fill.
+    ///
+    /// The boundaries of the records a floor covers are part of the state it resumes after.
+    Boundary {
+        /// Index of the last block before the boundary, zero before any block.
+        through: OutputIndex,
+        /// Commitment of the record that closes.
+        record: B::Digest,
+        /// Acknowledged after the application has durably processed the boundary.
+        acknowledgement: Exact,
+    },
 }
 
 /// A public marshal request failed.

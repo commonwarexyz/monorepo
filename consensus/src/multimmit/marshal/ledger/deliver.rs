@@ -4,7 +4,10 @@
 //! its body are durable, and the acknowledgement window has room. Acknowledgements drain in
 //! order; each drained group is written to the progress record, one write at a time.
 
-use super::{Error, Event, Ledger, failed, order::Slot};
+use super::{
+    Error, Event, Ledger, Owed, failed,
+    order::{Boundary, Slot},
+};
 use crate::{
     Reporter,
     multimmit::{
@@ -95,6 +98,9 @@ where
         }
         self.durability_wanted = false;
         while self.outstanding < self.limits.max_pending_acks.get() {
+            if self.dispatch_boundary()? {
+                continue;
+            }
             let blocks = &self.blocks;
             let Some(slot) = self.order.ready(|block| blocks.durable(block)) else {
                 // A resolved front whose path is all held waits only for a cut.
@@ -141,6 +147,48 @@ where
         Ok(())
     }
 
+    /// Delivers the next boundary when it closes at the delivered position, returning whether it
+    /// did.
+    ///
+    /// A record's boundary is queued with its opening, before any position past it, so a boundary
+    /// behind the delivered position means the authenticated proofs do not form an order.
+    fn dispatch_boundary(&mut self) -> Result<bool, Error> {
+        let index = self
+            .delivered
+            .iter()
+            .map(|block| block.height().get())
+            .sum::<u64>();
+        let Some(boundary) = self.order.boundary() else {
+            return Ok(false);
+        };
+        if boundary.through > index {
+            return Ok(false);
+        }
+        if boundary.through < index {
+            return Err(failed(Cause::Safety(
+                "a record closed behind the delivered stream",
+            )));
+        }
+        let boundary = Box::new(self.order.pop_boundary().expect("a boundary is first"));
+        let (acknowledgement, waiter) = Exact::handle();
+        let update = Update::Boundary {
+            through: OutputIndex::new(boundary.through),
+            record: boundary.record,
+            acknowledgement,
+        };
+        self.acks.push_back(
+            waiter
+                .map(move |result| (Owed::Boundary(boundary), result))
+                .boxed(),
+        );
+        self.outstanding += 1;
+        self.metrics.boundaries.inc();
+        if self.application.report(update) == Feedback::Closed {
+            return Err(failed(Cause::Application));
+        }
+        Ok(true)
+    }
+
     /// Delivers one position to the application.
     fn dispatch(
         &mut self,
@@ -154,11 +202,11 @@ where
         let (acknowledgement, waiter) = Exact::handle();
         let slot = Box::new(slot);
         self.acks
-            .push_back(waiter.map(move |result| (slot, result)).boxed());
+            .push_back(waiter.map(move |result| (Owed::Slot(slot), result)).boxed());
         self.outstanding += 1;
         self.metrics.delivered.set(index as i64);
         self.write_cut_entries(index);
-        let update = Update {
+        let update = Update::Block {
             index: OutputIndex::new(index),
             block: body,
             acknowledgement,
@@ -172,18 +220,35 @@ where
     /// Takes the next acknowledgement, in delivery order.
     pub(super) fn on_ack(
         &mut self,
-        slot: Slot<H::Digest>,
+        owed: Owed<H::Digest>,
         result: Result<(), Canceled>,
     ) -> Result<(), Error> {
         result.map_err(|_| failed(Cause::Acknowledgement))?;
         self.outstanding -= 1;
-        let block = slot.block.expect("acknowledged positions are resolved");
-        self.acked.emitted[slot.chain()] = block;
-        self.acked.history = slot.history;
-        if self.acked.ordered.as_slice() != &*slot.ordered {
-            self.acked.ordered = slot.ordered.to_vec();
+        match owed {
+            Owed::Slot(slot) => {
+                let block = slot.block.expect("acknowledged positions are resolved");
+                self.acked.emitted[slot.chain()] = block;
+                // A position whose history differs completes that record's opening, so the
+                // record's boundary is owed next.
+                if self.acked.history != slot.history {
+                    self.acked.history = slot.history;
+                    self.acked.closed = false;
+                }
+                if self.acked.ordered.as_slice() != &*slot.ordered {
+                    self.acked.ordered = slot.ordered.to_vec();
+                }
+                self.metrics.acknowledged.set(slot.position.index as i64);
+            }
+            Owed::Boundary(boundary) => {
+                let Boundary { record, tips, .. } = *boundary;
+                self.acked.history = record;
+                if self.acked.ordered.as_slice() != &*tips {
+                    self.acked.ordered = tips.to_vec();
+                }
+                self.acked.closed = true;
+            }
         }
-        self.metrics.acknowledged.set(slot.position.index as i64);
         Ok(())
     }
 
