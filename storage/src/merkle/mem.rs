@@ -130,7 +130,8 @@ impl<F: Family, D: Digest> Mem<F, D> {
     /// Build a pruned structure that retains nodes above the prune boundary.
     ///
     /// Like `from_components` but also accepts retained nodes (stored in the
-    /// `nodes` deque). Used by the grafted MMR which has no disk fallback.
+    /// `nodes` deque). Used by the grafted MMR, which has no disk fallback, and by a snapshot of
+    /// an authenticated journal, which retains no nodes.
     #[cfg(feature = "std")]
     pub(crate) fn from_pruned_with_retained(
         pruning_boundary: Position<F>,

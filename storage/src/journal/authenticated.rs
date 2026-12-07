@@ -5053,7 +5053,8 @@ mod tests {
             .historical_proof(size, Location::new(5), NZU64!(5), 0)
             .await
             .unwrap();
-        let earlier = Location::new(37);
+        // A size between the journal's last flush and the capture.
+        let earlier = Location::new(53);
         let (live_earlier, live_earlier_ops) = journal
             .historical_proof(earlier, Location::new(5), NZU64!(5), 0)
             .await
@@ -5371,6 +5372,13 @@ mod tests {
                     &ops,
                     &roots[index / 2]
                 ));
+
+                // The journal still holds the pins of the earlier size, and the snapshot
+                // rebuilds them.
+                assert_eq!(
+                    snapshot.pinned_nodes_at(earlier).await.unwrap(),
+                    journal.pinned_nodes_at(earlier).await.unwrap()
+                );
             }
         });
     }
