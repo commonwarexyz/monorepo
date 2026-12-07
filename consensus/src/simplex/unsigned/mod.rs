@@ -50,7 +50,7 @@
 //! # Local Predicates and Bounds
 //!
 //! Tracked window: views `v >= highest_finalized.view()`. Above `cv`, each peer is bounded to
-//! its `K = 16` highest future views, and evicting a peer from a future view removes it from
+//! its `K = max(16, n)` highest future views, and evicting a peer from a future view removes it from
 //! every vote set of that view while leaving own votes cast. Below `cv`, only `N(c)`,
 //! `Nullified`, `Finalize`, and `Finalized` are counted. `Notarize`, `Echo`, and `Nullify`
 //! below `cv` are dropped. Each peer's 4 highest `Finalized` statements (by view) are retained.

@@ -550,7 +550,7 @@ where
     nullified_runs: BTreeMap<View, View>,
     /// Tracked views strictly above `highest_finalized` that hold at least one eligible parent.
     eligible_parent_views: BTreeSet<View>,
-    /// Each peer's up to `FUTURE_VIEW_BUDGET` highest tracked views strictly above `cv`.
+    /// Each peer's up to `max(FUTURE_VIEW_BUDGET, n)` highest tracked views strictly above `cv`.
     future_views: BTreeMap<Participant, BTreeSet<View>>,
     /// Each peer's up to `FINALIZED_STATEMENTS_PER_SENDER` highest `Finalized` statements.
     sender_finalized: BTreeMap<Participant, BTreeMap<(View, Id), Candidate<D>>>,
@@ -731,6 +731,15 @@ where
     /// Returns the weak quorum size `W = f + 1`.
     pub const fn weak_quorum(&self) -> usize {
         self.weak_quorum
+    }
+
+    /// Returns the per-peer future-view budget `K = max(FUTURE_VIEW_BUDGET, n)`.
+    pub const fn future_view_budget(&self) -> usize {
+        if self.n > FUTURE_VIEW_BUDGET {
+            self.n
+        } else {
+            FUTURE_VIEW_BUDGET
+        }
     }
 
     /// Returns all own votes cast in `view`, if `view` is tracked.
@@ -2210,7 +2219,7 @@ where
             self.process_vote(sender, Vote::Nullified(Round::new(self.epoch, v)), outputs);
         }
         // Cap future views processed from a single bitmap to the sender's K highest views.
-        let keep_start = above_cv.len().saturating_sub(FUTURE_VIEW_BUDGET);
+        let keep_start = above_cv.len().saturating_sub(self.future_view_budget());
         for v in &above_cv[keep_start..] {
             self.process_vote(sender, Vote::Nullified(Round::new(self.epoch, *v)), outputs);
         }
@@ -2748,11 +2757,12 @@ where
 
     /// Admits `view > self.cv` into `sender`'s bounded future-view budget `K`.
     fn admit_future_view(&mut self, sender: Participant, view: View) -> bool {
+        let budget = self.future_view_budget();
         let entry = self.future_views.entry(sender).or_default();
         if entry.contains(&view) {
             return true;
         }
-        if entry.len() < FUTURE_VIEW_BUDGET {
+        if entry.len() < budget {
             entry.insert(view);
             return true;
         }
@@ -3736,11 +3746,9 @@ where
             self.held_children, expected,
             "held_children drifted from currently held tuples"
         );
+        let budget = self.future_view_budget();
         for views in self.future_views.values() {
-            assert!(
-                views.len() <= FUTURE_VIEW_BUDGET,
-                "future_views exceeded budget"
-            );
+            assert!(views.len() <= budget, "future_views exceeded budget");
         }
     }
 }
@@ -5098,12 +5106,13 @@ mod tests {
                 .any(|o| matches!(o, Output::Block { .. }))
         );
 
-        // Future-view budget K = 16.
+        // Future-view budget K = max(16, n).
+        let budget = states[0].future_view_budget();
         let peer = Participant::new(3);
         for v in 2..=30u64 {
             let _ = states[0].vote(peer, Vote::Nullified(Round::new(epoch, View::new(v))));
         }
-        assert_eq!(states[0].future_views[&peer].len(), FUTURE_VIEW_BUDGET);
+        assert_eq!(states[0].future_views[&peer].len(), budget);
         assert_eq!(
             *states[0].future_views[&peer].first().unwrap(),
             View::new(15)
@@ -5112,6 +5121,82 @@ mod tests {
             *states[0].future_views[&peer].last().unwrap(),
             View::new(30)
         );
+    }
+
+    #[test]
+    fn test_future_view_budget_scales_with_committee_size_n19() {
+        let epoch = Epoch::new(0);
+        let (mut states, genesis) = make_started_cluster(19, epoch);
+        let peer = Participant::new(1);
+        assert_eq!(states[0].current_view(), View::new(1));
+        assert_eq!(states[0].future_view_budget(), 19);
+
+        // Send Notarized votes for 19 consecutive future views (2..=20) from one sender.
+        // With K = max(16, 19) = 19, all 19 views must be held with no eviction.
+        let mut parent_v = View::zero();
+        let mut parent_id = genesis.id();
+        let mut cands = Vec::new();
+        for v_num in 2..=20u64 {
+            let v = View::new(v_num);
+            let c = Candidate::new(
+                Round::new(epoch, v),
+                parent_v,
+                parent_id,
+                digest(v_num as u8),
+            );
+            let _ = states[0].vote(peer, Vote::Notarized(c.clone()));
+            parent_v = v;
+            parent_id = c.id();
+            cands.push(c);
+        }
+        assert_eq!(
+            states[0].future_views[&peer].len(),
+            19,
+            "at n = 19, all 19 consecutive future views must be held without eviction"
+        );
+        assert_eq!(
+            *states[0].future_views[&peer].first().unwrap(),
+            View::new(2),
+            "view 2 must not be evicted before the 20th future view"
+        );
+        assert_eq!(
+            *states[0].future_views[&peer].last().unwrap(),
+            View::new(20)
+        );
+        for c in &cands {
+            assert!(
+                states[0]
+                    .views
+                    .get(&c.view())
+                    .is_some_and(|vs| vs.candidates.contains_key(&c.id())),
+                "candidate tuple for v{} must still be held",
+                c.view().get()
+            );
+        }
+
+        // The 20th future view (v = 21) evicts the lowest held future view (v = 2).
+        let c21 = Candidate::new(
+            Round::new(epoch, View::new(21)),
+            parent_v,
+            parent_id,
+            digest(21),
+        );
+        let _ = states[0].vote(peer, Vote::Notarized(c21));
+        assert_eq!(states[0].future_views[&peer].len(), 19);
+        assert_eq!(
+            *states[0].future_views[&peer].first().unwrap(),
+            View::new(3),
+            "20th future view must evict the lowest held view (v2)"
+        );
+        assert_eq!(
+            *states[0].future_views[&peer].last().unwrap(),
+            View::new(21)
+        );
+        assert!(
+            !states[0].views.contains_key(&View::new(2)),
+            "evicted volatile view 2 must be removed"
+        );
+        states[0].assert_statement_finality_bounds();
     }
 
     #[test]
@@ -5840,8 +5925,9 @@ mod tests {
                 .contains(&peer)
         );
 
-        // Push 16 higher views (4..=19) from peer 3 -> evicts views 2 and 3 for peer 3.
-        for v in 4..=(4 + FUTURE_VIEW_BUDGET as u64) {
+        // Push higher views from peer 3 beyond its future-view budget -> evicts views 2 and 3.
+        let budget = states[0].future_view_budget() as u64;
+        for v in 4..=(4 + budget) {
             let _ = states[0].vote(peer, Vote::Nullify(Round::new(epoch, View::new(v))));
         }
 
@@ -6661,8 +6747,9 @@ mod tests {
 
         x.assert_statement_finality_bounds();
         let aux = statement_finality_aux_size(x);
+        let budget = x.future_view_budget();
         assert!(
-            aux <= 4 * 4 + 2 * FUTURE_VIEW_BUDGET + 16,
+            aux <= 4 * 4 + 2 * budget + 16,
             "statement-finality auxiliary maps grew unboundedly to {aux} entries after 10,000 iterations"
         );
     }
@@ -6677,7 +6764,7 @@ mod tests {
             let w = x.weak_quorum();
 
             // Build a deeper chain/DAG across views 1..=60 so compaction, future-view
-            // eviction (K = 16), statement eviction (4/sender), and re-arrival all overlap.
+            // eviction (K = max(16, n)), statement eviction (4/sender), and re-arrival all overlap.
             let mut by_view: BTreeMap<View, Vec<Candidate<Sha256Digest>>> = BTreeMap::new();
             by_view.insert(View::zero(), vec![genesis]);
             let mut all_cands: Vec<Candidate<Sha256Digest>> = Vec::new();

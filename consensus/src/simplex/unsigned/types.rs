@@ -19,7 +19,10 @@ use core::fmt::{self, Display, Formatter};
 /// Domain separator for hash-chained candidate identifiers.
 pub const CANDIDATE_ID_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_UNSIGNED_CANDIDATE_ID";
 
-/// Maximum number of future views above the current view tracked per peer.
+/// Minimum number of future views above the current view tracked per peer.
+///
+/// Each [`State`](super::State) tracks up to `K = max(FUTURE_VIEW_BUDGET, n)` future views per
+/// peer, where `n` is the committee size.
 pub const FUTURE_VIEW_BUDGET: usize = 16;
 
 /// Maximum number of statements carried in a single wire [`Batch`].
