@@ -307,9 +307,9 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Setup S3 bucket and cache tools
-    let bucket = Bucket::new(get_bucket_name()).await;
-    info!(%bucket, "setting up S3 bucket");
-    bucket.ensure().await?;
+    let name = get_bucket_name();
+    info!(bucket = %name, "setting up S3 bucket");
+    let bucket = Bucket::create(name).await?;
     let downloads = Downloads::new(bucket, access);
     downloads.check().await?;
 

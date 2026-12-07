@@ -57,7 +57,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
 
     // Upload updated binaries and configs to S3 and get their download URLs
     // Uses digest-based deduplication to avoid re-uploading identical files
-    let bucket = Bucket::new(get_bucket_name()).await;
+    let bucket = Bucket::open(get_bucket_name()).await;
     let downloads = Downloads::new(bucket, access);
     downloads.check().await?;
 

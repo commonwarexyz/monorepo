@@ -105,8 +105,7 @@ pub async fn profile(
     info!(architecture = %arch, "detected architecture");
 
     // Cache samply binary in S3 if needed and get its download URL
-    let bucket = Bucket::new(get_bucket_name()).await;
-    bucket.ensure().await?;
+    let bucket = Bucket::create(get_bucket_name()).await?;
     let downloads = Downloads::new(bucket, access);
     downloads.check().await?;
 

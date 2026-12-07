@@ -15,7 +15,7 @@ pub async fn clean() -> Result<(), Error> {
         return Ok(());
     };
 
-    let bucket = Bucket::new(name).await;
+    let bucket = Bucket::open(name).await;
     info!(%bucket, "cleaning S3 bucket");
 
     // Delete all objects and the bucket itself

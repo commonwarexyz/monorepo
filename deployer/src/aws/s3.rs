@@ -295,17 +295,25 @@ impl fmt::Display for Bucket {
 }
 
 impl Bucket {
-    /// Returns the bucket `name`, reached through a client for the monitoring region, where the
-    /// bucket is created.
-    pub async fn new(name: String) -> Self {
+    /// Returns the bucket `name`, reached through a client for the monitoring region.
+    ///
+    /// Makes no request, so a bucket that does not exist fails at its first operation.
+    pub async fn open(name: String) -> Self {
         Self {
             client: create_client(Region::new(MONITORING_REGION)).await,
             name,
         }
     }
 
+    /// Returns the bucket `name`, creating it in the monitoring region if it does not exist.
+    pub async fn create(name: String) -> Result<Self, Error> {
+        let bucket = Self::open(name).await;
+        bucket.ensure().await?;
+        Ok(bucket)
+    }
+
     /// Ensures the S3 bucket exists, creating it in the client's region if necessary
-    pub async fn ensure(&self) -> Result<(), Error> {
+    async fn ensure(&self) -> Result<(), Error> {
         let region = client_region(&self.client);
 
         // Check if bucket exists by trying to get its location

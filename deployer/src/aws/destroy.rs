@@ -61,7 +61,7 @@ pub async fn destroy(config: Option<&PathBuf>, tag: Option<&str>) -> Result<(), 
     // minting a fresh one here would target a non-existent bucket and leave the real deployment
     // data behind, so skip S3 cleanup (and warn) when the config is missing.
     if let Some(name) = get_bucket_name_if_exists() {
-        let bucket = Bucket::new(name).await;
+        let bucket = Bucket::open(name).await;
         info!(%bucket, "cleaning up S3 deployment data");
         let deployment_prefix = format!("{}/{}/", DEPLOYMENTS_PREFIX, &tag);
         match bucket.delete_prefix(&deployment_prefix).await {
