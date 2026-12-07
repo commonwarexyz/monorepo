@@ -379,8 +379,8 @@ impl Policy {
             }
             let now = Instant::now();
             OUTSIDE_BUDGET.with_borrow_mut(|budget| budget.advance_to(now));
-            let guard = (plan.execution == SpawnExecution::Offload)
-                .then(|| entry.begin_outside_offload());
+            let guard =
+                (plan.execution == SpawnExecution::Offload).then(|| entry.begin_outside_offload());
             return (plan, Some(now), guard);
         }
         let now = Instant::now();
@@ -1246,7 +1246,8 @@ impl SpawnEntry {
 
     /// Records an inline sample, dropping immediately when inline is currently losing.
     fn record_inline(&mut self, spawner: Spawner, sample_ns: u64) {
-        let loser = self.preferred(spawner, SPAWN_INLINE_BUDGET_NS) == Some(SpawnExecution::Offload);
+        let loser =
+            self.preferred(spawner, SPAWN_INLINE_BUDGET_NS) == Some(SpawnExecution::Offload);
         self.inline_ns.record_competing(sample_ns, loser);
     }
 
@@ -1311,12 +1312,18 @@ impl SpawnEntry {
     /// Updates sequential-versus-overlapped state when an outside call arrives at this entry.
     fn observe_outside_arrival(&mut self) {
         if self.site_in_flight.active.load(Ordering::Relaxed) != 0 {
-            self.site_in_flight.overlapped.store(true, Ordering::Relaxed);
+            self.site_in_flight
+                .overlapped
+                .store(true, Ordering::Relaxed);
             self.sequential_streak = 0;
             self.sequential_bypasses = 0;
         } else if self.pending_offload_check {
             self.pending_offload_check = false;
-            if self.site_in_flight.overlapped.swap(false, Ordering::Relaxed) {
+            if self
+                .site_in_flight
+                .overlapped
+                .swap(false, Ordering::Relaxed)
+            {
                 self.sequential_streak = 0;
                 self.sequential_bypasses = 0;
             } else {
@@ -1347,7 +1354,9 @@ impl SpawnEntry {
     fn begin_outside_inline(&mut self) -> InFlightGuard {
         let prev = self.site_in_flight.active.fetch_add(1, Ordering::Relaxed);
         if prev > 0 {
-            self.site_in_flight.overlapped.store(true, Ordering::Relaxed);
+            self.site_in_flight
+                .overlapped
+                .store(true, Ordering::Relaxed);
             self.sequential_streak = 0;
             self.sequential_bypasses = 0;
         }
@@ -1358,12 +1367,16 @@ impl SpawnEntry {
     fn begin_outside_offload(&mut self) -> InFlightGuard {
         let prev = self.site_in_flight.active.fetch_add(1, Ordering::Relaxed);
         if prev > 0 {
-            self.site_in_flight.overlapped.store(true, Ordering::Relaxed);
+            self.site_in_flight
+                .overlapped
+                .store(true, Ordering::Relaxed);
             self.sequential_streak = 0;
             self.sequential_bypasses = 0;
             self.pending_offload_check = false;
         } else {
-            self.site_in_flight.overlapped.store(false, Ordering::Relaxed);
+            self.site_in_flight
+                .overlapped
+                .store(false, Ordering::Relaxed);
             self.pending_offload_check = true;
         }
         InFlightGuard(Arc::clone(&self.site_in_flight))
@@ -4722,8 +4735,15 @@ mod tests {
             }
             now += gap;
         }
-        assert_eq!(inline_runs, 3, "exactly 3 x 300us jobs fit the 1ms burst budget");
-        assert_eq!(guards.len(), 31, "remaining 30 burst jobs plus seed must offload");
+        assert_eq!(
+            inline_runs, 3,
+            "exactly 3 x 300us jobs fit the 1ms burst budget"
+        );
+        assert_eq!(
+            guards.len(),
+            31,
+            "remaining 30 burst jobs plus seed must offload"
+        );
         assert!(
             budget.remaining_ns >= super::SPAWN_INLINE_FLOOR_NS,
             "drained budget must retain the micro-job floor"
@@ -4804,10 +4824,16 @@ mod tests {
 
         // Only the first call in the interval measures for Outside, while Worker seeds independently.
         let first = policy.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
-        assert_eq!(first, spawn_plan(SpawnExecution::Offload, Spawner::Outside, true));
+        assert_eq!(
+            first,
+            spawn_plan(SpawnExecution::Offload, Spawner::Outside, true)
+        );
         for _ in 1..RESAMPLE_INTERVAL {
             let next = policy.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
-            assert_eq!(next, spawn_plan(SpawnExecution::Offload, Spawner::Outside, false));
+            assert_eq!(
+                next,
+                spawn_plan(SpawnExecution::Offload, Spawner::Outside, false)
+            );
         }
         assert_eq!(
             policy.choose_spawn(location, 64, PARALLELISM, Spawner::Worker),
@@ -4825,8 +4851,16 @@ mod tests {
         let seeded = fresh.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
         assert!(seeded.measure);
         let recorder = fresh.spawn_recorder(location, 64, PARALLELISM, seeded);
-        assert!(!fresh.choose_spawn(location, 64, PARALLELISM, Spawner::Outside).measure);
+        assert!(
+            !fresh
+                .choose_spawn(location, 64, PARALLELISM, Spawner::Outside)
+                .measure
+        );
         drop(recorder);
-        assert!(fresh.choose_spawn(location, 64, PARALLELISM, Spawner::Outside).measure);
+        assert!(
+            fresh
+                .choose_spawn(location, 64, PARALLELISM, Spawner::Outside)
+                .measure
+        );
     }
 }

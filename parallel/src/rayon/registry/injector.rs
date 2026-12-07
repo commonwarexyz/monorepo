@@ -397,7 +397,10 @@ mod tests {
         let pos_30 = completed.iter().position(|&(src, _)| src == 30).unwrap();
         let pos_20_first = completed.iter().position(|&(src, _)| src == 20).unwrap();
         let pos_20_second = completed.iter().rposition(|&(src, _)| src == 20).unwrap();
-        assert!(pos_30 <= 2, "local co-tenant waited too long: {completed:?}");
+        assert!(
+            pos_30 <= 2,
+            "local co-tenant waited too long: {completed:?}"
+        );
         assert!(
             pos_20_first <= 2 && pos_20_second <= 4,
             "wide co-tenant waited behind burst: {completed:?}"

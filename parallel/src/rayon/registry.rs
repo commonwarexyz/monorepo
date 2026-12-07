@@ -337,7 +337,9 @@ impl Registry {
     /// Whether at least one worker in any group of this registry is idle, sleepy, or asleep.
     #[inline]
     pub(super) fn has_idle_workers(&self) -> bool {
-        self.groups.iter().any(|group| group.sleep.has_idle_workers())
+        self.groups
+            .iter()
+            .any(|group| group.sleep.has_idle_workers())
     }
 
     /// Queues a job from `source` under `placement`. An eligible worker of this registry pushes
