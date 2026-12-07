@@ -1,0 +1,2079 @@
+//! The marshal side of the ring workload (see
+//! `consensus/fuzz/experimental/core/src/workloads/`).
+//!
+//! A workload target runs the run of its basic target with three additions:
+//!
+//! - every honest node runs a [`RingApp`] around the basic application. It
+//!   puts one ring operation into the timestamp of each block it proposes,
+//!   refuses a block that is not valid, and hands each delivery to the
+//!   [`Ledger`] of the node, which makes the comparison, applies the operation
+//!   and makes the ring check;
+//! - the Byzantine blocks carry operations that are valid or forged;
+//! - at the end, every honest ledger makes the ring check again, before the
+//!   end checks of the basic target.
+//!
+//! The input of a workload target is the input of its basic target, decoded
+//! from the fuzzer's bytes unchanged, plus a ring stream over the same bytes
+//! that gives the ring size and the operations of the Byzantine blocks. A
+//! failed rule panics with the failure text of the core module `report`; the
+//! log switch [`FUZZ_LOG_ENV`] prints the start line.
+
+use super::{
+    MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
+    app::{
+        AlwaysAcceptBlockBuilderApp, BlockContextRegistry, BuildableBlock, DeliveryReporter,
+        SelectedBlockBuilderApp,
+    },
+    block_disrupter::{BlockStamps, MarshalBroadcastFault, Stamps},
+    coding_stack::{CodingB, CodingCtx, CommitmentOf, DigestLookups, FaultyProposer},
+    invariants::ConsensusParentDigest,
+    runner::{HonestApps, dissemination_input, run_standard_disrupter_workload},
+    twins::{
+        Ctx, RefusedBlocks, SchemeOf, SecondInstance, TwinsRun, VerifiedHook,
+        run_coding_twins_workload, run_standard_twins_workload,
+        stack::{DEQUE_SIZE, DeferredMarshal, InlineMarshal, MarshalChoice, TwinsBlockBuilder},
+    },
+};
+use arbitrary::{Arbitrary, Unstructured};
+use commonware_actor::Feedback;
+use commonware_codec::Codec;
+use commonware_consensus::{
+    Application, Epochable, Handoff, Reporter, Viewable,
+    marshal::{
+        Update,
+        ancestry::Ancestry,
+        mocks::block::{Block as MockBlock, ready},
+    },
+    simplex::scheme::Scheme as SimplexScheme,
+    types::{Round, View},
+};
+use commonware_consensus_fuzz_core::{
+    FUZZ_LOG_ENV, MAX_RAW_BYTES, SimplexCertificateMock,
+    byzantine::{self, TwinBuilt},
+    reach,
+    simplex::Simplex,
+    workloads::{
+        ByzantineEntry, ByzantineOp, Delivered, FloorCopy, Ledger, Operation, Outcome,
+        RING_FORGED_INVALID, RING_SPLIT_VALIDITY, Ring, RingStream, Violation, WORKLOAD_APPLIED,
+        WORKLOAD_FLOOR_APPLIED, WORKLOAD_REFUSED, WORKLOAD_REFUSED_AT_CERTIFY, decode_word,
+        draw_word, encode_word, failure_text, start_key, start_line,
+    },
+};
+use commonware_cryptography::{Digested, sha256::Digest as Sha256Digest};
+use commonware_p2p::simulated::SplitOrigin;
+use commonware_runtime::deterministic;
+use commonware_utils::sync::Mutex;
+use futures::StreamExt as _;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+/// Blocks a dissemination can build: the block of a late eviction and the
+/// other blocks it puts into the victim's cache.
+const MAX_DISSEMINATED: usize = 1 + DEQUE_SIZE;
+
+/// The view the dissemination target's Byzantine leader proposes in.
+const DISSEMINATION_VIEW: u64 = 1;
+
+/// The kinds of a forged Byzantine operation: `WrongReadSet`, `Stale`,
+/// `SiblingValid` and `Replay`.
+const FORGED_KINDS: u64 = 4;
+
+/// A block that carries a ring operation in its timestamp.
+pub(crate) trait RingBlock: BuildableBlock {
+    /// The word of the operation the block carries.
+    fn word(&self) -> u64;
+}
+
+impl<C> RingBlock for MockBlock<Sha256Digest, C>
+where
+    C: Codec<Cfg = ()> + Clone + Send + Sync + 'static,
+    Self: BuildableBlock,
+{
+    fn word(&self) -> u64 {
+        self.timestamp
+    }
+}
+
+impl<P: Simplex> RingBlock for CodingB<P> {
+    fn word(&self) -> u64 {
+        self.0.timestamp
+    }
+}
+
+/// What a workload adds to the standard disrupter run of
+/// [`run_standard_disrupter_workload`].
+pub(crate) trait StandardWorkload<P: Simplex> {
+    /// The application of an honest node.
+    type App: TwinsBlockBuilder<P>;
+
+    /// The application of honest node `node` around the basic application
+    /// `inner`; `genesis` is the digest of the genesis block, and
+    /// `block_contexts` the registry of the blocks the applications build.
+    fn application(
+        &self,
+        node: usize,
+        genesis: Sha256Digest,
+        block_contexts: &BlockContextRegistry<Ctx<P>>,
+        inner: SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>>,
+    ) -> Self::App;
+
+    /// The stamps of the blocks the dissemination actor builds.
+    fn stamps(&self) -> Option<BlockStamps>;
+
+    /// The hook that hears every verify of an honest node.
+    fn verified(&self) -> Option<VerifiedHook<Sha256Digest>>;
+
+    /// Whether the run checks safety only, whatever the basic target decided.
+    fn safety_only(&self) -> bool;
+
+    /// The end check of the workload. Panics when it fails.
+    fn check_end(&self);
+}
+
+/// The standard disrupter run without a workload: the basic application and
+/// nothing else.
+pub(crate) struct NoWorkload;
+
+impl<P: Simplex> StandardWorkload<P> for NoWorkload {
+    type App = SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>>;
+
+    fn application(
+        &self,
+        _node: usize,
+        _genesis: Sha256Digest,
+        _block_contexts: &BlockContextRegistry<Ctx<P>>,
+        inner: SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>>,
+    ) -> Self::App {
+        inner
+    }
+
+    fn stamps(&self) -> Option<BlockStamps> {
+        None
+    }
+
+    fn verified(&self) -> Option<VerifiedHook<Sha256Digest>> {
+        None
+    }
+
+    fn safety_only(&self) -> bool {
+        false
+    }
+
+    fn check_end(&self) {}
+}
+
+/// The ledger of one honest node: the node, its ledger, and the height of its
+/// floor when it started from one.
+struct NodeLedger {
+    node: usize,
+    ledger: Ledger<Sha256Digest>,
+    floor: Option<u64>,
+}
+
+/// The validity of a block, and the ring state after it when it is valid.
+#[derive(Clone, Copy)]
+enum Known {
+    Valid(Ring),
+    Invalid,
+}
+
+/// The state of the workload that every node of a run shares.
+struct RingRun {
+    /// The first ring of the run.
+    first: Ring,
+    /// The input bytes the start-key draws read.
+    draw: Vec<u8>,
+    /// The label of a refusal for validity: Inline gives its verdict at
+    /// verify, the other modes at certify.
+    refused: &'static str,
+    /// The ring stream after its first word, for the Byzantine blocks that a
+    /// run makes while it runs.
+    stream: Mutex<Option<RingStream>>,
+    /// The Byzantine blocks built so far, in the order they were built.
+    built: Mutex<Vec<ByzantineEntry>>,
+    /// The validity of each Byzantine block, by digest.
+    byzantine: Mutex<HashMap<Sha256Digest, bool>>,
+    /// The marks given so far, by round.
+    marks: Mutex<HashMap<(u64, u64), u32>>,
+    /// The Byzantine blocks that are not valid.
+    refused_blocks: RefusedBlocks,
+    /// Set once the Byzantine identity built a block that is not valid.
+    safety_only: Arc<AtomicBool>,
+    /// The blocks honest nodes verified, by round.
+    verified: Mutex<BTreeMap<(u64, u64), Vec<Sha256Digest>>>,
+    /// The rounds already counted under [RING_SPLIT_VALIDITY].
+    split: Mutex<BTreeSet<(u64, u64)>>,
+    /// The ledger of each honest node, in the order the nodes started.
+    ledgers: Mutex<Vec<NodeLedger>>,
+}
+
+impl RingRun {
+    fn new(
+        first: Ring,
+        draw: Vec<u8>,
+        marshal: Option<MarshalChoice>,
+        stream: Option<RingStream>,
+    ) -> Self {
+        Self {
+            first,
+            draw,
+            refused: match marshal {
+                Some(MarshalChoice::Inline) => WORKLOAD_REFUSED,
+                Some(MarshalChoice::Deferred) | None => WORKLOAD_REFUSED_AT_CERTIFY,
+            },
+            stream: Mutex::new(stream),
+            built: Mutex::new(Vec::new()),
+            byzantine: Mutex::new(HashMap::new()),
+            marks: Mutex::new(HashMap::new()),
+            refused_blocks: Arc::new(Mutex::new(HashSet::new())),
+            safety_only: Arc::new(AtomicBool::new(false)),
+            verified: Mutex::new(BTreeMap::new()),
+            split: Mutex::new(BTreeSet::new()),
+            ledgers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The ring node of honest `node`. Without `floor` it starts at the
+    /// genesis block `genesis` with the first ring; with `floor` it starts
+    /// from that copy, trusted as it is.
+    fn node<C>(
+        self: &Arc<Self>,
+        node: usize,
+        genesis: Sha256Digest,
+        floor: Option<FloorCopy<Sha256Digest>>,
+        block_contexts: BlockContextRegistry<C>,
+    ) -> RingNode<C> {
+        let (ledger, start) = match floor {
+            Some(copy) => (
+                Ledger::from_floor(copy),
+                (copy.digest, Known::Valid(copy.ring)),
+            ),
+            None => (
+                Ledger::new(self.first.size(), genesis),
+                (genesis, Known::Valid(self.first)),
+            ),
+        };
+        let floor = ledger.floor();
+        self.ledgers.lock().push(NodeLedger {
+            node,
+            ledger,
+            floor,
+        });
+        let mut known = HashMap::new();
+        known.insert(start.0, start.1);
+        RingNode {
+            index: node,
+            run: self.clone(),
+            known: Arc::new(Mutex::new(known)),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            floor,
+            origin: None,
+            block_contexts,
+        }
+    }
+
+    /// The ring node of the half `origin` of the Byzantine `node`: it judges
+    /// blocks as an honest node does, and has no ledger.
+    fn byzantine_node<C>(
+        self: &Arc<Self>,
+        node: usize,
+        origin: SplitOrigin,
+        genesis: Sha256Digest,
+        block_contexts: BlockContextRegistry<C>,
+    ) -> RingNode<C> {
+        let mut known = HashMap::new();
+        known.insert(genesis, Known::Valid(self.first));
+        RingNode {
+            index: node,
+            run: self.clone(),
+            known: Arc::new(Mutex::new(known)),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            floor: None,
+            origin: Some(origin),
+            block_contexts,
+        }
+    }
+
+    /// The floor copy of the block `digest`, from the honest node with the
+    /// lowest index that started at genesis; `None` until it holds the block.
+    fn floor_copy(&self, digest: Sha256Digest) -> Option<FloorCopy<Sha256Digest>> {
+        self.ledgers
+            .lock()
+            .iter()
+            .filter(|entry| entry.floor.is_none())
+            .min_by_key(|entry| entry.node)
+            .and_then(|entry| entry.ledger.floor_copy(&digest))
+    }
+
+    /// The next mark of a Byzantine block of `round`.
+    fn next_mark(&self, round: (u64, u64)) -> u32 {
+        let mut marks = self.marks.lock();
+        let mark = marks.entry(round).or_insert(0);
+        *mark += 1;
+        *mark
+    }
+
+    /// Records that a Byzantine block `digest` of `round` was built.
+    fn record_built(&self, digest: Sha256Digest, entry: ByzantineEntry) {
+        self.byzantine.lock().insert(digest, entry.valid);
+        self.built.lock().push(entry);
+        if !entry.valid {
+            self.refused_blocks.lock().insert(digest);
+            self.safety_only.store(true, Ordering::Relaxed);
+            byzantine::record(RING_FORGED_INVALID);
+        }
+    }
+
+    /// Records that an honest node verified `digest` in `round`, and counts
+    /// [RING_SPLIT_VALIDITY] once for a round in which honest nodes verified
+    /// two Byzantine blocks that differ in validity.
+    fn record_verified(&self, round: Round, digest: Sha256Digest) {
+        let key = (round.epoch().get(), round.view().get());
+        let mut verified = self.verified.lock();
+        let digests = verified.entry(key).or_default();
+        if digests.contains(&digest) {
+            return;
+        }
+        digests.push(digest);
+        let byzantine = self.byzantine.lock();
+        let validities: BTreeSet<bool> = digests
+            .iter()
+            .filter_map(|digest| byzantine.get(digest).copied())
+            .collect();
+        if validities.len() == 2 && self.split.lock().insert(key) {
+            byzantine::record(RING_SPLIT_VALIDITY);
+        }
+    }
+
+    /// The failure text of `violation` on the ledger of `node`.
+    fn failure(&self, node: usize, violation: &Violation) -> String {
+        failure_text(node, violation, &self.built.lock())
+    }
+
+    /// The rule at the delivery of `block` to `node`. A node without a ledger
+    /// is Byzantine, and its deliveries are not checked. Panics with the
+    /// failure text when the delivery breaks a rule.
+    fn deliver<B>(&self, node: usize, block: &B)
+    where
+        B: RingBlock,
+        B::Context: Epochable + Viewable,
+    {
+        let context = block.context();
+        let delivered = Delivered {
+            height: block.height().get(),
+            round: (context.epoch().get(), context.view().get()),
+            digest: block.digest(),
+            word: block.word(),
+        };
+        let mut ledgers = self.ledgers.lock();
+        let Some(entry) = ledgers.iter_mut().find(|entry| entry.node == node) else {
+            return;
+        };
+        match entry.ledger.deliver(delivered) {
+            Ok(Outcome::Applied) => {
+                reach::record(WORKLOAD_APPLIED);
+                if entry.floor.is_some() {
+                    reach::record(WORKLOAD_FLOOR_APPLIED);
+                }
+            }
+            Ok(Outcome::Held) => {}
+            Err(violation) => {
+                drop(ledgers);
+                panic!("{}", self.failure(node, &violation));
+            }
+        }
+    }
+
+    /// The ring check at the end of the run, on every honest ledger.
+    fn check_end(&self) {
+        let failure = self.ledgers.lock().iter().find_map(|entry| {
+            entry
+                .ledger
+                .check_end()
+                .err()
+                .map(|violation| (entry.node, violation))
+        });
+        if let Some((node, violation)) = failure {
+            panic!("{}", self.failure(node, &violation));
+        }
+    }
+
+    /// The next word of the ring stream.
+    fn next_word(&self) -> u64 {
+        self.stream
+            .lock()
+            .as_mut()
+            .expect("a run that builds Byzantine blocks while it runs has a ring stream")
+            .next_word()
+    }
+}
+
+/// The valid children of each block a node knows, with their states.
+type Children = HashMap<Sha256Digest, Vec<(Sha256Digest, Ring)>>;
+
+/// The ring state one node knows: the validity of the blocks it has judged.
+struct RingNode<C> {
+    index: usize,
+    run: Arc<RingRun>,
+    known: Arc<Mutex<HashMap<Sha256Digest, Known>>>,
+    /// The valid blocks the node knows, with their states, by parent, in the
+    /// order the node learned them.
+    children: Arc<Mutex<Children>>,
+    /// The height of the floor block, for a node that started from a floor.
+    floor: Option<u64>,
+    /// The half of the twin pair, for a node of the Byzantine identity.
+    origin: Option<SplitOrigin>,
+    block_contexts: BlockContextRegistry<C>,
+}
+
+impl<C> Clone for RingNode<C> {
+    fn clone(&self) -> Self {
+        Self {
+            index: self.index,
+            run: self.run.clone(),
+            known: self.known.clone(),
+            children: self.children.clone(),
+            floor: self.floor,
+            origin: self.origin,
+            block_contexts: self.block_contexts.clone(),
+        }
+    }
+}
+
+impl<C> RingNode<C> {
+    /// Records the state of `digest`, a child of `parent`.
+    fn learn(&self, digest: Sha256Digest, parent: Sha256Digest, state: Known) {
+        self.known.lock().insert(digest, state);
+        if let Known::Valid(ring) = state {
+            self.children
+                .lock()
+                .entry(parent)
+                .or_default()
+                .push((digest, ring));
+        }
+    }
+
+    /// The validity of the block at the head of `ancestry`, and the ring state
+    /// after it. Reads ancestors down to the first block whose state the node
+    /// knows. `None` when the stream ends first, or a node that started from a
+    /// floor would need a block at or below its floor that it does not know.
+    async fn state_of_head<B: RingBlock>(&self, mut ancestry: impl Ancestry<B>) -> Option<Known> {
+        let mut unknown = Vec::new();
+        let mut state = None;
+        while let Some(block) = ancestry.next().await {
+            let digest = block.inner().digest();
+            if let Some(known) = self.known.lock().get(&digest).copied() {
+                state = Some(known);
+                break;
+            }
+            if self
+                .floor
+                .is_some_and(|floor| block.inner().height().get() <= floor)
+            {
+                return None;
+            }
+            unknown.push(block);
+        }
+        let mut state = state?;
+        for block in unknown.iter().rev() {
+            state = match state {
+                Known::Invalid => Known::Invalid,
+                Known::Valid(ring) => decode_word(block.inner().word(), ring.size())
+                    .filter(|operation| ring.matches(operation))
+                    .map_or(Known::Invalid, |operation| {
+                        Known::Valid(ring.apply(&operation))
+                    }),
+            };
+            self.learn(block.inner().digest(), block.inner().parent(), state);
+        }
+        Some(state)
+    }
+
+    /// `template` built again with `word` in its timestamp; the new block is
+    /// recorded with the context of `template`, and as corrupted when
+    /// `template` is.
+    fn rebuild<B>(&self, template: &Digested<B>, word: u64) -> Digested<B>
+    where
+        B: RingBlock<Context = C>,
+        C: Clone,
+    {
+        let template = template.inner();
+        let rebuilt = ready(B::build(
+            template.context(),
+            template.parent(),
+            template.height(),
+            word,
+        ));
+        let digest = rebuilt.inner().digest();
+        self.block_contexts.record(digest, template.context());
+        if self.block_contexts.is_corrupted(&template.digest()) {
+            self.block_contexts.record_corrupted(digest);
+        }
+        rebuilt
+    }
+
+    /// `block` with the operation of this node in `view` on the ring state
+    /// `parent` in its timestamp.
+    fn restamp<B>(&self, block: &Digested<B>, parent: &Ring, view: View) -> Digested<B>
+    where
+        B: RingBlock<Context = C>,
+        C: Clone,
+    {
+        let draw = draw_word(&self.run.draw, self.index as u64, view.get());
+        let operation = Operation::honest(parent, start_key(draw, parent.size()));
+        let restamped = self.rebuild(block, encode_word(&operation, 0));
+        self.learn(
+            restamped.inner().digest(),
+            restamped.inner().parent(),
+            Known::Valid(parent.apply(&operation)),
+        );
+        restamped
+    }
+
+    /// `block` of the Byzantine node with an operation of the kind the ring
+    /// stream picks, built on the block at the head of `ancestry`. The block is
+    /// valid only when its parent is that block, the parent is valid and the
+    /// operation passes the comparison with the parent's state.
+    async fn forge<B>(&self, block: &Digested<B>, ancestry: impl Ancestry<B>) -> Digested<B>
+    where
+        B: RingBlock<Context = C>,
+        C: Clone + Epochable + Viewable,
+    {
+        let head = ancestry.clone().next().await;
+        let state = self.state_of_head(ancestry).await;
+        let template = block.inner();
+        let parent_state = match (&head, state) {
+            (Some(head), Some(Known::Valid(ring)))
+                if head.inner().digest() == template.parent() =>
+            {
+                Some(ring)
+            }
+            _ => None,
+        };
+        let base = parent_state.unwrap_or(self.run.first);
+        let recipe = self.recipe(head.as_ref().map(|head| head.inner()), &base);
+        let operation = recipe.build(&base, start_key(self.run.next_word(), base.size()));
+        let context = template.context();
+        let round = (context.epoch().get(), context.view().get());
+        let word = encode_word(&operation, self.run.next_mark(round));
+        let forged = self.rebuild(block, word);
+        let valid = parent_state.is_some_and(|ring| ring.matches(&operation));
+        let known = parent_state
+            .filter(|_| valid)
+            .map_or(Known::Invalid, |ring| Known::Valid(ring.apply(&operation)));
+        self.learn(forged.inner().digest(), forged.inner().parent(), known);
+        if let Some(origin) = self.origin {
+            byzantine::record_twin_built(TwinBuilt {
+                twin: self.index,
+                origin,
+                round,
+                digest: forged.inner().digest().to_vec(),
+                valid,
+            });
+        }
+        self.run.record_built(
+            forged.inner().digest(),
+            ByzantineEntry {
+                round,
+                kind: recipe.kind(),
+                valid,
+            },
+        );
+        forged
+    }
+
+    /// The recipe of a Byzantine operation on `parent`, of state `base`: valid
+    /// or forged with a chance of one half each, a forged one of the four
+    /// forged kinds with equal chance. A kind that `parent` cannot give falls
+    /// back: `SiblingValid` to `Stale`, `Stale` and `Replay` to
+    /// `WrongReadSet`.
+    fn recipe<B: RingBlock>(&self, parent: Option<&B>, base: &Ring) -> ByzantineOp {
+        let word = self.run.next_word();
+        if word & 1 == 0 {
+            return ByzantineOp::Valid;
+        }
+        let stale = || {
+            let known = self.known.lock();
+            parent
+                .and_then(|parent| known.get(&parent.parent()).copied())
+                .and_then(|state| match state {
+                    Known::Valid(ring) => Some(ByzantineOp::Stale(ring)),
+                    Known::Invalid => None,
+                })
+                .unwrap_or(ByzantineOp::WrongReadSet)
+        };
+        match (word >> 1) % FORGED_KINDS {
+            0 => ByzantineOp::WrongReadSet,
+            1 => stale(),
+            2 => parent
+                .and_then(|parent| {
+                    let digest = parent.digest();
+                    self.children
+                        .lock()
+                        .get(&parent.parent())?
+                        .iter()
+                        .find(|(child, _)| *child != digest)
+                        .map(|(_, ring)| ByzantineOp::SiblingValid(*ring))
+                })
+                .unwrap_or_else(stale),
+            _ => parent
+                .and_then(|parent| decode_word(parent.word(), base.size()))
+                .map_or(ByzantineOp::WrongReadSet, ByzantineOp::Replay),
+        }
+    }
+}
+
+/// The application of an honest node of a workload target: the basic
+/// application `A`, with a ring operation in each block it builds and the
+/// validity of each block it verifies. Without a ring node it is `A`.
+pub(crate) struct RingApp<A: Application<deterministic::Context>> {
+    inner: A,
+    node: Option<RingNode<A::Context>>,
+}
+
+impl<A: Application<deterministic::Context>> Clone for RingApp<A> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            node: self.node.clone(),
+        }
+    }
+}
+
+impl<A> Application<deterministic::Context> for RingApp<A>
+where
+    A: Application<deterministic::Context, Input = ()>,
+    A::Block: RingBlock<Context = A::Context>,
+    A::Context: Viewable + Clone + Send + Sync,
+{
+    type SigningScheme = A::SigningScheme;
+    type Context = A::Context;
+    type Block = A::Block;
+    type Input = ();
+
+    async fn prepare(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        input: Self::Input,
+    ) -> Handoff<Digested<Self::Block>> {
+        let Some(node) = self.node.clone() else {
+            return self.inner.prepare(context, ancestry, input).await;
+        };
+        // An honest proposer proposes nothing on a parent that is not valid.
+        let Some(Known::Valid(parent)) = node.state_of_head(ancestry.clone()).await else {
+            return Handoff::Wait;
+        };
+        let view = context.1.view();
+        self.inner
+            .prepare(context, ancestry, input)
+            .await
+            .map(|block| node.restamp(&block, &parent, view))
+    }
+
+    async fn propose(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        input: Self::Input,
+    ) -> Option<Digested<Self::Block>> {
+        let Some(node) = self.node.clone() else {
+            return self.inner.propose(context, ancestry, input).await;
+        };
+        let Some(Known::Valid(parent)) = node.state_of_head(ancestry.clone()).await else {
+            return None;
+        };
+        let view = context.1.view();
+        let block = self.inner.propose(context, ancestry, input).await?;
+        Some(node.restamp(&block, &parent, view))
+    }
+
+    async fn verify(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+    ) -> bool {
+        let Some(node) = self.node.clone() else {
+            return self.inner.verify(context, ancestry).await;
+        };
+        // A block whose state the node cannot know yet is never refused.
+        let Some(state) = node.state_of_head(ancestry.clone()).await else {
+            return futures::future::pending().await;
+        };
+        let valid = matches!(state, Known::Valid(_));
+        if !valid {
+            reach::record(node.run.refused);
+        }
+        let verdict = self.inner.verify(context, ancestry).await;
+        verdict && valid
+    }
+}
+
+impl<A> Reporter for RingApp<A>
+where
+    A: Application<deterministic::Context> + Reporter<Activity = Update<A::Block>>,
+    A::Block: RingBlock<Context = A::Context>,
+    A::Context: Epochable + Viewable + Send + Sync,
+{
+    type Activity = Update<A::Block>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if let (Some(node), Update::Block(block, _)) = (&self.node, &activity) {
+            node.run.deliver(node.index, block.inner());
+        }
+        self.inner.report(activity)
+    }
+}
+
+type StandardApp<P> = SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>>;
+
+impl<P: Simplex> TwinsBlockBuilder<P> for RingApp<StandardApp<P>> {
+    fn create(
+        choice: super::app::ApplicationChoice,
+        config: super::app::FaultyConfig,
+        verification_delay: Option<(View, Duration)>,
+        block_contexts: BlockContextRegistry<Ctx<P>>,
+        reporter: super::app::DeliveryReporter<super::twins::B<P>>,
+        handoff: Handoff<()>,
+    ) -> Self {
+        Self {
+            inner: <StandardApp<P> as TwinsBlockBuilder<P>>::create(
+                choice,
+                config,
+                verification_delay,
+                block_contexts,
+                reporter,
+                handoff,
+            ),
+            node: None,
+        }
+    }
+
+    fn with_ancestry_depth(self, depth: u8) -> Self {
+        Self {
+            inner: <StandardApp<P> as TwinsBlockBuilder<P>>::with_ancestry_depth(self.inner, depth),
+            node: self.node,
+        }
+    }
+
+    fn rejects(
+        choice: super::app::ApplicationChoice,
+        config: super::app::FaultyConfig,
+        context: &Ctx<P>,
+    ) -> bool {
+        <StandardApp<P> as TwinsBlockBuilder<P>>::rejects(choice, config, context)
+    }
+}
+
+/// The ring workload of a standard disrupter run.
+pub(crate) struct RingWorkload {
+    run: Arc<RingRun>,
+    stamps: Option<BlockStamps>,
+    safety_only: bool,
+}
+
+impl<P: Simplex> StandardWorkload<P> for RingWorkload {
+    type App = RingApp<StandardApp<P>>;
+
+    fn application(
+        &self,
+        node: usize,
+        genesis: Sha256Digest,
+        block_contexts: &BlockContextRegistry<Ctx<P>>,
+        inner: StandardApp<P>,
+    ) -> Self::App {
+        RingApp {
+            inner,
+            node: Some(self.run.node(node, genesis, None, block_contexts.clone())),
+        }
+    }
+
+    fn stamps(&self) -> Option<BlockStamps> {
+        self.stamps.clone()
+    }
+
+    fn verified(&self) -> Option<VerifiedHook<Sha256Digest>> {
+        let run = self.run.clone();
+        Some(Arc::new(move |_node, round, digest| {
+            run.record_verified(round, digest);
+        }))
+    }
+
+    fn safety_only(&self) -> bool {
+        self.safety_only
+    }
+
+    fn check_end(&self) {
+        self.run.check_end();
+    }
+}
+
+/// The operations of the blocks the dissemination actor builds: one per
+/// block index, each with its word and its validity on the genesis ring.
+struct DisseminationStamps {
+    run: Arc<RingRun>,
+    blocks: [(ByzantineOp, u64, bool); MAX_DISSEMINATED],
+}
+
+impl Stamps for DisseminationStamps {
+    fn timestamp(&self, index: usize) -> u64 {
+        self.blocks
+            .get(index)
+            .map(|(_, word, _)| *word)
+            .expect("a dissemination builds at most MAX_DISSEMINATED blocks")
+    }
+
+    fn built(&self, index: usize, digest: Sha256Digest) {
+        let (op, _, valid) = self.blocks[index];
+        self.run.record_built(
+            digest,
+            ByzantineEntry {
+                round: (0, DISSEMINATION_VIEW),
+                kind: op.kind(),
+                valid,
+            },
+        );
+    }
+}
+
+/// Input of a workload target whose basic target takes a
+/// [`MarshalDisrupterInput`]: the fuzzer's bytes, and the input of the basic
+/// target decoded from the same bytes as the basic target decodes it.
+#[derive(Debug, Clone)]
+pub struct RingDisrupterInput {
+    /// The fuzzer's bytes, up to `MAX_RAW_BYTES`: the ring stream and the
+    /// start-key draws read them.
+    pub bytes: Vec<u8>,
+    /// The input of the basic target.
+    pub base: MarshalDisrupterInput,
+}
+
+impl<'a> Arbitrary<'a> for RingDisrupterInput {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let bytes = u
+            .peek_bytes(u.len().min(MAX_RAW_BYTES))
+            .ok_or(arbitrary::Error::NotEnoughData)?
+            .to_vec();
+        let base = MarshalDisrupterInput::arbitrary(u)?;
+        Ok(Self { bytes, base })
+    }
+}
+
+/// The number of blocks `fault` builds.
+const fn disseminated(fault: MarshalBroadcastFault) -> usize {
+    match fault {
+        MarshalBroadcastFault::Omit | MarshalBroadcastFault::Partition => 1,
+        MarshalBroadcastFault::Equivocate => 2,
+        MarshalBroadcastFault::LateEvict => MAX_DISSEMINATED,
+    }
+}
+
+/// The plan of a block-dissemination workload run: the ring size, then for
+/// each block index a word that decides valid or forged (one half each) and a
+/// word for the start key. A late-delivery run makes every operation valid.
+/// The stream is read the same way for every mode, so a mode change keeps the
+/// operations of the other blocks.
+fn dissemination_plan(
+    stream: &mut RingStream,
+    first: &Ring,
+    late_delivery: bool,
+) -> [(ByzantineOp, u64, bool); MAX_DISSEMINATED] {
+    std::array::from_fn(|index| {
+        let forged = stream.next_word() & 1 == 1 && !late_delivery;
+        let start = start_key(stream.next_word(), first.size());
+        let op = if forged {
+            ByzantineOp::WrongReadSet
+        } else {
+            ByzantineOp::Valid
+        };
+        let operation = op.build(first, start);
+        let mark = u32::try_from(index + 1).expect("index fits u32");
+        (op, encode_word(&operation, mark), first.matches(&operation))
+    })
+}
+
+/// Prints the start line when the log switch is set.
+fn print_start(first: &Ring, fixed: &[ByzantineEntry]) {
+    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+        eprintln!("{}", start_line(first, fixed));
+    }
+}
+
+/// Runs one case of the block-dissemination workload target; returns what
+/// [`run_standard_disrupter_workload`] returns.
+pub(crate) fn run_standard_block_dissemination_ring<P: Simplex>(
+    input: RingDisrupterInput,
+) -> (String, Duration, HonestApps<P>) {
+    let (mut base, fault) = dissemination_input(input.base);
+    let late_delivery = fault == MarshalBroadcastFault::LateEvict;
+    if late_delivery {
+        base.degraded_network = false;
+    }
+    let (size, mut stream) = RingStream::open(input.bytes.clone());
+    let first = Ring::first(size);
+    let blocks = dissemination_plan(&mut stream, &first, late_delivery);
+    let fixed: Vec<ByzantineEntry> = blocks[..disseminated(fault)]
+        .iter()
+        .map(|(op, _, valid)| ByzantineEntry {
+            round: (0, DISSEMINATION_VIEW),
+            kind: op.kind(),
+            valid: *valid,
+        })
+        .collect();
+    print_start(&first, &fixed);
+    let run = Arc::new(RingRun::new(
+        first,
+        input.bytes,
+        Some(MarshalChoice::Deferred),
+        None,
+    ));
+    let workload = RingWorkload {
+        stamps: Some(Arc::new(DisseminationStamps {
+            run: run.clone(),
+            blocks,
+        })),
+        safety_only: fixed.iter().any(|entry| !entry.valid),
+        run,
+    };
+    run_standard_disrupter_workload::<P, DeferredMarshal, _>(
+        MarshalChoice::Deferred,
+        base,
+        None,
+        Some(fault),
+        None,
+        workload,
+    )
+}
+
+/// The workload target on
+/// [`fuzz_marshal_standard_block_dissemination`](super::fuzz_marshal_standard_block_dissemination):
+/// the same run, with a ring operation in every block. The Byzantine leader's
+/// blocks carry valid or forged operations, one half each, except in a
+/// late-delivery run (`LateEvict`), where every operation is valid and the
+/// degraded network is off. A run with a forged operation checks safety only.
+/// Instantiate with the `P` of the basic target.
+pub fn fuzz_marshal_standard_block_dissemination_ring<P: Simplex>(input: RingDisrupterInput) {
+    let _ = run_standard_block_dissemination_ring::<P>(input);
+}
+
+/// Runs one case of a disrupter workload target with the marshal wrapper `M`
+/// that `marshal` names.
+fn run_standard_disrupter_ring<P, M>(
+    marshal: MarshalChoice,
+    input: RingDisrupterInput,
+) -> (String, Duration, HonestApps<P>)
+where
+    P: Simplex,
+    M: super::twins::stack::TwinsMarshal<P, RingApp<StandardApp<P>>>,
+{
+    let (size, _) = RingStream::open(input.bytes.clone());
+    let first = Ring::first(size);
+    print_start(&first, &[]);
+    let workload = RingWorkload {
+        run: Arc::new(RingRun::new(first, input.bytes, Some(marshal), None)),
+        stamps: None,
+        safety_only: false,
+    };
+    run_standard_disrupter_workload::<P, M, _>(marshal, input.base, None, None, None, workload)
+}
+
+/// The workload target on
+/// [`fuzz_marshal_standard_disrupter`](super::fuzz_marshal_standard_disrupter):
+/// the same run with Deferred marshal, with a ring operation in every block.
+/// The disrupter builds no block, so every block is honest.
+pub fn fuzz_marshal_standard_disrupter_ring<P: Simplex>(input: RingDisrupterInput) {
+    let _ = run_standard_disrupter_ring::<P, DeferredMarshal>(MarshalChoice::Deferred, input);
+}
+
+/// The workload target on
+/// [`fuzz_marshal_standard_inline_disrupter`](super::fuzz_marshal_standard_inline_disrupter):
+/// the same run with Inline marshal, with a ring operation in every block.
+pub fn fuzz_marshal_standard_inline_disrupter_ring<P: Simplex>(input: RingDisrupterInput) {
+    let _ = run_standard_disrupter_ring::<P, InlineMarshal>(MarshalChoice::Inline, input);
+}
+
+/// The application of an instance of the Byzantine identity of a Twins
+/// workload target: the basic primary application `A`, whose every block
+/// carries a valid or a forged operation. Its verdicts and deliveries are those
+/// of `A`. Without a ring node it is `A`.
+pub(crate) struct RingPrimary<A: Application<deterministic::Context>> {
+    inner: A,
+    node: Option<RingNode<A::Context>>,
+}
+
+impl<A: Application<deterministic::Context>> Clone for RingPrimary<A> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            node: self.node.clone(),
+        }
+    }
+}
+
+impl<A> Application<deterministic::Context> for RingPrimary<A>
+where
+    A: Application<deterministic::Context, Input = ()>,
+    A::Block: RingBlock<Context = A::Context>,
+    A::Context: Epochable + Viewable + Clone + Send + Sync,
+{
+    type SigningScheme = A::SigningScheme;
+    type Context = A::Context;
+    type Block = A::Block;
+    type Input = ();
+
+    async fn prepare(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        input: Self::Input,
+    ) -> Handoff<Digested<Self::Block>> {
+        let decision = self.inner.prepare(context, ancestry.clone(), input).await;
+        let Some(node) = self.node.clone() else {
+            return decision;
+        };
+        match decision {
+            Handoff::Vote(block) => Handoff::Vote(node.forge(&block, ancestry).await),
+            Handoff::Stage(block) => Handoff::Stage(node.forge(&block, ancestry).await),
+            Handoff::Wait => Handoff::Wait,
+        }
+    }
+
+    async fn propose(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        input: Self::Input,
+    ) -> Option<Digested<Self::Block>> {
+        let block = self.inner.propose(context, ancestry.clone(), input).await?;
+        let Some(node) = self.node.clone() else {
+            return Some(block);
+        };
+        Some(node.forge(&block, ancestry).await)
+    }
+
+    async fn verify(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+    ) -> bool {
+        self.inner.verify(context, ancestry).await
+    }
+}
+
+impl<A> Reporter for RingPrimary<A>
+where
+    A: Application<deterministic::Context> + Reporter<Activity = Update<A::Block>>,
+    A::Context: Send + Sync,
+{
+    type Activity = Update<A::Block>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        self.inner.report(activity)
+    }
+}
+
+type StandardPrimaryApp<P> = AlwaysAcceptBlockBuilderApp<Ctx<P>, SchemeOf<P>>;
+
+impl<P: Simplex> TwinsBlockBuilder<P> for RingPrimary<StandardPrimaryApp<P>> {
+    fn create(
+        choice: super::app::ApplicationChoice,
+        config: super::app::FaultyConfig,
+        verification_delay: Option<(View, Duration)>,
+        block_contexts: BlockContextRegistry<Ctx<P>>,
+        reporter: super::app::DeliveryReporter<super::twins::B<P>>,
+        handoff: Handoff<()>,
+    ) -> Self {
+        Self {
+            inner: <StandardPrimaryApp<P> as TwinsBlockBuilder<P>>::create(
+                choice,
+                config,
+                verification_delay,
+                block_contexts,
+                reporter,
+                handoff,
+            ),
+            node: None,
+        }
+    }
+
+    fn with_ancestry_depth(self, depth: u8) -> Self {
+        Self {
+            inner: <StandardPrimaryApp<P> as TwinsBlockBuilder<P>>::with_ancestry_depth(
+                self.inner, depth,
+            ),
+            node: self.node,
+        }
+    }
+
+    fn rejects(
+        choice: super::app::ApplicationChoice,
+        config: super::app::FaultyConfig,
+        context: &Ctx<P>,
+    ) -> bool {
+        <StandardPrimaryApp<P> as TwinsBlockBuilder<P>>::rejects(choice, config, context)
+    }
+}
+
+/// What a workload adds to a standard Twins run whose honest nodes run `A`.
+pub(crate) trait StandardTwinsWorkload<P: Simplex, A> {
+    /// The application of an instance of the Byzantine identity.
+    type Primary: TwinsBlockBuilder<P>;
+
+    /// The application of honest `node` from `app`. The node starts from
+    /// `floor` when it has one, else at the genesis block `genesis`.
+    fn honest(
+        &self,
+        node: usize,
+        genesis: Sha256Digest,
+        floor: Option<FloorCopy<Sha256Digest>>,
+        block_contexts: &BlockContextRegistry<Ctx<P>>,
+        app: A,
+    ) -> A;
+
+    /// The application of the half `origin` of the Byzantine identity `node`,
+    /// from `app`; each call gives an instance of its own.
+    fn primary(
+        &self,
+        node: usize,
+        origin: SplitOrigin,
+        genesis: Sha256Digest,
+        block_contexts: &BlockContextRegistry<Ctx<P>>,
+        app: StandardPrimaryApp<P>,
+    ) -> Self::Primary;
+
+    /// Whether a node that starts from a floor waits for the floor copy of
+    /// its floor block.
+    fn waits_for_floor_copy(&self) -> bool;
+
+    /// The floor copy of the block `digest`, once there is one.
+    fn floor_copy(&self, digest: Sha256Digest) -> Option<FloorCopy<Sha256Digest>>;
+
+    /// The hook that hears every verify of an honest node.
+    fn verified(&self) -> Option<VerifiedHook<Sha256Digest>>;
+
+    /// The blocks every honest application refuses for the workload.
+    fn refused_blocks(&self) -> Option<RefusedBlocks>;
+
+    /// Set when the run checks safety only, read when the liveness check of
+    /// the basic target would fail the run.
+    fn excused(&self) -> Option<Arc<AtomicBool>>;
+
+    /// The end check of the workload. Panics when it fails.
+    fn check_end(&self);
+}
+
+impl<P: Simplex, A> StandardTwinsWorkload<P, A> for NoWorkload {
+    type Primary = StandardPrimaryApp<P>;
+
+    fn honest(
+        &self,
+        _node: usize,
+        _genesis: Sha256Digest,
+        _floor: Option<FloorCopy<Sha256Digest>>,
+        _block_contexts: &BlockContextRegistry<Ctx<P>>,
+        app: A,
+    ) -> A {
+        app
+    }
+
+    fn primary(
+        &self,
+        _node: usize,
+        _origin: SplitOrigin,
+        _genesis: Sha256Digest,
+        _block_contexts: &BlockContextRegistry<Ctx<P>>,
+        app: StandardPrimaryApp<P>,
+    ) -> Self::Primary {
+        app
+    }
+
+    fn waits_for_floor_copy(&self) -> bool {
+        false
+    }
+
+    fn floor_copy(&self, _digest: Sha256Digest) -> Option<FloorCopy<Sha256Digest>> {
+        None
+    }
+
+    fn verified(&self) -> Option<VerifiedHook<Sha256Digest>> {
+        None
+    }
+
+    fn refused_blocks(&self) -> Option<RefusedBlocks> {
+        None
+    }
+
+    fn excused(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    fn check_end(&self) {}
+}
+
+type CodingHonestApp<P> =
+    DigestLookups<P, SelectedBlockBuilderApp<CodingCtx<P>, SchemeOf<P>, CodingB<P>>>;
+type CodingPrimaryApp<P> =
+    FaultyProposer<P, AlwaysAcceptBlockBuilderApp<CodingCtx<P>, SchemeOf<P>, CodingB<P>>>;
+
+/// An application of a coding run.
+pub(crate) trait CodingApplication<P: Simplex>:
+    Application<
+        deterministic::Context,
+        SigningScheme = SchemeOf<P>,
+        Context = CodingCtx<P>,
+        Block = CodingB<P>,
+        Input = (),
+    >
+{
+}
+
+impl<P: Simplex, A> CodingApplication<P> for A where
+    A: Application<
+            deterministic::Context,
+            SigningScheme = SchemeOf<P>,
+            Context = CodingCtx<P>,
+            Block = CodingB<P>,
+            Input = (),
+        >
+{
+}
+
+/// What a workload adds to a coding Twins run.
+pub(crate) trait CodingTwinsWorkload<P: Simplex> {
+    /// The application of an honest node.
+    type Honest: CodingApplication<P>;
+    /// The application of an instance of the Byzantine identity.
+    type Primary: CodingApplication<P>;
+    /// What the marshal actor of a node reports its deliveries to.
+    type Reporter: Reporter<Activity = Update<CodingB<P>>>;
+
+    /// The reporter of the marshal actor of `node`, around its delivery
+    /// reporter `inner`.
+    fn reporter(&self, node: usize, inner: DeliveryReporter<CodingB<P>>) -> Self::Reporter;
+
+    /// The application of honest `node` from `app`, at the genesis block
+    /// `genesis`.
+    fn honest(
+        &self,
+        node: usize,
+        genesis: Sha256Digest,
+        block_contexts: &BlockContextRegistry<CodingCtx<P>>,
+        app: CodingHonestApp<P>,
+    ) -> Self::Honest;
+
+    /// The application of the half `origin` of the Byzantine identity `node`,
+    /// from `app`; each call gives an instance of its own.
+    fn primary(
+        &self,
+        node: usize,
+        origin: SplitOrigin,
+        genesis: Sha256Digest,
+        block_contexts: &BlockContextRegistry<CodingCtx<P>>,
+        app: CodingPrimaryApp<P>,
+    ) -> Self::Primary;
+
+    /// The hook that hears every verify of an honest node.
+    fn verified(&self) -> Option<VerifiedHook<CommitmentOf<P>>>;
+
+    /// The blocks every honest application refuses for the workload.
+    fn refused_blocks(&self) -> Option<RefusedBlocks>;
+
+    /// Set when the run checks safety only, read when the liveness check of
+    /// the basic target would fail the run.
+    fn excused(&self) -> Option<Arc<AtomicBool>>;
+
+    /// The end check of the workload. Panics when it fails.
+    fn check_end(&self);
+}
+
+impl<P: Simplex> CodingTwinsWorkload<P> for NoWorkload {
+    type Honest = CodingHonestApp<P>;
+    type Primary = CodingPrimaryApp<P>;
+    type Reporter = DeliveryReporter<CodingB<P>>;
+
+    fn reporter(&self, _node: usize, inner: DeliveryReporter<CodingB<P>>) -> Self::Reporter {
+        inner
+    }
+
+    fn honest(
+        &self,
+        _node: usize,
+        _genesis: Sha256Digest,
+        _block_contexts: &BlockContextRegistry<CodingCtx<P>>,
+        app: CodingHonestApp<P>,
+    ) -> Self::Honest {
+        app
+    }
+
+    fn primary(
+        &self,
+        _node: usize,
+        _origin: SplitOrigin,
+        _genesis: Sha256Digest,
+        _block_contexts: &BlockContextRegistry<CodingCtx<P>>,
+        app: CodingPrimaryApp<P>,
+    ) -> Self::Primary {
+        app
+    }
+
+    fn verified(&self) -> Option<VerifiedHook<CommitmentOf<P>>> {
+        None
+    }
+
+    fn refused_blocks(&self) -> Option<RefusedBlocks> {
+        None
+    }
+
+    fn excused(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    fn check_end(&self) {}
+}
+
+/// A marshal actor's reporter that hands each delivery to the ledger of its
+/// node first.
+#[derive(Clone)]
+pub(crate) struct LedgerReporter<R> {
+    inner: R,
+    node: usize,
+    run: Arc<RingRun>,
+}
+
+impl<R, B> Reporter for LedgerReporter<R>
+where
+    R: Reporter<Activity = Update<B>>,
+    B: RingBlock,
+    B::Context: Epochable + Viewable,
+{
+    type Activity = Update<B>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if let Update::Block(block, _) = &activity {
+            self.run.deliver(self.node, block.inner());
+        }
+        self.inner.report(activity)
+    }
+}
+
+/// The ring workload of a Twins run.
+pub(crate) struct RingTwinsWorkload {
+    run: Arc<RingRun>,
+}
+
+impl RingTwinsWorkload {
+    fn verified<D: ConsensusParentDigest>(&self) -> Option<VerifiedHook<D>> {
+        let run = self.run.clone();
+        Some(Arc::new(move |_node, round, digest: D| {
+            run.record_verified(round, digest.block_digest());
+        }))
+    }
+}
+
+impl<P: Simplex> StandardTwinsWorkload<P, RingApp<StandardApp<P>>> for RingTwinsWorkload {
+    type Primary = RingPrimary<StandardPrimaryApp<P>>;
+
+    fn honest(
+        &self,
+        node: usize,
+        genesis: Sha256Digest,
+        floor: Option<FloorCopy<Sha256Digest>>,
+        block_contexts: &BlockContextRegistry<Ctx<P>>,
+        app: RingApp<StandardApp<P>>,
+    ) -> RingApp<StandardApp<P>> {
+        RingApp {
+            inner: app.inner,
+            node: Some(self.run.node(node, genesis, floor, block_contexts.clone())),
+        }
+    }
+
+    fn primary(
+        &self,
+        node: usize,
+        origin: SplitOrigin,
+        genesis: Sha256Digest,
+        block_contexts: &BlockContextRegistry<Ctx<P>>,
+        app: StandardPrimaryApp<P>,
+    ) -> Self::Primary {
+        RingPrimary {
+            inner: app,
+            node: Some(
+                self.run
+                    .byzantine_node(node, origin, genesis, block_contexts.clone()),
+            ),
+        }
+    }
+
+    fn waits_for_floor_copy(&self) -> bool {
+        true
+    }
+
+    fn floor_copy(&self, digest: Sha256Digest) -> Option<FloorCopy<Sha256Digest>> {
+        self.run.floor_copy(digest)
+    }
+
+    fn verified(&self) -> Option<VerifiedHook<Sha256Digest>> {
+        Self::verified(self)
+    }
+
+    fn refused_blocks(&self) -> Option<RefusedBlocks> {
+        Some(self.run.refused_blocks.clone())
+    }
+
+    fn excused(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.run.safety_only.clone())
+    }
+
+    fn check_end(&self) {
+        self.run.check_end();
+    }
+}
+
+impl<P: Simplex> CodingTwinsWorkload<P> for RingTwinsWorkload {
+    type Honest = RingApp<CodingHonestApp<P>>;
+    type Primary = RingPrimary<CodingPrimaryApp<P>>;
+    type Reporter = LedgerReporter<DeliveryReporter<CodingB<P>>>;
+
+    fn reporter(&self, node: usize, inner: DeliveryReporter<CodingB<P>>) -> Self::Reporter {
+        LedgerReporter {
+            inner,
+            node,
+            run: self.run.clone(),
+        }
+    }
+
+    fn honest(
+        &self,
+        node: usize,
+        genesis: Sha256Digest,
+        block_contexts: &BlockContextRegistry<CodingCtx<P>>,
+        app: CodingHonestApp<P>,
+    ) -> Self::Honest {
+        RingApp {
+            inner: app,
+            node: Some(self.run.node(node, genesis, None, block_contexts.clone())),
+        }
+    }
+
+    fn primary(
+        &self,
+        node: usize,
+        origin: SplitOrigin,
+        genesis: Sha256Digest,
+        block_contexts: &BlockContextRegistry<CodingCtx<P>>,
+        app: CodingPrimaryApp<P>,
+    ) -> Self::Primary {
+        RingPrimary {
+            inner: app,
+            node: Some(
+                self.run
+                    .byzantine_node(node, origin, genesis, block_contexts.clone()),
+            ),
+        }
+    }
+
+    fn verified(&self) -> Option<VerifiedHook<CommitmentOf<P>>> {
+        Self::verified(self)
+    }
+
+    fn refused_blocks(&self) -> Option<RefusedBlocks> {
+        Some(self.run.refused_blocks.clone())
+    }
+
+    fn excused(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.run.safety_only.clone())
+    }
+
+    fn check_end(&self) {
+        self.run.check_end();
+    }
+}
+
+/// Input of a workload target whose basic target takes a
+/// [`MarshalTwinsInput`]: the fuzzer's bytes, and the input of the basic
+/// target decoded from the same bytes as the basic target decodes it.
+#[derive(Debug, Clone)]
+pub struct RingTwinsInput {
+    /// The fuzzer's bytes, up to `MAX_RAW_BYTES`: the ring stream and the
+    /// start-key draws read them.
+    pub bytes: Vec<u8>,
+    /// The input of the basic target.
+    pub base: MarshalTwinsInput,
+}
+
+impl<'a> Arbitrary<'a> for RingTwinsInput {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let bytes = u
+            .peek_bytes(u.len().min(MAX_RAW_BYTES))
+            .ok_or(arbitrary::Error::NotEnoughData)?
+            .to_vec();
+        let base = MarshalTwinsInput::arbitrary(u)?;
+        Ok(Self { bytes, base })
+    }
+}
+
+/// The ring workload of a Twins run over `bytes`, whose honest nodes give
+/// their ring verdicts as `marshal` does. Prints the start line.
+fn twins_workload(bytes: Vec<u8>, marshal: Option<MarshalChoice>) -> RingTwinsWorkload {
+    let (size, stream) = RingStream::open(bytes.clone());
+    let first = Ring::first(size);
+    print_start(&first, &[]);
+    RingTwinsWorkload {
+        run: Arc::new(RingRun::new(first, bytes, marshal, Some(stream))),
+    }
+}
+
+/// Runs one case of the standard Twins workload target; returns what
+/// [`run_standard_twins_workload`] returns.
+pub(crate) fn run_standard_twins_ring(input: RingTwinsInput) -> TwinsRun {
+    let workload = twins_workload(input.bytes, input.base.marshal.standard());
+    run_standard_twins_workload::<RingApp<StandardApp<SimplexCertificateMock>>, _>(
+        input.base,
+        None,
+        workload,
+        SecondInstance::Engine,
+    )
+}
+
+/// The workload target on
+/// [`fuzz_marshal_standard_twins`](super::fuzz_marshal_standard_twins): the
+/// same run, with a ring operation in every block, and with a second engine in
+/// place of the basic target's second instance: both instances of the
+/// Byzantine identity build and propose their own blocks, each to its half of
+/// the split. Every Byzantine block carries a valid or a forged operation, one
+/// half each; a run in which one is not valid checks safety only. A node
+/// that starts from a floor takes its ring state from the honest node with the
+/// lowest index that started at genesis.
+pub fn fuzz_marshal_standard_twins_ring(input: RingTwinsInput) {
+    let _ = run_standard_twins_ring(input);
+}
+
+/// Runs one case of the coding Twins workload target; returns what
+/// [`run_coding_twins_workload`] returns.
+pub(crate) fn run_coding_twins_ring<P>(mut input: RingTwinsInput) -> (String, Duration)
+where
+    P: Simplex,
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+{
+    input.base.marshal = MarshalMode::Coding;
+    let workload = twins_workload(input.bytes, None);
+    run_coding_twins_workload::<P, _>(input.base, None, workload, SecondInstance::Engine)
+}
+
+/// The workload target on
+/// [`fuzz_marshal_coding_twins`](super::fuzz_marshal_coding_twins): the same
+/// run, with a ring operation in every block, and with a second coding engine
+/// in place of the double voter: both instances of the Byzantine identity
+/// build and propose their own blocks, each to its half of the split. Every
+/// Byzantine block carries a valid or a forged operation, one half each, put
+/// in after its header fault; a run in which one is not valid checks safety
+/// only. Instantiate with the `P` of the basic target.
+pub fn fuzz_marshal_coding_twins_ring<P>(input: RingTwinsInput)
+where
+    P: Simplex,
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+{
+    let _ = run_coding_twins_ring::<P>(input);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_codec::{Copying, DecodeExt};
+    use commonware_consensus_fuzz_core::{
+        SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
+        byzantine::{TwinNotarize, TwinRecord},
+    };
+
+    fn decode(bytes: &[u8]) -> RingDisrupterInput {
+        RingDisrupterInput::arbitrary(&mut Unstructured::new(bytes)).expect("every input decodes")
+    }
+
+    #[test]
+    fn empty_input_is_a_live_late_delivery_run() {
+        let input = decode(&[]);
+        let (_, fault) = dissemination_input(input.base.clone());
+        assert_eq!(fault, MarshalBroadcastFault::LateEvict);
+        assert!(input.base.degraded_network);
+        reach::reset();
+        byzantine::reset();
+        let (_, _, honest) = run_standard_block_dissemination_ring::<
+            SimplexCertificateMockByzantineFirstLeader,
+        >(input);
+        assert!(
+            reach::count(WORKLOAD_APPLIED) > 0,
+            "{:?}",
+            reach::snapshot()
+        );
+        assert_eq!(byzantine::count(RING_FORGED_INVALID), 0);
+        assert_eq!(honest.len(), 3);
+    }
+
+    #[test]
+    fn plan_is_valid_in_late_delivery_runs() {
+        for seed in 0u8..64 {
+            let (size, mut stream) = RingStream::open(vec![seed; 9]);
+            let first = Ring::first(size);
+            let plan = dissemination_plan(&mut stream, &first, true);
+            assert!(
+                plan.iter()
+                    .all(|(op, _, valid)| *valid && *op == ByzantineOp::Valid)
+            );
+            let words: BTreeSet<u64> = plan.iter().map(|(_, word, _)| *word).collect();
+            assert_eq!(
+                words.len(),
+                MAX_DISSEMINATED,
+                "every block has a mark of its own"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_forges_about_half_of_the_blocks() {
+        let mut forged = 0;
+        let mut total = 0;
+        for seed in 0u16..200 {
+            let (size, mut stream) = RingStream::open(seed.to_be_bytes().to_vec());
+            let first = Ring::first(size);
+            for (op, word, valid) in dissemination_plan(&mut stream, &first, false) {
+                total += 1;
+                let operation = decode_word(word, size).expect("a planned word decodes");
+                assert_eq!(first.matches(&operation), valid);
+                assert_eq!(op == ByzantineOp::Valid, valid);
+                forged += usize::from(!valid);
+            }
+        }
+        assert!(
+            (total * 2 / 5..=total * 3 / 5).contains(&forged),
+            "{forged}/{total}"
+        );
+    }
+
+    #[test]
+    fn disrupter_rings_apply_operations() {
+        for marshal in [MarshalChoice::Deferred, MarshalChoice::Inline] {
+            reach::reset();
+            let input = decode(&[]);
+            match marshal {
+                MarshalChoice::Deferred => run_standard_disrupter_ring::<
+                    SimplexCertificateMock,
+                    DeferredMarshal,
+                >(marshal, input),
+                MarshalChoice::Inline => run_standard_disrupter_ring::<
+                    SimplexCertificateMock,
+                    InlineMarshal,
+                >(marshal, input),
+            };
+            assert!(reach::count(WORKLOAD_APPLIED) > 0, "{marshal}");
+        }
+    }
+
+    fn diag_inputs() -> impl Iterator<Item = Vec<u8>> {
+        let count: u64 = std::env::var("RING_DIAG_INPUTS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(64);
+        (0..count).map(|seed| {
+            let len = 8 + (seed % 120) as usize;
+            (0..len)
+                .map(|i| commonware_utils::rng::mix64(seed * 1_000 + i as u64) as u8)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn twins_rings_apply_operations() {
+        let bytes = [0u8; 64];
+        reach::reset();
+        byzantine::reset();
+        run_standard_twins_ring(decode_twins(&bytes));
+        assert!(reach::count(WORKLOAD_APPLIED) > 0, "standard");
+        reach::reset();
+        run_coding_twins_ring::<SimplexCertificateMock>(decode_twins(&bytes));
+        assert!(reach::count(WORKLOAD_APPLIED) > 0, "coding");
+    }
+
+    #[test]
+    fn a_recipe_without_a_parent_is_valid_or_a_wrong_read_set() {
+        let genesis = Ring::first(6);
+        let mut seen = BTreeSet::new();
+        for seed in 0u8..64 {
+            let (_, stream) = RingStream::open(vec![seed; 8]);
+            let run = Arc::new(RingRun::new(genesis, Vec::new(), None, Some(stream)));
+            let node = run.byzantine_node::<Ctx<SimplexCertificateMock>>(
+                0,
+                SplitOrigin::Primary,
+                Sha256Digest::from([0; 32]),
+                BlockContextRegistry::default(),
+            );
+            let recipe =
+                node.recipe::<super::super::twins::B<SimplexCertificateMock>>(None, &genesis);
+            assert!(
+                matches!(recipe, ByzantineOp::Valid | ByzantineOp::WrongReadSet),
+                "{recipe:?}"
+            );
+            seen.insert(recipe.kind().to_string());
+        }
+        assert_eq!(seen.len(), 2, "{seen:?}");
+    }
+
+    /// `count` fixed pseudo-random inputs, the first ones of [`diag_inputs`].
+    fn fixed_inputs(count: u64) -> impl Iterator<Item = Vec<u8>> {
+        (0..count).map(|seed| {
+            let len = 8 + (seed % 120) as usize;
+            (0..len)
+                .map(|i| commonware_utils::rng::mix64(seed * 1_000 + i as u64) as u8)
+                .collect()
+        })
+    }
+
+    fn decode_twins(bytes: &[u8]) -> RingTwinsInput {
+        RingTwinsInput::arbitrary(&mut Unstructured::new(bytes)).expect("every input decodes")
+    }
+
+    /// Runs `run` twice from fresh counters and requires the same auditor
+    /// state, the same simulated end time and the same counters; returns the
+    /// operations the run applied.
+    fn assert_replays(label: &str, run: impl Fn() -> (String, Duration)) -> u64 {
+        reach::reset();
+        byzantine::reset();
+        let first = run();
+        let counts = (reach::snapshot(), byzantine::snapshot());
+        reach::reset();
+        byzantine::reset();
+        let second = run();
+        assert_eq!(first, second, "{label}: auditor state and end time");
+        assert_eq!(
+            counts,
+            (reach::snapshot(), byzantine::snapshot()),
+            "{label}: counters"
+        );
+        counts.0.get(WORKLOAD_APPLIED).copied().unwrap_or(0)
+    }
+
+    /// Replays the first inputs of one target; at least one run applies
+    /// operations, so the comparison is not between two empty runs.
+    fn assert_target_replays(label: &str, run: impl Fn(&[u8]) -> (String, Duration)) {
+        let applied: u64 = fixed_inputs(3)
+            .map(|bytes| assert_replays(label, || run(&bytes)))
+            .sum();
+        assert!(applied > 0, "{label}: no operation applied");
+    }
+
+    #[test]
+    fn block_dissemination_ring_replays_the_same_run() {
+        assert_target_replays("block dissemination", |bytes| {
+            let (state, end, _) = run_standard_block_dissemination_ring::<
+                SimplexCertificateMockByzantineFirstLeader,
+            >(decode(bytes));
+            (state, end)
+        });
+    }
+
+    #[test]
+    fn deferred_disrupter_ring_replays_the_same_run() {
+        assert_target_replays("deferred disrupter", |bytes| {
+            let (state, end, _) = run_standard_disrupter_ring::<
+                SimplexCertificateMock,
+                DeferredMarshal,
+            >(MarshalChoice::Deferred, decode(bytes));
+            (state, end)
+        });
+    }
+
+    #[test]
+    fn inline_disrupter_ring_replays_the_same_run() {
+        assert_target_replays("inline disrupter", |bytes| {
+            let (state, end, _) = run_standard_disrupter_ring::<
+                SimplexCertificateMock,
+                InlineMarshal,
+            >(MarshalChoice::Inline, decode(bytes));
+            (state, end)
+        });
+    }
+
+    /// The standard Twins workload target with the marshal mode `mode` set
+    /// on the decoded input, so both standard modes are replayed.
+    fn standard_twins_in(mode: MarshalMode, bytes: &[u8]) -> (String, Duration) {
+        let mut input = decode_twins(bytes);
+        input.base.marshal = mode;
+        let (_, state, end) = run_standard_twins_ring(input);
+        (state, end)
+    }
+
+    #[test]
+    fn deferred_standard_twins_ring_replays_the_same_run() {
+        assert_target_replays("standard twins, deferred", |bytes| {
+            standard_twins_in(MarshalMode::StandardDeferred, bytes)
+        });
+    }
+
+    #[test]
+    fn inline_standard_twins_ring_replays_the_same_run() {
+        assert_target_replays("standard twins, inline", |bytes| {
+            standard_twins_in(MarshalMode::StandardInline, bytes)
+        });
+    }
+
+    #[test]
+    fn coding_twins_ring_replays_the_same_run() {
+        assert_target_replays("coding twins", |bytes| {
+            run_coding_twins_ring::<SimplexCertificateMock>(decode_twins(bytes))
+        });
+    }
+
+    /// The rounds of one Twins run's record in which both halves of the twin
+    /// pair built a block of their own and proposed it to the honest nodes of
+    /// their half. `block_digest` turns a proposal's payload into the digest
+    /// of its block. With `strict`, every proposal of a built block must come
+    /// from the half that built it and reach exactly the honest nodes of that
+    /// half; the basic target's second instance breaks the first part on
+    /// purpose, as it sends the first half's block under its own header.
+    fn twin_rounds(
+        record: &TwinRecord,
+        block_digest: impl Fn(&[u8]) -> Option<Vec<u8>>,
+        strict: bool,
+    ) -> usize {
+        let mut proposed: Vec<(&TwinBuilt, Vec<usize>)> = Vec::new();
+        for built in &record.built {
+            let proposals: Vec<&TwinNotarize> = record
+                .notarizes
+                .iter()
+                .filter(|notarize| {
+                    notarize.twin == built.twin
+                        && notarize.round == built.round
+                        && block_digest(&notarize.payload).as_ref() == Some(&built.digest)
+                })
+                .collect();
+            for proposal in proposals.iter().filter(|_| strict) {
+                assert_eq!(
+                    proposal.origin, built.origin,
+                    "a block is proposed only by the half that built it"
+                );
+                assert_eq!(
+                    proposal.recipients, proposal.half,
+                    "a proposal reaches exactly the honest nodes of its half"
+                );
+            }
+            if let Some(proposal) = proposals
+                .iter()
+                .find(|proposal| proposal.origin == built.origin && !proposal.recipients.is_empty())
+            {
+                proposed.push((built, proposal.recipients.clone()));
+            }
+        }
+        let mut rounds = BTreeSet::new();
+        for (first, first_recipients) in &proposed {
+            for (second, second_recipients) in &proposed {
+                if first.origin == SplitOrigin::Primary
+                    && second.origin == SplitOrigin::Secondary
+                    && first.twin == second.twin
+                    && first.round == second.round
+                    && first.digest != second.digest
+                    && first_recipients
+                        .iter()
+                        .all(|node| !second_recipients.contains(node))
+                {
+                    rounds.insert((first.twin, first.round));
+                }
+            }
+        }
+        rounds.len()
+    }
+
+    /// The twin record of one run of `run`.
+    fn recorded(run: impl FnOnce()) -> TwinRecord {
+        byzantine::start_twin_record();
+        run();
+        byzantine::stop_twin_record()
+    }
+
+    #[test]
+    fn both_twin_halves_propose_their_own_blocks_to_their_halves() {
+        let standard = |payload: &[u8]| Some(payload.to_vec());
+        let coding = |payload: &[u8]| {
+            <CommitmentOf<SimplexCertificateMock> as DecodeExt<()>>::decode(Copying(payload))
+                .ok()
+                .map(|commitment| commitment.block_digest().to_vec())
+        };
+        let (mut standard_rounds, mut coding_rounds) = (0, 0);
+        for bytes in fixed_inputs(16) {
+            let record = recorded(|| {
+                run_standard_twins_ring(decode_twins(&bytes));
+            });
+            standard_rounds += twin_rounds(&record, standard, true);
+            let record = recorded(|| {
+                run_coding_twins_ring::<SimplexCertificateMock>(decode_twins(&bytes));
+            });
+            coding_rounds += twin_rounds(&record, coding, true);
+        }
+        assert!(
+            standard_rounds > 0,
+            "standard twins: no round of two halves"
+        );
+        assert!(coding_rounds > 0, "coding twins: no round of two halves");
+    }
+
+    #[test]
+    fn the_basic_second_instance_builds_no_block() {
+        // The same workload with the basic target's own second instance: only
+        // the first half builds, so no round of two halves can be found.
+        for bytes in fixed_inputs(4) {
+            let input = decode_twins(&bytes);
+            let workload = twins_workload(input.bytes, input.base.marshal.standard());
+            let record = recorded(|| {
+                run_standard_twins_workload::<RingApp<StandardApp<SimplexCertificateMock>>, _>(
+                    input.base,
+                    None,
+                    workload,
+                    SecondInstance::Disrupter,
+                );
+            });
+            assert!(
+                record
+                    .built
+                    .iter()
+                    .all(|built| built.origin == SplitOrigin::Primary),
+                "{:?}",
+                record.built
+            );
+            assert_eq!(
+                twin_rounds(&record, |payload| Some(payload.to_vec()), false),
+                0
+            );
+        }
+    }
+
+    /// Diagnostic: replays `RING_DIAG_INPUTS` pseudo-random inputs of the two
+    /// Twins workload targets and prints what they reached.
+    #[test]
+    #[ignore]
+    fn diag_twins_sweep() {
+        for coding in [false, true] {
+            let (mut runs, mut split, mut forged, mut refused, mut floor, mut safety) =
+                (0, 0, 0, 0, 0, 0);
+            let (mut split_runs, mut double_rounds) = (0, 0);
+            let mut kinds = BTreeMap::new();
+            for bytes in diag_inputs() {
+                let Ok(input) = RingTwinsInput::arbitrary(&mut Unstructured::new(&bytes)) else {
+                    continue;
+                };
+                reach::reset();
+                byzantine::reset();
+                let (size, stream) = RingStream::open(input.bytes.clone());
+                let marshal = if coding {
+                    None
+                } else {
+                    input.base.marshal.standard()
+                };
+                let run = Arc::new(RingRun::new(
+                    Ring::first(size),
+                    input.bytes.clone(),
+                    marshal,
+                    Some(stream),
+                ));
+                let workload = RingTwinsWorkload { run: run.clone() };
+                if coding {
+                    let mut base = input.base;
+                    base.marshal = MarshalMode::Coding;
+                    run_coding_twins_workload::<SimplexCertificateMock, _>(
+                        base,
+                        None,
+                        workload,
+                        SecondInstance::Engine,
+                    );
+                } else {
+                    run_standard_twins_workload::<RingApp<StandardApp<SimplexCertificateMock>>, _>(
+                        input.base,
+                        None,
+                        workload,
+                        SecondInstance::Engine,
+                    );
+                }
+                runs += 1;
+                split += byzantine::count(RING_SPLIT_VALIDITY);
+                split_runs += usize::from(byzantine::count(RING_SPLIT_VALIDITY) > 0);
+                let mut rounds = BTreeMap::new();
+                for entry in run.built.lock().iter() {
+                    *rounds.entry(entry.round).or_insert(0) += 1;
+                }
+                double_rounds += rounds.values().filter(|count| **count >= 2).count();
+                forged += byzantine::count(RING_FORGED_INVALID);
+                refused +=
+                    reach::count(WORKLOAD_REFUSED) + reach::count(WORKLOAD_REFUSED_AT_CERTIFY);
+                floor += reach::count(WORKLOAD_FLOOR_APPLIED);
+                safety += usize::from(run.safety_only.load(Ordering::Relaxed));
+                for entry in run.built.lock().iter() {
+                    *kinds
+                        .entry(format!("{}/{}", entry.kind, entry.valid))
+                        .or_insert(0) += 1;
+                }
+            }
+            println!(
+                "coding={coding}: runs={runs} split_rounds={split} split_runs={split_runs} \
+                 rounds_with_two_byzantine_blocks={double_rounds} forged_invalid={forged} \
+                 refused={refused} floor_applied={floor} safety_only_runs={safety} kinds={kinds:?}"
+            );
+        }
+    }
+
+    /// Diagnostic: replays `RING_DIAG_INPUTS` pseudo-random inputs of the two
+    /// disrupter workload targets and prints how many operations they applied.
+    #[test]
+    #[ignore]
+    fn diag_disrupter_sweep() {
+        for marshal in [MarshalChoice::Deferred, MarshalChoice::Inline] {
+            let mut applied = 0;
+            let mut refused = 0;
+            let mut runs = 0;
+            for bytes in diag_inputs() {
+                reach::reset();
+                let input = decode(&bytes);
+                match marshal {
+                    MarshalChoice::Deferred => run_standard_disrupter_ring::<
+                        SimplexCertificateMock,
+                        DeferredMarshal,
+                    >(marshal, input),
+                    MarshalChoice::Inline => run_standard_disrupter_ring::<
+                        SimplexCertificateMock,
+                        InlineMarshal,
+                    >(marshal, input),
+                };
+                runs += 1;
+                applied += reach::count(WORKLOAD_APPLIED);
+                refused +=
+                    reach::count(WORKLOAD_REFUSED) + reach::count(WORKLOAD_REFUSED_AT_CERTIFY);
+            }
+            println!("{marshal}: runs={runs} applied={applied} refused={refused}");
+        }
+    }
+
+    /// Diagnostic: replays `RING_DIAG_INPUTS` pseudo-random inputs of the
+    /// block-dissemination workload target and prints what they reached.
+    #[test]
+    #[ignore]
+    fn diag_dissemination_sweep() {
+        let mut faults = BTreeMap::new();
+        let mut split = 0;
+        let mut refused = 0;
+        for bytes in diag_inputs() {
+            let input = decode(&bytes);
+            let (_, fault) = dissemination_input(input.base.clone());
+            *faults.entry(format!("{fault:?}")).or_insert(0) += 1;
+            reach::reset();
+            byzantine::reset();
+            run_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
+                input,
+            );
+            split += usize::from(byzantine::count(RING_SPLIT_VALIDITY) > 0);
+            refused += usize::from(reach::count(WORKLOAD_REFUSED_AT_CERTIFY) > 0);
+        }
+        println!("faults={faults:?} split={split} refused_at_certify={refused}");
+    }
+}

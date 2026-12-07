@@ -170,6 +170,34 @@ pub(crate) struct Live<P: Simplex> {
 /// An attack's round, parent (its view and digest) and height.
 type Target = (Round, (View, Sha256Digest), Height);
 
+/// What a workload puts into the blocks a dissemination builds. Blocks are
+/// indexed in the order of [disseminate] and [late_evict]: the first (or only)
+/// block is 0, the second conflicting block is 1, and the other blocks of a
+/// late eviction follow from 1.
+pub(crate) trait Stamps: Send + Sync {
+    /// The timestamp of the block of `index`.
+    fn timestamp(&self, index: usize) -> u64;
+
+    /// Hears the digest of the block of `index` once it is built.
+    fn built(&self, index: usize, digest: Sha256Digest);
+}
+
+/// The stamps of a dissemination; without them each block keeps the timestamp
+/// it has in the basic targets.
+pub(crate) type BlockStamps = Arc<dyn Stamps>;
+
+/// The timestamp of the block of `index`: from `stamps`, else `fallback`.
+fn stamp(stamps: Option<&BlockStamps>, index: usize, fallback: u64) -> u64 {
+    stamps.map_or(fallback, |stamps| stamps.timestamp(index))
+}
+
+/// Tells `stamps` that the block of `index` was built.
+fn built<P: Simplex>(stamps: Option<&BlockStamps>, index: usize, block: &B<P>) {
+    if let Some(stamps) = stamps {
+        stamps.built(index, block.digest());
+    }
+}
+
 impl<P: Simplex> Live<P> {
     /// The target of the attack; `None` when there is none.
     async fn target(
@@ -236,6 +264,7 @@ pub(crate) async fn start<P: Simplex>(
     fault: MarshalBroadcastFault,
     height_offset: HeightOffset,
     pressure: PressureSlot<P>,
+    stamps: Option<BlockStamps>,
 ) {
     let broadcast = oracle
         .control(byzantine.clone())
@@ -260,6 +289,7 @@ pub(crate) async fn start<P: Simplex>(
         height_offset,
         false,
         pressure,
+        stamps,
     ));
 }
 
@@ -271,7 +301,8 @@ pub(crate) async fn start<P: Simplex>(
 /// running, sending nothing more, for the rest of the run. Under
 /// [MarshalBroadcastFault::LateEvict] a genesis attack publishes its plan to the
 /// [Pressure](super::cache_pressure::Pressure) `pressure` holds when it wakes (none
-/// when the slot is empty) and the engine runs for the rest of the run.
+/// when the slot is empty) and the engine runs for the rest of the run. With
+/// `stamps`, each block takes its timestamp from them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with<P: Simplex>(
     context: deterministic::Context,
@@ -290,6 +321,7 @@ pub(crate) fn start_with<P: Simplex>(
     height_offset: HeightOffset,
     linger: bool,
     pressure: PressureSlot<P>,
+    stamps: Option<BlockStamps>,
 ) -> Handle<()> {
     let mut vote_sender = Counting::new(vote_sender, ANNOUNCE_ACTOR);
     let (engine, mailbox) = commonware_broadcast::buffered::Engine::new(
@@ -339,6 +371,7 @@ pub(crate) fn start_with<P: Simplex>(
                             &mailbox,
                             target,
                             &pressure,
+                            stamps.as_ref(),
                         )
                         .await;
                         // The engine runs while its mailbox lives.
@@ -362,6 +395,7 @@ pub(crate) fn start_with<P: Simplex>(
                     target,
                     fault,
                     height_offset,
+                    stamps.as_ref(),
                 );
             }
             if linger {
@@ -386,20 +420,30 @@ async fn late_evict<P: Simplex>(
     mailbox: &Mailbox<PublicKeyOf<P>, B<P>>,
     (round, (parent_view, parent), height): Target,
     pressure: &PressureSlot<P>,
+    stamps: Option<&BlockStamps>,
 ) {
     let Some((victim, early)) = honest.split_last() else {
         return;
     };
-    let build = |timestamp: u64| -> B<P> {
+    let build = |index: usize, fallback: u64| -> B<P> {
         let block_context = Ctx::<P> {
             round,
             leader: byzantine.clone(),
             parent: (parent_view, parent),
         };
-        B::<P>::new::<Sha256>(block_context, parent, height, timestamp)
+        let block = B::<P>::new::<Sha256>(
+            block_context,
+            parent,
+            height,
+            stamp(stamps, index, fallback),
+        );
+        built::<P>(stamps, index, &block);
+        block
     };
-    let block = build(0);
-    let others: Vec<B<P>> = (0..DEQUE_SIZE as u64).map(|i| build(5_000 + i)).collect();
+    let block = build(0, 0);
+    let others: Vec<B<P>> = (0..DEQUE_SIZE as u64)
+        .map(|i| build(1 + i as usize, 5_000 + i))
+        .collect();
     let victim_pressure = pressure.lock().clone();
     if let Some(victim_pressure) = victim_pressure {
         victim_pressure.publish(Plan {
@@ -435,6 +479,7 @@ fn disseminate<P: Simplex>(
     (round, (parent_view, parent), height): Target,
     fault: MarshalBroadcastFault,
     height_offset: HeightOffset,
+    stamps: Option<&BlockStamps>,
 ) {
     let height = height_offset.apply(height);
     let forged = || {
@@ -442,13 +487,20 @@ fn disseminate<P: Simplex>(
             byzantine::record(FORGED_HEIGHT_ACTOR);
         }
     };
-    let build = move |timestamp: u64| -> B<P> {
+    let build = move |index: usize, fallback: u64| -> B<P> {
         let block_context = Ctx::<P> {
             round,
             leader: byzantine.clone(),
             parent: (parent_view, parent),
         };
-        B::<P>::new::<Sha256>(block_context, parent, height, timestamp)
+        let block = B::<P>::new::<Sha256>(
+            block_context,
+            parent,
+            height,
+            stamp(stamps, index, fallback),
+        );
+        built::<P>(stamps, index, &block);
+        block
     };
     let announce = |sender: &mut Counting<Sender<PublicKeyOf<P>, deterministic::Context>>,
                     block: &B<P>,
@@ -463,12 +515,12 @@ fn disseminate<P: Simplex>(
     match fault {
         MarshalBroadcastFault::Omit => {
             // Announce the block to every honest replica but never gossip it.
-            let block = build(0);
+            let block = build(0, 0);
             announce(vote_sender, &block, Recipients::Some(honest.to_vec()));
         }
         MarshalBroadcastFault::Partition => {
             // Deliver to every honest replica but the last; it backfills.
-            let block = build(0);
+            let block = build(0, 0);
             let served = if honest.len() > 1 {
                 honest[..honest.len() - 1].to_vec()
             } else {
@@ -482,8 +534,8 @@ fn disseminate<P: Simplex>(
             // Two conflicting blocks (distinct timestamps -> distinct
             // digests) to disjoint honest sets, each with its own proposal.
             let (first, rest) = honest.split_at(1.min(honest.len()));
-            let block_a = build(0);
-            let block_b = build(1);
+            let block_a = build(0, 0);
+            let block_b = build(1, 1);
             if !first.is_empty() {
                 mailbox.broadcast(Recipients::Some(first.to_vec()), ready(block_a.clone()));
                 forged();

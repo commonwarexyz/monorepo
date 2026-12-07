@@ -19,18 +19,28 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, oneshot},
     sync::Mutex,
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 type Ctx<P, D> = SimplexContext<
     D,
     <<P as Simplex>::Scheme as commonware_cryptography::certificate::Verifier>::PublicKey,
 >;
 
+/// Hears each completed verify of an honest node: the node, the round and the
+/// payload it verified.
+pub(crate) type VerifiedHook<D> = Arc<dyn Fn(usize, Round, D) + Send + Sync>;
+
+/// The digests of the blocks a run built that a workload makes every honest
+/// application refuse, whatever their header.
+pub(crate) type RefusedBlocks = Arc<Mutex<HashSet<Sha256Digest>>>;
+
 /// Passively observes the real marshal automaton calls made by Simplex.
 ///
 /// Completed certification verdicts are compared with other correct replicas
 /// and checked against any verification context that differs from the block's
-/// embedded context.
+/// embedded context. With `verified`, each completed verify is reported to it.
+/// A refused certification of a block in `refused_blocks` is the right verdict
+/// under any header, so the header-mismatch check skips it.
 pub(crate) struct ObservedMarshal<P: Simplex, M, D: ConsensusParentDigest = Sha256Digest> {
     pub(crate) validator: usize,
     pub(crate) probe_input: Arc<str>,
@@ -38,6 +48,8 @@ pub(crate) struct ObservedMarshal<P: Simplex, M, D: ConsensusParentDigest = Sha2
     pub(crate) inner: M,
     pub(crate) certification_agreement: CertificationAgreementInvariant<D>,
     pub(crate) header_mismatch: HeaderMismatchInvariant<P, FaultyConfig, D>,
+    pub(crate) verified: Option<VerifiedHook<D>>,
+    pub(crate) refused_blocks: Option<RefusedBlocks>,
 }
 
 impl<P: Simplex, M: Clone, D: ConsensusParentDigest> Clone for ObservedMarshal<P, M, D> {
@@ -49,6 +61,8 @@ impl<P: Simplex, M: Clone, D: ConsensusParentDigest> Clone for ObservedMarshal<P
             inner: self.inner.clone(),
             certification_agreement: self.certification_agreement.clone(),
             header_mismatch: self.header_mismatch.clone(),
+            verified: self.verified.clone(),
+            refused_blocks: self.refused_blocks.clone(),
         }
     }
 }
@@ -102,6 +116,7 @@ where
         let probe_context = self.context.lock().child("verify_probe");
         let validator = self.validator;
         let probe_input = self.probe_input.clone();
+        let verified = self.verified.clone();
         probe_context.spawn(move |_| async move {
             let (value, sent) = select! {
                 result = &mut inner_rx => (result.ok(), true),
@@ -111,6 +126,9 @@ where
             let Some(value) = value else {
                 return;
             };
+            if let Some(verified) = &verified {
+                verified(validator, context.round, digest);
+            }
             // A verified proposal is voted for.
             if sent && value && digest != context.parent.1 {
                 let (parent_view, parent) = context.parent;
@@ -217,6 +235,7 @@ where
         let certification_agreement = self.certification_agreement.clone();
         let context = self.context.lock().child("certify");
         let validator = self.validator;
+        let refused_blocks = self.refused_blocks.clone();
         context.spawn(move |_| async move {
             let value = select! {
                 result = &mut result => result.ok(),
@@ -226,7 +245,13 @@ where
                 return;
             };
             certification_agreement.check_certify_agreement(validator, round, digest, value);
-            header_mismatch.check_certification(round, digest, value);
+            let refused = !value
+                && refused_blocks
+                    .as_ref()
+                    .is_some_and(|blocks| blocks.lock().contains(&digest.block_digest()));
+            if !refused {
+                header_mismatch.check_certification(round, digest, value);
+            }
             tx.send_lossy(value);
         });
         rx

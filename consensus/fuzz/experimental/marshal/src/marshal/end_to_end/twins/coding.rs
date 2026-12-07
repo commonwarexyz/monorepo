@@ -15,13 +15,15 @@ use super::{
             CodingB, CodingCtx, CodingValidator, CommitmentOf, DigestLookups, FaultyProposer,
             ProposalFault, coding_genesis, coding_marshaled, sample_shards_mailbox_size,
             setup_validator_coding, start_engine_coding_with_networks,
+            start_engine_coding_with_partition,
         },
         input::{MarshalMode, MarshalTwinsInput},
         invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
+        ring::{CodingTwinsWorkload, NoWorkload},
         trusted::CodingReads,
     },
     DEEP_PENDING_ACKS, MAX_CASES, MarshalTwinsInputDebug, ObservedMarshal, PublicKeyOf, SchemeOf,
-    VERIFY_PROBE, record_case_outcome,
+    SecondInstance, VERIFY_PROBE, record_case_outcome,
     stack::{
         DEFAULT_MAX_PENDING_ACKS, register_engine_networks, setup_network, setup_network_links,
         wait_for_liveness,
@@ -45,7 +47,7 @@ use commonware_consensus_fuzz_core::{
 use commonware_cryptography::{Committable as _, Digestible as _, certificate::ConstantProvider};
 use commonware_p2p::{
     Receiver, Sender,
-    simulated::{Link, Oracle},
+    simulated::{Link, Oracle, SplitOrigin},
 };
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZUsize, SystemTimeExt as _};
@@ -69,7 +71,7 @@ struct CodingStackSelection {
     proposal_fault: Option<ProposalFault>,
 }
 
-struct CodingTwinsBackend<P: Simplex> {
+struct CodingTwinsBackend<P: Simplex, W = NoWorkload> {
     input: MarshalTwinsInput,
     app_config: FaultyConfig,
     selection: CodingStackSelection,
@@ -79,6 +81,10 @@ struct CodingTwinsBackend<P: Simplex> {
     /// Views the secondary's sampled faulty views move by: past a trusted
     /// continuation's release, 0 without one.
     view_offset: u64,
+    /// The workload the run takes; [NoWorkload] leaves the run as it is.
+    workload: W,
+    /// The second instance of the Byzantine identity.
+    second: SecondInstance,
     _marker: PhantomData<fn() -> P>,
 }
 
@@ -96,13 +102,15 @@ struct CodingTwinsState<P: Simplex> {
     actors: Vec<(Role, Handle<()>)>,
 }
 
-impl<P: Simplex> CodingTwinsBackend<P> {
+impl<P: Simplex, W> CodingTwinsBackend<P, W> {
     fn new(
         input: MarshalTwinsInput,
         selection: CodingStackSelection,
         probe_input: Arc<str>,
         stack_label: Arc<str>,
         entropy: Vec<u8>,
+        workload: W,
+        second: SecondInstance,
     ) -> Self {
         let mut rng = FuzzRng::new(entropy);
         // The sampled table is drawn either way, so the shard mailbox keeps its sample.
@@ -122,6 +130,8 @@ impl<P: Simplex> CodingTwinsBackend<P> {
             probe_input,
             stack_label,
             view_offset: 0,
+            workload,
+            second,
             _marker: PhantomData,
         }
     }
@@ -137,10 +147,11 @@ impl<P: Simplex> CodingTwinsBackend<P> {
     }
 }
 
-impl<P> TwinsBackend<P> for CodingTwinsBackend<P>
+impl<P, W> TwinsBackend<P> for CodingTwinsBackend<P, W>
 where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+    W: CodingTwinsWorkload<P> + Send + Sync + 'static,
 {
     type State = CodingTwinsState<P>;
     type Case = ();
@@ -159,7 +170,8 @@ where
         let mut validators = Vec::with_capacity(participants.len());
         let mut registrations = HashMap::with_capacity(participants.len());
         for (idx, validator) in participants.iter().enumerate() {
-            let setup = setup_validator_coding::<P>(
+            let workload = &self.workload;
+            let setup = setup_validator_coding::<P, _>(
                 context
                     .child("validator")
                     .with_attribute("index", idx)
@@ -175,6 +187,7 @@ where
                 self.stack_label.clone(),
                 self.shards_mailbox_size,
                 None,
+                |reporter| workload.reporter(idx, reporter),
             )
             .await;
             let networks = register_engine_networks::<P>(&oracle, validator.clone()).await;
@@ -283,6 +296,13 @@ where
             self.input.term_length,
             state.block_contexts.clone(),
         );
+        let application = self.workload.primary(
+            idx,
+            SplitOrigin::Primary,
+            state.genesis_digest,
+            &state.block_contexts,
+            application,
+        );
         let marshaled = coding_marshaled::<P, _>(
             &context,
             ConstantProvider::new(scheme.clone()),
@@ -319,12 +339,12 @@ where
         &mut self,
         context: deterministic::Context,
         state: &mut Self::State,
-        _oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
         _participants: &Arc<[PublicKeyOf<P>]>,
         scheme: SchemeOf<P>,
-        _validator: PublicKeyOf<P>,
-        _idx: usize,
-        _topology: &TwinsTopology<P, Self::Case>,
+        validator: PublicKeyOf<P>,
+        idx: usize,
+        topology: &TwinsTopology<P, Self::Case>,
         vote: (
             impl Sender<PublicKey = PublicKeyOf<P>>,
             impl Receiver<PublicKey = PublicKeyOf<P>>,
@@ -338,6 +358,52 @@ where
             impl Receiver<PublicKey = PublicKeyOf<P>>,
         ),
     ) {
+        if self.second == SecondInstance::Engine {
+            // A second coding engine over the identity's marshal and shard
+            // engine, with the first instance's application and faults.
+            let node = &state.validators[idx];
+            let application = FaultyProposer::<P, _>::new(
+                PrimaryApp::<P>::new(NodeRole::Compromised, self.input.handoff, None)
+                    .with_block_contexts(state.block_contexts.clone()),
+                self.selection.proposal_fault,
+                self.input.fault_scope,
+                self.input.term_length,
+                state.block_contexts.clone(),
+            );
+            let application = self.workload.primary(
+                idx,
+                SplitOrigin::Secondary,
+                state.genesis_digest,
+                &state.block_contexts,
+                application,
+            );
+            let marshaled = coding_marshaled::<P, _>(
+                &context,
+                ConstantProvider::new(scheme.clone()),
+                application,
+                node.mailbox.clone(),
+                node.shards.clone(),
+            );
+            let engine = start_engine_coding_with_partition::<P, _, _, _, _>(
+                context,
+                oracle.control(validator.clone()),
+                format!("engine-{validator}-secondary"),
+                scheme,
+                topology.elector.clone(),
+                marshaled.clone(),
+                marshaled.clone(),
+                marshaled,
+                state.genesis_commitment,
+                self.input.forwarding,
+                vote,
+                certificate,
+                resolver,
+            );
+            if !state.taps.is_empty() {
+                state.actors.push((Role::Secondary, engine));
+            }
+            return;
+        }
         // The core marks the vote receiver it hands the secondary.
         let voter = coding_disrupter::start::<P>(
             context,
@@ -386,6 +452,12 @@ where
             .with_block_contexts(state.block_contexts.clone()),
             self.selection.digest_lookups.then(|| node.mailbox.clone()),
         );
+        let application = self.workload.honest(
+            idx,
+            state.genesis_digest,
+            &state.block_contexts,
+            application,
+        );
         let marshaled = coding_marshaled::<P, _>(
             &context,
             ConstantProvider::new(scheme.clone()),
@@ -408,6 +480,8 @@ where
                 state.block_contexts.clone(),
                 self.stack_label.clone(),
             ),
+            verified: self.workload.verified(),
+            refused_blocks: self.workload.refused_blocks(),
         };
         let ((vote_sender, vote_receiver), (certificate_sender, certificate_receiver), resolver) =
             channels;
@@ -453,6 +527,7 @@ where
                 self.input.optimistic_views,
                 self.input.term_length,
             ),
+            self.workload.excused(),
         )
         .await;
     }
@@ -463,6 +538,7 @@ where
         state: &mut Self::State,
         _topology: &TwinsTopology<P, Self::Case>,
     ) {
+        self.workload.check_end();
         // The compromised primary's application accepts everything.
         for (idx, application) in &state.primaries {
             invariants::check_local_blocks(
@@ -579,6 +655,22 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    run_coding_twins_workload::<P, _>(input, hook, NoWorkload, SecondInstance::Disrupter)
+}
+
+/// [run_coding_twins] that runs `workload`; with [NoWorkload] it is
+/// [run_coding_twins].
+pub(crate) fn run_coding_twins_workload<P, W>(
+    input: MarshalTwinsInput,
+    hook: Option<Hook<P>>,
+    workload: W,
+    second: SecondInstance,
+) -> (String, Duration)
+where
+    P: Simplex,
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+    W: CodingTwinsWorkload<P> + Send + Sync + 'static,
+{
     assert_eq!(
         input.marshal,
         MarshalMode::Coding,
@@ -603,8 +695,15 @@ where
 
     executor.start(|mut context| async move {
         let scenario_entropy = entropy.clone();
-        let mut backend =
-            CodingTwinsBackend::<P>::new(input, selection, probe_input, stack_label, entropy);
+        let mut backend = CodingTwinsBackend::<P, W>::new(
+            input,
+            selection,
+            probe_input,
+            stack_label,
+            entropy,
+            workload,
+            second,
+        );
         run_twins_with_backend_and_hook::<P, _>(&mut context, &mut backend, scenario_entropy, hook)
             .await;
         (context.auditor().state(), context.current().epoch())

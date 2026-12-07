@@ -63,6 +63,7 @@ use super::{
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
     invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
     poison_tape,
+    ring::{NoWorkload, StandardWorkload},
     trusted::{self, CodingActor, CodingReads, StandardActor, StandardReads},
     twins::{
         B, Ctx, ObservedMarshal, PublicKeyOf, SchemeOf,
@@ -407,13 +408,23 @@ pub fn fuzz_marshal_standard_inline_disrupter<P: Simplex>(input: MarshalDisrupte
 /// An input whose `strategy` is `AnyScope` (every input too short to reach that
 /// draw) runs `MarshalBroadcastFault::LateEvict` under the always-accepting
 /// application and a zero height offset; every other input runs a sampled mode.
-pub fn fuzz_marshal_standard_block_dissemination<P: Simplex>(mut input: MarshalDisrupterInput) {
+pub fn fuzz_marshal_standard_block_dissemination<P: Simplex>(input: MarshalDisrupterInput) {
+    let (input, fault) = dissemination_input(input);
+    let _ = run_standard_disrupter::<P>(input, None, Some(fault), None);
+}
+
+/// The input and the mode [fuzz_marshal_standard_block_dissemination] runs for
+/// `input`: a `LateEvict` run pins the always-accepting application and a zero
+/// height offset.
+pub(super) fn dissemination_input(
+    mut input: MarshalDisrupterInput,
+) -> (MarshalDisrupterInput, MarshalBroadcastFault) {
     let fault = dissemination_fault(&input);
     if fault == MarshalBroadcastFault::LateEvict {
         input.height_offset = HeightOffset::Zero;
         input.application = ApplicationChoice::AlwaysAccept;
     }
-    let _ = run_standard_disrupter::<P>(input, None, Some(fault), None);
+    (input, fault)
 }
 
 /// The mode [fuzz_marshal_standard_block_dissemination] runs for `input`:
@@ -486,6 +497,35 @@ where
     P: Simplex,
     M: TwinsMarshal<P, SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>>>,
 {
+    run_standard_disrupter_workload::<P, M, _>(
+        marshal,
+        input,
+        poison,
+        broadcast_fault,
+        hook,
+        NoWorkload,
+    )
+}
+
+/// [run_standard_disrupter_with] that runs `workload`: each honest node runs the
+/// application `workload` makes around the basic one, the dissemination actor
+/// takes the workload's stamps, the certify observer reports each verify to
+/// it, a workload that asks for safety only turns the liveness check off, and
+/// the workload's end check runs before the end checks of the basic target.
+/// With [NoWorkload] the run is the run of [run_standard_disrupter_with].
+pub(super) fn run_standard_disrupter_workload<P, M, W>(
+    marshal: MarshalChoice,
+    input: MarshalDisrupterInput,
+    poison: Option<CertificatePoison<PublicKeyOf<P>>>,
+    broadcast_fault: Option<MarshalBroadcastFault>,
+    hook: Option<Hook<P>>,
+    workload: W,
+) -> (String, Duration, HonestApps<P>)
+where
+    P: Simplex,
+    M: TwinsMarshal<P, W::App>,
+    W: StandardWorkload<P> + Send + 'static,
+{
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
@@ -512,6 +552,11 @@ where
         (ApplicationChoice::AlwaysAccept, None) => {
             Liveness::sampled(input.handoff, input.optimistic_views, term_length)
         }
+    };
+    let liveness = if workload.safety_only() {
+        Liveness::SafetyOnly
+    } else {
+        liveness
     };
 
     executor.start(|mut context| async move {
@@ -642,6 +687,7 @@ where
                         fault,
                         input.height_offset,
                         pressure_slot.clone(),
+                        workload.stamps(),
                     )
                     .await;
                 } else {
@@ -717,7 +763,10 @@ where
             }
             honest_apps.push((idx, node.application.clone()));
 
-            let application =
+            let application = workload.application(
+                idx,
+                genesis_commitment,
+                &block_contexts,
                 <SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>> as TwinsBlockBuilder<P>>::create(
                     application_choice,
                     faulty_config,
@@ -725,7 +774,8 @@ where
                     block_contexts.clone(),
                     DeliveryReporter::new(idx, node.application.clone(), None, stack_label.clone()),
                     input.handoff,
-                );
+                ),
+            );
             let builder = <M as TwinsMarshal<P, _>>::create(
                 marshal,
                 &validator_ctx,
@@ -747,6 +797,8 @@ where
                     marshal,
                     stack_label.clone(),
                 ),
+                verified: workload.verified(),
+                refused_blocks: None,
             };
 
             let automaton = tap_automaton(tap, observed, &validator_ctx);
@@ -834,6 +886,7 @@ where
         #[cfg(test)]
         seams::push(seams::Event::CheckAllBlocks);
 
+        workload.check_end();
         // Inline verifies under the consensus context, never the one a delivered
         // block embeds, so only Deferred's deliveries answer for the
         // application's verdict on the embedded context.
@@ -1439,6 +1492,8 @@ where
                         block_contexts.clone(),
                         stack_label.clone(),
                     ),
+                verified: None,
+                refused_blocks: None,
             };
             let (vote_sender, vote_receiver) = vote;
             let (certificate_sender, certificate_receiver) = certificate;

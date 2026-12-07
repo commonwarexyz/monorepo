@@ -5,7 +5,7 @@
 //! Routing is intentionally type-aware: payloads without a decodable protocol
 //! view are rejected because no Twins partition can be selected for them.
 
-use crate::simplex;
+use crate::{byzantine, simplex};
 use commonware_codec::{Decode, DecodeExt, Read};
 use commonware_consensus::{
     Viewable,
@@ -83,6 +83,70 @@ pub(crate) fn vote_forwarder<P: simplex::Simplex, D: Digest>(
             SplitOrigin::Secondary => secondary,
         };
         Some(within_mask(intended, mask))
+    }
+}
+
+/// `forwarder`, the vote forwarder of the twin pair at participant index
+/// `twin`, which also records every notarize vote it forwards in the twin
+/// record of [`byzantine`] while that record runs. The routing does not
+/// change.
+pub(crate) fn recording_vote_forwarder<P: simplex::Simplex, D: Digest>(
+    forwarder: impl Fn(SplitOrigin, &TwinRecipients<P>, &IoBuf) -> ForwardedRecipients<P>
+    + Send
+    + Sync
+    + Clone
+    + 'static,
+    twin: usize,
+    participants: Arc<[<P::Scheme as Verifier>::PublicKey]>,
+    scenario: Scenario,
+    term_length: TermLength,
+) -> impl Fn(SplitOrigin, &TwinRecipients<P>, &IoBuf) -> ForwardedRecipients<P>
++ Send
++ Sync
++ Clone
++ 'static {
+    move |origin, intended, message| {
+        let forwarded = forwarder(origin, intended, message);
+        if byzantine::twin_record_started()
+            && let Some(forwarded) = &forwarded
+            && let Ok(Vote::Notarize(notarize)) = Vote::<P::Scheme, D>::decode(message.clone())
+        {
+            let indices = |keys: &[PublicKey<P>]| {
+                let mut indices: Vec<usize> = keys
+                    .iter()
+                    .filter_map(|key| {
+                        participants
+                            .iter()
+                            .position(|participant| participant == key)
+                    })
+                    .filter(|index| *index != twin)
+                    .collect();
+                indices.sort_unstable();
+                indices.dedup();
+                indices
+            };
+            let recipients = match forwarded {
+                Recipients::All => indices(participants.as_ref()),
+                Recipients::Some(peers) => indices(peers),
+                Recipients::One(peer) => indices(std::slice::from_ref(peer)),
+            };
+            let (primary, secondary) =
+                scenario.partitions(notarize.view(), term_length, participants.as_ref());
+            let half = match origin {
+                SplitOrigin::Primary => indices(&primary),
+                SplitOrigin::Secondary => indices(&secondary),
+            };
+            let round = notarize.proposal.round;
+            byzantine::record_twin_notarize(byzantine::TwinNotarize {
+                twin,
+                origin,
+                round: (round.epoch().get(), round.view().get()),
+                payload: notarize.proposal.payload.encode().to_vec(),
+                recipients,
+                half,
+            });
+        }
+        forwarded
     }
 }
 

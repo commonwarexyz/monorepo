@@ -57,7 +57,15 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::immutable;
 use commonware_utils::{NZDuration, NZU64, NZUsize, channel::oneshot};
-use std::{fmt, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 pub const DEFAULT_MAX_PENDING_ACKS: NonZeroUsize = NZUsize!(64);
 /// Digests each peer's deque of an honest replica's buffered engine holds; a block
@@ -876,7 +884,8 @@ where
 }
 
 /// Waits for every honest node to deliver `required` blocks past the prefix; a
-/// window that closes short is a failure only under `Liveness::Checked`.
+/// window that closes short is a failure only under `Liveness::Checked`, and
+/// not when `excused` is set by then.
 pub(crate) async fn wait_for_liveness<B, D, K>(
     context: &deterministic::Context,
     honest: &[(usize, Application<B>)],
@@ -884,6 +893,7 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
     required: usize,
     stack: Arc<str>,
     liveness: Liveness,
+    excused: Option<Arc<AtomicBool>>,
 ) where
     B: CertifiableBlock<Context = SimplexContext<D, K>>,
     D: Digest,
@@ -891,7 +901,9 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
 {
     select! {
         _ = context.sleep(MARSHAL_TWINS_LIVENESS_WINDOW) => {
-            if liveness == Liveness::SafetyOnly {
+            if liveness == Liveness::SafetyOnly
+                || excused.is_some_and(|excused| excused.load(Ordering::Relaxed))
+            {
                 return;
             }
             let progress = honest
