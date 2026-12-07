@@ -5374,10 +5374,9 @@ fn sim_n7_jumped_peer_statement_notarizes_skipped_views_direct_certify_faulty_si
 /// leads and decides view 19 (17 views above A's cv = 2), and advertises Finalized(y19).
 /// With K = max(16, 19) = 19, view 19's votes do not evict view 3 at A, so D's statement walks
 /// y19 -> c18 -> ... -> c3 -> c2 and A journals Record::Notarized(c2) listing D in its receipt.
-#[test]
-fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
+fn run_sim_n19_jumped_peer_statement_links_17_views_above_cv<F: SimFinalizer>() {
     for seed in 0..3u64 {
-        let mut sim = Sim::<Unsigned>::new(
+        let mut sim = Sim::<F>::new(
             280_000 + seed,
             19,
             0,
@@ -5414,10 +5413,10 @@ fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
             .map(|&i| Participant::from_usize(i))
             .collect();
 
-        let deliver_all = |sim: &mut Sim<Unsigned>,
+        let deliver_all = |sim: &mut Sim<F>,
                            hold_d_inbound: bool,
                            drop_v3_excess_to_a: bool,
-                           d_delayed: &mut Vec<InFlight<Unsigned>>| {
+                           d_delayed: &mut Vec<InFlight<F>>| {
             let mut rounds = 0usize;
             while !sim.pool.is_empty() && rounds < 4000 {
                 rounds += 1;
@@ -5434,7 +5433,7 @@ fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
                         && pkt.to == a_idx
                         && !v3_to_a_senders.contains(&pkt.from)
                     {
-                        let stmt_is_v3 = |s: &Statement<Sha256Digest>| match s {
+                        let stmt_is_v3 = |s: &Statement<Sha256Digest, F::Signature>| match s {
                             Statement::Notarize(c)
                             | Statement::Echo(c)
                             | Statement::Notarized(c)
@@ -5462,7 +5461,10 @@ fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
             }
         };
 
-        let answer_app = |sim: &mut Sim<Unsigned>, nodes: &[usize], max_propose_view: Option<View>| -> bool {
+        let answer_app = |sim: &mut Sim<F>,
+                          nodes: &[usize],
+                          max_propose_view: Option<View>|
+         -> bool {
             let mut did = false;
             for &idx in nodes {
                 if let Some(max_v) = max_propose_view
@@ -5504,7 +5506,7 @@ fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
             did
         };
 
-        let mut d_delayed: Vec<InFlight<Unsigned>> = Vec::new();
+        let mut d_delayed: Vec<InFlight<F>> = Vec::new();
 
         // Phase 1: View 1 (leader A) establishes common finalized block c1 across all 13 honest nodes.
         for _ in 0..50 {
@@ -5608,15 +5610,18 @@ fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
         // arrive at D before views 2..=17, so D decides c18, prunes below 18, and enters cv = 19.
         assert_eq!(sim.nodes[d_idx].state.current_view(), View::new(2));
         for &idx in &fast_honest {
-            let out = sim.nodes[d_idx]
-                .state
-                .vote(Participant::from_usize(idx), Vote::Finalize(c18.clone(), Signature));
+            let sig = F::finalize_sig(&sim.all_schemes[idx], &c18, true);
+            let out = sim.nodes[d_idx].state.vote(
+                Participant::from_usize(idx),
+                Vote::Finalize(c18.clone(), sig),
+            );
             sim.process_outputs(d_idx, out);
         }
         for &fz in &faulty_parts[..2] {
+            let sig = F::finalize_sig(&sim.all_schemes[fz.get() as usize], &c18, true);
             let out = sim.nodes[d_idx]
                 .state
-                .vote(fz, Vote::Finalize(c18.clone(), Signature));
+                .vote(fz, Vote::Finalize(c18.clone(), sig));
             sim.process_outputs(d_idx, out);
         }
         assert_eq!(sim.nodes[d_idx].state.highest_finalized(), &c18);
@@ -5665,9 +5670,10 @@ fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
             }
         }
         // One faulty Finalize(y19) to D only -> D decides y19 (floor = v19, 17 views above A's cv = 2).
+        let f0_sig = F::finalize_sig(&sim.all_schemes[faulty_parts[0].get() as usize], &y19, true);
         let out_d_fin = sim.nodes[d_idx]
             .state
-            .vote(faulty_parts[0], Vote::Finalize(y19.clone(), Signature));
+            .vote(faulty_parts[0], Vote::Finalize(y19.clone(), f0_sig));
         sim.process_outputs(d_idx, out_d_fin);
         deliver_all(&mut sim, false, true, &mut d_delayed);
         assert_eq!(sim.nodes[d_idx].state.highest_finalized(), &y19);
@@ -5705,6 +5711,16 @@ fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
             sim.nodes[a_idx].state.current_view().get()
         );
     }
+}
+
+#[test]
+fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
+    run_sim_n19_jumped_peer_statement_links_17_views_above_cv::<Unsigned>();
+}
+
+#[test]
+fn sim_signed_n19_jumped_peer_statement_links_17_views_above_cv() {
+    run_sim_n19_jumped_peer_statement_links_17_views_above_cv::<SignedEd>();
 }
 
 /// Signed-finalize variant of the jumped-peer schedule with ancestry-gated certify while faulty

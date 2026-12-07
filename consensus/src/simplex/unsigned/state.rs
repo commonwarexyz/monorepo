@@ -8454,8 +8454,9 @@ mod tests {
             );
             assert!(out.is_empty(), "at-floor bad sig must not block: {out:?}");
 
-            // Fill sender 1's future-view budget K = 16 with views 10..26 (cv = 2).
-            for v in 10..26u64 {
+            // Fill sender 1's future-view budget K with views 10..(10 + K) (cv = 2).
+            let budget = states[0].future_view_budget() as u64;
+            for v in 10..(10 + budget) {
                 let _ = states[0].vote(
                     Participant::new(1),
                     Vote::Nullified(Round::new(epoch, View::new(v))),
@@ -9147,13 +9148,14 @@ mod tests {
                 assert!(!out.iter().any(|o| matches!(o, Output::Block { .. })));
             }
 
-            // With Finalize votes alone, at most K = FUTURE_VIEW_BUDGET slots are filled and
+            // With Finalize votes alone, at most K = future_view_budget() slots are filled and
             // verified while early slots are never evicted.
-            assert_eq!(verifies.load(Ordering::SeqCst), FUTURE_VIEW_BUDGET);
+            let budget = node.future_view_budget();
+            assert_eq!(verifies.load(Ordering::SeqCst), budget);
             let slots = &node.future_views[&Participant::new(1)];
-            assert_eq!(slots.len(), FUTURE_VIEW_BUDGET);
+            assert_eq!(slots.len(), budget);
             assert!(slots.contains(&View::new(2)));
-            assert!(slots.contains(&View::new((FUTURE_VIEW_BUDGET + 1) as u64)));
+            assert!(slots.contains(&View::new((budget + 1) as u64)));
             assert!(!slots.contains(&View::new(50)));
 
             // Advancing cv from 1 to 2 frees view 2's future-view slot, admitting 1 new
@@ -9177,7 +9179,7 @@ mod tests {
                 let sig = sign_finalize(&fx.schemes[1], &cand);
                 let _ = node.vote(Participant::new(1), Vote::Finalize(cand, sig));
             }
-            assert_eq!(verifies.load(Ordering::SeqCst), FUTURE_VIEW_BUDGET + 1);
+            assert_eq!(verifies.load(Ordering::SeqCst), budget + 1);
             assert!(node.future_views[&Participant::new(1)].contains(&View::new(60)));
             assert!(!node.future_views[&Participant::new(1)].contains(&View::new(61)));
         }
@@ -9204,10 +9206,11 @@ mod tests {
                 State::with_floor(epoch, scheme, elector, Floor::Genesis(genesis_payload));
             let _ = node.end_replay();
 
-            // Fill each sender's K = 16 future-view slots with disjoint views so cv stays at 1.
+            // Fill each sender's K future-view slots with disjoint views so cv stays at 1.
+            let budget = node.future_view_budget() as u64;
             for p in [1usize, 2, 3] {
                 let base = (p as u64) * 100;
-                for v in base..(base + FUTURE_VIEW_BUDGET as u64) {
+                for v in base..(base + budget) {
                     let _ = node.vote(
                         Participant::from_usize(p),
                         Vote::Nullified(Round::new(epoch, View::new(v))),

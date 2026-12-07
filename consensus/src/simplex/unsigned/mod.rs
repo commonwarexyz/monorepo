@@ -268,7 +268,7 @@
 //!   ancestors it has not yet seen finalized. A node returning from an outage while up to `f`
 //!   peers withhold `Finalize` from it can only certify a new view by casting its own `Finalize`
 //!   vote, which requires verifying and certifying above its pre-outage finalized tip.
-//! - **Future-view slot admission**: At most `K = 16` future views are held per peer. A signed
+//! - **Future-view slot admission**: At most `K = max(16, n)` future views are held per peer. A signed
 //!   `Finalize` vote above `cv` is verified only when it is admitted into one of that peer's slots
 //!   without evicting (the view is already held or a slot is free) and is dropped unverified
 //!   otherwise. Admitted unsigned statements can recycle a slot, after which another signed
