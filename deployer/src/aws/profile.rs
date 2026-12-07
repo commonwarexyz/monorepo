@@ -106,15 +106,19 @@ pub async fn profile(
 
     // Cache samply binary in S3 if needed and get its download URL
     let bucket_name = get_bucket_name();
-    let s3_client = s3::create_client(Region::new(MONITORING_REGION)).await;
-    ensure_bucket_exists(&s3_client, &bucket_name, MONITORING_REGION).await?;
-    access.check_bucket(&s3_client, &bucket_name).await?;
+    let bucket = Bucket::new(
+        s3::create_client(Region::new(MONITORING_REGION)).await,
+        bucket_name,
+    );
+    bucket.ensure(MONITORING_REGION).await?;
+    let downloads = Downloads::new(bucket, access);
+    downloads.check().await?;
 
     // Cache samply archive in S3 and extract it on the instance
     let samply_s3_key = samply_bin_s3_key(SAMPLY_VERSION, arch);
-    let samply_url = if object_exists(&s3_client, &bucket_name, &samply_s3_key).await? {
+    let samply_url = if downloads.bucket().exists(&samply_s3_key).await? {
         info!(key = samply_s3_key.as_str(), "samply already in S3");
-        access.url(&s3_client, &bucket_name, &samply_s3_key).await?
+        downloads.url(&samply_s3_key).await?
     } else {
         info!(
             key = samply_s3_key.as_str(),
@@ -127,14 +131,9 @@ pub async fn profile(
         download_file(&download_url, &temp_archive).await?;
 
         // Upload archive to S3
-        let url = cache_and_url(
-            &s3_client,
-            &bucket_name,
-            &samply_s3_key,
-            UploadSource::File(&temp_archive),
-            access,
-        )
-        .await?;
+        let url = downloads
+            .cache(&samply_s3_key, UploadSource::File(&temp_archive))
+            .await?;
 
         // Clean up temp file
         let _ = std::fs::remove_file(&temp_archive);

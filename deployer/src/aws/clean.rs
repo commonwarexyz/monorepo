@@ -2,10 +2,7 @@
 
 use crate::aws::{
     Error, MONITORING_REGION,
-    s3::{
-        self, delete_bucket_and_contents, delete_bucket_config, get_bucket_name_if_exists,
-        is_no_such_bucket_error,
-    },
+    s3::{self, Bucket, delete_bucket_config, get_bucket_name_if_exists, is_no_such_bucket_error},
 };
 use aws_config::Region;
 use tracing::info;
@@ -21,10 +18,13 @@ pub async fn clean() -> Result<(), Error> {
     info!(bucket = bucket_name.as_str(), "cleaning S3 bucket");
 
     // Create S3 client in the monitoring region (where bucket is located)
-    let s3_client = s3::create_client(Region::new(MONITORING_REGION)).await;
+    let bucket = Bucket::new(
+        s3::create_client(Region::new(MONITORING_REGION)).await,
+        bucket_name.clone(),
+    );
 
     // Delete all objects and the bucket itself
-    match delete_bucket_and_contents(&s3_client, &bucket_name).await {
+    match bucket.delete().await {
         Ok(()) => {
             info!(bucket = bucket_name.as_str(), "cleaned S3 bucket");
         }

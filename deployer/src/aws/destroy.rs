@@ -5,7 +5,7 @@ use crate::aws::{
     PROFILES_PORT, TRACES_PORT, deployer_directory,
     ec2::{self, *},
     s3::{
-        self, DEPLOYMENTS_PREFIX, Region, delete_prefix, get_bucket_name_if_exists,
+        self, Bucket, DEPLOYMENTS_PREFIX, Region, get_bucket_name_if_exists,
         is_no_such_bucket_error,
     },
 };
@@ -68,9 +68,12 @@ pub async fn destroy(config: Option<&PathBuf>, tag: Option<&str>) -> Result<(), 
             bucket = bucket_name.as_str(),
             "cleaning up S3 deployment data"
         );
-        let s3_client = s3::create_client(Region::new(MONITORING_REGION)).await;
+        let bucket = Bucket::new(
+            s3::create_client(Region::new(MONITORING_REGION)).await,
+            bucket_name.clone(),
+        );
         let deployment_prefix = format!("{}/{}/", DEPLOYMENTS_PREFIX, &tag);
-        match delete_prefix(&s3_client, &bucket_name, &deployment_prefix).await {
+        match bucket.delete_prefix(&deployment_prefix).await {
             Ok(()) => {
                 info!(
                     bucket = bucket_name.as_str(),

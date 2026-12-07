@@ -309,20 +309,23 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     // Setup S3 bucket and cache tools
     let bucket_name = get_bucket_name();
     info!(bucket = bucket_name.as_str(), "setting up S3 bucket");
-    let s3_client = s3::create_client(Region::new(MONITORING_REGION)).await;
-    ensure_bucket_exists(&s3_client, &bucket_name, MONITORING_REGION).await?;
-    access.check_bucket(&s3_client, &bucket_name).await?;
+    let bucket = Bucket::new(
+        s3::create_client(Region::new(MONITORING_REGION)).await,
+        bucket_name,
+    );
+    bucket.ensure(MONITORING_REGION).await?;
+    let downloads = Downloads::new(bucket, access);
+    downloads.check().await?;
 
     // Cache tools for each architecture needed
     info!("uploading tools to S3");
     let cache_tool = |s3_key: String, download_url: String| {
         let tag_directory = tag_directory.clone();
-        let s3_client = s3_client.clone();
-        let bucket_name = bucket_name.clone();
+        let downloads = downloads.clone();
         async move {
-            if object_exists(&s3_client, &bucket_name, &s3_key).await? {
+            if downloads.bucket().exists(&s3_key).await? {
                 info!(key = s3_key.as_str(), "tool already in S3");
-                return access.url(&s3_client, &bucket_name, &s3_key).await;
+                return downloads.url(&s3_key).await;
             }
             info!(
                 key = s3_key.as_str(),
@@ -330,14 +333,9 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             );
             let temp_path = tag_directory.join(s3_key.replace('/', "_"));
             download_file(&download_url, &temp_path).await?;
-            let url = cache_and_url(
-                &s3_client,
-                &bucket_name,
-                &s3_key,
-                UploadSource::File(&temp_path),
-                access,
-            )
-            .await?;
+            let url = downloads
+                .cache(&s3_key, UploadSource::File(&temp_path))
+                .await?;
             std::fs::remove_file(&temp_path)?;
             Ok::<_, Error>(url)
         }
@@ -394,21 +392,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         }
     }
     let cached = try_join_all(arches_by_image.into_iter().map(|(image, arches)| {
-        let s3_client = s3_client.clone();
-        let bucket_name = bucket_name.clone();
+        let downloads = downloads.clone();
         let tag_directory = tag_directory.clone();
         async move {
             let mut urls = Vec::new();
             for arch in arches {
-                let url = images::cache_image(
-                    &s3_client,
-                    &bucket_name,
-                    &tag_directory,
-                    image,
-                    arch,
-                    access,
-                )
-                .await?;
+                let url = images::cache_image(&downloads, &tag_directory, image, arch).await?;
                 urls.push((arch, image, url));
             }
             Ok::<_, Error>(urls)
@@ -427,8 +416,9 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
 
     // Upload unique binaries and configs to S3 (deduplicated by digest)
     info!("uploading unique binaries and configs to S3");
-    let instance_file_urls =
-        s3::upload_instance_files(&s3_client, &bucket_name, tag, &config.instances, access).await?;
+    let instance_file_urls = downloads
+        .upload_instance_files(tag, &config.instances)
+        .await?;
     let instance_binary_urls = instance_file_urls.binary_urls;
     let instance_config_urls = instance_file_urls.config_urls;
     info!("uploaded all instance binaries and configs");
@@ -916,54 +906,33 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         pyroscope_agent_service_url,
         pyroscope_agent_timer_url,
     ]: [String; 7] = try_join_all([
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &grafana_datasources_s3_key(),
             UploadSource::Static(DATASOURCES_YML.as_bytes()),
-            access,
         ),
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &grafana_dashboards_s3_key(),
             UploadSource::Static(ALL_YML.as_bytes()),
-            access,
         ),
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &loki_config_s3_key(),
             UploadSource::Static(LOKI_CONFIG.as_bytes()),
-            access,
         ),
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &pyroscope_config_s3_key(),
             UploadSource::Static(PYROSCOPE_CONFIG.as_bytes()),
-            access,
         ),
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &tempo_config_s3_key(),
             UploadSource::Static(TEMPO_CONFIG.as_bytes()),
-            access,
         ),
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &pyroscope_agent_service_s3_key(),
             UploadSource::Static(PYROSCOPE_AGENT_SERVICE.as_bytes()),
-            access,
         ),
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &pyroscope_agent_timer_s3_key(),
             UploadSource::Static(PYROSCOPE_AGENT_TIMER.as_bytes()),
-            access,
         ),
     ])
     .await?
@@ -976,14 +945,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         let binary_service_content = binary_service();
         let temp_path = tag_directory.join(format!("binary-{}.service", arch.as_str()));
         std::fs::write(&temp_path, &binary_service_content)?;
-        let binary_service_url = cache_and_url(
-            &s3_client,
-            &bucket_name,
-            &binary_service_s3_key_for_arch(*arch),
-            UploadSource::File(&temp_path),
-            access,
-        )
-        .await?;
+        let binary_service_url = downloads
+            .cache(
+                &binary_service_s3_key_for_arch(*arch),
+                UploadSource::File(&temp_path),
+            )
+            .await?;
         std::fs::remove_file(&temp_path)?;
         binary_service_urls_by_arch.insert(*arch, binary_service_url);
     }
@@ -1008,19 +975,13 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     let dashboard_path = std::path::PathBuf::from(&config.monitoring.dashboard);
     let dashboard_digest = hash_file(&dashboard_path).await?;
     let [prometheus_config_url, dashboard_url]: [String; 2] = try_join_all([
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &monitoring_s3_key(tag, &prom_digest),
             UploadSource::File(&prom_path),
-            access,
         ),
-        cache_and_url(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &monitoring_s3_key(tag, &dashboard_digest),
             UploadSource::File(&dashboard_path),
-            access,
         ),
     ])
     .await?
@@ -1046,14 +1007,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     let hosts_digest = Sha256::hash(&[hosts_yaml.as_bytes()]).to_string();
     let hosts_path = tag_directory.join("hosts.yaml");
     std::fs::write(&hosts_path, &hosts_yaml)?;
-    let hosts_url = cache_and_url(
-        &s3_client,
-        &bucket_name,
-        &hosts_s3_key(tag, &hosts_digest),
-        UploadSource::File(&hosts_path),
-        access,
-    )
-    .await?;
+    let hosts_url = downloads
+        .cache(
+            &hosts_s3_key(tag, &hosts_digest),
+            UploadSource::File(&hosts_path),
+        )
+        .await?;
 
     // Write per-instance config files locally and compute digests
     let mut promtail_digests: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
@@ -1105,20 +1064,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         async {
             Ok::<_, Error>(
                 try_join_all(promtail_digests.iter().map(|(digest, path)| {
-                    let s3_client = s3_client.clone();
-                    let bucket_name = bucket_name.clone();
+                    let downloads = downloads.clone();
                     let digest = digest.clone();
                     let key = promtail_s3_key(tag, &digest);
                     let path = path.clone();
                     async move {
-                        let url = cache_and_url(
-                            &s3_client,
-                            &bucket_name,
-                            &key,
-                            UploadSource::File(&path),
-                            access,
-                        )
-                        .await?;
+                        let url = downloads.cache(&key, UploadSource::File(&path)).await?;
                         Ok::<_, Error>((digest, url))
                     }
                 }))
@@ -1130,20 +1081,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         async {
             Ok::<_, Error>(
                 try_join_all(pyroscope_digests.iter().map(|(digest, path)| {
-                    let s3_client = s3_client.clone();
-                    let bucket_name = bucket_name.clone();
+                    let downloads = downloads.clone();
                     let digest = digest.clone();
                     let key = pyroscope_s3_key(tag, &digest);
                     let path = path.clone();
                     async move {
-                        let url = cache_and_url(
-                            &s3_client,
-                            &bucket_name,
-                            &key,
-                            UploadSource::File(&path),
-                            access,
-                        )
-                        .await?;
+                        let url = downloads.cache(&key, UploadSource::File(&path)).await?;
                         Ok::<_, Error>((digest, url))
                     }
                 }))

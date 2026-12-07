@@ -1,14 +1,13 @@
 //! Caches container images as gzipped `docker save` tarballs in S3.
 //!
-//! Instances download these tarballs from S3 (see [ObjectAccess]) and `docker load` them, so they
+//! Instances download these tarballs from S3 (see [Downloads]) and `docker load` them, so they
 //! never authenticate against a registry (no piped token, no credential helper).
 
 use crate::aws::{
     Architecture, Error,
-    s3::{ObjectAccess, UploadSource, cache_and_url, object_exists},
+    s3::{Downloads, UploadSource},
     services::{image_s3_key, sanitize_image},
 };
-use aws_sdk_s3::Client as S3Client;
 use std::{path::Path, process::Stdio};
 use tokio::process::Command;
 use tracing::info;
@@ -16,17 +15,15 @@ use tracing::info;
 /// Caches a single image (for one architecture) as a gzipped tarball in S3 and returns its
 /// download URL. Skips the `docker save` work if the tarball is already cached.
 pub(crate) async fn cache_image(
-    s3_client: &S3Client,
-    bucket: &str,
+    downloads: &Downloads,
     tag_directory: &Path,
     image: &'static str,
     architecture: Architecture,
-    access: ObjectAccess,
 ) -> Result<String, Error> {
     let key = image_s3_key(image, architecture);
-    if object_exists(s3_client, bucket, &key).await? {
+    if downloads.bucket().exists(&key).await? {
         info!(image, architecture = %architecture, "image already cached in S3");
-        return access.url(s3_client, bucket, &key).await;
+        return downloads.url(&key).await;
     }
 
     info!(image, architecture = %architecture, "caching image to S3");
@@ -58,14 +55,7 @@ pub(crate) async fn cache_image(
     // `gzip -f` replaces the tar with `{tar}.gz` (== gz_path).
     run_command("gzip", &["-f", tar_str.as_str()]).await?;
 
-    let url = cache_and_url(
-        s3_client,
-        bucket,
-        &key,
-        UploadSource::File(&gz_path),
-        access,
-    )
-    .await?;
+    let url = downloads.cache(&key, UploadSource::File(&gz_path)).await?;
     let _ = std::fs::remove_file(&gz_path);
     Ok(url)
 }
