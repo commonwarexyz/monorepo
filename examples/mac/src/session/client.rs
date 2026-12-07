@@ -21,13 +21,13 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt as _, Encode, MaxEncodeSize};
 use commonware_consensus::{
-    simplex::elector::{Config as ElectorConfig, Elector as _, RoundRobin, RoundRobinElector},
+    simplex::elector::{Elector as _, RoundRobinElector},
     types::{Epoch, EpochDelta, Round, View},
 };
 use commonware_cryptography::{
     Digestible as _, Signer as _,
     ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
-    sha256::{Digest as Sha256Digest, Sha256},
+    sha256::Digest as Sha256Digest,
 };
 use commonware_macros::{select, select_loop};
 use commonware_runtime::{Clock, ContextCell, Handle, Network, Spawner, spawn_cell};
@@ -62,10 +62,7 @@ pub type SubmitReplyReceiver = oneshot::Receiver<Result<Result<(), Rejection>, C
 
 /// Builds the round-robin leader elector matching the validators' Simplex configuration.
 pub fn committee_elector(participants: &Set<ValidatorKey>) -> RoundRobinElector<ConsensusScheme> {
-    <RoundRobin<Sha256> as ElectorConfig<ConsensusScheme>>::build(
-        crate::validator::committee_elector_config(),
-        participants,
-    )
+    crate::validator::committee_elector(participants)
 }
 
 /// Maximum number of submitted transactions whose observed stream outcome is retained.
@@ -4284,6 +4281,8 @@ mod tests {
                 .collect::<Vec<_>>()
                 .try_into()
                 .unwrap();
+            use commonware_consensus::simplex::elector::{Config as ElectorConfig, RoundRobin};
+            use commonware_cryptography::sha256::Sha256;
             let expected_elector = <RoundRobin<Sha256> as ElectorConfig<ConsensusScheme>>::build(
                 crate::validator::committee_elector_config(),
                 &participants,

@@ -54,15 +54,16 @@
 //! ```text
 //! Leader prepare (after own vote for parent, or on parent notarization):
 //!   pool.select_excluding_slices_snapshot -> Checker + body + column transpose -> PreparedPrefix
-//!   -> Handoff::Wait (block ready at max(certification, vote + build))
+//!   -> send EarlyColumn (low prio) -> Handoff::Wait (ready at max(certification, vote + build))
 //!
 //! Leader propose (once prepare answered Wait and parent is certified):
 //!   reuse PreparedPrefix (dropped if (round, parent) differs or a step-bounded walk saw a removal)
 //!   -> top up up to (cap - prefix.len) from post-prefix inserts and foreign-parent R rejections
-//!   -> Checker + incremental body append + in-place column extend/encode -> Block digest
+//!   -> Checker + incremental body append + ColumnFinal (or cold Full) -> Block digest
 //!   -> stage Report in LeaderReports -> Marshaled RS-encodes block -> Commitment
 //!   -> MacVoteGate promotes Report under (round, Commitment)
-//!   -> Gated::broadcast requests shard broadcast and sends columns
+//!   -> Gated::broadcast requests shard broadcast (high) -> Simplex syncs and publishes vote
+//!   -> Gated::report(own Activity::Notarize) sends ColumnFinal or Full (normally after vote)
 //!
 //! Follower verify (before signing Notarize):
 //!   assigned shard passes Merkle check (Marshaled::verify)
@@ -114,8 +115,11 @@
 //!   cached).
 //! - [`application::BuiltColumns`]: 8 proposed blocks of 50 pre-encoded columns (`312.52 MiB` at
 //!   25-bit tags, `287.52 MiB` at 23-bit tags).
-//! - [`column::Columns`]: 4 column rounds per sender (`156.26 MiB` at 25-bit tags, `143.76 MiB`
-//!   at 23-bit tags).
+//! - [`column::Columns`]: per authenticated sender, 4 completed columns by arrival order
+//!   (`156.26 MiB` at 25-bit tags, `143.76 MiB` at 23-bit tags), 2 early prefixes keyed by
+//!   128-bit sender id (`78.13 MiB` at 25-bit, `71.88 MiB` at 23-bit), and 1 pending finalizer
+//!   (`39.06 MiB` at 25-bit, `35.94 MiB` at 23-bit), totaling `273.45 MiB` at 25-bit tags
+//!   across 50 senders.
 //! - [`application::BlockDigests`]: 16 blocks of transaction digests (`8.00 MiB` per block,
 //!   `128.00 MiB` total).
 //! - [`application::Application`] prepared prefix: 1 slot (`102.81 MiB` own data at 25-bit tags,
@@ -130,7 +134,7 @@
 //!   `max(256, 4 * max_transactions)` total (`1,048,576` entries at the cap, `285.00 MiB` payload
 //!   at 25-bit tags before map and slab overhead).
 //!
-//! Together, these bounded windows sum to `2.81 GiB` (`2,880.48 MiB`, or `3.09 GiB` including
+//! Together, these bounded windows sum to `2.93 GiB` (`2,997.67 MiB`, or `3.21 GiB` including
 //! the default 4-block pool payload) at worst-case block density, before pool index overhead,
 //! active notarizations, and cached shards on locally proposed blocks. Durable rejections are
 //! bounded in age to 3 key epochs `[T - 1, T + 1]` rather than by per-epoch count. Session

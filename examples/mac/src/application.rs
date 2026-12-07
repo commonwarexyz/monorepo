@@ -33,16 +33,17 @@
 
 use crate::{
     checker::{CheckEntry, Mailbox as CheckerMailbox, Stopped},
+    column::ColumnSender,
     pool::SharedPool,
     report::Report,
     tag::{Tag, Tags},
     types::{
-        Account, Block, BlockCommitment, Column, CompactTxBody, ConsensusScheme, Submission,
-        Transaction, ValidatorKey,
+        Account, Block, BlockCommitment, Column, ColumnMessage, CompactTxBody, ConsensusScheme,
+        EarlyId, Submission, Transaction, ValidatorKey,
     },
 };
 use ahash::RandomState;
-use commonware_codec::Encode as _;
+use commonware_codec::{Encode as _, EncodeSize as _, Write as _};
 use commonware_consensus::{
     Handoff, Heightable as _,
     ancestry::Ancestry,
@@ -52,6 +53,7 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Digest as _, Digested, Digestible as _, sha256::Digest as Sha256Digest,
 };
+use commonware_p2p::Recipients;
 use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{IoBuf, Spawner};
 use commonware_utils::{
@@ -194,13 +196,141 @@ impl Default for NotarizationCache {
 /// Shared pre-encoded column frames keyed by recipient validator.
 pub type EncodedColumns = Arc<Vec<(ValidatorKey, IoBuf)>>;
 
-struct BuiltState {
-    order: VecDeque<Sha256Digest>,
-    encoded: HashMap<Sha256Digest, EncodedColumns>,
+enum TailSource {
+    Own(Tags),
+    Frame(IoBuf),
 }
 
-/// Bounded cache of pre-encoded per-validator column frames for the latest
-/// [`BUILT_CACHE_CAPACITY`] built blocks.
+struct SplitAssembleJob {
+    digest: Sha256Digest,
+    tag_bits: u32,
+    tail_len: usize,
+    items: Vec<(ValidatorKey, Tags, Option<TailSource>)>,
+}
+
+impl SplitAssembleJob {
+    fn encode(self) -> EncodedColumns {
+        let packed_tail_bytes = self
+            .tail_len
+            .checked_mul(self.tag_bits as usize)
+            .expect("tail bit length fits usize")
+            .div_ceil(8);
+        let out = self
+            .items
+            .into_iter()
+            .map(|(peer, mut tags, tail_src)| {
+                if self.tail_len > 0
+                    && let Some(src) = tail_src
+                {
+                    match src {
+                        TailSource::Own(own_tail) => tags.extend_from_tags(&own_tail),
+                        TailSource::Frame(frame) => {
+                            let bytes = frame.as_ref();
+                            let start = bytes
+                                .len()
+                                .checked_sub(packed_tail_bytes)
+                                .expect("Final frame carries packed tail bytes");
+                            let tail = Tags::from_packed_bytes(
+                                self.tag_bits,
+                                self.tail_len,
+                                bytes[start..].to_vec(),
+                            );
+                            tags.extend_from_tags(&tail);
+                        }
+                    }
+                }
+                let msg = ColumnMessage::Full(Column {
+                    block: self.digest,
+                    tags,
+                });
+                (peer, IoBuf::from(msg.encode()))
+            })
+            .collect();
+        Arc::new(out)
+    }
+}
+
+enum BuiltEntry {
+    Full(EncodedColumns),
+    Split {
+        digest: Sha256Digest,
+        tag_bits: u32,
+        tail_len: usize,
+        participants: Set<ValidatorKey>,
+        own_idx: usize,
+        prefix_tags: Vec<Tags>,
+        // Leader's own tail tags (used by get_encoded), while remote peers' tails live once
+        // at the end of their pre-encoded ColumnFinal frames in propose_frames.
+        own_tail: Option<Tags>,
+        propose_frames: EncodedColumns,
+        propose_priority: bool,
+        propose_taken: bool,
+    },
+}
+
+impl BuiltEntry {
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_split(
+        digest: Sha256Digest,
+        tag_bits: u32,
+        tail_len: usize,
+        participants: &Set<ValidatorKey>,
+        own_idx: usize,
+        prefix_tags: &[Tags],
+        own_tail: Option<&Tags>,
+        propose_frames: &EncodedColumns,
+        filter: Option<(&Recipients<ValidatorKey>, &ValidatorKey)>,
+    ) -> SplitAssembleJob {
+        let mut items = Vec::new();
+        for (idx, peer) in participants.iter().enumerate() {
+            if let Some((recipients, me)) = filter {
+                if peer == me {
+                    continue;
+                }
+                let keep = match recipients {
+                    Recipients::All => true,
+                    Recipients::One(target) => peer == target,
+                    Recipients::Some(list) => list.contains(peer),
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            let tail_src = if tail_len == 0 {
+                None
+            } else if idx == own_idx {
+                own_tail.cloned().map(TailSource::Own)
+            } else {
+                let frame_idx = if idx < own_idx { idx } else { idx - 1 };
+                let (frame_peer, frame) = &propose_frames[frame_idx];
+                assert_eq!(
+                    frame_peer, peer,
+                    "propose_frames order matches participants"
+                );
+                Some(TailSource::Frame(frame.clone()))
+            };
+            items.push((peer.clone(), prefix_tags[idx].clone(), tail_src));
+        }
+        SplitAssembleJob {
+            digest,
+            tag_bits,
+            tail_len,
+            items,
+        }
+    }
+}
+
+struct BuiltState {
+    order: VecDeque<Sha256Digest>,
+    entries: HashMap<Sha256Digest, BuiltEntry>,
+}
+
+/// Bounded cache of per-validator column frames for the latest [`BUILT_CACHE_CAPACITY`] built
+/// blocks.
+///
+/// Prepared proposals store their proposal-time `ColumnFinal` frames alongside raw prefix tags
+/// and the leader's own tail tags so `Plan::Propose` transmits only the finalizer while
+/// `Plan::Forward` assembles complete `ColumnMessage::Full` frames on demand for silent voters.
 #[derive(Clone)]
 pub struct BuiltColumns {
     inner: Arc<Mutex<BuiltState>>,
@@ -212,40 +342,185 @@ impl BuiltColumns {
         Self {
             inner: Arc::new(Mutex::new(BuiltState {
                 order: VecDeque::new(),
-                encoded: HashMap::new(),
+                entries: HashMap::new(),
             })),
         }
     }
 
-    /// Encodes and stores per-validator columns for `digest`, evicting the oldest block past
-    /// capacity.
-    pub fn insert(&self, digest: Sha256Digest, columns: Vec<(ValidatorKey, Column)>) {
-        let encoded: Vec<(ValidatorKey, IoBuf)> = columns
-            .into_iter()
-            .map(|(peer, col)| (peer, IoBuf::from(col.encode())))
-            .collect();
-        self.insert_encoded(digest, Arc::new(encoded));
-    }
-
-    /// Stores pre-encoded per-validator column frames for `digest`, evicting the oldest block past
-    /// capacity.
-    pub fn insert_encoded(&self, digest: Sha256Digest, encoded: EncodedColumns) {
+    fn insert_entry(&self, digest: Sha256Digest, entry: BuiltEntry) {
         let mut state = self.inner.lock();
-        if state.encoded.contains_key(&digest) {
+        if state.entries.contains_key(&digest) {
             return;
         }
         while state.order.len() >= BUILT_CACHE_CAPACITY {
             if let Some(oldest) = state.order.pop_front() {
-                state.encoded.remove(&oldest);
+                state.entries.remove(&oldest);
             }
         }
         state.order.push_back(digest);
-        state.encoded.insert(digest, encoded);
+        state.entries.insert(digest, entry);
     }
 
-    /// Returns the pre-encoded per-validator columns for `digest`, if still retained.
+    /// Encodes and stores full per-validator columns for `digest`, evicting the oldest block
+    /// past capacity.
+    pub fn insert(&self, digest: Sha256Digest, columns: Vec<(ValidatorKey, Column)>) {
+        let encoded: Vec<(ValidatorKey, IoBuf)> = columns
+            .into_iter()
+            .map(|(peer, col)| (peer, IoBuf::from(ColumnMessage::Full(col).encode())))
+            .collect();
+        self.insert_encoded(digest, Arc::new(encoded));
+    }
+
+    /// Stores pre-encoded `ColumnMessage::Full` frames for `digest`, evicting the oldest block
+    /// past capacity.
+    pub fn insert_encoded(&self, digest: Sha256Digest, encoded: EncodedColumns) {
+        self.insert_entry(digest, BuiltEntry::Full(encoded));
+    }
+
+    /// Stores proposal-time `ColumnFinal` frames alongside raw prefix tags so `Plan::Forward`
+    /// can assemble `ColumnMessage::Full` for silent voters without duplicating tail tags.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_split(
+        &self,
+        digest: Sha256Digest,
+        tag_bits: u32,
+        tail_len: usize,
+        participants: Set<ValidatorKey>,
+        own_idx: usize,
+        prefix_tags: Vec<Tags>,
+        own_tail: Option<Tags>,
+        propose_frames: EncodedColumns,
+        propose_priority: bool,
+    ) {
+        self.insert_entry(
+            digest,
+            BuiltEntry::Split {
+                digest,
+                tag_bits,
+                tail_len,
+                participants,
+                own_idx,
+                prefix_tags,
+                own_tail,
+                propose_frames,
+                propose_priority,
+                propose_taken: false,
+            },
+        );
+    }
+
+    /// Takes the initial proposal-time column frames and their p2p priority for `digest`.
+    ///
+    /// For split proposals, returns the pre-encoded `ColumnFinal` frames on first take and
+    /// assembles `ColumnMessage::Full` outside the mutex on any subsequent call.
+    pub(crate) fn take_propose(&self, digest: &Sha256Digest) -> Option<(EncodedColumns, bool)> {
+        let job = {
+            let mut state = self.inner.lock();
+            match state.entries.get_mut(digest)? {
+                BuiltEntry::Full(encoded) => return Some((Arc::clone(encoded), false)),
+                BuiltEntry::Split {
+                    digest,
+                    tag_bits,
+                    tail_len,
+                    participants,
+                    own_idx,
+                    prefix_tags,
+                    own_tail,
+                    propose_frames,
+                    propose_priority,
+                    propose_taken,
+                } => {
+                    if !*propose_taken {
+                        *propose_taken = true;
+                        return Some((Arc::clone(propose_frames), *propose_priority));
+                    }
+                    BuiltEntry::snapshot_split(
+                        *digest,
+                        *tag_bits,
+                        *tail_len,
+                        participants,
+                        *own_idx,
+                        prefix_tags,
+                        own_tail.as_ref(),
+                        propose_frames,
+                        None,
+                    )
+                }
+            }
+        };
+        Some((job.encode(), false))
+    }
+
+    /// Returns complete `ColumnMessage::Full` frames for `recipients` on `Plan::Forward`.
+    ///
+    /// Clones only the matching peers' prefix tags and `IoBuf` handles under the mutex and
+    /// runs tag concatenation and encoding outside the lock.
+    pub(crate) fn forward_columns(
+        &self,
+        digest: &Sha256Digest,
+        recipients: &Recipients<ValidatorKey>,
+        me: &ValidatorKey,
+    ) -> Option<EncodedColumns> {
+        let job = {
+            let state = self.inner.lock();
+            match state.entries.get(digest)? {
+                BuiltEntry::Full(encoded) => return Some(Arc::clone(encoded)),
+                BuiltEntry::Split {
+                    digest,
+                    tag_bits,
+                    tail_len,
+                    participants,
+                    own_idx,
+                    prefix_tags,
+                    own_tail,
+                    propose_frames,
+                    ..
+                } => BuiltEntry::snapshot_split(
+                    *digest,
+                    *tag_bits,
+                    *tail_len,
+                    participants,
+                    *own_idx,
+                    prefix_tags,
+                    own_tail.as_ref(),
+                    propose_frames,
+                    Some((recipients, me)),
+                ),
+            }
+        };
+        Some(job.encode())
+    }
+
+    /// Returns full `ColumnMessage::Full` frames for every participant, if still retained.
     pub fn get_encoded(&self, digest: &Sha256Digest) -> Option<EncodedColumns> {
-        self.inner.lock().encoded.get(digest).cloned()
+        let job = {
+            let state = self.inner.lock();
+            match state.entries.get(digest)? {
+                BuiltEntry::Full(encoded) => return Some(Arc::clone(encoded)),
+                BuiltEntry::Split {
+                    digest,
+                    tag_bits,
+                    tail_len,
+                    participants,
+                    own_idx,
+                    prefix_tags,
+                    own_tail,
+                    propose_frames,
+                    ..
+                } => BuiltEntry::snapshot_split(
+                    *digest,
+                    *tag_bits,
+                    *tail_len,
+                    participants,
+                    *own_idx,
+                    prefix_tags,
+                    own_tail.as_ref(),
+                    propose_frames,
+                    None,
+                ),
+            }
+        };
+        Some(job.encode())
     }
 }
 
@@ -447,6 +722,7 @@ struct PreparedPrefix {
     tx_digests: Arc<Vec<Sha256Digest>>,
     body_parts: CompactTxBody,
     col_tags: Vec<Tags>,
+    early_id: Option<EarlyId>,
     rejected: Vec<u32>,
 }
 
@@ -498,16 +774,17 @@ impl PreparedCache {
         id
     }
 
-    fn finish(&self, id: u64, key: PreparedKey, prefix: PreparedPrefix) {
+    fn finish(&self, id: u64, key: PreparedKey, prefix: PreparedPrefix) -> bool {
         let mut state = self.inner.lock();
         if state.active_id != id {
-            return;
+            return false;
         }
         #[cfg(test)]
         {
             state.prepare_completed += 1;
         }
         state.ready = Some((key, prefix));
+        true
     }
 
     fn take(&self, key: PreparedKey) -> Option<PreparedPrefix> {
@@ -681,7 +958,6 @@ fn extract_txs_and_entries<S: Strategy>(
 
 fn encode_columns_with<S: Strategy>(
     participants: &Set<ValidatorKey>,
-    round: Round,
     digest: Sha256Digest,
     col_tags: Vec<Tags>,
     strategy: &S,
@@ -690,14 +966,67 @@ fn encode_columns_with<S: Strategy>(
     let indexed_tags: Vec<(usize, Tags)> = col_tags.into_iter().enumerate().collect();
     let encoded_cols: Vec<(ValidatorKey, IoBuf)> =
         strategy.map_collect_vec_with_multiplier(indexed_tags, per_col_bytes, |(idx, tags)| {
-            let col = Column {
-                round,
+            let msg = ColumnMessage::Full(Column {
                 block: digest,
                 tags,
-            };
-            (participants[idx].clone(), IoBuf::from(col.encode()))
+            });
+            (participants[idx].clone(), IoBuf::from(msg.encode()))
         });
     Arc::new(encoded_cols)
+}
+
+fn encode_early_columns_with<S: Strategy>(
+    participants: &Set<ValidatorKey>,
+    own_idx: usize,
+    early_id: EarlyId,
+    col_tags: &[Tags],
+    strategy: &S,
+) -> EncodedColumns {
+    let per_col_bytes = col_tags.first().map_or(0, |t| t.as_bytes().len());
+    let frames: Vec<Option<(ValidatorKey, IoBuf)>> =
+        strategy.map_collect_vec_with_multiplier(0..col_tags.len(), per_col_bytes, |idx| {
+            if idx == own_idx {
+                return None;
+            }
+            let tags = &col_tags[idx];
+            let mut buf = Vec::with_capacity(1 + early_id.encode_size() + tags.encode_size());
+            1u8.write(&mut buf);
+            early_id.write(&mut buf);
+            tags.write(&mut buf);
+            Some((participants[idx].clone(), IoBuf::from(buf)))
+        });
+    Arc::new(frames.into_iter().flatten().collect())
+}
+
+fn encode_final_columns_with<S: Strategy>(
+    participants: &Set<ValidatorKey>,
+    own_idx: usize,
+    block: Sha256Digest,
+    early_id: EarlyId,
+    tag_bits: u32,
+    tail_cols: Option<&[Tags]>,
+    strategy: &S,
+) -> EncodedColumns {
+    let empty_tail = Tags::new(tag_bits);
+    let tail_bytes = tail_cols
+        .and_then(|cols| cols.first())
+        .map_or(0, |t| t.as_bytes().len());
+    let frames: Vec<Option<(ValidatorKey, IoBuf)>> =
+        strategy.map_collect_vec_with_multiplier(0..participants.len(), tail_bytes, |idx| {
+            if idx == own_idx {
+                return None;
+            }
+            let tail = tail_cols.map_or(&empty_tail, |cols| &cols[idx]);
+            let mut buf = Vec::with_capacity(
+                1 + block.encode_size() + early_id.encode_size() + tail.encode_size(),
+            );
+            2u8.write(&mut buf);
+            block.write(&mut buf);
+            early_id.write(&mut buf);
+            tail.write(&mut buf);
+            Some((participants[idx].clone(), IoBuf::from(buf)))
+        });
+    Arc::new(frames.into_iter().flatten().collect())
 }
 
 fn record_excluded_ancestor_with<S: Strategy>(
@@ -852,6 +1181,8 @@ fn report_from_prefix_and_added(
     Report::new(&verdicts)
 }
 
+type EarlyColumnSenderFn = Arc<dyn Fn(&[(ValidatorKey, IoBuf)], &ValidatorKey) + Send + Sync>;
+
 /// Ordering-only consensus [`commonware_consensus::Application`] for marshal `Marshaled`.
 #[derive(Clone)]
 pub struct Application<C: TagChecker, S: Strategy = Sequential> {
@@ -870,6 +1201,7 @@ pub struct Application<C: TagChecker, S: Strategy = Sequential> {
     leader_reports: LeaderReports,
     block_digests: BlockDigests,
     prepared: PreparedCache,
+    early_sender: Option<EarlyColumnSenderFn>,
     strategy: S,
 }
 
@@ -901,12 +1233,22 @@ impl<C: TagChecker> Application<C, Sequential> {
             leader_reports: config.leader_reports,
             block_digests: config.block_digests,
             prepared: PreparedCache::new(),
+            early_sender: None,
             strategy: Sequential,
         }
     }
 }
 
 impl<C: TagChecker, S: Strategy> Application<C, S> {
+    /// Attaches a [`ColumnSender`] used to transmit [`crate::types::EarlyColumn`] frames at
+    /// low priority as soon as `Application::prepare` finishes a non-empty prefix.
+    pub fn with_early_column_sender<Col: ColumnSender>(mut self, sender: Col) -> Self {
+        self.early_sender = Some(Arc::new(move |items, me| {
+            sender.send_encoded_columns(items, me, None, false);
+        }));
+        self
+    }
+
     /// Replaces the parallel execution strategy used for block hashing, column transposes,
     /// and notarization verification.
     pub fn with_strategy<S2: Strategy>(self, strategy: S2) -> Application<C, S2> {
@@ -926,6 +1268,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             leader_reports: self.leader_reports,
             block_digests: self.block_digests,
             prepared: self.prepared,
+            early_sender: self.early_sender,
             strategy,
         }
     }
@@ -943,12 +1286,12 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
         self.prepared.inner.lock().prepare_hit_records.clone()
     }
 
-    async fn build_prepared_prefix<E: Spawner>(
+    async fn build_prepared_prefix<E: Spawner + CryptoRng>(
         &self,
-        context: E,
+        mut context: E,
         consensus_context: SimplexContext<BlockCommitment, ValidatorKey>,
         mut ancestry: impl Ancestry<Block>,
-    ) -> Option<PreparedPrefix> {
+    ) -> Option<(PreparedPrefix, Option<EncodedColumns>)> {
         let parent = ancestry.next().await?;
         if parent.digest() != consensus_context.parent.1.block() {
             return None;
@@ -1042,33 +1385,45 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             .await?;
 
         let Some((transactions, entries, tx_digests)) = extracted else {
-            return Some(PreparedPrefix {
-                height,
-                parent_leader_is_me,
-                walk_bounded,
-                parent_digests,
-                older_excluded,
-                removal_epoch: selection.removal_epoch,
-                insert_epoch: selection.insert_epoch,
-                transactions: Vec::new(),
-                tx_digests: Arc::new(Vec::new()),
-                body_parts: CompactTxBody::new(),
-                col_tags: (0..self.participants.len())
-                    .map(|_| Tags::new(self.tag_bits))
-                    .collect(),
-                rejected: Vec::new(),
-            });
+            return Some((
+                PreparedPrefix {
+                    height,
+                    parent_leader_is_me,
+                    walk_bounded,
+                    parent_digests,
+                    older_excluded,
+                    removal_epoch: selection.removal_epoch,
+                    insert_epoch: selection.insert_epoch,
+                    transactions: Vec::new(),
+                    tx_digests: Arc::new(Vec::new()),
+                    body_parts: CompactTxBody::new(),
+                    col_tags: (0..self.participants.len())
+                        .map(|_| Tags::new(self.tag_bits))
+                        .collect(),
+                    early_id: None,
+                    rejected: Vec::new(),
+                },
+                None,
+            ));
         };
         let submissions = selection.submissions;
         let acct_slots = selection.acct_slots;
         let max_acct_slot = selection.max_acct_slot;
 
-        // Poll the checker alongside blocking body assembly and column transposes. Speculative
-        // tag checks rely on the pool admission invariant that every pooled submission already
-        // passed this validator's own MAC tag check at admission.
+        // Draw one fresh 128-bit EarlyId per non-empty prefix build from the runtime CryptoRng
+        // (never derived from round, parent, or block content).
+        let early_id = self.early_sender.is_some().then(|| {
+            let mut id: EarlyId = [0u8; 16];
+            context.fill_bytes(&mut id);
+            id
+        });
+
+        // Poll the checker alongside blocking body assembly, column transposes, and early
+        // column encoding. Speculative tag checks rely on the pool admission invariant that
+        // every pooled submission already passed this validator's own MAC tag check at admission.
         let check_fut = self.checker.check_block(self.my_index, entries);
         let tag_bits = self.tag_bits;
-        let n_participants_usize = self.participants.len();
+        let participants = self.participants.clone();
         let strategy = self.strategy.clone();
         let body_and_cols_fut = run_blocking(&context, "prepare_body", move || {
             let body_parts = CompactTxBody::from_transactions_with_slots(
@@ -1078,36 +1433,43 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
                 &strategy,
             );
             let col_tags =
-                transpose_columns_with(tag_bits, n_participants_usize, &submissions, &strategy);
-            (transactions, body_parts, col_tags)
+                transpose_columns_with(tag_bits, participants.len(), &submissions, &strategy);
+            let early_frames = early_id.map(|id| {
+                encode_early_columns_with(&participants, own_idx, id, &col_tags, &strategy)
+            });
+            (transactions, body_parts, col_tags, early_frames)
         });
         let (verdicts_res, body_and_cols_opt) =
             futures::future::join(check_fut, body_and_cols_fut).await;
         let verdicts = verdicts_res.ok()?;
-        let (transactions, body_parts, col_tags) = body_and_cols_opt?;
+        let (transactions, body_parts, col_tags, early_frames) = body_and_cols_opt?;
         let rejected: Vec<u32> = verdicts
             .into_iter()
             .enumerate()
             .filter_map(|(i, ok)| (!ok).then_some(i as u32))
             .collect();
 
-        Some(PreparedPrefix {
-            height,
-            parent_leader_is_me,
-            walk_bounded,
-            parent_digests,
-            older_excluded,
-            removal_epoch: selection.removal_epoch,
-            insert_epoch: selection.insert_epoch,
-            transactions,
-            tx_digests,
-            body_parts,
-            col_tags,
-            rejected,
-        })
+        Some((
+            PreparedPrefix {
+                height,
+                parent_leader_is_me,
+                walk_bounded,
+                parent_digests,
+                older_excluded,
+                removal_epoch: selection.removal_epoch,
+                insert_epoch: selection.insert_epoch,
+                transactions,
+                tx_digests,
+                body_parts,
+                col_tags,
+                early_id,
+                rejected,
+            },
+            early_frames,
+        ))
     }
 
-    async fn prepare_inner<E: Spawner>(
+    async fn prepare_inner<E: Spawner + CryptoRng>(
         &mut self,
         context: E,
         consensus_context: SimplexContext<BlockCommitment, ValidatorKey>,
@@ -1123,11 +1485,13 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             consensus_context.parent.1,
         );
         let id = self.prepared.begin();
-        if let Some(prefix) = self
+        if let Some((prefix, early_frames)) = self
             .build_prepared_prefix(context, consensus_context, ancestry)
             .await
+            && self.prepared.finish(id, key, prefix)
+            && let (Some(sender), Some(frames)) = (self.early_sender.as_ref(), early_frames)
         {
-            self.prepared.finish(id, key, prefix);
+            sender(&frames, &self.me);
         }
         Handoff::Wait
     }
@@ -1269,13 +1633,8 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             let empty_cols = (0..self.participants.len())
                 .map(|_| Tags::new(self.tag_bits))
                 .collect();
-            let encoded = encode_columns_with(
-                &self.participants,
-                round,
-                digest,
-                empty_cols,
-                &self.strategy,
-            );
+            let encoded =
+                encode_columns_with(&self.participants, digest, empty_cols, &self.strategy);
             self.built.insert_encoded(digest, encoded);
             self.leader_reports.insert(round, digest, Report::empty());
             return Some(digested);
@@ -1305,7 +1664,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             let digested = Digested::precomputed(block, digest);
             let col_tags =
                 transpose_columns_with(tag_bits, participants.len(), &submissions, &strategy);
-            let encoded = encode_columns_with(&participants, round, digest, col_tags, &strategy);
+            let encoded = encode_columns_with(&participants, digest, col_tags, &strategy);
             (digested, encoded)
         });
         let (verdicts_res, build_opt) = futures::future::join(check_fut, build_fut).await;
@@ -1413,16 +1772,19 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             None
         };
 
+        let own_idx = self.my_index.get() as usize;
         let Some((added, added_txs, added_entries, added_digests)) = added_batch else {
             let tx_len = prefix.transactions.len();
             let report = report_from_rejected(tx_len, &prefix.rejected);
             let participants = self.participants.clone();
+            let tag_bits = self.tag_bits;
             let strategy = self.strategy.clone();
             let prefix_height = prefix.height;
             let transactions = prefix.transactions;
             let encoded_body = prefix.body_parts.into_encoded();
             let col_tags = prefix.col_tags;
-            let (digested, encoded) = run_blocking(&context, "propose_finalize", move || {
+            let early_id = prefix.early_id;
+            let (digested, split_or_full) = run_blocking(&context, "propose_finalize", move || {
                 let block = Block::with_encoded_body(
                     consensus_context,
                     prefix_height,
@@ -1432,16 +1794,45 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
                 );
                 let digest = block.digest();
                 let digested = Digested::precomputed(block, digest);
-                let encoded =
-                    encode_columns_with(&participants, round, digest, col_tags, &strategy);
-                (digested, encoded)
+                if let Some(early_id) = early_id {
+                    let propose = encode_final_columns_with(
+                        &participants,
+                        own_idx,
+                        digest,
+                        early_id,
+                        tag_bits,
+                        None,
+                        &strategy,
+                    );
+                    (digested, Ok((participants, col_tags, propose)))
+                } else {
+                    let encoded = encode_columns_with(&participants, digest, col_tags, &strategy);
+                    (digested, Err(encoded))
+                }
             })
             .await?;
             let digest = digested.digest();
             if !prefix.tx_digests.is_empty() {
                 self.block_digests.insert(digest, prefix.tx_digests);
             }
-            self.built.insert_encoded(digest, encoded);
+            match split_or_full {
+                Ok((participants, col_tags, propose)) => {
+                    // Empty-tail ColumnFinal (50 B) uses high priority. It is sent when our own
+                    // Notarize is reported, normally behind the shard and the vote.
+                    self.built.insert_split(
+                        digest,
+                        self.tag_bits,
+                        0,
+                        participants,
+                        own_idx,
+                        col_tags,
+                        None,
+                        propose,
+                        true,
+                    );
+                }
+                Err(encoded) => self.built.insert_encoded(digest, encoded),
+            }
             self.leader_reports.insert(round, digest, report);
             #[cfg(test)]
             self.prepared.record_hit(round, digest, tx_len);
@@ -1457,8 +1848,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
         combined_digests.extend_from_slice(&added_digests);
         let combined_digests = Arc::new(combined_digests);
 
-        // Poll the checker alongside incremental body assembly, block hashing, and in-place
-        // column extension and encoding.
+        // Poll the checker alongside incremental body assembly, block hashing, and column work.
         let check_fut = self.checker.check_block(self.my_index, added_entries);
         let tag_bits = self.tag_bits;
         let participants = self.participants.clone();
@@ -1467,6 +1857,7 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
         let mut transactions = prefix.transactions;
         let body_parts = prefix.body_parts;
         let prefix_col_tags = prefix.col_tags;
+        let early_id = prefix.early_id;
         let build_fut = run_blocking(&context, "propose_topup_build", move || {
             let encoded_body = body_parts.append_and_encode(&added_txs, &strategy);
             transactions.extend(added_txs);
@@ -1479,12 +1870,31 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
             );
             let digest = block.digest();
             let digested = Digested::precomputed(block, digest);
-            let added_cols =
+            let added_len = added.len();
+            let mut added_cols =
                 transpose_columns_with(tag_bits, participants.len(), &added, &strategy);
+            if let Some(early_id) = early_id {
+                let propose = encode_final_columns_with(
+                    &participants,
+                    own_idx,
+                    digest,
+                    early_id,
+                    tag_bits,
+                    Some(&added_cols),
+                    &strategy,
+                );
+                // Keep only own_tail because remote peers' tails live once inside propose.
+                let own_tail = added_cols.swap_remove(own_idx);
+                drop(added_cols);
+                return (
+                    digested,
+                    Ok((participants, prefix_col_tags, added_len, own_tail, propose)),
+                );
+            }
             let encoded = if prefix_col_tags.is_empty() {
-                encode_columns_with(&participants, round, digest, added_cols, &strategy)
+                encode_columns_with(&participants, digest, added_cols, &strategy)
             } else {
-                let combined_col_bytes = Tags::packed_len(tag_bits, prefix_len + added.len());
+                let combined_col_bytes = Tags::packed_len(tag_bits, prefix_len + added_len);
                 let pairs: Vec<(usize, (Tags, Tags))> = prefix_col_tags
                     .into_iter()
                     .zip(added_cols)
@@ -1501,25 +1911,41 @@ impl<C: TagChecker, S: Strategy> Application<C, S> {
                                 base.extend_from_tags(&extra);
                                 base
                             };
-                            let col = Column {
-                                round,
+                            let msg = ColumnMessage::Full(Column {
                                 block: digest,
                                 tags,
-                            };
-                            (participants[idx].clone(), IoBuf::from(col.encode()))
+                            });
+                            (participants[idx].clone(), IoBuf::from(msg.encode()))
                         },
                     );
                 Arc::new(encoded_cols)
             };
-            (digested, encoded)
+            (digested, Err(encoded))
         });
         let (verdicts_res, build_opt) = futures::future::join(check_fut, build_fut).await;
         let added_verdicts = verdicts_res.ok()?;
-        let (digested, encoded) = build_opt?;
+        let (digested, split_or_full) = build_opt?;
         let digest = digested.digest();
         let report = report_from_prefix_and_added(prefix_len, &prefix.rejected, &added_verdicts);
         self.block_digests.insert(digest, combined_digests);
-        self.built.insert_encoded(digest, encoded);
+        match split_or_full {
+            Ok((participants, prefix_col_tags, tail_len, own_tail, propose)) => {
+                // Non-empty top-up ColumnFinal uses low priority so tail bytes normally stay
+                // behind votes.
+                self.built.insert_split(
+                    digest,
+                    self.tag_bits,
+                    tail_len,
+                    participants,
+                    own_idx,
+                    prefix_col_tags,
+                    Some(own_tail),
+                    propose,
+                    false,
+                );
+            }
+            Err(encoded) => self.built.insert_encoded(digest, encoded),
+        }
         self.leader_reports.insert(round, digest, report);
         #[cfg(test)]
         self.prepared.record_hit(round, digest, tx_len);
@@ -4246,6 +4672,7 @@ mod tests {
                 tx_digests: Arc::new(Vec::new()),
                 body_parts: CompactTxBody::new(),
                 col_tags: Vec::new(),
+                early_id: None,
                 rejected: Vec::new(),
             };
 
@@ -4587,7 +5014,11 @@ mod tests {
             let subs_order = [&sub_prefix, &sub_late1, &sub_late2];
             for (v, (_, raw)) in encoded_cols.iter().enumerate() {
                 let mut cur = Copying(raw.as_ref());
-                let col = Column::read_cfg(&mut cur, &(25, 16)).unwrap();
+                let ColumnMessage::Full(col) =
+                    ColumnMessage::read_cfg(&mut cur, &(25, 16)).unwrap()
+                else {
+                    panic!("get_encoded must return ColumnMessage::Full");
+                };
                 assert_eq!(col.tags.len(), 3);
                 for (i, sub) in subs_order.iter().enumerate() {
                     assert_eq!(col.tags.get(i), sub.tags.get(v));
@@ -5398,6 +5829,444 @@ mod tests {
     }
 
     #[test]
+    fn early_column_sent_on_prepare_topup_dropped_prefix_and_superseded() {
+        use commonware_codec::Decode as _;
+
+        type RecordedBatch = (Vec<(ValidatorKey, IoBuf)>, bool);
+
+        #[derive(Clone, Default)]
+        struct RecordingEarlySender {
+            batches: Arc<Mutex<Vec<RecordedBatch>>>,
+        }
+
+        impl ColumnSender for RecordingEarlySender {
+            fn send_encoded_columns(
+                &self,
+                items: &[(ValidatorKey, IoBuf)],
+                _me: &ValidatorKey,
+                _filter: Option<&Recipients<ValidatorKey>>,
+                priority: bool,
+            ) {
+                self.batches.lock().push((items.to_vec(), priority));
+            }
+        }
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_APP_EARLY_COL", 6);
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let me = fix.participants[0].clone();
+
+        deterministic::Runner::seeded(142).start(move |context| async move {
+            let genesis = Digested::compute(Block::genesis(test_coding_cfg()), &Sequential).await;
+            let parent = Digested::compute(
+                Block::new(
+                    SimplexContext {
+                        round: Round::new(Epoch::zero(), View::new(1)),
+                        leader: fix.participants[1].clone(),
+                        parent: (View::zero(), test_commitment(genesis.digest())),
+                    },
+                    Height::new(1),
+                    None,
+                    Vec::new(),
+                ),
+                &Sequential,
+            )
+            .await;
+            let parent_commit = test_commitment(parent.digest());
+            let parent_r = sign_empty_notarization(&fix, 1, 0, parent_commit);
+
+            let sub_with_tags = |sender_byte: u8, nonce: u64, seed_byte: u8| -> Submission {
+                let mut tags = Tags::new(25);
+                for v in 0..6u8 {
+                    let key = crate::tag::TagKey::new([seed_byte.wrapping_add(v); 32]);
+                    let tag = key.tag(
+                        Binding::None,
+                        Epoch::zero(),
+                        Participant::new(0),
+                        &Sha256Digest::from([seed_byte; 32]),
+                        25,
+                    );
+                    tags.push(&tag);
+                }
+                Submission {
+                    transaction: Transaction {
+                        account: Account::from_bytes([sender_byte; 32]),
+                        epoch: Epoch::zero(),
+                        nonce,
+                        to: Account::from_bytes([99u8; 32]),
+                        amount: 10 + nonce,
+                    },
+                    tags,
+                }
+            };
+
+            let early_tx_sender = RecordingEarlySender::default();
+            let pool = SharedPool::new(16, 64);
+            let notarizations = NotarizationCache::new();
+            notarizations.insert(parent_r.clone());
+            let built = BuiltColumns::new();
+            let mut app = Application::new(Config {
+                me: me.clone(),
+                participants: participants.clone(),
+                scheme: fix.schemes[0].clone(),
+                engine_epoch: Epoch::zero(),
+                key_epocher: FixedEpocher::new(NZU64!(100)),
+                max_transactions: 16,
+                tag_bits: 25,
+                pool: pool.clone(),
+                checker: GateChecker::new(),
+                notarizations: notarizations.clone(),
+                built: built.clone(),
+                leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
+            })
+            .with_early_column_sender(early_tx_sender.clone());
+
+            // 1. Empty pool prepare sends no Early frames.
+            let r2 = Round::new(Epoch::zero(), View::new(2));
+            let ctx2 = SimplexContext {
+                round: r2,
+                leader: me.clone(),
+                parent: (View::new(1), parent_commit),
+            };
+            let _ = app
+                .prepare(
+                    (context.child("prep_empty"), ctx2.clone()),
+                    from_iter([parent.clone()]),
+                    (),
+                )
+                .await;
+            assert!(early_tx_sender.batches.lock().is_empty());
+
+            // 2. Non-empty prepare sends low-priority Early with one shared random EarlyId and
+            // exact per-recipient tag columns. A 0%-top-up propose stores high-priority empty-tail
+            // Final carrying that same EarlyId, and Plan::Forward builds matching Full.
+            let s1 = sub_with_tags(1, 0, 1);
+            pool.insert(s1.clone());
+            let _ = app
+                .prepare(
+                    (context.child("prep_hit"), ctx2.clone()),
+                    from_iter([parent.clone()]),
+                    (),
+                )
+                .await;
+            let (early_items, early_prio) = early_tx_sender.batches.lock().remove(0);
+            assert!(!early_prio, "Early columns must use low priority");
+            assert_eq!(early_items.len(), 5, "Early frames skip self");
+
+            let blk2 = app
+                .propose(
+                    (context.child("prop_hit"), ctx2.clone()),
+                    from_iter([parent.clone()]),
+                    (),
+                )
+                .await
+                .unwrap();
+            let (final_items, final_prio) = built.take_propose(&blk2.digest()).unwrap();
+            assert!(final_prio, "empty-tail Final must use high priority");
+            assert_eq!(final_items.len(), 5);
+            let mut id_prep2: Option<EarlyId> = None;
+            let mut seen_cols = Vec::with_capacity(5);
+            for ((ep, eb), (fp, fb)) in early_items.iter().zip(final_items.iter()) {
+                assert_eq!(ep, fp);
+                let recip_idx = participants.position(ep).expect("known recipient");
+                assert_ne!(recip_idx, 0, "self must not appear in remote Early frames");
+                let ColumnMessage::Early(e) =
+                    ColumnMessage::decode_cfg(eb.clone(), &(25, 16)).unwrap()
+                else {
+                    panic!("expected Early");
+                };
+                let ColumnMessage::Final(f) =
+                    ColumnMessage::decode_cfg(fb.clone(), &(25, 16)).unwrap()
+                else {
+                    panic!("expected Final");
+                };
+                let expected_id = *id_prep2.get_or_insert(e.id);
+                assert_eq!(
+                    e.id, expected_id,
+                    "all Early frames of a prepare share one id"
+                );
+                assert_eq!(
+                    f.early_id, expected_id,
+                    "Final must carry prepare's EarlyId"
+                );
+                assert_eq!(f.block, blk2.digest());
+                assert!(f.tail_tags.is_empty());
+                let mut expected_col = Tags::new(25);
+                expected_col.push(&s1.tags.get(recip_idx).unwrap());
+                assert_eq!(
+                    e.tags, expected_col,
+                    "recipient {recip_idx} must receive its own tag column"
+                );
+                seen_cols.push(e.tags);
+            }
+            for i in 0..seen_cols.len() {
+                for j in (i + 1)..seen_cols.len() {
+                    assert_ne!(
+                        seen_cols[i], seen_cols[j],
+                        "test fixture must assign distinct columns per recipient"
+                    );
+                }
+            }
+            let id_prep2 = id_prep2.unwrap();
+
+            // Preparing a second time for the exact same (round, parent) and pool content must
+            // draw a fresh random EarlyId (catches deriving EarlyId from round, parent, or tags).
+            let _ = app
+                .prepare(
+                    (context.child("prep_hit_repeat"), ctx2),
+                    from_iter([parent.clone()]),
+                    (),
+                )
+                .await;
+            let (early_repeat, _) = early_tx_sender.batches.lock().remove(0);
+            assert_eq!(early_repeat.len(), 5);
+            let mut id_prep2_repeat: Option<EarlyId> = None;
+            for (_, eb) in &early_repeat {
+                let ColumnMessage::Early(e) =
+                    ColumnMessage::decode_cfg(eb.clone(), &(25, 16)).unwrap()
+                else {
+                    panic!("expected Early");
+                };
+                let expected = *id_prep2_repeat.get_or_insert(e.id);
+                assert_eq!(e.id, expected);
+            }
+            assert_ne!(
+                id_prep2_repeat.unwrap(),
+                id_prep2,
+                "same (round, parent) and pool prepare must draw a fresh random EarlyId"
+            );
+
+            let fwd = built
+                .forward_columns(
+                    &blk2.digest(),
+                    &Recipients::One(fix.participants[2].clone()),
+                    &me,
+                )
+                .unwrap();
+            assert_eq!(fwd.len(), 1);
+            assert!(matches!(
+                ColumnMessage::decode_cfg(fwd[0].1.clone(), &(25, 16)).unwrap(),
+                ColumnMessage::Full(ref c) if c.block == blk2.digest() && c.tags.len() == 1
+            ));
+
+            // 3. Top-up propose draws a fresh EarlyId and produces low-priority Final with
+            // per-recipient tail tags matching Full.
+            let r3 = Round::new(Epoch::zero(), View::new(3));
+            let ctx3 = SimplexContext {
+                round: r3,
+                leader: me.clone(),
+                parent: (View::new(1), parent_commit),
+            };
+            let _ = app
+                .prepare(
+                    (context.child("prep_topup"), ctx3.clone()),
+                    from_iter([parent.clone()]),
+                    (),
+                )
+                .await;
+            let (early3, _) = early_tx_sender.batches.lock().remove(0);
+            let s2 = sub_with_tags(2, 0, 2);
+            pool.insert(s2.clone());
+            let blk3 = app
+                .propose(
+                    (context.child("prop_topup"), ctx3),
+                    from_iter([parent.clone()]),
+                    (),
+                )
+                .await
+                .unwrap();
+            let (final3, final3_prio) = built.take_propose(&blk3.digest()).unwrap();
+            assert!(!final3_prio, "top-up Final with tail must use low priority");
+            let full3 = built.get_encoded(&blk3.digest()).unwrap();
+            let mut id_prep3: Option<EarlyId> = None;
+            for (((ep, eb), (_, fb)), (_, fullb)) in early3
+                .iter()
+                .zip(final3.iter())
+                .zip(full3.iter().filter(|(p, _)| p != &me))
+            {
+                let recip_idx = participants.position(ep).expect("known recipient");
+                let ColumnMessage::Early(e) =
+                    ColumnMessage::decode_cfg(eb.clone(), &(25, 16)).unwrap()
+                else {
+                    panic!("expected Early");
+                };
+                let ColumnMessage::Final(f) =
+                    ColumnMessage::decode_cfg(fb.clone(), &(25, 16)).unwrap()
+                else {
+                    panic!("expected Final");
+                };
+                let ColumnMessage::Full(full) =
+                    ColumnMessage::decode_cfg(fullb.clone(), &(25, 16)).unwrap()
+                else {
+                    panic!("expected Full");
+                };
+                let expected_id = *id_prep3.get_or_insert(e.id);
+                assert_eq!(e.id, expected_id);
+                assert_eq!(f.early_id, expected_id);
+                assert_eq!(e.tags.len(), 1);
+                assert_eq!(f.tail_tags.len(), 1);
+                let mut exp_early = Tags::new(25);
+                exp_early.push(&s1.tags.get(recip_idx).unwrap());
+                let mut exp_tail = Tags::new(25);
+                exp_tail.push(&s2.tags.get(recip_idx).unwrap());
+                assert_eq!(e.tags, exp_early);
+                assert_eq!(f.tail_tags, exp_tail);
+                let mut combined = e.tags;
+                combined.extend_from_tags(&f.tail_tags);
+                assert_eq!(
+                    combined, full.tags,
+                    "peer {ep:?} Early+Final must equal Full"
+                );
+            }
+            let id_prep3 = id_prep3.unwrap();
+            assert_ne!(
+                id_prep3, id_prep2,
+                "distinct prepares must draw distinct EarlyIds"
+            );
+
+            // Forward resend after take_propose reconstructs Full from propose_frames tail bytes.
+            let fwd3 = built
+                .forward_columns(
+                    &blk3.digest(),
+                    &Recipients::One(fix.participants[3].clone()),
+                    &me,
+                )
+                .unwrap();
+            assert_eq!(fwd3.len(), 1);
+            let ColumnMessage::Full(fwd_col) =
+                ColumnMessage::decode_cfg(fwd3[0].1.clone(), &(25, 16)).unwrap()
+            else {
+                panic!("expected Full from forward_columns");
+            };
+            let ColumnMessage::Full(exp_col) =
+                ColumnMessage::decode_cfg(full3[3].1.clone(), &(25, 16)).unwrap()
+            else {
+                panic!("expected Full from get_encoded");
+            };
+            assert_eq!(fwd_col, exp_col);
+
+            // 3b. Parent switch prepare draws yet another fresh EarlyId with matching recipient
+            // columns across all remote peers.
+            let parent2 = Digested::compute(
+                Block::new(
+                    SimplexContext {
+                        round: Round::new(Epoch::zero(), View::new(2)),
+                        leader: fix.participants[2].clone(),
+                        parent: (View::new(1), parent_commit),
+                    },
+                    Height::new(2),
+                    Some(parent_r.clone()),
+                    Vec::new(),
+                ),
+                &Sequential,
+            )
+            .await;
+            let parent2_commit = test_commitment(parent2.digest());
+            let parent2_r = sign_empty_notarization(&fix, 2, 0, parent2_commit);
+            notarizations.insert(parent2_r);
+            let ctx_p2 = SimplexContext {
+                round: Round::new(Epoch::zero(), View::new(4)),
+                leader: me.clone(),
+                parent: (View::new(2), parent2_commit),
+            };
+            let _ = app
+                .prepare(
+                    (context.child("prep_parent_switch"), ctx_p2),
+                    from_iter([parent2, parent.clone()]),
+                    (),
+                )
+                .await;
+            let (early_p2, early_p2_prio) = early_tx_sender.batches.lock().remove(0);
+            assert!(!early_p2_prio);
+            assert_eq!(early_p2.len(), 5);
+            let mut id_p2: Option<EarlyId> = None;
+            for (ep, eb) in &early_p2 {
+                let recip_idx = participants.position(ep).expect("known recipient");
+                let ColumnMessage::Early(e) =
+                    ColumnMessage::decode_cfg(eb.clone(), &(25, 16)).unwrap()
+                else {
+                    panic!("expected Early");
+                };
+                let expected_id = *id_p2.get_or_insert(e.id);
+                assert_eq!(e.id, expected_id);
+                let mut exp_col = Tags::new(25);
+                exp_col.push(&s1.tags.get(recip_idx).unwrap());
+                exp_col.push(&s2.tags.get(recip_idx).unwrap());
+                assert_eq!(e.tags, exp_col);
+            }
+            let id_p2 = id_p2.unwrap();
+            assert_ne!(id_p2, id_prep2);
+            assert_ne!(id_p2, id_prep3);
+
+            // 4. Dropped prefix (cold propose for different round) stores low-priority Full.
+            let r4 = Round::new(Epoch::zero(), View::new(5));
+            let ctx4 = SimplexContext {
+                round: r4,
+                leader: me.clone(),
+                parent: (View::new(1), parent_commit),
+            };
+            let blk4 = app
+                .propose(
+                    (context.child("prop_cold"), ctx4),
+                    from_iter([parent.clone()]),
+                    (),
+                )
+                .await
+                .unwrap();
+            let (cold_items, cold_prio) = built.take_propose(&blk4.digest()).unwrap();
+            assert!(!cold_prio, "cold Full must use low priority");
+            for (_, buf) in cold_items.iter() {
+                assert!(matches!(
+                    ColumnMessage::decode_cfg(buf.clone(), &(25, 16)).unwrap(),
+                    ColumnMessage::Full(_)
+                ));
+            }
+
+            // 5. Superseded prepare sends no Early frames once superseded.
+            let checker_slow = GateChecker::new();
+            let (entered_rx, release_tx) = checker_slow.arm_pause();
+            let early_sup = RecordingEarlySender::default();
+            let app_sup = Application::new(Config {
+                me: me.clone(),
+                participants,
+                scheme: fix.schemes[0].clone(),
+                engine_epoch: Epoch::zero(),
+                key_epocher: FixedEpocher::new(NZU64!(100)),
+                max_transactions: 16,
+                tag_bits: 25,
+                pool,
+                checker: checker_slow,
+                notarizations,
+                built,
+                leader_reports: LeaderReports::new(),
+                block_digests: BlockDigests::new(),
+            })
+            .with_early_column_sender(early_sup.clone());
+            let r5 = Round::new(Epoch::zero(), View::new(6));
+            let ctx5 = SimplexContext {
+                round: r5,
+                leader: me,
+                parent: (View::new(1), parent_commit),
+            };
+            let mut app_a = app_sup.clone();
+            let app_b = app_sup;
+            let h_a = context.child("sup_a").spawn(move |ctx| async move {
+                let _ = app_a.prepare((ctx, ctx5), from_iter([parent]), ()).await;
+            });
+            let _ = entered_rx.await;
+            // Calling take on a different key supersedes the in-flight prepare.
+            let _ = app_b.prepared.take((r4, View::new(1), parent_commit));
+            release_tx.send_lossy(());
+            let _ = h_a.await;
+            assert!(
+                early_sup.batches.lock().is_empty(),
+                "superseded prepare must not send Early columns"
+            );
+        });
+    }
+
+    #[test]
     fn per_column_passes_supply_byte_work_multipliers() {
         #[derive(Clone, Debug, Default)]
         struct RecordingStrategy {
@@ -5569,10 +6438,49 @@ mod tests {
         assert_eq!(*strategy.calls.lock(), vec![(6, expected_gather)]);
         strategy.calls.lock().clear();
 
-        // 2. encode_columns_with.
+        // 2. encode_early_columns_with pass.
+        let _ = encode_early_columns_with(&participants, 0, [0x42; 16], &cols, &strategy);
+        assert_eq!(*strategy.calls.lock(), vec![(6, expected_gather)]);
+        strategy.calls.lock().clear();
+
+        // 3. encode_final_columns_with: empty tail passes multiplier 0, and a 4-tx tail passes
+        // its packed byte length.
+        let _ = encode_final_columns_with(
+            &participants,
+            0,
+            Sha256Digest::from([1u8; 32]),
+            [0x42; 16],
+            25,
+            None,
+            &strategy,
+        );
+        assert_eq!(*strategy.calls.lock(), vec![(6, 0)]);
+        strategy.calls.lock().clear();
+
+        let tail_subs: Vec<(Sha256Digest, Arc<Submission>)> = (0..4u64)
+            .map(|i| {
+                let s = make_sub(2, i);
+                (s.transaction.digest(), Arc::new(s))
+            })
+            .collect();
+        let tail_cols = transpose_columns_with(25, 6, &tail_subs, &strategy);
+        strategy.calls.lock().clear();
+        let expected_4 = Tags::packed_len(25, 4);
+        let _ = encode_final_columns_with(
+            &participants,
+            0,
+            Sha256Digest::from([1u8; 32]),
+            [0x42; 16],
+            25,
+            Some(&tail_cols),
+            &strategy,
+        );
+        assert_eq!(*strategy.calls.lock(), vec![(6, expected_4)]);
+        strategy.calls.lock().clear();
+
+        // 4. encode_columns_with (cold Full).
         let _ = encode_columns_with(
             &participants,
-            Round::new(Epoch::zero(), View::new(1)),
             Sha256Digest::from([1u8; 32]),
             cols,
             &strategy,
@@ -5580,7 +6488,7 @@ mod tests {
         assert_eq!(*strategy.calls.lock(), vec![(6, expected_gather)]);
         strategy.calls.lock().clear();
 
-        // 3. Top-up Full pairs map in Application::propose.
+        // 5. Top-up Full pairs map in Application::propose without an early sender.
         deterministic::Runner::seeded(143).start(move |context| async move {
             let genesis = Digested::compute(Block::genesis(test_coding_cfg()), &Sequential).await;
             let parent = Digested::compute(

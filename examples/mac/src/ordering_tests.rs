@@ -8,14 +8,14 @@ use crate::{
     },
     checker::{CheckEntry, Checker, Config as CheckerConfig, Mailbox as CheckerMailbox, Stopped},
     column::{ColumnSender, Columns, NetworkSender, ReceiverActor as ColumnReceiver},
-    gate::{Gated, MacVoteGate, VoteGateConfig},
+    gate::{Gated, MacVoteGate, VerifyObservation, VoteGateConfig},
     pool::{InsertResult, SharedPool},
     report::{self, Report},
     scheme::{Fixture, Reports, fixture},
     tag::{Binding, Tag, Tags},
     types::{
-        Account, Block, BlockCfg, BlockCommitment, CodedBlock, Column, ConsensusScheme,
-        MarshalVariant, StoredCodedBlock, Submission, Transaction, ValidatorKey,
+        Account, Block, BlockCfg, BlockCommitment, CodedBlock, ColumnMessage, ConsensusScheme,
+        EarlyId, MarshalVariant, StoredCodedBlock, Submission, Transaction, ValidatorKey,
     },
 };
 use commonware_actor::{Feedback, Unreliable};
@@ -108,9 +108,13 @@ impl TagChecker for TestChecker {
 struct FilterColumnSender<S: P2pSender<PublicKey = ValidatorKey>> {
     inner: NetworkSender<S>,
     withhold: Arc<HashSet<ValidatorKey>>,
+    drop_early_for: Arc<HashSet<ValidatorKey>>,
     drop_first_for: Arc<HashSet<ValidatorKey>>,
-    dropped_once: Arc<Mutex<HashSet<(ValidatorKey, Round)>>>,
-    forwarded: Arc<Mutex<Vec<(ValidatorKey, Round, Sha256Digest)>>>,
+    dropped_once: Arc<Mutex<HashSet<(ValidatorKey, Sha256Digest)>>>,
+    forwarded: Arc<Mutex<Vec<(ValidatorKey, Sha256Digest)>>>,
+    sent_early_ids: Arc<Mutex<Vec<EarlyId>>>,
+    sent_finals: Arc<Mutex<Vec<(Sha256Digest, EarlyId)>>>,
+    sent_fulls: Arc<Mutex<Vec<Sha256Digest>>>,
 }
 
 impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for FilterColumnSender<S> {
@@ -119,8 +123,9 @@ impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for FilterColumnSender
         items: &[(ValidatorKey, commonware_runtime::IoBuf)],
         me: &ValidatorKey,
         filter: Option<&Recipients<ValidatorKey>>,
+        priority: bool,
     ) {
-        use commonware_codec::{Copying, ReadExt as _};
+        use commonware_codec::{Copying, Decode as _};
 
         let mut allowed = Vec::new();
         for (peer, buf) in items {
@@ -140,20 +145,48 @@ impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for FilterColumnSender
             if self.withhold.contains(peer) {
                 continue;
             }
-            if self.drop_first_for.contains(peer) {
-                let mut cur = Copying(buf.as_ref());
-                let round = Round::read(&mut cur).expect("encoded column starts with round");
-                let block = Sha256Digest::read(&mut cur).expect("encoded column carries block");
-                let key = (peer.clone(), round);
-                let mut dropped = self.dropped_once.lock();
-                if dropped.insert(key) {
+            let need_early = self.drop_early_for.contains(peer);
+            let need_first = self.drop_first_for.contains(peer);
+            if need_early || need_first {
+                let msg = ColumnMessage::decode_cfg(Copying(buf.as_ref()), &(TAG_BITS, MAX_TXS))
+                    .expect("encoded column message decodes cleanly");
+                if need_early && matches!(msg, ColumnMessage::Early(_)) {
                     continue;
                 }
-                self.forwarded.lock().push((peer.clone(), round, block));
+                if need_first {
+                    match msg {
+                        ColumnMessage::Early(_) => continue,
+                        ColumnMessage::Final(final_msg) => {
+                            if self
+                                .dropped_once
+                                .lock()
+                                .insert((peer.clone(), final_msg.block))
+                            {
+                                continue;
+                            }
+                        }
+                        ColumnMessage::Full(col) => {
+                            if self.dropped_once.lock().insert((peer.clone(), col.block)) {
+                                continue;
+                            }
+                            self.forwarded.lock().push((peer.clone(), col.block));
+                        }
+                    }
+                }
             }
             allowed.push((peer.clone(), buf.clone()));
         }
-        self.inner.send_encoded_columns(&allowed, me, None);
+        if let Some((_, first_buf)) = allowed.first() {
+            match ColumnMessage::decode_cfg(Copying(first_buf.as_ref()), &(TAG_BITS, MAX_TXS))
+                .expect("encoded column message decodes cleanly")
+            {
+                ColumnMessage::Early(e) => self.sent_early_ids.lock().push(e.id),
+                ColumnMessage::Final(f) => self.sent_finals.lock().push((f.block, f.early_id)),
+                ColumnMessage::Full(c) => self.sent_fulls.lock().push(c.block),
+            }
+        }
+        self.inner
+            .send_encoded_columns(&allowed, me, None, priority);
     }
 }
 
@@ -221,6 +254,7 @@ struct NodeEvents {
     notarizes: Vec<(Round, BlockCommitment, SystemTime, Report)>,
     finalizes: Vec<(Round, BlockCommitment)>,
     nullifications: Vec<Round>,
+    verify_observations: Vec<VerifyObservation>,
 }
 
 #[derive(Clone, Default)]
@@ -347,6 +381,7 @@ struct ObservedInner<I> {
     inner: I,
     context: Arc<deterministic::Context>,
     events: Arc<Mutex<NodeEvents>>,
+    stall_propose: Arc<Mutex<Option<oneshot::Sender<oneshot::Sender<BlockCommitment>>>>>,
 }
 
 impl<I> Automaton for ObservedInner<I>
@@ -361,7 +396,15 @@ where
         &mut self,
         context: Self::Context,
     ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
-        self.inner.propose(context)
+        let stall = self.stall_propose.lock().take();
+        async move {
+            if let Some(tx) = stall {
+                let (hold_tx, never_rx) = oneshot::channel();
+                tx.send_lossy(hold_tx);
+                return never_rx;
+            }
+            self.inner.propose(context).await
+        }
     }
 
     #[allow(clippy::async_yields_async)]
@@ -633,7 +676,11 @@ struct NodeHandle {
     pool: SharedPool,
     ledger: TestLedger,
     columns: Columns,
-    forwarded: Arc<Mutex<Vec<(ValidatorKey, Round, Sha256Digest)>>>,
+    forwarded: Arc<Mutex<Vec<(ValidatorKey, Sha256Digest)>>>,
+    sent_early_ids: Arc<Mutex<Vec<EarlyId>>>,
+    sent_finals: Arc<Mutex<Vec<(Sha256Digest, EarlyId)>>>,
+    sent_fulls: Arc<Mutex<Vec<Sha256Digest>>>,
+    stall_propose: Arc<Mutex<Option<oneshot::Sender<oneshot::Sender<BlockCommitment>>>>>,
     events: Arc<Mutex<NodeEvents>>,
     handles: Vec<Handle<()>>,
 }
@@ -642,6 +689,19 @@ impl NodeHandle {
     fn stop(self) {
         for h in self.handles {
             h.abort();
+        }
+    }
+
+    async fn stop_and_wait(self) {
+        let handles = self.handles;
+        for h in &handles {
+            h.abort();
+        }
+        drop(self.checker);
+        drop(self.marshal);
+        drop(self.app);
+        for h in handles {
+            let _ = h.await;
         }
     }
 }
@@ -691,6 +751,7 @@ async fn start_validator(
         key_epoch_len,
         fixed_report,
         initial_withhold,
+        HashSet::new(),
         drop_first_for,
         ShardFault::None,
     )
@@ -709,6 +770,7 @@ async fn start_validator_with_fault(
     key_epoch_len: NonZeroU64,
     fixed_report: Option<bool>,
     initial_withhold: HashSet<ValidatorKey>,
+    drop_early_for: HashSet<ValidatorKey>,
     drop_first_for: HashSet<ValidatorKey>,
     shard_fault: ShardFault,
 ) -> NodeHandle {
@@ -765,12 +827,19 @@ async fn start_validator_with_fault(
     );
     let col_h = col_actor.start();
     let forwarded = Arc::new(Mutex::new(Vec::new()));
+    let sent_early_ids = Arc::new(Mutex::new(Vec::new()));
+    let sent_finals = Arc::new(Mutex::new(Vec::new()));
+    let sent_fulls = Arc::new(Mutex::new(Vec::new()));
     let col_sender = FilterColumnSender {
         inner: NetworkSender::new(col_tx),
         withhold: Arc::new(initial_withhold),
+        drop_early_for: Arc::new(drop_early_for),
         drop_first_for: Arc::new(drop_first_for),
         dropped_once: Arc::new(Mutex::new(HashSet::new())),
         forwarded: Arc::clone(&forwarded),
+        sent_early_ids: Arc::clone(&sent_early_ids),
+        sent_finals: Arc::clone(&sent_finals),
+        sent_fulls: Arc::clone(&sent_fulls),
     };
 
     let resolver = marshal_resolver::init(
@@ -923,7 +992,8 @@ async fn start_validator_with_fault(
         built: built.clone(),
         leader_reports: leader_reports.clone(),
         block_digests: block_digests.clone(),
-    });
+    })
+    .with_early_column_sender(col_sender.clone());
     let marshaled = Marshaled::new(
         vctx.child("marshaled"),
         MarshaledConfig {
@@ -935,11 +1005,14 @@ async fn start_validator_with_fault(
             epocher: consensus_epocher,
         },
     );
+    let stall_propose = Arc::new(Mutex::new(None));
     let observed_inner = ObservedInner {
         inner: marshaled,
         context: Arc::new(vctx.child("obs_inner")),
         events: Arc::clone(&events),
+        stall_propose: Arc::clone(&stall_propose),
     };
+    let verify_events = Arc::clone(&events);
     let vote_gate = MacVoteGate::new(
         vctx.child("vote_gate"),
         VoteGateConfig {
@@ -954,11 +1027,13 @@ async fn start_validator_with_fault(
             leader_reports,
             block_digests,
         },
-    );
+    )
+    .with_verify_observer(move |obs| verify_events.lock().verify_observations.push(obs));
     let gated = ObservedGated {
         inner: Gated::new(
             observed_inner,
             me,
+            my_index,
             built,
             notarizations,
             col_sender,
@@ -1011,6 +1086,10 @@ async fn start_validator_with_fault(
         ledger,
         columns,
         forwarded,
+        sent_early_ids,
+        sent_finals,
+        sent_fulls,
+        stall_propose,
         events,
         handles,
     }
@@ -1027,7 +1106,7 @@ async fn setup_network(
     let max_size = commonware_p2p::max_message_size([
         simplex::max_payload_size::<ConsensusScheme, BlockCommitment>(N),
         marshal::max_payload_size::<MarshalVariant, ConsensusScheme>(N, &block_cfg),
-        Column::max_encode_size(TAG_BITS, MAX_TXS),
+        ColumnMessage::max_encode_size(TAG_BITS, MAX_TXS),
     ]);
     let (network, oracle) = Network::new_with_peers(
         context.child("network"),
@@ -1529,11 +1608,11 @@ fn withholding_columns_from_f_and_f_plus_one_validators() {
                 !fwd_events.is_empty(),
                 "Plan::Forward must retransmit dropped column to v5"
             );
-            let (peer, fwd_round, fwd_digest) = fwd_events.last().cloned().unwrap();
+            let (peer, fwd_digest) = fwd_events.last().cloned().unwrap();
             assert_eq!(peer, fix.participants[5]);
             let rx = nodes[5]
                 .columns
-                .subscribe(fix.participants[0].clone(), fwd_round, fwd_digest);
+                .subscribe(fix.participants[0].clone(), fwd_digest);
             assert!(
                 rx.await.is_ok(),
                 "v5 must receive column delivered through Plan::Forward"
@@ -1875,6 +1954,7 @@ fn no_notarize_vote_signed_before_report_recorded() {
                         None,
                         HashSet::new(),
                         HashSet::new(),
+                        HashSet::new(),
                         fault,
                     )
                     .await,
@@ -2105,6 +2185,7 @@ fn faulty_leader_partial_and_inconsistent_shards_nullified_and_chain_continues()
                                 "init",
                                 NZU64!(100),
                                 None,
+                                HashSet::new(),
                                 HashSet::new(),
                                 HashSet::new(),
                                 fault,
@@ -2340,6 +2421,461 @@ fn prepare_hook_fires_in_simplex_and_hits_in_propose() {
                 seen_digests.len(),
                 (N as usize) * 8,
                 "all 48 valid transfers must finalize across the chain"
+            );
+        });
+    });
+}
+
+#[test]
+fn early_column_mixed_delivery_and_forward_resend_identical_chain() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            // Drop Early columns to v5 (f = 1 peer) so v0..v4 verify prepared blocks via
+            // Early + Final while v5 recovers via Plan::Forward Full resends.
+            let mut drop_early = HashSet::new();
+            drop_early.insert(fix.participants[5].clone());
+            let mut nodes = Vec::new();
+            for i in 0..N as usize {
+                nodes.push(
+                    start_validator_with_fault(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "early_mix",
+                        "init",
+                        NZU64!(100),
+                        None,
+                        HashSet::new(),
+                        drop_early.clone(),
+                        HashSet::new(),
+                        ShardFault::None,
+                    )
+                    .await,
+                );
+            }
+
+            for (i, node) in nodes.iter().enumerate() {
+                let proposer = Participant::new(i as u32);
+                for nonce in 0..8u64 {
+                    let tx = Transaction {
+                        account: Account::from_bytes([(i as u8) + 21; 32]),
+                        epoch: Epoch::zero(),
+                        nonce,
+                        to: Account::from_bytes([91u8; 32]),
+                        amount: 10 + nonce,
+                    };
+                    let sub = make_submission(&nodes, tx, proposer, &[true; N as usize]).await;
+                    assert_eq!(node.pool.insert(sub), InsertResult::Inserted);
+                }
+            }
+
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, 12).await;
+            let chain = assert_same_chain(&refs, 12).await;
+
+            // Every non-empty transfer settles all-yes and once across all 6 validators.
+            let mut seen = HashSet::new();
+            for h in 1..=11u64 {
+                let blk = chain.get(&Height::new(h)).unwrap().inner();
+                let next = chain.get(&Height::new(h + 1)).unwrap().inner();
+                let r = next.notarization().expect("next block carries parent R");
+                assert!(report::all_yes(
+                    r.certificate.reports(),
+                    N,
+                    blk.transactions().len()
+                ));
+                for tx in blk.transactions() {
+                    assert!(seen.insert(tx.digest()));
+                }
+            }
+            assert_eq!(seen.len(), (N as usize) * 8);
+
+            // Validators 0..5 received Early + Final on non-empty prepared views.
+            let early_hits_fast: usize = nodes[..5]
+                .iter()
+                .map(|n| {
+                    n.events
+                        .lock()
+                        .verify_observations
+                        .iter()
+                        .filter(|o| o.column.early_arrived_at.is_some())
+                        .count()
+                })
+                .sum();
+            assert!(
+                early_hits_fast >= 4,
+                "expected v0..v5 to complete columns from Early + Final (got {early_hits_fast})"
+            );
+
+            // Validator 5 never saw Early, yet still verified cold blocks and received Full
+            // columns via Plan::Forward for prepared blocks.
+            {
+                let ev = nodes[5].events.lock();
+                assert!(
+                    !ev.verify_observations.is_empty(),
+                    "v5 must still verify and vote via Full / Plan::Forward"
+                );
+                assert!(
+                    ev.verify_observations
+                        .iter()
+                        .all(|o| o.column.early_arrived_at.is_none()),
+                    "v5 had Early dropped and must never observe early_arrived_at"
+                );
+            }
+            let early_rounds: HashSet<Round> = nodes[..5]
+                .iter()
+                .flat_map(|n| {
+                    n.events
+                        .lock()
+                        .verify_observations
+                        .iter()
+                        .filter(|o| o.column.early_arrived_at.is_some())
+                        .map(|o| o.round)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let mut v5_recovered_prepared = 0usize;
+            for blk in chain.values() {
+                let ctx = blk.inner().consensus_context();
+                if ctx.leader == fix.participants[5]
+                    || blk.inner().transactions().is_empty()
+                    || !early_rounds.contains(&ctx.round)
+                {
+                    continue;
+                }
+                let mut rx = nodes[5].columns.subscribe(ctx.leader.clone(), blk.digest());
+                if let Ok(rec) = rx.try_recv() {
+                    assert!(rec.delivery.early_arrived_at.is_none());
+                    v5_recovered_prepared += 1;
+                }
+            }
+            assert!(
+                v5_recovered_prepared >= 1,
+                "expected v5 to receive at least one Full column via Plan::Forward for a prepared block"
+            );
+        });
+    });
+}
+
+#[test]
+fn early_column_f_plus_one_drop_skips_view_and_chain_continues() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            // Validator 0 drops Early columns to f + 1 = 2 followers (v4, v5) on every
+            // prepared view it leads, so its prepared view stalls until certification_timeout
+            // and nullifies while the rest of the chain continues cleanly and settles.
+            let mut drop_early_v0 = HashSet::new();
+            drop_early_v0.insert(fix.participants[4].clone());
+            drop_early_v0.insert(fix.participants[5].clone());
+            let mut nodes = Vec::new();
+            for i in 0..N as usize {
+                let drop_early = if i == 0 {
+                    drop_early_v0.clone()
+                } else {
+                    HashSet::new()
+                };
+                nodes.push(
+                    start_validator_with_fault(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "early_f1",
+                        "init",
+                        NZU64!(100),
+                        None,
+                        HashSet::new(),
+                        drop_early,
+                        HashSet::new(),
+                        ShardFault::None,
+                    )
+                    .await,
+                );
+            }
+
+            // Seed every leader's pool so v0's prepared views are non-empty and send Early.
+            for (i, node) in nodes.iter().enumerate() {
+                let proposer = Participant::new(i as u32);
+                for nonce in 0..4u64 {
+                    let tx = Transaction {
+                        account: Account::from_bytes([(i as u8) + 41; 32]),
+                        epoch: Epoch::zero(),
+                        nonce,
+                        to: Account::from_bytes([95u8; 32]),
+                        amount: 10 + nonce,
+                    };
+                    let sub = make_submission(&nodes, tx, proposer, &[true; N as usize]).await;
+                    assert_eq!(node.pool.insert(sub), InsertResult::Inserted);
+                }
+            }
+
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, 10).await;
+            let chain = assert_same_chain(&refs, 10).await;
+
+            // At least one v0-led view (view % 6 == 0) was nullified because f + 1 followers
+            // never received Early, and the chain continued past it with all other leaders'
+            // transfers finalizing cleanly.
+            let saw_v0_nullified = nodes.iter().any(|n| {
+                n.events
+                    .lock()
+                    .nullifications
+                    .iter()
+                    .any(|r| r.view().get() % u64::from(N) == 0)
+            });
+            assert!(
+                saw_v0_nullified,
+                "dropping Early to f + 1 followers must nullify v0's prepared view"
+            );
+            let mut seen = HashSet::new();
+            for h in 1..=9u64 {
+                let blk = chain.get(&Height::new(h)).unwrap().inner();
+                let next = chain.get(&Height::new(h + 1)).unwrap().inner();
+                let r = next.notarization().expect("next block carries parent R");
+                assert!(report::all_yes(
+                    r.certificate.reports(),
+                    N,
+                    blk.transactions().len()
+                ));
+                for tx in blk.transactions() {
+                    assert!(seen.insert(tx.digest()));
+                }
+            }
+            // All 5 unaffected leaders' 20 transfers settled (v0's 4 also settle if a cold
+            // v0 view runs after a nullification).
+            assert!(
+                seen.len() >= 20,
+                "expected all 20 transfers from non-faulty leaders to finalize (got {})",
+                seen.len()
+            );
+        });
+    });
+}
+
+// Restart precondition: this test keeps one advancing deterministic RNG across the leader restart
+// by restarting the validator on the same runtime context. Production draws each EarlyId from an
+// advancing OS CSPRNG: reseeding a fixed seed across restart would replay pre-restart EarlyIds
+// against receivers that still retain the old EarlyColumn.
+#[test]
+fn early_column_leader_restart_between_prepare_and_propose_completes() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            let mut nodes = Vec::new();
+            for i in 0..N as usize {
+                nodes.push(
+                    start_validator(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "early_restart",
+                        "run1",
+                        NZU64!(100),
+                        None,
+                        HashSet::new(),
+                        HashSet::new(),
+                    )
+                    .await,
+                );
+            }
+
+            // Pre-build submissions for pre-restart prepare, post-restart cold propose, and
+            // next prepared view (checker keys persist across validator 3's restart).
+            let target = 3usize;
+            let proposer = Participant::new(target as u32);
+            let mut cold_subs = Vec::new();
+            let mut cold_txs = HashSet::new();
+            let mut next_prepared_subs = Vec::new();
+            let mut next_prepared_txs = HashSet::new();
+            for nonce in 0..3u64 {
+                let pre_tx = Transaction {
+                    account: Account::from_bytes([70u8; 32]),
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to: Account::from_bytes([96u8; 32]),
+                    amount: 10 + nonce,
+                };
+                let pre_sub = make_submission(&nodes, pre_tx, proposer, &[true; N as usize]).await;
+                assert_eq!(nodes[target].pool.insert(pre_sub), InsertResult::Inserted);
+
+                let cold_tx = Transaction {
+                    account: Account::from_bytes([71u8; 32]),
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to: Account::from_bytes([96u8; 32]),
+                    amount: 20 + nonce,
+                };
+                cold_txs.insert(cold_tx.digest());
+                cold_subs
+                    .push(make_submission(&nodes, cold_tx, proposer, &[true; N as usize]).await);
+
+                let prep_tx = Transaction {
+                    account: Account::from_bytes([72u8; 32]),
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to: Account::from_bytes([96u8; 32]),
+                    amount: 30 + nonce,
+                };
+                next_prepared_txs.insert(prep_tx.digest());
+                next_prepared_subs
+                    .push(make_submission(&nodes, prep_tx, proposer, &[true; N as usize]).await);
+            }
+
+            // Arm a crash hook on validator 3's first propose call so it completes prepare
+            // (sending Early) and persists view 2's notarization before crashing at propose entry.
+            let (propose_tx, propose_rx) = oneshot::channel();
+            *nodes[target].stall_propose.lock() = Some(propose_tx);
+            let _hold_propose = propose_rx.await.expect("validator 3 enters propose");
+
+            let id_before = nodes[target]
+                .sent_early_ids
+                .lock()
+                .first()
+                .copied()
+                .expect("validator 3 must have sent Early during prepare before propose");
+            assert!(
+                nodes[target].sent_finals.lock().is_empty()
+                    && nodes[target].sent_fulls.lock().is_empty(),
+                "validator 3 must be caught strictly between prepare (Early) and propose"
+            );
+
+            // Restart validator 3 on the same storage and advancing runtime context. Holding
+            // _hold_propose until after stop_and_wait prevents Simplex from treating the stalled
+            // propose as an error and nullifying view 3, so it boots straight into view 3 and
+            // proposes cold (Full) while peers still retain id_before in early[v3].
+            let stopped = nodes.remove(target);
+            stopped.stop_and_wait().await;
+            drop(_hold_propose);
+            let restarted = start_validator(
+                &context,
+                &oracle,
+                &fix,
+                target,
+                "early_restart",
+                "run2",
+                NZU64!(100),
+                None,
+                HashSet::new(),
+                HashSet::new(),
+            )
+            .await;
+            // Seed cold submissions synchronously before yielding so view 3 proposes cold (Full).
+            for sub in cold_subs {
+                assert_eq!(restarted.pool.insert(sub), InsertResult::Inserted);
+            }
+            nodes.insert(target, restarted);
+
+            // Wait for the cold Full proposal from restarted validator 3 before any Final.
+            for _ in 0..500 {
+                if !nodes[target].sent_fulls.lock().is_empty()
+                    || !nodes[target].sent_finals.lock().is_empty()
+                {
+                    break;
+                }
+                context.sleep(Duration::from_millis(2)).await;
+            }
+            assert!(
+                !nodes[target].sent_fulls.lock().is_empty()
+                    && nodes[target].sent_finals.lock().is_empty(),
+                "first post-restart block must be a cold Full proposal, not a prepared Final"
+            );
+
+            // Seed fresh transactions for validator 3's next prepared view (while peers still
+            // retain id_before in early[v3], capacity 2).
+            for sub in next_prepared_subs {
+                assert_eq!(nodes[target].pool.insert(sub), InsertResult::Inserted);
+            }
+
+            // Wait until restarted validator 3 sends Final for its next prepared view, then wait
+            // two more heights so both that block and its child carrying its report finalize.
+            loop {
+                if !nodes[target].sent_finals.lock().is_empty() {
+                    break;
+                }
+                context.sleep(Duration::from_millis(5)).await;
+            }
+            let target_height = nodes
+                .iter()
+                .map(|n| n.ledger.max_height())
+                .max()
+                .unwrap_or(0)
+                + 3;
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, target_height).await;
+            let chain = assert_same_chain(&refs, target_height).await;
+
+            // Restarted leader proposed cold via Full, then drew a fresh EarlyId != id_before
+            // for its next prepared view and finalized its block at receivers holding id_before.
+            let full_blocks = nodes[target].sent_fulls.lock().clone();
+            assert!(
+                !full_blocks.is_empty(),
+                "restarted leader must propose cold"
+            );
+            let post_earlies = nodes[target].sent_early_ids.lock().clone();
+            assert!(
+                !post_earlies.is_empty(),
+                "restarted leader must send Early on its next prepared view"
+            );
+            assert!(
+                post_earlies.iter().all(|id| *id != id_before),
+                "post-restart EarlyId must differ from pre-restart EarlyId"
+            );
+            let post_finals = nodes[target].sent_finals.lock().clone();
+            assert!(
+                !post_finals.is_empty(),
+                "restarted leader must complete a prepared view via Early + Final"
+            );
+            assert!(
+                post_finals.iter().all(|(_, id)| *id != id_before),
+                "post-restart Final must not reference pre-restart EarlyId"
+            );
+
+            let mut finalized_digests = HashSet::new();
+            let mut finalized_txs = HashSet::new();
+            for h in 1..target_height {
+                let blk = chain.get(&Height::new(h)).unwrap().inner();
+                let next = chain.get(&Height::new(h + 1)).unwrap().inner();
+                let r = next.notarization().expect("next block carries parent R");
+                assert!(report::all_yes(
+                    r.certificate.reports(),
+                    N,
+                    blk.transactions().len()
+                ));
+                finalized_digests.insert(chain.get(&Height::new(h)).unwrap().digest());
+                for tx in blk.transactions() {
+                    finalized_txs.insert(tx.digest());
+                }
+            }
+            assert!(
+                full_blocks.iter().any(|d| finalized_digests.contains(d)),
+                "cold Full proposal after restart must finalize"
+            );
+            assert!(
+                post_finals
+                    .iter()
+                    .any(|(d, _)| finalized_digests.contains(d)),
+                "prepared Early+Final block after restart must finalize"
+            );
+            assert!(
+                cold_txs.is_subset(&finalized_txs),
+                "all cold-proposed transactions after restart must finalize"
+            );
+            assert!(
+                next_prepared_txs.is_subset(&finalized_txs),
+                "all post-restart prepared transactions must finalize"
             );
         });
     });

@@ -34,7 +34,7 @@ use crate::{
     },
     tag::Binding,
     types::{
-        Account, AccountState, Block, BlockCfg, BlockCommitment, CodedBlock, Column,
+        Account, AccountState, Block, BlockCfg, BlockCommitment, CodedBlock, ColumnMessage,
         ConsensusScheme, Executed, MarshalVariant, StoredCodedBlock, ValidatorKey,
     },
 };
@@ -50,7 +50,7 @@ use commonware_consensus::{
     simplex::{
         self, Engine, SkipBudget,
         config::{self as simplex_config, ForwardPolicy, SkipPolicy},
-        elector::RoundRobin,
+        elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
     },
     types::{Epoch, FixedEpocher, ViewDelta},
 };
@@ -106,6 +106,14 @@ pub fn committee_elector_config() -> RoundRobin<Sha256> {
     RoundRobin::<Sha256>::default()
 }
 
+/// Builds the scheduled round-robin leader elector for `participants`.
+pub fn committee_elector(participants: &Set<ValidatorKey>) -> RoundRobinElector<ConsensusScheme> {
+    <RoundRobin<Sha256> as ElectorConfig<ConsensusScheme>>::build(
+        committee_elector_config(),
+        participants,
+    )
+}
+
 /// Computes the shared p2p maximum message size covering Simplex, marshal, and column channels.
 pub fn max_p2p_message_size(participants: u32, max_transactions: usize, tag_bits: u32) -> u32 {
     let block_cfg = BlockCfg {
@@ -115,7 +123,7 @@ pub fn max_p2p_message_size(participants: u32, max_transactions: usize, tag_bits
     commonware_p2p::max_message_size([
         simplex::max_payload_size::<ConsensusScheme, BlockCommitment>(participants),
         marshal::max_payload_size::<MarshalVariant, ConsensusScheme>(participants, &block_cfg),
-        Column::max_encode_size(tag_bits, max_transactions),
+        ColumnMessage::max_encode_size(tag_bits, max_transactions),
     ])
 }
 
@@ -380,7 +388,9 @@ const COLUMN_CHANNEL: u64 = 5;
 /// Default per-peer, per-channel message rate quota for authenticated lookup p2p.
 ///
 /// Lookup p2p sizes each registered channel's inbound capacity from its peer budget and rate
-/// burst. Keeping the rate bounded keeps large committees within practical RAM.
+/// burst. Keeping the rate bounded keeps large committees within practical RAM, and sharing
+/// this rate across `COLUMN_CHANNEL` ensures column traffic never throttles a peer connection
+/// ahead of votes.
 const P2P_MESSAGE_RATE: Quota = Quota::per_second(NZU32!(256));
 
 /// Default acknowledgement window shared by marshal and the block executor.
@@ -958,6 +968,7 @@ where
         leader_reports: leader_reports.clone(),
         block_digests: block_digests.clone(),
     })
+    .with_early_column_sender(col_sender.clone())
     .with_strategy(strategy.clone());
     let marshaled = Marshaled::new(
         context.child("marshaled"),
@@ -979,15 +990,23 @@ where
             max_transactions,
             tag_bits: config.tag_bits,
             marshal: marshal.clone(),
-            columns,
+            columns: columns.clone(),
             checker: tag_checker,
             leader_reports,
             block_digests,
         },
     )
     .with_strategy(strategy.clone());
-    let gated = Gated::new(marshaled, me, built, notarizations, col_sender, vote_gate)
-        .with_sessions(session_mb.clone());
+    let gated = Gated::new(
+        marshaled,
+        me,
+        my_index,
+        built,
+        notarizations,
+        col_sender,
+        vote_gate,
+    )
+    .with_sessions(session_mb.clone());
     let engine = Engine::new(
         context.child("simplex"),
         simplex_config::Config {
@@ -1162,9 +1181,15 @@ mod tests {
     fn p2p_and_block_size_bounds_at_n50_cap() {
         use crate::{
             application::BUILT_CACHE_CAPACITY,
-            column::RETAINED_ROUNDS_PER_SENDER,
+            column::{
+                RETAINED_COLUMNS_PER_SENDER, RETAINED_EARLY_PER_SENDER,
+                RETAINED_PENDING_FINAL_PER_SENDER,
+            },
             tag::{LOG2_TRANSACTIONS, SECURITY_BITS, Tags},
-            types::{Account, Submission, Transaction},
+            types::{
+                Account, Column, ColumnFinal, ColumnMessage, EarlyColumn, EarlyId, Submission,
+                Transaction,
+            },
         };
         use commonware_codec::{FixedSize as _, MaxEncodeSize as _};
         use commonware_consensus::{
@@ -1198,10 +1223,20 @@ mod tests {
         let tx_vec_bytes = cap * size_of::<Transaction>();
         let col_max_23 = Column::max_encode_size(tb_proposer, cap);
         let col_max_25 = Column::max_encode_size(tb_none, cap);
-        let built_8_23 = BUILT_CACHE_CAPACITY * n * col_max_23;
-        let built_8_25 = BUILT_CACHE_CAPACITY * n * col_max_25;
-        let col_recv_4_23 = RETAINED_ROUNDS_PER_SENDER * n * col_max_23;
-        let col_recv_4_25 = RETAINED_ROUNDS_PER_SENDER * n * col_max_25;
+        let col_msg_max_23 = ColumnMessage::max_encode_size(tb_proposer, cap);
+        let col_msg_max_25 = ColumnMessage::max_encode_size(tb_none, cap);
+        let built_8_23 = BUILT_CACHE_CAPACITY * n * col_msg_max_23;
+        let built_8_25 = BUILT_CACHE_CAPACITY * n * col_msg_max_25;
+        let col_recv_4_23 = RETAINED_COLUMNS_PER_SENDER * n * col_max_23;
+        let col_recv_4_25 = RETAINED_COLUMNS_PER_SENDER * n * col_max_25;
+        let col_early_2_23 =
+            RETAINED_EARLY_PER_SENDER * n * EarlyColumn::max_encode_size(tb_proposer, cap);
+        let col_early_2_25 =
+            RETAINED_EARLY_PER_SENDER * n * EarlyColumn::max_encode_size(tb_none, cap);
+        let col_pending_1_23 =
+            RETAINED_PENDING_FINAL_PER_SENDER * n * ColumnFinal::max_encode_size(tb_proposer, cap);
+        let col_pending_1_25 =
+            RETAINED_PENDING_FINAL_PER_SENDER * n * ColumnFinal::max_encode_size(tb_none, cap);
         let coding = coding_config_for_participants(n as u16);
         let k = coding.minimum_shards.get() as usize;
         let shard_data_max = block_max.div_ceil(k);
@@ -1212,11 +1247,13 @@ mod tests {
         let reports_256 = 256 * report_max;
         let prefix_tags_23 = n * Tags::max_encode_size(tb_proposer, cap);
         let prefix_tags_25 = n * Tags::max_encode_size(tb_none, cap);
+        let prefix_early_id = EarlyId::SIZE;
         let prefix_own_25 = tx_vec_bytes
             + digests_per_block
             + tx_payload_max
             + cap * Account::SIZE
             + prefix_tags_25
+            + prefix_early_id
             + cap * size_of::<u32>();
         let compact_summaries_8 = DEFAULT_MAX_PENDING_ACKS * 2 * digests_per_block;
         let prefix_own_23 = tx_vec_bytes
@@ -1224,6 +1261,7 @@ mod tests {
             + tx_payload_max
             + cap * Account::SIZE
             + prefix_tags_23
+            + prefix_early_id
             + cap * size_of::<u32>();
         let cached_block_max = tx_vec_bytes + block_max;
         let shard_records_16 = 16 * cached_block_max;
@@ -1234,6 +1272,8 @@ mod tests {
             + shard_records_16
             + built_8_25
             + col_recv_4_25
+            + col_early_2_25
+            + col_pending_1_25
             + block_digests_16
             + prefix_own_25
             + compact_total
@@ -1257,14 +1297,20 @@ mod tests {
         assert_eq!(max_msg_none, 29_562_677);
         // In-memory Vec<Transaction>: 262,144 * 88 B = 23,068,672 B (22.00 MiB).
         assert_eq!(tx_vec_bytes, 23_068_672);
-        // Per-validator Column: Round (18) + Digest (32) + Tags max encode size.
-        assert_eq!(col_max_23, 753_721);
-        assert_eq!(col_max_25, 819_257);
-        // BuiltColumns (8 blocks * 50 cols) and Columns receiver (4 rounds * 50 senders).
-        assert_eq!(built_8_23, 301_488_400);
-        assert_eq!(built_8_25, 327_702_800);
-        assert_eq!(col_recv_4_23, 150_744_200);
-        assert_eq!(col_recv_4_25, 163_851_400);
+        // Per-validator Column and ColumnMessage (Final: tag + block + early_id + tail_tags).
+        assert_eq!(col_max_23, 753_701);
+        assert_eq!(col_max_25, 819_237);
+        assert_eq!(col_msg_max_23, 753_716);
+        assert_eq!(col_msg_max_25, 819_251);
+        // BuiltColumns (8 * 50 cols) and Columns receiver (50 * (4 done + 2 early + 1 pending)).
+        assert_eq!(built_8_23, 301_486_400);
+        assert_eq!(built_8_25, 327_700_400);
+        assert_eq!(col_recv_4_23, 150_740_200);
+        assert_eq!(col_recv_4_25, 163_847_400);
+        assert_eq!(col_early_2_23, 75_368_500);
+        assert_eq!(col_early_2_25, 81_922_100);
+        assert_eq!(col_pending_1_23, 37_685_750);
+        assert_eq!(col_pending_1_25, 40_962_500);
         // Shards engine: max shard ceil(27,758,509 / 17), 16/peer, 49 peers, 16 cached records.
         assert_eq!(shard_data_max, 1_632_854);
         assert_eq!(per_peer_ring_16, 26_125_664);
@@ -1274,13 +1320,13 @@ mod tests {
         assert_eq!(digests_per_block, 8_388_608);
         assert_eq!(block_digests_16, 134_217_728);
         assert_eq!(reports_256, 8_389_376);
-        assert_eq!(prefix_own_23, 104_530_170);
-        assert_eq!(prefix_own_25, 107_806_970);
+        assert_eq!(prefix_own_23, 104_530_186);
+        assert_eq!(prefix_own_25, 107_806_986);
         assert_eq!(compact_summaries_8, 134_217_728);
         assert_eq!(compact_total, 185_044_909);
-        // Default 4-block pool payload (1,048,576 * 285 B) and total bounded windows (2.81 GiB).
+        // Default 4-block pool payload (1,048,576 * 285 B) and total bounded windows (2.93 GiB).
         assert_eq!(pool_4blocks_payload, 298_844_160);
-        assert_eq!(total_bounded_windows, 3_020_405_615);
+        assert_eq!(total_bounded_windows, 3_143_283_831);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //!    propose/verify   |  Relay::broadcast         Reporter::report
 //!    prepare/certify  |  (Plan::Propose/Forward)  (verified certificates)
 //!                     v
-//!                   Gated  ---> column_sender (per-validator columns)
+//!                   Gated  ---> column_sender (post-vote Final/Full and Forward Full)
 //!                     |    ---> MacVoteGate (block + R + column + Checker -> Reports)
 //!                     |    ---> NotarizationCache (insert / prune below finalized)
 //!                     |    ---> SessionMailbox (rising verified views)
@@ -22,15 +22,22 @@
 //! recorded in [`crate::scheme::Reports`]. `certify` forwards directly to `Marshaled`, which
 //! runs column-independent [`crate::application::Application`] verification so withheld columns
 //! never block certification.
+//!
+//! `Gated::broadcast` requests shard dispersal first and defers proposal-time column
+//! transmission (`Plan::Propose`) until `Gated::report` observes this validator's own
+//! `Activity::Notarize` (handed to the batcher by `publish_vote`), so shards and the leader's
+//! vote normally leave ahead of `Final` or cold `Full` columns. `Plan::Forward` resends `Full`
+//! columns immediately to silent voters.
 
+#[cfg(test)]
+use crate::column::ColumnDelivery;
 use crate::{
     application::{
-        BlockDigests, BuiltColumns, LeaderReports, NotarizationCache, TagChecker,
-        check_column_and_record_report, verify_public_block,
+        BUILT_CACHE_CAPACITY, BlockDigests, BuiltColumns, LeaderReports, NotarizationCache,
+        TagChecker, check_column_and_record_report, verify_public_block,
     },
-    column::{ColumnSender, Columns},
+    column::{ColumnSender, Columns, ReceivedColumn},
     session::server::Mailbox as SessionMailbox,
-    tag::Tags,
     types::{BlockCommitment, CodedBlock, ConsensusScheme, MarshalVariant, ValidatorKey},
 };
 use commonware_actor::Feedback;
@@ -41,19 +48,23 @@ use commonware_consensus::{
         Plan,
         types::{Activity, Context as SimplexContext},
     },
-    types::{Epoch, Round, View},
+    types::{Attributable as _, Epoch, Round, View},
 };
 use commonware_macros::select;
 use commonware_p2p::Recipients;
 use commonware_parallel::{Sequential, Strategy};
-use commonware_runtime::Spawner;
+use commonware_runtime::{Clock, Spawner};
 use commonware_utils::{
     Participant,
     channel::{fallible::OneshotExt as _, oneshot},
     ordered::Set,
+    sync::Mutex,
 };
 use rand_core::CryptoRng;
+#[cfg(test)]
+use std::time::SystemTime;
 use std::{
+    collections::VecDeque,
     future::Future,
     sync::{
         Arc,
@@ -62,6 +73,30 @@ use std::{
 };
 
 type ViewHook = Arc<dyn Fn(View) + Send + Sync>;
+#[cfg(test)]
+type VerifyObserver = Arc<dyn Fn(VerifyObservation) + Send + Sync>;
+
+/// Input that finished last before follower column verification started.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifyWait {
+    /// Full block reconstruction finished after the column was already complete.
+    Block,
+    /// The column completed after the full block had already reconstructed.
+    Column,
+}
+
+/// Timing observation recorded when [`MacVoteGate`] finishes checking a follower column.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifyObservation {
+    /// Consensus round of the verified block.
+    pub round: Round,
+    /// Arrival timestamps of the early prefix (if used) and completing column message.
+    pub column: ColumnDelivery,
+    /// Whether verification waited on full block reconstruction or column completion.
+    pub waited_on: VerifyWait,
+}
 
 /// Hook enforcing MAC report recording before Simplex signs a `Notarize` vote.
 pub trait VoteGate: Clone + Send + Sync + 'static {
@@ -156,6 +191,8 @@ pub struct MacVoteGate<
     checker: C,
     leader_reports: LeaderReports,
     block_digests: BlockDigests,
+    #[cfg(test)]
+    verify_observer: Option<VerifyObserver>,
     strategy: S,
 }
 
@@ -173,6 +210,8 @@ impl<E, C: TagChecker, S: Strategy, M: BlockSubscriber> Clone for MacVoteGate<E,
             checker: self.checker.clone(),
             leader_reports: self.leader_reports.clone(),
             block_digests: self.block_digests.clone(),
+            #[cfg(test)]
+            verify_observer: self.verify_observer.clone(),
             strategy: self.strategy.clone(),
         }
     }
@@ -180,7 +219,7 @@ impl<E, C: TagChecker, S: Strategy, M: BlockSubscriber> Clone for MacVoteGate<E,
 
 impl<E, C, M> MacVoteGate<E, C, Sequential, M>
 where
-    E: Spawner + CryptoRng,
+    E: Clock + Spawner + CryptoRng,
     C: TagChecker,
     M: BlockSubscriber,
 {
@@ -198,6 +237,8 @@ where
             checker: config.checker,
             leader_reports: config.leader_reports,
             block_digests: config.block_digests,
+            #[cfg(test)]
+            verify_observer: None,
             strategy: Sequential,
         }
     }
@@ -205,11 +246,21 @@ where
 
 impl<E, C, S, M> MacVoteGate<E, C, S, M>
 where
-    E: Spawner + CryptoRng,
+    E: Clock + Spawner + CryptoRng,
     C: TagChecker,
     S: Strategy,
     M: BlockSubscriber,
 {
+    /// Attaches an observer called whenever follower column verification records a report.
+    #[cfg(test)]
+    pub(crate) fn with_verify_observer(
+        mut self,
+        observer: impl Fn(VerifyObservation) + Send + Sync + 'static,
+    ) -> Self {
+        self.verify_observer = Some(Arc::new(observer));
+        self
+    }
+
     /// Replaces the parallel execution strategy used for notarization and column verification.
     pub fn with_strategy<S2: Strategy>(self, strategy: S2) -> MacVoteGate<E, C, S2, M> {
         MacVoteGate {
@@ -224,6 +275,8 @@ where
             checker: self.checker,
             leader_reports: self.leader_reports,
             block_digests: self.block_digests,
+            #[cfg(test)]
+            verify_observer: self.verify_observer,
             strategy,
         }
     }
@@ -253,7 +306,7 @@ async fn recv_opt<T>(
 
 impl<E, C, S, M> VoteGate for MacVoteGate<E, C, S, M>
 where
-    E: Spawner + CryptoRng,
+    E: Clock + Spawner + CryptoRng,
     C: TagChecker,
     S: Strategy,
     M: BlockSubscriber,
@@ -312,11 +365,9 @@ where
         let parent_rx = self
             .marshal
             .subscribe_by_commitment(consensus_context.parent.1, parent_fallback);
-        let col_rx = self.columns.subscribe(
-            consensus_context.leader.clone(),
-            consensus_context.round,
-            commitment.block(),
-        );
+        let col_rx = self
+            .columns
+            .subscribe(consensus_context.leader.clone(), commitment.block());
 
         let (mut tx, rx) = oneshot::channel();
         let participants = self.participants.clone();
@@ -326,6 +377,8 @@ where
         let tag_bits = self.tag_bits;
         let checker = self.checker.clone();
         let block_digests = self.block_digests.clone();
+        #[cfg(test)]
+        let verify_observer = self.verify_observer.clone();
         let strategy = self.strategy.clone();
 
         self.context
@@ -338,8 +391,10 @@ where
 
                 let mut inner_ok = false;
                 let mut block: Option<Arc<CodedBlock>> = None;
+                #[cfg(test)]
+                let mut block_ready_at: Option<SystemTime> = None;
                 let mut parent: Option<Arc<CodedBlock>> = None;
-                let mut tags: Option<Tags> = None;
+                let mut received: Option<ReceivedColumn> = None;
                 let mut proposer: Option<Participant> = None;
 
                 loop {
@@ -365,7 +420,9 @@ where
                         }
                     }
 
-                    if inner_ok && let (Some(prop), Some(b), Some(t)) = (proposer, &block, &tags) {
+                    if inner_ok
+                        && let (Some(prop), Some(b), Some(col)) = (proposer, &block, &received)
+                    {
                         let check_fut = check_column_and_record_report(
                             &scheme,
                             &checker,
@@ -374,7 +431,7 @@ where
                             commitment,
                             prop,
                             b.inner(),
-                            t,
+                            &col.tags,
                             &block_digests,
                             &strategy,
                         );
@@ -383,6 +440,21 @@ where
                             ok = check_fut => ok,
                         };
                         if recorded {
+                            #[cfg(test)]
+                            if let Some(observer) = &verify_observer {
+                                let waited_on = if block_ready_at
+                                    .is_some_and(|at| col.delivery.completed_at() > at)
+                                {
+                                    VerifyWait::Column
+                                } else {
+                                    VerifyWait::Block
+                                };
+                                observer(VerifyObservation {
+                                    round: consensus_context.round,
+                                    column: col.delivery,
+                                    waited_on,
+                                });
+                            }
                             tx.send_lossy(true);
                         } else {
                             tx.closed().await;
@@ -401,7 +473,13 @@ where
                             Err(_) => return,
                         },
                         res = recv_opt(&mut block_rx) => match res {
-                            Ok(b) => block = Some(b),
+                            Ok(b) => {
+                                block = Some(b);
+                                #[cfg(test)]
+                                {
+                                    block_ready_at = Some(rng.current());
+                                }
+                            }
                             Err(_) => {
                                 tx.closed().await;
                                 return;
@@ -415,7 +493,7 @@ where
                             }
                         },
                         res = recv_opt(&mut col_rx) => match res {
-                            Ok(t) => tags = Some(t),
+                            Ok(c) => received = Some(c),
                             Err(_) => {
                                 tx.closed().await;
                                 return;
@@ -433,10 +511,12 @@ where
 pub struct Gated<I, S: ColumnSender, G: VoteGate> {
     inner: I,
     me: ValidatorKey,
+    my_index: Participant,
     built: BuiltColumns,
     notarizations: NotarizationCache,
     column_sender: S,
     vote_gate: G,
+    pending_propose: Arc<Mutex<VecDeque<(Round, BlockCommitment)>>>,
     highest_view: Arc<AtomicU64>,
     on_view: Option<ViewHook>,
 }
@@ -446,6 +526,7 @@ impl<I, S: ColumnSender, G: VoteGate> Gated<I, S, G> {
     pub fn new(
         inner: I,
         me: ValidatorKey,
+        my_index: Participant,
         built: BuiltColumns,
         notarizations: NotarizationCache,
         column_sender: S,
@@ -454,10 +535,12 @@ impl<I, S: ColumnSender, G: VoteGate> Gated<I, S, G> {
         Self {
             inner,
             me,
+            my_index,
             built,
             notarizations,
             column_sender,
             vote_gate,
+            pending_propose: Arc::new(Mutex::new(VecDeque::new())),
             highest_view: Arc::new(AtomicU64::new(0)),
             on_view: None,
         }
@@ -471,7 +554,7 @@ impl<I, S: ColumnSender, G: VoteGate> Gated<I, S, G> {
     }
 
     #[cfg(test)]
-    fn with_view_recorder(mut self, views: Arc<commonware_utils::sync::Mutex<Vec<View>>>) -> Self {
+    fn with_view_recorder(mut self, views: Arc<Mutex<Vec<View>>>) -> Self {
         self.on_view = Some(Arc::new(move |view| views.lock().push(view)));
         self
     }
@@ -574,22 +657,41 @@ where
     type Plan = Plan<ValidatorKey>;
 
     fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback {
-        let block_digest = payload.block();
-        let targets = match &plan {
-            Plan::Propose { .. } => Some(Recipients::All),
-            Plan::Forward { recipients, .. } => Some(recipients.clone()),
-            Plan::Prepare { .. } => None,
+        enum ColumnAction {
+            StagePropose(Round),
+            Forward(Box<Recipients<ValidatorKey>>),
+            None,
+        }
+        let action = match &plan {
+            Plan::Propose { round } => ColumnAction::StagePropose(*round),
+            Plan::Forward { recipients, .. } => ColumnAction::Forward(Box::new(recipients.clone())),
+            Plan::Prepare { .. } => ColumnAction::None,
         };
-        // Request erasure-coded shard broadcast and send per-validator columns (no wire order
-        // between them is guaranteed).
+        // Request erasure-coded shard broadcast first. For Plan::Propose, defer the column send
+        // until our own Activity::Notarize is reported from the batcher so the shard and leader
+        // vote normally leave ahead of the proposal's Final or cold Full column.
         let feedback = self.inner.broadcast(payload, plan);
-        if let Some(recipients) = targets
-            && let Some(encoded) = self.built.get_encoded(&block_digest)
-        {
-            let filter = matches!(recipients, Recipients::One(_) | Recipients::Some(_))
-                .then_some(&recipients);
-            self.column_sender
-                .send_encoded_columns(&encoded, &self.me, filter);
+        match action {
+            ColumnAction::StagePropose(round) => {
+                let mut pending = self.pending_propose.lock();
+                while pending.len() >= BUILT_CACHE_CAPACITY {
+                    pending.pop_front();
+                }
+                pending.push_back((round, payload));
+            }
+            ColumnAction::Forward(recipients) => {
+                let block_digest = payload.block();
+                if let Some(encoded) =
+                    self.built
+                        .forward_columns(&block_digest, &recipients, &self.me)
+                {
+                    let filter = matches!(*recipients, Recipients::One(_) | Recipients::Some(_))
+                        .then_some(recipients.as_ref());
+                    self.column_sender
+                        .send_encoded_columns(&encoded, &self.me, filter, false);
+                }
+            }
+            ColumnAction::None => {}
         }
         feedback
     }
@@ -608,6 +710,26 @@ where
             self.observe_view(activity.view());
         }
         match &activity {
+            // Flush only on this validator's own Notarize vote so an unverified peer vote
+            // reported by the batcher cannot trigger column sends before our own vote.
+            Activity::Notarize(notarize) if notarize.signer() == self.my_index => {
+                let key = (notarize.proposal.round, notarize.proposal.payload);
+                let staged = {
+                    let mut pending = self.pending_propose.lock();
+                    pending
+                        .iter()
+                        .position(|entry| *entry == key)
+                        .map(|pos| pending.remove(pos))
+                        .is_some()
+                };
+                if staged
+                    && let Some((encoded, priority)) =
+                        self.built.take_propose(&notarize.proposal.payload.block())
+                {
+                    self.column_sender
+                        .send_encoded_columns(&encoded, &self.me, None, priority);
+                }
+            }
             Activity::Notarization(notarization) | Activity::Certification(notarization) => {
                 self.notarizations.insert(notarization.clone());
             }
@@ -749,9 +871,11 @@ mod tests {
         }
     }
 
+    type SentColumnBatch = (Vec<ValidatorKey>, bool);
+
     #[derive(Clone, Default)]
     struct RecordingSender {
-        sent: Arc<Mutex<Vec<Vec<ValidatorKey>>>>,
+        sent: Arc<Mutex<Vec<SentColumnBatch>>>,
     }
 
     impl ColumnSender for RecordingSender {
@@ -760,6 +884,7 @@ mod tests {
             items: &[(ValidatorKey, commonware_runtime::IoBuf)],
             me: &ValidatorKey,
             filter: Option<&Recipients<ValidatorKey>>,
+            priority: bool,
         ) {
             let recipients = items
                 .iter()
@@ -775,7 +900,7 @@ mod tests {
                 })
                 .map(|(peer, _)| peer.clone())
                 .collect();
-            self.sent.lock().push(recipients);
+            self.sent.lock().push((recipients, priority));
         }
     }
 
@@ -852,7 +977,6 @@ mod tests {
                 (
                     p.clone(),
                     Column {
-                        round,
                         block: digest,
                         tags: Tags::new(64),
                     },
@@ -867,18 +991,136 @@ mod tests {
         let mut gated = Gated::new(
             inner.clone(),
             me.clone(),
-            built,
+            Participant::new(0),
+            built.clone(),
             cache.clone(),
             sender.clone(),
             PassThroughGate,
         );
 
-        // Plan::Propose sends to every other participant, never to self.
+        // Plan::Propose defers columns until own Activity::Notarize so shard and vote leave first.
         assert_eq!(
             gated.broadcast(commitment, Plan::Propose { round }),
             Feedback::Ok
         );
-        // Plan::Forward sends only to requested non-self recipients.
+        assert!(
+            sender.sent.lock().is_empty(),
+            "Plan::Propose must not write columns ahead of shard and leader Notarize vote"
+        );
+
+        // Another validator's Notarize vote for the same proposal must NOT flush our column.
+        let prop = Proposal {
+            round,
+            parent: View::new(1),
+            payload: commitment,
+        };
+        fix.schemes[1]
+            .reports()
+            .insert(round, commitment.as_ref(), Report::empty());
+        let peer_vote =
+            commonware_consensus::simplex::types::Notarize::sign(&fix.schemes[1], prop.clone())
+                .unwrap();
+        assert_eq!(gated.report(Activity::Notarize(peer_vote)), Feedback::Ok);
+        assert!(
+            sender.sent.lock().is_empty(),
+            "peer Notarize vote must never flush the leader's staged proposal column"
+        );
+
+        // Own Notarize for a round that is not staged (even for the same built block digest)
+        // must NOT flush the staged proposal.
+        let wrong_round = Round::new(Epoch::zero(), View::new(99));
+        let wrong_round_prop = Proposal {
+            round: wrong_round,
+            parent: View::new(1),
+            payload: commitment,
+        };
+        fix.schemes[0]
+            .reports()
+            .insert(wrong_round, commitment.as_ref(), Report::empty());
+        let wrong_round_vote =
+            commonware_consensus::simplex::types::Notarize::sign(&fix.schemes[0], wrong_round_prop)
+                .unwrap();
+        assert_eq!(
+            gated.report(Activity::Notarize(wrong_round_vote)),
+            Feedback::Ok
+        );
+        assert!(
+            sender.sent.lock().is_empty(),
+            "own Notarize for an unstaged (round, commitment) key must not flush"
+        );
+
+        // Reporting this validator's own Notarize vote flushes the cold Full at low priority.
+        fix.schemes[0]
+            .reports()
+            .insert(round, commitment.as_ref(), Report::empty());
+        let leader_vote =
+            commonware_consensus::simplex::types::Notarize::sign(&fix.schemes[0], prop).unwrap();
+        assert_eq!(gated.report(Activity::Notarize(leader_vote)), Feedback::Ok);
+
+        // Split prepared proposal flushes high-priority Final on own Activity::Notarize.
+        let split_digest = Sha256Digest::from([8u8; 32]);
+        let split_commit = test_commitment(split_digest);
+        let split_round = Round::new(Epoch::zero(), View::new(3));
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let split_frames: Vec<_> = fix
+            .participants
+            .iter()
+            .skip(1)
+            .map(|p| (p.clone(), commonware_runtime::IoBuf::from(vec![2u8; 8])))
+            .collect();
+        built.insert_split(
+            split_digest,
+            64,
+            0,
+            participants,
+            0,
+            vec![Tags::new(64); 6],
+            None,
+            Arc::new(split_frames),
+            true,
+        );
+        // Own Notarize for split_commit before broadcast stages it must NOT flush.
+        let unstaged_split_prop = Proposal {
+            round: split_round,
+            parent: View::new(2),
+            payload: split_commit,
+        };
+        fix.schemes[0]
+            .reports()
+            .insert(split_round, split_commit.as_ref(), Report::empty());
+        let unstaged_split_vote = commonware_consensus::simplex::types::Notarize::sign(
+            &fix.schemes[0],
+            unstaged_split_prop,
+        )
+        .unwrap();
+        assert_eq!(
+            gated.report(Activity::Notarize(unstaged_split_vote)),
+            Feedback::Ok
+        );
+        assert_eq!(
+            sender.sent.lock().len(),
+            1,
+            "own Notarize for a built but unstaged block must not flush"
+        );
+        assert_eq!(
+            gated.broadcast(split_commit, Plan::Propose { round: split_round }),
+            Feedback::Ok
+        );
+        assert_eq!(sender.sent.lock().len(), 1);
+        let split_prop = Proposal {
+            round: split_round,
+            parent: View::new(2),
+            payload: split_commit,
+        };
+        fix.schemes[0]
+            .reports()
+            .insert(split_round, split_commit.as_ref(), Report::empty());
+        let split_vote =
+            commonware_consensus::simplex::types::Notarize::sign(&fix.schemes[0], split_prop)
+                .unwrap();
+        assert_eq!(gated.report(Activity::Notarize(split_vote)), Feedback::Ok);
+
+        // Plan::Forward sends immediately at low priority only to requested non-self recipients.
         assert_eq!(
             gated.broadcast(
                 commitment,
@@ -910,15 +1152,22 @@ mod tests {
         );
 
         let sent = sender.sent.lock().clone();
-        assert_eq!(sent.len(), 3);
-        assert_eq!(sent[0].len(), 5);
-        assert!(!sent[0].contains(&me));
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[0].0.len(), 5);
+        assert!(!sent[0].0.contains(&me));
+        assert!(!sent[0].1, "cold Full column must use low priority");
+        assert_eq!(sent[1].0.len(), 5);
+        assert!(!sent[1].0.contains(&me));
+        assert!(sent[1].1, "empty-tail Final must use high priority");
         assert_eq!(
-            sent[1],
-            vec![fix.participants[2].clone(), fix.participants[4].clone()]
+            sent[2],
+            (
+                vec![fix.participants[2].clone(), fix.participants[4].clone()],
+                false
+            )
         );
-        assert_eq!(sent[2], vec![fix.participants[3].clone()]);
-        assert_eq!(inner.broadcasts.lock().len(), 4);
+        assert_eq!(sent[3], (vec![fix.participants[3].clone()], false));
+        assert_eq!(inner.broadcasts.lock().len(), 5);
 
         // Reporter caches Notarization and Certification, then prunes strictly below Finalization view.
         let c1 = test_commitment(Sha256Digest::from([1u8; 32]));
@@ -933,7 +1182,39 @@ mod tests {
             Feedback::Ok
         );
         assert_eq!(gated.report(Activity::Finalization(f2)), Feedback::Ok);
-        assert_eq!(*inner.reports.lock(), 3);
+        assert_eq!(*inner.reports.lock(), 8);
+
+        // Observing a higher verified view must NOT drop a staged proposal before own Notarize.
+        let late_round = Round::new(Epoch::zero(), View::new(2));
+        assert_eq!(
+            gated.broadcast(commitment, Plan::Propose { round: late_round }),
+            Feedback::Ok
+        );
+        let n5 = make_notarization(&fix, 5, c2);
+        assert_eq!(gated.report(Activity::Notarization(n5)), Feedback::Ok);
+        let late_prop = Proposal {
+            round: late_round,
+            parent: View::new(1),
+            payload: commitment,
+        };
+        let late_vote =
+            commonware_consensus::simplex::types::Notarize::sign(&fix.schemes[0], late_prop)
+                .unwrap();
+        assert_eq!(gated.report(Activity::Notarize(late_vote)), Feedback::Ok);
+        assert_eq!(
+            sender.sent.lock().len(),
+            5,
+            "own Notarize must still flush staged proposal after a higher view is observed"
+        );
+
+        // pending_propose stays strictly bounded by BUILT_CACHE_CAPACITY (FIFO eviction).
+        for i in 0..(BUILT_CACHE_CAPACITY + 4) {
+            let r = Round::new(Epoch::zero(), View::new(10 + i as u64));
+            let c = test_commitment(Sha256Digest::from([100 + i as u8; 32]));
+            assert_eq!(gated.broadcast(c, Plan::Propose { round: r }), Feedback::Ok);
+            assert!(gated.pending_propose.lock().len() <= BUILT_CACHE_CAPACITY);
+        }
+        assert_eq!(gated.pending_propose.lock().len(), BUILT_CACHE_CAPACITY);
 
         // View 2 survives pruning, view 1 is evicted.
         assert_eq!(cache.get_or_wait(View::new(2), c2).try_recv().unwrap(), n2);
@@ -977,6 +1258,7 @@ mod tests {
         let mut gated = Gated::new(
             inner,
             me.clone(),
+            Participant::new(0),
             BuiltColumns::new(),
             cache,
             sender,
@@ -1251,12 +1533,7 @@ mod tests {
             assert!(verify_rx.try_recv().is_err(), "must wait for column, inner");
 
             let col_tags = Tags::from_tags(64, std::iter::repeat_n(Tag::zero(), 2));
-            columns.deliver(
-                fix.participants[0].clone(),
-                r1,
-                c1.block(),
-                col_tags.clone(),
-            );
+            columns.deliver(fix.participants[0].clone(), c1.block(), col_tags.clone());
             context.sleep(Duration::from_millis(5)).await;
             assert!(
                 verify_rx.try_recv().is_err(),
@@ -1298,12 +1575,7 @@ mod tests {
             inner_tx3.send_lossy(true);
             marshal3.resolve(c1, Arc::clone(&b1));
             marshal3.resolve(genesis.commitment(), Arc::clone(&genesis));
-            columns3.deliver(
-                fix.participants[0].clone(),
-                r1,
-                c1.block(),
-                col_tags.clone(),
-            );
+            columns3.deliver(fix.participants[0].clone(), c1.block(), col_tags.clone());
             context.sleep(Duration::from_millis(5)).await;
             assert!(
                 verify_rx3.try_recv().is_err(),
@@ -1350,7 +1622,7 @@ mod tests {
             context.sleep(Duration::from_millis(5)).await;
             assert!(verify_rx2.try_recv().is_err());
 
-            columns2.deliver(fix.participants[0].clone(), r1, c1.block(), col_tags);
+            columns2.deliver(fix.participants[0].clone(), c1.block(), col_tags);
             context.sleep(Duration::from_millis(5)).await;
             assert!(verify_rx2.try_recv().is_err());
 
@@ -1436,7 +1708,6 @@ mod tests {
             itx.send_lossy(true);
             columns.deliver(
                 fix.participants[0].clone(),
-                r1,
                 bad_height.commitment().block(),
                 Tags::new(64),
             );
@@ -1459,7 +1730,6 @@ mod tests {
             itx.send_lossy(true);
             columns.deliver(
                 fix.participants[1].clone(),
-                r2,
                 missing_r.commitment().block(),
                 Tags::new(64),
             );
@@ -1492,7 +1762,6 @@ mod tests {
             itx.send_lossy(true);
             columns.deliver(
                 fix.participants[0].clone(),
-                r1,
                 over_limit.commitment().block(),
                 Tags::from_tags(64, std::iter::repeat_n(Tag::zero(), 2)),
             );
@@ -1570,7 +1839,7 @@ mod tests {
             itx.send_lossy(true);
             marshal.resolve(c1, Arc::clone(&b1));
             marshal.resolve(genesis.commitment(), Arc::clone(&genesis));
-            columns.deliver(fix.participants[0].clone(), r1, c1.block(), Tags::new(64));
+            columns.deliver(fix.participants[0].clone(), c1.block(), Tags::new(64));
             context.sleep(Duration::from_millis(20)).await;
             assert!(
                 matches!(vrx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
@@ -1607,7 +1876,6 @@ mod tests {
             marshal2.resolve(genesis.commitment(), Arc::clone(&genesis));
             columns2.deliver(
                 fix.participants[0].clone(),
-                r1,
                 c1.block(),
                 Tags::from_tags(64, std::iter::repeat_n(Tag::zero(), 1)),
             );
@@ -1679,6 +1947,380 @@ mod tests {
                 .report;
             assert_eq!(*report, staged);
             assert_ne!(*report, Report::empty());
+        });
+    }
+
+    #[test]
+    fn vote_gate_early_column_reports_match_full_and_rejects_mismatched_binding() {
+        use crate::{
+            checker::{Checker, Config as CheckerConfig},
+            tag::{Binding, Tag},
+            types::{
+                Account, Block, ColumnFinal, ColumnMessage, EarlyColumn, EarlyId, Transaction,
+            },
+        };
+        use commonware_consensus::types::Height;
+        use commonware_cryptography::{Committable as _, Digestible as _};
+        use commonware_runtime::{
+            Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+        };
+        use commonware_utils::{NZU16, NZUsize};
+        use std::time::Duration;
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_GATE_EARLY", 6);
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let alice = Account::from_bytes([11u8; 32]);
+        let bob = Account::from_bytes([12u8; 32]);
+
+        deterministic::Runner::seeded(305).start(move |context| async move {
+            let genesis =
+                encode_test_block(Block::genesis(coding_config_for_participants(6))).await;
+            let (checker, checker_mb) = Checker::init(
+                context.child("checker"),
+                CheckerConfig {
+                    partition_prefix: "gate_early_chk".into(),
+                    binding: Binding::Proposer,
+                    tag_bits: 64,
+                    page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                    write_buffer: NZUsize!(4096),
+                    replay_buffer: NZUsize!(4096),
+                    mailbox_size: NZUsize!(64),
+                },
+            )
+            .await;
+            let _chk_h = checker.start();
+
+            let key_a = checker_mb.key(Epoch::zero(), alice).await.unwrap().unwrap();
+            let tx0 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to: bob,
+                amount: 10,
+            };
+            let tx1 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to: bob,
+                amount: 20,
+            };
+            let d0 = tx0.digest();
+            // RoundRobin elects participants[1] for view 1.
+            let r1 = Round::new(Epoch::zero(), View::new(1));
+            let leader1 = fix.participants[1].clone();
+            let tag0_good = key_a.tag(
+                Binding::Proposer,
+                Epoch::zero(),
+                Participant::new(1),
+                &d0,
+                64,
+            );
+            let tag1_bad = Tag::zero();
+            let ctx1 = SimplexContext {
+                round: r1,
+                leader: leader1.clone(),
+                parent: (View::zero(), genesis.commitment()),
+            };
+            let b1 = encode_test_block(Block::new(
+                ctx1.clone(),
+                Height::new(1),
+                None,
+                vec![tx0, tx1],
+            ))
+            .await;
+            let c1 = b1.commitment();
+
+            // Baseline Full column report on scheme[2].
+            let mut full_tags = Tags::new(64);
+            full_tags.push(&tag0_good);
+            full_tags.push(&tag1_bad);
+            let marshal_full = MockMarshal::default();
+            let columns_full = Columns::with_max_transactions(16);
+            let gate_full = MacVoteGate::new(
+                context.child("gate_full"),
+                VoteGateConfig {
+                    participants: participants.clone(),
+                    scheme: fix.schemes[2].clone(),
+                    engine_epoch: Epoch::zero(),
+                    max_transactions: 16,
+                    tag_bits: 64,
+                    marshal: marshal_full.clone(),
+                    columns: columns_full.clone(),
+                    checker: checker_mb.clone(),
+                    leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
+                },
+            );
+            let (itx, irx) = oneshot::channel();
+            let vrx = gate_full.gate_verify(ctx1.clone(), c1, irx);
+            itx.send_lossy(true);
+            columns_full.deliver_at(
+                leader1.clone(),
+                c1.block(),
+                full_tags.clone(),
+                context.current(),
+            );
+            marshal_full.resolve(c1, Arc::clone(&b1));
+            marshal_full.resolve(genesis.commitment(), Arc::clone(&genesis));
+            assert!(vrx.await.unwrap());
+            let expected_report = fix.schemes[2].reports().get(r1, c1.as_ref()).unwrap();
+            assert_eq!(expected_report, Report::new(&[true, false]));
+
+            // Case 1: Early (2 tags) + Final (empty tail) arrive before block -> VerifyWait::Block.
+            let marshal_e1 = MockMarshal::default();
+            let columns_e1 = Columns::with_max_transactions(16);
+            let obs_e1 = Arc::new(Mutex::new(Vec::new()));
+            let obs_e1_c = Arc::clone(&obs_e1);
+            let gate_e1 = MacVoteGate::new(
+                context.child("gate_e1"),
+                VoteGateConfig {
+                    participants: participants.clone(),
+                    scheme: fix.schemes[3].clone(),
+                    engine_epoch: Epoch::zero(),
+                    max_transactions: 16,
+                    tag_bits: 64,
+                    marshal: marshal_e1.clone(),
+                    columns: columns_e1.clone(),
+                    checker: checker_mb.clone(),
+                    leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
+                },
+            )
+            .with_verify_observer(move |o| obs_e1_c.lock().push(o));
+            let id_e1: EarlyId = [0x11; 16];
+            columns_e1.deliver_message_at(
+                leader1.clone(),
+                ColumnMessage::Early(EarlyColumn {
+                    id: id_e1,
+                    tags: full_tags.clone(),
+                }),
+                context.current(),
+            );
+            columns_e1.deliver_message_at(
+                leader1.clone(),
+                ColumnMessage::Final(ColumnFinal {
+                    block: c1.block(),
+                    early_id: id_e1,
+                    tail_tags: Tags::new(64),
+                }),
+                context.current(),
+            );
+            context.sleep(Duration::from_millis(5)).await;
+            let (itx, irx) = oneshot::channel();
+            let vrx = gate_e1.gate_verify(ctx1.clone(), c1, irx);
+            itx.send_lossy(true);
+            marshal_e1.resolve(c1, Arc::clone(&b1));
+            marshal_e1.resolve(genesis.commitment(), Arc::clone(&genesis));
+            assert!(vrx.await.unwrap());
+            assert_eq!(
+                fix.schemes[3].reports().get(r1, c1.as_ref()),
+                Some(expected_report.clone())
+            );
+            let o1 = obs_e1.lock().clone();
+            assert_eq!(o1.len(), 1);
+            assert!(o1[0].column.early_arrived_at.is_some());
+            assert_eq!(o1[0].waited_on, VerifyWait::Block);
+
+            // Case 2: Early (1 tag) + Final (1 tail) complete after block -> VerifyWait::Column.
+            let mut prefix1 = Tags::new(64);
+            prefix1.push(&tag0_good);
+            let mut tail1 = Tags::new(64);
+            tail1.push(&tag1_bad);
+            let marshal_e2 = MockMarshal::default();
+            let columns_e2 = Columns::with_max_transactions(16);
+            let obs_e2 = Arc::new(Mutex::new(Vec::new()));
+            let obs_e2_c = Arc::clone(&obs_e2);
+            let gate_e2 = MacVoteGate::new(
+                context.child("gate_e2"),
+                VoteGateConfig {
+                    participants: participants.clone(),
+                    scheme: fix.schemes[4].clone(),
+                    engine_epoch: Epoch::zero(),
+                    max_transactions: 16,
+                    tag_bits: 64,
+                    marshal: marshal_e2.clone(),
+                    columns: columns_e2.clone(),
+                    checker: checker_mb.clone(),
+                    leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
+                },
+            )
+            .with_verify_observer(move |o| obs_e2_c.lock().push(o));
+            let id_e2: EarlyId = [0x22; 16];
+            columns_e2.deliver_message_at(
+                leader1.clone(),
+                ColumnMessage::Early(EarlyColumn {
+                    id: id_e2,
+                    tags: prefix1.clone(),
+                }),
+                context.current(),
+            );
+            let (itx, irx) = oneshot::channel();
+            let vrx = gate_e2.gate_verify(ctx1.clone(), c1, irx);
+            itx.send_lossy(true);
+            marshal_e2.resolve(c1, Arc::clone(&b1));
+            marshal_e2.resolve(genesis.commitment(), Arc::clone(&genesis));
+            context.sleep(Duration::from_millis(5)).await;
+            columns_e2.deliver_message_at(
+                leader1.clone(),
+                ColumnMessage::Final(ColumnFinal {
+                    block: c1.block(),
+                    early_id: id_e2,
+                    tail_tags: tail1,
+                }),
+                context.current(),
+            );
+            assert!(vrx.await.unwrap());
+            assert_eq!(
+                fix.schemes[4].reports().get(r1, c1.as_ref()),
+                Some(expected_report)
+            );
+            let o2 = obs_e2.lock().clone();
+            assert_eq!(o2.len(), 1);
+            assert!(o2[0].column.early_arrived_at.is_some());
+            assert_eq!(o2[0].waited_on, VerifyWait::Column);
+
+            // Case 3: Wrong early_id, Early from another sender, and assembled tag counts
+            // longer or shorter than the block must stay pending and never record a report.
+            let id_good: EarlyId = [0x33; 16];
+            let id_wrong: EarlyId = [0xee; 16];
+            let bad_cases = [
+                (
+                    "bad_id",
+                    leader1.clone(),
+                    id_good,
+                    full_tags.clone(),
+                    id_wrong,
+                    Tags::new(64),
+                ),
+                (
+                    "wrong_sender_early",
+                    fix.participants[2].clone(),
+                    id_good,
+                    full_tags.clone(),
+                    id_good,
+                    Tags::new(64),
+                ),
+                (
+                    "assembled_more_than_block",
+                    leader1.clone(),
+                    id_good,
+                    full_tags.clone(),
+                    id_good,
+                    Tags::from_tags(64, std::iter::once(tag1_bad)),
+                ),
+                (
+                    "assembled_fewer_than_block",
+                    leader1.clone(),
+                    id_good,
+                    prefix1.clone(),
+                    id_good,
+                    Tags::new(64),
+                ),
+            ];
+            for (label, early_sender, early_id, early_tags, final_id, tail) in bad_cases {
+                let m = MockMarshal::default();
+                let cols = Columns::with_max_transactions(16);
+                let gate_bad = MacVoteGate::new(
+                    context.child(label),
+                    VoteGateConfig {
+                        participants: participants.clone(),
+                        scheme: fix.schemes[5].clone(),
+                        engine_epoch: Epoch::zero(),
+                        max_transactions: 16,
+                        tag_bits: 64,
+                        marshal: m.clone(),
+                        columns: cols.clone(),
+                        checker: checker_mb.clone(),
+                        leader_reports: LeaderReports::new(),
+                        block_digests: BlockDigests::new(),
+                    },
+                );
+                cols.deliver_message_at(
+                    early_sender,
+                    ColumnMessage::Early(EarlyColumn {
+                        id: early_id,
+                        tags: early_tags,
+                    }),
+                    context.current(),
+                );
+                cols.deliver_message_at(
+                    leader1.clone(),
+                    ColumnMessage::Final(ColumnFinal {
+                        block: c1.block(),
+                        early_id: final_id,
+                        tail_tags: tail,
+                    }),
+                    context.current(),
+                );
+                let (itx, irx) = oneshot::channel();
+                let mut vrx = gate_bad.gate_verify(ctx1.clone(), c1, irx);
+                itx.send_lossy(true);
+                m.resolve(c1, Arc::clone(&b1));
+                m.resolve(genesis.commitment(), Arc::clone(&genesis));
+                context.sleep(Duration::from_millis(10)).await;
+                assert!(
+                    matches!(vrx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                    "case {label}: vote gate must never vote on unbound or wrong-len column"
+                );
+                assert!(
+                    fix.schemes[5].reports().get(r1, c1.as_ref()).is_none(),
+                    "case {label}: unbound or wrong-len column must never record a report"
+                );
+                drop(vrx);
+            }
+
+            // Case 4: An Early carrying equal-length mismatched tags under the named id checks
+            // every tag under the validator's own key and records all-no verdicts, never yes.
+            let id_wrong_tags: EarlyId = [0x44; 16];
+            let wrong_tags = Tags::from_tags(64, [tag1_bad, tag1_bad].into_iter());
+            let m_wrong = MockMarshal::default();
+            let cols_wrong = Columns::with_max_transactions(16);
+            let gate_wrong = MacVoteGate::new(
+                context.child("wrong_tags_same_len"),
+                VoteGateConfig {
+                    participants,
+                    scheme: fix.schemes[5].clone(),
+                    engine_epoch: Epoch::zero(),
+                    max_transactions: 16,
+                    tag_bits: 64,
+                    marshal: m_wrong.clone(),
+                    columns: cols_wrong.clone(),
+                    checker: checker_mb,
+                    leader_reports: LeaderReports::new(),
+                    block_digests: BlockDigests::new(),
+                },
+            );
+            cols_wrong.deliver_message_at(
+                leader1.clone(),
+                ColumnMessage::Early(EarlyColumn {
+                    id: id_wrong_tags,
+                    tags: wrong_tags,
+                }),
+                context.current(),
+            );
+            cols_wrong.deliver_message_at(
+                leader1,
+                ColumnMessage::Final(ColumnFinal {
+                    block: c1.block(),
+                    early_id: id_wrong_tags,
+                    tail_tags: Tags::new(64),
+                }),
+                context.current(),
+            );
+            let (itx, irx) = oneshot::channel();
+            let vrx = gate_wrong.gate_verify(ctx1, c1, irx);
+            itx.send_lossy(true);
+            m_wrong.resolve(c1, b1);
+            m_wrong.resolve(genesis.commitment(), genesis);
+            assert!(vrx.await.unwrap());
+            assert_eq!(
+                fix.schemes[5].reports().get(r1, c1.as_ref()),
+                Some(Report::new(&[false, false])),
+                "mismatched tags under a matching EarlyId must produce all-no verdicts"
+            );
         });
     }
 }

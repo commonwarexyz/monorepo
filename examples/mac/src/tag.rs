@@ -366,6 +366,25 @@ impl Tags {
         self.len = new_len;
     }
 
+    /// Returns a new [`Tags`] containing `self` followed by `other` in a single allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `other.bits() != self.bits()`.
+    pub(crate) fn concat(&self, other: &Self) -> Self {
+        assert_eq!(self.bits, other.bits, "tag bit widths must match");
+        let new_len = self.len + other.len;
+        let mut data = Vec::with_capacity(packed_bytes(self.bits, new_len));
+        data.extend_from_slice(&self.data);
+        let mut combined = Self {
+            bits: self.bits,
+            len: self.len,
+            data,
+        };
+        combined.extend_from_tags(other);
+        combined
+    }
+
     /// Appends `tag`, keeping its first `self.bits()` bits.
     pub fn push(&mut self, tag: &Tag) {
         let tag = Tag::truncate(tag.0, self.bits);

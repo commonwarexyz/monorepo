@@ -18,7 +18,7 @@ use commonware_mac::{
     column::{Columns, ReceiverActor as ColumnReceiver},
     gate::{BlockSubscriber, MacVoteGate, VoteGate as _, VoteGateConfig},
     tag::Tags,
-    types::{Block, BlockCfg, BlockCommitment, CodedBlock, Column, ValidatorKey},
+    types::{Block, BlockCfg, BlockCommitment, CodedBlock, Column, ColumnMessage, ValidatorKey},
 };
 use commonware_p2p::{
     BlockedSubscription, Blocker, Message as P2pMessage, Receiver as P2pReceiver,
@@ -206,11 +206,10 @@ fn bench_follower(c: &mut Criterion) {
         };
 
         let col_frame = IoBuf::from(
-            Column {
-                round: gate_round,
+            ColumnMessage::Full(Column {
                 block: gate_coded.inner().digest(),
                 tags: column_tags,
-            }
+            })
             .encode(),
         );
         let leader_pk = comm.participants[1].clone();
@@ -230,7 +229,7 @@ fn bench_follower(c: &mut Criterion) {
                 max_txs,
             );
             let handle = actor.start();
-            let _ = cols.subscribe(leader_pk, gate_round, block_digest).await;
+            let _ = cols.subscribe(leader_pk, block_digest).await;
             handle.abort();
             cols
         });

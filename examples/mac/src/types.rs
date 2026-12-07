@@ -1181,8 +1181,6 @@ impl ExecutorExecuted<Sha256Digest> for Executed {
 /// Per-validator tag column sent by a leader alongside its block proposal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
-    /// Consensus round the block was proposed in.
-    pub round: Round,
     /// Digest of the proposed [`Block`].
     pub block: Sha256Digest,
     /// Bit-packed MAC tags for the recipient validator, one per transaction in the block.
@@ -1193,13 +1191,12 @@ impl Column {
     /// Upper bound on the encoded size of a column for `tag_bits`-bit tags and up to `max_transactions`.
     pub fn max_encode_size(tag_bits: u32, max_transactions: usize) -> usize {
         let max_txs = Report::clamp_entries(max_transactions);
-        Round::MAX_ENCODE_SIZE + Sha256Digest::SIZE + Tags::max_encode_size(tag_bits, max_txs)
+        Sha256Digest::SIZE + Tags::max_encode_size(tag_bits, max_txs)
     }
 }
 
 impl Write for Column {
     fn write(&self, buf: &mut impl BufMut) {
-        self.round.write(buf);
         self.block.write(buf);
         self.tags.write(buf);
     }
@@ -1207,7 +1204,7 @@ impl Write for Column {
 
 impl EncodeSize for Column {
     fn encode_size(&self) -> usize {
-        self.round.encode_size() + self.block.encode_size() + self.tags.encode_size()
+        self.block.encode_size() + self.tags.encode_size()
     }
 }
 
@@ -1220,10 +1217,199 @@ impl Read for Column {
         &(tag_bits, max_transactions): &Self::Cfg,
     ) -> Result<Self, Error> {
         let max_txs = Report::clamp_entries(max_transactions);
-        let round = Round::read(buf)?;
         let block = Sha256Digest::read(buf)?;
         let tags = Tags::read_cfg(buf, &(tag_bits, RangeCfg::from(..=max_txs)))?;
-        Ok(Self { round, block, tags })
+        Ok(Self { block, tags })
+    }
+}
+
+/// Fresh 128-bit sender-chosen identifier pairing an [`EarlyColumn`] with its [`ColumnFinal`].
+///
+/// Drawn once from a cryptographic RNG per non-empty prepared prefix build, never derived from
+/// round, parent, or block content. Receivers scope IDs per authenticated p2p sender.
+pub type EarlyId = [u8; 16];
+
+/// Prefix tag column sent early by the upcoming leader when `Application::prepare` completes.
+///
+/// Always carries at least one tag (empty prefixes send no early message).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EarlyColumn {
+    /// Sender-chosen 128-bit identifier matching the upcoming [`ColumnFinal::early_id`].
+    pub id: EarlyId,
+    /// Bit-packed MAC tags for the recipient validator covering positions `0..tags.len()`.
+    pub tags: Tags,
+}
+
+impl EarlyColumn {
+    /// Upper bound on the encoded size of an early column for `tag_bits` and `max_transactions`.
+    pub fn max_encode_size(tag_bits: u32, max_transactions: usize) -> usize {
+        let max_txs = Report::clamp_entries(max_transactions);
+        EarlyId::SIZE + Tags::max_encode_size(tag_bits, max_txs)
+    }
+}
+
+impl Write for EarlyColumn {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.id.write(buf);
+        self.tags.write(buf);
+    }
+}
+
+impl EncodeSize for EarlyColumn {
+    fn encode_size(&self) -> usize {
+        self.id.encode_size() + self.tags.encode_size()
+    }
+}
+
+impl Read for EarlyColumn {
+    /// `(tag_bits, max_transactions)`: requires `1..=max_transactions` tags (clamped to
+    /// [`Report::MAX_ENTRIES`]).
+    type Cfg = (u32, usize);
+
+    fn read_cfg(
+        buf: &mut impl Buf,
+        &(tag_bits, max_transactions): &Self::Cfg,
+    ) -> Result<Self, Error> {
+        let max_txs = Report::clamp_entries(max_transactions);
+        if max_txs == 0 {
+            return Err(Error::Invalid("EarlyColumn", "empty column cap"));
+        }
+        let id = EarlyId::read(buf)?;
+        let tags = Tags::read_cfg(buf, &(tag_bits, RangeCfg::from(1..=max_txs)))?;
+        Ok(Self { id, tags })
+    }
+}
+
+/// Proposal-time message binding a previously sent [`EarlyColumn`] to `block` and carrying any
+/// topped-up suffix tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnFinal {
+    /// Digest of the proposed [`Block`].
+    pub block: Sha256Digest,
+    /// Sender-chosen 128-bit identifier of the referenced [`EarlyColumn`].
+    pub early_id: EarlyId,
+    /// Bit-packed MAC tags for topped-up transfers appended after the early prefix.
+    pub tail_tags: Tags,
+}
+
+impl ColumnFinal {
+    /// Upper bound on the encoded size of a column finalizer for `tag_bits` and
+    /// `max_transactions`.
+    pub fn max_encode_size(tag_bits: u32, max_transactions: usize) -> usize {
+        let max_txs = Report::clamp_entries(max_transactions);
+        Sha256Digest::SIZE
+            + EarlyId::SIZE
+            + Tags::max_encode_size(tag_bits, max_txs.saturating_sub(1))
+    }
+}
+
+impl Write for ColumnFinal {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.block.write(buf);
+        self.early_id.write(buf);
+        self.tail_tags.write(buf);
+    }
+}
+
+impl EncodeSize for ColumnFinal {
+    fn encode_size(&self) -> usize {
+        self.block.encode_size() + self.early_id.encode_size() + self.tail_tags.encode_size()
+    }
+}
+
+impl Read for ColumnFinal {
+    /// `(tag_bits, max_transactions)`: requires `max_transactions >= 1` and at most
+    /// `max_transactions - 1` tail tags (clamped to [`Report::MAX_ENTRIES`]).
+    type Cfg = (u32, usize);
+
+    fn read_cfg(
+        buf: &mut impl Buf,
+        &(tag_bits, max_transactions): &Self::Cfg,
+    ) -> Result<Self, Error> {
+        let max_txs = Report::clamp_entries(max_transactions);
+        if max_txs == 0 {
+            return Err(Error::Invalid("ColumnFinal", "empty column cap"));
+        }
+        let block = Sha256Digest::read(buf)?;
+        let early_id = EarlyId::read(buf)?;
+        let tail_tags = Tags::read_cfg(buf, &(tag_bits, RangeCfg::from(..=(max_txs - 1))))?;
+        Ok(Self {
+            block,
+            early_id,
+            tail_tags,
+        })
+    }
+}
+
+/// Wire message carried on the per-validator MAC tag column p2p channel.
+///
+/// ```text
+/// 0x00 | Full(Column)        complete column (cold builds and Plan::Forward resends)
+/// 0x01 | Early(EarlyColumn)  prefix tags sent when Application::prepare completes
+/// 0x02 | Final(ColumnFinal)  binds an EarlyColumn by id to block plus top-up tail tags
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColumnMessage {
+    /// Complete column for `block`.
+    Full(Column),
+    /// Early prefix tags keyed by sender-chosen 128-bit id.
+    Early(EarlyColumn),
+    /// Finalizer binding an early prefix to `block` with optional topped-up tail tags.
+    Final(ColumnFinal),
+}
+
+impl ColumnMessage {
+    /// Upper bound on the encoded size of any [`ColumnMessage`] variant.
+    pub fn max_encode_size(tag_bits: u32, max_transactions: usize) -> usize {
+        let body_max = Column::max_encode_size(tag_bits, max_transactions)
+            .max(EarlyColumn::max_encode_size(tag_bits, max_transactions))
+            .max(ColumnFinal::max_encode_size(tag_bits, max_transactions));
+        u8::SIZE + body_max
+    }
+}
+
+impl Write for ColumnMessage {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Full(col) => {
+                0u8.write(buf);
+                col.write(buf);
+            }
+            Self::Early(early) => {
+                1u8.write(buf);
+                early.write(buf);
+            }
+            Self::Final(final_msg) => {
+                2u8.write(buf);
+                final_msg.write(buf);
+            }
+        }
+    }
+}
+
+impl EncodeSize for ColumnMessage {
+    fn encode_size(&self) -> usize {
+        u8::SIZE
+            + match self {
+                Self::Full(col) => col.encode_size(),
+                Self::Early(early) => early.encode_size(),
+                Self::Final(final_msg) => final_msg.encode_size(),
+            }
+    }
+}
+
+impl Read for ColumnMessage {
+    /// `(tag_bits, max_transactions)`: bounds every variant to `max_transactions` (clamped to
+    /// [`Report::MAX_ENTRIES`]).
+    type Cfg = (u32, usize);
+
+    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Full(Column::read_cfg(buf, cfg)?)),
+            1 => Ok(Self::Early(EarlyColumn::read_cfg(buf, cfg)?)),
+            2 => Ok(Self::Final(ColumnFinal::read_cfg(buf, cfg)?)),
+            tag => Err(Error::InvalidEnum(tag)),
+        }
     }
 }
 
@@ -1737,7 +1923,6 @@ mod tests {
 
         // Column round trip, max_transactions bound, truncation, and trailing bytes.
         let col = Column {
-            round: Round::new(Epoch::new(3), View::new(9)),
             block: Sha256Digest::from([7u8; 32]),
             tags,
         };
@@ -2580,5 +2765,84 @@ mod tests {
             let builder_seq = CompactTxBody::from_transactions_with(&prefix, &Sequential);
             assert_eq!(builder_seq.into_encoded(), encode_transactions(&prefix));
         }
+    }
+
+    #[test]
+    fn column_message_codec_bounds_and_early_id_roundtrip() {
+        let key = TagKey::new([0x55; 32]);
+        let make_tags = |bits: u32, count: usize, salt: u8| {
+            let mut tags = Tags::new(bits);
+            for i in 0..count {
+                let d = Sha256Digest::from([salt.wrapping_add(i as u8); 32]);
+                tags.push(&key.tag(Binding::None, Epoch::zero(), Participant::new(0), &d, bits));
+            }
+            tags
+        };
+
+        let block = Sha256Digest::from([0xab; 32]);
+        let id: EarlyId = [0x42; 16];
+        let id_other: EarlyId = [0x43; 16];
+        let prefix = make_tags(25, 4, 1);
+        let tail = make_tags(25, 2, 100);
+
+        let full = ColumnMessage::Full(Column {
+            block,
+            tags: prefix.clone(),
+        });
+        let early = ColumnMessage::Early(EarlyColumn {
+            id,
+            tags: prefix.clone(),
+        });
+        let early_other = ColumnMessage::Early(EarlyColumn {
+            id: id_other,
+            tags: prefix,
+        });
+        assert_ne!(early.encode(), early_other.encode());
+
+        let final_empty = ColumnMessage::Final(ColumnFinal {
+            block,
+            early_id: id,
+            tail_tags: Tags::new(25),
+        });
+        // Empty-tail ColumnFinal wire size: 1 B tag + 32 B block + 16 B id + 1 B varint len(0).
+        assert_eq!(final_empty.encode().len(), 50);
+
+        let final_tail = ColumnMessage::Final(ColumnFinal {
+            block,
+            early_id: id,
+            tail_tags: tail,
+        });
+
+        let cfg = (25u32, 6usize);
+        for msg in [&full, &early, &final_empty, &final_tail] {
+            let enc = msg.encode();
+            assert_eq!(enc.len(), msg.encode_size());
+            assert!(enc.len() <= ColumnMessage::max_encode_size(25, 6));
+            assert_eq!(ColumnMessage::decode_cfg(enc.clone(), &cfg).unwrap(), *msg);
+            assert!(ColumnMessage::decode_cfg(Copying(&enc[..enc.len() - 1]), &cfg).is_err());
+            let mut extra = enc.to_vec();
+            extra.push(0);
+            assert!(ColumnMessage::decode_cfg(Copying(&extra), &cfg).is_err());
+        }
+
+        // Truncated id in EarlyColumn or ColumnFinal is rejected before tag decoding.
+        assert!(ColumnMessage::decode_cfg(Copying(&early.encode()[..10]), &cfg).is_err());
+        assert!(ColumnMessage::decode_cfg(Copying(&final_empty.encode()[..40]), &cfg).is_err());
+
+        // Empty EarlyColumn is rejected, as are Early/Final when cap == 0.
+        let empty_early = ColumnMessage::Early(EarlyColumn {
+            id,
+            tags: Tags::new(25),
+        });
+        assert!(ColumnMessage::decode_cfg(empty_early.encode(), &cfg).is_err());
+        assert!(ColumnMessage::decode_cfg(early.encode(), &(25, 0)).is_err());
+        assert!(ColumnMessage::decode_cfg(final_empty.encode(), &(25, 0)).is_err());
+
+        // ColumnFinal tail_tags must be strictly below max_txs (prefix >= 1).
+        assert!(ColumnMessage::decode_cfg(final_tail.encode(), &(25, 2)).is_err());
+        assert!(ColumnMessage::decode_cfg(final_tail.encode(), &(25, 3)).is_ok());
+
+        // Unknown variant tag is rejected.
+        assert!(ColumnMessage::decode_cfg(Copying(&[3u8, 0, 0]), &cfg).is_err());
     }
 }
