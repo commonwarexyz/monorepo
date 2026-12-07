@@ -28,7 +28,7 @@
 //! the driver runs one window and its safety oracles, without waiting for progress.
 
 use super::{
-    MarshalDisrupterInput, MarshalTwinsInput,
+    MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
     block_disrupter::{self, Attack, HeightOffset, Live, MarshalBroadcastFault},
     coding_disrupter::{self, CodingFaults},
     coding_stack::{CodingVariant, CommitmentOf},
@@ -234,8 +234,9 @@ pub fn fuzz_marshal_coding_block_poison_with_prefix<P, X, O>(
 }
 
 /// [super::fuzz_marshal_standard_twins] with `prefix` building the target state and
-/// `observer` watching. The stack selector is the last raw byte the prefix leaves, and
-/// no node is held back for a floor. B's actors from the release: the twin pair, a primary
+/// `observer` watching. The wrapper is the input's `marshal` field, which the prefix
+/// cannot change; the stack selector is the last raw byte the prefix leaves, and no node
+/// is held back for a floor. B's actors from the release: the twin pair, a primary
 /// engine over B's own marshal, whose actor starts then, and a Disrupter in epoch 0 with
 /// its faulty views moved past the highest view finalized at the release.
 pub fn fuzz_marshal_standard_twins_with_prefix<X, O>(
@@ -268,9 +269,15 @@ pub fn fuzz_marshal_standard_deferred_cert_mock_twins_split_header_with_prefix<X
     X: Prefix<SimplexCertificateMock>,
     O: Observer,
 {
-    split_header_with_prefix(input, prefix, observer, |input, hook| {
-        let _ = run_split_header_twins::<DeferredMarshal>(input, MarshalChoice::Deferred, hook);
-    });
+    split_header_with_prefix(
+        input,
+        MarshalChoice::Deferred,
+        prefix,
+        observer,
+        |input, hook| {
+            let _ = run_split_header_twins::<DeferredMarshal>(input, MarshalChoice::Deferred, hook);
+        },
+    );
 }
 
 /// [super::fuzz_marshal_standard_inline_cert_mock_twins_split_header] with a prefix, as
@@ -284,14 +291,22 @@ pub fn fuzz_marshal_standard_inline_cert_mock_twins_split_header_with_prefix<X, 
     X: Prefix<SimplexCertificateMock>,
     O: Observer,
 {
-    split_header_with_prefix(input, prefix, observer, |input, hook| {
-        let _ = run_split_header_twins::<InlineMarshal>(input, MarshalChoice::Inline, hook);
-    });
+    split_header_with_prefix(
+        input,
+        MarshalChoice::Inline,
+        prefix,
+        observer,
+        |input, hook| {
+            let _ = run_split_header_twins::<InlineMarshal>(input, MarshalChoice::Inline, hook);
+        },
+    );
 }
 
-/// A split-header base with a prefix: `run` runs its driver with the hook.
+/// A split-header base over the `marshal` wrapper with a prefix: `run` runs its driver
+/// with the hook.
 fn split_header_with_prefix<X, O>(
     mut input: MarshalTwinsInput,
+    marshal: MarshalChoice,
     prefix: X,
     observer: O,
     run: impl FnOnce(MarshalTwinsInput, Option<Hook<SimplexCertificateMock>>),
@@ -300,6 +315,7 @@ fn split_header_with_prefix<X, O>(
     O: Observer,
 {
     let observer: Arc<dyn Observer> = Arc::new(observer);
+    input.marshal = marshal.into();
     // Forced before the plan, so the prefix's pins see the base's strategy; the driver
     // forces it again.
     force_split_header(&mut input);
@@ -309,8 +325,8 @@ fn split_header_with_prefix<X, O>(
     finish(result, raw_bytes, observer.as_ref());
 }
 
-/// [super::fuzz_marshal_coding_twins] with a prefix. The stack selector is the last raw
-/// byte the prefix leaves. B's actors from the release: the twin pair, a primary coding
+/// [super::fuzz_marshal_coding_twins] with a prefix. The input's `marshal` field is set to
+/// coding; the stack selector is the last raw byte the prefix leaves. B's actors from the release: the twin pair, a primary coding
 /// engine over B's own coding marshal, which runs from the start, and the coding
 /// double-voter as its secondary, its sampled views moved past the highest view finalized
 /// at the release.
@@ -325,6 +341,7 @@ pub fn fuzz_marshal_coding_twins_with_prefix<P, X, O>(
     O: Observer,
 {
     let observer: Arc<dyn Observer> = Arc::new(observer);
+    input.marshal = MarshalMode::Coding;
     let hook = plan_twins(&mut input, Box::new(prefix), observer.clone());
     let raw_bytes = input.raw_bytes.clone();
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {

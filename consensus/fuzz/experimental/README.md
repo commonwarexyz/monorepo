@@ -119,6 +119,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_marshal_e2e_standard_deferred_cert_mock_poison`
 - `exp_marshal_e2e_standard_deferred_cert_mock_scenarios`
 - `exp_marshal_e2e_standard_deferred_cert_mock_twins_split_header`
+- `exp_marshal_e2e_standard_inline_cert_mock_disrupter`
 - `exp_marshal_e2e_standard_inline_cert_mock_twins_split_header`
 - `exp_marshal_scenario_standard_deferred_cert_mock`
 - `exp_marshal_scenario_standard_inline_cert_mock`
@@ -168,8 +169,8 @@ broadcast, and application-result transitions through real Simplex stacks:
 cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/marshal exp_marshal_e2e_standard_deferred_cert_mock_disrupter
 ```
 
-The disrupter targets check post-prefix liveness over the standard deferred and
-coding marshal stacks. The Twins targets are Byzantine mutators over the
+The disrupter targets check post-prefix liveness over the standard deferred,
+standard inline and coding marshal stacks. The Twins targets are Byzantine mutators over the
 end-to-end standard and coding stacks, and the split-header variants include
 proposal-header equivocation in their action space. The general Standard Twins
 target shares one corpus across the Basic and Faulty applications with both

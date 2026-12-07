@@ -27,7 +27,7 @@ use super::{
         AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
         FaultTable, FaultyConfig, NodeRole, SelectedBlockBuilderApp,
     },
-    input::{FloorStart, MarshalTwinsInput},
+    input::{FloorStart, MarshalMode, MarshalTwinsInput},
     invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
     trusted::StandardReads,
 };
@@ -129,6 +129,7 @@ impl fmt::Debug for MarshalTwinsInputDebug<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let input = self.0;
         f.debug_struct("MarshalTwinsInput")
+            .field("marshal", &input.marshal)
             .field("raw_bytes_len", &input.raw_bytes.len())
             .field("rounds", &input.rounds)
             .field("case_selector", &input.case_selector)
@@ -833,8 +834,8 @@ where
     }
 }
 
-/// Crypto: `SimplexCertificateMock`. Marshal: standard, wrapper from fuzz
-/// input. Cluster: `N4F1C3` Twins, general campaign. Liveness: checked under
+/// Crypto: `SimplexCertificateMock`. Marshal: standard, wrapper from the
+/// input's `marshal` field. Cluster: `N4F1C3` Twins, general campaign. Liveness: checked under
 /// the pinned extensions, else safety only. App: from fuzz input
 /// (always-accept or faulty).
 pub fn fuzz_marshal_standard_twins(input: MarshalTwinsInput) {
@@ -847,7 +848,13 @@ pub(super) fn run_standard_twins(
     input: MarshalTwinsInput,
     hook: Option<Hook<SimplexCertificateMock>>,
 ) -> TwinsRun {
-    let (selection, entropy) = select_general_stack(&input.raw_bytes);
+    let Some(marshal) = input.marshal.standard() else {
+        panic!(
+            "harness bug: standard Twins run given marshal mode {:?}",
+            input.marshal
+        );
+    };
+    let (selection, entropy) = select_general_stack(&input.raw_bytes, marshal);
     fuzz_marshal_twins_with::<
         SimplexCertificateMock,
         SelectedBlockBuilderApp<Ctx<SimplexCertificateMock>, SchemeOf<SimplexCertificateMock>>,
@@ -858,7 +865,8 @@ pub(super) fn run_standard_twins(
 /// Crypto: `SimplexCertificateMock`. Marshal: standard, deferred. Cluster:
 /// `N4F1C3` Twins, `SplitHeader` strategy. Liveness: checked under the pinned
 /// extensions, else safety only. App: fixed always-accept.
-pub fn fuzz_marshal_standard_deferred_cert_mock_twins_split_header(input: MarshalTwinsInput) {
+pub fn fuzz_marshal_standard_deferred_cert_mock_twins_split_header(mut input: MarshalTwinsInput) {
+    input.marshal = MarshalMode::StandardDeferred;
     let _ = run_split_header_twins::<DeferredMarshal>(input, MarshalChoice::Deferred, None);
 }
 
@@ -867,7 +875,8 @@ pub fn fuzz_marshal_standard_deferred_cert_mock_twins_split_header(input: Marsha
 /// extensions, else safety only. App: fixed always-accept.
 /// Inline certification structurally returns true, so this target covers the
 /// verify-side split-header invariant, not certification poisoning.
-pub fn fuzz_marshal_standard_inline_cert_mock_twins_split_header(input: MarshalTwinsInput) {
+pub fn fuzz_marshal_standard_inline_cert_mock_twins_split_header(mut input: MarshalTwinsInput) {
+    input.marshal = MarshalMode::StandardInline;
     let _ = run_split_header_twins::<InlineMarshal>(input, MarshalChoice::Inline, None);
 }
 
@@ -882,6 +891,7 @@ pub(super) fn force_split_header(input: &mut MarshalTwinsInput) {
 
 /// Runs one split-header Twins case with the `marshal` wrapper `M`, with a
 /// continuation's `hook` if any; returns what [fuzz_marshal_twins_with] returns.
+/// The input's `marshal` field must name the same wrapper.
 pub(super) fn run_split_header_twins<M>(
     mut input: MarshalTwinsInput,
     marshal: MarshalChoice,
@@ -890,6 +900,11 @@ pub(super) fn run_split_header_twins<M>(
 where
     M: TwinsMarshal<SimplexCertificateMock, PrimaryApp<SimplexCertificateMock>>,
 {
+    assert_eq!(
+        input.marshal,
+        MarshalMode::from(marshal),
+        "harness bug: split-header Twins run over the {marshal} wrapper given another marshal mode",
+    );
     force_split_header(&mut input);
     let entropy = input.raw_bytes.clone();
     fuzz_marshal_twins_with::<SimplexCertificateMock, PrimaryApp<SimplexCertificateMock>, M>(
@@ -906,27 +921,23 @@ where
     )
 }
 
-fn select_general_stack(raw_bytes: &[u8]) -> (StackSelection, Vec<u8>) {
+/// Decodes the stack selector byte of the general standard Twins tape: bit 0
+/// application, bits 2-3 acknowledgement depth, bits 4-5 ancestry depth; bit 1
+/// is unused (the input's `marshal` field gives the wrapper). The remaining
+/// bytes stay scenario/runtime entropy.
+fn select_general_stack(raw_bytes: &[u8], marshal: MarshalChoice) -> (StackSelection, Vec<u8>) {
     let Some((&selector, entropy)) = raw_bytes.split_last() else {
         return (
             StackSelection {
                 application: ApplicationChoice::AlwaysAccept,
-                marshal: MarshalChoice::Deferred,
+                marshal,
                 max_pending_acks: NZUsize!(2),
                 ancestry_depth: 0,
             },
             vec![0],
         );
     };
-    // Keep application, wrapper, acknowledgement depth, and ancestry depth
-    // independent while preserving the remaining bytes as identical
-    // scenario/runtime entropy.
     let application = ApplicationChoice::from_selector(selector);
-    let wrapper = if selector & 0b10 == 0 {
-        MarshalChoice::Deferred
-    } else {
-        MarshalChoice::Inline
-    };
     let max_pending_acks = match (selector >> 2) & 0b11 {
         0 => NZUsize!(1),
         1 => NZUsize!(2),
@@ -942,7 +953,7 @@ fn select_general_stack(raw_bytes: &[u8]) -> (StackSelection, Vec<u8>) {
     (
         StackSelection {
             application,
-            marshal: wrapper,
+            marshal,
             max_pending_acks,
             ancestry_depth,
         },
@@ -969,13 +980,15 @@ where
     M: TwinsMarshal<P, A> + TwinsMarshal<P, PrimaryApp<P>>,
 {
     let stack_label: Arc<str> = format!(
-        "application={} wrapper={} max_pending_acks={} ancestry_depth={}",
+        "application={} marshal={} max_pending_acks={} ancestry_depth={}",
         selection.application,
         selection.marshal,
         selection.max_pending_acks,
         selection.ancestry_depth,
     )
     .into();
+    #[cfg(test)]
+    stack::labels::record(&stack_label);
     if *VERIFY_PROBE {
         eprintln!("[marshal-twins] selected stack: {stack_label}");
     }
@@ -1022,6 +1035,7 @@ mod tests {
     /// The pinned extensions: single-view terms, no lookahead, `Wait`.
     fn pinned() -> MarshalTwinsInput {
         MarshalTwinsInput {
+            marshal: MarshalMode::StandardDeferred,
             raw_bytes: Vec::new(),
             rounds: 1,
             case_selector: 0,
@@ -1040,28 +1054,43 @@ mod tests {
 
     #[test]
     fn general_stack_samples_tight_and_deep_ack_windows() {
-        assert_eq!(select_general_stack(&[0]).0.max_pending_acks, NZUsize!(1));
+        let deferred = MarshalChoice::Deferred;
         assert_eq!(
-            select_general_stack(&[0b100]).0.max_pending_acks,
+            select_general_stack(&[0], deferred).0.max_pending_acks,
+            NZUsize!(1)
+        );
+        assert_eq!(
+            select_general_stack(&[0b100], deferred).0.max_pending_acks,
             NZUsize!(2),
         );
         assert_eq!(
-            select_general_stack(&[0b1000]).0.max_pending_acks,
+            select_general_stack(&[0b1000], deferred).0.max_pending_acks,
             NZUsize!(8),
         );
         assert_eq!(
-            select_general_stack(&[0b1100]).0.max_pending_acks,
+            select_general_stack(&[0b1100], deferred).0.max_pending_acks,
             DEFAULT_MAX_PENDING_ACKS,
         );
     }
 
     #[test]
     fn general_stack_samples_ancestry_depth() {
-        assert_eq!(select_general_stack(&[0]).0.ancestry_depth, 0);
-        assert_eq!(select_general_stack(&[0b1_0000]).0.ancestry_depth, 1);
-        assert_eq!(select_general_stack(&[0b11_0000]).0.ancestry_depth, 3);
+        let deferred = MarshalChoice::Deferred;
+        assert_eq!(select_general_stack(&[0], deferred).0.ancestry_depth, 0);
         assert_eq!(
-            select_general_stack(&[0b11_0000]).0.max_pending_acks,
+            select_general_stack(&[0b1_0000], deferred).0.ancestry_depth,
+            1
+        );
+        assert_eq!(
+            select_general_stack(&[0b11_0000], deferred)
+                .0
+                .ancestry_depth,
+            3
+        );
+        assert_eq!(
+            select_general_stack(&[0b11_0000], deferred)
+                .0
+                .max_pending_acks,
             NZUsize!(1)
         );
     }
@@ -1101,7 +1130,7 @@ mod tests {
             floor: Some(FloorStart { slot: 1, height: 3 }),
             ..pinned()
         };
-        let (selection, entropy) = select_general_stack(&input.raw_bytes);
+        let (selection, entropy) = select_general_stack(&input.raw_bytes, MarshalChoice::Deferred);
         let mut floor_node = None;
         assert_adversary_acted(&[TWIN_SECONDARY], || {
             floor_node = fuzz_marshal_twins_with::<
@@ -1251,6 +1280,92 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Each Twins entry builds the stack its input's `marshal` field names: the
+    /// general entry reads the field as decoded, and the split-header and coding
+    /// entries set their own mode before the run.
+    #[test]
+    fn twins_entries_run_the_mode_of_their_field() {
+        /// An entry, the mode its input carries, its rounds and the label part
+        /// its run must show.
+        type Entry = (fn(MarshalTwinsInput), MarshalMode, u8, &'static str);
+        let entries: [Entry; 6] = [
+            (
+                fuzz_marshal_standard_twins,
+                MarshalMode::StandardDeferred,
+                2,
+                "marshal=deferred",
+            ),
+            (
+                fuzz_marshal_standard_twins,
+                MarshalMode::StandardInline,
+                2,
+                "marshal=inline",
+            ),
+            (
+                fuzz_marshal_standard_deferred_cert_mock_twins_split_header,
+                MarshalMode::StandardInline,
+                4,
+                "marshal=deferred",
+            ),
+            (
+                fuzz_marshal_standard_inline_cert_mock_twins_split_header,
+                MarshalMode::StandardDeferred,
+                4,
+                "marshal=inline",
+            ),
+            (
+                fuzz_marshal_coding_twins::<SimplexCertificateMock>,
+                MarshalMode::StandardDeferred,
+                2,
+                "marshal=coding",
+            ),
+            (
+                fuzz_marshal_coding_twins::<SimplexCertificateMock>,
+                MarshalMode::StandardInline,
+                2,
+                "marshal=coding",
+            ),
+        ];
+        for (run, marshal, rounds, expected) in entries {
+            stack::labels::take();
+            run(MarshalTwinsInput {
+                marshal,
+                ..twins_input(rounds)
+            });
+            let labels = stack::labels::take();
+            assert_eq!(labels.len(), 1, "{marshal:?}: {labels:?}");
+            assert!(
+                labels[0].contains(expected),
+                "{marshal:?}: {expected} not in {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "harness bug")]
+    fn standard_twins_refuse_the_coding_mode() {
+        run_standard_twins(
+            MarshalTwinsInput {
+                marshal: MarshalMode::Coding,
+                ..twins_input(2)
+            },
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "harness bug")]
+    fn split_header_twins_refuse_another_wrapper() {
+        run_split_header_twins::<DeferredMarshal>(
+            MarshalTwinsInput {
+                marshal: MarshalMode::StandardInline,
+                ..twins_input(4)
+            },
+            MarshalChoice::Deferred,
+            None,
+        );
     }
 
     #[test]

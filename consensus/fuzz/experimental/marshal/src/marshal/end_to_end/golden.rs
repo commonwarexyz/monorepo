@@ -1,7 +1,7 @@
 //! Golden auditor states of ordinary end-to-end runs without a prefix hook.
 
 use super::{
-    FloorStart, HeightOffset, MarshalDisrupterInput, MarshalTwinsInput,
+    FloorStart, HeightOffset, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
     app::{ApplicationChoice, FaultTable},
     block_disrupter,
     coding_stack::FaultScope,
@@ -47,6 +47,7 @@ fn disrupter_input(
 
 fn twins_input(raw_bytes: Vec<u8>, rounds: u8) -> MarshalTwinsInput {
     MarshalTwinsInput {
+        marshal: MarshalMode::StandardDeferred,
         raw_bytes,
         rounds,
         case_selector: 0,
@@ -152,17 +153,22 @@ fn ordinary_marshal_runs_are_unchanged() {
     );
     runs.push(("split header deferred", state, "dd3db877"));
     let (_, state, _) = run_split_header_twins::<InlineMarshal>(
-        twins_input(vec![0; 4], 4),
+        MarshalTwinsInput {
+            marshal: MarshalMode::StandardInline,
+            ..twins_input(vec![0; 4], 4)
+        },
         MarshalChoice::Inline,
         None,
     );
     runs.push(("split header inline", state, "dd5e30da"));
     let mut coding = twins_input(vec![0], 1);
+    coding.marshal = MarshalMode::Coding;
     coding.strategy = small(1);
     let (state, _) = run_coding_twins::<SimplexCertificateMock>(coding, None);
     runs.push(("coding twins", state, "11473768"));
     // The faulty application (selector bit 0).
     let mut coding_faulty = twins_input(vec![1], 1);
+    coding_faulty.marshal = MarshalMode::Coding;
     coding_faulty.strategy = small(1);
     let (state, _) = run_coding_twins::<SimplexCertificateMock>(coding_faulty, None);
     runs.push(("coding twins faulty", state, "90dfb6b8"));

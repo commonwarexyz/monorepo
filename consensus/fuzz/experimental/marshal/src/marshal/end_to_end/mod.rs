@@ -51,7 +51,8 @@ pub mod twins;
 
 pub use block_disrupter::HeightOffset;
 pub use input::{
-    FloorStart, MarshalDisrupterInput, MarshalTwinsInput, NotarizationBlockSplitScenarioInput,
+    FloorStart, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
+    NotarizationBlockSplitScenarioInput,
 };
 pub use invariants::{
     CORRUPTED_PARENT_VOTE, PREPARE_REUSE, PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT,
@@ -61,7 +62,7 @@ pub use invariants::{
 pub use runner::{
     fuzz_marshal_coding_block_poison, fuzz_marshal_coding_disrupter,
     fuzz_marshal_standard_block_dissemination, fuzz_marshal_standard_certificate_poison,
-    fuzz_marshal_standard_disrupter,
+    fuzz_marshal_standard_disrupter, fuzz_marshal_standard_inline_disrupter,
 };
 pub use scenario::{
     DropRule, PreGstAction, Role, ScenarioTemplate, fuzz_marshal_standard_scenarios,

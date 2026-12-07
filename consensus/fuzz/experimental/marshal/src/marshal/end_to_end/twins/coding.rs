@@ -16,7 +16,7 @@ use super::{
             ProposalFault, coding_genesis, coding_marshaled, sample_shards_mailbox_size,
             setup_validator_coding, start_engine_coding_with_networks,
         },
-        input::MarshalTwinsInput,
+        input::{MarshalMode, MarshalTwinsInput},
         invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
         trusted::CodingReads,
     },
@@ -558,17 +558,19 @@ fn select_coding_stack(raw_bytes: &[u8]) -> (CodingStackSelection, Vec<u8>) {
 /// Coding's consensus payload is a [`CommitmentOf`]. The secondary signs both an
 /// observed proposal and a conflicting coding commitment with the compromised
 /// identity's key, producing real double votes across the Twins partition.
-pub fn fuzz_marshal_coding_twins<P>(input: MarshalTwinsInput)
+pub fn fuzz_marshal_coding_twins<P>(mut input: MarshalTwinsInput)
 where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    input.marshal = MarshalMode::Coding;
     let _ = run_coding_twins::<P>(input, None);
 }
 
 /// Runs one coding Twins case, as a trusted continuation with `hook` (see
 /// [run_twins_with_backend_and_hook]); returns the runtime's auditor state and the
-/// simulated time at its end.
+/// simulated time at its end. The input's `marshal` field must be
+/// [MarshalMode::Coding].
 pub(crate) fn run_coding_twins<P>(
     input: MarshalTwinsInput,
     hook: Option<Hook<P>>,
@@ -577,12 +579,19 @@ where
     P: Simplex,
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    assert_eq!(
+        input.marshal,
+        MarshalMode::Coding,
+        "harness bug: coding Twins run given another marshal mode",
+    );
     let (selection, entropy) = select_coding_stack(&input.raw_bytes);
     let stack_label: Arc<str> = format!(
-        "application={} marshal=coding max_pending_acks={}",
-        selection.application, selection.max_pending_acks
+        "application={} marshal={} max_pending_acks={}",
+        selection.application, input.marshal, selection.max_pending_acks
     )
     .into();
+    #[cfg(test)]
+    super::stack::labels::record(&stack_label);
     let probe_input: Arc<str> = format!(
         "{:?} selection={selection:?}",
         MarshalTwinsInputDebug(&input)
@@ -619,6 +628,7 @@ mod tests {
     /// The pinned extensions: single-view terms, no lookahead, `Wait`.
     fn pinned() -> MarshalTwinsInput {
         MarshalTwinsInput {
+            marshal: MarshalMode::Coding,
             raw_bytes: Vec::new(),
             rounds: 1,
             case_selector: 0,
@@ -654,6 +664,18 @@ mod tests {
         assert_eq!(selection.ancestry_depth, 3);
         assert!(selection.digest_lookups);
         assert_eq!(selection.proposal_fault, Some(ProposalFault::WrongParent));
+    }
+
+    #[test]
+    #[should_panic(expected = "harness bug")]
+    fn coding_twins_refuse_a_standard_mode() {
+        run_coding_twins::<commonware_consensus_fuzz_core::SimplexCertificateMock>(
+            MarshalTwinsInput {
+                marshal: MarshalMode::StandardDeferred,
+                ..pinned()
+            },
+            None,
+        );
     }
 
     #[test]
