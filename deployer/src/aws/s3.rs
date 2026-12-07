@@ -361,13 +361,6 @@ impl Bucket {
         }
     }
 
-    /// Returns the bucket `name`, creating it in the monitoring region if it does not exist.
-    pub async fn create(name: String) -> Result<Self, Error> {
-        let bucket = Self::open(name).await;
-        bucket.ensure().await?;
-        Ok(bucket)
-    }
-
     /// Ensures the S3 bucket exists, creating it in the client's region if necessary
     async fn ensure(&self) -> Result<(), Error> {
         // The bucket belongs in the region the client signs its requests for
@@ -796,13 +789,27 @@ pub struct Downloads {
 }
 
 impl Downloads {
-    /// Returns the downloads of instances that fetch from `bucket` with `access`.
+    /// Returns the downloads of instances that fetch from the deployer's bucket with `access`,
+    /// creating the bucket in the monitoring region if it does not exist.
     ///
     /// Fails if the instances could not use the URLs it hands out. In
     /// [ObjectAccess::InstanceProfile] mode, instances sign each request for the region in its
     /// URL, which is the bucket client's region, so the bucket must be in that region. Pre-signed
     /// URLs carry their own signature, so [ObjectAccess::Presigned] mode checks nothing.
-    pub async fn new(bucket: Bucket, access: ObjectAccess) -> Result<Self, Error> {
+    pub async fn create(access: ObjectAccess) -> Result<Self, Error> {
+        let bucket = Bucket::open(get_bucket_name()).await;
+        info!(%bucket, "setting up S3 bucket");
+        bucket.ensure().await?;
+        Self::new(bucket, access).await
+    }
+
+    /// Like [Self::create], for a bucket that already exists. The bucket is not created.
+    pub async fn open(access: ObjectAccess) -> Result<Self, Error> {
+        Self::new(Bucket::open(get_bucket_name()).await, access).await
+    }
+
+    /// Pairs `bucket` with `access` once the bucket's region is checked.
+    async fn new(bucket: Bucket, access: ObjectAccess) -> Result<Self, Error> {
         let downloads = Self { bucket, access };
         downloads.check_region().await?;
         Ok(downloads)
