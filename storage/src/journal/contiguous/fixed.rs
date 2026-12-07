@@ -1542,7 +1542,12 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     /// # Crash Safety
     ///
     /// In the event of a crash during this call, upon restart recovery will ensure the journal is
-    /// either still in its prior state, or has bounds `new_size..new_size`.
+    /// either still in its prior state, or has bounds `new_size..new_size`, unless the crash tore
+    /// a commit of the checkpoint and the bytes it left happen to end in their own checksum (see
+    /// the "Crash Recovery" section of [crate::metadata]). Then recovery may leave bounds `t..t`
+    /// for a `t` that is neither, or every later open may fail with [Error::Metadata]. For a
+    /// `new_size` nobody chose, this happens with probability about 2^-32 per torn commit. A
+    /// caller that chooses `new_size` can make one particular tear verify.
     pub(crate) async fn clear_to_size(
         mut self: Box<Self>,
         new_size: u64,
@@ -1661,8 +1666,14 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// `size..size`) and the next `append` writes at position `size`. Used for state sync.
     ///
     /// # Crash Safety
+    ///
     /// In the event of a crash during this call, upon restart recovery will ensure the journal is
-    /// either still in its prior state, or has bounds `size..size`.
+    /// either still in its prior state, or has bounds `size..size`, unless the crash tore a
+    /// commit of the checkpoint and the bytes it left happen to end in their own checksum (see the
+    /// "Crash Recovery" section of [crate::metadata]). Then recovery may leave bounds `t..t` for a
+    /// `t` that is neither, or every later open may fail with [Error::Metadata]. For a `size`
+    /// nobody chose, this happens with probability about 2^-32 per torn commit. A caller that
+    /// chooses `size` can make one particular tear verify.
     pub async fn init_at_size(context: E, cfg: Config, size: u64) -> Result<Self, Error> {
         Ok(Self(Box::new(
             Inner::init_at_size(context, cfg, size).await?,

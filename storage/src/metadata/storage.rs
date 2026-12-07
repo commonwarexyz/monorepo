@@ -90,8 +90,9 @@ struct Inner<E: Context, K: Span, V: Codec> {
 enum Loaded<B: Blob, K: Span, V> {
     /// The copy decoded cleanly (an empty blob decodes to an empty map).
     Valid(BTreeMap<K, V>, Wrapper<B, K>),
-    /// The copy holds bytes that fail validation.
-    Invalid(B),
+    /// The copy holds bytes that fail validation. They stay on disk until the next commit to
+    /// this copy rewrites it whole.
+    Invalid(B, IoBufMut),
 }
 
 impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
@@ -106,13 +107,13 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         // failing validation is corruption, and adopting a fresh store would mask it.
         let left = Self::load(&cfg.codec_config, 0, left_blob, left_len).await?;
         let right = Self::load(&cfg.codec_config, 1, right_blob, right_len).await?;
-        if matches!((&left, &right), (Loaded::Invalid(_), Loaded::Invalid(_))) {
+        if matches!((&left, &right), (Loaded::Invalid(..), Loaded::Invalid(..))) {
             return Err(Error::Corruption(
                 "both metadata copies failed validation".into(),
             ));
         }
-        let (left_map, left_wrapper) = Self::normalize(left).await?;
-        let (right_map, right_wrapper) = Self::normalize(right).await?;
+        let (left_map, left_wrapper) = Self::normalize(left);
+        let (right_map, right_wrapper) = Self::normalize(right);
 
         // Choose latest blob
         let mut map = left_map;
@@ -180,7 +181,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         // 8 bytes for version + 4 bytes for checksum.
         if buf.len() < 8 + crc32::Digest::SIZE {
             warn!(blob = index, len = buf.len(), "blob is too short");
-            return Ok(Loaded::Invalid(blob));
+            return Ok(Loaded::Invalid(blob, buf));
         }
 
         // Extract checksum
@@ -195,7 +196,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
                 computed = computed_checksum,
                 "checksum mismatch"
             );
-            return Ok(Loaded::Invalid(blob));
+            return Ok(Loaded::Invalid(blob, buf));
         }
 
         // Get parent
@@ -229,16 +230,18 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         ))
     }
 
-    /// Adopt a valid copy, or durably reset the one copy a crash left mid-write.
-    async fn normalize(
-        copy: Loaded<E::Blob, K, V>,
-    ) -> Result<(BTreeMap<K, V>, Wrapper<E::Blob, K>), Error> {
+    /// Adopt a valid copy, or take the one copy a crash left mid-write as an empty copy of
+    /// version 0 that keeps its bytes.
+    ///
+    /// An open writes nothing, so no crash can cut a torn copy short at a length whose last four
+    /// bytes verify. The first commit to each copy after an open rewrites it whole (the open
+    /// counts the key order as changed), and a buffer as long as the blob makes that rewrite
+    /// shrink the blob when the new copy is shorter.
+    fn normalize(copy: Loaded<E::Blob, K, V>) -> (BTreeMap<K, V>, Wrapper<E::Blob, K>) {
         match copy {
-            Loaded::Valid(map, wrapper) => Ok((map, wrapper)),
-            Loaded::Invalid(blob) => {
-                blob.resize(0).await?;
-                blob.sync().await?;
-                Ok((BTreeMap::new(), Wrapper::empty(blob)))
+            Loaded::Valid(map, wrapper) => (map, wrapper),
+            Loaded::Invalid(blob, data) => {
+                (BTreeMap::new(), Wrapper::new(blob, 0, HashMap::new(), data))
             }
         }
     }
@@ -536,16 +539,20 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         }
         next_data.put_u32(Crc32::checksum(next_data.as_ref()));
 
-        // Shrinking rewrites must also persist the resize, so they need a full sync.
+        // Shrinking rewrites must also persist the resize, so they need a full sync. The new copy
+        // is durable before the blob shrinks: a resize that a crash keeps over a partly written
+        // copy would leave old bytes where the checksum is read, after the new version.
         let next_data = next_data.freeze();
         let shrinking = next_data.len() < target_data_len;
 
         // We retain the encoded buffer in memory below, so every write requests cache bypass.
         let sync = if pipelined {
-            target
-                .blob
-                .write_at(0, next_data.clone(), WriteOptions::DONT_CACHE)
-                .await?;
+            let options = if shrinking {
+                WriteOptions::SYNC | WriteOptions::DONT_CACHE
+            } else {
+                WriteOptions::DONT_CACHE
+            };
+            target.blob.write_at(0, next_data.clone(), options).await?;
             if shrinking {
                 target.blob.resize(next_data.len() as u64).await?;
             }
@@ -553,7 +560,11 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         } else if shrinking {
             target
                 .blob
-                .write_at(0, next_data.clone(), WriteOptions::DONT_CACHE)
+                .write_at(
+                    0,
+                    next_data.clone(),
+                    WriteOptions::SYNC | WriteOptions::DONT_CACHE,
+                )
                 .await?;
             target.blob.resize(next_data.len() as u64).await?;
             target.blob.sync().await?;

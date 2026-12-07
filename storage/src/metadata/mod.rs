@@ -17,8 +17,19 @@
 //! +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
 //! ```
 //!
-//! _To ensure the integrity of the data, a CRC32 checksum is appended to the end of the blob.
-//! This ensures that partial writes are detected before any data is relied on._
+//! _To ensure the integrity of the data, a CRC32 checksum is appended to the end of the blob. A
+//! blob whose checksum does not match is not loaded._
+//!
+//! # Crash Recovery
+//!
+//! A crash during a commit can tear the blob being written. A reopen detects the torn blob and
+//! loads the last completed commit, or the interrupted commit when its write landed whole. The
+//! exception is a torn blob whose bytes happen to end in their own checksum, and that carries a
+//! newer version than the other blob or does not decode. Then the reopen reads those bytes. It can
+//! load entries that no commit wrote together, or every later open fails with [Error::Corruption]
+//! until the blobs are removed. For data nobody chose, this is estimated to happen with
+//! probability about 2^-32 per torn blob. A caller that chooses keys or values can make one
+//! particular tear verify.
 //!
 //! # Atomic Updates
 //!
@@ -101,7 +112,7 @@ mod tests {
     use commonware_runtime::{
         BLOB_PAGE_SIZE, Blob, Metrics as _, ReadOptions, Runner, Storage, Supervisor as _,
         WriteOptions,
-        deterministic::{self, FaultConfig, PartialWriteMode, WriteConfig},
+        deterministic::{self, FaultConfig, PartialWriteMode, ResizeConfig, WriteConfig},
         mocks::{
             DelayedSyncContext, PendingSyncs, RecordingContext, Recordings, WriteFaultContext,
             WriteFaults, drive_pending_syncs, fail_pending_syncs, release_pending_syncs,
@@ -190,20 +201,32 @@ mod tests {
             );
             assert_durability(&pending, 4, 2, 2);
 
-            // A shrinking pipelined rewrite requests cache bypass and retains a started sync.
+            // A shrinking pipelined rewrite makes its write durable before it shrinks the blob,
+            // then retains a started sync.
             metadata.remove(&extra_key);
-            let (next, handle) = metadata.start_sync().await.unwrap();
+            let (next, handle) = drive_pending_syncs(&pending, metadata.start_sync())
+                .await
+                .unwrap();
             metadata = next;
             drive_pending_syncs(&pending, handle).await.unwrap();
-            assert_options(&recordings, &[], &[WriteOptions::DONT_CACHE]);
-            assert_durability(&pending, 5, 3, 3);
+            assert_options(
+                &recordings,
+                &[],
+                &[WriteOptions::SYNC | WriteOptions::DONT_CACHE],
+            );
+            assert_durability(&pending, 6, 3, 3);
 
-            // A shrinking non-pipelined rewrite requests cache bypass and retains a trailing sync.
+            // A shrinking non-pipelined rewrite makes its write durable before it shrinks the
+            // blob, then syncs the resize.
             metadata = drive_pending_syncs(&pending, metadata.sync())
                 .await
                 .unwrap();
-            assert_options(&recordings, &[], &[WriteOptions::DONT_CACHE]);
-            assert_durability(&pending, 6, 3, 3);
+            assert_options(
+                &recordings,
+                &[],
+                &[WriteOptions::SYNC | WriteOptions::DONT_CACHE],
+            );
+            assert_durability(&pending, 8, 3, 3);
 
             // Both populated metadata copies request cache bypass when reloaded.
             drop(metadata);
@@ -1068,6 +1091,144 @@ mod tests {
             assert!(metadata.get(&key).is_none());
             metadata.destroy().await.unwrap();
         });
+    }
+
+    /// An open writes nothing: a copy that fails validation keeps its bytes until the next commit
+    /// rewrites it, and an open succeeds while every write, resize and sync fails.
+    #[test_traced]
+    fn test_init_writes_nothing() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = single_key_config();
+            let key = U64::new(42);
+            let mut metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("first"), cfg.clone())
+                    .await
+                    .unwrap();
+            metadata.put(key.clone(), b"hello".to_vec());
+            metadata = metadata.sync().await.unwrap();
+            metadata.put(key.clone(), b"world".to_vec());
+            metadata.sync().await.unwrap();
+
+            // Corrupt the newer copy.
+            let (blob, _) = context.open("test", b"left").await.unwrap();
+            blob.write_at(0, b"corrupted".to_vec(), WriteOptions::SYNC)
+                .await
+                .unwrap();
+            drop(blob);
+            let (blob, len) = context.open("test", b"left").await.unwrap();
+            let corrupted = blob
+                .read_at(0, len as usize, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            drop(blob);
+
+            // The open falls back to the other copy without touching the storage.
+            *context.storage_fault_config().write() = FaultConfig::default()
+                .write(WriteConfig {
+                    failure_rate: probability!(1.0),
+                    retention_rate: probability!(0.0),
+                    mode: PartialWriteMode::Prefix,
+                })
+                .resize(ResizeConfig {
+                    failure_rate: probability!(1.0),
+                    partial_rate: probability!(0.0),
+                })
+                .sync(probability!(1.0));
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("second"), cfg.clone())
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key), Some(&b"hello".to_vec()));
+            drop(metadata);
+            *context.storage_fault_config().write() = FaultConfig::default();
+            let (blob, len) = context.open("test", b"left").await.unwrap();
+            let kept = blob
+                .read_at(0, len as usize, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            drop(blob);
+            assert_eq!(kept.as_ref(), corrupted.as_ref());
+
+            // The next commit rewrites the corrupted copy whole.
+            let mut metadata =
+                Metadata::<_, U64, Vec<u8>>::init(context.child("third"), cfg.clone())
+                    .await
+                    .unwrap();
+            metadata.put(key.clone(), b"again".to_vec());
+            metadata.sync().await.unwrap();
+            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("fourth"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(metadata.get(&key), Some(&b"again".to_vec()));
+            metadata.destroy().await.unwrap();
+        });
+    }
+
+    /// A shrinking rewrite makes its new copy durable before it shrinks the blob: a crash never
+    /// leaves the target cut back over bytes the rewrite did not write. A resize that survives the
+    /// crash over a lost write would leave old bytes where the checksum is read.
+    #[rstest::rstest]
+    #[test_traced]
+    fn test_shrinking_rewrite_durable_before_resize(#[values(false, true)] pipelined: bool) {
+        for seed in 0..64 {
+            let runner = deterministic::Runner::new(deterministic::Config::new().with_seed(seed));
+            let (old, checkpoint) = runner.start_and_recover(|context| async move {
+                let cfg = single_key_config();
+                let mut metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("first"), cfg)
+                    .await
+                    .unwrap();
+                metadata.put(U64::new(1), vec![1; 32]);
+                metadata.put(U64::new(2), vec![2; 32]);
+                metadata = metadata.sync().await.unwrap();
+                metadata.sync().await.unwrap();
+                let (blob, len) = context.open("test", b"right").await.unwrap();
+                let old = blob
+                    .read_at(0, len as usize, ReadOptions::default())
+                    .await
+                    .unwrap()
+                    .coalesce();
+                drop(blob);
+
+                // The shrinking rewrite of the right copy: a crash keeps no byte of an unsynced
+                // write, a successful resize survives it half of the time, every sync fails.
+                let mut metadata =
+                    Metadata::<_, U64, Vec<u8>>::init(context.child("second"), single_key_config())
+                        .await
+                        .unwrap();
+                metadata.remove(&U64::new(2));
+                *context.storage_fault_config().write() = FaultConfig::default()
+                    .write(WriteConfig {
+                        failure_rate: probability!(0.0),
+                        retention_rate: probability!(0.0),
+                        mode: PartialWriteMode::Prefix,
+                    })
+                    .resize(ResizeConfig {
+                        failure_rate: probability!(0.5),
+                        partial_rate: probability!(0.0),
+                    })
+                    .sync(probability!(1.0));
+                if pipelined {
+                    if let Ok((_metadata, handle)) = metadata.start_sync().await {
+                        let _ = handle.await;
+                    }
+                } else {
+                    let _ = metadata.sync().await;
+                }
+                old.as_ref().to_vec()
+            });
+
+            deterministic::Runner::from(checkpoint).start(|context| async move {
+                let (blob, len) = context.open("test", b"right").await.unwrap();
+                let right = blob
+                    .read_at(0, len as usize, ReadOptions::default())
+                    .await
+                    .unwrap()
+                    .coalesce();
+                assert_eq!(right.as_ref(), old.as_slice(), "seed {seed}");
+            });
+        }
     }
 
     #[test_traced]
