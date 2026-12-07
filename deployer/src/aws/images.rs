@@ -21,7 +21,7 @@ pub(crate) async fn cache_image(
     architecture: Architecture,
 ) -> Result<String, Error> {
     let key = image_s3_key(image, architecture);
-    if downloads.bucket().exists(&key).await? {
+    if downloads.exists(&key).await? {
         info!(image, architecture = %architecture, "image already cached in S3");
         return downloads.url(&key).await;
     }

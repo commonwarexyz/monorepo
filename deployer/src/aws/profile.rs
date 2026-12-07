@@ -111,7 +111,7 @@ pub async fn profile(
 
     // Cache samply archive in S3 and extract it on the instance
     let samply_s3_key = samply_bin_s3_key(SAMPLY_VERSION, arch);
-    let samply_url = if downloads.bucket().exists(&samply_s3_key).await? {
+    let samply_url = if downloads.exists(&samply_s3_key).await? {
         info!(key = samply_s3_key.as_str(), "samply already in S3");
         downloads.url(&samply_s3_key).await?
     } else {

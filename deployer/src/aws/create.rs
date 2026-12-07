@@ -319,7 +319,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         let tag_directory = tag_directory.clone();
         let downloads = downloads.clone();
         async move {
-            if downloads.bucket().exists(&s3_key).await? {
+            if downloads.exists(&s3_key).await? {
                 info!(key = s3_key.as_str(), "tool already in S3");
                 return downloads.url(&s3_key).await;
             }

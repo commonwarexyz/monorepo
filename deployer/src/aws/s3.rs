@@ -744,9 +744,9 @@ impl Downloads {
         Self { bucket, access }
     }
 
-    /// Returns the bucket instances download from.
-    pub const fn bucket(&self) -> &Bucket {
-        &self.bucket
+    /// Checks if an object exists in the bucket
+    pub async fn exists(&self, key: &str) -> Result<bool, Error> {
+        self.bucket.exists(key).await
     }
 
     /// Checks the bucket's region against the region instances sign their downloads for.
