@@ -10,8 +10,8 @@ use crate::{
         types::{Activity, Context, Finalization, Notarization, Nullification, Proposal},
         unsigned::{
             Batch, Candidate, Certificate, Config, Engine, Finalizer, Floor, MAX_BATCH_SIZE,
-            MAX_SUMMARY_BATCHES_PER_TICK, Record, Scheme, Signature, Signed, Statement, Unsigned,
-            Vote, max_payload_size,
+            MAX_SUMMARY_BATCHES_PER_TICK, Message, Record, Scheme, Signature, Signed, Statement,
+            Unsigned, Vote, max_payload_size,
             scheme::{ed25519 as u_ed25519, fixture, signed_ed25519_fixture},
         },
     },
@@ -405,7 +405,7 @@ async fn start_unsigned_network_for<F: Finalizer>(
     let (network, oracle) = Network::new_with_peers(
         context.child("network"),
         SimConfig {
-            max_size: max_message_size([max_payload_size::<Sha256Digest, F>()]),
+            max_size: max_message_size([max_payload_size::<Sha256Digest, F>(peers.len() as u32)]),
             max_peers_per_set: NZUsize!(peers.len() + 1),
             disconnect_on_block,
             tracked_peer_sets: NZUsize!(1),
@@ -3990,12 +3990,10 @@ fn test_signed_byzantine_invalid_finalize_signature() {
         let honest_pks: Vec<PublicKey> = fx.participants[..byz_idx].to_vec();
         let _byz_handle = context.child("byzantine").spawn(move |_| async move {
             let mut sent = 0usize;
+            let msg_cfg = (MAX_BATCH_SIZE, byz_scheme.certificate_codec_config());
             while let Ok((_peer, bytes)) = byz_rx.recv().await {
-                let Ok(batch) =
-                    Batch::<Sha256Digest, <SignedEd as Finalizer>::Signature>::decode_cfg(
-                        bytes,
-                        &MAX_BATCH_SIZE,
-                    )
+                let Ok(Message::Batch(batch)) =
+                    Message::<PublicKey, Sha256Digest, SignedEd>::decode_cfg(bytes, &msg_cfg)
                 else {
                     continue;
                 };
@@ -4020,7 +4018,10 @@ fn test_signed_byzantine_invalid_finalize_signature() {
                             Statement::Finalize(cand, bad),
                         ]
                     };
-                    let msg = Batch::new(stmts).unwrap().encode();
+                    let msg = Message::<PublicKey, Sha256Digest, SignedEd>::Batch(
+                        Batch::new(stmts).unwrap(),
+                    )
+                    .encode();
                     byz_tx.send(Recipients::Some(honest_pks.clone()), msg, true);
                     sent += 1;
                     if sent >= 3 {
@@ -4139,6 +4140,7 @@ struct SignedWithholdingFinalizeSender {
 
 struct SignedWithholdingFinalizeChecked<'a> {
     inner: &'a mut Sender<PublicKey, deterministic::Context>,
+    recipients: Recipients<PublicKey>,
     participants: &'a [PublicKey],
     me: &'a PublicKey,
     victim: &'a PublicKey,
@@ -4158,11 +4160,14 @@ impl CheckedSender for SignedWithholdingFinalizeChecked<'_> {
 
     fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
         let bytes = message.into().coalesce();
-        let Ok(batch) = Batch::<Sha256Digest, <SignedEd as Finalizer>::Signature>::decode_cfg(
-            bytes.clone(),
-            &MAX_BATCH_SIZE,
-        ) else {
-            let _ = self.inner.send(Recipients::All, bytes, priority);
+        let cfg = (
+            MAX_BATCH_SIZE,
+            (self.participants.len(), self.participants.len()),
+        );
+        let Ok(Message::Batch(batch)) =
+            Message::<PublicKey, Sha256Digest, SignedEd>::decode_cfg(bytes.clone(), &cfg)
+        else {
+            let _ = self.inner.send(self.recipients, bytes, priority);
             return Unreliable::new(Feedback::Ok);
         };
         let mut kept = Vec::new();
@@ -4185,7 +4190,7 @@ impl CheckedSender for SignedWithholdingFinalizeChecked<'_> {
         if let Some(victim_batch) = Batch::new(kept) {
             let _ = self.inner.send(
                 Recipients::One(self.victim.clone()),
-                victim_batch.encode(),
+                Message::<PublicKey, Sha256Digest, SignedEd>::Batch(victim_batch).encode(),
                 priority,
             );
         }
@@ -4199,10 +4204,11 @@ impl LimitedSender for SignedWithholdingFinalizeSender {
 
     fn check(
         &mut self,
-        _recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::PublicKey>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         Ok(SignedWithholdingFinalizeChecked {
             inner: &mut self.inner,
+            recipients,
             participants: &self.participants,
             me: &self.me,
             victim: &self.victim,
@@ -4212,8 +4218,8 @@ impl LimitedSender for SignedWithholdingFinalizeSender {
 }
 
 /// Under signed-finalize, a returning node whose Byzantine peer withholds every Finalize vote
-/// catches up via statements, verifies and certifies blocks above its pre-outage finalized tip,
-/// and certifies new views by casting its own Finalize vote.
+/// catches up past the target view and reports verified Finalization certificates while cluster
+/// safety holds.
 #[test]
 fn test_signed_returning_node_withheld_finalize_e2e() {
     let n = 4;
@@ -4316,8 +4322,7 @@ fn test_signed_returning_node_withheld_finalize_e2e() {
         wait_for_finalization(&context, &mut reporters[1..], gap_target).await;
         assert!(reporters[0].finalized_map().is_empty());
 
-        // Reconnect node 0. With peer 3 withholding every Finalize from node 0, node 0 must
-        // certify new views by casting its own Finalize votes.
+        // Reconnect node 0 while peer 3 continues withholding every Finalize vote from it.
         let returning = fx.participants[0].clone();
         for peer in &fx.participants[1..] {
             oracle

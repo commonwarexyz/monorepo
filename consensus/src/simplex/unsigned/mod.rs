@@ -66,8 +66,8 @@
 //! Per-sender bounds count at most 3 distinct `Echo` and 8 distinct `Notarized` candidates
 //! per view and silently drop the rest. Statements for another epoch are also dropped silently.
 //! The only local faults are malformed wire bytes, a non-participant sender, an invalid `Finalize`
-//! signature under [`Signed`], conflicting `Notarize` or `Finalize` votes in one view, and
-//! `Nullify` with `Finalize` in one view.
+//! signature or `Finalization` certificate under [`Signed`], conflicting `Notarize` or `Finalize`
+//! votes in one view, and `Nullify` with `Finalize` in one view.
 //!
 //! Local vote, quorum, certification, and exit predicates are monotone and never revert to
 //! false. `F(c)` is computed over each peer's retained `Finalized` statements and held tuples
@@ -251,37 +251,59 @@
 //!   every candidate any honest participant treats as final. Notarization and nullification
 //!   activities still carry local signer receipts ([`Certificate::Receipt`]) and are never
 //!   transferable.
+//! - **Certificate hand-over**: Under [`Signed`], the single p2p channel carries a tagged
+//!   [`Message`] enum (`Batch`, `Have(Round)`, `Finalization`). Each instance keeps in memory the
+//!   highest-view verified certificate it has held during the run (`kept`, view `w`, `0` if none).
+//!   `kept` is raised on a configured certified floor, R8 assembly, floor certificate upgrade, peer
+//!   certificate hand-over, and certificates reported at end of replay, and is never cleared when
+//!   `W` statements advance the floor. At every periodic tick (`t_s`), every instance whose scheme
+//!   identifies it as a participant snapshots `held := w`, clears its per-tick `answered` set,
+//!   and broadcasts `Have(Round(epoch, w))` even when its summary is empty. On `Have(v)` of its
+//!   epoch from participant `P` with `v < held` and `P` not yet in `answered`, the holder adds
+//!   `P` to `answered` and unicasts `Message::Finalization(kept)` to `P` alone. Verifier-only
+//!   instances send neither `Have` nor answers.
+//!
+//! ```text
+//!   P (lagging participant)                      H (certificate holder)
+//!   periodic tick: Have(v) ------------------->  v < held AND P not in answered?
+//!     (v = view of kept, 0 = none)                      | yes: add P to answered
+//!                                                       v
+//!   wrong epoch -> drop                          unicast Finalization(kept) to P
+//!   bad structure or bad sig -> block <-----------------+
+//!   view <= w or floor conflict -> drop unverified
+//!   valid: raise kept, report (above floor: advance floor and prune,
+//!          equal floor: upgrade floor cert, below floor: report only)
+//! ```
+//!
 //! - **Application delivery, floor upgrade, and limits**: Under [`Signed`], `Finalized` statements
 //!   count toward `N(c)` (notarization support) only and never complete `FV(c)` or assemble a
-//!   certificate. A floor advances only by `Q` verified `Finalize` votes or by `W = f + 1`
-//!   `Finalized` statements, so at every moment some honest participant holds a transferable
-//!   certificate at or above every block any honest participant treats as final. Statement-derived
-//!   finality updates the floor and journals a receipt without reporting `Activity::Finalization`.
-//!   The reporter receives `Activity::Finalization` only when the engine assembles a certificate
-//!   from `Q` signed `Finalize` votes, starts from a verified certified [`Floor`], or replays a
-//!   journaled certificate at or above the configured floor. At the floor view itself, `Notarized`
-//!   and `Finalize` votes for the floor candidate are still counted for R4 (casting own `Notarized`
+//!   certificate. A floor advances by `Q` verified `Finalize` votes, by a verified peer
+//!   `Finalization` above the floor, or by `W = f + 1` `Finalized` statements. While every honest
+//!   participant is up and through replay, with periodic ticks and delivered messages, for every
+//!   block above genesis final at an honest participant some honest participant holds `kept` at
+//!   or above it and serves lagging identified participants through periodic `Have` hand-over.
+//!   Statement-derived finality updates the floor and journals a receipt without reporting
+//!   `Activity::Finalization`. The reporter receives `Activity::Finalization` when the engine
+//!   assembles a certificate from `Q` signed `Finalize` votes, accepts a verified peer
+//!   `Finalization`, starts from a verified certified [`Floor`], or replays a journaled
+//!   certificate at or above the configured floor. A verified peer `Finalization` strictly below
+//!   a statement-derived floor raises `kept` and reports `Activity::Finalization` without writing
+//!   a journal record or altering consensus vote state. An accepted certificate credits no sender
+//!   with a vote and implies no local `certify` result. At the floor view itself, `Notarized` and
+//!   `Finalize` votes for the floor candidate are still counted for R4 (casting own `Notarized`
 //!   on `W`), R7 still casts own signed `Finalize` once certified, and while a statement-derived
 //!   floor holds no certificate, valid `Finalize` votes (including own `Finalize`) for that floor
-//!   candidate also count toward upgrading the floor to a certificate so a node that missed a live
-//!   vote completes and reports the certificate from peer summaries whenever the chain pauses or
-//!   an epoch ends. Because statements do not count in `FV(c)` under [`Signed`], faulty
-//!   participants that selectively direct their `Finalize` votes to fewer than `W` honest peers
-//!   can keep other honest nodes from assembling new certificates or reaching `W` statements even
-//!   while views keep advancing. For those nodes the consensus floor does not move, and the
-//!   tracked window and journal keep growing, until they collect `Q` signed `Finalize` votes or
-//!   reach `W` statements. A validator whose floor advances via statements
-//!   emits no reporter event, so Marshal's tip and application delivery wait until the node
-//!   upgrades that floor, assembles `Q` valid `Finalize` votes in a later view, or receives
-//!   `hint_finalized`, and then backfill ancestors via `Key::Finalized` and parent walkback.
-//!   Followers outside the participant set are not supported because consensus never broadcasts
-//!   certificates. As in the pure variant, finalization has no per-view totality: a single node or
-//!   collector can assemble a valid certificate for a view that other nodes only skip past via a
-//!   descendant, and `Activity::Finalization` fires only for newly decided tips.
+//!   candidate also count toward upgrading the floor to a certificate. Followers outside the
+//!   participant set are not supported because nothing is sent to or accepted from instances
+//!   outside the participant set (their messages are blocked and never answered). As in the pure
+//!   variant, finalization has no per-view totality: a single node or collector can assemble a
+//!   valid certificate for a view that other nodes only skip past via a descendant, and
+//!   `Activity::Finalization` fires only for newly decided tips or covering certificates.
 //! - **Application requirement**: The application must be able to verify and certify a block whose
-//!   ancestors it has not yet seen finalized. A node returning from an outage while up to `f`
-//!   peers withhold `Finalize` from it can only certify a new view by casting its own `Finalize`
-//!   vote, which requires verifying and certifying above its pre-outage finalized tip.
+//!   ancestors it has not yet seen finalized. Local application certification is required to cast
+//!   an own `Finalize` vote, while a verified peer `Finalization` advances the floor and
+//!   application finality without it, so the floor can move above the application's finalized tip
+//!   before Marshal has backfilled.
 //! - **Future-view slot admission**: At most `K = max(16, n)` future views are held per peer. A signed
 //!   `Finalize` vote above `cv` is verified only when it is admitted into one of that peer's slots
 //!   without evicting (the view is already held or a slot is free) and is dropped unverified
@@ -319,9 +341,11 @@
 //!
 //! - Two hops to advance a view in the good case (first-hand `Notarize` quorum plus certify) and
 //!   three hops to finality, with three votes per node (`Notarize`, `Notarized`, `Finalize`) and
-//!   zero certificates on the wire.
-//! - One p2p channel carrying bounded statement batches and periodic summaries, with no
-//!   certificate channel and no request/response resolver.
+//!   zero certificates on the wire under `Unsigned` (and sparse unicast `Finalization` hand-over
+//!   on demand under `Signed<I>`).
+//! - One p2p channel carrying untagged statement batches under `Unsigned`, or tagged batches,
+//!   periodic `Have` watermarks, and unicast `Finalization` hand-over under `Signed<I>`, with no
+//!   separate certificate channel and no request/response resolver.
 //! - Under `Unsigned`, all reported activities carry local signer receipts with
 //!   [`crate::simplex::scheme::Transfer::Nothing`]. Under `Signed<I>`, finalization activities
 //!   carry transferable quorum proofs with [`crate::simplex::scheme::Transfer::Finalizations`],
@@ -352,12 +376,13 @@
 //! installed out of band. Followers outside the participant set and learning finality by height
 //! from peers are not supported.
 //!
-//! Under [`Signed`] (`Transfer::Finalizations`), peers that delivered the boundary block hold
-//! its `Certificate::Finalization`, and a lagging validator that missed a live vote also upgrades
-//! its statement-derived floor from peer summaries once the epoch stops advancing. The
-//! orchestrator's `Marshal::hint_finalized` fetches the boundary certificate by height from one
-//! next-epoch peer, and older catch-up installs a verified `Floor::Finalized`. Followers outside
-//! the participant set remain unsupported because consensus never broadcasts certificates.
+//! Under [`Signed`] (`Transfer::Finalizations`), at least one honest holder of a certificate at
+//! or above the epoch's last block must keep its engine running until its peers have received a
+//! covering certificate via periodic `Have` hand-over (or floor upgrade from peer summaries). The
+//! orchestrator's `Marshal::hint_finalized` can also fetch a boundary certificate by height from
+//! a next-epoch peer, and older catch-up installs a verified `Floor::Finalized`. Followers outside
+//! the participant set are not supported because nothing is sent to or accepted from instances
+//! outside the participant set.
 //!
 //! # Architecture
 //!
@@ -369,7 +394,7 @@
 //!   | Engine::start((Sender, Receiver))                                      |
 //!   |   +------------------------------------------------------------------+ |
 //!   |   | Actor (context.child("actor"))                                   | |
-//!   |   |   p2p channel (Batch) <---> State (pure rules R0-R9)             | |
+//!   |   |   p2p channel (Message) <---> State (pure rules R0-R9)           | |
 //!   |   |   Clock (t_l, t_a, t_s) -->   |                                  | |
 //!   |   |   CertifiableAutomaton <------+--> Journal (section per view)    | |
 //!   |   |   Relay / Reporter / Blocker  |      1 sync/turn before effects  | |
@@ -415,5 +440,5 @@ pub use types::{
     Batch, CANDIDATE_ID_DOMAIN, Candidate, FINALIZED_STATEMENTS_PER_SENDER, FUTURE_VIEW_BUDGET,
     Floor, Id, MAX_BATCH_SIZE, MAX_ECHO_PER_SENDER, MAX_NOTARIZED_PER_SENDER,
     MAX_NULLIFIED_BITMAP_VIEWS, MAX_SUMMARY_BATCHES_PER_TICK, MAX_SUMMARY_REST_BYTES_PER_TICK,
-    NullifiedBitmap, Record, Statement, Vote, max_payload_size, summary_rest_byte_budget,
+    Message, NullifiedBitmap, Record, Statement, Vote, max_payload_size, summary_rest_byte_budget,
 };

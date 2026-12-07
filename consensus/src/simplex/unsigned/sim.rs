@@ -12,7 +12,9 @@ use super::{
         signed_ed25519_fixture,
     },
     state::{BlockReason, Output, State, TimeoutReason},
-    types::{Batch, Candidate, Floor, Id, MAX_SUMMARY_BATCHES_PER_TICK, Record, Statement, Vote},
+    types::{
+        Batch, Candidate, Floor, Id, MAX_SUMMARY_BATCHES_PER_TICK, Message, Record, Statement, Vote,
+    },
 };
 use crate::{
     Viewable,
@@ -225,6 +227,23 @@ impl SimFinalizer for SignedEd {
 enum WireMsg<F: Finalizer> {
     Single(Statement<Sha256Digest, F::Signature>),
     Batch(Batch<Sha256Digest, F::Signature>),
+    Have(Round),
+    Finalization(Finalization<Scheme<PublicKey, F>, Sha256Digest>),
+}
+
+impl<F: Finalizer> WireMsg<F> {
+    fn deliver(
+        self,
+        state: &mut SimState<F>,
+        from: Participant,
+    ) -> Vec<Output<PublicKey, Sha256Digest, F>> {
+        match self {
+            Self::Single(s) => state.statement(from, s),
+            Self::Batch(b) => state.batch(from, b),
+            Self::Have(r) => state.have(from, r),
+            Self::Finalization(f) => state.finalization(from, f),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +273,7 @@ struct HonestNode<F: Finalizer> {
     state: SimState<F>,
     online: bool,
     journal: Vec<Record<Sha256Digest, F::Signature, F::Certificate>>,
+    reported_certs: Vec<View>,
     finalized: BTreeMap<View, Candidate<Sha256Digest>>,
     fast: BTreeMap<View, BTreeSet<Id>>,
     certified_true: BTreeSet<(View, Sha256Digest)>,
@@ -286,6 +306,7 @@ impl<F: Finalizer> HonestNode<F> {
             state,
             online: true,
             journal: Vec::new(),
+            reported_certs: Vec::new(),
             finalized: BTreeMap::new(),
             fast: BTreeMap::new(),
             certified_true: BTreeSet::new(),
@@ -644,6 +665,24 @@ impl<F: SimFinalizer> Sim<F> {
                         }
                     }
                 }
+                Output::BroadcastHave(round) => {
+                    for to in 0..self.honest_count {
+                        if to != idx {
+                            self.enqueue(from, to, WireMsg::Have(round));
+                        }
+                    }
+                }
+                Output::Send { to, message } => {
+                    let to_idx = to.get() as usize;
+                    if to_idx < self.honest_count && to_idx != idx {
+                        let wire = match message {
+                            Message::Batch(b) => WireMsg::Batch(b),
+                            Message::Have(r) => WireMsg::Have(r),
+                            Message::Finalization(f) => WireMsg::Finalization(f),
+                        };
+                        self.enqueue(from, to_idx, wire);
+                    }
+                }
                 Output::Relay { .. } => {}
                 Output::Propose(ctx) => {
                     self.nodes[idx].pending_propose = Some(ctx);
@@ -696,12 +735,20 @@ impl<F: SimFinalizer> Sim<F> {
                             if !f.verify(&mut self.rng, &self.verifier, &Sequential) {
                                 self.fail("reported Finalization certificate failed verification");
                             }
+                            self.nodes[idx].reported_certs.push(f.view());
                         }
                         let in_journal = allow_journaled_finalization
                             && self.nodes[idx].journal.iter().any(|r| {
                                 matches!(r, Record::Finalized { candidate, .. } if candidate.view() == f.view())
                             });
-                        if !recorded_finalized.contains(&f.view()) && !in_journal {
+                        // Peer certificate hand-over strictly below a statement floor reports
+                        // without writing a journal record.
+                        let below_floor_handover = F::TRANSFER.finalizations()
+                            && f.view() < self.nodes[idx].state.highest_finalized().view();
+                        if !recorded_finalized.contains(&f.view())
+                            && !in_journal
+                            && !below_floor_handover
+                        {
                             self.fail("Finalization reported without preceding Record::Finalized");
                         }
                         self.log(format!("node {} FINALIZED v{}", idx, f.view()));
@@ -940,6 +987,42 @@ impl<F: SimFinalizer> Sim<F> {
                     }
                 }
             }
+
+            // (I-kept): every block above genesis final at an honest participant is covered by
+            // some honest participant's live kept certificate on the same parent chain.
+            let mut kept_certs: Vec<Candidate<Sha256Digest>> = Vec::new();
+            for node in self.nodes.iter().take(self.honest_count) {
+                if let Some((cand, cert)) = node.state.kept_certificate() {
+                    let fin: Finalization<Scheme<PublicKey, F>, Sha256Digest> = Finalization {
+                        proposal: cand.proposal(),
+                        certificate: cert.clone(),
+                    };
+                    if !fin.verify(&mut vrng, &self.verifier, &Sequential) {
+                        self.fail(&format!(
+                            "KEPT CERTIFICATE VERIFICATION FAILURE at node {} for v{}",
+                            node.id,
+                            cand.view()
+                        ));
+                    }
+                    kept_certs.push(cand.clone());
+                }
+            }
+            for fin_cand in all_finalized.values() {
+                if fin_cand.view().is_zero() {
+                    continue;
+                }
+                let covered = kept_certs
+                    .iter()
+                    .any(|kc| kc.view() >= fin_cand.view() && self.are_comparable(kc, fin_cand));
+                if !covered {
+                    self.fail(&format!(
+                        "(I-kept) VIOLATION: no honest kept certificate covers final v{} ({}); kept={:?}",
+                        fin_cand.view(),
+                        fin_cand.id(),
+                        kept_certs.iter().map(|c| c.view().get()).collect::<Vec<_>>()
+                    ));
+                }
+            }
         }
     }
 
@@ -1029,7 +1112,12 @@ impl<F: SimFinalizer> Sim<F> {
             .max()
             .unwrap_or(1);
 
-        match self.rng.random_range(0..7u8) {
+        let action_count = if F::TRANSFER.finalizations() {
+            9u8
+        } else {
+            7u8
+        };
+        match self.rng.random_range(0..action_count) {
             0 => {
                 // Equivocating proposal to different honest peers.
                 let round = Round::new(self.epoch, View::new(max_cv));
@@ -1103,6 +1191,47 @@ impl<F: SimFinalizer> Sim<F> {
                 };
                 self.enqueue(byz, to, WireMsg::Single(stmt));
             }
+            6 if F::TRANSFER.finalizations() => {
+                // Garbage Have values (random epoch and views) to test per-tick answer bounds.
+                let hv_epoch = if self.rng.random_bool(0.25) {
+                    Epoch::new(self.epoch.get() + 1)
+                } else {
+                    self.epoch
+                };
+                let hv = View::new(self.rng.random_range(0..=max_cv + 20));
+                let to = self.rng.random_range(0..self.honest_count);
+                self.enqueue(byz, to, WireMsg::Have(Round::new(hv_epoch, hv)));
+            }
+            7 if F::TRANSFER.finalizations() => {
+                // Stale, structurally invalid, or Receipt-disguised Finalization messages.
+                let to = self.rng.random_range(0..self.honest_count);
+                if !self.held_certs.is_empty() && self.rng.random_bool(0.5) {
+                    let idx = self.rng.random_range(0..self.held_certs.len());
+                    let fin = self.held_certs[idx].1.clone();
+                    self.enqueue(byz, to, WireMsg::Finalization(fin));
+                } else {
+                    let bad_v = View::new(self.rng.random_range(0..=max_cv + 3));
+                    let bad_parent = if bad_v.is_zero() {
+                        View::zero()
+                    } else {
+                        View::new(self.rng.random_range(0..=bad_v.get()))
+                    };
+                    let prop = crate::simplex::types::Proposal::new(
+                        Round::new(self.epoch, bad_v),
+                        bad_parent,
+                        self.next_digest(),
+                    );
+                    let receipt = Certificate::new(self.n as u32, [byz]).expect("valid receipt");
+                    self.enqueue(
+                        byz,
+                        to,
+                        WireMsg::Finalization(Finalization {
+                            proposal: prop,
+                            certificate: receipt,
+                        }),
+                    );
+                }
+            }
             _ => {
                 // Coordinated Byzantine support (Notarized, Finalize, or Finalized) for a real
                 // known candidate across all Byzantine senders.
@@ -1151,10 +1280,7 @@ impl<F: SimFinalizer> Sim<F> {
         if !self.nodes[msg.to].online || self.nodes[msg.to].blocked.contains_key(&msg.from) {
             return true;
         }
-        let out = match msg.msg {
-            WireMsg::Single(s) => self.nodes[msg.to].state.statement(msg.from, s),
-            WireMsg::Batch(b) => self.nodes[msg.to].state.batch(msg.from, b),
-        };
+        let out = msg.msg.deliver(&mut self.nodes[msg.to].state, msg.from);
         self.process_outputs(msg.to, out);
         self.check_invariants();
         true
@@ -1252,12 +1378,26 @@ impl<F: SimFinalizer> Sim<F> {
             return;
         }
         let out = self.nodes[idx].state.summary_tick();
+        let batch_count = out
+            .iter()
+            .filter(|o| matches!(o, Output::BroadcastBatch(_)))
+            .count();
         assert!(
-            out.len() <= MAX_SUMMARY_BATCHES_PER_TICK,
+            batch_count <= MAX_SUMMARY_BATCHES_PER_TICK,
             "seed={}: summary_tick emitted {} batches > B={}",
             self.seed,
-            out.len(),
+            batch_count,
             MAX_SUMMARY_BATCHES_PER_TICK
+        );
+        let have_count = out
+            .iter()
+            .filter(|o| matches!(o, Output::BroadcastHave(_)))
+            .count();
+        assert!(
+            have_count <= usize::from(F::TRANSFER.finalizations()),
+            "seed={}: summary_tick emitted {} Have messages",
+            self.seed,
+            have_count
         );
         self.process_outputs(idx, out);
         self.check_invariants();
@@ -1342,8 +1482,14 @@ impl<F: SimFinalizer> Sim<F> {
             .unwrap_or(0);
         let mut seen_fin_views: BTreeSet<View> = BTreeSet::new();
 
+        let (main_budget, pause_budget, summary_budget) = if F::TRANSFER.finalizations() {
+            let b = (active.len() * active.len() * 6).max(300);
+            (b, b, b)
+        } else {
+            (250, 300, 200)
+        };
         for _round in 0..120 {
-            self.drain_steps(250);
+            self.drain_steps(main_budget);
             for &i in &active {
                 for &v in self.nodes[i].finalized.keys() {
                     if v.get() > start_max_fin {
@@ -1360,7 +1506,7 @@ impl<F: SimFinalizer> Sim<F> {
                         self.nodes[i].pending_propose = None;
                     }
                     self.fire_all_summary_ticks();
-                    self.drain_steps(300);
+                    self.drain_steps(pause_budget);
                 }
                 let max_cv = active
                     .iter()
@@ -1379,7 +1525,7 @@ impl<F: SimFinalizer> Sim<F> {
             // Three summary rounds: tick 1 clears the recent-vote filter and ticks 2-3 propagate quorum facts.
             for _ in 0..3 {
                 self.fire_all_summary_ticks();
-                self.drain_steps(200);
+                self.drain_steps(summary_budget);
             }
 
             for &i in &active {
@@ -2351,13 +2497,24 @@ fn run_sim_i_finality_knowers_apart_on_chain<F: SimFinalizer>(seeds: u64) {
                 seed,
                 i
             );
-            assert_eq!(
-                sim.nodes[i].finalized.get(&View::new(1)),
-                Some(&chain[0]),
-                "seed={}: node {} finalized wrong candidate at v1",
-                seed,
-                i
-            );
+            if F::TRANSFER.finalizations() {
+                let floor = sim.nodes[i].state.highest_finalized();
+                assert!(
+                    floor == &chain[0] || floor == &chain[2] || floor == &chain[4],
+                    "seed={}: node {} finalized unexpected candidate {:?} (expected c1, c3, or c5)",
+                    seed,
+                    i,
+                    floor
+                );
+            } else {
+                assert_eq!(
+                    sim.nodes[i].finalized.get(&View::new(1)),
+                    Some(&chain[0]),
+                    "seed={}: node {} finalized wrong candidate at v1",
+                    seed,
+                    i
+                );
+            }
         }
 
         // Subsequent fair suffix must finalize cleanly.
@@ -2941,10 +3098,7 @@ fn run_sim_m_slow_leader_link_byzantine_withholds_finalize<F: SimFinalizer>(seed
             }
             match ev {
                 Ev::Deliver { from, to, msg } => {
-                    let out = match msg {
-                        WireMsg::Single(s) => states[to].statement(from, s),
-                        WireMsg::Batch(b) => states[to].batch(from, b),
-                    };
+                    let out = msg.deliver(&mut states[to], from);
                     dispatch_outputs(
                         to,
                         now,
@@ -4050,10 +4204,7 @@ fn run_fixed_laggard_private_checkpoints<F: SimFinalizer>(
                         y_to_x_q.push_back(pkt);
                         continue;
                     }
-                    let out = match pkt.msg {
-                        WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-                        WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                    };
+                    let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
                     sim.process_outputs(pkt.to, out);
                 }
             }
@@ -4251,10 +4402,7 @@ fn run_fixed_laggard_private_checkpoints<F: SimFinalizer>(
 
             // Now deliver Y's delayed FIFO queue to X (after X already pruned the segment).
             while let Some(pkt) = y_to_x_q.pop_front() {
-                let out = match pkt.msg {
-                    WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-                    WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                };
+                let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
                 sim.process_outputs(pkt.to, out);
             }
             // Let Y certify e_cand once it holds notarized(e_cand) and exchange summaries.
@@ -4284,6 +4432,18 @@ fn run_fixed_laggard_private_checkpoints<F: SimFinalizer>(
         assert_signed_icert(&sim, &honest, &format!("{label} seed={seed} v{view_num}"));
     }
 
+    // Under signed-finalize, run two extra periodic ticks so any holder's final certificate
+    // hands over within 2 T_s + 2 Delta.
+    if F::TRANSFER.finalizations() {
+        for _ in 0..2 {
+            for &idx in &honest {
+                let out = sim.nodes[idx].state.summary_tick();
+                sim.process_outputs(idx, out);
+            }
+            deliver_fifo(&mut sim, false, &mut y_to_x_q);
+        }
+    }
+
     sim.check_invariants();
     assert_signed_icert(&sim, &honest, &format!("{label} seed={seed} end"));
 
@@ -4305,16 +4465,10 @@ fn run_fixed_laggard_private_checkpoints<F: SimFinalizer>(
             .filter(|&v| v > 1)
             .collect();
         let certs_above: Vec<u64> = sim.nodes[idx]
-            .journal
+            .reported_certs
             .iter()
-            .filter_map(|r| match r {
-                Record::Finalized { candidate, signers }
-                    if candidate.view().get() > 1 && signers.is_finalization() =>
-                {
-                    Some(candidate.view().get())
-                }
-                _ => None,
-            })
+            .map(|v| v.get())
+            .filter(|&v| v > 1)
             .collect();
         summary_parts.push(format!(
             "{name}=floor:v{floor_v}(fin>1:{finals_above:?},certs>1:{certs_above:?})"
@@ -4349,45 +4503,39 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
     }
 }
 
-/// Signed-finalize guard for the fixed-laggard private-checkpoint schedule (n = 7, Q = 5, W = 3).
-/// Because Finalized statements do not count in FV(c) under Signed, 4 of the 5 honest nodes hold
-/// at most 4 signatures per block and assemble no new certificate above view 1 (their floor stays
-/// at view 1), while honest node A assembles verified certificates and `(I-cert)` holds after
-/// every view.
+/// Exercises certificate hand-over on the fixed-laggard private-checkpoint schedule
+/// (n = 7, Q = 5, W = 3) in the signed-finalize variant. Even though faulty Finalize votes go
+/// only to honest node A, periodic Have advertisements and unicast Finalization hand-over must
+/// deliver verified certificates covering every final block to all 5 honest nodes, with each
+/// honest node's floor at or above its highest reported certificate.
 #[test]
-fn sim_signed_n7_fixed_laggard_private_checkpoints_lacks_certs_and_keeps_icert() {
+fn sim_signed_n7_fixed_laggard_private_checkpoints_reach_common_certified_finality() {
     for seed in 0..3u64 {
         let out = run_fixed_laggard_private_checkpoints::<SignedEd>(seed, "signed-fixed-laggard");
         eprintln!("signed-fixed-laggard seed={seed}: {}", out.summary);
-        let without_new_cert = out
+        let max_final = out
             .nodes
             .iter()
-            .filter(|(_, _, _, certs)| certs.is_empty())
-            .count();
-        assert_eq!(
-            without_new_cert, 4,
-            "signed-fixed-laggard seed={seed}: expected 4 of 5 honest nodes without a new certificate above v1 ({})",
+            .map(|(_, floor_v, _, _)| *floor_v)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_final > 1,
+            "signed-fixed-laggard seed={seed}: expected at least one final block above v1 ({})",
             out.summary
         );
-        for &(name, floor_v, ref finals_above, ref certs_above) in &out.nodes {
-            if name == "X(A)" {
-                assert!(
-                    certs_above.len() >= 2,
-                    "signed-fixed-laggard seed={seed}: expected X(A) to assemble >= 2 new certificates ({})",
-                    out.summary
-                );
-            } else {
-                assert_eq!(
-                    floor_v, 1,
-                    "signed-fixed-laggard seed={seed}: expected {name} floor to remain at v1 without mixed FV ({})",
-                    out.summary
-                );
-                assert!(
-                    finals_above.is_empty(),
-                    "signed-fixed-laggard seed={seed}: expected {name} to finalize nothing above v1 ({})",
-                    out.summary
-                );
-            }
+        for &(name, floor_v, _, ref certs_above) in &out.nodes {
+            let max_cert = certs_above.iter().copied().max().unwrap_or(0);
+            assert!(
+                max_cert >= max_final,
+                "signed-fixed-laggard seed={seed}: honest node {name} reported max cert v{max_cert} < max final v{max_final} ({})",
+                out.summary
+            );
+            assert!(
+                floor_v >= max_cert,
+                "signed-fixed-laggard seed={seed}: honest node {name} floor v{floor_v} < reported cert v{max_cert} ({})",
+                out.summary
+            );
         }
     }
 }
@@ -4429,10 +4577,7 @@ fn run_alternating_private_checkpoints<F: SimFinalizer>(
                 if pkt.to == x_idx || pkt.to == y_idx {
                     continue;
                 }
-                let out = match pkt.msg {
-                    WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-                    WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                };
+                let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
                 sim.process_outputs(pkt.to, out);
             }
         }
@@ -4574,6 +4719,18 @@ fn run_alternating_private_checkpoints<F: SimFinalizer>(
         last_block = c_v;
     }
 
+    // Under signed-finalize, run two extra periodic ticks so any holder's final certificate
+    // hands over within 2 T_s + 2 Delta.
+    if F::TRANSFER.finalizations() {
+        for _ in 0..2 {
+            for &idx in &honest {
+                let out = sim.nodes[idx].state.summary_tick();
+                sim.process_outputs(idx, out);
+            }
+            deliver_all_fifo(&mut sim);
+        }
+    }
+
     sim.check_invariants();
     assert_signed_icert(&sim, &honest, &format!("{label} seed={seed} end"));
 
@@ -4590,14 +4747,9 @@ fn run_alternating_private_checkpoints<F: SimFinalizer>(
         let floor_v = sim.nodes[idx].state.highest_finalized().view().get();
         let finals: Vec<u64> = sim.nodes[idx].finalized.keys().map(|v| v.get()).collect();
         let certs: Vec<u64> = sim.nodes[idx]
-            .journal
+            .reported_certs
             .iter()
-            .filter_map(|r| match r {
-                Record::Finalized { candidate, signers } if signers.is_finalization() => {
-                    Some(candidate.view().get())
-                }
-                _ => None,
-            })
+            .map(|v| v.get())
             .collect();
         summary_parts.push(format!(
             "{name}=floor:v{floor_v}(fin:{finals:?},certs:{certs:?})"
@@ -4632,13 +4784,13 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
     }
 }
 
-/// Signed-finalize guard for the alternating private-checkpoint schedule (n = 7, Q = 5, W = 3).
-/// Because Finalized statements do not count in FV(c) under Signed, 3 of the 5 honest nodes
-/// (B, C, E) hold at most 3 signatures on honest blocks and 4 on faulty blocks and assemble no
-/// certificate above genesis (their floor stays at genesis), while A and D hold verified
-/// certificates and `(I-cert)` holds after every view.
+/// Exercises certificate hand-over on the alternating private-checkpoint schedule
+/// (n = 7, Q = 5, W = 3) in the signed-finalize variant. Faulty Finalize votes go only to A at
+/// X's slots and only to D at Y's slots, yet periodic Have advertisements and unicast Finalization
+/// hand-over must deliver verified certificates covering every final block to all 5 honest nodes,
+/// with each honest node's floor at or above its highest reported certificate.
 #[test]
-fn sim_signed_n7_alternating_private_checkpoints_lacks_certs_and_keeps_icert() {
+fn sim_signed_n7_alternating_private_checkpoints_reach_common_certified_finality() {
     for seed in 0..3u64 {
         let out =
             run_alternating_private_checkpoints::<SignedEd>(seed, "signed-alternating-checkpoints");
@@ -4646,35 +4798,29 @@ fn sim_signed_n7_alternating_private_checkpoints_lacks_certs_and_keeps_icert() {
             "signed-alternating-checkpoints seed={seed}: {}",
             out.summary
         );
-        let without_new_cert = out
+        let max_final = out
             .nodes
             .iter()
-            .filter(|(_, _, _, certs)| certs.is_empty())
-            .count();
-        assert_eq!(
-            without_new_cert, 3,
-            "signed-alternating-checkpoints seed={seed}: expected 3 of 5 honest nodes without a new certificate ({})",
+            .map(|(_, floor_v, _, _)| *floor_v)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_final > 0,
+            "signed-alternating-checkpoints seed={seed}: expected at least one final block above genesis ({})",
             out.summary
         );
-        for &(name, floor_v, ref finals, ref certs) in &out.nodes {
-            if name == "A" || name == "D" {
-                assert!(
-                    certs.len() >= 2,
-                    "signed-alternating-checkpoints seed={seed}: expected {name} to assemble >= 2 certificates ({})",
-                    out.summary
-                );
-            } else {
-                assert_eq!(
-                    floor_v, 0,
-                    "signed-alternating-checkpoints seed={seed}: expected {name} floor to remain at genesis without mixed FV ({})",
-                    out.summary
-                );
-                assert!(
-                    finals.is_empty(),
-                    "signed-alternating-checkpoints seed={seed}: expected {name} to finalize nothing above genesis ({})",
-                    out.summary
-                );
-            }
+        for &(name, floor_v, _, ref certs) in &out.nodes {
+            let max_cert = certs.iter().copied().max().unwrap_or(0);
+            assert!(
+                max_cert >= max_final,
+                "signed-alternating-checkpoints seed={seed}: honest node {name} reported max cert v{max_cert} < max final v{max_final} ({})",
+                out.summary
+            );
+            assert!(
+                floor_v >= max_cert,
+                "signed-alternating-checkpoints seed={seed}: honest node {name} floor v{floor_v} < reported cert v{max_cert} ({})",
+                out.summary
+            );
         }
     }
 }
@@ -4748,10 +4894,7 @@ fn run_jumped_peer_skipped_views<F: SimFinalizer>(
                     d_delayed.push(pkt);
                     continue;
                 }
-                let out = match pkt.msg {
-                    WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-                    WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                };
+                let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
                 sim.process_outputs(pkt.to, out);
             }
         }
@@ -4969,14 +5112,19 @@ fn run_jumped_peer_skipped_views<F: SimFinalizer>(
     // Flush D's delayed views 2..4 inbound (all dropped below floor 5) and deliver D's Notarized(y5)
     // and summary Finalized(y5) to A, B, C, E.
     for pkt in std::mem::take(&mut d_delayed) {
-        let out = match pkt.msg {
-            WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-            WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-        };
+        let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
         sim.process_outputs(pkt.to, out);
     }
     deliver_all(&mut sim, false, &mut d_delayed);
-    for &idx in &honest {
+    // Under signed-finalize, deliver B, C, D, E summaries (including D's Finalized(y5) statement)
+    // to A before A emits its own Have so A processes D's statement on views 2..4 prior to any
+    // certificate hand-over. Under pure unsigned, tick all honest nodes including A.
+    let summary_senders: &[usize] = if F::TRANSFER.finalizations() {
+        &[b_idx, c_idx, d_idx, e_idx]
+    } else {
+        &honest
+    };
+    for &idx in summary_senders {
         let out = sim.nodes[idx].state.summary_tick();
         sim.process_outputs(idx, out);
     }
@@ -5499,15 +5647,13 @@ fn run_sim_n19_jumped_peer_statement_links_17_views_above_cv<F: SimFinalizer>() 
                         let is_v3 = match &pkt.msg {
                             WireMsg::Single(stmt) => stmt_is_v3(stmt),
                             WireMsg::Batch(b) => b.statements().iter().any(stmt_is_v3),
+                            WireMsg::Have(_) | WireMsg::Finalization(_) => false,
                         };
                         if is_v3 {
                             continue;
                         }
                     }
-                    let out = match pkt.msg {
-                        WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
-                        WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                    };
+                    let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
                     sim.process_outputs(pkt.to, out);
                 }
             }
@@ -5977,10 +6123,7 @@ fn run_sim_fast_good_case_two_trip_views<F: SimFinalizer>(n: usize, seeds: u64) 
             }
             match ev {
                 Ev::Deliver { from, to, msg } => {
-                    let out = match msg {
-                        WireMsg::Single(s) => states[to].statement(from, s),
-                        WireMsg::Batch(b) => states[to].batch(from, b),
-                    };
+                    let out = msg.deliver(&mut states[to], from);
                     dispatch(
                         to,
                         now,
@@ -6578,10 +6721,7 @@ fn run_sim_n7_late_entrants_fast_view_timers<F: SimFinalizer>(seeds: u64) {
             }
             match ev {
                 Ev::Deliver { from, to, msg } => {
-                    let out = match msg {
-                        WireMsg::Single(s) => states[to].statement(from, s),
-                        WireMsg::Batch(b) => states[to].batch(from, b),
-                    };
+                    let out = msg.deliver(&mut states[to], from);
                     dispatch(
                         to,
                         now,
@@ -7012,10 +7152,7 @@ fn run_sim_laggard_skips_verify_after_certify_no_stall<F: SimFinalizer>(n: usize
                         held.push(pkt);
                         continue;
                     }
-                    let out = match pkt.msg {
-                        WireMsg::Single(s) => sim.nodes[pkt.to].state.statement(pkt.from, s),
-                        WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
-                    };
+                    let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
                     record_and_check(sim, pkt.to, out, certified_rounds);
                 }
             }
@@ -7170,4 +7307,337 @@ fn sim_laggard_skips_verify_after_certify_no_stall() {
     run_sim_laggard_skips_verify_after_certify_no_stall::<Unsigned>(4, 3);
     run_sim_laggard_skips_verify_after_certify_no_stall::<Unsigned>(7, 2);
     run_sim_laggard_skips_verify_after_certify_no_stall::<SignedEd>(4, 2);
+}
+
+/// Exercises certificate hand-over when W = f + 1 Finalized statements strip each certificate
+/// holder's floor certificate in turn before starved peers' Have advertisements arrive
+/// (n = 7, f = 2, Q = 5, W = 3, signed-finalize variant).
+///
+/// Honest A assembles cert(c1), then B assembles cert(c2) and B + X + Y move A's floor to c2
+/// by statements (clearing A's floor_has_cert). Next C assembles cert(c3) and C + X + Y move
+/// B's floor to c3 by statements (clearing B's floor_has_cert). Even with C withheld, stripped
+/// holders A and B retain kept certificates and must serve starved genesis peers D and E. Once
+/// C also ticks, all 5 honest nodes report verified certificates covering c3.
+#[test]
+fn sim_signed_n7_stripped_holders_still_serve_starved_nodes() {
+    for seed in 0..3u64 {
+        let mut sim = Sim::<SignedEd>::new(
+            290_000 + seed,
+            7,
+            2,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
+        let (a_idx, b_idx, c_idx, d_idx, e_idx) = (0usize, 1usize, 2usize, 3usize, 4usize);
+        let x = Participant::new(5);
+        let y = Participant::new(6);
+        let honest = [a_idx, b_idx, c_idx, d_idx, e_idx];
+
+        let c1 = Candidate::new(
+            Round::new(sim.epoch, View::new(1)),
+            View::zero(),
+            sim.genesis.id(),
+            sim.next_digest(),
+        );
+        let c2 = Candidate::new(
+            Round::new(sim.epoch, View::new(2)),
+            View::new(1),
+            c1.id(),
+            sim.next_digest(),
+        );
+        let c3 = Candidate::new(
+            Round::new(sim.epoch, View::new(3)),
+            View::new(2),
+            c2.id(),
+            sim.next_digest(),
+        );
+        for c in [&c1, &c2, &c3] {
+            sim.known_candidates.insert(c.id(), c.clone());
+        }
+
+        let deliver_filtered = |sim: &mut Sim<SignedEd>, allowed: &[usize]| {
+            let mut rounds = 0usize;
+            while !sim.pool.is_empty() && rounds < 200 {
+                rounds += 1;
+                let batch = std::mem::take(&mut sim.pool);
+                for pkt in batch {
+                    let from_idx = pkt.from.get() as usize;
+                    if !allowed.contains(&from_idx) || !allowed.contains(&pkt.to) {
+                        continue;
+                    }
+                    let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
+                    sim.process_outputs(pkt.to, out);
+                }
+            }
+        };
+
+        // Step 1: A assembles cert(c1) via Q = 5 signed Finalize votes and ticks once.
+        for p in [0usize, 1, 2, 5, 6] {
+            let sig = SignedEd::finalize_sig(&sim.all_schemes[p], &c1, true);
+            let out = sim.nodes[a_idx]
+                .state
+                .vote(Participant::from_usize(p), Vote::Finalize(c1.clone(), sig));
+            sim.process_outputs(a_idx, out);
+        }
+        assert_eq!(sim.nodes[a_idx].state.highest_finalized(), &c1);
+        let out = sim.nodes[a_idx].state.summary_tick();
+        sim.process_outputs(a_idx, out);
+        sim.pool.clear();
+
+        // Step 2: B assembles cert(c2), ticks once, and B + X + Y strip A's floor to c2 by W statements.
+        for p in [0usize, 1, 2, 5, 6] {
+            let sig = SignedEd::finalize_sig(&sim.all_schemes[p], &c2, true);
+            let out = sim.nodes[b_idx]
+                .state
+                .vote(Participant::from_usize(p), Vote::Finalize(c2.clone(), sig));
+            sim.process_outputs(b_idx, out);
+        }
+        assert_eq!(sim.nodes[b_idx].state.highest_finalized(), &c2);
+        let out = sim.nodes[b_idx].state.summary_tick();
+        sim.process_outputs(b_idx, out);
+        sim.pool.clear();
+
+        for stater in [Participant::from_usize(b_idx), x, y] {
+            let out = sim.nodes[a_idx]
+                .state
+                .statement(stater, Statement::Finalized(c2.clone()));
+            sim.process_outputs(a_idx, out);
+        }
+        assert_eq!(sim.nodes[a_idx].state.highest_finalized(), &c2);
+        // A ticks after its floor moved by statements. Held stays at 1 (from kept = c1).
+        let out = sim.nodes[a_idx].state.summary_tick();
+        sim.process_outputs(a_idx, out);
+        sim.pool.clear();
+
+        // Step 3: C assembles cert(c3), and C + X + Y strip B's floor to c3 by W statements.
+        for p in [0usize, 1, 2, 5, 6] {
+            let sig = SignedEd::finalize_sig(&sim.all_schemes[p], &c3, true);
+            let out = sim.nodes[c_idx]
+                .state
+                .vote(Participant::from_usize(p), Vote::Finalize(c3.clone(), sig));
+            sim.process_outputs(c_idx, out);
+        }
+        assert_eq!(sim.nodes[c_idx].state.highest_finalized(), &c3);
+        for stater in [Participant::from_usize(c_idx), x, y] {
+            let out = sim.nodes[b_idx]
+                .state
+                .statement(stater, Statement::Finalized(c3.clone()));
+            sim.process_outputs(b_idx, out);
+        }
+        assert_eq!(sim.nodes[b_idx].state.highest_finalized(), &c3);
+        // B ticks after its floor moved by statements. Held stays at 2 (from kept = c2).
+        let out = sim.nodes[b_idx].state.summary_tick();
+        sim.process_outputs(b_idx, out);
+        sim.pool.clear();
+
+        // Step 4: With C silent, starved genesis nodes D and E tick. Stripped holders A and B
+        // still answer from kept and advance D and E to verified certificates at v2.
+        for &idx in &[d_idx, e_idx] {
+            assert_eq!(
+                sim.nodes[idx].state.highest_finalized().view(),
+                View::zero()
+            );
+            assert!(sim.nodes[idx].reported_certs.is_empty());
+            let out = sim.nodes[idx].state.summary_tick();
+            sim.process_outputs(idx, out);
+        }
+        deliver_filtered(&mut sim, &[a_idx, b_idx, d_idx, e_idx]);
+
+        for &idx in &[d_idx, e_idx] {
+            let max_cert = sim.nodes[idx]
+                .reported_certs
+                .iter()
+                .map(|v| v.get())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_cert >= 2,
+                "seed={seed}: starved node {idx} was not served by stripped holders A/B (reported_certs={:?}, floor=v{})",
+                sim.nodes[idx].reported_certs,
+                sim.nodes[idx].state.highest_finalized().view().get()
+            );
+            assert!(
+                sim.nodes[idx].state.highest_finalized().view().get() >= max_cert,
+                "seed={seed}: starved node {idx} floor v{} < reported cert v{max_cert}",
+                sim.nodes[idx].state.highest_finalized().view().get()
+            );
+        }
+
+        // Step 5: Once C also ticks and exchanges Have with all honest nodes, every honest node
+        // must report a verified certificate for c3 and reach floor v3.
+        for _ in 0..2 {
+            for &idx in &honest {
+                let out = sim.nodes[idx].state.summary_tick();
+                sim.process_outputs(idx, out);
+            }
+            deliver_filtered(&mut sim, &honest);
+        }
+        sim.check_invariants();
+        for &idx in &honest {
+            let max_cert = sim.nodes[idx]
+                .reported_certs
+                .iter()
+                .map(|v| v.get())
+                .max()
+                .unwrap_or(0);
+            assert_eq!(
+                max_cert, 3,
+                "seed={seed}: honest node {idx} failed to report cert v3 (reported_certs={:?})",
+                sim.nodes[idx].reported_certs
+            );
+            assert_eq!(
+                sim.nodes[idx].state.highest_finalized().view(),
+                View::new(3),
+                "seed={seed}: honest node {idx} floor did not reach v3"
+            );
+        }
+    }
+}
+
+/// Exercises certificate hand-over when a starved node's statement-derived floor stays strictly
+/// ahead of every certificate delivered to it (n = 4, f = 1, Q = 3, W = 2, signed-finalize).
+///
+/// P's floor advances to c2 by W statements before H's cert(c1) arrives, then advances to c3 by
+/// W statements before J's cert(c2) arrives. P must still report both verified certificates while
+/// keeping its higher statement floor untouched and writing no journal record for below-floor certs.
+#[test]
+fn sim_signed_n4_statement_floor_ahead_of_certs_still_reports() {
+    for seed in 0..3u64 {
+        let mut sim = Sim::<SignedEd>::new(
+            295_000 + seed,
+            4,
+            1,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
+        let (h_idx, j_idx, p_idx) = (0usize, 1usize, 2usize);
+        let z = Participant::new(3);
+
+        let c1 = Candidate::new(
+            Round::new(sim.epoch, View::new(1)),
+            View::zero(),
+            sim.genesis.id(),
+            sim.next_digest(),
+        );
+        let c2 = Candidate::new(
+            Round::new(sim.epoch, View::new(2)),
+            View::new(1),
+            c1.id(),
+            sim.next_digest(),
+        );
+        let c3 = Candidate::new(
+            Round::new(sim.epoch, View::new(3)),
+            View::new(2),
+            c2.id(),
+            sim.next_digest(),
+        );
+        for c in [&c1, &c2, &c3] {
+            sim.known_candidates.insert(c.id(), c.clone());
+        }
+
+        let deliver_pair = |sim: &mut Sim<SignedEd>, a: usize, b: usize| {
+            let mut rounds = 0usize;
+            while !sim.pool.is_empty() && rounds < 200 {
+                rounds += 1;
+                let batch = std::mem::take(&mut sim.pool);
+                for pkt in batch {
+                    let from_idx = pkt.from.get() as usize;
+                    if !((from_idx == a && pkt.to == b) || (from_idx == b && pkt.to == a)) {
+                        continue;
+                    }
+                    let out = pkt.msg.deliver(&mut sim.nodes[pkt.to].state, pkt.from);
+                    sim.process_outputs(pkt.to, out);
+                }
+            }
+        };
+
+        // Round 1: H holds cert(c1) and samples held = 1. J holds cert(c2), and J + Z push P's
+        // floor to c2 by W statements before H's cert(c1) reaches P.
+        for p in [0usize, 1, 3] {
+            let sig = SignedEd::finalize_sig(&sim.all_schemes[p], &c1, true);
+            let out = sim.nodes[h_idx]
+                .state
+                .vote(Participant::from_usize(p), Vote::Finalize(c1.clone(), sig));
+            sim.process_outputs(h_idx, out);
+        }
+        let out = sim.nodes[h_idx].state.summary_tick();
+        sim.process_outputs(h_idx, out);
+        for p in [0usize, 1, 3] {
+            let sig = SignedEd::finalize_sig(&sim.all_schemes[p], &c2, true);
+            let out = sim.nodes[j_idx]
+                .state
+                .vote(Participant::from_usize(p), Vote::Finalize(c2.clone(), sig));
+            sim.process_outputs(j_idx, out);
+        }
+        let out = sim.nodes[j_idx].state.summary_tick();
+        sim.process_outputs(j_idx, out);
+        sim.pool.clear();
+
+        for stater in [Participant::from_usize(j_idx), z] {
+            let out = sim.nodes[p_idx]
+                .state
+                .statement(stater, Statement::Finalized(c2.clone()));
+            sim.process_outputs(p_idx, out);
+        }
+        assert_eq!(sim.nodes[p_idx].state.highest_finalized(), &c2);
+        sim.check_invariants();
+        let p_journal_len_before_c1 = sim.nodes[p_idx].journal.len();
+
+        // P ticks Have(0). Deliver between P and H only so H sends Finalization(c1) below P's floor v2.
+        let out = sim.nodes[p_idx].state.summary_tick();
+        sim.process_outputs(p_idx, out);
+        deliver_pair(&mut sim, h_idx, p_idx);
+
+        assert!(
+            sim.nodes[p_idx].reported_certs.contains(&View::new(1)),
+            "seed={seed}: expected P (floor v2) to report below-floor cert v1 (reported={:?})",
+            sim.nodes[p_idx].reported_certs
+        );
+        assert_eq!(sim.nodes[p_idx].state.highest_finalized(), &c2);
+        assert_eq!(
+            sim.nodes[p_idx].journal.len(),
+            p_journal_len_before_c1,
+            "seed={seed}: below-floor cert v1 must not write any journal record at P"
+        );
+        sim.check_invariants();
+
+        // Round 2: H advances to cert(c3), and H + Z push P's floor to c3 by W statements while
+        // J still holds held = 2 (cert(c2)).
+        for p in [0usize, 1, 3] {
+            let sig = SignedEd::finalize_sig(&sim.all_schemes[p], &c3, true);
+            let out = sim.nodes[h_idx]
+                .state
+                .vote(Participant::from_usize(p), Vote::Finalize(c3.clone(), sig));
+            sim.process_outputs(h_idx, out);
+        }
+        sim.pool.clear();
+
+        for stater in [Participant::from_usize(h_idx), z] {
+            let out = sim.nodes[p_idx]
+                .state
+                .statement(stater, Statement::Finalized(c3.clone()));
+            sim.process_outputs(p_idx, out);
+        }
+        assert_eq!(sim.nodes[p_idx].state.highest_finalized(), &c3);
+        sim.check_invariants();
+        let p_journal_len_before_c2 = sim.nodes[p_idx].journal.len();
+
+        // P ticks Have(1). Deliver between P and J only so J sends Finalization(c2) below P's floor v3.
+        let out = sim.nodes[p_idx].state.summary_tick();
+        sim.process_outputs(p_idx, out);
+        deliver_pair(&mut sim, j_idx, p_idx);
+
+        assert!(
+            sim.nodes[p_idx].reported_certs.contains(&View::new(2)),
+            "seed={seed}: expected P (floor v3) to report below-floor cert v2 (reported={:?})",
+            sim.nodes[p_idx].reported_certs
+        );
+        assert_eq!(sim.nodes[p_idx].state.highest_finalized(), &c3);
+        assert_eq!(
+            sim.nodes[p_idx].journal.len(),
+            p_journal_len_before_c2,
+            "seed={seed}: below-floor cert v2 must not write any journal record at P"
+        );
+        sim.check_invariants();
+    }
 }

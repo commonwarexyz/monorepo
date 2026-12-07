@@ -146,6 +146,10 @@ hash = "d65ced18cacd65769e8f9732131a06216e6600d5a115c4ed7483a8530813ddcd"
 n_cases = 65536
 hash = "7211609c901ce5343c5a74608eed6aaa834a105dd8891a2317f564e3ca7be89e"
 
+["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<PureMessage>"]
+n_cases = 65536
+hash = "befd0eaafaff69577b853bb7d3babf49cccf0349ad4168a5fe8bfc71c54b9df7"
+
 ["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<Record<Sha256Digest>>"]
 n_cases = 65536
 hash = "17d4f3eaefeba8d86db8a818e4b13500d720534e9c50fbf6e694a6afe5baf724"
@@ -153,6 +157,10 @@ hash = "17d4f3eaefeba8d86db8a818e4b13500d720534e9c50fbf6e694a6afe5baf724"
 ["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedBatch>"]
 n_cases = 65536
 hash = "79e8d1fcd72c2e06e87cb2f5a8ae31b3d8fd157598cff68a1b03dafe4a3505b2"
+
+["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedMessage>"]
+n_cases = 65536
+hash = "db24c131b44a41c9ab73ae1de33171bf3ed8004b6e9d934dcea7bef9a6f2292e"
 
 ["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedRecord>"]
 n_cases = 65536

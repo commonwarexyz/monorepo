@@ -99,8 +99,9 @@ where
     /// validator)` because non-participants are blocked on their first message, pure and
     /// signed-finalize variants have different wire formats, and the six unsigned statement kinds
     /// carry no instance tag. Non-participants and peers sending malformed bytes, invalid
-    /// `Finalize` signatures, or conflicting votes are blocked, while wrong-epoch statements from
-    /// current participants are dropped silently. Size the channel using
+    /// `Finalize` signatures, invalid `Finalization` certificates, or conflicting votes are
+    /// blocked, while wrong-epoch messages from current participants are dropped silently. Size
+    /// the channel using
     /// [`max_payload_size`](super::max_payload_size) and the quota guidance on [`Config`].
     pub fn start(
         mut self,

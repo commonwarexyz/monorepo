@@ -60,6 +60,10 @@ const VERIFY_VOTE_RNG_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_UNSIGNED_V
 /// Domain separator used to derive a Fiat-Shamir RNG for startup floor verification.
 const VERIFY_FLOOR_RNG_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_UNSIGNED_VERIFY_FLOOR_RNG";
 
+/// Domain separator used to derive a Fiat-Shamir RNG for peer certificate verification.
+const VERIFY_HANDOVER_RNG_DOMAIN: &[u8] =
+    b"_COMMONWARE_CONSENSUS_SIMPLEX_UNSIGNED_VERIFY_HANDOVER_RNG";
+
 /// Pre-computed namespace for [`FinalizeSubject`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FinalizeNamespace(Vec<u8>);
@@ -536,6 +540,16 @@ pub trait Finalizer: sealed::Sealed + Clone + Debug + Send + Sync + 'static {
 
     /// Returns the view of a non-genesis floor anchor.
     fn floor_anchor_view<P: PublicKey, D: Digest>(anchor: &Self::FloorAnchor<P, D>) -> View;
+
+    /// Verifies a peer-supplied inner certificate over `id` using a fallible Fiat-Shamir RNG
+    /// seeded from the handover domain constant, `id`, and the certificate's encoded bytes.
+    fn verify_handover_certificate(&self, id: &Id, certificate: &Self::Certificate) -> bool {
+        let cert_bytes = certificate.encode();
+        let seed: [u8; 32] =
+            Sha256::hash(&[VERIFY_HANDOVER_RNG_DOMAIN, id.as_ref(), cert_bytes.as_ref()]).into();
+        let mut rng = StdRng::from_seed(seed);
+        self.verify_certificate(&mut rng, id, certificate, &Sequential)
+    }
 }
 
 /// Pure unsigned [`Finalizer`]: zero-size signatures, no certificates, `Transfer::Nothing`.
