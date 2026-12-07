@@ -194,7 +194,7 @@ pub(crate) mod tests {
         Blob, BlobVersion, Buf, IoBuf, IoBufMut, IoBufs, IoBufsMut, ReadOptions, Spawner, Storage,
         WriteOptions,
     };
-    use futures::FutureExt;
+    use futures::{FutureExt, TryStreamExt as _};
     use std::sync::Arc;
 
     /// Runs the full suite of tests on the provided storage implementation.
@@ -208,6 +208,7 @@ pub(crate) mod tests {
         test_read_after_remove_partition(&storage).await;
         test_recreate_after_remove(&storage).await;
         test_read_after_remove_unsynced(&storage).await;
+        test_write_after_remove(&storage).await;
         test_read_after_remove_shared_owners(&storage).await;
         test_recreate_generations(&storage).await;
         test_read_after_remove_partition_multi(&storage).await;
@@ -216,7 +217,11 @@ pub(crate) mod tests {
         test_large_data(&storage).await;
         test_overwrite_data(&storage).await;
         test_read_beyond_bound(&storage).await;
+        test_read_unrepresentable_length(&storage).await;
         test_write_at_large_offset(&storage).await;
+        test_write_at_unrepresentable_extent(&storage).await;
+        test_empty_write(&storage).await;
+        test_empty_write_at_unrepresentable_offset(&storage).await;
         test_write_at_sync(&storage).await;
         test_start_sync(&storage).await;
         test_append_data(&storage).await;
@@ -270,6 +275,20 @@ pub(crate) mod tests {
 
         let blobs = storage.scan("partition").await.unwrap();
         assert!(blobs.is_empty(), "Blob was not removed as expected");
+
+        // A blob that is not stored is missing, whether or not its partition exists.
+        for partition in ["partition", "test_remove_missing"] {
+            assert!(matches!(
+                storage.remove(partition, Some(b"test_blob")).await,
+                Err(crate::Error::BlobMissing(_, _))
+            ));
+        }
+
+        // A partition that does not exist is missing.
+        assert!(matches!(
+            storage.remove("test_remove_missing", None).await,
+            Err(crate::Error::PartitionMissing(_))
+        ));
     }
 
     /// An already-open handle remains fully readable after the blob is removed by name.
@@ -417,6 +436,61 @@ pub(crate) mod tests {
 
     /// Shared owners keep reading after removal regardless of other owners' lifetimes,
     /// and out-of-bounds reads still fail.
+    /// A handle opened before the removal still takes writes and resizes, whether the blob was
+    /// removed by name or with its partition. A request for durability succeeds or reports the
+    /// blob missing, and its bytes are visible either way.
+    async fn test_write_after_remove<S>(storage: &S)
+    where
+        S: Storage,
+    {
+        for by_name in [true, false] {
+            let partition = format!("write_after_remove_{by_name}");
+            let (blob, _) = storage.open(&partition, b"name").await.unwrap();
+            blob.write_at(0, b"hello", WriteOptions::default())
+                .await
+                .unwrap();
+            blob.sync().await.unwrap();
+            storage
+                .remove(&partition, by_name.then_some(b"name".as_slice()))
+                .await
+                .unwrap();
+
+            // Write and resize as on a stored blob
+            blob.write_at(5, b" world", WriteOptions::default())
+                .await
+                .unwrap();
+            blob.resize(8).await.unwrap();
+            let read = blob.read_at(0, 8, ReadOptions::default()).await.unwrap();
+            assert_eq!(read.coalesce().as_ref(), b"hello wo");
+            let result = blob.read_at(0, 9, ReadOptions::default()).await;
+            assert!(matches!(result, Err(crate::Error::BlobInsufficientLength)));
+
+            // Ask for durability
+            let missing_or_ok = |result: Result<(), crate::Error>| {
+                assert!(
+                    matches!(result, Ok(()) | Err(crate::Error::BlobMissing(_, _))),
+                    "{result:?}"
+                );
+            };
+            missing_or_ok(blob.sync().await);
+            missing_or_ok(blob.start_sync().await.await);
+            missing_or_ok(blob.write_at(8, b"!", WriteOptions::SYNC).await);
+            let read = blob.read_at(0, 9, ReadOptions::default()).await.unwrap();
+            assert_eq!(read.coalesce().as_ref(), b"hello wo!");
+
+            // The name stays removed
+            drop(blob);
+            if by_name {
+                assert!(storage.scan(&partition).await.unwrap().is_empty());
+            } else {
+                assert!(matches!(
+                    storage.scan(&partition).await,
+                    Err(crate::Error::PartitionMissing(_))
+                ));
+            }
+        }
+    }
+
     async fn test_read_after_remove_shared_owners<S>(storage: &S)
     where
         S: Storage,
@@ -685,7 +759,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Test reading from an offset beyond the written data.
+    /// Test that every read of a non-empty range ending beyond the written data fails with
+    /// [crate::Error::BlobInsufficientLength], whether the range starts inside the blob or past
+    /// its end.
     async fn test_read_beyond_bound<S>(storage: &S)
     where
         S: Storage,
@@ -700,20 +776,66 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        // Attempt to read beyond the written data
-        let result = blob.read_at(6, 10, ReadOptions::default()).await;
-        assert!(
-            result.is_err(),
-            "Reading beyond written data should return an error"
-        );
+        for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
+            for offset in [0, 6] {
+                // Attempt to read beyond the written data
+                let result = blob.read_at(offset, 10, options).await;
+                assert!(
+                    matches!(result, Err(crate::Error::BlobInsufficientLength)),
+                    "read_at({offset}) {options:?}"
+                );
 
-        // Same check via read_at_buf
-        let buf = IoBufMut::with_capacity(10);
-        let result = blob.read_at_buf(6, 10, buf, ReadOptions::default()).await;
-        assert!(
-            result.is_err(),
-            "read_at_buf beyond written data should return an error"
-        );
+                // Same check via read_at_buf
+                let buf = IoBufMut::with_capacity(10);
+                let result = blob.read_at_buf(offset, 10, buf, options).await;
+                assert!(
+                    matches!(result, Err(crate::Error::BlobInsufficientLength)),
+                    "read_at_buf({offset}) {options:?}"
+                );
+
+                // Same check via the batched reads
+                let result = blob
+                    .read_many(&[(offset, 10)], options)
+                    .try_collect::<Vec<_>>()
+                    .await;
+                assert!(
+                    matches!(result, Err(crate::Error::BlobInsufficientLength)),
+                    "read_many({offset}) {options:?}"
+                );
+                let result = blob.start_read_many(&[(offset, 10)], options).await.await;
+                assert!(
+                    matches!(result, Err(crate::Error::BlobInsufficientLength)),
+                    "start_read_many({offset}) {options:?}"
+                );
+            }
+        }
+    }
+
+    /// Test that a read of more bytes than a buffer can hold is rejected.
+    async fn test_read_unrepresentable_length<S>(storage: &S)
+    where
+        S: Storage,
+    {
+        let (blob, _) = storage
+            .open("test_read_unrepresentable_length", b"test_blob")
+            .await
+            .unwrap();
+
+        for len in [isize::MAX as usize + 1, usize::MAX] {
+            let result = blob.read_at(0, len, ReadOptions::default()).await;
+            assert!(
+                matches!(result, Err(crate::Error::OffsetOverflow)),
+                "read_at({len})"
+            );
+            let result = blob
+                .read_many(&[(0, len)], ReadOptions::default())
+                .try_collect::<Vec<_>>()
+                .await;
+            assert!(
+                matches!(result, Err(crate::Error::OffsetOverflow)),
+                "read_many({len})"
+            );
+        }
     }
 
     /// Test writing data at a large offset.
@@ -738,6 +860,116 @@ pub(crate) mod tests {
             .unwrap()
             .coalesce();
         assert_eq!(read, b"offset data", "Data at large offset is incorrect");
+    }
+
+    /// Test that a write whose end is not an offset a blob can have is rejected.
+    async fn test_write_at_unrepresentable_extent<S>(storage: &S)
+    where
+        S: Storage,
+    {
+        let (blob, _) = storage
+            .open("test_write_at_unrepresentable_extent", b"test_blob")
+            .await
+            .unwrap();
+
+        for offset in [i64::MAX as u64, u64::MAX] {
+            let result = blob.write_at(offset, b"x", WriteOptions::default()).await;
+            assert!(
+                matches!(result, Err(crate::Error::OffsetOverflow)),
+                "write_at({offset})"
+            );
+        }
+    }
+
+    /// Test that an empty write changes nothing, even past the end of the blob.
+    async fn test_empty_write<S>(storage: &S)
+    where
+        S: Storage,
+    {
+        let (blob, _) = storage
+            .open("test_empty_write", b"test_blob")
+            .await
+            .unwrap();
+        blob.write_at(0, b"hello", WriteOptions::default())
+            .await
+            .unwrap();
+
+        // Write nothing past the end of the blob
+        for options in [WriteOptions::default(), WriteOptions::SYNC] {
+            blob.write_at(8, Vec::<u8>::new(), options).await.unwrap();
+        }
+
+        // The blob still ends where it did
+        let result = blob.read_at(0, 6, ReadOptions::default()).await;
+        assert!(matches!(result, Err(crate::Error::BlobInsufficientLength)));
+        blob.sync().await.unwrap();
+        drop(blob);
+        let (_, len) = storage
+            .open("test_empty_write", b"test_blob")
+            .await
+            .unwrap();
+        assert_eq!(len, 5);
+    }
+
+    /// Test that a write at an offset no blob can have is rejected even when it is empty, on a
+    /// live or removed blob, with or without [WriteOptions::SYNC].
+    async fn test_empty_write_at_unrepresentable_offset<S>(storage: &S)
+    where
+        S: Storage,
+    {
+        // New blobs take the default layout. Its header precedes the data in the file, and a file
+        // ends at most at i64::MAX.
+        let header = crate::DEFAULT_BLOB_LAYOUT.data_offset();
+        let last = i64::MAX as u64 - header;
+
+        // A live blob, one removed by name and one removed with its partition
+        for (case, removal) in [None, Some(Some(b"blob".as_slice())), Some(None)]
+            .into_iter()
+            .enumerate()
+        {
+            let partition = format!("test_empty_write_at_unrepresentable_offset_{case}");
+            let (blob, _) = storage.open(&partition, b"blob").await.unwrap();
+            blob.write_at(0, b"hello", WriteOptions::default())
+                .await
+                .unwrap();
+            if let Some(name) = removal {
+                storage.remove(&partition, name).await.unwrap();
+            }
+
+            for options in [WriteOptions::default(), WriteOptions::SYNC] {
+                // The largest offset takes an empty write. A removed blob may refuse durability.
+                let result = blob.write_at(last, Vec::<u8>::new(), options).await;
+                let missing = removal.is_some()
+                    && options.contains(WriteOptions::SYNC)
+                    && matches!(result, Err(crate::Error::BlobMissing(_, _)));
+                assert!(
+                    result.is_ok() || missing,
+                    "case {case} write_at({last}) {options:?}: {result:?}"
+                );
+
+                // Every later offset is rejected, on both sides of the u64 limit
+                for offset in [last + 1, u64::MAX - header, u64::MAX - header + 1, u64::MAX] {
+                    let result = blob.write_at(offset, Vec::<u8>::new(), options).await;
+                    assert!(
+                        matches!(result, Err(crate::Error::OffsetOverflow)),
+                        "case {case} write_at({offset}) {options:?}: {result:?}"
+                    );
+                }
+
+                // So is a write that would end past the largest offset
+                let result = blob.write_at(last, b"x", options).await;
+                assert!(
+                    matches!(result, Err(crate::Error::OffsetOverflow)),
+                    "case {case} write_at({last}, x) {options:?}: {result:?}"
+                );
+            }
+
+            // The blob still holds what it did
+            let read = blob.read_at(0, 5, ReadOptions::default()).await.unwrap();
+            assert_eq!(read.coalesce().as_ref(), b"hello");
+            let result = blob.read_at(0, 6, ReadOptions::default()).await;
+            assert!(matches!(result, Err(crate::Error::BlobInsufficientLength)));
+        }
     }
 
     /// Test writing and syncing data in one operation.
@@ -1038,7 +1270,7 @@ pub(crate) mod tests {
 
         let result = blob.read_at(0, 1, ReadOptions::default()).await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(crate::Error::BlobInsufficientLength)),
             "Reading from an empty blob should return an error"
         );
 
@@ -1046,7 +1278,7 @@ pub(crate) mod tests {
         let buf = IoBufMut::with_capacity(1);
         let result = blob.read_at_buf(0, 1, buf, ReadOptions::default()).await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(crate::Error::BlobInsufficientLength)),
             "read_at_buf from an empty blob should return an error"
         );
     }
@@ -1321,6 +1553,10 @@ pub(crate) mod tests {
             .read_at_buf(0, 0, buf, ReadOptions::default())
             .await
             .unwrap();
+        assert_eq!(output.len(), 0);
+
+        // A zero-length read past the end of the blob also succeeds
+        let output = blob.read_at(100, 0, ReadOptions::default()).await.unwrap();
         assert_eq!(output.len(), 0);
     }
 

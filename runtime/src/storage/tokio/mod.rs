@@ -303,8 +303,11 @@ impl crate::Storage for Storage {
             // surviving partition regains its cache entry after a successful sync.
             if let Some(name) = &name {
                 let blob_path = path.join(hex(name));
-                fs::remove_file(blob_path)
-                    .map_err(|_| Error::BlobMissing(partition.clone(), hex(name)))?;
+                // Distinguish a missing blob from other filesystem failures.
+                fs::remove_file(blob_path).map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => Error::BlobMissing(partition.clone(), hex(name)),
+                    _ => Error::Io(error.into()),
+                })?;
 
                 pending.forget(&partition, Some(name));
 
@@ -449,6 +452,34 @@ mod tests {
             matches!(result, Err(Error::PartitionMissing(_))),
             "{result:?}"
         );
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&storage_directory);
+    }
+
+    #[tokio::test]
+    async fn test_remove_reports_missing_targets() {
+        let storage_directory =
+            env::temp_dir().join(format!("storage_tokio_remove_missing_{}", random_suffix()));
+        let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
+
+        // A missing partition is reported for a partition removal only.
+        let result = storage.remove("missing", None).await;
+        assert!(
+            matches!(result, Err(Error::PartitionMissing(_))),
+            "{result:?}"
+        );
+        let result = storage.remove("missing", Some(b"blob")).await;
+        assert!(
+            matches!(result, Err(Error::BlobMissing(_, _))),
+            "{result:?}"
+        );
+
+        // A removal that fails for another reason is not reported as a missing blob.
+        let partition_path = storage_directory.join("partition");
+        std::fs::create_dir_all(partition_path.join(hex(b"directory"))).unwrap();
+        let result = storage.remove("partition", Some(b"directory")).await;
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
 
         drop(storage);
         let _ = std::fs::remove_dir_all(&storage_directory);
