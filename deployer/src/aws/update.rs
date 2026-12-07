@@ -5,7 +5,7 @@ use crate::aws::{
     MONITORING_REGION, deployer_directory,
     ec2::{self, *},
     instance_profile,
-    s3::{self, *},
+    s3::*,
     utils::*,
 };
 use aws_sdk_ec2::types::Filter;
@@ -57,10 +57,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
 
     // Upload updated binaries and configs to S3 and get their download URLs
     // Uses digest-based deduplication to avoid re-uploading identical files
-    let bucket = Bucket::new(
-        s3::create_client(Region::new(MONITORING_REGION)).await,
-        get_bucket_name(),
-    );
+    let bucket = Bucket::new(get_bucket_name()).await;
     let downloads = Downloads::new(bucket, access);
     downloads.check().await?;
 

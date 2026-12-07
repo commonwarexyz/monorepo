@@ -6,7 +6,7 @@ use crate::aws::{
     deployer_directory,
     ec2::{self, *},
     images, instance_profile,
-    s3::{self, *},
+    s3::*,
     services::*,
     utils::*,
 };
@@ -307,12 +307,9 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Setup S3 bucket and cache tools
-    let bucket = Bucket::new(
-        s3::create_client(Region::new(MONITORING_REGION)).await,
-        get_bucket_name(),
-    );
+    let bucket = Bucket::new(get_bucket_name()).await;
     info!(%bucket, "setting up S3 bucket");
-    bucket.ensure(MONITORING_REGION).await?;
+    bucket.ensure().await?;
     let downloads = Downloads::new(bucket, access);
     downloads.check().await?;
 

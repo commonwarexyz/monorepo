@@ -1,7 +1,7 @@
 //! AWS S3 SDK function wrappers for caching deployer artifacts
 
 use crate::aws::{
-    Error, InstanceConfig, deployer_directory,
+    Error, InstanceConfig, MONITORING_REGION, deployer_directory,
     utils::{MAX_SDK_ATTEMPTS, SDK_INITIAL_BACKOFF, SDK_MAX_BACKOFF},
 };
 use aws_config::BehaviorVersion;
@@ -295,13 +295,19 @@ impl fmt::Display for Bucket {
 }
 
 impl Bucket {
-    /// Returns the bucket `name`, reached through `client`.
-    pub const fn new(client: S3Client, name: String) -> Self {
-        Self { client, name }
+    /// Returns the bucket `name`, reached through a client for the monitoring region, where the
+    /// bucket is created.
+    pub async fn new(name: String) -> Self {
+        Self {
+            client: create_client(Region::new(MONITORING_REGION)).await,
+            name,
+        }
     }
 
-    /// Ensures the S3 bucket exists, creating it if necessary
-    pub async fn ensure(&self, region: &str) -> Result<(), Error> {
+    /// Ensures the S3 bucket exists, creating it in the client's region if necessary
+    pub async fn ensure(&self) -> Result<(), Error> {
+        let region = client_region(&self.client);
+
         // Check if bucket exists by trying to get its location
         match self.client.head_bucket().bucket(&self.name).send().await {
             Ok(_) => {
@@ -1072,8 +1078,15 @@ mod tests {
             ))
     }
 
-    fn bucket() -> Bucket {
-        Bucket::new(S3Client::from_conf(config().build()), BUCKET.to_string())
+    fn client() -> S3Client {
+        S3Client::from_conf(config().build())
+    }
+
+    fn bucket(client: S3Client) -> Bucket {
+        Bucket {
+            client,
+            name: BUCKET.to_string(),
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -1114,7 +1127,7 @@ mod tests {
                 .sleep_impl(InstantSleep)
                 .build(),
         );
-        Bucket::new(client, BUCKET.to_string())
+        bucket(client)
     }
 
     async fn check(
@@ -1158,7 +1171,7 @@ mod tests {
                 .retry_config(RetryConfig::disabled())
                 .build(),
         );
-        let result = Bucket::new(client, BUCKET.to_string())
+        let result = bucket(client)
             .upload(KEY, || async {
                 Ok(ByteStream::from_static(b"object bytes"))
             })
@@ -1388,10 +1401,7 @@ mod tests {
     async fn ensure_distinguishes_forbidden_from_cross_region_redirect() {
         // 403 Forbidden must fail even when S3 includes x-amz-bucket-region.
         for region in [Some("us-east-1"), Some("eu-west-1"), None] {
-            let error = bucket_with_region(403, region)
-                .ensure("us-east-1")
-                .await
-                .unwrap_err();
+            let error = bucket_with_region(403, region).ensure().await.unwrap_err();
             assert!(
                 matches!(
                     &error,
@@ -1406,7 +1416,7 @@ mod tests {
 
         // A 301 redirect naming another region succeeds for cross-region access.
         bucket_with_region(301, Some("eu-west-1"))
-            .ensure("us-east-1")
+            .ensure()
             .await
             .unwrap();
     }
@@ -1432,10 +1442,7 @@ mod tests {
                 .sleep_impl(InstantSleep)
                 .build(),
         );
-        Bucket::new(client, BUCKET.to_string())
-            .ensure("us-east-1")
-            .await
-            .unwrap();
+        bucket(client).ensure().await.unwrap();
         assert_eq!(connector.requests.load(Ordering::Relaxed), 4);
 
         // If the waiter fails (e.g. 403), ensure returns Error::AwsS3.
@@ -1454,10 +1461,7 @@ mod tests {
                 .sleep_impl(InstantSleep)
                 .build(),
         );
-        let error = Bucket::new(client, BUCKET.to_string())
-            .ensure("us-east-1")
-            .await
-            .unwrap_err();
+        let error = bucket(client).ensure().await.unwrap_err();
         assert!(
             matches!(
                 &error,
@@ -1486,7 +1490,7 @@ mod tests {
 
     #[tokio::test]
     async fn instance_profile_urls_are_not_presigned() {
-        let url = Downloads::new(bucket(), ObjectAccess::InstanceProfile)
+        let url = Downloads::new(bucket(client()), ObjectAccess::InstanceProfile)
             .url(KEY)
             .await
             .unwrap();
@@ -1495,7 +1499,7 @@ mod tests {
             format!("https://{BUCKET}.s3.us-east-1.amazonaws.com/{KEY}")
         );
 
-        let url = Downloads::new(bucket(), ObjectAccess::Presigned)
+        let url = Downloads::new(bucket(client()), ObjectAccess::Presigned)
             .url(KEY)
             .await
             .unwrap();

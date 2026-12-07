@@ -4,10 +4,7 @@ use crate::aws::{
     Config, DESTROYED_FILE_NAME, Error, LOGS_PORT, METADATA_FILE_NAME, MONITORING_REGION, Metadata,
     PROFILES_PORT, TRACES_PORT, deployer_directory,
     ec2::{self, *},
-    s3::{
-        self, Bucket, DEPLOYMENTS_PREFIX, Region, get_bucket_name_if_exists,
-        is_no_such_bucket_error,
-    },
+    s3::{Bucket, DEPLOYMENTS_PREFIX, Region, get_bucket_name_if_exists, is_no_such_bucket_error},
 };
 use commonware_utils::futures::try_join_all;
 use std::{
@@ -64,10 +61,7 @@ pub async fn destroy(config: Option<&PathBuf>, tag: Option<&str>) -> Result<(), 
     // minting a fresh one here would target a non-existent bucket and leave the real deployment
     // data behind, so skip S3 cleanup (and warn) when the config is missing.
     if let Some(name) = get_bucket_name_if_exists() {
-        let bucket = Bucket::new(
-            s3::create_client(Region::new(MONITORING_REGION)).await,
-            name,
-        );
+        let bucket = Bucket::new(name).await;
         info!(%bucket, "cleaning up S3 deployment data");
         let deployment_prefix = format!("{}/{}/", DEPLOYMENTS_PREFIX, &tag);
         match bucket.delete_prefix(&deployment_prefix).await {

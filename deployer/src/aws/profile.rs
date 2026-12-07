@@ -1,10 +1,10 @@
 //! `profile` subcommand for `ec2`
 
 use crate::aws::{
-    CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, MONITORING_REGION, deployer_directory,
+    CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, deployer_directory,
     ec2::{self, *},
     instance_profile,
-    s3::{self, *},
+    s3::*,
     services::*,
     utils::{download_file, scp_download, ssh_execute},
 };
@@ -105,11 +105,8 @@ pub async fn profile(
     info!(architecture = %arch, "detected architecture");
 
     // Cache samply binary in S3 if needed and get its download URL
-    let bucket = Bucket::new(
-        s3::create_client(Region::new(MONITORING_REGION)).await,
-        get_bucket_name(),
-    );
-    bucket.ensure(MONITORING_REGION).await?;
+    let bucket = Bucket::new(get_bucket_name()).await;
+    bucket.ensure().await?;
     let downloads = Downloads::new(bucket, access);
     downloads.check().await?;
 
