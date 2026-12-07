@@ -3,6 +3,7 @@ use commonware_actor::Feedback;
 use commonware_utils::{
     Acknowledgement,
     acknowledgement::Exact,
+    channel::mpsc,
     sync::{Mutex, Notify},
 };
 use std::{
@@ -99,5 +100,23 @@ impl<B: Block> Reporter for Application<B> {
             }
         }
         Feedback::Ok
+    }
+}
+
+/// A reporter that forwards every update to a channel, in the order marshal reports them.
+#[derive(Clone)]
+pub struct ApplicationReporter<B: Block> {
+    pub updates: mpsc::UnboundedSender<Update<B>>,
+}
+
+impl<B: Block> Reporter for ApplicationReporter<B> {
+    type Activity = Update<B>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if self.updates.send(activity).is_ok() {
+            Feedback::Ok
+        } else {
+            Feedback::Closed
+        }
     }
 }
