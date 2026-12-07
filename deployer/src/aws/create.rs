@@ -180,7 +180,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     // Validate the configuration before allocating any AWS resources.
     validate_names(&config)?;
     validate_storage_config(&config)?;
-    let access = ObjectAccess::from_env()?;
+    let access = Access::from_env()?;
     info!(?access, "read download access from environment");
 
     // Determine unique regions

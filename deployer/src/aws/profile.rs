@@ -61,7 +61,7 @@ pub async fn profile(
     let private_key = private_key_path.to_str().unwrap();
 
     // Download the way the instances were launched for, whatever the environment says now
-    let access = ObjectAccess::deployed(&tag_directory, tag)?;
+    let access = Access::deployed(&tag_directory, tag)?;
     info!(?access, "loaded download access from metadata");
 
     // Query AWS to find the instance IP
@@ -193,7 +193,7 @@ pub async fn profile(
 }
 
 /// Returns a script that installs samply if needed and records a profile of the binary
-fn profile_script(samply_url: &str, duration: u64, access: &ObjectAccess) -> String {
+fn profile_script(samply_url: &str, duration: u64, access: &Access) -> String {
     let setup = access.download_setup();
     let download = access.download_command();
     format!(
@@ -229,12 +229,12 @@ echo "Profile captured successfully"
 #[cfg(test)]
 mod tests {
     use super::profile_script;
-    use crate::aws::s3::{ObjectAccess, WGET};
+    use crate::aws::s3::{Access, WGET};
     use std::process::Command;
 
     #[test]
     fn profile_script_uses_the_configured_access() {
-        let presigned = profile_script("samply-url", 30, &ObjectAccess::Presigned);
+        let presigned = profile_script("samply-url", 30, &Access::Presigned);
         assert!(presigned.starts_with("set -e\n\n# Download and extract samply"));
         assert!(presigned.contains(&format!("    {WGET} -O /tmp/samply.tar.xz 'samply-url'\n")));
         assert!(!presigned.contains("s3_download"));
@@ -242,7 +242,7 @@ mod tests {
         let role = profile_script(
             "samply-url",
             30,
-            &ObjectAccess::InstanceProfile("instance-profile".to_string()),
+            &Access::InstanceProfile("instance-profile".to_string()),
         );
         assert!(role.starts_with("set -e\n"));
         assert!(role.contains("s3_download() {"));

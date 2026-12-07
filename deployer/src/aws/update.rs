@@ -43,7 +43,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
     }
 
     // Download the way the instances were launched for, whatever the environment says now
-    let access = ObjectAccess::deployed(&tag_directory, tag)?;
+    let access = Access::deployed(&tag_directory, tag)?;
     info!(?access, "loaded download access from metadata");
 
     // Create a map from instance name to InstanceConfig for lookup
@@ -148,7 +148,7 @@ async fn update_instance(
     ip: &str,
     binary_url: &str,
     config_url: &str,
-    access: &ObjectAccess,
+    access: &Access,
 ) -> Result<(), Error> {
     // Download the latest binary and config next to the running ones first, so a failed download
     // leaves the instance running its current version
@@ -178,7 +178,7 @@ async fn update_instance(
 
 /// Returns a command that downloads the binary and config to staging paths
 /// (`<file>.update`), verifies them, and makes the staged binary executable
-fn download_cmd(binary_url: &str, config_url: &str, access: &ObjectAccess) -> String {
+fn download_cmd(binary_url: &str, config_url: &str, access: &Access) -> String {
     let setup = access.download_setup();
     let download = access.download_command();
     format!(
@@ -214,14 +214,14 @@ done"#;
 #[cfg(test)]
 mod tests {
     use super::download_cmd;
-    use crate::aws::s3::{ObjectAccess, WGET, fake_downloads};
+    use crate::aws::s3::{Access, WGET, fake_downloads};
     use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
 
     #[test]
     fn download_cmd_fails_when_a_download_fails() {
         for access in &[
-            ObjectAccess::Presigned,
-            ObjectAccess::InstanceProfile("instance-profile".to_string()),
+            Access::Presigned,
+            Access::InstanceProfile("instance-profile".to_string()),
         ] {
             // A failed download can leave an empty or partial file behind.
             for (binary, config) in [("binary", "fail-empty"), ("fail-partial", "config")] {
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn download_cmd_uses_the_configured_access() {
-        let presigned = download_cmd("binary-url", "config-url", &ObjectAccess::Presigned);
+        let presigned = download_cmd("binary-url", "config-url", &Access::Presigned);
         assert!(presigned.contains(&format!(
             "\n{WGET} -O /home/ubuntu/binary.update 'binary-url' & pids=\"$pids $!\"\n{WGET} -O /home/ubuntu/config.conf.update 'config-url' & pids=\"$pids $!\"\n"
         )));
@@ -257,7 +257,7 @@ mod tests {
         let role = download_cmd(
             "binary-url",
             "config-url",
-            &ObjectAccess::InstanceProfile("instance-profile".to_string()),
+            &Access::InstanceProfile("instance-profile".to_string()),
         );
         assert!(role.contains("s3_download() {"));
         assert!(role.contains(
