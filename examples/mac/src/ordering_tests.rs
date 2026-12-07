@@ -1,0 +1,1275 @@
+//! End-to-end ordering tests on Simplex + marshal `Inline` + simulated p2p.
+
+use crate::{
+    CONSENSUS_NAMESPACE,
+    application::{Application, BuiltColumns, Config as AppConfig, NotarizationCache, TagChecker},
+    checker::{CheckEntry, Checker, Config as CheckerConfig, Mailbox as CheckerMailbox, Stopped},
+    column::{ColumnSender, Columns, NetworkSender, ReceiverActor as ColumnReceiver},
+    gate::Gated,
+    pool::{InsertResult, SharedPool},
+    report::{self, Report},
+    scheme::{Fixture, Reports, fixture},
+    tag::{Binding, Tag, Tags},
+    types::{
+        Account, Block, BlockCfg, Column, ConsensusScheme, Submission, Transaction, ValidatorKey,
+    },
+};
+use commonware_actor::Feedback;
+use commonware_broadcast::buffered;
+use commonware_consensus::{
+    Heightable as _, Reporter,
+    marshal::{
+        self, Update,
+        core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
+        resolver::p2p as marshal_resolver,
+        standard::{Inline, Standard},
+    },
+    simplex::{
+        self, Engine, SkipBudget,
+        config::{self, ForwardPolicy, SkipPolicy},
+        elector::RoundRobin,
+    },
+    types::{Epoch, FixedEpocher, Height, Round, ViewDelta},
+};
+use commonware_cryptography::{
+    Digested, Digestible as _, Sha256, certificate::ConstantProvider,
+    sha256::Digest as Sha256Digest,
+};
+use commonware_p2p::{
+    Sender as P2pSender,
+    simulated::{Config as NetConfig, Link, Network, Oracle},
+};
+use commonware_parallel::Sequential;
+use commonware_runtime::{
+    Clock as _, Handle, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+};
+use commonware_storage::{archive::prunable, translator::TwoCap};
+use commonware_utils::{
+    Acknowledgement as _, NZDuration, NZU16, NZU32, NZU64, NZUsize, Participant,
+    ordered::{BiMap, Set},
+    probability,
+    sync::Mutex,
+    test_rng,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
+    num::NonZeroU64,
+    sync::Arc,
+    time::Duration,
+};
+
+const N: u32 = 6;
+const TAG_BITS: u32 = 64;
+const MAX_TXS: usize = 16;
+const ENGINE_EPOCH: Epoch = Epoch::zero();
+
+// ML-DSA-65 public keys (1952 bytes) embedded in consensus contexts produce large unoptimized
+// async frames in debug builds. Run end-to-end deterministic tests on an 8 MiB stack.
+fn run_with_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn ordering test thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+#[derive(Clone)]
+enum TestChecker {
+    Honest(CheckerMailbox),
+    Fixed(bool),
+}
+
+impl TagChecker for TestChecker {
+    fn check_block(
+        &self,
+        proposer: Participant,
+        entries: Vec<CheckEntry>,
+    ) -> impl Future<Output = Result<Vec<bool>, Stopped>> + Send {
+        let this = self.clone();
+        async move {
+            match this {
+                Self::Honest(mb) => mb.check_block(proposer, entries).await,
+                Self::Fixed(verdict) => Ok(vec![verdict; entries.len()]),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FilterColumnSender<S: P2pSender<PublicKey = ValidatorKey>> {
+    inner: NetworkSender<S>,
+    withhold: Arc<HashSet<ValidatorKey>>,
+    drop_first_for: Arc<HashSet<ValidatorKey>>,
+    dropped_once: Arc<Mutex<HashSet<(ValidatorKey, Round)>>>,
+    forwarded: Arc<Mutex<Vec<(ValidatorKey, Round, Sha256Digest)>>>,
+}
+
+impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for FilterColumnSender<S> {
+    fn send_columns(&self, items: Vec<(ValidatorKey, Column)>) {
+        let mut allowed = Vec::new();
+        for (peer, col) in items {
+            if self.withhold.contains(&peer) {
+                continue;
+            }
+            if self.drop_first_for.contains(&peer) {
+                let key = (peer.clone(), col.round);
+                let mut dropped = self.dropped_once.lock();
+                if dropped.insert(key) {
+                    continue;
+                }
+                self.forwarded
+                    .lock()
+                    .push((peer.clone(), col.round, col.block));
+            }
+            allowed.push((peer, col));
+        }
+        self.inner.send_columns(allowed);
+    }
+}
+
+#[derive(Clone)]
+struct TestLedger {
+    me: ValidatorKey,
+    pool: SharedPool,
+    blocks: Arc<Mutex<BTreeMap<Height, Digested<Block>>>>,
+}
+
+impl TestLedger {
+    fn new(me: ValidatorKey, pool: SharedPool) -> Self {
+        Self {
+            me,
+            pool,
+            blocks: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    fn max_height(&self) -> u64 {
+        self.blocks.lock().keys().next_back().map_or(0, |h| h.get())
+    }
+
+    fn snapshot(&self) -> BTreeMap<Height, Digested<Block>> {
+        self.blocks.lock().clone()
+    }
+}
+
+impl Reporter for TestLedger {
+    type Activity = Update<Block>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        let Update::Block(block, ack) = activity else {
+            return Feedback::Ok;
+        };
+        let height = block.height();
+        let mut prune_digests = Vec::new();
+        if let (Some(prev_h), Some(r)) = (height.previous(), block.inner().notarization.as_ref())
+            && let Some(parent) = self.blocks.lock().get(&prev_h).cloned()
+        {
+            let statuses = report::status(
+                r.certificate.reports(),
+                N,
+                parent.inner().transactions.len(),
+            );
+            for (tx, ok) in parent.inner().transactions.iter().zip(statuses) {
+                if ok {
+                    prune_digests.push(tx.digest());
+                }
+            }
+        }
+        if block.inner().context.leader == self.me {
+            prune_digests.extend(block.inner().transactions.iter().map(|t| t.digest()));
+        }
+        self.pool.on_executed(height, prune_digests);
+        self.blocks.lock().insert(height, block);
+        ack.acknowledge();
+        Feedback::Ok
+    }
+}
+struct NodeHandle {
+    checker: CheckerMailbox,
+    marshal: MarshalMailbox<ConsensusScheme, Standard<Block>>,
+    pool: SharedPool,
+    ledger: TestLedger,
+    columns: Columns,
+    forwarded: Arc<Mutex<Vec<(ValidatorKey, Round, Sha256Digest)>>>,
+    handles: Vec<Handle<()>>,
+}
+
+impl NodeHandle {
+    fn stop(self) {
+        for h in self.handles {
+            h.abort();
+        }
+    }
+}
+
+fn archive_cfg<C>(
+    prefix: &str,
+    name: &str,
+    page_cache: CacheRef,
+    codec_config: C,
+) -> prunable::Config<TwoCap, C> {
+    prunable::Config {
+        translator: TwoCap,
+        metadata_partition: format!("{prefix}-{name}-meta"),
+        key_partition: format!("{prefix}-{name}-key"),
+        key_page_cache: page_cache,
+        value_partition: format!("{prefix}-{name}-val"),
+        compression: None,
+        codec_config,
+        items_per_section: NZU64!(16),
+        key_write_buffer: NZUsize!(4096),
+        value_write_buffer: NZUsize!(4096),
+        replay_buffer: NZUsize!(4096),
+    }
+}
+
+#[commonware_macros::boxed]
+#[allow(clippy::too_many_arguments)]
+async fn start_validator(
+    context: &deterministic::Context,
+    oracle: &Oracle<ValidatorKey, deterministic::Context>,
+    fix: &Fixture,
+    idx: usize,
+    prefix: &str,
+    tag: &str,
+    key_epoch_len: NonZeroU64,
+    fixed_report: Option<bool>,
+    initial_withhold: HashSet<ValidatorKey>,
+    drop_first_for: HashSet<ValidatorKey>,
+) -> NodeHandle {
+    let me = fix.participants[idx].clone();
+    let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+    let block_cfg = BlockCfg {
+        participants: N as usize,
+        max_transactions: MAX_TXS,
+    };
+    let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(16));
+    let vctx = context
+        .child("validator")
+        .with_attribute("idx", idx)
+        .with_attribute("run", tag);
+    let partition_prefix = format!("{prefix}-v{idx}");
+
+    let (checker_actor, checker_mb) = Checker::init(
+        vctx.child("checker"),
+        CheckerConfig {
+            partition_prefix: format!("{partition_prefix}-chk"),
+            binding: Binding::Proposer,
+            tag_bits: TAG_BITS,
+            page_cache: page_cache.clone(),
+            write_buffer: NZUsize!(4096),
+            replay_buffer: NZUsize!(4096),
+            mailbox_size: NZUsize!(64),
+        },
+    )
+    .await;
+    let checker_h = checker_actor.start();
+    let tag_checker = fixed_report.map_or_else(
+        || TestChecker::Honest(checker_mb.clone()),
+        TestChecker::Fixed,
+    );
+
+    let quota = Quota::per_second(NZU32!(1024));
+    let control = oracle.control(me.clone());
+    let pending = control.register(0, quota).await.unwrap();
+    let recovered = control.register(1, quota).await.unwrap();
+    let resolver_net = control.register(2, quota).await.unwrap();
+    let backfill = control.register(3, quota).await.unwrap();
+    let broadcast_net = control.register(4, quota).await.unwrap();
+    let (col_tx, col_rx) = control.register(5, quota).await.unwrap();
+
+    let (col_actor, columns) = ColumnReceiver::new(
+        vctx.child("columns"),
+        col_rx,
+        control.clone(),
+        participants.clone(),
+        TAG_BITS,
+        MAX_TXS,
+    );
+    let col_h = col_actor.start();
+    let forwarded = Arc::new(Mutex::new(Vec::new()));
+    let col_sender = FilterColumnSender {
+        inner: NetworkSender::new(col_tx),
+        withhold: Arc::new(initial_withhold),
+        drop_first_for: Arc::new(drop_first_for),
+        dropped_once: Arc::new(Mutex::new(HashSet::new())),
+        forwarded: Arc::clone(&forwarded),
+    };
+
+    let resolver = marshal_resolver::init(
+        vctx.child("marshal_resolver"),
+        marshal_resolver::Config {
+            public_key: me.clone(),
+            peer_provider: oracle.manager(),
+            blocker: control.clone(),
+            mailbox_size: NZUsize!(128),
+            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+            fetch_retry_delay: Duration::from_millis(100),
+            priority_requests: false,
+            priority_responses: false,
+        },
+        backfill,
+    );
+    let (broadcast_engine, buffer) = buffered::Engine::new(
+        vctx.child("broadcast"),
+        buffered::Config {
+            public_key: me.clone(),
+            mailbox_size: NZUsize!(128),
+            deque_size: 16,
+            priority: false,
+            codec_config: block_cfg,
+            peer_provider: oracle.manager(),
+            blocker: control.clone(),
+            strategy: Sequential,
+        },
+    );
+    let broadcast_h = broadcast_engine.start(broadcast_net);
+
+    // Fresh Reports per start so restarted validators never inherit pre-restart in-memory reports.
+    let participant_map: BiMap<ValidatorKey, ValidatorKey> = fix
+        .participants
+        .iter()
+        .map(|pk| (pk.clone(), pk.clone()))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let scheme = ConsensusScheme::signer(
+        CONSENSUS_NAMESPACE,
+        participant_map,
+        fix.private_keys[idx].clone(),
+        Reports::default(),
+    )
+    .unwrap();
+    let provider = ConstantProvider::new(scheme.clone());
+    let finalizations = prunable::Archive::init(
+        vctx.child("finalizations"),
+        archive_cfg(&partition_prefix, "fin", page_cache.clone(), N as usize),
+    )
+    .await
+    .unwrap();
+    let finalized_blocks = prunable::Archive::init(
+        vctx.child("blocks"),
+        archive_cfg(&partition_prefix, "blk", page_cache.clone(), block_cfg),
+    )
+    .await
+    .unwrap();
+    let consensus_epocher = FixedEpocher::new(NZU64!(u64::MAX));
+    let genesis = Digested::compute(Block::genesis(), &Sequential).await;
+    let (marshal_actor, marshal, _) = MarshalActor::init(
+        vctx.child("marshal"),
+        finalizations,
+        finalized_blocks,
+        marshal::Config {
+            provider,
+            epocher: consensus_epocher.clone(),
+            start: marshal::Start::Genesis(genesis.clone()),
+            partition_prefix: format!("{partition_prefix}-marshal"),
+            mailbox_size: NZUsize!(128),
+            view_retention: ViewDelta::new(10),
+            prunable_items_per_section: NZU64!(16),
+            page_cache: page_cache.clone(),
+            replay_buffer: NZUsize!(4096),
+            key_write_buffer: NZUsize!(4096),
+            value_write_buffer: NZUsize!(4096),
+            block_codec_config: block_cfg,
+            max_repair: NZUsize!(10),
+            max_pending_acks: NZUsize!(8),
+            strategy: Sequential,
+        },
+    )
+    .await;
+    let pool = SharedPool::new(32, 128);
+    let ledger = TestLedger::new(me.clone(), pool.clone());
+    let marshal_h = marshal_actor.start(ledger.clone(), buffer, resolver);
+
+    let notarizations = NotarizationCache::new();
+    let built = BuiltColumns::new();
+    let app = Application::new(AppConfig {
+        me: me.clone(),
+        participants,
+        scheme: scheme.clone(),
+        engine_epoch: ENGINE_EPOCH,
+        key_epocher: FixedEpocher::new(key_epoch_len),
+        max_transactions: MAX_TXS,
+        tag_bits: TAG_BITS,
+        pool: pool.clone(),
+        checker: tag_checker,
+        columns: columns.clone(),
+        notarizations: notarizations.clone(),
+        built: built.clone(),
+    });
+    let inline = Inline::new(
+        vctx.child("inline"),
+        app,
+        marshal.clone(),
+        consensus_epocher,
+    );
+    let gated = Gated::new(inline, me, built, notarizations, col_sender);
+    let engine = Engine::new(
+        vctx.child("simplex"),
+        config::Config {
+            scheme,
+            elector: RoundRobin::<Sha256>::default(),
+            blocker: control,
+            automaton: gated.clone(),
+            relay: gated.clone(),
+            reporter: gated,
+            strategy: Sequential,
+            partition: format!("{partition_prefix}-simplex"),
+            mailbox_size: NZUsize!(128),
+            epoch: ENGINE_EPOCH,
+            floor: config::Floor::Genesis(genesis.digest()),
+            leader_timeout: Duration::from_secs(2),
+            certification_timeout: Duration::from_secs(3),
+            timeout_retry: Duration::from_secs(10),
+            fetch_timeout: NZDuration!(Duration::from_secs(1)),
+            fetch_retry_delay: Duration::from_millis(100),
+            view_retention: ViewDelta::new(5),
+            skip: SkipPolicy::Enabled {
+                timeout: Duration::from_secs(11),
+                budget: SkipBudget::Participants,
+            },
+            replay_buffer: NZUsize!(4096),
+            write_buffer: NZUsize!(4096),
+            page_cache,
+            forward: ForwardPolicy::SilentVoters,
+            track_historical_votes: false,
+        },
+    );
+    let engine_h = engine.start(pending, recovered, resolver_net);
+    NodeHandle {
+        checker: checker_mb,
+        marshal,
+        pool,
+        ledger,
+        columns,
+        forwarded,
+        handles: vec![engine_h, marshal_h, broadcast_h, col_h, checker_h],
+    }
+}
+async fn setup_network(
+    context: &deterministic::Context,
+    participants: &[ValidatorKey],
+    slow_peer: Option<usize>,
+) -> (Handle<()>, Oracle<ValidatorKey, deterministic::Context>) {
+    let block_cfg = BlockCfg {
+        participants: N as usize,
+        max_transactions: MAX_TXS,
+    };
+    let max_size = commonware_p2p::max_message_size([
+        simplex::max_payload_size::<ConsensusScheme, Sha256Digest>(N),
+        marshal::max_payload_size::<Standard<Block>, ConsensusScheme>(N, &block_cfg),
+        Column::max_encode_size(TAG_BITS, MAX_TXS),
+    ]);
+    let (network, oracle) = Network::new_with_peers(
+        context.child("network"),
+        NetConfig {
+            max_size,
+            max_peers_per_set: NZUsize!(participants.len()),
+            disconnect_on_block: true,
+            tracked_peer_sets: NZUsize!(1),
+        },
+        participants.to_vec(),
+    )
+    .await;
+    let net_h = network.start();
+    let fast = Link {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(1),
+        success_rate: probability!(1.0),
+    };
+    let slow = Link {
+        latency: Duration::from_millis(80),
+        jitter: Duration::from_millis(1),
+        success_rate: probability!(1.0),
+    };
+    for (i, a) in participants.iter().enumerate() {
+        for (j, b) in participants.iter().enumerate() {
+            if i != j {
+                let link = if slow_peer == Some(i) || slow_peer == Some(j) {
+                    slow.clone()
+                } else {
+                    fast.clone()
+                };
+                oracle.add_link(a.clone(), b.clone(), link).await.unwrap();
+            }
+        }
+    }
+    (net_h, oracle)
+}
+
+async fn wait_height(context: &deterministic::Context, nodes: &[&NodeHandle], target: u64) {
+    while nodes.iter().any(|n| n.ledger.max_height() < target) {
+        context.sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn assert_same_chain(nodes: &[&NodeHandle], up_to: u64) -> BTreeMap<Height, Digested<Block>> {
+    let mut base = BTreeMap::new();
+    for h in 1..=up_to {
+        let hh = Height::new(h);
+        let expected = nodes[0]
+            .marshal
+            .get_block(hh)
+            .await
+            .expect("base validator has finalized block");
+        for node in &nodes[1..] {
+            let got = node
+                .marshal
+                .get_block(hh)
+                .await
+                .expect("peer validator has finalized block");
+            assert_eq!(
+                got.digest(),
+                expected.digest(),
+                "chain diverged at height {h}"
+            );
+            assert_eq!(
+                got.inner(),
+                expected.inner(),
+                "block contents diverged at height {h}"
+            );
+        }
+        base.insert(hh, expected);
+    }
+    base
+}
+
+fn parent_status(next_block: &Block, parent_tx_count: usize) -> Vec<bool> {
+    let r = next_block
+        .notarization
+        .as_ref()
+        .expect("height >= 2 carries parent R");
+    let reports: Vec<&Report> = r.certificate.votes.iter().map(|v| &v.report).collect();
+    report::status(reports, N, parent_tx_count)
+}
+
+async fn make_submission(
+    nodes: &[NodeHandle],
+    tx: Transaction,
+    proposer: Participant,
+    good_mask: &[bool],
+) -> Submission {
+    let digest = tx.digest();
+    let mut tags = Tags::new(TAG_BITS);
+    for (i, node) in nodes.iter().enumerate() {
+        if good_mask[i] {
+            let key = node
+                .checker
+                .key(tx.epoch, tx.account)
+                .await
+                .unwrap()
+                .unwrap();
+            let tag = key.tag(Binding::Proposer, tx.epoch, proposer, &digest, TAG_BITS);
+            tags.push(&tag);
+        } else {
+            tags.push(&Tag::zero());
+        }
+    }
+    Submission {
+        transaction: tx,
+        tags,
+    }
+}
+
+#[test]
+fn honest_run_forged_resubmission_and_partial_tags() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+        let alice = Account::from_bytes([1u8; 32]);
+        let bob = Account::from_bytes([2u8; 32]);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            let mut nodes = Vec::new();
+            for i in 0..N as usize {
+                nodes.push(
+                    start_validator(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "honest",
+                        "init",
+                        NZU64!(100),
+                        None,
+                        HashSet::new(),
+                        HashSet::new(),
+                    )
+                    .await,
+                );
+            }
+
+            // Submit 3 honest transactions to different proposers (0, 1, 2).
+            let all_good = [true; N as usize];
+            let mut honest_digests = HashSet::new();
+            for p in 0..3u32 {
+                let tx = Transaction {
+                    account: alice,
+                    epoch: Epoch::zero(),
+                    nonce: u64::from(p),
+                    to: bob,
+                    amount: 10 + u64::from(p),
+                };
+                honest_digests.insert(tx.digest());
+                let sub = make_submission(&nodes, tx, Participant::new(p), &all_good).await;
+                assert_eq!(nodes[p as usize].pool.insert(sub), InsertResult::Inserted);
+            }
+
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, 7).await;
+            let chain = assert_same_chain(&refs, 7).await;
+
+            // Height 1 carries no R. Every later block carries R for its parent, every honest tx ordered once.
+            assert!(
+                chain
+                    .get(&Height::new(1))
+                    .unwrap()
+                    .inner()
+                    .notarization
+                    .is_none()
+            );
+            let mut seen_honest = HashMap::<Sha256Digest, usize>::new();
+            for h in 1..=6u64 {
+                let b = chain.get(&Height::new(h)).unwrap().inner();
+                let next = chain.get(&Height::new(h + 1)).unwrap().inner();
+                let r = next.notarization.as_ref().unwrap();
+                assert_eq!(
+                    r.proposal.payload,
+                    chain.get(&Height::new(h)).unwrap().digest()
+                );
+                for v in &r.certificate.votes {
+                    assert_eq!(
+                        v.report.verdicts(b.transactions.len()),
+                        Some(vec![true; b.transactions.len()])
+                    );
+                }
+                let st = parent_status(next, b.transactions.len());
+                for (tx, ok) in b.transactions.iter().zip(st) {
+                    assert!(ok);
+                    *seen_honest.entry(tx.digest()).or_default() += 1;
+                }
+            }
+            for d in &honest_digests {
+                assert_eq!(seen_honest.get(d).copied(), Some(1));
+            }
+
+            // Forged tx at proposer 0: ordered with status no, then re-submitted to proposer 0 with right tags -> still no.
+            let forged_tx = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 99,
+                to: bob,
+                amount: 77,
+            };
+            let bad_sub =
+                make_submission(&nodes, forged_tx, Participant::new(0), &[false; N as usize]).await;
+            assert_eq!(nodes[0].pool.insert(bad_sub), InsertResult::Inserted);
+            let h_before = nodes[0].ledger.max_height();
+            let mut forged_h = None;
+            while forged_h.is_none() {
+                context.sleep(Duration::from_millis(20)).await;
+                let snap = nodes[0].ledger.snapshot();
+                for (h, b) in snap {
+                    if h.get() > h_before
+                        && b.inner()
+                            .transactions
+                            .iter()
+                            .any(|t| t.digest() == forged_tx.digest())
+                    {
+                        forged_h = Some(h.get());
+                    }
+                }
+            }
+            let fh = forged_h.unwrap();
+            wait_height(&context, &refs, fh + 1).await;
+            let chain = assert_same_chain(&refs, fh + 1).await;
+            let fb = chain.get(&Height::new(fh)).unwrap().inner();
+            let fnext = chain.get(&Height::new(fh + 1)).unwrap().inner();
+            let fidx = fb
+                .transactions
+                .iter()
+                .position(|t| t.digest() == forged_tx.digest())
+                .unwrap();
+            assert!(!parent_status(fnext, fb.transactions.len())[fidx]);
+
+            // Re-submit same tx to proposer 0 with valid tags: honest Checkers still refuse it.
+            let good_retry =
+                make_submission(&nodes, forged_tx, Participant::new(0), &all_good).await;
+            assert_eq!(nodes[0].pool.insert(good_retry), InsertResult::Inserted);
+            let mut retry_h = None;
+            while retry_h.is_none() {
+                context.sleep(Duration::from_millis(20)).await;
+                for (h, b) in nodes[0].ledger.snapshot() {
+                    if h.get() > fh
+                        && b.inner()
+                            .transactions
+                            .iter()
+                            .any(|t| t.digest() == forged_tx.digest())
+                    {
+                        retry_h = Some(h.get());
+                    }
+                }
+            }
+            let rh = retry_h.unwrap();
+            wait_height(&context, &refs, rh + 1).await;
+            let chain = assert_same_chain(&refs, rh + 1).await;
+            let rb = chain.get(&Height::new(rh)).unwrap().inner();
+            let rnext = chain.get(&Height::new(rh + 1)).unwrap().inner();
+            let ridx = rb
+                .transactions
+                .iter()
+                .position(|t| t.digest() == forged_tx.digest())
+                .unwrap();
+            assert!(!parent_status(rnext, rb.transactions.len())[ridx]);
+
+            // Partially right tags (right for 3 of 6 validators): finalizes and all validators agree on status.
+            let partial_tx = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 50,
+                to: bob,
+                amount: 1,
+            };
+            let partial_sub = make_submission(
+                &nodes,
+                partial_tx,
+                Participant::new(1),
+                &[true, true, true, false, false, false],
+            )
+            .await;
+            assert_eq!(nodes[1].pool.insert(partial_sub), InsertResult::Inserted);
+            let mut partial_h = None;
+            while partial_h.is_none() {
+                context.sleep(Duration::from_millis(20)).await;
+                for (h, b) in nodes[0].ledger.snapshot() {
+                    if h.get() > rh
+                        && b.inner()
+                            .transactions
+                            .iter()
+                            .any(|t| t.digest() == partial_tx.digest())
+                    {
+                        partial_h = Some(h.get());
+                    }
+                }
+            }
+            let ph = partial_h.unwrap();
+            wait_height(&context, &refs, ph + 1).await;
+            let chain = assert_same_chain(&refs, ph + 1).await;
+            let pb = chain.get(&Height::new(ph)).unwrap().inner();
+            let pnext = chain.get(&Height::new(ph + 1)).unwrap().inner();
+            let pidx = pb
+                .transactions
+                .iter()
+                .position(|t| t.digest() == partial_tx.digest())
+                .unwrap();
+            let expected_status = parent_status(pnext, pb.transactions.len())[pidx];
+            for node in &nodes {
+                let snap = node.ledger.snapshot();
+                assert_eq!(
+                    parent_status(
+                        snap.get(&Height::new(ph + 1)).unwrap().inner(),
+                        pb.transactions.len()
+                    )[pidx],
+                    expected_status
+                );
+            }
+        });
+    });
+}
+
+#[test]
+fn lying_validator_all_yes_and_all_no_reports() {
+    run_with_stack(|| {
+        let alice = Account::from_bytes([3u8; 32]);
+        let bob = Account::from_bytes([4u8; 32]);
+        for lie in [true, false] {
+            let mut rng = test_rng();
+            let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+            let prefix = if lie { "lie_yes" } else { "lie_no" };
+            deterministic::Runner::timed(Duration::from_secs(120)).start(
+                move |context| async move {
+                    let (_nh, oracle) = setup_network(&context, &fix.participants, Some(4)).await;
+                    let mut nodes = Vec::new();
+                    for i in 0..N as usize {
+                        let fixed_report = (i == 5).then_some(lie);
+                        nodes.push(
+                            start_validator(
+                                &context,
+                                &oracle,
+                                &fix,
+                                i,
+                                prefix,
+                                "init",
+                                NZU64!(100),
+                                fixed_report,
+                                HashSet::new(),
+                                HashSet::new(),
+                            )
+                            .await,
+                        );
+                    }
+
+                    let good_tx = Transaction {
+                        account: alice,
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: bob,
+                        amount: 10,
+                    };
+                    let bad_tx = Transaction {
+                        account: alice,
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: bob,
+                        amount: 20,
+                    };
+                    let good_sub =
+                        make_submission(&nodes, good_tx, Participant::new(0), &[true; N as usize])
+                            .await;
+                    let bad_sub =
+                        make_submission(&nodes, bad_tx, Participant::new(0), &[false; N as usize])
+                            .await;
+                    assert_eq!(nodes[0].pool.insert(good_sub), InsertResult::Inserted);
+                    assert_eq!(nodes[0].pool.insert(bad_sub), InsertResult::Inserted);
+
+                    let honest: Vec<&NodeHandle> = nodes[..5].iter().collect();
+                    let mut ordered_h = None;
+                    while ordered_h.is_none() {
+                        context.sleep(Duration::from_millis(20)).await;
+                        for (h, b) in nodes[0].ledger.snapshot() {
+                            if b.inner()
+                                .transactions
+                                .iter()
+                                .any(|t| t.digest() == good_tx.digest())
+                            {
+                                ordered_h = Some(h.get());
+                            }
+                        }
+                    }
+                    let oh = ordered_h.unwrap();
+                    wait_height(&context, &honest, oh + 1).await;
+                    let chain = assert_same_chain(&honest, oh + 1).await;
+                    let ob = chain.get(&Height::new(oh)).unwrap().inner();
+                    let onext = chain.get(&Height::new(oh + 1)).unwrap().inner();
+                    let st = parent_status(onext, ob.transactions.len());
+                    let gidx = ob
+                        .transactions
+                        .iter()
+                        .position(|t| t.digest() == good_tx.digest())
+                        .unwrap();
+                    let bidx = ob
+                        .transactions
+                        .iter()
+                        .position(|t| t.digest() == bad_tx.digest())
+                        .unwrap();
+                    // Confirm the lying validator (v5) actually entered R with its lying report.
+                    let r = onext.notarization.as_ref().unwrap();
+                    let v5_pos = r
+                        .certificate
+                        .signers
+                        .iter()
+                        .position(|p| p == Participant::new(5))
+                        .expect("lying validator v5 must appear in R");
+                    assert_eq!(
+                        r.certificate.votes[v5_pos]
+                            .report
+                            .verdicts(ob.transactions.len()),
+                        Some(vec![lie; ob.transactions.len()]),
+                    );
+                    assert!(
+                        st[gidx],
+                        "honest tx must stay yes under lying validator ({lie})"
+                    );
+                    assert!(
+                        !st[bidx],
+                        "forged tx must stay no under lying validator ({lie})"
+                    );
+                },
+            );
+        }
+    });
+}
+
+#[test]
+fn withholding_columns_from_f_and_f_plus_one_validators() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            let mut nodes = Vec::new();
+            for i in 0..N as usize {
+                // Validator 0 drops only the initial Propose column to v5 so ForwardPolicy::SilentVoters
+                // delivers it via Plan::Forward. Validator 1 withholds from f = 1 peer (v5).
+                // Validator 2 withholds from f + 1 = 2 peers (v4, v5).
+                let mut withhold = HashSet::new();
+                let mut drop_first = HashSet::new();
+                if i == 0 {
+                    drop_first.insert(fix.participants[5].clone());
+                } else if i == 1 {
+                    withhold.insert(fix.participants[5].clone());
+                } else if i == 2 {
+                    withhold.insert(fix.participants[4].clone());
+                    withhold.insert(fix.participants[5].clone());
+                }
+                nodes.push(
+                    start_validator(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "withhold",
+                        "init",
+                        NZU64!(100),
+                        None,
+                        withhold,
+                        drop_first,
+                    )
+                    .await,
+                );
+            }
+
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, 7).await;
+            let chain = assert_same_chain(&refs, 7).await;
+
+            // Validator 1's blocks (withholding from f = 1) still finalize.
+            let v1_blocks = chain
+                .values()
+                .filter(|b| b.inner().context.leader == fix.participants[1])
+                .count();
+            assert!(
+                v1_blocks >= 1,
+                "leader withholding from f validators must still finalize"
+            );
+
+            // Validator 2's views (withholding from f + 1 = 2) are nullified and never finalize.
+            let v2_blocks = chain
+                .values()
+                .filter(|b| b.inner().context.leader == fix.participants[2])
+                .count();
+            assert_eq!(
+                v2_blocks, 0,
+                "leader withholding from f + 1 validators must be nullified"
+            );
+
+            // Validator 0 dropped Propose columns to v5, and Plan::Forward delivered at least one to v5.
+            let fwd_events = nodes[0].forwarded.lock().clone();
+            assert!(
+                !fwd_events.is_empty(),
+                "Plan::Forward must retransmit dropped column to v5"
+            );
+            let (peer, fwd_round, fwd_digest) = fwd_events.last().cloned().unwrap();
+            assert_eq!(peer, fix.participants[5]);
+            let rx = nodes[5]
+                .columns
+                .subscribe(fix.participants[0].clone(), fwd_round, fwd_digest);
+            assert!(
+                rx.await.is_ok(),
+                "v5 must receive column delivered through Plan::Forward"
+            );
+        });
+    });
+}
+
+#[test]
+fn byzantine_leader_steals_pending_txs_and_epoch_window() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+        let alice = Account::from_bytes([5u8; 32]);
+        let bob = Account::from_bytes([6u8; 32]);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            let mut nodes = Vec::new();
+            // Key epoch length = 8: heights 0..8 are epoch 0, 8..16 epoch 1, 16..24 epoch 2.
+            // Length 8 exceeds N = 6 so every leader gets a turn inside key epoch 2.
+            for i in 0..N as usize {
+                nodes.push(
+                    start_validator(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "steal_ep",
+                        "init",
+                        NZU64!(8),
+                        None,
+                        HashSet::new(),
+                        HashSet::new(),
+                    )
+                    .await,
+                );
+            }
+
+            // RoundRobin::default() uses identity permutation (leader(view) = participants[view % 6]).
+            // Wait for height 1 so all 6 validators are active, then pick byz = (cur_view + 2) % 6
+            // and honest = (cur_view + 4) % 6 so byz reliably proposes before honest.
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, 1).await;
+            let cur_h = nodes[0].ledger.max_height();
+            let cur_view = nodes[0]
+                .marshal
+                .get_block(Height::new(cur_h))
+                .await
+                .unwrap()
+                .inner()
+                .context
+                .round
+                .view()
+                .get();
+            let byz_idx = ((cur_view + 2) % u64::from(N)) as usize;
+            let honest_idx = ((cur_view + 4) % u64::from(N)) as usize;
+            let honest_tx = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to: bob,
+                amount: 15,
+            };
+            let honest_sub = make_submission(
+                &nodes,
+                honest_tx,
+                Participant::new(honest_idx as u32),
+                &[true; N as usize],
+            )
+            .await;
+            let stolen_sub = make_submission(
+                &nodes,
+                honest_tx,
+                Participant::new(byz_idx as u32),
+                &[false; N as usize],
+            )
+            .await;
+            assert_eq!(
+                nodes[honest_idx].pool.insert(honest_sub),
+                InsertResult::Inserted
+            );
+            assert_eq!(
+                nodes[byz_idx].pool.insert(stolen_sub),
+                InsertResult::Inserted
+            );
+
+            // Wait until byz's stolen block finalizes, and verify honest's pool still holds honest_tx.
+            let mut h_byz = None;
+            while h_byz.is_none() {
+                context.sleep(Duration::from_millis(10)).await;
+                for (h, b) in nodes[0].ledger.snapshot() {
+                    if b.inner().context.leader == fix.participants[byz_idx]
+                        && b.inner()
+                            .transactions
+                            .iter()
+                            .any(|t| t.digest() == honest_tx.digest())
+                    {
+                        h_byz = Some(h.get());
+                    }
+                }
+            }
+            let hb = h_byz.unwrap();
+            assert!(
+                nodes[honest_idx].pool.contains(&honest_tx.digest()),
+                "honest leader must keep tx after steal"
+            );
+
+            let check_h = (hb + 6).max(8);
+            wait_height(&context, &refs, check_h).await;
+            let chain = assert_same_chain(&refs, check_h).await;
+
+            // Verify byz proposed before honest (h_byz < h_honest), byz got status no, honest got status yes.
+            let mut h_honest = None;
+            for h in 1..check_h {
+                let b = chain.get(&Height::new(h)).unwrap().inner();
+                let next = chain.get(&Height::new(h + 1)).unwrap().inner();
+                let st = parent_status(next, b.transactions.len());
+                for (tx, ok) in b.transactions.iter().zip(st) {
+                    if tx.digest() != honest_tx.digest() {
+                        continue;
+                    }
+                    if b.context.leader == fix.participants[byz_idx] {
+                        assert!(!ok, "stolen copy by Byzantine leader must be status no");
+                    } else if b.context.leader == fix.participants[honest_idx] {
+                        assert!(ok, "honest leader's copy must still be status yes");
+                        h_honest = Some(h);
+                    }
+                }
+            }
+            assert!(
+                hb < h_honest.unwrap(),
+                "stolen block must precede honest leader block"
+            );
+
+            // Advance to height 16 (start of key epoch 2: heights 16..24).
+            // In key epoch 2, epoch 1 (previous) is proposed and epoch 0 (2 back) is not.
+            wait_height(&context, &refs, 16).await;
+            for node in &nodes {
+                let _ = node.checker.raise(Epoch::new(2)).await.unwrap();
+            }
+            let prev_epoch_tx = Transaction {
+                account: alice,
+                epoch: Epoch::new(1),
+                nonce: 10,
+                to: bob,
+                amount: 1,
+            };
+            let stale_epoch_tx = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 11,
+                to: bob,
+                amount: 1,
+            };
+            let prev_sub = make_submission(
+                &nodes,
+                prev_epoch_tx,
+                Participant::new(0),
+                &[true; N as usize],
+            )
+            .await;
+            let stale_sub = make_submission(
+                &nodes,
+                stale_epoch_tx,
+                Participant::new(0),
+                &[false; N as usize],
+            )
+            .await;
+            assert_eq!(nodes[0].pool.insert(prev_sub), InsertResult::Inserted);
+            assert_eq!(nodes[0].pool.insert(stale_sub), InsertResult::Inserted);
+
+            let start_h = nodes[0].ledger.max_height();
+            wait_height(&context, &refs, 23).await;
+            let chain2 = assert_same_chain(&refs, 23).await;
+            let mut saw_prev = false;
+            for h in (start_h + 1)..=23 {
+                let b = chain2.get(&Height::new(h)).unwrap().inner();
+                for tx in &b.transactions {
+                    assert_ne!(
+                        tx.digest(),
+                        stale_epoch_tx.digest(),
+                        "leader must not propose tx from 2 epochs back"
+                    );
+                    if tx.digest() == prev_epoch_tx.digest() {
+                        saw_prev = true;
+                    }
+                }
+            }
+            assert!(saw_prev, "leader must propose tx from previous key epoch");
+        });
+    });
+}
+
+#[test]
+fn restart_one_validator_and_restart_all_validators() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+
+        let runner = deterministic::Runner::new(
+            deterministic::Config::new()
+                .with_seed(101)
+                .with_timeout(Some(Duration::from_secs(120))),
+        );
+        let (h_before_all_restart, checkpoint) = runner.start_and_recover({
+            let fix_participants = fix.participants.clone();
+            let fix_private_keys = fix.private_keys.clone();
+            let fix_schemes = fix.schemes.clone();
+            let fix_verifier = fix.verifier.clone();
+            move |context| async move {
+                let local_fix = Fixture {
+                    participants: fix_participants,
+                    private_keys: fix_private_keys,
+                    schemes: fix_schemes,
+                    verifier: fix_verifier,
+                };
+                let (_nh, oracle) = setup_network(&context, &local_fix.participants, None).await;
+                let mut nodes = Vec::new();
+                for i in 0..N as usize {
+                    nodes.push(
+                        start_validator(
+                            &context,
+                            &oracle,
+                            &local_fix,
+                            i,
+                            "restart",
+                            "run1",
+                            NZU64!(100),
+                            None,
+                            HashSet::new(),
+                            HashSet::new(),
+                        )
+                        .await,
+                    );
+                }
+
+                // Finalize height 4, then stop validator 5 while 0..5 continue to height 6.
+                let refs: Vec<&NodeHandle> = nodes.iter().collect();
+                wait_height(&context, &refs, 4).await;
+                let _ = assert_same_chain(&refs, 4).await;
+
+                let stopped_v5 = nodes.pop().unwrap();
+                stopped_v5.stop();
+                let five_refs: Vec<&NodeHandle> = nodes.iter().collect();
+                wait_height(&context, &five_refs, 6).await;
+
+                // Restart validator 5 on the same storage: it catches up and all 6 reach height 8.
+                let restarted_v5 = start_validator(
+                    &context,
+                    &oracle,
+                    &local_fix,
+                    5,
+                    "restart",
+                    "run2",
+                    NZU64!(100),
+                    None,
+                    HashSet::new(),
+                    HashSet::new(),
+                )
+                .await;
+                nodes.push(restarted_v5);
+                let refs: Vec<&NodeHandle> = nodes.iter().collect();
+                wait_height(&context, &refs, 8).await;
+                let _ = assert_same_chain(&refs, 8).await;
+                nodes.iter().map(|n| n.ledger.max_height()).min().unwrap()
+            }
+        });
+
+        // Restart ALL 6 validators at once from the recovered storage checkpoint.
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            let mut nodes = Vec::new();
+            for i in 0..N as usize {
+                nodes.push(
+                    start_validator(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "restart",
+                        "all2",
+                        NZU64!(100),
+                        None,
+                        HashSet::new(),
+                        HashSet::new(),
+                    )
+                    .await,
+                );
+            }
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            let target = h_before_all_restart + 4;
+            wait_height(&context, &refs, target).await;
+            let chain = assert_same_chain(&refs, target).await;
+            for h in (h_before_all_restart + 1)..=target {
+                let b = chain.get(&Height::new(h)).unwrap().inner();
+                assert!(
+                    b.notarization.is_some(),
+                    "post-restart block {h} must carry parent R"
+                );
+            }
+        });
+    });
+}

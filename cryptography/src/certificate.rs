@@ -72,8 +72,8 @@ use crate::{Digest, PublicKey};
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read,
-    ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, MaxEncodeSize, Read, ReadExt, Write,
+    types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set};
@@ -148,7 +148,7 @@ impl<S: Scheme> EncodeSize for Attestation<S> {
 }
 
 impl<S: Scheme> MaxEncodeSize for Attestation<S> {
-    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::SIZE;
+    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::MAX_ENCODE_SIZE;
 }
 
 impl<S: Scheme> Read for Attestation<S> {
@@ -156,7 +156,7 @@ impl<S: Scheme> Read for Attestation<S> {
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let signer = Participant::read(reader)?;
-        let signature = ReadExt::read(reader)?;
+        let signature = S::Signature::read_lazy(reader)?;
 
         Ok(Self { signer, signature })
     }
@@ -392,6 +392,23 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     }
 }
 
+/// A signature carried by an [`Attestation`], with its way of being read from the wire.
+///
+/// Every fixed-size signature implements this trait and defers decoding: its bytes are taken from
+/// the wire and decoded when first used, so verification can decode them in parallel. A
+/// variable-size signature implements the trait itself. Its length is only known by decoding it,
+/// so it typically decodes on receipt.
+pub trait AttestationSignature: Codec<Cfg = ()> + MaxEncodeSize {
+    /// Reads one encoded signature from `reader`, leaving trailing bytes unread.
+    fn read_lazy(reader: &mut impl Buf) -> Result<Lazy<Self>, CodecError>;
+}
+
+impl<T: CodecFixed<Cfg = ()>> AttestationSignature for T {
+    fn read_lazy(reader: &mut impl Buf) -> Result<Lazy<Self>, CodecError> {
+        Lazy::read_cfg(reader, &())
+    }
+}
+
 /// Cryptographic surface for multi-party certificate schemes.
 ///
 /// A `Scheme` extends [`Verifier`] with the signing surface: it produces attestations, validates
@@ -399,7 +416,9 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 /// provided defaults to take advantage of scheme-specific batching strategies.
 pub trait Scheme: Verifier {
     /// Signature emitted by individual participants.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
+    ///
+    /// The encoding may be variable-size, bounded without a configuration.
+    type Signature: Clone + Debug + Eq + Hash + Send + Sync + AttestationSignature;
 
     /// Returns the scheme's own [`Membership`] in [`Self::participants`], or `None` if it
     /// holds no participant identity.
@@ -962,7 +981,10 @@ mod tests {
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_codec::{Decode, Encode, varint::MAX_U32_VARINT_SIZE};
+    use bytes::Buf as _;
+    use commonware_codec::{
+        Copying, Decode, DecodeExt, Encode, FixedSize, RangeCfg, varint::MAX_U32_VARINT_SIZE,
+    };
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
@@ -2227,6 +2249,407 @@ mod tests {
                 vec![Participant::new(2), Participant::new(3)],
             ]
         );
+    }
+
+    const MAX_PADDING: usize = 32;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct PaddedSignature<T> {
+        signature: T,
+        padding: Vec<u8>,
+    }
+
+    impl<T: Write> Write for PaddedSignature<T> {
+        fn write(&self, writer: &mut impl BufMut) {
+            self.signature.write(writer);
+            self.padding.write(writer);
+        }
+    }
+
+    impl<T: EncodeSize> EncodeSize for PaddedSignature<T> {
+        fn encode_size(&self) -> usize {
+            self.signature.encode_size() + self.padding.encode_size()
+        }
+    }
+
+    impl<T: MaxEncodeSize> MaxEncodeSize for PaddedSignature<T> {
+        const MAX_ENCODE_SIZE: usize = T::MAX_ENCODE_SIZE + MAX_U32_VARINT_SIZE + MAX_PADDING;
+    }
+
+    impl<T: Read<Cfg = ()>> Read for PaddedSignature<T> {
+        type Cfg = ();
+
+        fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+            let signature = T::read(reader)?;
+            let padding = Vec::<u8>::read_cfg(reader, &(RangeCfg::from(..=MAX_PADDING), ()))?;
+            Ok(Self { signature, padding })
+        }
+    }
+
+    impl<T: Codec<Cfg = ()> + MaxEncodeSize> AttestationSignature for PaddedSignature<T> {
+        fn read_lazy(reader: &mut impl Buf) -> Result<Lazy<Self>, CodecError> {
+            Self::read(reader).map(Lazy::new)
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct Padded<S>(S);
+
+    impl<S: Scheme> Padded<S> {
+        fn unpad(attestation: &Attestation<Self>) -> Attestation<S> {
+            let inner = attestation
+                .signature
+                .get()
+                .expect("padded signature decoded on receipt");
+            Attestation {
+                signer: attestation.signer,
+                signature: Lazy::new(inner.signature.clone()),
+            }
+        }
+    }
+
+    impl<S: Scheme> Verifier for Padded<S> {
+        type Subject<'a, D: Digest> = S::Subject<'a, D>;
+        type Faults = S::Faults;
+        type PublicKey = S::PublicKey;
+        type Certificate = S::Certificate;
+
+        fn verify_certificate<R, D>(
+            &self,
+            rng: &mut R,
+            subject: Self::Subject<'_, D>,
+            certificate: &Self::Certificate,
+            strategy: &impl Strategy,
+        ) -> bool
+        where
+            R: CryptoRng,
+            D: Digest,
+        {
+            self.0
+                .verify_certificate(rng, subject, certificate, strategy)
+        }
+
+        fn is_batchable() -> bool {
+            S::is_batchable()
+        }
+
+        fn max_certificate_size(participants: u32) -> usize {
+            S::max_certificate_size(participants)
+        }
+
+        fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
+            self.0.certificate_codec_config()
+        }
+
+        fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
+            S::certificate_codec_config_unbounded()
+        }
+    }
+
+    impl<S: Scheme> Scheme for Padded<S> {
+        type Signature = PaddedSignature<S::Signature>;
+
+        fn me(&self) -> Option<Membership> {
+            self.0.me()
+        }
+
+        fn participants(&self) -> &Set<Self::PublicKey> {
+            self.0.participants()
+        }
+
+        fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
+            self.0.sign(subject).map(|attestation| {
+                let inner = attestation
+                    .signature
+                    .get()
+                    .expect("signed attestation holds decoded signature")
+                    .clone();
+                let index: usize = Widen::widen(attestation.signer.get());
+                let pad_len = (index * 11).min(MAX_PADDING);
+                let padding = vec![attestation.signer.get() as u8; pad_len];
+                Attestation {
+                    signer: attestation.signer,
+                    signature: Lazy::new(PaddedSignature {
+                        signature: inner,
+                        padding,
+                    }),
+                }
+            })
+        }
+
+        fn verify_attestation<R, D>(
+            &self,
+            rng: &mut R,
+            subject: Self::Subject<'_, D>,
+            attestation: &Attestation<Self>,
+            strategy: &impl Strategy,
+        ) -> bool
+        where
+            R: CryptoRng,
+            D: Digest,
+        {
+            self.0
+                .verify_attestation(rng, subject, &Self::unpad(attestation), strategy)
+        }
+
+        fn optimistic_assemble<'a, R, D, I, J>(
+            &self,
+            rng: &mut R,
+            subject: Self::Subject<'_, D>,
+            pending: I,
+            verified: J,
+            strategy: &impl Strategy,
+        ) -> Result<Self::Certificate, Verification<Self>>
+        where
+            R: CryptoRng,
+            D: Digest,
+            I: IntoIterator<Item = Attestation<Self>>,
+            I::IntoIter: ExactSizeIterator + Send,
+            J: IntoIterator<Item = &'a Attestation<Self>>,
+            J::IntoIter: Send,
+        {
+            let pending: Vec<_> = pending.into_iter().collect();
+            let unpadded_pending: Vec<_> = pending.iter().map(Self::unpad).collect();
+            let unpadded_verified: Vec<_> = verified.into_iter().map(Self::unpad).collect();
+            self.0
+                .optimistic_assemble(rng, subject, unpadded_pending, &unpadded_verified, strategy)
+                .map_err(|verification| {
+                    let verified = pending
+                        .into_iter()
+                        .filter(|a| verification.verified.iter().any(|v| v.signer == a.signer))
+                        .collect();
+                    Verification::new(verified, verification.invalid)
+                })
+        }
+
+        fn assemble<I>(
+            &self,
+            attestations: NonEmpty<I>,
+            strategy: &impl Strategy,
+        ) -> Result<Self::Certificate, AssemblyError>
+        where
+            I: Iterator<Item = Attestation<Self>> + Send,
+        {
+            self.0.assemble(
+                non_empty![@attestations.into_iter().map(|a| Self::unpad(&a))],
+                strategy,
+            )
+        }
+
+        fn is_attributable() -> bool {
+            S::is_attributable()
+        }
+    }
+
+    #[test]
+    fn test_variable_size_signature_attestation() {
+        let mut rng = test_rng();
+        let (inner_signers, inner_verifier) = setup_ed25519(4);
+        let signers: Vec<_> = inner_signers.iter().cloned().map(Padded).collect();
+        let verifier = Padded(inner_verifier.clone());
+
+        // Sign one subject with every participant (verifier cannot sign).
+        assert!(verifier.sign::<Sha256Digest>(SUBJECT).is_none());
+        let attestations: Vec<_> = signers
+            .iter()
+            .map(|s| s.sign::<Sha256Digest>(SUBJECT).unwrap())
+            .collect();
+
+        // Different signers produce different encoded sizes within the attestation bound.
+        let mut sizes = BTreeSet::new();
+        let trailing = [0xdeu8, 0xad, 0xbe, 0xef];
+        for attestation in &attestations {
+            let encoded = attestation.encode();
+            assert!(encoded.len() <= Attestation::<Padded<Ed25519Scheme>>::MAX_ENCODE_SIZE);
+            assert!(sizes.insert(encoded.len()));
+
+            // Codec round trip decodes eagerly and leaves trailing bytes unread.
+            let decoded = Attestation::<Padded<Ed25519Scheme>>::decode(encoded.clone()).unwrap();
+            assert_eq!(decoded, *attestation);
+            assert_eq!(decoded.signature.get(), attestation.signature.get());
+
+            let mut with_trailing = encoded.to_vec();
+            with_trailing.extend_from_slice(&trailing);
+            let mut reader = Copying(&with_trailing[..]);
+            let decoded = Attestation::<Padded<Ed25519Scheme>>::read(&mut reader).unwrap();
+            assert_eq!(decoded, *attestation);
+            assert_eq!(reader.remaining(), trailing.len());
+            let mut rest = vec![0u8; trailing.len()];
+            reader.copy_to_slice(&mut rest);
+            assert_eq!(rest, trailing);
+
+            // Every truncated prefix fails to decode.
+            for truncated in 0..encoded.len() {
+                assert!(
+                    Attestation::<Padded<Ed25519Scheme>>::decode(Copying(&encoded[..truncated]))
+                        .is_err()
+                );
+            }
+        }
+        assert_eq!(sizes.len(), attestations.len());
+
+        // Padding one byte over the bound fails to decode.
+        let mut over_limit = Vec::new();
+        attestations[0].signer.write(&mut over_limit);
+        attestations[0]
+            .signature
+            .get()
+            .unwrap()
+            .signature
+            .write(&mut over_limit);
+        vec![0xabu8; MAX_PADDING + 1].write(&mut over_limit);
+        assert!(Attestation::<Padded<Ed25519Scheme>>::decode(Copying(&over_limit[..])).is_err());
+
+        // Individual verification accepts every valid attestation and rejects a swapped inner signature.
+        for attestation in &attestations {
+            assert!(verifier.verify_attestation::<_, Sha256Digest>(
+                &mut rng,
+                SUBJECT,
+                attestation,
+                &Sequential,
+            ));
+        }
+        let forged = Attestation::<Padded<Ed25519Scheme>> {
+            signer: attestations[0].signer,
+            signature: attestations[1].signature.clone(),
+        };
+        assert!(!verifier.verify_attestation::<_, Sha256Digest>(
+            &mut rng,
+            SUBJECT,
+            &forged,
+            &Sequential,
+        ));
+
+        // Default verify_attestations partitions a mix of good and bad attestations.
+        let mixed = vec![
+            forged.clone(),
+            attestations[1].clone(),
+            attestations[2].clone(),
+        ];
+        let result = verifier.verify_attestations::<_, Sha256Digest, _>(
+            &mut rng,
+            SUBJECT,
+            mixed.clone(),
+            &Sequential,
+        );
+        assert_eq!(
+            result.verified,
+            vec![attestations[1].clone(), attestations[2].clone()]
+        );
+        assert_eq!(result.invalid, vec![forged.signer]);
+
+        // verify_then_assemble and optimistic_assemble match the inner scheme's certificate.
+        let quorum = N3f1::quorum(signers.len()) as usize;
+        let padded_quorum = attestations[..quorum].to_vec();
+        let inner_cert = inner_verifier
+            .assemble(
+                non_empty![@padded_quorum.iter().map(Padded::unpad)],
+                &Sequential,
+            )
+            .unwrap();
+        let cert = verify_then_assemble::<_, _, Sha256Digest, _, _>(
+            &verifier,
+            &mut rng,
+            SUBJECT,
+            padded_quorum.clone(),
+            std::iter::empty(),
+            &Sequential,
+        )
+        .ok()
+        .expect("verified quorum must assemble");
+        assert_eq!(cert, inner_cert);
+        assert!(verifier.verify_certificate::<_, Sha256Digest>(
+            &mut rng,
+            SUBJECT,
+            &cert,
+            &Sequential,
+        ));
+        assert!(!verifier.verify_certificate::<_, Sha256Digest>(
+            &mut rng,
+            OTHER_SUBJECT,
+            &cert,
+            &Sequential,
+        ));
+
+        let optimistic_cert = verifier
+            .optimistic_assemble::<_, Sha256Digest, _, _>(
+                &mut rng,
+                SUBJECT,
+                padded_quorum[1..].to_vec(),
+                &padded_quorum[..1],
+                &Sequential,
+            )
+            .ok()
+            .expect("valid quorum must optimistically assemble");
+        assert_eq!(optimistic_cert, inner_cert);
+
+        let optimistic_err = verifier
+            .optimistic_assemble::<_, Sha256Digest, _, _>(
+                &mut rng,
+                SUBJECT,
+                mixed,
+                std::iter::empty(),
+                &Sequential,
+            )
+            .unwrap_err();
+        assert_eq!(
+            optimistic_err.verified,
+            vec![attestations[1].clone(), attestations[2].clone()]
+        );
+        assert_eq!(optimistic_err.invalid, vec![forged.signer]);
+
+        // Pass-through properties equal the inner scheme's.
+        assert_eq!(signers[0].me(), inner_signers[0].me());
+        assert_eq!(verifier.me(), inner_verifier.me());
+        assert_eq!(verifier.participants(), inner_verifier.participants());
+        assert_eq!(
+            Padded::<Ed25519Scheme>::is_attributable(),
+            Ed25519Scheme::is_attributable()
+        );
+        assert_eq!(
+            Padded::<Ed25519Scheme>::is_batchable(),
+            Ed25519Scheme::is_batchable()
+        );
+        assert_eq!(
+            Padded::<Ed25519Scheme>::max_certificate_size(4),
+            Ed25519Scheme::max_certificate_size(4)
+        );
+        assert_eq!(
+            verifier.certificate_codec_config(),
+            inner_verifier.certificate_codec_config()
+        );
+        assert_eq!(
+            Padded::<Ed25519Scheme>::certificate_codec_config_unbounded(),
+            Ed25519Scheme::certificate_codec_config_unbounded()
+        );
+    }
+
+    #[cfg(feature = "bls12381")]
+    #[test]
+    fn test_fixed_size_scheme_defers_attestation_decode() {
+        type MultisigScheme = multisig::Scheme<crate::ed25519::PublicKey, MinPk>;
+        type ThresholdScheme = threshold::Scheme<crate::ed25519::PublicKey, MinPk>;
+        type Sig = <MinPk as Variant>::Signature;
+
+        // Invalid group-element bytes fail eager signature decoding.
+        let invalid_sig = [0xffu8; Sig::SIZE];
+        assert!(Sig::decode(Copying(&invalid_sig[..])).is_err());
+
+        // Fixed-size schemes defer decoding, so the attestation decodes and fails only on use.
+        let mut raw = Vec::new();
+        Participant::new(0).write(&mut raw);
+        raw.extend_from_slice(&invalid_sig);
+
+        let multisig_att = Attestation::<MultisigScheme>::decode(Copying(&raw[..])).unwrap();
+        assert_eq!(multisig_att.signer, Participant::new(0));
+        assert!(multisig_att.signature.get().is_none());
+
+        let threshold_att = Attestation::<ThresholdScheme>::decode(Copying(&raw[..])).unwrap();
+        assert_eq!(threshold_att.signer, Participant::new(0));
+        assert!(threshold_att.signature.get().is_none());
+
+        // Truncated signature bytes still fail at decode time.
+        assert!(Attestation::<MultisigScheme>::decode(Copying(&raw[..raw.len() - 1])).is_err());
     }
 
     #[cfg(feature = "arbitrary")]

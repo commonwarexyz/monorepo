@@ -17,10 +17,7 @@ use crate::stateful::{
 };
 use commonware_actor::mailbox::{self as actor_mailbox};
 use commonware_consensus::{
-    marshal::{
-        ancestry::BlockProvider,
-        core::{Floor, Mailbox as MarshalMailbox, Variant},
-    },
+    marshal::core::{Floor, Mailbox as MarshalMailbox, RoundBounded, Variant},
     simplex::types::Finalization,
 };
 use commonware_parallel::Strategy;
@@ -166,7 +163,7 @@ where
     A::Databases: StateSyncSet<E, R>,
     V: Variant<ApplicationBlock = A::Block>,
     R: AttachableResolverSet<A::Databases>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::SigningScheme, V>: RoundBounded<Block = A::Block>,
     T: Strategy,
 {
     /// Creates a [`Stateful`] actor and its [`Mailbox`].

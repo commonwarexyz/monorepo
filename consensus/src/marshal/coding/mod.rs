@@ -79,9 +79,9 @@ mod tests {
     use crate::{
         Automaton, Block, CertifiableAutomaton, CertifiableBlock, Handoff, Heightable, Relay,
         Reporter,
+        ancestry::BlockProvider,
         marshal::{
             Identifier,
-            ancestry::BlockProvider,
             coding::{
                 Coding, Marshaled, MarshaledConfig, shards,
                 types::{
@@ -777,7 +777,7 @@ mod tests {
             };
             let child = make_coding_block(child_ctx, parent.digest(), Height::new(2), 200);
             let child = Digested::precomputed(child.clone(), child.digest());
-            let subscription = marshal.subscribe_parent(&child, None);
+            let subscription = marshal.subscribe_parent(&child);
 
             // The provider subscribes to the parent by the commitment in the child's context.
             context.sleep(Duration::from_millis(100)).await;

@@ -1,0 +1,291 @@
+//! Short signature-free transactions on commonware Simplex.
+//!
+//! This crate implements the MAC-based transaction authentication protocol of
+//! "Short Signature-Free Transactions in Byzantine Consensus" on top of commonware Simplex
+//! under the `n >= 5f + 1` fault model with post-quantum cryptography from genesis (ML-DSA-65,
+//! ML-KEM-768, ChaCha20-Poly1305, and keyed BLAKE3).
+//!
+//! Algorithm 1's unbound tags ([`tag::Binding::None`]) are the default so a user submits each
+//! transfer over its existing sessions to the next few upcoming leaders (default fanout 3)
+//! rather than waiting for one fixed proposer. Validators push rising consensus views to
+//! subscribed sessions (`Request::Views` / `Response::View`), and clients take the `(f + 1)`-th
+//! highest view to compute upcoming leaders with the validators' round-robin elector. Section
+//! 4's proposer binding ([`tag::Binding::Proposer`]) remains an option that saves 2 bits per
+//! tag at `n = 50` (23 vs 25 bits) at the cost of binding each submission to one proposer.
+//!
+//! # Protocol overview
+//!
+//! ```text
+//!  users --TCP, SAKE(ML-KEM-768, ML-DSA-65)+CUPS--> session server --> pool        checker
+//!    ^                                                   ^  epoch notices      (seeds, floor,
+//!    |  BlockStream (f + 1 signed records)               |                       rejections)
+//!    |  Exoware Store <--- Publisher <---+               |                         ^   ^
+//!  validators --p2p lookup, SAKE+CUPS----+---------------+-------------------------+   |
+//!         | votes, certs, resolver       | blocks        | columns                 |   |
+//!  +------v------------------------------v---------------v-------+                 |   |
+//!  | simplex engine (Scheme = reports + ML-DSA-65, N5f1)         |                 |   |
+//!  +------+---------------------------------------------+--------+                 |   |
+//!         | automaton, relay, reporter                  | activity                 |   |
+//!  +------v---------+                                   |                          |   |
+//!  | Gated          |<--- notarizations (R cache) ------+                          |   |
+//!  +------+---------+     columns out on broadcast                                 |   |
+//!  +------v--------------------------+                                             |   |
+//!  | marshal standard Inline         |  propose (R + submissions from the pool)    |   |
+//!  |   application.rs                |  verify (context, R, column, tags) ---------+   |
+//!  +------+--------------------------+                                                 |
+//!         | finalized blocks, in order (the log)                                       |
+//!  +------v--------------------------+                                                 |
+//!  | glue::executor                  |  one executed block per finalized block         |
+//!  +------+--------------------------+                                                 |
+//!  +------v--------------------------+                                                 |
+//!  | stateful ordered mode           |  ledger.rs (glue::transfers against QMDB)       |
+//!  |   finalized hook ---------------+--> pool prune, checker raise, epoch, wake ------+
+//!  +---------------------------------+
+//! ```
+//!
+//! # Paper to code
+//!
+//! | Paper | Module / type |
+//! | --- | --- |
+//! | processor `p_i` | validator index in sorted committee, ML-DSA-65 [`types::ValidatorKey`] |
+//! | user `u` | ML-DSA-65 key holder, [`types::Account`] = SHA-256 of public key |
+//! | key `K_{u,i}` | [`tag::TagKey`] derived per epoch by [`checker::Checker`] |
+//! | tag `tg_i` and length `t` | [`tag::Tag`], [`tag::Tags`], [`tag::tag_bits`] |
+//! | submission `(tr, tg_1..tg_n)` | [`types::Submission`] sent over [`session`] |
+//! | view `h`, `lead(h)` | Simplex `Context::round`, `Context::leader` |
+//! | block `(h, H(c), Tr, R)` | [`types::Block`] |
+//! | column `gamma_j` | [`types::Column`] over [`mod@column`] |
+//! | vote with report `rho` | [`scheme::Vote`], [`report::Report`], [`scheme::Scheme`] |
+//! | durable rejection set `Chk` | [`checker::Checker`], [`checker::Mailbox`] |
+//! | decide way 2 (`R` in next block) | [`ledger::Ledger`] via [`report::status`] |
+//! | decide way 1 (`n - f` agreeing votes) | [`report::fast_path`] (tested, not wired) |
+//! | log `F(M)` | executed chain of [`types::Executed`] blocks |
+//! | executed block stream | [`publish::Publisher`] and [`publish::BlockStream`] |
+//!
+//! # Limits
+//!
+//! Every remote decode is bounded by configuration. P2p uses one shared limit equal to the
+//! maximum of Simplex payload, marshal payload with `BoundedBlock`, and column size
+//! ([`validator::max_p2p_message_size`]). Retention windows bound the age of per-validator
+//! ephemeral and rejection state (4 column rounds per sender, 256 report rounds, notarizations at
+//! or above the last finalized view, and durable rejections for at most 3 key epochs
+//! `[T - 1, T + 1]`), while pool caps and session connection/rate limits bound active traffic.
+//! Age bounds do not cap the number of rejections recorded within an active key epoch. Executed
+//! blocks, marshal archives, and QMDB history are not pruned in this example.
+//!
+//! # Differences from the paper
+//!
+//! 1. **Commonware Simplex** uses nullify votes, certification, on-demand certificate fetches,
+//!    leader timeouts, inactive-leader skipping (`SkipPolicy::Enabled`), and silent-voter
+//!    forwarding (`ForwardPolicy::SilentVoters`). It runs with round-robin leaders, one view per
+//!    term, `prepare` left at `Handoff::Wait`, and `Floor::Genesis`.
+//! 2. **No column fetch** means a validator missing a column abstains and lets the view time out.
+//!    When advancing views, `Plan::Forward` forwards already-notarized proposals and, when it
+//!    proposed the block, their columns to peers whose votes were not observed locally so lagging
+//!    peers can catch up.
+//! 3. **Rejections only** means `Checker` persists only rejections durably while valid tags are
+//!    recomputed.
+//! 4. **Derived keys over ML-KEM sessions** derive per-epoch keys from a per-epoch seed at each
+//!    validator and deliver them over an ML-KEM-768 / ML-DSA-65 session (no Merkle batching of
+//!    transcripts). A zero tag for a validator without a key fails verification except with
+//!    probability `2^-t`, and mismatches are recorded durably.
+//! 5. **Height-scoped key epochs** scope keys, tags, and `Checker` rejections by key epochs over
+//!    block heights, bounding the age of durable rejection state to three epochs. Transactions
+//!    expire two key epochs after the one they were tagged for, and senders re-tag on expiry.
+//! 6. **Fixed validator set** runs one Simplex engine across all key epochs under a single
+//!    never-ending consensus epoch (`FixedEpocher` of `u64::MAX`). Validator-set changes are not
+//!    wired.
+//! 7. **Waiting for `R`** makes a leader wait in `Application::propose` for its parent's
+//!    notarization without fetching it explicitly. If `R` never arrives, the view times out.
+//! 8. **One-block execution lag (way 2 only)** settles a block's transactions when the next block
+//!    finalizes with `R`. Way 1 (`report::fast_path`) is implemented and tested but not wired.
+//! 9. **Log membership vs settlement** maps status `yes` to log inclusion, while balance and
+//!    windowed nonce settlement are enforced by `glue::transfers`, producing `Applied` or
+//!    `Dropped`. Each account tracks its lowest unconsumed nonce (`base`) plus a 64-bit run-ahead
+//!    bitmap covering `base + 1 ..= base + 64`: in-window unconsumed nonces apply in any order,
+//!    while replays, `u64::MAX`, and nonces beyond `base + 64` settle `Dropped` without changing
+//!    account state. Each validator publishes signed executed block records to an Exoware store
+//!    via [`publish::Publisher`], and clients read verified records through
+//!    [`publish::BlockStream`]. `Applied` is the only outcome the client concludes. A transfer is
+//!    applied once an accepted block (`f + 1` matching validator signatures) marks it applied, or
+//!    `f + 1` distinct validators report an account state with `consumed(nonce)` (below `base` or
+//!    bitmap bit set) via `Request::Account`. Otherwise the helper returns `NotConfirmed` carrying
+//!    what was observed (whether an accepted block reported `Dropped` and the `(f + 1)`-th highest
+//!    `base` nonce), which is an observation rather than a negative outcome.
+//! 10. **Two notions of epoch** keep consensus epochs (fixed at epoch 0 here) separate from key
+//!     epochs over executed heights.
+//! 11. **Upcoming-leader fanout and pushed view stream** let clients subscribe to consensus
+//!     view changes (`Request::Views` -> coalesced `Response::View`) over their existing
+//!     sessions and submit unbound transfers to the next `fanout` leaders (default 3) using
+//!     the validators' `RoundRobin` elector. While proposing, a validator excludes every
+//!     transaction from its own unprocessed ancestors, and excludes from other leaders'
+//!     unprocessed ancestors only the transactions whose notarization `R` reached `2f + 1` yes
+//!     votes. After execution, each validator prunes its own block's ordered transactions and
+//!     every transaction settled as `Applied` or `Dropped`. A transfer rejected under another
+//!     leader stays eligible so a faulty leader cannot burn it. Within the 64-slot account nonce
+//!     window, order between a sender's transfers does not matter: a leader that orders a later
+//!     in-window nonce first applies it harmlessly, and a stranded transfer costs one resend.
+//!     Callers keep pipelined nonces at most 64 beyond the lowest unconfirmed nonce, matching the
+//!     validator's default per-account pool cap of one full window (65 pending submissions).
+//!
+//! # Executed block publishing
+//!
+//! The [`publish`] module writes each validator's execution records signed under
+//! [`PUBLISH_NAMESPACE`] to an Exoware store and reads them back through [`publish::BlockStream`].
+//! A reader accepts a height once `f + 1` distinct validators sign the identical record for that
+//! height.
+
+/// Namespace for validator-to-validator p2p handshakes.
+pub const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_MAC_P2P";
+
+/// Namespace for user-to-validator session handshakes.
+pub const SESSION_NAMESPACE: &[u8] = b"_COMMONWARE_MAC_SESSION";
+
+/// Namespace for Simplex consensus votes and certificates.
+pub const CONSENSUS_NAMESPACE: &[u8] = b"_COMMONWARE_MAC_CONSENSUS";
+
+/// Namespace for signed executed block records published to an Exoware store.
+pub const PUBLISH_NAMESPACE: &[u8] = b"_COMMONWARE_MAC_PUBLISH";
+
+pub mod application;
+pub mod checker;
+pub mod column;
+pub mod gate;
+pub mod ledger;
+pub mod pool;
+pub mod publish;
+pub mod report;
+pub mod scheme;
+pub mod session;
+pub mod tag;
+pub mod types;
+pub mod validator;
+
+#[cfg(test)]
+mod e2e_tests;
+#[cfg(test)]
+mod ordering_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_consensus::{
+        simplex::{
+            scheme::Namespace as SimplexNamespace,
+            types::{Proposal, Subject},
+        },
+        types::{Epoch, Round, View},
+    };
+    use commonware_cryptography::{
+        Digest as _, Signer as _, Verifier as _,
+        certificate::{Namespace as _, Subject as _},
+        ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
+        sha256::Digest as Sha256Digest,
+        transcript::{Transcript, Version as TranscriptVersion},
+    };
+    use commonware_math::algebra::Random as _;
+    use commonware_utils::{test_rng, union, union_unique};
+
+    #[test]
+    fn namespaces_are_distinct_and_prefix_disjoint() {
+        let all = [
+            P2P_NAMESPACE,
+            SESSION_NAMESPACE,
+            CONSENSUS_NAMESPACE,
+            PUBLISH_NAMESPACE,
+        ];
+        for ns in all {
+            assert!(ns.starts_with(b"_COMMONWARE_MAC_"));
+        }
+
+        // Pairwise distinct and none is a prefix of another (guards plain suffix unions).
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                assert_ne!(a, b);
+                assert!(!b.starts_with(a), "namespace {a:?} must not prefix {b:?}");
+            }
+        }
+
+        // Simplex extensions of CONSENSUS_NAMESPACE do not collide with p2p or session namespaces.
+        let proposal = Proposal::new(
+            Round::new(Epoch::zero(), View::new(1)),
+            View::zero(),
+            Sha256Digest::EMPTY,
+        );
+        let derived = SimplexNamespace::derive(CONSENSUS_NAMESPACE);
+        let notarize_ns = Subject::Notarize {
+            proposal: &proposal,
+        }
+        .namespace(&derived);
+        let nullify_ns = Subject::<Sha256Digest>::Nullify {
+            round: proposal.round,
+        }
+        .namespace(&derived);
+        let finalize_ns = Subject::Finalize {
+            proposal: &proposal,
+        }
+        .namespace(&derived);
+        let p2p_stream_ns = union(P2P_NAMESPACE, b"_STREAM");
+        let p2p_tracker_ns = union(P2P_NAMESPACE, b"_TRACKER_IP");
+        let consensus_seed_ns = union(CONSENSUS_NAMESPACE, b"_SEED");
+        let extended: [&[u8]; 9] = [
+            P2P_NAMESPACE,
+            SESSION_NAMESPACE,
+            PUBLISH_NAMESPACE,
+            p2p_stream_ns.as_slice(),
+            p2p_tracker_ns.as_slice(),
+            notarize_ns,
+            nullify_ns,
+            finalize_ns,
+            consensus_seed_ns.as_slice(),
+        ];
+        // Pairwise distinct across all protocol suffixes, and cross-family prefix-disjoint.
+        for (i, a) in extended.iter().enumerate() {
+            for (j, b) in extended.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                assert_ne!(a, b);
+                if *a != P2P_NAMESPACE {
+                    assert!(!b.starts_with(a), "{a:?} must not prefix {b:?}");
+                }
+            }
+        }
+
+        // Length-delimited union_unique outputs remain pairwise disjoint across all extensions.
+        let sample = b"payload";
+        let framed: Vec<Vec<u8>> = extended.iter().map(|ns| union_unique(ns, sample)).collect();
+        for (i, a) in framed.iter().enumerate() {
+            for (j, b) in framed.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b);
+                }
+            }
+        }
+
+        // Cross-protocol SAKE transcript vs Simplex vote signing domains are mutually unusable.
+        let mut rng = test_rng();
+        let sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let pk = sk.public_key();
+        let sake_session = Transcript::new(SESSION_NAMESPACE, TranscriptVersion::V1)
+            .fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE")
+            .summarize();
+        let sake_p2p = Transcript::new(&p2p_stream_ns, TranscriptVersion::V1)
+            .fork(b"_COMMONWARE_CRYPTOGRAPHY_SAKE")
+            .summarize();
+        assert_ne!(sake_session, sake_p2p);
+        let sig_session = sake_session.sign(&sk);
+        assert!(sake_session.verify(&pk, &sig_session));
+        assert!(!sake_p2p.verify(&pk, &sig_session));
+        assert!(!pk.verify(notarize_ns, sake_session.as_ref(), &sig_session));
+        assert!(!pk.verify(
+            consensus_seed_ns.as_slice(),
+            sake_session.as_ref(),
+            &sig_session
+        ));
+        assert!(!pk.verify(PUBLISH_NAMESPACE, sake_session.as_ref(), &sig_session));
+    }
+}
