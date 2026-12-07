@@ -14,7 +14,7 @@ katex: true
 The NSA has advised an [<em>immediate</em>](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) transition to post-quantum cryptography. For blockchains, the biggest hurdle is signature size: standardized schemes like ML-DSA are over $10\times$ larger than elliptic-curve signatures. 
 For a block of $B$ transactions among $n$ validators, each validator downloads $B$ user signatures and only $O(n)$ validator signatures, so **user transaction signatures** dominate bandwidth whenever $B \gg n$.
 
-In [our new paper](/artifacts/short-signature-free-transactions.pdf), we avoid user transaction signatures altogether and instead use PRFs for authentication. 
+In [our new paper](https://arxiv.org/abs/2612.07696), we avoid user transaction signatures altogether and instead use PRFs for authentication. 
 Rather than attaching a single large signature that every validator must download and verify, a user shares a secret key with each validator and authenticates a transaction with **tags** as short as a few bits. Each validator receives and checks only *its own* tag, which is far shorter than a 2,420-byte ML-DSA-44 signature or even a full 16-byte MAC.
 
 Better yet, this is not a compromise on performance: it stays competitive with elliptic-curve signatures while providing post-quantum security. On a 50-validator Constantinople testnet, replacing Ed25519 with short MAC tags cuts validator CPU usage by 49% and outbound bandwidth by 42% at peak throughput (217K TPS, within 3.2% of Ed25519).
@@ -74,7 +74,7 @@ and sends $(\mathsf{tr}, \mathsf{tg}_1, \dots, \mathsf{tg}_n)$ to $p_k$.
 
 Requiring $2f + 1$ valid reports at $n \ge 5f + 1$ forces an adversary to guess $f + 1$ independent honest validators' tags at once, which is why each tag can be as short as a few bits as $n$ grows. An adversary can, however, propose the same transaction *multiple* times across different Byzantine leaders and try to learn the tags one by one. This demands larger tags since the adversary effectively has more guesses available.
 
-If instead we bind each tag to the intended proposer as $\mathsf{tg}_i = \mathsf{Trunc}_t\big(\mathsf{PRF}(K_{u,i},\, (p_k, \mathsf{tr}))\big)$, the tags change whenever the adversary tries a different proposer. This shrinks $t$ even further (the proposer-bound curve in Figure 1), at the cost of having to resubmit if the chosen proposer is malicious. A formal treatment of the protocol, the security model, concrete tag-length parameters, and proposer-bound tags can be found in [our paper](/artifacts/short-signature-free-transactions.pdf).
+If instead we bind each tag to the intended proposer as $\mathsf{tg}_i = \mathsf{Trunc}_t\big(\mathsf{PRF}(K_{u,i},\, (p_k, \mathsf{tr}))\big)$, the tags change whenever the adversary tries a different proposer. This shrinks $t$ even further (the proposer-bound curve in Figure 1), at the cost of having to resubmit if the chosen proposer is malicious. A formal treatment of the protocol, the security model, concrete tag-length parameters, and proposer-bound tags can be found in [our paper](https://arxiv.org/abs/2612.07696).
 
 ## Evaluation
 
