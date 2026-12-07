@@ -1257,7 +1257,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let size = journal.barrier.boundary();
         let (journal, watermark) = journal.start_watermark_sync(size).await?;
 
-        // Completion requires both the data and the selected watermark to be durable.
+        // Completion requires the data and any watermark advance this call started to be durable.
         let handle = Handle::from_future(async move {
             data.await?;
             watermark.await
@@ -3496,6 +3496,105 @@ mod tests {
                 .await
                 .unwrap();
             assert!(drive_pending_syncs(&pending, journal.sync()).await.is_err());
+        });
+    }
+
+    /// A `start_sync` handle that resolves while an earlier call's watermark advance is in
+    /// flight proves its data durable, not that watermark. A crash before the advance lands
+    /// recovers every item from the older watermark.
+    ///
+    /// ```text
+    /// call 1: append 1,2,3  data sync D1 parked -> released   barrier 0 -> 3   watermark 0
+    /// call 2: nothing new   metadata sync M (0 -> 3) parked   staged watermark 3
+    /// call 3: nothing new   no sync started                   handle resolves at once
+    /// call 4: append 4      data sync D4 parked -> released   handle resolves, M still parked
+    /// crash
+    /// ```
+    #[rstest::rstest]
+    // The advance is still parked at the crash.
+    #[case::advance_in_flight(false, Some(0))]
+    // The advance lands before the crash.
+    #[case::advance_landed(true, Some(3))]
+    #[test_traced]
+    fn test_start_sync_handle_with_in_flight_watermark_advance(
+        #[case] land_advance: bool,
+        #[case] expected_watermark: Option<u64>,
+    ) {
+        let ((), checkpoint) =
+            deterministic::Runner::default().start_and_recover(|context| async move {
+                let pending = PendingSyncs::default();
+                let mut journal = Journal::<_, u64>::init(
+                    DelayedSyncContext {
+                        inner: context.child("journal"),
+                        pending: pending.clone(),
+                    },
+                    test_cfg(NZU64!(100)),
+                )
+                .await
+                .unwrap();
+
+                // Call 1 proves three items durable. Nothing was proven when it sampled the
+                // barrier, so the watermark stays at 0.
+                for value in 1..=3u64 {
+                    (journal, _) = journal.append(&value).await.unwrap();
+                }
+                let (journal, h1) = journal.start_sync().await.unwrap();
+                assert_eq!(pending.lock().len(), 1);
+                release_pending_syncs(&pending);
+                h1.await.unwrap();
+                assert_eq!(journal.0.recovery_watermark(), 0);
+
+                // Call 2 has no data to sync. It stages watermark 3 and starts the metadata
+                // sync, which stays parked, so its handle is pending.
+                let (mut journal, h2) = journal.start_sync().await.unwrap();
+                assert_eq!(journal.0.barrier.boundary(), 3);
+                assert_eq!(journal.0.recovery_watermark(), 3);
+                assert_eq!(pending.lock().len(), 1);
+                let mut h2 = std::pin::pin!(h2);
+                assert!(futures::poll!(h2.as_mut()).is_pending());
+
+                // Call 3 selects the same watermark with nothing new to write. It starts no
+                // sync and its handle resolves while the advance is still parked.
+                let (mut journal, h3) = journal.start_sync().await.unwrap();
+                assert_eq!(pending.lock().len(), 1);
+                h3.await.unwrap();
+                assert!(futures::poll!(h2.as_mut()).is_pending());
+
+                // Call 4 appends an item and selects the same watermark. Its handle resolves
+                // once its own data sync lands, with the advance still parked.
+                (journal, _) = journal.append(&4).await.unwrap();
+                let (mut journal, h4) = journal.start_sync().await.unwrap();
+                assert_eq!(journal.0.barrier.boundary(), 3);
+                assert_eq!(journal.0.recovery_watermark(), 3);
+                assert_eq!(pending.lock().len(), 2);
+                let data = pending.lock().remove(1);
+                data.release.send(Ok(())).unwrap();
+                h4.await.unwrap();
+                assert_eq!(pending.lock().len(), 1);
+                assert!(futures::poll!(h2.as_mut()).is_pending());
+
+                // Optionally let the advance land before the crash.
+                if land_advance {
+                    release_pending_syncs(&pending);
+                    h2.await.unwrap();
+                }
+            });
+
+        // Recovery keeps every item, from whichever watermark is durable.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let cfg = test_cfg(NZU64!(100));
+            let watermark =
+                Journal::<_, u64>::persisted_watermark(context.child("watermark"), &cfg.partition)
+                    .await
+                    .unwrap();
+            assert_eq!(watermark, expected_watermark);
+            let journal = Journal::<_, u64>::init(context.child("reopen"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(journal.bounds(), 0..4);
+            for pos in 0..4 {
+                assert_eq!(journal.read(pos).await.unwrap(), pos + 1);
+            }
         });
     }
 

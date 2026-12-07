@@ -2199,7 +2199,8 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         self.barrier
             .record(self.bounds.end, journal_completion.clone());
 
-        // The caller observes both the new durability barrier and watermark publication.
+        // The caller observes the new durability barrier and any watermark publication this call
+        // started.
         let handle = Handle::from_future(async move {
             journal_completion.await?;
             watermark_handle.await

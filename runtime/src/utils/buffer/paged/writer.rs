@@ -282,8 +282,9 @@ impl<B: Blob> Recovery<B> {
         let old_slot = old_checksum.slot;
         let new_slot = old_slot.other();
 
-        // Stage the new slot with a 0 length and the shrunken page CRC. A crash here leaves the
-        // old slot as the only non-zero valid slot.
+        // Stage the new slot with a 0 length and the shrunken page CRC. A crash here can leave the
+        // new slot as it was, zeroed, or torn between the two. Its length then never exceeds the
+        // old slot's, so recovery keeps the old length.
         let new_slot_offset = crc_start
             .checked_add(new_slot.offset() as u64)
             .ok_or(Error::OffsetOverflow)?;
@@ -1074,6 +1075,11 @@ impl<B: Blob, Phase> Writer<B, Phase> {
     ///
     /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns
     /// an error if no bytes are available at the given offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bufs` has less capacity than the number of bytes read, the smaller of `len` and
+    /// the bytes available at `offset`.
     pub async fn read_up_to(
         &self,
         offset: u64,
@@ -2956,7 +2962,9 @@ mod tests {
             // would.
             let mut probe = vec![0u8; PAGE_SIZE.get() as usize];
             assert_eq!(
-                append.lease.read_cached(&mut probe, 0),
+                append
+                    .lease
+                    .read_cached(bytes::buf::UninitSlice::new(&mut probe), 0),
                 PAGE_SIZE.get() as usize
             );
             assert_eq!(probe, &data[..PAGE_SIZE.get() as usize]);
@@ -4271,6 +4279,51 @@ mod tests {
             assert_eq!(read, 0);
             assert_eq!(buf.len(), 0, "read_up_to must truncate returned buffer");
             assert_eq!(buf.freeze().as_ref(), b"");
+        });
+    }
+
+    /// `read_up_to` and `read_at` return only written bytes, from pages read back from the blob
+    /// and from a tail buffered in several chunks.
+    #[test_traced]
+    fn test_reads_write_every_returned_byte() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context: deterministic::Context| async move {
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(2));
+            let (blob, size) = context.open("filled", b"writer").await.unwrap();
+            let page = PAGE_SIZE.get() as usize;
+            let mut writer = Writer::new(blob, size, page * 8, cache_ref.clone())
+                .await
+                .unwrap();
+
+            // Persist three pages and part of a fourth, then buffer the rest in small chunks.
+            let data: Vec<u8> = (0..page * 5 + 13).map(|i| (i % 199) as u8).collect();
+            let persisted = page * 3 + 17;
+            (writer, _) = writer.append(&data[..persisted]).await.unwrap();
+            writer = writer.sync().await.unwrap();
+            for chunk in data[persisted..].chunks(97) {
+                (writer, _) = writer.append(chunk).await.unwrap();
+            }
+
+            // Read each range with a cold cache, into a buffer whose stale bytes would show
+            // through anything the read skipped.
+            let ranges = [
+                (0, data.len()),
+                (persisted - 5, 300),
+                (page * 4, page),
+                (data.len() - 13, 64),
+            ];
+            for (offset, len) in ranges {
+                let expected = &data[offset..data.len().min(offset + len)];
+                let mut stale = IoBufMut::from(vec![0xEE; len]);
+                stale.clear();
+                cache_ref.clear();
+                let (buf, read) = writer.read_up_to(offset as u64, len, stale).await.unwrap();
+                assert_eq!(read, expected.len());
+                assert_eq!(buf.as_ref(), expected);
+                cache_ref.clear();
+                let got = writer.read_at(offset as u64, expected.len()).await.unwrap();
+                assert_eq!(got.coalesce().as_ref(), expected);
+            }
         });
     }
 
