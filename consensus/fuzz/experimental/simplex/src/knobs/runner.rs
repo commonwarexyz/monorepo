@@ -2,7 +2,8 @@
 //!
 //! The run is the old target's Standard run of the scenario with three changes:
 //! every honest engine is built by [`spawn_engine`] with the values of the plan,
-//! the run lasts [`MAX_SLEEP_DURATION`] without waiting for progress, and the
+//! the run ends when every honest engine has finalized the required containers or
+//! after [`MAX_SLEEP_DURATION`], whichever comes first, and neither end fails it; the
 //! quiet-run check (a check of progress) is not made. Every other safety check of
 //! the old target runs, with the plan's elector and view retention where they
 //! depend on a knob.
@@ -21,7 +22,7 @@ use crate::{
 };
 use commonware_actor::{Feedback, Unreliable};
 use commonware_consensus::{
-    Handoff,
+    Handoff, IndexSubscription, Monitor as _,
     simplex::{
         ForwardPolicy, SkipBudget, SkipPolicy,
         elector::{Config as ElectorConfig, Elector as _, RoundRobin},
@@ -40,14 +41,16 @@ use commonware_consensus_fuzz_core::{
     utils::{Action, Partition, apply_partition, link_peers},
 };
 use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
+use commonware_macros::select;
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Oracle};
 use commonware_runtime::{
-    Clock, IoBuf, IoBufs, Metrics as _, Runner as _, Supervisor as _, deterministic,
+    Clock, IoBuf, IoBufs, Metrics as _, Runner as _, Spawner as _, Supervisor as _, deterministic,
 };
 use commonware_utils::{
     NonZeroDuration,
     sync::{Mutex, Once},
 };
+use futures::future::join_all;
 use std::{
     cell::RefCell,
     fmt::{self, Write as _},
@@ -753,7 +756,28 @@ where
             initial_partition,
         )
         .await;
-        context.sleep(MAX_SLEEP_DURATION).await;
+        // The wait of the old target where it checks progress, bounded by the time it
+        // gives a run that it does not wait for. Neither end fails the run.
+        let mut finalizers = Vec::new();
+        for (validator, reporter) in reporters.iter_mut() {
+            let required_containers = input.required_containers;
+            let (mut latest, mut monitor): (View, IndexSubscription<View>) =
+                reporter.subscribe().await;
+            finalizers.push(
+                context
+                    .child("finalizer")
+                    .with_attribute("public_key", validator)
+                    .spawn(move |_| async move {
+                        while latest.get() < required_containers {
+                            latest = monitor.recv().await.expect("event missing");
+                        }
+                    }),
+            );
+        }
+        select! {
+            _ = join_all(finalizers) => {},
+            _ = context.sleep(MAX_SLEEP_DURATION) => {},
+        }
 
         let ended_at = context
             .current()
@@ -973,6 +997,10 @@ fn install_report_hook() {
 /// no planted fault and no transcript. A run whose plan holds every default (a
 /// triage re-run) writes its report to the standard output when it starts; any
 /// other run writes it only when it fails, before the failure ends the process.
+///
+/// In a fuzzing build (`cfg(fuzzing)`), a run that returns leaves no record:
+/// [`last_observation`](super::last_observation) then gives `None`, so the run frees
+/// what it allocates. In any other build the record stays, as after every run.
 pub fn fuzz<P: Simplex<Elector = RoundRobin>>(input: FuzzInput) {
     let input = if triage_requested() {
         input.with_default_plan()
@@ -990,6 +1018,8 @@ pub fn fuzz<P: Simplex<Elector = RoundRobin>>(input: FuzzInput) {
     }
     execute::<P>(input, Vec::new(), Stage::Whole, false);
     OWED.with(|owed| owed.borrow_mut().take());
+    #[cfg(fuzzing)]
+    probe::clear();
 }
 
 /// The whole run of `input` with `plants`, recording the transcript. Writes nothing.
@@ -1093,7 +1123,8 @@ mod tests {
             "{observation:?}"
         );
         assert_eq!(observation.checks_returned, CHECKS);
-        assert_eq!(observation.ended_at, Some(MAX_SLEEP_DURATION));
+        let ended_at = observation.ended_at.expect("the run reached the checks");
+        assert!(ended_at < MAX_SLEEP_DURATION, "{ended_at:?}");
     }
 
     #[test]
@@ -1191,6 +1222,7 @@ mod tests {
         let isolated = run_planted::<P>(baseline(KnobPlan::of(&[])), vec![Plant::Isolate]);
         assert!(isolated.finalized.iter().all(|&f| f == 0));
         assert_eq!(isolated.checks_returned, CHECKS);
+        assert_eq!(isolated.ended_at, Some(MAX_SLEEP_DURATION));
         let text = panic_text(|| {
             run_planted::<P>(
                 baseline(KnobPlan::of(&[])),

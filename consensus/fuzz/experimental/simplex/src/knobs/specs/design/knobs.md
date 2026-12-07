@@ -32,7 +32,7 @@ Leader election:
 
 - **leader order.** Alternative: the round-robin rotation in an order that one fixed seed shuffles. The default is the order of the participants. The seed is one whose order differs from the default in the cluster of the old target.
 
-No alternative is a long timer: a run lasts 15 s of simulated time, and a timer of several seconds fires once and leaves the run idle.
+No alternative is a long timer: a run lasts at most 15 s of simulated time, and a timer of several seconds fires once and leaves the run idle.
 
 The code holds the knob table once, in the module `knobs`: each knob with its two values next to each other and its reason in a comment. No other code names an alternative.
 

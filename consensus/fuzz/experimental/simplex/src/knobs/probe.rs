@@ -45,8 +45,8 @@ pub enum Plant<P: Simplex> {
     DefaultOrder,
     /// Every link of the network is removed before the engines start.
     Isolate,
-    /// After the fixed time, the run panics with `no progress` when an honest engine
-    /// finalized no block.
+    /// When the run ends, before the first safety check, the run panics with `no
+    /// progress` when an honest engine finalized no block.
     ProgressCheck,
     /// Runs when the run has ended, before the first safety check, with the
     /// recorder of each honest engine (in build order) and the signing scheme of
@@ -240,7 +240,8 @@ thread_local! {
 }
 
 /// The record of the last run on this thread, filled up to the point that the run
-/// reached, also after a panic. `None` before the first run.
+/// reached, also after a panic. `None` before the first run, and in a fuzzing build
+/// (`cfg(fuzzing)`) after a run of [`fuzz`](super::fuzz) that returned.
 pub fn last_observation() -> Option<Observation> {
     LAST.with(|last| last.borrow().clone())
 }
@@ -248,6 +249,12 @@ pub fn last_observation() -> Option<Observation> {
 /// Starts the record of a new run.
 pub(crate) fn begin() {
     LAST.with(|last| *last.borrow_mut() = Some(Observation::default()));
+}
+
+/// Frees the record of the last run.
+#[cfg(fuzzing)]
+pub(crate) fn clear() {
+    LAST.with(|last| *last.borrow_mut() = None);
 }
 
 /// Changes the record of the current run.
