@@ -106,8 +106,7 @@ pub async fn profile(
 
     // Cache samply binary in S3 if needed and get its download URL
     let bucket = Bucket::create(get_bucket_name()).await?;
-    let downloads = Downloads::new(bucket, access);
-    downloads.check().await?;
+    let downloads = Downloads::new(bucket, access).await?;
 
     // Cache samply archive in S3 and extract it on the instance
     let samply_s3_key = samply_bin_s3_key(SAMPLY_VERSION, arch);

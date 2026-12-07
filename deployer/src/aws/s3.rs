@@ -740,8 +740,15 @@ pub struct Downloads {
 
 impl Downloads {
     /// Returns the downloads of instances that fetch from `bucket` with `access`.
-    pub const fn new(bucket: Bucket, access: ObjectAccess) -> Self {
-        Self { bucket, access }
+    ///
+    /// Fails if the instances could not use the URLs it hands out. In
+    /// [ObjectAccess::InstanceProfile] mode, instances sign each request for the region in its
+    /// URL, which is the bucket client's region, so the bucket must be in that region. Pre-signed
+    /// URLs carry their own signature, so [ObjectAccess::Presigned] mode checks nothing.
+    pub async fn new(bucket: Bucket, access: ObjectAccess) -> Result<Self, Error> {
+        let downloads = Self { bucket, access };
+        downloads.check_region().await?;
+        Ok(downloads)
     }
 
     /// Checks if an object exists in the bucket
@@ -750,11 +757,7 @@ impl Downloads {
     }
 
     /// Checks the bucket's region against the region instances sign their downloads for.
-    ///
-    /// In [ObjectAccess::InstanceProfile] mode, instances sign each request for the region in its
-    /// URL, which is the bucket client's region, so the bucket must be in that region. Pre-signed
-    /// URLs carry their own signature, so [ObjectAccess::Presigned] mode checks nothing.
-    pub async fn check(&self) -> Result<(), Error> {
+    async fn check_region(&self) -> Result<(), Error> {
         if self.access == ObjectAccess::Presigned {
             return Ok(());
         }
@@ -1144,8 +1147,8 @@ mod tests {
         region: Option<&'static str>,
     ) -> Result<(), Error> {
         Downloads::new(bucket_with_region(status, region), access)
-            .check()
             .await
+            .map(|_| ())
     }
 
     /// Answers requests with `statuses` in order and counts them.
@@ -1498,19 +1501,21 @@ mod tests {
 
     #[tokio::test]
     async fn instance_profile_urls_are_not_presigned() {
-        let url = Downloads::new(bucket(client()), ObjectAccess::InstanceProfile)
-            .url(KEY)
-            .await
-            .unwrap();
+        let downloads = Downloads {
+            bucket: bucket(client()),
+            access: ObjectAccess::InstanceProfile,
+        };
+        let url = downloads.url(KEY).await.unwrap();
         assert_eq!(
             url,
             format!("https://{BUCKET}.s3.us-east-1.amazonaws.com/{KEY}")
         );
 
-        let url = Downloads::new(bucket(client()), ObjectAccess::Presigned)
-            .url(KEY)
-            .await
-            .unwrap();
+        let downloads = Downloads {
+            bucket: bucket(client()),
+            access: ObjectAccess::Presigned,
+        };
+        let url = downloads.url(KEY).await.unwrap();
         assert!(url.contains("X-Amz-Signature="), "{url}");
         assert!(url.contains("X-Amz-Expires=21600"), "{url}");
     }
