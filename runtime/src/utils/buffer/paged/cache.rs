@@ -28,6 +28,7 @@ use super::{
 };
 use crate::{BLOB_PAGE_SIZE, Blob, Error, IoBuf, IoBufMut, ReadOptions};
 use ahash::{AHashMap, AHashSet};
+use bytes::buf::UninitSlice;
 use commonware_utils::{
     Widen, cache,
     futures::{Shared, WeakShared},
@@ -699,12 +700,12 @@ impl CacheRef {
     pub(super) fn read_cached(
         &self,
         blob_id: u64,
-        mut buf: &mut [u8],
+        mut buf: &mut UninitSlice,
         mut logical_offset: u64,
     ) -> usize {
         let original_len = buf.len();
         let page_cache = self.cache.read();
-        while !buf.is_empty() {
+        while buf.len() != 0 {
             let count = page_cache.read_at(blob_id, buf, logical_offset);
             if count == 0 {
                 // Cache miss - return how many bytes we successfully read
@@ -757,8 +758,11 @@ impl CacheRef {
                 buf[..src.len()].copy_from_slice(src);
                 let mut done = src.len();
                 while done < buf.len() {
-                    let count =
-                        page_cache.read_at(blob_id, &mut buf[done..], *offset + done as u64);
+                    let count = page_cache.read_at(
+                        blob_id,
+                        UninitSlice::new(&mut buf[done..]),
+                        *offset + done as u64,
+                    );
                     if count == 0 {
                         break;
                     }
@@ -781,19 +785,19 @@ impl CacheRef {
         &self,
         blob: &Arc<B>,
         blob_id: u64,
-        mut buf: &mut [u8],
+        mut buf: &mut UninitSlice,
         mut offset: u64,
     ) -> Result<(), Error> {
         // Read from the page cache or `blob` until the requested data is fully read.
         // Fetch missing pages one at a time and copy consecutive cached pages together.
-        while !buf.is_empty() {
+        while buf.len() != 0 {
             // Resolve the missing page, rechecking for a concurrent fill before fetching.
             let count = self
                 .read_after_page_fault(blob, blob_id, buf, offset)
                 .await?;
             offset += count as u64;
             buf = &mut buf[count..];
-            if buf.is_empty() {
+            if buf.len() == 0 {
                 break;
             }
 
@@ -834,7 +838,7 @@ impl CacheRef {
                         Cache::locate(self.page_size, offset);
                     let len = remaining.min(buf.len());
                     let (piece, rest) = std::mem::take(&mut buf).split_at_mut(len);
-                    if cache.read_at(blob_id, piece, offset) == 0 {
+                    if cache.read_at(blob_id, UninitSlice::new(piece), offset) == 0 {
                         waiting.push((page_num, offset_in_page, piece));
                     }
                     offset += Widen::widen(len);
@@ -931,10 +935,10 @@ impl CacheRef {
         &self,
         blob: &Arc<B>,
         blob_id: u64,
-        buf: &mut [u8],
+        buf: &mut UninitSlice,
         offset: u64,
     ) -> Result<usize, Error> {
-        assert!(!buf.is_empty());
+        assert!(buf.len() != 0);
 
         let (page_num, offset_in_page, _) = Cache::locate(self.page_size, offset);
         trace!(page_num, blob_id, "page fault");
@@ -1104,7 +1108,7 @@ impl Cache {
     /// never more than `self.page_size` or the length of `buf`. The returned bytes won't cross a
     /// page boundary, so multiple reads may be required even if all data in the desired range is
     /// buffered.
-    fn read_at(&self, blob_id: u64, buf: &mut [u8], logical_offset: u64) -> usize {
+    fn read_at(&self, blob_id: u64, buf: &mut UninitSlice, logical_offset: u64) -> usize {
         let (page_num, offset_in_page, remaining) = Self::locate(self.page_size, logical_offset);
         let Some(page) = self.get_page(blob_id, page_num) else {
             return 0;
@@ -1381,17 +1385,17 @@ mod tests {
 
         // Cache stores logical-sized pages.
         let mut buf = vec![0; PAGE_SIZE.get() as usize];
-        let bytes_read = cache.read_at(0, &mut buf, 0);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), 0);
         assert_eq!(bytes_read, 0);
 
         cache.cache(0, &[1; PAGE_SIZE.get() as usize], 0);
-        let bytes_read = cache.read_at(0, &mut buf, 0);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), 0);
         assert_eq!(bytes_read, PAGE_SIZE.get() as usize);
         assert_eq!(buf, [1; PAGE_SIZE.get() as usize]);
 
         // Re-caching the same page overwrites it in place.
         cache.cache(0, &[2; PAGE_SIZE.get() as usize], 0);
-        let bytes_read = cache.read_at(0, &mut buf, 0);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), 0);
         assert_eq!(bytes_read, PAGE_SIZE.get() as usize);
         assert_eq!(buf, [2; PAGE_SIZE.get() as usize]);
 
@@ -1400,11 +1404,11 @@ mod tests {
             cache.cache(0, &[i as u8; PAGE_SIZE.get() as usize], i);
         }
         // Page 0 should have been evicted.
-        let bytes_read = cache.read_at(0, &mut buf, 0);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), 0);
         assert_eq!(bytes_read, 0);
         // Page 1-10 should be in the cache.
         for i in 1u64..11 {
-            let bytes_read = cache.read_at(0, &mut buf, i * PAGE_SIZE_U64);
+            let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), i * PAGE_SIZE_U64);
             assert_eq!(bytes_read, PAGE_SIZE.get() as usize);
             assert_eq!(buf, [i as u8; PAGE_SIZE.get() as usize]);
         }
@@ -1412,7 +1416,7 @@ mod tests {
         // Test reading from an unaligned offset by adding 2 to an aligned offset. The read
         // should be 2 bytes short of a full logical page.
         let mut buf = vec![0; PAGE_SIZE.get() as usize];
-        let bytes_read = cache.read_at(0, &mut buf, PAGE_SIZE_U64 + 2);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), PAGE_SIZE_U64 + 2);
         assert_eq!(bytes_read, PAGE_SIZE.get() as usize - 2);
         assert_eq!(
             &buf[..PAGE_SIZE.get() as usize - 2],
@@ -1436,7 +1440,7 @@ mod tests {
         cache.cache(blob_id, &vec![0xCC; page_size], 1);
         let mut buf = vec![0u8; page_size];
         assert_eq!(
-            cache.read_at(blob_id, &mut buf, PAGE_SIZE_U64),
+            cache.read_at(blob_id, UninitSlice::new(&mut buf), PAGE_SIZE_U64),
             page_size,
             "page 1 should be readable after re-cache"
         );
@@ -1448,7 +1452,7 @@ mod tests {
         // Slot 0 must still be reachable via its live index entry.
         let mut buf = vec![0u8; page_size];
         assert_eq!(
-            cache.read_at(blob_id, &mut buf, PAGE_SIZE_U64),
+            cache.read_at(blob_id, UninitSlice::new(&mut buf), PAGE_SIZE_U64),
             page_size,
             "live page 1 was orphaned by stale-slot eviction"
         );
@@ -1457,7 +1461,7 @@ mod tests {
         // And the newly cached page 2 is also reachable.
         let mut buf = vec![0u8; page_size];
         assert_eq!(
-            cache.read_at(blob_id, &mut buf, PAGE_SIZE_U64 * 2),
+            cache.read_at(blob_id, UninitSlice::new(&mut buf), PAGE_SIZE_U64 * 2),
             page_size
         );
         assert_eq!(buf, vec![0xDD; page_size]);
@@ -1499,7 +1503,7 @@ mod tests {
                 // Read expects logical bytes only (CRCs are stripped).
                 let mut buf = vec![0; PAGE_SIZE.get() as usize];
                 cache_ref
-                    .read_after_miss(&blob, 0, &mut buf, i * PAGE_SIZE_U64)
+                    .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), i * PAGE_SIZE_U64)
                     .await
                     .unwrap();
                 assert_eq!(buf, [i as u8; PAGE_SIZE.get() as usize]);
@@ -1510,7 +1514,7 @@ mod tests {
             for i in 1..11 {
                 let mut buf = vec![0; PAGE_SIZE.get() as usize];
                 cache_ref
-                    .read_after_miss(&blob, 0, &mut buf, i * PAGE_SIZE_U64)
+                    .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), i * PAGE_SIZE_U64)
                     .await
                     .unwrap();
                 assert_eq!(buf, [i as u8; PAGE_SIZE.get() as usize]);
@@ -1566,7 +1570,7 @@ mod tests {
                     let mut read = Box::pin(first_cache.read_after_miss(
                         &first_blob,
                         blob_id,
-                        &mut buf,
+                        UninitSlice::new(&mut buf),
                         0,
                     ));
 
@@ -1596,7 +1600,7 @@ mod tests {
                     .spawn(move |_| async move {
                         let mut buf = vec![0; PAGE_SIZE.get() as usize];
                         second_cache
-                            .read_after_miss(&second_blob, blob_id, &mut buf, 0)
+                            .read_after_miss(&second_blob, blob_id, UninitSlice::new(&mut buf), 0)
                             .await
                             .unwrap();
                         buf
@@ -1694,7 +1698,7 @@ mod tests {
 
             let mut buf = vec![0u8; page.len()];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, 0)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), 0)
                 .await
                 .unwrap();
             assert_eq!(buf, page);
@@ -1702,7 +1706,7 @@ mod tests {
 
             let mut buf = vec![0u8; page.len()];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, 0)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), 0)
                 .await
                 .unwrap();
             assert_eq!(buf, page);
@@ -1712,7 +1716,7 @@ mod tests {
 
             let mut buf = vec![0u8; page.len()];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, 0)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), 0)
                 .await
                 .unwrap();
             assert_eq!(buf, page);
@@ -1743,7 +1747,7 @@ mod tests {
             // Reading from the cache should return the logical bytes.
             let mut buf = vec![0u8; PAGE_SIZE.get() as usize];
             let page_cache = cache_ref.cache.read();
-            let bytes_read = page_cache.read_at(0, &mut buf, aligned_max_offset);
+            let bytes_read = page_cache.read_at(0, UninitSlice::new(&mut buf), aligned_max_offset);
             assert_eq!(bytes_read, PAGE_SIZE.get() as usize);
             assert!(buf.iter().all(|b| *b == 42));
         });
@@ -1780,7 +1784,7 @@ mod tests {
             // range inside page 0, one straddling pages 3-4, and one ending in page 6.
             let mut buf = vec![0u8; page];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, 2 * PAGE_SIZE_U64)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), 2 * PAGE_SIZE_U64)
                 .await
                 .unwrap();
             recordings.clear();
@@ -1813,7 +1817,7 @@ mod tests {
             for (offset, len) in ranges {
                 let mut buf = vec![0u8; len];
                 cache_ref
-                    .read_after_miss(&blob, 0, &mut buf, offset)
+                    .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), offset)
                     .await
                     .unwrap();
             }
@@ -1865,7 +1869,10 @@ mod tests {
                 Err(Error::InvalidChecksum)
             ));
             let mut buf = [0u8; 1];
-            assert_eq!(cache_ref.read_cached(0, &mut buf, PAGE_SIZE_U64), 0);
+            assert_eq!(
+                cache_ref.read_cached(0, UninitSlice::new(&mut buf), PAGE_SIZE_U64),
+                0
+            );
 
             // The intact pages are served on their own.
             let mut bufs = [[0u8; 1]; 2];
@@ -1894,7 +1901,7 @@ mod tests {
             for page in 20..40 {
                 let mut buf = [0u8; 1];
                 cache_ref
-                    .read_after_miss(&blob, 0, &mut buf, page * PAGE_SIZE_U64)
+                    .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), page * PAGE_SIZE_U64)
                     .await
                     .unwrap();
             }
@@ -1935,7 +1942,7 @@ mod tests {
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(2));
             let mut buf = [0u8; 1];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, PAGE_SIZE_U64)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), PAGE_SIZE_U64)
                 .await
                 .unwrap();
             recordings.clear();
@@ -2221,7 +2228,7 @@ mod tests {
     ) -> Result<u8, Error> {
         let mut buf = [0u8; 1];
         cache_ref
-            .read_after_miss(blob, 0, &mut buf, page * PAGE_SIZE_U64)
+            .read_after_miss(blob, 0, UninitSlice::new(&mut buf), page * PAGE_SIZE_U64)
             .await?;
         Ok(buf[0])
     }
@@ -3386,14 +3393,14 @@ mod tests {
             let mut buf = vec![0u8; MIN_PAGE_SIZE as usize];
             let page_cache = cache_ref.cache.read();
             assert_eq!(
-                page_cache.read_at(0, &mut buf, high_offset),
+                page_cache.read_at(0, UninitSlice::new(&mut buf), high_offset),
                 MIN_PAGE_SIZE as usize
             );
             assert!(buf.iter().all(|b| *b == 1));
 
             // Verify the second page was cached correctly.
             assert_eq!(
-                page_cache.read_at(0, &mut buf, high_offset + MIN_PAGE_SIZE),
+                page_cache.read_at(0, UninitSlice::new(&mut buf), high_offset + MIN_PAGE_SIZE),
                 MIN_PAGE_SIZE as usize
             );
             assert!(buf.iter().all(|b| *b == 1));
@@ -3418,7 +3425,7 @@ mod tests {
             let blob_for_task = blob.clone();
             let handle = context.spawn(move |_| async move {
                 let _ = cache_ref_for_task
-                    .read_after_miss(&blob_for_task, blob_id, &mut read_buf, 0)
+                    .read_after_miss(&blob_for_task, blob_id, UninitSlice::new(&mut read_buf), 0)
                     .await;
             });
 
@@ -3470,7 +3477,12 @@ mod tests {
             let blob_for_first = blob.clone();
             let first = context.child("first").spawn(move |_| async move {
                 let _ = cache_ref_for_first
-                    .read_after_miss(&blob_for_first, blob_id, &mut first_buf, 0)
+                    .read_after_miss(
+                        &blob_for_first,
+                        blob_id,
+                        UninitSlice::new(&mut first_buf),
+                        0,
+                    )
                     .await;
             });
             started_rx.await.expect("first read never started");
@@ -3481,7 +3493,12 @@ mod tests {
             let blob_for_second = blob.clone();
             let second = context.child("second").spawn(move |_| async move {
                 cache_ref_for_second
-                    .read_after_miss(&blob_for_second, blob_id, &mut second_buf, 0)
+                    .read_after_miss(
+                        &blob_for_second,
+                        blob_id,
+                        UninitSlice::new(&mut second_buf),
+                        0,
+                    )
                     .await
                     .expect("second read failed");
                 second_buf
@@ -3514,7 +3531,12 @@ mod tests {
             let blob_for_third = blob.clone();
             let third = context.child("third").spawn(move |_| async move {
                 cache_ref_for_third
-                    .read_after_miss(&blob_for_third, blob_id, &mut third_buf, 0)
+                    .read_after_miss(
+                        &blob_for_third,
+                        blob_id,
+                        UninitSlice::new(&mut third_buf),
+                        0,
+                    )
                     .await
                     .expect("third read failed");
                 third_buf
@@ -3551,7 +3573,7 @@ mod tests {
             // The successful fetch should populate the cache for later readers.
             let mut cached = vec![0u8; PAGE_SIZE.get() as usize];
             assert_eq!(
-                cache_ref.read_cached(blob_id, &mut cached, 0),
+                cache_ref.read_cached(blob_id, UninitSlice::new(&mut cached), 0),
                 PAGE_SIZE.get() as usize
             );
             assert_eq!(cached, logical_page);
@@ -3559,7 +3581,7 @@ mod tests {
             // A later read should hit the cached page and avoid touching the blob again.
             let mut fourth_buf = vec![0u8; PAGE_SIZE.get() as usize];
             cache_ref
-                .read_after_miss(&blob, blob_id, &mut fourth_buf, 0)
+                .read_after_miss(&blob, blob_id, UninitSlice::new(&mut fourth_buf), 0)
                 .await
                 .unwrap();
             assert_eq!(fourth_buf, logical_page);
@@ -3597,7 +3619,12 @@ mod tests {
             let blob_for_first = blob.clone();
             let first = context.child("first").spawn(move |_| async move {
                 cache_ref_for_first
-                    .read_after_miss(&blob_for_first, blob_id, &mut first_buf, 0)
+                    .read_after_miss(
+                        &blob_for_first,
+                        blob_id,
+                        UninitSlice::new(&mut first_buf),
+                        0,
+                    )
                     .await
             });
             started_rx.await.expect("first erroring read never started");
@@ -3608,7 +3635,12 @@ mod tests {
             let blob_for_second = blob.clone();
             let second = context.child("second").spawn(move |_| async move {
                 cache_ref_for_second
-                    .read_after_miss(&blob_for_second, blob_id, &mut second_buf, 0)
+                    .read_after_miss(
+                        &blob_for_second,
+                        blob_id,
+                        UninitSlice::new(&mut second_buf),
+                        0,
+                    )
                     .await
             });
 
@@ -3645,13 +3677,16 @@ mod tests {
                 );
             }
             let mut cached = vec![0u8; PAGE_SIZE.get() as usize];
-            assert_eq!(cache_ref.read_cached(blob_id, &mut cached, 0), 0);
+            assert_eq!(
+                cache_ref.read_cached(blob_id, UninitSlice::new(&mut cached), 0),
+                0
+            );
 
             // A later read should start a fresh fetch rather than reusing stale error state.
             let mut third_buf = vec![0u8; PAGE_SIZE.get() as usize];
             assert!(matches!(
                 cache_ref
-                    .read_after_miss(&blob, blob_id, &mut third_buf, 0)
+                    .read_after_miss(&blob, blob_id, UninitSlice::new(&mut third_buf), 0)
                     .await,
                 Err(Error::ReadFailed)
             ));
@@ -3677,11 +3712,21 @@ mod tests {
 
             // Keep the follower suspended while another waiter completes the failed fetch.
             let mut first_buf = vec![0; PAGE_SIZE.get() as usize];
-            let mut first = Box::pin(cache_ref.read_after_miss(&blob, blob_id, &mut first_buf, 0));
+            let mut first = Box::pin(cache_ref.read_after_miss(
+                &blob,
+                blob_id,
+                UninitSlice::new(&mut first_buf),
+                0,
+            ));
             assert!(poll!(&mut first).is_pending());
             started_rx.await.unwrap();
             let mut stale_buf = vec![0; PAGE_SIZE.get() as usize];
-            let mut stale = Box::pin(cache_ref.read_after_miss(&blob, blob_id, &mut stale_buf, 0));
+            let mut stale = Box::pin(cache_ref.read_after_miss(
+                &blob,
+                blob_id,
+                UninitSlice::new(&mut stale_buf),
+                0,
+            ));
             assert!(poll!(&mut stale).is_pending());
             assert_eq!(reads.load(Ordering::Relaxed), 1);
             release_tx.send(()).unwrap();
@@ -3693,7 +3738,12 @@ mod tests {
             *blob.started.lock() = Some(started_tx);
             *blob.release.lock() = Some(release_rx);
             let mut retry_buf = vec![0; PAGE_SIZE.get() as usize];
-            let mut retry = Box::pin(cache_ref.read_after_miss(&blob, blob_id, &mut retry_buf, 0));
+            let mut retry = Box::pin(cache_ref.read_after_miss(
+                &blob,
+                blob_id,
+                UninitSlice::new(&mut retry_buf),
+                0,
+            ));
             assert!(poll!(&mut retry).is_pending());
             started_rx.await.unwrap();
             assert_eq!(reads.load(Ordering::Relaxed), 2);
@@ -3701,8 +3751,12 @@ mod tests {
             // Cancelling the old follower must leave the retry available for new readers to join.
             drop(stale);
             let mut joined_buf = vec![0; PAGE_SIZE.get() as usize];
-            let mut joined =
-                Box::pin(cache_ref.read_after_miss(&blob, blob_id, &mut joined_buf, 0));
+            let mut joined = Box::pin(cache_ref.read_after_miss(
+                &blob,
+                blob_id,
+                UninitSlice::new(&mut joined_buf),
+                0,
+            ));
             assert!(poll!(&mut joined).is_pending());
             assert_eq!(reads.load(Ordering::Relaxed), 2);
             release_tx.send(()).unwrap();
@@ -3772,7 +3826,7 @@ mod tests {
             });
             for (remaining, offset) in ranges {
                 cache_ref
-                    .read_after_miss(&blob, blob_id, remaining, offset)
+                    .read_after_miss(&blob, blob_id, UninitSlice::new(remaining), offset)
                     .await
                     .unwrap();
             }
@@ -3790,7 +3844,10 @@ mod tests {
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(1));
             let blob_id = cache_ref.next_id();
             let mut buf = [0; 8];
-            assert_eq!(cache_ref.read_cached(blob_id, &mut buf, 3), 0);
+            assert_eq!(
+                cache_ref.read_cached(blob_id, UninitSlice::new(&mut buf), 3),
+                0
+            );
             let reads = Arc::new(AtomicUsize::new(0));
             let blob = Arc::new(ControlledBlob {
                 started: Mutex::new(None),
@@ -3800,7 +3857,8 @@ mod tests {
             });
 
             // Another reader may populate the page before the completion future is polled.
-            let completion = cache_ref.read_after_miss(&blob, blob_id, &mut buf, 3);
+            let completion =
+                cache_ref.read_after_miss(&blob, blob_id, UninitSlice::new(&mut buf), 3);
             cache_ref.cache(blob_id, &vec![0x44; PAGE_SIZE.get() as usize], 0);
             completion.await.unwrap();
             assert_eq!(reads.load(Ordering::Relaxed), 0);
@@ -4116,11 +4174,165 @@ mod tests {
         }
 
         let mut buf = vec![sentinel; len];
-        let count = cache_ref.read_cached(blob_id, &mut buf, logical_offset);
+        let count = cache_ref.read_cached(blob_id, UninitSlice::new(&mut buf), logical_offset);
         assert_eq!(count, expected_count);
 
         // The satisfied prefix holds cached bytes; everything past the first fault is untouched.
         assert_eq!(buf[..count], expected_cached_bytes(logical_offset, count));
         assert!(buf[count..].iter().all(|b| *b == sentinel));
+    }
+
+    /// Full pages below the tail of a [filled_view].
+    const FILLED_PAGES: u64 = 4;
+
+    /// Offset of the tail of a [filled_view].
+    const FILLED_TAIL_OFFSET: u64 = FILLED_PAGES * PAGE_SIZE_U64;
+
+    /// Byte no page or tail of these tests holds, used to prefill caller buffers.
+    const STALE: u8 = 0xEE;
+
+    /// The tail of a [filled_view].
+    fn filled_tail() -> Vec<u8> {
+        (0..300).map(|i| 0x80 + (i % 64) as u8).collect()
+    }
+
+    /// A view of [FILLED_PAGES] pages, page `i` filled with byte `i`, followed by `tail`.
+    fn filled_view<'a, B: Blob>(
+        blob: &'a Arc<B>,
+        cache_ref: &'a CacheRef,
+        tail: &'a [u8],
+    ) -> View<'a, B> {
+        View {
+            blob,
+            cache_ref,
+            id: 0,
+            size: FILLED_TAIL_OFFSET + tail.len() as u64,
+            tail_offset: FILLED_TAIL_OFFSET,
+            tail: Tail::Sealed(tail),
+        }
+    }
+
+    /// The bytes a [filled_view] over `tail` holds at `offset..offset + len`.
+    fn filled_bytes(tail: &[u8], offset: u64, len: usize) -> Vec<u8> {
+        (offset..offset + len as u64)
+            .map(|o| {
+                o.checked_sub(FILLED_TAIL_OFFSET)
+                    .map_or((o / PAGE_SIZE_U64) as u8, |in_tail| tail[in_tail as usize])
+            })
+            .collect()
+    }
+
+    /// An empty buffer of `capacity` bytes that all hold [STALE], like a reused buffer.
+    fn stale_buf(capacity: usize) -> IoBufMut {
+        let mut buf = IoBufMut::from(vec![STALE; capacity]);
+        buf.clear();
+        buf
+    }
+
+    /// Compare every byte `read_at` returns for the range. An unwritten byte is an
+    /// uninitialized read, which Miri reports.
+    async fn assert_read_at<B: Blob>(view: View<'_, B>, tail: &[u8], offset: u64, len: usize) {
+        let got = view.read_at(offset, len).await.unwrap().coalesce();
+        assert_eq!(got.as_ref(), filled_bytes(tail, offset, len));
+    }
+
+    /// Compare every byte `read_up_to` returns when asked for more than the range, into a
+    /// buffer that holds [STALE] and into a new one. An unwritten byte keeps [STALE] in the
+    /// first and is an uninitialized read, which Miri reports, in the second.
+    async fn assert_read_up_to<B: Blob>(view: View<'_, B>, tail: &[u8], offset: u64, len: usize) {
+        let want = len + 5;
+        let available = (view.size - offset).min(want as u64) as usize;
+        for buf in [stale_buf(want), IoBufMut::with_capacity(want)] {
+            let result = view.read_up_to(offset, want, buf).await;
+            if available == 0 {
+                assert!(matches!(result, Err(Error::BlobInsufficientLength)));
+                continue;
+            }
+            let (buf, read) = result.unwrap();
+            assert_eq!(read, available);
+            assert_eq!(buf.as_ref(), filled_bytes(tail, offset, available));
+        }
+    }
+
+    /// Every byte `read_at` and `read_up_to` return was written, whichever of the tail, the
+    /// cache, and the blob served it.
+    #[commonware_macros::test_group("miri")]
+    #[rstest]
+    // A one-page cache evicts on every miss.
+    #[case::one_page(1, &[])]
+    // A larger cache starts cold.
+    #[case::cold(8, &[])]
+    // Alternate pages are cached, so hits and misses interleave within one read.
+    #[case::alternate_pages_cached(8, &[0, 2])]
+    #[test_traced]
+    fn test_view_reads_write_every_returned_byte(
+        #[case] capacity: usize,
+        #[case] cached: &'static [u64],
+    ) {
+        deterministic::Runner::default().start(|_| async move {
+            let tail = filled_tail();
+            let size = FILLED_TAIL_OFFSET + tail.len() as u64;
+            let ranges = [
+                // Inside the tail, inside one page, and across a page boundary.
+                (FILLED_TAIL_OFFSET + 7, 100),
+                (0, PAGE_SIZE.get() as usize),
+                (PAGE_SIZE_U64 - 3, 6),
+                // Across the last page and the tail, and the whole blob.
+                (FILLED_TAIL_OFFSET - 24, 74),
+                (0, size as usize),
+                // Empty, inside the blob and at its end.
+                (5, 0),
+                (size, 0),
+            ];
+
+            // Each read starts from a fresh cache holding only the `cached` pages.
+            for (offset, len) in ranges {
+                for up_to in [false, true] {
+                    let (blob, mut opens) = GatedBlob::new(FILLED_PAGES as usize);
+                    open(&mut opens);
+                    let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
+                    for &page in cached {
+                        read_first_byte(&blob, &cache_ref, page).await.unwrap();
+                    }
+                    let view = filled_view(&blob, &cache_ref, &tail);
+                    if up_to {
+                        assert_read_up_to(view, &tail, offset, len).await;
+                    } else {
+                        assert_read_at(view, &tail, offset, len).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// `read_at` served by another reader's fetch and batch still returns only written bytes.
+    #[commonware_macros::test_group("miri")]
+    #[test_traced]
+    fn test_view_read_at_joins_other_readers() {
+        deterministic::Runner::default().start(|_| async move {
+            let tail = filled_tail();
+            let len = FILLED_TAIL_OFFSET as usize + tail.len();
+            let (blob, mut opens) = GatedBlob::new(FILLED_PAGES as usize);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(8));
+            let view = filled_view(&blob, &cache_ref, &tail);
+
+            // A fetch of page 0 and a batch of pages 1-3 are in flight.
+            let mut fetch = pin!(read_first_byte(&blob, &cache_ref, 0));
+            assert!(poll!(fetch.as_mut()).is_pending());
+            let mut batch = pin!(read_first_bytes(&blob, &cache_ref, &[1, 2, 3]));
+            assert!(poll!(batch.as_mut()).is_pending());
+
+            // The read joins them instead of reading any page again.
+            let mut read = pin!(view.read_at(0, len));
+            assert!(poll!(read.as_mut()).is_pending());
+            open(&mut opens);
+            let got = read.await.unwrap().coalesce();
+            assert_eq!(got.as_ref(), filled_bytes(&tail, 0, len));
+            assert_eq!(fetch.await.unwrap(), 0);
+            assert_eq!(batch.await.unwrap(), [1, 2, 3]);
+            for page in 0..FILLED_PAGES as usize {
+                assert_eq!(blob.reads_of(page), 1);
+            }
+        });
     }
 }

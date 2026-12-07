@@ -130,6 +130,11 @@ impl<B: Blob> Sealed<B> {
     ///
     /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns
     /// an error if no bytes are available at the given offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bufs` has less capacity than the number of bytes read, the smaller of `len` and
+    /// the bytes available at `offset`.
     pub async fn read_up_to(
         &self,
         offset: u64,
