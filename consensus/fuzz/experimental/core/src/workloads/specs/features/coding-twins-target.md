@@ -14,7 +14,7 @@ As in the standard Twins target, the Byzantine identity runs as two instances wi
 - Both instances build and propose their own blocks, each to its half of the Twins split (R25). So one round can have two Byzantine blocks that differ in validity (R24).
 - Every block that the Byzantine identity builds carries a valid or a forged operation. The workload does not check the two instances; honest nodes verify their blocks (R10).
 - A block of an instance is made only during the run, so it appears only in the failure text (R22).
-- A run in which an instance builds a forged operation checks safety only (R15).
+- A run in which an instance builds a forged operation checks safety only (R15). A block with a header fault does not count: honest nodes refuse it for its header.
 - The operation rides in the timestamp of the block, as in the other targets: the coding block of the fuzz application wraps the same block (`end_to_end/coding_stack.rs`, `CodingB`), so no code under test changes (R3).
 - No node of this target starts from a floor: its basic target has no floor start. [floor-start.md](floor-start.md) does not apply here.
 - A test shows that its inputs reach two blocks of one round that differ in validity, each verified by an honest node (R24).

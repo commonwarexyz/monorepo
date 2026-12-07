@@ -201,9 +201,10 @@ struct RingRun {
     byzantine: Mutex<HashMap<Sha256Digest, bool>>,
     /// The marks given so far, by round.
     marks: Mutex<HashMap<(u64, u64), u32>>,
-    /// The Byzantine blocks that are not valid.
+    /// The Byzantine blocks that are not valid and have no header fault.
     refused_blocks: RefusedBlocks,
-    /// Set once the Byzantine identity built a block that is not valid.
+    /// Set once the Byzantine identity built a block that is not valid and
+    /// has no header fault.
     safety_only: Arc<AtomicBool>,
     /// The blocks honest nodes verified, by round.
     verified: Mutex<BTreeMap<(u64, u64), Vec<Sha256Digest>>>,
@@ -319,13 +320,18 @@ impl RingRun {
         *mark
     }
 
-    /// Records that a Byzantine block `digest` of `round` was built.
-    fn record_built(&self, digest: Sha256Digest, entry: ByzantineEntry) {
+    /// Records that a Byzantine block `digest` of `round` was built. A block
+    /// that is not valid enters the refused-block record and makes the run
+    /// safety-only, unless it has a header fault: honest nodes refuse such a
+    /// block for its header and never judge its operation.
+    fn record_built(&self, digest: Sha256Digest, entry: ByzantineEntry, header_fault: bool) {
         self.byzantine.lock().insert(digest, entry.valid);
         self.built.lock().push(entry);
         if !entry.valid {
-            self.refused_blocks.lock().insert(digest);
-            self.safety_only.store(true, Ordering::Relaxed);
+            if !header_fault {
+                self.refused_blocks.lock().insert(digest);
+                self.safety_only.store(true, Ordering::Relaxed);
+            }
             byzantine::record(RING_FORGED_INVALID);
         }
     }
@@ -584,6 +590,7 @@ impl<C> RingNode<C> {
                 kind: recipe.kind(),
                 valid,
             },
+            self.block_contexts.is_corrupted(&template.digest()),
         );
         forged
     }
@@ -838,6 +845,7 @@ impl Stamps for DisseminationStamps {
                 kind: op.kind(),
                 valid,
             },
+            false,
         );
     }
 }
@@ -1572,8 +1580,8 @@ where
 /// in place of the double voter: both instances of the Byzantine identity
 /// build and propose their own blocks, each to its half of the split. Every
 /// Byzantine block carries a valid or a forged operation, one half each, put
-/// in after its header fault; a run in which one is not valid checks safety
-/// only. Instantiate with the `P` of the basic target.
+/// in after its header fault; a run in which one without a header fault is not
+/// valid checks safety only. Instantiate with the `P` of the basic target.
 pub fn fuzz_marshal_coding_twins_ring<P>(input: RingTwinsInput)
 where
     P: Simplex,
@@ -1697,6 +1705,41 @@ mod tests {
         reach::reset();
         run_coding_twins_ring::<SimplexCertificateMock>(decode_twins(&bytes));
         assert!(reach::count(WORKLOAD_APPLIED) > 0, "coding");
+    }
+
+    /// A coding Twins ring run in which every Byzantine block has the
+    /// `WrongParent` header fault, in the configuration whose liveness the
+    /// basic target checks: honest nodes refuse those blocks for their
+    /// header, so the run keeps its liveness check and records no refused
+    /// block.
+    #[test]
+    fn header_faulted_blocks_keep_the_liveness_check() {
+        let mut input = decode_twins(&[0u8; 64]).base;
+        input.marshal = MarshalMode::Coding;
+        // Stack selector: always-accept application, `WrongParent` fault.
+        input.raw_bytes.push(0b1000_0000);
+        input.handoff = Handoff::Wait;
+        input.optimistic_views = commonware_consensus::types::ViewDelta::zero();
+        input.term_length = commonware_consensus::types::TermLength::ONE;
+        input.fault_scope = super::super::coding_stack::FaultScope::Term;
+        let bytes = vec![1u8; 64];
+        let (size, stream) = RingStream::open(bytes.clone());
+        let run = Arc::new(RingRun::new(Ring::first(size), bytes, None, Some(stream)));
+        run_coding_twins_workload::<SimplexCertificateMock, _>(
+            input,
+            None,
+            RingTwinsWorkload { run: run.clone() },
+            SecondInstance::Engine,
+        );
+        assert!(
+            run.built.lock().iter().any(|entry| !entry.valid),
+            "no header-faulted Byzantine block was built"
+        );
+        assert!(!run.safety_only.load(Ordering::Relaxed), "liveness excused");
+        assert!(
+            run.refused_blocks.lock().is_empty(),
+            "refused blocks recorded"
+        );
     }
 
     #[test]

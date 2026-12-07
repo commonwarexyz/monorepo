@@ -46,7 +46,7 @@ R13. The empty input of the first target MUST keep the baseline of its basic tar
 
 R14. The workload MUST add safety checks only: the comparison and the ring check. It MUST NOT check the progress of a workload.
 
-R15. A workload target MUST keep the liveness check of its basic target, in the runs in which the basic target makes it. One exception: a run in which a Byzantine block carries a forged operation MUST check safety only, as the basic target does for a Byzantine block that the honest nodes refuse.
+R15. A workload target MUST keep the liveness check of its basic target, in the runs in which the basic target makes it. One exception: a run in which a Byzantine block carries a forged operation MUST check safety only, as the basic target does for a Byzantine block that the honest nodes refuse. Only a block that honest nodes refuse for its operation counts: a Byzantine block with a header fault, which honest nodes refuse for its header, such as a parent field that names no block, MUST NOT make the run safety-only (decided 2026-12-07).
 
 ## The targets
 
