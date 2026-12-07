@@ -938,7 +938,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
 
     /// Unpin peaks from sizes before the current one. Nothing is written.
     pub(crate) fn flush(&mut self) {
-        Arc::make_mut(&mut self.mem).compact(&self.pins);
+        self.mem = Arc::new(self.mem.compacted(&self.pins));
         self.update_metrics();
     }
 
@@ -949,14 +949,8 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
     /// earlier sizes, for applied batches until the next [Self::flush].
     #[commonware_macros::stability(ALPHA)]
     pub(crate) fn snapshot(&self) -> Self {
-        let mut pinned = self.mem.nodes_to_pin(self.leaves());
-        pinned.extend(&self.pins);
         Self {
-            mem: Arc::new(Mem::from_pruned_with_retained(
-                self.size(),
-                pinned,
-                Vec::new(),
-            )),
+            mem: Arc::new(self.mem.compacted(&self.pins)),
             ..self.clone()
         }
     }

@@ -130,8 +130,7 @@ impl<F: Family, D: Digest> Mem<F, D> {
     /// Build a pruned structure that retains nodes above the prune boundary.
     ///
     /// Like `from_components` but also accepts retained nodes (stored in the
-    /// `nodes` deque). Used by the grafted MMR, which has no disk fallback, and by a snapshot of
-    /// an authenticated journal, which retains no nodes.
+    /// `nodes` deque). Used by the grafted MMR which has no disk fallback.
     #[cfg(feature = "std")]
     pub(crate) fn from_pruned_with_retained(
         pruning_boundary: Position<F>,
@@ -377,15 +376,20 @@ impl<F: Family, D: Digest> Mem<F, D> {
         Ok(())
     }
 
-    /// Drop every retained node and pinned node except the peaks at the current size and `keep`.
+    /// A copy that retains no nodes and pins only the peaks at the current size and `keep`.
     ///
     /// # Panics
     ///
     /// Panics if a peak at the current size is neither retained nor pinned.
     #[cfg(any(feature = "std", test))]
-    pub(crate) fn compact(&mut self, keep: &BTreeMap<Position<F>, D>) {
-        self.prune_to_loc(self.leaves());
-        self.pinned_nodes.extend(keep);
+    pub(crate) fn compacted(&self, keep: &BTreeMap<Position<F>, D>) -> Self {
+        let mut pinned_nodes = self.nodes_to_pin(self.leaves());
+        pinned_nodes.extend(keep);
+        Self {
+            nodes: VecDeque::new(),
+            pruning_boundary: self.size(),
+            pinned_nodes,
+        }
     }
 
     /// Pin extra nodes. It's up to the caller to ensure this set is valid.
@@ -603,7 +607,7 @@ mod tests {
         mem.skip_to(leaves, peaks).unwrap();
         assert_eq!(mem.size(), reference.size());
         assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
-        mem.compact(&BTreeMap::new());
+        let mut mem = mem.compacted(&BTreeMap::new());
         assert_eq!(mem.pinned_nodes, reference.nodes_to_pin(leaves));
         assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
 
