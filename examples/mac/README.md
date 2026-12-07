@@ -104,7 +104,15 @@ of one full window (65 pending submissions).
 
 The running example confirms transactions by the executed record produced in the next block (way 2
 in the paper). Way 1 (`report::fast_path`) is implemented and unit tested in the library but is
-not wired into the running node. After each block executes, every validator's `Publisher` signs a
+not wired into the running node. When a validator configures a store, each archived `Executed`
+block retains its `settled` and `pending` transfer lists (tagged `0x01`) for `Publisher`. When
+no store is configured, archived `Executed` blocks omit both transfer lists (tagged `0x00`) and
+the next height reads the parent's pending transfers from a 1-block memory cache or, after a
+restart, from marshal's finalized block archive. Whether a store is configured is fixed for a
+validator's data directory and is checked at startup against any non-genesis executed tip (if the
+store setting changes after a crash with executed blocks archived above a genesis cursor, the
+executor's `execution is not deterministic` panic can also fire on replay). After
+each block executes with a store configured, the validator's `Publisher` signs a
 `PublishedBlock` containing the settled transactions (applied or dropped, with rejected entries
 omitted) and writes it to an Exoware store. Clients and standalone readers run `BlockStream` to
 accept each height once `f + 1` distinct validators sign the identical record. Clients also confirm
@@ -183,7 +191,9 @@ process.
   derived tag length, and key epoch length, followed by `executed block` with the executed
   height, executed block digest, QMDB state target, settled count, and pending count as blocks
   finalize. A transfer appears as `pending=1` in the block that orders it and `settled=1` in
-  the next block once `R` arrives.
+  the next block once `R` arrives. The logged executed block digest differs between validators
+  with a store (full form) and without a store (compact form) at the same height, so compare
+  `state` (the QMDB state target) across mixed validators.
 - The user logs `user online` once it holds keys for an open epoch from at least `4f + 1`
   validators, logs `accepted block` for each block accepted by its live `BlockStream`,
   and logs `transfer applied` once an accepted block marks the transfer applied or `f + 1`

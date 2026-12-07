@@ -5,12 +5,13 @@
 //! 1. Seed genesis balances into an empty account QMDB (skipped on restart).
 //! 2. Initialize and start the durable [`Checker`].
 //! 3. Create the local [`SharedPool`] and bind the session [`Server`].
-//! 4. Initialize [`ordered::Stateful`] and [`Executor`] (no checkpoints, no pruning).
-//! 5. Initialize marshal `Actor` and create [`Gated`] (creating [`NotarizationCache`] before
-//!    Simplex replays its journal).
+//! 4. Initialize the shards engine, marshal `Actor`, and column receiver.
+//! 5. Initialize [`Ledger`] (full when `store` is `Some`, compact backed by marshal when `None`),
+//!    [`ordered::Stateful`], [`Executor`] (no checkpoints, no pruning), [`Gated`] (creating
+//!    [`NotarizationCache`] before Simplex replays its journal), and Simplex.
 //! 6. Start session server, column receiver, broadcast, marshal, Simplex, executor,
-//!    and ordered stateful actor, await the opened [`crate::ledger::Databases`] handle, then start the
-//!    optional executed block [`Publisher`].
+//!    and ordered stateful actor, await the opened [`crate::ledger::Databases`] handle, then start
+//!    the optional executed block [`Publisher`].
 
 use crate::{
     CONSENSUS_NAMESPACE, P2P_NAMESPACE,
@@ -137,9 +138,10 @@ pub struct Channels<S, R> {
 /// Configuration for a single validator node.
 ///
 /// Chain-defining and storage-layout parameters (`participants`, `genesis_balances`,
-/// `max_transactions`, `binding`, `tag_bits`, `key_epoch_length`, `qmdb_items_per_blob`, and
-/// `archive_items_per_section`) are fixed at genesis and must not be changed across restarts on
-/// existing storage.
+/// `max_transactions`, `binding`, `tag_bits`, `key_epoch_length`, `qmdb_items_per_blob`,
+/// `archive_items_per_section`, and whether `store` is `Some` or `None`) are fixed at genesis
+/// and must not be changed across restarts on existing storage. Startup asserts that any
+/// non-genesis executed tip matches whether `store` is configured.
 #[derive(Clone)]
 pub struct Config<St: Store = ExowareStore> {
     /// Validator ML-DSA-65 private key (signs consensus votes, p2p and session handshakes, and
@@ -199,6 +201,12 @@ pub struct Config<St: Store = ExowareStore> {
     /// signature verification, and settlement (`None` uses [`Sequential`]).
     pub parallel_threads: Option<NonZeroUsize>,
     /// Optional store for publishing signed executed block records.
+    ///
+    /// When `Some`, archived [`Executed`] blocks retain `settled` and `pending` transfer lists for
+    /// [`Publisher`]. When `None`, archived [`Executed`] blocks omit both transfer lists and the
+    /// next height reads the parent's pending transfers from memory or marshal's archive. The
+    /// stored form of a data directory never changes and is checked at startup against any
+    /// non-genesis executed tip.
     pub store: Option<St>,
 }
 
@@ -303,17 +311,17 @@ pub struct Validator<E: StorageContext> {
 }
 
 impl<E: StorageContext> Validator<E> {
-    /// Stops the session listener, detaches the account reader and drains active session
-    /// tasks before aborting the remaining validator tasks.
+    /// Stops the session listener, drains active sessions, and aborts and awaits the executor
+    /// before aborting marshal and the remaining validator tasks.
     pub async fn stop(self) {
         self.session_handle.abort();
         let _ = self.session_handle.await;
         self.sessions.shutdown().await;
         self.executor_handle.abort();
+        let _ = self.executor_handle.await;
         for handle in &self.handles {
             handle.abort();
         }
-        let _ = self.executor_handle.await;
         for handle in self.handles {
             let _ = handle.await;
         }
@@ -374,27 +382,48 @@ const P2P_MESSAGE_RATE: Quota = Quota::per_second(NZU32!(256));
 /// Default acknowledgement window shared by marshal and the block executor.
 pub(crate) const DEFAULT_MAX_PENDING_ACKS: usize = 8;
 
-/// Wraps an [`Execute`] implementation so [`Executor::init`] seeds the submission pool's
-/// processed height from the resumed executed tip before sessions accept submissions.
+/// Wraps an [`Execute`] implementation so [`Executor::init`] verifies that any resumed
+/// non-genesis executed tip matches the configured store mode and seeds the submission pool's
+/// processed height before sessions accept submissions.
 #[derive(Clone)]
 struct PoolResumingExecute<X> {
     inner: X,
     pool: SharedPool,
+    expect_transfers: bool,
 }
 
 impl<E, X> Execute<E> for PoolResumingExecute<X>
 where
     E: StorageContext + CryptoRng + Spawner,
-    X: Execute<E>,
+    X: Execute<E, Input = Block, Block = Executed>,
 {
-    type Input = X::Input;
-    type Block = X::Block;
+    type Input = Block;
+    type Block = Executed;
 
     fn genesis(&mut self) -> impl Future<Output = Self::Block> + Send {
         self.inner.genesis()
     }
 
     fn resume(&mut self, tip: Digested<Self::Block>) {
+        if !tip.height().is_zero() {
+            let has_transfers = tip.inner().transfers.is_some();
+            assert_eq!(
+                has_transfers,
+                self.expect_transfers,
+                "store presence changed on existing storage at height {}: archived executed blocks {}, but config.store is {}",
+                tip.height(),
+                if has_transfers {
+                    "retain transfer lists"
+                } else {
+                    "omit transfer lists"
+                },
+                if self.expect_transfers {
+                    "Some"
+                } else {
+                    "None"
+                },
+            );
+        }
         self.pool.on_executed(tip.height(), std::iter::empty());
         self.inner.resume(tip);
     }
@@ -719,63 +748,8 @@ where
         None => (None, None),
     };
 
-    // 4. Initialize ordered::Stateful and Executor (Start::Genesis, no checkpoints, no pruning).
-    let ledger = Ledger::new_with_strategy(
-        config.participants.clone(),
-        genesis_target,
-        my_index,
-        key_epocher.clone(),
-        pool.clone(),
-        checker_mb.clone(),
-        session_mb.clone(),
-        publisher_wake,
-        strategy.clone(),
-    );
-    let (stateful_actor, stateful_mb) = ordered::Stateful::init(
-        context.child("stateful"),
-        ordered::Config {
-            application: ledger,
-            db_config,
-            resolvers: NoopResolver::<E, Par>::default(),
-            sync_config: SyncEngineConfig {
-                fetch_batch_size: NZU64!(16),
-                apply_batch_size: NZU64!(64),
-                max_outstanding_requests: NZUsize!(4),
-            },
-            mailbox_size: NZUsize!(128),
-            prune_config: None,
-            strategy: strategy.clone(),
-        },
-    );
-    type MarshalMb = MarshalMailbox<ConsensusScheme, MarshalVariant>;
-    let (executor_actor, executor_inbox, chain) =
-        Executor::<_, _, MarshalMb, _, TwoCap, Exact, Par>::init(
-            context.child("executor"),
-            executor::Config {
-                execute: PoolResumingExecute {
-                    inner: stateful_mb.clone(),
-                    pool: pool.clone(),
-                },
-                consumer: stateful_mb.clone(),
-                ack_window: config.max_pending_acks,
-                epoch: Epoch::zero(),
-                start: executor::Start::Genesis,
-                store: StoreConfig {
-                    partition_prefix: format!("{prefix}-exec"),
-                    translator: TwoCap,
-                    page_cache: config.page_cache.clone(),
-                    items_per_section: config.archive_items_per_section,
-                    write_buffer: config.write_buffer,
-                    replay_buffer: config.replay_buffer,
-                    codec_config: max_transactions,
-                },
-                mailbox_size: NZUsize!(128),
-                strategy: strategy.clone(),
-            },
-        )
-        .await;
-
-    // 5. Initialize shards engine, marshal, column receiver, Application, Marshaled, and Gated.
+    // 4. Initialize shards engine, marshal, and column receiver before Ledger so compact mode
+    // receives the marshal mailbox directly.
     let block_cfg = BlockCfg {
         participants: n,
         max_transactions,
@@ -887,6 +861,79 @@ where
         },
     )
     .await;
+
+    // 5. Initialize Ledger, ordered::Stateful, Executor (Start::Genesis, no checkpoints, no
+    // pruning), Application, Marshaled, Gated, and Simplex.
+    let expect_transfers = publisher_wake.is_some();
+    let ledger = match publisher_wake {
+        Some(wake) => Ledger::new_with_strategy(
+            config.participants.clone(),
+            genesis_target,
+            my_index,
+            key_epocher.clone(),
+            pool.clone(),
+            checker_mb.clone(),
+            session_mb.clone(),
+            Some(wake),
+            strategy.clone(),
+        ),
+        None => Ledger::compact_with_strategy(
+            config.participants.clone(),
+            genesis_target,
+            my_index,
+            key_epocher.clone(),
+            pool.clone(),
+            checker_mb.clone(),
+            session_mb.clone(),
+            marshal.clone(),
+            config.max_pending_acks,
+            strategy.clone(),
+        ),
+    };
+    let (stateful_actor, stateful_mb) = ordered::Stateful::init(
+        context.child("stateful"),
+        ordered::Config {
+            application: ledger,
+            db_config,
+            resolvers: NoopResolver::<E, Par>::default(),
+            sync_config: SyncEngineConfig {
+                fetch_batch_size: NZU64!(16),
+                apply_batch_size: NZU64!(64),
+                max_outstanding_requests: NZUsize!(4),
+            },
+            mailbox_size: NZUsize!(128),
+            prune_config: None,
+            strategy: strategy.clone(),
+        },
+    );
+    type MarshalMb = MarshalMailbox<ConsensusScheme, MarshalVariant>;
+    let (executor_actor, executor_inbox, chain) =
+        Executor::<_, _, MarshalMb, _, TwoCap, Exact, Par>::init(
+            context.child("executor"),
+            executor::Config {
+                execute: PoolResumingExecute {
+                    inner: stateful_mb.clone(),
+                    pool: pool.clone(),
+                    expect_transfers,
+                },
+                consumer: stateful_mb.clone(),
+                ack_window: config.max_pending_acks,
+                epoch: Epoch::zero(),
+                start: executor::Start::Genesis,
+                store: StoreConfig {
+                    partition_prefix: format!("{prefix}-exec"),
+                    translator: TwoCap,
+                    page_cache: config.page_cache.clone(),
+                    items_per_section: config.archive_items_per_section,
+                    write_buffer: config.write_buffer,
+                    replay_buffer: config.replay_buffer,
+                    codec_config: max_transactions,
+                },
+                mailbox_size: NZUsize!(128),
+                strategy: strategy.clone(),
+            },
+        )
+        .await;
 
     let notarizations = NotarizationCache::new();
     let built = BuiltColumns::new();

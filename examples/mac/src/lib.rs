@@ -138,8 +138,8 @@
 //!    `Dropped`. Each account tracks its lowest unconsumed nonce (`base`) plus a 64-bit run-ahead
 //!    bitmap covering `base + 1 ..= base + 64`: in-window unconsumed nonces apply in any order,
 //!    while replays, `u64::MAX`, and nonces beyond `base + 64` settle `Dropped` without changing
-//!    account state. Each validator publishes signed executed block records to an Exoware store
-//!    via [`publish::Publisher`], and clients read verified records through
+//!    account state. Validators configured with an Exoware store publish signed executed block
+//!    records via [`publish::Publisher`], and clients read verified records through
 //!    [`publish::BlockStream`]. `Applied` is the only outcome the client concludes. A transfer is
 //!    applied once an accepted block (`f + 1` matching validator signatures) marks it applied, or
 //!    `f + 1` distinct validators report an account state with `consumed(nonce)` (below `base` or
@@ -167,7 +167,12 @@
 //! The [`publish`] module writes each validator's execution records signed under
 //! [`PUBLISH_NAMESPACE`] to an Exoware store and reads them back through [`publish::BlockStream`].
 //! A reader accepts a height once `f + 1` distinct validators sign the identical record for that
-//! height.
+//! height. When a validator configures a store, each archived [`types::Executed`] block retains
+//! its `settled` and `pending` transfer lists for [`publish::Publisher`]. When no store is
+//! configured, archived [`types::Executed`] blocks omit both transfer lists, and execution reads
+//! the parent block's pending transfers from a 1-block memory cache of the parent input block or,
+//! after a restart, from marshal's finalized block archive. Whether a store is configured is fixed
+//! for a validator's data directory and checked at startup against any non-genesis executed tip.
 
 /// Namespace for validator-to-validator p2p handshakes.
 pub const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_MAC_P2P";

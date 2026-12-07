@@ -662,11 +662,73 @@ impl Read for Outcome {
     }
 }
 
+/// Transfer lists retained inside an [`Executed`] block when a publisher store is configured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutedTransfers {
+    /// Per-transaction outcomes for the parent block's pending transactions.
+    pub settled: Vec<(Account, Sha256Digest, Outcome)>,
+    /// Transactions of the current input block, awaiting the next block's notarization.
+    pub pending: Vec<Transaction>,
+}
+
+impl ExecutedTransfers {
+    /// Constructs empty `settled` and `pending` transfer lists.
+    pub const fn empty() -> Self {
+        Self {
+            settled: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl Write for ExecutedTransfers {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.settled.write(buf);
+        self.pending.write(buf);
+    }
+}
+
+impl EncodeSize for ExecutedTransfers {
+    fn encode_size(&self) -> usize {
+        self.settled.encode_size() + self.pending.encode_size()
+    }
+}
+
+impl Read for ExecutedTransfers {
+    /// Maximum number of transactions in `settled` and in `pending` (clamped to
+    /// [`Report::MAX_ENTRIES`]).
+    type Cfg = usize;
+
+    fn read_cfg(buf: &mut impl Buf, &max_transactions: &Self::Cfg) -> Result<Self, Error> {
+        let max_txs = Report::clamp_entries(max_transactions);
+        let range = RangeCfg::from(..=max_txs);
+        let settled =
+            Vec::<(Account, Sha256Digest, Outcome)>::read_cfg(buf, &(range, ((), (), ())))?;
+        let pending = Vec::<Transaction>::read_cfg(buf, &(range, ()))?;
+        Ok(Self { settled, pending })
+    }
+}
+
 /// Executed block archived by the executor for each finalized input block.
 ///
-/// Settles the parent executed block's `pending` transactions using the current input's
-/// notarization `R`, commits to the resulting QMDB state target, and carries the current input's
-/// transactions forward as `pending`.
+/// Settles the parent block's pending transactions using the current input's notarization `R`
+/// and commits to the resulting QMDB state target. Blocks are stored in one of two forms
+/// selected by whether the validator configures a publisher store:
+///
+/// ```text
+/// Full form (store configured, and genesis):
+///   +--------+--------+-------+--------+-------+------+---------+---------+
+///   | height | parent | input | leader | state | 0x01 | settled | pending |
+///   +--------+--------+-------+--------+-------+------+---------+---------+
+///
+/// Compact form (no store configured, height >= 1):
+///   +--------+--------+-------+--------+-------+------+
+///   | height | parent | input | leader | state | 0x00 |
+///   +--------+--------+-------+--------+-------+------+
+/// ```
+///
+/// In the compact form, `transfers` is `None` and the next height reads the parent's pending
+/// transfers from memory or, after a restart, from marshal's finalized block archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Executed {
     /// Executed chain height (0 for genesis).
@@ -677,12 +739,10 @@ pub struct Executed {
     pub input: Option<Sha256Digest>,
     /// Participant index of the input block's leader (`None` at genesis).
     pub leader: Option<Participant>,
-    /// Committed QMDB sync target after applying `settled`.
+    /// Committed QMDB sync target after applying the parent's settled transfers.
     pub state: StateTarget,
-    /// Per-transaction outcomes for the parent block's pending transactions.
-    pub settled: Vec<(Account, Sha256Digest, Outcome)>,
-    /// Transactions of the current input block, awaiting the next block's notarization.
-    pub pending: Vec<Transaction>,
+    /// Retained transfer lists when a publisher store is configured, or `None` in compact form.
+    pub transfers: Option<ExecutedTransfers>,
 }
 
 impl Executed {
@@ -694,9 +754,18 @@ impl Executed {
             input: None,
             leader: None,
             state,
-            settled: Vec::new(),
-            pending: Vec::new(),
+            transfers: Some(ExecutedTransfers::empty()),
         }
+    }
+
+    /// Returns the retained settled outcomes, or `None` for a compact block.
+    pub fn settled(&self) -> Option<&[(Account, Sha256Digest, Outcome)]> {
+        self.transfers.as_ref().map(|t| t.settled.as_slice())
+    }
+
+    /// Returns the retained pending transactions, or `None` for a compact block.
+    pub fn pending(&self) -> Option<&[Transaction]> {
+        self.transfers.as_ref().map(|t| t.pending.as_slice())
     }
 }
 
@@ -707,8 +776,7 @@ impl Write for Executed {
         self.input.write(buf);
         self.leader.write(buf);
         self.state.write(buf);
-        self.settled.write(buf);
-        self.pending.write(buf);
+        self.transfers.write(buf);
     }
 }
 
@@ -719,34 +787,29 @@ impl EncodeSize for Executed {
             + self.input.encode_size()
             + self.leader.encode_size()
             + self.state.encode_size()
-            + self.settled.encode_size()
-            + self.pending.encode_size()
+            + self.transfers.encode_size()
     }
 }
 
 impl Read for Executed {
-    /// Maximum number of transactions in `settled` and in `pending` (clamped to [`Report::MAX_ENTRIES`]).
+    /// Maximum number of transactions in `settled` and in `pending` (clamped to
+    /// [`Report::MAX_ENTRIES`]).
     type Cfg = usize;
 
-    fn read_cfg(buf: &mut impl Buf, &max_transactions: &Self::Cfg) -> Result<Self, Error> {
-        let max_txs = Report::clamp_entries(max_transactions);
-        let range = RangeCfg::from(..=max_txs);
+    fn read_cfg(buf: &mut impl Buf, max_transactions: &Self::Cfg) -> Result<Self, Error> {
         let height = Height::read(buf)?;
         let parent = Sha256Digest::read(buf)?;
         let input = Option::<Sha256Digest>::read(buf)?;
         let leader = Option::<Participant>::read(buf)?;
         let state = StateTarget::read(buf)?;
-        let settled =
-            Vec::<(Account, Sha256Digest, Outcome)>::read_cfg(buf, &(range, ((), (), ())))?;
-        let pending = Vec::<Transaction>::read_cfg(buf, &(range, ()))?;
+        let transfers = Option::<ExecutedTransfers>::read_cfg(buf, max_transactions)?;
         Ok(Self {
             height,
             parent,
             input,
             leader,
             state,
-            settled,
-            pending,
+            transfers,
         })
     }
 }
@@ -1574,9 +1637,11 @@ mod tests {
         assert_eq!(genesis.height(), Height::zero());
         assert_eq!(genesis.parent(), Sha256Digest::EMPTY);
         assert_eq!(genesis.input(), None);
+        assert_eq!(genesis.settled(), Some(&[][..]));
+        assert_eq!(genesis.pending(), Some(&[][..]));
         assert_eq!(Executed::decode_cfg(genesis.encode(), &4).unwrap(), genesis);
 
-        // Populated Executed: round trip, limits, truncation, trailing bytes, field digests.
+        // Full Executed: round trip, limits, truncation, trailing bytes, field digests.
         let tx1 = sample_tx(1);
         let tx2 = sample_tx(2);
         let exec = Executed {
@@ -1585,11 +1650,13 @@ mod tests {
             input: Some(Sha256Digest::from([9u8; 32])),
             leader: Some(Participant::new(3)),
             state: sample_state_target(5, 0, 4),
-            settled: vec![
-                (tx1.account, tx1.digest(), Outcome::Applied),
-                (tx2.account, tx2.digest(), Outcome::Rejected),
-            ],
-            pending: vec![tx1, tx2],
+            transfers: Some(ExecutedTransfers {
+                settled: vec![
+                    (tx1.account, tx1.digest(), Outcome::Applied),
+                    (tx2.account, tx2.digest(), Outcome::Rejected),
+                ],
+                pending: vec![tx1, tx2],
+            }),
         };
         let enc = exec.encode();
         assert_eq!(enc.len(), exec.encode_size());
@@ -1598,10 +1665,40 @@ mod tests {
         assert_eq!(decoded.encode(), enc);
         assert_eq!(decoded.input(), exec.input);
 
+        // Compact Executed: omits transfer lists, round trips, rejects invalid option tag.
+        let compact = Executed {
+            transfers: None,
+            ..exec.clone()
+        };
+        assert_eq!(compact.settled(), None);
+        assert_eq!(compact.pending(), None);
+        let compact_enc = compact.encode();
+        assert_eq!(compact_enc.len(), compact.encode_size());
+        assert_eq!(*compact_enc.last().unwrap(), 0u8);
+        assert_eq!(
+            Executed::decode_cfg(compact_enc.clone(), &0).unwrap(),
+            compact
+        );
+        let mut bad_tag = compact_enc.to_vec();
+        *bad_tag.last_mut().unwrap() = 2u8;
+        assert!(Executed::decode_cfg(Copying(&bad_tag), &2).is_err());
+        assert!(Executed::decode_cfg(Copying(&compact_enc[..compact_enc.len() - 1]), &2).is_err());
+        let mut compact_trailing = compact_enc.to_vec();
+        compact_trailing.push(0);
+        assert!(Executed::decode_cfg(Copying(&compact_trailing), &2).is_err());
+
+        // Compact form is distinct from a full form with empty lists.
+        let empty_full = Executed {
+            transfers: Some(ExecutedTransfers::empty()),
+            ..compact.clone()
+        };
+        assert_ne!(compact.digest(), empty_full.digest());
+        assert_eq!(empty_full.encode_size(), compact.encode_size() + 2);
+
         // One over max_transactions fails for settled and for pending.
         assert!(Executed::decode_cfg(enc.clone(), &1).is_err());
         let mut over_pending = exec.clone();
-        over_pending.settled.clear();
+        over_pending.transfers.as_mut().unwrap().settled.clear();
         assert!(Executed::decode_cfg(over_pending.encode(), &1).is_err());
         assert!(Executed::decode_cfg(Copying(&enc[..enc.len() - 1]), &2).is_err());
         let mut trailing = enc.to_vec();
@@ -1629,10 +1726,13 @@ mod tests {
         e.state = sample_state_target(5, 0, 5);
         assert_ne!(base, e.digest());
         let mut e = exec.clone();
-        e.settled[0].2 = Outcome::Dropped;
+        e.transfers.as_mut().unwrap().settled[0].2 = Outcome::Dropped;
+        assert_ne!(base, e.digest());
+        let mut e = exec.clone();
+        e.transfers.as_mut().unwrap().pending.pop();
         assert_ne!(base, e.digest());
         let mut e = exec;
-        e.pending.pop();
+        e.transfers = None;
         assert_ne!(base, e.digest());
     }
 }
