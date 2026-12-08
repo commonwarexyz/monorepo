@@ -11,6 +11,7 @@ use super::{
         stack::{DeferredMarshal, InlineMarshal, MarshalChoice},
     },
 };
+use arbitrary::{Arbitrary as _, Unstructured};
 use commonware_consensus::{
     Handoff,
     simplex::ForwardPolicy,
@@ -18,11 +19,13 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
+    clog::{self, Clog, ClogPlan, Clogged, Dir},
     network::CertificatePoison,
     strategy::StrategyChoice,
     utils::{Partition, SetPartition},
 };
 use commonware_utils::{FuzzRng, NZU32};
+use std::time::Duration;
 
 fn disrupter_input(
     raw_bytes: Vec<u8>,
@@ -179,4 +182,220 @@ fn ordinary_marshal_runs_are_unchanged() {
         .map(|(name, state, _)| format!("{name}: {state}"))
         .collect();
     assert!(changed.is_empty(), "changed runs:\n{}", changed.join("\n"));
+}
+
+/// The connected disrupter run of [`ordinary_marshal_runs_are_unchanged`] with one
+/// honest node clogged in both directions from the start for 5 s: the run passes
+/// with the hold and its release applied, and differs from the unclogged run. The
+/// clog starts at once because this run ends its fault phase within a second.
+#[test]
+fn clogged_marshal_disrupter_run_passes() {
+    let clogged = Clogged {
+        inner: disrupter_input(vec![11], 2, Partition::Connected, StrategyChoice::AnyScope),
+        plan: ClogPlan::new(vec![Clog {
+            node: 3,
+            dir: Dir::Both,
+            start: Duration::ZERO,
+            length: Duration::from_secs(5),
+        }]),
+    };
+    let state = clogged.run(|input| {
+        let (state, _, _) =
+            run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+        assert!(clog::clogged_run());
+        state
+    });
+    assert_ne!(state, "269c9642");
+    let log = clog::log();
+    let calls: Vec<_> = log
+        .iter()
+        .map(|(_, node, send, receive)| (*node, *send, *receive))
+        .collect();
+    assert_eq!(calls, vec![(3, true, true), (3, false, false)]);
+    assert!(clog::held_messages() > 0);
+}
+
+/// The same run with the disrupter's node clogged in both directions from the
+/// start to the end of the clog window: the honest nodes complete phase 1
+/// without it, and the release there ends the hold before the clog's end. (A
+/// clog on an honest node holds phase 1 until the clog ends.)
+#[test]
+fn early_phase_one_release_lifts_the_clog() {
+    const END: Duration = Duration::from_secs(30);
+    let clogged = Clogged {
+        inner: disrupter_input(vec![11], 2, Partition::Connected, StrategyChoice::AnyScope),
+        plan: ClogPlan::new(vec![Clog {
+            node: 0,
+            dir: Dir::Both,
+            start: Duration::ZERO,
+            length: END,
+        }]),
+    };
+    clogged.run(|input| {
+        run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+        assert!(clog::clogged_run());
+    });
+    let log = clog::log();
+    let calls: Vec<_> = log
+        .iter()
+        .map(|(_, node, send, receive)| (*node, *send, *receive))
+        .collect();
+    assert_eq!(calls, vec![(0, true, true), (0, false, false)]);
+    assert!(clog::held_messages() > 0);
+    assert!(log[1].0 < END, "lifted at the clog's end: {log:?}");
+}
+
+/// The `(node, send, receive)` calls of [`clog::log`].
+fn hold_calls() -> Vec<(usize, bool, bool)> {
+    clog::log()
+        .iter()
+        .map(|(_, node, send, receive)| (*node, *send, *receive))
+        .collect()
+}
+
+/// The one-byte coding disrupter input `0x2e` with a receive clog on node 2
+/// from 6.3 s to 15 s, while the disrupter bursts shards at it. The release
+/// frees thousands of held shards, more than the shard channel's capacity, at
+/// once. The run passes: no decoded shard is dropped at the shard engine's
+/// mailbox, which holds that capacity.
+#[test]
+fn clogged_coding_disrupter_shard_burst_drops_nothing() {
+    let clogged = Clogged {
+        inner: MarshalDisrupterInput::arbitrary_take_rest(Unstructured::new(&[0x2e])).unwrap(),
+        plan: ClogPlan::new(vec![Clog {
+            node: 2,
+            dir: Dir::Receive,
+            start: Duration::from_millis(6_300),
+            length: Duration::from_millis(8_700),
+        }]),
+    };
+    clogged.run(|input| {
+        run_coding_disrupter::<SimplexCertificateMock>(input, false, None);
+        assert!(clog::clogged_run());
+    });
+    assert_eq!(hold_calls(), vec![(2, false, true), (2, false, false)]);
+    assert!(clog::held_messages() > 4_096, "{}", clog::held_messages());
+}
+
+/// The coding disrupter run of [`ordinary_marshal_runs_are_unchanged`] with one
+/// honest node clogged in both directions from the start for 5 s: the run passes
+/// with the hold and its release applied, and differs from the unclogged run.
+#[test]
+fn clogged_coding_disrupter_run_passes() {
+    let clogged = Clogged {
+        inner: disrupter_input(
+            vec![15],
+            2,
+            Partition::Connected,
+            StrategyChoice::SmallScope {
+                fault_rounds: 1,
+                fault_rounds_bound: 1,
+            },
+        ),
+        plan: ClogPlan::new(vec![Clog {
+            node: 3,
+            dir: Dir::Both,
+            start: Duration::ZERO,
+            length: Duration::from_secs(5),
+        }]),
+    };
+    let state = clogged.run(|input| {
+        let (state, _) = run_coding_disrupter::<SimplexCertificateMock>(input, false, None);
+        assert!(clog::clogged_run());
+        state
+    });
+    assert_ne!(state, "258b14b4");
+    assert_eq!(hold_calls(), vec![(3, true, true), (3, false, false)]);
+    assert!(clog::held_messages() > 0);
+}
+
+/// The same coding run with the disrupter's node clogged in both directions
+/// to the end of the clog window: the honest nodes complete phase 1 without
+/// it, and the release there ends the hold before the clog's end.
+#[test]
+fn coding_early_phase_one_release_lifts_the_clog() {
+    const END: Duration = Duration::from_secs(30);
+    let clogged = Clogged {
+        inner: disrupter_input(
+            vec![15],
+            2,
+            Partition::Connected,
+            StrategyChoice::SmallScope {
+                fault_rounds: 1,
+                fault_rounds_bound: 1,
+            },
+        ),
+        plan: ClogPlan::new(vec![Clog {
+            node: 0,
+            dir: Dir::Both,
+            start: Duration::ZERO,
+            length: END,
+        }]),
+    };
+    clogged.run(|input| {
+        run_coding_disrupter::<SimplexCertificateMock>(input, false, None);
+        assert!(clog::clogged_run());
+    });
+    let log = clog::log();
+    assert_eq!(hold_calls(), vec![(0, true, true), (0, false, false)]);
+    assert!(clog::held_messages() > 0);
+    assert!(log[1].0 < END, "lifted at the clog's end: {log:?}");
+}
+
+/// The standard Twins run of [`ordinary_marshal_runs_are_unchanged`] with one
+/// node clogged in both directions from the start for 5 s: the run passes with
+/// the hold, its release and the wait for the last clog before the liveness
+/// check, and differs from the unclogged run.
+#[test]
+fn clogged_standard_twins_run_passes() {
+    let clogged = Clogged {
+        inner: twins_input(vec![0, 0b11_0000], 2),
+        plan: ClogPlan::new(vec![Clog {
+            node: 1,
+            dir: Dir::Both,
+            start: Duration::ZERO,
+            length: Duration::from_secs(5),
+        }]),
+    };
+    let state = clogged.run(|input| {
+        let (floor, state, _) = run_standard_twins(input, None);
+        assert_eq!(floor, None);
+        assert!(clog::clogged_run());
+        state
+    });
+    assert_ne!(state, "3016530a");
+    assert_eq!(hold_calls(), vec![(1, true, true), (1, false, false)]);
+    assert!(clog::held_messages() > 0);
+}
+
+/// The floor run of [`ordinary_marshal_runs_are_unchanged`] with one node
+/// clogged in both directions from the start for 5 s: the floor node still
+/// joins and the run passes.
+#[test]
+fn clogged_standard_twins_floor_run_passes() {
+    let mut floored = twins_input(vec![0, 0b11_0000], 1);
+    floored.strategy = StrategyChoice::SmallScope {
+        fault_rounds: 1,
+        fault_rounds_bound: 1,
+    };
+    floored.trailing_blocks = 2;
+    floored.floor = Some(FloorStart { slot: 1, height: 3 });
+    let clogged = Clogged {
+        inner: floored,
+        plan: ClogPlan::new(vec![Clog {
+            node: 2,
+            dir: Dir::Both,
+            start: Duration::ZERO,
+            length: Duration::from_secs(5),
+        }]),
+    };
+    let state = clogged.run(|input| {
+        let (floor, state, _) = run_standard_twins(input, None);
+        assert!(floor.is_some(), "no node joined from the floor");
+        assert!(clog::clogged_run());
+        state
+    });
+    assert_ne!(state, "d3e292a6");
+    assert_eq!(hold_calls(), vec![(2, true, true), (2, false, false)]);
+    assert!(clog::held_messages() > 0);
 }

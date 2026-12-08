@@ -42,7 +42,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, CertCfgOf, CertifyChoice, ManagedValidator, N4F0C4, PublicKeyOf,
-    ValidatorLifecycle, build_validator_with_reporter,
+    ValidatorLifecycle, build_validator_with_reporter, clog,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, summaries},
 };
@@ -50,10 +50,7 @@ use commonware_cryptography::{
     certificate::Verifier as CertificateScheme, sha256::Digest as Sha256Digest,
 };
 use commonware_macros::select;
-use commonware_p2p::{
-    Receiver as _,
-    simulated::{Oracle, Receiver as SimReceiver},
-};
+use commonware_p2p::{Receiver as _, simulated::Oracle};
 use commonware_runtime::{Clock, Runner, Spawner, Supervisor, deterministic};
 use commonware_utils::{
     FuzzRng,
@@ -367,7 +364,7 @@ fn select_uniform_legal(legal: &[bool], rng: &mut impl Rng) -> policy::ActionId 
 /// mutates only its packets (see [`network::PacketFaultKind::Corrupt`]).
 fn spawn_packet_pump<P: Simplex>(
     context: &deterministic::Context,
-    sim_rx: commonware_p2p::simulated::Receiver<PublicKeyOf<P>>,
+    sim_rx: commonware_consensus_fuzz_core::clog::Receiver<PublicKeyOf<P>>,
     cell: network::PacketFaultCell,
     byzantine: PublicKeyOf<P>,
     node: usize,
@@ -441,7 +438,10 @@ type WrappedReceive<P, S> = (
 #[allow(clippy::too_many_arguments)]
 fn wrap_receive<P: Simplex, S>(
     context: &deterministic::Context,
-    raw: (S, SimReceiver<PublicKeyOf<P>>),
+    raw: (
+        S,
+        commonware_consensus_fuzz_core::clog::Receiver<PublicKeyOf<P>>,
+    ),
     packet_cell: &network::PacketFaultCell,
     hb_capture: &Option<happens_before::capture::EventLog>,
     peers: &Arc<[PublicKeyOf<P>]>,
@@ -1448,6 +1448,7 @@ fn run_inner<P: Simplex>(
         // Clear the packet cell too, so every pump is a transparent relay during
         // catch-up.
         topology.heal().await;
+        clog::release_all().await;
         packet_cell.clear();
         // Belt-and-suspenders reorder drain: every step-end heal already flushed
         // the step's reorder buffer, so every pump's buffer is empty here. Signal

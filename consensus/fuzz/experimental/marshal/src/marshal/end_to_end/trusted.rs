@@ -54,7 +54,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, BlockFilterChoice, CertifyChoice, DEFAULT_MAILBOX_SIZE, FAULT_PHASE, FuzzInput,
     MAX_SLEEP_DURATION, N4F1C3, NetworkChannels, PINNED_OPTIMISTIC_VIEWS, ReporterWiring,
-    SimplexCertificateMock,
+    SimplexCertificateMock, clog,
     continuation::{self, Hook, MarshalReads, Observer, Prefix, Role, Runner, Topology},
     network::CertificatePoison,
     simplex::Simplex,
@@ -557,14 +557,16 @@ pub(super) async fn adopt_byzantine<P: Simplex>(
     channels: NetworkChannels<PublicKeyOf<P>>,
 ) {
     let control = oracle.control(validator.clone());
-    let backfill = control
+    let (backfill_sender, backfill_receiver) = control
         .register(1, TEST_QUOTA)
         .await
         .expect("byzantine backfill channel registration failed");
-    let broadcast = control
+    let backfill = (backfill_sender, clog::wrap(validator, backfill_receiver));
+    let (broadcast_sender, broadcast_receiver) = control
         .register(2, TEST_QUOTA)
         .await
         .expect("byzantine broadcast channel registration failed");
+    let broadcast = (broadcast_sender, clog::wrap(validator, broadcast_receiver));
     runner.adopt(channels);
     runner.adopt_marshal((backfill, broadcast));
 }

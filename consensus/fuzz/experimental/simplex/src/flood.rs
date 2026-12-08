@@ -39,7 +39,7 @@ use commonware_consensus_fuzz_core::{
     FuzzInput as BaseInput, MAX_RAW_BYTES, MAX_TERM_LENGTH, N4F1C3, PublicKeyOf, ReporterWiring,
     SimplexCertificateMock, block_relay,
     byzantine::Counting,
-    fuzz_mailbox_size, fuzz_runtime_timeout, sample_optimistic_views, setup_network,
+    clog, fuzz_mailbox_size, fuzz_runtime_timeout, sample_optimistic_views, setup_network,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, Event, summaries},
     spawn_filtered_validator_with_reporter,
@@ -895,6 +895,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
             });
         }
 
+        clog::settle().await;
         let mut finalizers = Vec::new();
         for node in nodes.iter_mut() {
             let (_, mut monitor) = node.recorder.subscribe().await;

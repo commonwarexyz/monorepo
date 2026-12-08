@@ -47,7 +47,9 @@ use commonware_consensus::{
     simplex::{elector::RoundRobin, types::Artifact},
     types::View,
 };
-use commonware_consensus_fuzz_core::{NetworkChannels, simplex::Simplex, utils::apply_partition};
+use commonware_consensus_fuzz_core::{
+    NetworkChannels, clog, simplex::Simplex, utils::apply_partition,
+};
 use commonware_cryptography::{
     Digestible, Sha256, certificate::Verifier as _, sha256::Digest as Sha256Digest,
 };
@@ -483,6 +485,7 @@ where
 
         // Heal unconditionally, then capture each honest node's baseline.
         apply_partition(&oracle, &participants, None, &LINK).await;
+        clog::release_all().await;
         let baselines: Vec<(usize, u64, _)> = honest_progress
             .iter()
             .map(|(idx, progress)| {
@@ -620,7 +623,9 @@ mod tests {
     };
     use commonware_consensus::simplex::ForwardPolicy;
     use commonware_consensus_fuzz_core::{
-        Configuration, N4F0C4, N4F1C3, SimplexCertificateMock, utils::Partition,
+        Configuration, N4F0C4, N4F1C3, SimplexCertificateMock,
+        clog::{Clog, ClogPlan, Clogged, Dir},
+        utils::Partition,
     };
 
     fn input(scenario: ScenarioKind, config: Configuration) -> MarshalScenarioPrefixInput {
@@ -702,6 +707,38 @@ mod tests {
                 }
             }
         };
+    }
+
+    /// The adversarial missing-candidate scenario with honest node D clogged in both
+    /// directions from 1 s to the end of the clog window, through the prefix: the
+    /// run passes, and the release at the heal ends the hold before the clog's end.
+    #[test]
+    fn clogged_scenario_run_passes() {
+        const END: Duration = Duration::from_secs(30);
+        let clogged = Clogged {
+            inner: input(
+                ScenarioKind::StandardCertifyMissingCandidateFetchesByRound,
+                N4F1C3,
+            ),
+            plan: ClogPlan::new(vec![Clog {
+                node: 3,
+                dir: Dir::Both,
+                start: Duration::from_secs(1),
+                length: END - Duration::from_secs(1),
+            }]),
+        };
+        clogged.run(|input| {
+            fuzz_marshal_scenario_prefix_deferred::<SimplexCertificateMock>(input);
+            assert!(clog::clogged_run());
+        });
+        let log = clog::log();
+        let calls: Vec<_> = log
+            .iter()
+            .map(|(_, node, send, receive)| (*node, *send, *receive))
+            .collect();
+        assert_eq!(calls, vec![(3, true, true), (3, false, false)]);
+        assert!(clog::held_messages() > 0);
+        assert!(log[1].0 < END, "lifted at the clog's end: {log:?}");
     }
 
     scenario_smoke!(

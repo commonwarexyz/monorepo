@@ -35,10 +35,10 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES,
     MAX_SLEEP_DURATION, N4F0C4, N4F1C3, PublicKeyOf, block_relay, bounded_fuzz_runtime_config,
-    continuation, default_link, setup_network, simplex,
+    clog, continuation, default_link, setup_network, simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter_in,
-    utils::{Action, Partition, link_peers, register},
+    utils::{Action, Partition, link_peers, register_plain},
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::{
@@ -436,7 +436,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         )
         .await;
         network2.start();
-        let mut registrations2 = register(&mut oracle2, &participants).await;
+        let mut registrations2 = register_plain(&mut oracle2, &participants).await;
         link_peers(
             &mut oracle2,
             &participants,
@@ -595,6 +595,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         }
 
         if should_bound_standard_liveness(&input) {
+            clog::settle().await;
             let mut finalizers = Vec::new();
             for (validator, reporter) in reporters.iter_mut() {
                 let required_containers = input.required_containers;

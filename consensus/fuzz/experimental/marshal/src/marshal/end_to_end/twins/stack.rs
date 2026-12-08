@@ -35,7 +35,7 @@ use commonware_consensus::{
     types::{Delta, Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    NetworkChannels,
+    NetworkChannels, clog,
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
     simplex::Simplex,
@@ -444,6 +444,7 @@ pub async fn setup_network<P: Simplex>(
     context: deterministic::Context,
     participants: Vec<PublicKeyOf<P>>,
 ) -> Oracle<PublicKeyOf<P>, deterministic::Context> {
+    let clogs = clog::armed().then(|| context.child("clogs"));
     let (network, oracle) = SimulatedNetwork::new_with_peers(
         context,
         NetworkConfig {
@@ -454,10 +455,13 @@ pub async fn setup_network<P: Simplex>(
             disconnect_on_block: false,
             tracked_peer_sets: NZUsize!(1),
         },
-        participants,
+        participants.clone(),
     )
     .await;
     network.start();
+    if let Some(clogs) = &clogs {
+        clog::attach(clogs, &participants);
+    }
     oracle
 }
 
@@ -552,6 +556,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         None => {
             let (backfill_sender, backfill_receiver) =
                 control.register(1, TEST_QUOTA).await.unwrap();
+            let backfill_receiver = clog::wrap(&validator, backfill_receiver);
             let backfill = (
                 backfill_sender,
                 WedgeReceiver::<SchemeOf<P>, Sha256Digest, B<P>, _>::new(
@@ -591,6 +596,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         },
     );
     let (broadcast_sender, broadcast_receiver) = control.register(2, TEST_QUOTA).await.unwrap();
+    let broadcast_receiver = clog::wrap(&validator, broadcast_receiver);
     let (pressure, broadcast_receiver) =
         Pressure::<P>::new(WedgeReceiver::<SchemeOf<P>, Sha256Digest, B<P>, _>::new(
             marshal_gate(tap, broadcast_receiver, MarshalChannel::Broadcast),
@@ -693,13 +699,16 @@ pub async fn register_engine_networks<P: Simplex>(
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
     validator: PublicKeyOf<P>,
 ) -> NetworkChannels<PublicKeyOf<P>> {
-    let control = oracle.control(validator);
-    let vote = control.register(ENGINE_VOTE, TEST_QUOTA).await.unwrap();
-    let certificate = control
-        .register(ENGINE_CERTIFICATE, TEST_QUOTA)
-        .await
-        .unwrap();
-    let resolver = control.register(ENGINE_RESOLVER, TEST_QUOTA).await.unwrap();
+    let control = oracle.control(validator.clone());
+    let wrap = |(sender, receiver)| (sender, clog::wrap(&validator, receiver));
+    let vote = wrap(control.register(ENGINE_VOTE, TEST_QUOTA).await.unwrap());
+    let certificate = wrap(
+        control
+            .register(ENGINE_CERTIFICATE, TEST_QUOTA)
+            .await
+            .unwrap(),
+    );
+    let resolver = wrap(control.register(ENGINE_RESOLVER, TEST_QUOTA).await.unwrap());
     (vote, certificate, resolver)
 }
 

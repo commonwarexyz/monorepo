@@ -43,7 +43,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     CertifyChoice, ManagedValidator, N4F0C4, PublicKeyOf, bounds, build_validator_with_reporter,
-    journaled_votes,
+    clog, journaled_votes,
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
     utils::Partition,
@@ -604,6 +604,8 @@ fn run_with<P: Simplex>(
             )
             .await;
         }
+
+        clog::release_all().await;
 
         let conditions = schedule.conditions();
         assert!(

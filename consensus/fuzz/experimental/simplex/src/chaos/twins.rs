@@ -67,7 +67,7 @@ use commonware_consensus::{
     types::{Delta, Epoch, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    ManagedValidator, N4F1C3, PublicKeyOf, build_validator_with_reporter, byzantine,
+    ManagedValidator, N4F1C3, PublicKeyOf, build_validator_with_reporter, byzantine, clog,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, RecordingReporter, summaries},
     utils::Partition,
@@ -842,6 +842,7 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
         )
         .await;
         log::push(format!("recover crash={crash}"));
+        clog::release_all().await;
 
         // Recovery oracle (byzzfuzz liveness-checker shape). The crashed node has
         // restarted; the target is one finalization above the cluster's tip at

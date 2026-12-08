@@ -37,7 +37,7 @@ use commonware_consensus::{
     types::{Epoch, Height, Round, View},
 };
 use commonware_consensus_fuzz_core::{
-    byzantine::Counting, disrupter::Disrupter, simplex::Simplex, strategy::SmallScope,
+    byzantine::Counting, clog, disrupter::Disrupter, simplex::Simplex, strategy::SmallScope,
 };
 use commonware_cryptography::{Digestible as _, Sha256, sha256::Digest as Sha256Digest};
 use commonware_p2p::{
@@ -182,6 +182,7 @@ async fn disseminate<P: Simplex>(
         .register(MARSHAL_BROADCAST, TEST_QUOTA)
         .await
         .expect("byzantine block-gossip channel registration failed");
+    let broadcast_receiver = clog::wrap(&node, broadcast_receiver);
     let (engine, mailbox) = commonware_broadcast::buffered::Engine::new(
         context.child("broadcast"),
         commonware_broadcast::buffered::Config {
@@ -274,11 +275,12 @@ async fn serve_backfill<P: Simplex>(
     fault: BackfillFault,
 ) {
     let leader = node.clone();
-    let (sender, mut receiver) = oracle
+    let (sender, receiver) = oracle
         .control(node)
         .register(MARSHAL_BACKFILL, TEST_QUOTA)
         .await
         .expect("byzantine backfill channel registration failed");
+    let mut receiver = clog::wrap(&leader, receiver);
     let mut sender = Counting::new(sender, BACKFILL_ACTOR);
     context.child("serve_backfill").spawn(move |_| async move {
         while let Ok((peer, message)) = receiver.recv().await {

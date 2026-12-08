@@ -35,7 +35,7 @@ use commonware_consensus::marshal::{
         p2p as resolver,
     },
 };
-use commonware_consensus_fuzz_core::simplex::Simplex;
+use commonware_consensus_fuzz_core::{clog, simplex::Simplex};
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::Oracle;
 use commonware_resolver::{
@@ -346,7 +346,8 @@ pub async fn init_injectable<P: Simplex>(
     handler::Handler<Sha256Digest>,
 ) {
     let control = oracle.control(validator.clone());
-    let backfill = control.register(1, TEST_QUOTA).await.unwrap();
+    let (backfill_sender, backfill_receiver) = control.register(1, TEST_QUOTA).await.unwrap();
+    let backfill = (backfill_sender, clog::wrap(&validator, backfill_receiver));
     let (receiver, handler) = handler::init(context.child("handler"), NZUsize!(100));
     let (engine, mailbox) = p2p::Engine::new(
         context.child("resolver"),

@@ -3,6 +3,7 @@ pub mod attributable_mock;
 pub mod block_relay;
 pub mod bounds;
 pub mod byzantine;
+pub mod clog;
 pub mod disrupter;
 pub mod network;
 pub mod reach;
@@ -633,15 +634,15 @@ pub const PINNED_OPTIMISTIC_VIEWS: ViewDelta = ViewDelta::zero();
 pub type NetworkChannels<P> = (
     (
         commonware_p2p::simulated::Sender<P, deterministic::Context>,
-        commonware_p2p::simulated::Receiver<P>,
+        clog::Receiver<P>,
     ),
     (
         commonware_p2p::simulated::Sender<P, deterministic::Context>,
-        commonware_p2p::simulated::Receiver<P>,
+        clog::Receiver<P>,
     ),
     (
         commonware_p2p::simulated::Sender<P, deterministic::Context>,
-        commonware_p2p::simulated::Receiver<P>,
+        clog::Receiver<P>,
     ),
 );
 
@@ -668,6 +669,7 @@ pub async fn setup_network<P: simplex::Simplex>(
     )
     .await;
     network.start();
+    clog::attach(context, &participants);
 
     let registrations = register(&mut oracle, &participants).await;
 
@@ -2646,6 +2648,7 @@ pub async fn run_twins_with_backend_and_hook<P, B>(
             runner.check("end");
         }
         None => {
+            clog::settle().await;
             backend
                 .observe_liveness(context, &mut setup.state, prefix_end)
                 .await;

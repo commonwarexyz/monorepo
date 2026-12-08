@@ -18,7 +18,7 @@ use commonware_consensus::{
     types::{Epoch, EpochDelta, Height, HeightDelta},
 };
 use commonware_consensus_fuzz_core::{
-    MAX_SLEEP_DURATION,
+    MAX_SLEEP_DURATION, clog,
     utils::{Action, Partition, SetPartition, link_peers},
 };
 use commonware_cryptography::{
@@ -30,7 +30,7 @@ use commonware_cryptography::{
 use commonware_macros::select;
 use commonware_p2p::{
     Manager as _, Recipients, Sender as _,
-    simulated::{Link, Network, Oracle, Receiver, Sender},
+    simulated::{Link, Network, Oracle, Sender},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
@@ -79,7 +79,7 @@ type Registrations = BTreeMap<
     PublicKey,
     (
         Sender<PublicKey, deterministic::Context>,
-        Receiver<PublicKey>,
+        clog::Receiver<PublicKey>,
     ),
 >;
 
@@ -218,7 +218,10 @@ async fn register_participants(
             .register(0, TEST_QUOTA)
             .await
             .unwrap();
-        registrations.insert(participant.clone(), (sender, receiver));
+        registrations.insert(
+            participant.clone(),
+            (sender, clog::wrap(participant, receiver)),
+        );
     }
     registrations
 }
@@ -539,6 +542,7 @@ pub fn fuzz(input: FuzzInput) {
         )
         .await;
         network.start();
+        clog::attach(&context, &fixture.participants);
 
         let mut registrations = register_participants(&mut oracle, &fixture.participants).await;
         link_peers(
@@ -597,6 +601,7 @@ pub fn fuzz(input: FuzzInput) {
             epoch,
         );
 
+        clog::settle().await;
         let completed = select! {
             results = join_all(watchers) => {
                 results.iter().all(|r| matches!(r, Ok(true)))

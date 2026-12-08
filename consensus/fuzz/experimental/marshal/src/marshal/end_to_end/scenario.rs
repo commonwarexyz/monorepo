@@ -58,6 +58,7 @@ use commonware_consensus::{
     types::{Epoch, Round, TermLength, View},
 };
 use commonware_consensus_fuzz_core::{
+    clog,
     network::{
         ByzantineFirstReceiver, ByzantinePolicy, Router, Wedge, WedgeChannel, WedgeDrop,
         WedgeEvent, WedgeNode, WedgePhase, WedgeReceiver, WedgeRequest, WedgeRole,
@@ -639,6 +640,7 @@ pub fn run_scenario<P: Simplex>(
         }
 
         gst(&mut topology, &wedge).await;
+        clog::release_all().await;
         let baselines: Vec<(&'static str, u64)> = apps
             .iter()
             .filter(|(idx, _, _)| Role::from_index(*idx).is_correct())
@@ -767,7 +769,46 @@ fn run_checked_scenario<P: Simplex>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_consensus_fuzz_core::SimplexCertificateMock;
+    use commonware_consensus_fuzz_core::{
+        SimplexCertificateMock,
+        clog::{Clog, ClogPlan, Clogged, Dir},
+    };
+
+    /// The connected scenario (GST after 5 s of stages) with holder A clogged in
+    /// both directions from 1 s to the end of the clog window: the run passes its
+    /// phase and progress checks, and the release after GST ends the hold before
+    /// the clog's end. (The split-notarization stages last 33 s, past every clog.)
+    #[test]
+    fn clogged_connected_scenario_passes() {
+        const END: Duration = Duration::from_secs(30);
+        let clogged = Clogged {
+            inner: NotarizationBlockSplitScenarioInput {
+                raw_bytes: vec![0; 8],
+                template: ScenarioTemplate::Connected,
+                actions: Vec::new(),
+                byzantine_policy: ByzantinePolicy::ALL,
+                forwarding: ForwardPolicy::SilentVoters,
+            },
+            plan: ClogPlan::new(vec![Clog {
+                node: 0,
+                dir: Dir::Both,
+                start: Duration::from_secs(1),
+                length: END - Duration::from_secs(1),
+            }]),
+        };
+        clogged.run(|input| {
+            run_checked_scenario::<SimplexCertificateMock>(&input);
+            assert!(clog::clogged_run());
+        });
+        let log = clog::log();
+        let calls: Vec<_> = log
+            .iter()
+            .map(|(_, node, send, receive)| (*node, *send, *receive))
+            .collect();
+        assert_eq!(calls, vec![(0, true, true), (0, false, false)]);
+        assert!(clog::held_messages() > 0);
+        assert!(log[1].0 < END, "lifted at the clog's end: {log:?}");
+    }
 
     /// The byzantine node of this target is a correct engine whose messages
     /// the wedge withholds at its peers, so its activity is the number of

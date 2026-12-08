@@ -33,7 +33,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, EngineSettings, FuzzInput as Scenario,
     HarnessReporter, MAX_SLEEP_DURATION, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring,
-    block_relay, bounded_fuzz_runtime_config, continuation, default_link, network_faults,
+    block_relay, bounded_fuzz_runtime_config, clog, continuation, default_link, network_faults,
     setup_network,
     simplex::Simplex,
     simplex_audit::{Event, RecordedEvent, summaries},
@@ -758,6 +758,7 @@ where
         .await;
         // The wait of the old target where it checks progress, bounded by the time it
         // gives a run that it does not wait for. Neither end fails the run.
+        clog::settle().await;
         let mut finalizers = Vec::new();
         for (validator, reporter) in reporters.iter_mut() {
             let required_containers = input.required_containers;

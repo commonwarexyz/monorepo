@@ -80,7 +80,7 @@ use commonware_cryptography::{
 use commonware_macros::select;
 use commonware_p2p::{
     BlockedSubscription, Blocker, CheckedSender, LimitedSender, Receiver as _, Recipients,
-    simulated::{Link, Receiver as NetReceiver, Sender as NetSender},
+    simulated::{Link, Sender as NetSender},
 };
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
@@ -235,7 +235,7 @@ type Leaders = <<P as Simplex>::Elector as ElectorConfig<Scheme>>::Elector;
 type Recorder =
     ActivityRecorder<deterministic::Context, Scheme, <P as Simplex>::Elector, Sha256Digest>;
 type Outbound = Counting<NetSender<PublicKey, deterministic::Context>>;
-type Inbound = NetReceiver<PublicKey>;
+type Inbound = commonware_consensus_fuzz_core::clog::Receiver<PublicKey>;
 
 /// What the Byzantine participant does in a view, besides or in place of its base
 /// behaviour: it echoes every honest vote once and proposes when it leads.
