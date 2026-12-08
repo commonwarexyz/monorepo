@@ -18,6 +18,7 @@ members = [
     "consensus",
     "cryptography",
     "cryptography/curve25519",
+    "cryptography/falcon",
     "deployer",
     "formatting",
     "glue",
@@ -151,6 +152,7 @@ commonware-conformance-macros = { version = "2026.11.0", path = "conformance/mac
 commonware-consensus = { version = "2026.11.0", path = "consensus" }
 commonware-cryptography = { version = "2026.11.0", path = "cryptography", default-features = false }
 commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptography/curve25519", default-features = false }
+commonware-cryptography-falcon = { version = "2026.11.0", path = "cryptography/falcon", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
 commonware-formatting = { version = "2026.11.0", path = "formatting", default-features = false }
 commonware-glue = { version = "2026.11.0", path = "glue" }
@@ -319,6 +321,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-falcon]
 opt-level = 3
 
 [profile.test.package.crc]

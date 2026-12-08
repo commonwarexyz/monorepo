@@ -53,7 +53,9 @@ mod tests {
             standard::Standard,
         },
         simplex::{
-            scheme::{Scheme, bls12381_multisig, bls12381_threshold, ed25519, ml_dsa, secp256r1},
+            scheme::{
+                Scheme, bls12381_multisig, bls12381_threshold, ed25519, falcon, ml_dsa, secp256r1,
+            },
             types::{Finalization, Notarization, Proposal, Subject},
         },
         types::{Epoch, Height, Round, View, coding::Commitment},
@@ -68,6 +70,7 @@ mod tests {
         ml_dsa::MlDsa65,
         sha256::Digest as Sha256,
     };
+    use commonware_cryptography_falcon::Falcon512;
     use commonware_math::algebra::Random as _;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};
@@ -192,7 +195,7 @@ mod tests {
     #[test]
     fn variable_certificate_overhead() {
         // These certificates carry a signer bitmap sized by the committee, and ed25519,
-        // secp256r1 and ML-DSA-65 add one signature per signer.
+        // secp256r1, ML-DSA-65 and Falcon-512 add one signature per signer.
         let mut rng = test_rng();
         for participants in [4, 128] {
             check_encoding::<StandardVariant, _>(
@@ -203,6 +206,10 @@ mod tests {
         check_encoding::<StandardVariant, _>(secp256r1::fixture(&mut rng, NAMESPACE, 4), 0);
         check_encoding::<StandardVariant, _>(
             ml_dsa::fixture::<MlDsa65, _>(&mut rng, NAMESPACE, 4),
+            0,
+        );
+        check_encoding::<StandardVariant, _>(
+            falcon::fixture::<Falcon512, _>(&mut rng, NAMESPACE, 4),
             0,
         );
         check_encoding::<StandardVariant, _>(

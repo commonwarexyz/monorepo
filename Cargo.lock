@@ -2011,6 +2011,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-falcon",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2130,6 +2131,28 @@ dependencies = [
  "arbitrary",
  "commonware-cryptography-curve25519",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "commonware-cryptography-falcon"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-utils",
+ "num-bigint",
+ "num-traits",
+ "rand_core 0.10.1",
+ "rstest",
+ "sha2 0.11.0",
+ "zeroize",
 ]
 
 [[package]]
