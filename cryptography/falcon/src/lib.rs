@@ -40,7 +40,7 @@
 //!   attempt k = 0, 1, ...: PRNG(seed || k) -> salt, then the sampler's coins
 //! ```
 //!
-//! This crate passes 40 zero bytes as `rnd`, as `commonware_cryptography::ml_dsa` passes 32, so
+//! This crate passes 40 zero bytes as `rnd`, as `commonware_cryptography_ml_dsa` passes 32, so
 //! a key always produces the same signature for a message.
 //!
 //! Falcon signs with floating-point arithmetic. If one key ever signs the same message with two

@@ -71,6 +71,9 @@ pub trait VerifyingKey: Sized {
     /// Return value is `true` if the signature is valid, `false` otherwise.
     /// Signature decoding errors and degree mismatch with the verifying key
     /// also lead to `false` being returned.
+    /// Returns the 64-byte SHAKE256 digest of the encoded verifying key.
+    fn hashed_key(&self) -> &[u8; 64];
+
     fn verify(&self, sig: &[u8], ctx: &DomainContext, id: &HashIdentifier, hv: &[u8]) -> bool;
 }
 
@@ -88,14 +91,17 @@ macro_rules! vrfy_key_impl {
         impl VerifyingKey for $typename {
             fn decode(src: &[u8]) -> Option<Self> {
                 let mut h = [0u16; 1 << ($logn_max)];
-                let hashed_key = hashed_vrfykey_from_vrfykey(src);
-
                 let logn = decode_inner($logn_min, $logn_max, &mut h[..], src)?;
+                let hashed_key = hashed_vrfykey_from_vrfykey(src);
                 Some(Self {
                     logn,
                     h,
                     hashed_key,
                 })
+            }
+
+            fn hashed_key(&self) -> &[u8; 64] {
+                &self.hashed_key
             }
 
             fn verify(
@@ -170,12 +176,13 @@ fn decode_inner(logn_min: u32, logn_max: u32, h: &mut [u16], src: &[u8]) -> Opti
     let n = 1usize << logn;
     let _ = codec::modq_decode(&src[1..], &mut h[..n])?;
     mq::mqpoly_ext_to_int(logn, h);
+    mq::mqpoly_to_mont(logn, h);
     Some(logn)
 }
 
 fn verify_inner(
     logn: u32,
-    h: &[u16],
+    h_mont: &[u16],
     sig: &[u8],
     mu: &[u8],
     tmp_i16: &mut [i16],
@@ -201,29 +208,12 @@ fn verify_inner(
         return false;
     }
 
-    // norm2 <- squared norm of s2. Note that successful decoding implies
-    // that every coefficient is at most 840 (in absolute value); hence,
-    // the maximum squared norm is at most 1024*(840^2) < 2^32.
-    let norm2 = mq::signed_poly_sqnorm(logn, &*s2i);
-
-    // t1 <- c = hashed message (internal format)
+    // t1 <- c = hashed message (external format)
     hash_to_point(&sig[1..41], mu, t1);
-    mq::mqpoly_ext_to_int(logn, t1);
 
-    // t2 <- s2 (NTT format)
-    mq::mqpoly_signed_to_ext(logn, &*s2i, t2);
-    mq::mqpoly_ext_to_int(logn, t2);
-    mq::mqpoly_int_to_NTT(logn, t2);
-
-    // t1 <- s1 = c - s2*h (external format)
-    mq::mqpoly_mul_ntt(logn, t2, h);
-    mq::mqpoly_NTT_to_int(logn, t2);
-    mq::mqpoly_sub_int(logn, t1, t2);
-    mq::mqpoly_int_to_ext(logn, t1);
-
-    // norm1 <- squared norm of s1
-    // This also checks the L-infinity norm of s1.
-    let norm1 = mq::mqpoly_sqnorm_binf(logn, &*t1);
+    // Fused NTT verification kernel:
+    // norm2 = ||s2||^2, norm1 = ||c - s2 * h||^2 (with L-infinity check).
+    let (norm1, norm2) = mq::mqpoly_verify_poly(logn, s2i, t1, h_mont, t2);
 
     // Signature is valid if the total squared norm of (s1,s2) is small
     // enough. We must take care of not overflowing.

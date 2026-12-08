@@ -1,7 +1,7 @@
 //! Falcon keys and signatures of both parameter sets.
 
 use crate::fn_dsa::{
-    DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_RAW,
+    DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_EXTMU, compute_mu_start,
     kgen::{KeyPairGenerator, KeyPairGenerator512, KeyPairGenerator1024},
     sign::{SigningKey, SigningKey512, SigningKey1024},
     sign_key_size, signature_size,
@@ -13,15 +13,16 @@ use alloc::{boxed::Box, sync::Arc, vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write,
+    FixedSize, Read, ReadExt, Write, varint::MAX_U64_VARINT_SIZE,
 };
 use commonware_cryptography::{Secret, Signer, Verifier};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
-use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
+use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
+    cmp::Ordering,
     fmt::{Debug, Display},
-    hash::Hash,
+    hash::{Hash, Hasher as CoreHasher},
     ops::Deref,
 };
 use rand_core::CryptoRng;
@@ -74,7 +75,7 @@ mod private {
         type SigningKey: SigningKey + Clone + Send + Sync;
 
         /// fn-dsa verifier for this degree.
-        type VerifyingKey: VerifyingKey;
+        type VerifyingKey: VerifyingKey + Send + Sync;
     }
 }
 
@@ -158,7 +159,7 @@ impl<V: Variant> Signer for PrivateKey<V> {
     type PublicKey = PublicKey<V>;
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
-        let message = union_unique(namespace, msg);
+        let mu = compute_union_mu(self.keys.public_key.verifier.hashed_key(), namespace, msg);
 
         // Signing writes to the signer's scratch buffers, so each call works on its own copy. The
         // copy zeroizes when it drops. Making it and fn-dsa's derived seeds can leave traces on
@@ -166,7 +167,7 @@ impl<V: Variant> Signer for PrivateKey<V> {
         let mut signer = self.keys.signer.clone();
         let mut signature = vec![0u8; Signature::<V>::SIZE];
         signer
-            .sign(&RND, &DOMAIN_NONE, &HASH_ID_RAW, &message, &mut signature)
+            .sign(&RND, &DOMAIN_NONE, &HASH_ID_EXTMU, &mu, &mut signature)
             .expect("fn-dsa must sign with a key it generated");
         Signature::decode(signature).expect("a signature of the parameter set's size must decode")
     }
@@ -231,14 +232,69 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
     }
 }
 
+/// Streams `union_unique(namespace, msg)` directly into FN-DSA's `mu` SHAKE256 digest without
+/// allocating an intermediate message buffer.
+fn compute_union_mu(hashed_key: &[u8; 64], namespace: &[u8], msg: &[u8]) -> [u8; 64] {
+    let mut len_buf = [0u8; MAX_U64_VARINT_SIZE];
+    let mut cursor = &mut len_buf[..];
+    namespace.len().write(&mut cursor);
+    let len_bytes = MAX_U64_VARINT_SIZE - cursor.len();
+
+    let mut sh = compute_mu_start(hashed_key, &DOMAIN_NONE);
+    sh.inject(&len_buf[..len_bytes]);
+    sh.inject(namespace);
+    sh.inject(msg);
+    sh.flip();
+    let mut mu = [0u8; 64];
+    sh.extract(&mut mu);
+    mu
+}
+
 /// Falcon public key of the parameter set `V`.
 ///
 /// The encoding is a header byte that names the degree and the number-theoretic transform of
 /// `h`, packed in 14 bits per value. Decoding rejects another header and any value that is not
 /// below the modulus 12289, so a public key has one encoding.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PublicKey<V: Variant> {
+    /// Encoded public key bytes (header byte and packed NTT `h`).
     raw: V::PublicKey,
+    /// Pre-decoded fn-dsa verifying key (Montgomery NTT `h` and `SHAKE256(pk)`).
+    verifier: Arc<V::VerifyingKey>,
+}
+
+impl<V: Variant> Clone for PublicKey<V> {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw.clone(),
+            verifier: Arc::clone(&self.verifier),
+        }
+    }
+}
+
+impl<V: Variant> PartialEq for PublicKey<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl<V: Variant> Eq for PublicKey<V> {}
+
+impl<V: Variant> PartialOrd for PublicKey<V> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<V: Variant> Ord for PublicKey<V> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.raw.cmp(&other.raw)
+    }
+}
+
+impl<V: Variant> Hash for PublicKey<V> {
+    fn hash<H: CoreHasher>(&self, state: &mut H) {
+        self.raw.hash(state);
+    }
 }
 
 impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
@@ -253,14 +309,9 @@ impl<V: Variant> Verifier for PublicKey<V> {
     type Signature = Signature<V>;
 
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
-        let verifier =
-            V::VerifyingKey::decode(self.raw.as_ref()).expect("a public key must be well formed");
-        verifier.verify(
-            sig.raw.as_ref(),
-            &DOMAIN_NONE,
-            &HASH_ID_RAW,
-            &union_unique(namespace, msg),
-        )
+        let mu = compute_union_mu(self.verifier.hashed_key(), namespace, msg);
+        self.verifier
+            .verify(sig.raw.as_ref(), &DOMAIN_NONE, &HASH_ID_EXTMU, &mu)
     }
 }
 
@@ -275,10 +326,13 @@ impl<V: Variant> Read for PublicKey<V> {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = V::PublicKey::read(buf)?;
-        if V::VerifyingKey::decode(raw.as_ref()).is_none() {
+        let Some(verifier) = V::VerifyingKey::decode(raw.as_ref()) else {
             return Err(CodecError::Invalid("falcon::PublicKey", "malformed"));
-        }
-        Ok(Self { raw })
+        };
+        Ok(Self {
+            raw,
+            verifier: Arc::new(verifier),
+        })
     }
 }
 
@@ -461,9 +515,10 @@ impl_fixed_array!(infallible: Signature<Falcon512>, Signature<Falcon1024>);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fn_dsa::{HASH_ID_RAW, compute_mu};
     use commonware_codec::{DecodeExt, Encode};
     use commonware_formatting::{from_hex, hex};
-    use commonware_utils::TestRng;
+    use commonware_utils::{TestRng, union_unique};
     use core::marker::PhantomData;
     use rand_core::Rng as _;
     use rstest::rstest;
@@ -886,6 +941,28 @@ mod tests {
             CodecConformance<Signature<Falcon1024>> => 1024,
             Sign<Falcon512> => 4096,
             Sign<Falcon1024> => 4096,
+        }
+    }
+
+    #[test]
+    fn streaming_union_mu_matches_union_unique() {
+        let hashed_key = [0x5Au8; 64];
+        let long_ns = vec![0xABu8; 300];
+        let long_msg = vec![0xCDu8; 1024];
+        for (ns, msg) in [
+            (&b""[..], &b""[..]),
+            (NAMESPACE, MESSAGE),
+            (&long_ns[..], MESSAGE),
+            (NAMESPACE, &long_msg[..]),
+            (&long_ns[..], &long_msg[..]),
+        ] {
+            let expected = compute_mu(
+                &hashed_key,
+                &DOMAIN_NONE,
+                &HASH_ID_RAW,
+                &union_unique(ns, msg),
+            );
+            assert_eq!(compute_union_mu(&hashed_key, ns, msg), expected);
         }
     }
 }

@@ -309,17 +309,22 @@ pub fn hash_to_point(nonce: &[u8], mu: &[u8], c: &mut [u16]) {
     sh.inject(nonce);
     sh.inject(mu);
     sh.flip();
+    let mut buf = [0u8; 136];
     let mut i = 0;
-    while i < c.len() {
-        let mut v = [0u8; 2];
-        sh.extract(&mut v);
-        let mut w = (v[0] as u16) | ((v[1] as u16) << 8);
-        if w < 61445 {
-            while w >= 12289 {
-                w -= 12289;
+    let len = c.len();
+    while i < len {
+        sh.extract(&mut buf);
+        for pair in buf.chunks_exact(2) {
+            let w = u16::from_le_bytes([pair[0], pair[1]]);
+            if w < 61445 {
+                // Exact floor(w / 12289) for all 0 <= w < 61445 (= 5 * 12289).
+                let q = ((w as u64) * 349_497) >> 32;
+                c[i] = w - (q as u16) * 12289;
+                i += 1;
+                if i == len {
+                    return;
+                }
             }
-            c[i] = w;
-            i += 1;
         }
     }
 }

@@ -96,7 +96,7 @@ pub fn mqpoly_signed_to_ext(logn: u32, v: &[i16], d: &mut [u16]) {
 fn mq_add(x: u32, y: u32) -> u32 {
     // a = q - (x + y)
     // -q <= a <= q - 2  (represented as u32)
-    let a = Q.wrapping_sub(x + y);
+    let a = Q.wrapping_sub(x.wrapping_add(y));
 
     // If a < 0, add q.
     // b = -(x + y) mod q
@@ -105,7 +105,7 @@ fn mq_add(x: u32, y: u32) -> u32 {
 
     // q - b = x + y mod q
     // 1 <= q - b <= q
-    Q - b
+    Q.wrapping_sub(b)
 }
 
 // Subtraction modulo q (internal representation).
@@ -115,13 +115,13 @@ fn mq_sub(x: u32, y: u32) -> u32 {
     let a = y.wrapping_sub(x);
     // 0 <= b <= q - 1
     let b = a.wrapping_add(Q & (a >> 16));
-    Q - b
+    Q.wrapping_sub(b)
 }
 
 // Halving modulo q (internal representation).
 #[inline(always)]
 fn mq_half(x: u32) -> u32 {
-    (x + ((x & 1).wrapping_neg() & Q)) >> 1
+    x.wrapping_add((x & 1).wrapping_neg() & Q) >> 1
 }
 
 // mq_mred(x) computes x/2^32 mod q, without output in the [1,q] range.
@@ -131,14 +131,14 @@ fn mq_half(x: u32) -> u32 {
 #[inline(always)]
 fn mq_mred(x: u32) -> u32 {
     let b = x.wrapping_mul(Q1I);
-    let c = (b >> 16) * Q;
-    (c >> 16) + 1
+    let c = (b >> 16).wrapping_mul(Q);
+    (c >> 16).wrapping_add(1)
 }
 
 // Montgomery multiplication modulo q (internal representation).
 #[inline(always)]
 fn mq_mmul(x: u32, y: u32) -> u32 {
-    mq_mred(x * y)
+    mq_mred(x.wrapping_mul(y))
 }
 
 // Division modulo q (internal representation). If the divisor is zero
@@ -226,63 +226,256 @@ pub fn mqpoly_int_to_ext(logn: u32, a: &mut [u16]) {
     }
 }
 
-/// Convert a polynomial from internal representation to NTT (in-place).
-pub fn mqpoly_int_to_NTT(logn: u32, a: &mut [u16]) {
+#[inline(always)]
+fn mqpoly_int_to_NTT_core(logn: u32, a: &mut [u16]) {
     if logn == 0 {
         return;
     }
-    let mut t = 1usize << logn;
+    let n = 1usize << logn;
+    let a = &mut a[..n];
+    let mut t = n;
     for lm in 0..logn {
-        let m = 1 << lm;
+        let m = 1usize << lm;
         let ht = t >> 1;
-        let mut j0 = 0;
-        for i in 0..m {
-            let s = GM[i + m] as u32;
-            for j in 0..ht {
-                let j1 = j0 + j;
-                let j2 = j1 + ht;
-                let x1 = a[j1] as u32;
-                let x2 = mq_mmul(a[j2] as u32, s);
-                a[j1] = mq_add(x1, x2) as u16;
-                a[j2] = mq_sub(x1, x2) as u16;
+        let gm = &GM[m..(m << 1)];
+        match ht {
+            1 => {
+                for (&s16, pair) in gm.iter().zip(a.chunks_exact_mut(2)) {
+                    let s = s16 as u32;
+                    let x1 = pair[0] as u32;
+                    let x2 = mq_mmul(pair[1] as u32, s);
+                    pair[0] = mq_add(x1, x2) as u16;
+                    pair[1] = mq_sub(x1, x2) as u16;
+                }
             }
-            j0 += t;
+            2 => {
+                for (&s16, blk) in gm.iter().zip(a.chunks_exact_mut(4)) {
+                    let s = s16 as u32;
+                    for j in 0..2 {
+                        let x1 = blk[j] as u32;
+                        let x2 = mq_mmul(blk[j + 2] as u32, s);
+                        blk[j] = mq_add(x1, x2) as u16;
+                        blk[j + 2] = mq_sub(x1, x2) as u16;
+                    }
+                }
+            }
+            4 => {
+                for (&s16, blk) in gm.iter().zip(a.chunks_exact_mut(8)) {
+                    let s = s16 as u32;
+                    for j in 0..4 {
+                        let x1 = blk[j] as u32;
+                        let x2 = mq_mmul(blk[j + 4] as u32, s);
+                        blk[j] = mq_add(x1, x2) as u16;
+                        blk[j + 4] = mq_sub(x1, x2) as u16;
+                    }
+                }
+            }
+            _ => {
+                for (&s16, chunk) in gm.iter().zip(a.chunks_exact_mut(t)) {
+                    let s = s16 as u32;
+                    let (lo, hi) = chunk.split_at_mut(ht);
+                    for (p1, p2) in lo.iter_mut().zip(hi.iter_mut()) {
+                        let x1 = *p1 as u32;
+                        let x2 = mq_mmul(*p2 as u32, s);
+                        *p1 = mq_add(x1, x2) as u16;
+                        *p2 = mq_sub(x1, x2) as u16;
+                    }
+                }
+            }
         }
         t = ht;
     }
 }
 
-/// Convert a polynomial from NTT to internal representation (in-place).
-pub fn mqpoly_NTT_to_int(logn: u32, a: &mut [u16]) {
+#[inline(always)]
+fn mqpoly_NTT_to_int_core(logn: u32, a: &mut [u16]) {
     if logn == 0 {
         return;
     }
-    let mut t = 1;
+    let n = 1usize << logn;
+    let a = &mut a[..n];
+    let mut t = 1usize;
     for lm in 0..logn {
-        let hm = 1 << (logn - 1 - lm);
+        let hm = 1usize << (logn - 1 - lm);
         let dt = t << 1;
-        let mut j0 = 0;
-        for i in 0..hm {
-            let s = iGM[i + hm] as u32;
-            for j in 0..t {
-                let j1 = j0 + j;
-                let j2 = j1 + t;
-                let x1 = a[j1] as u32;
-                let x2 = a[j2] as u32;
-                a[j1] = mq_half(mq_add(x1, x2)) as u16;
-                a[j2] = mq_mmul(mq_sub(x1, x2), s) as u16;
+        let igm = &iGM[hm..(hm << 1)];
+        match t {
+            1 => {
+                for (&s16, pair) in igm.iter().zip(a.chunks_exact_mut(2)) {
+                    let s = s16 as u32;
+                    let x1 = pair[0] as u32;
+                    let x2 = pair[1] as u32;
+                    pair[0] = mq_half(mq_add(x1, x2)) as u16;
+                    pair[1] = mq_mmul(mq_sub(x1, x2), s) as u16;
+                }
             }
-            j0 += dt;
+            2 => {
+                for (&s16, blk) in igm.iter().zip(a.chunks_exact_mut(4)) {
+                    let s = s16 as u32;
+                    for j in 0..2 {
+                        let x1 = blk[j] as u32;
+                        let x2 = blk[j + 2] as u32;
+                        blk[j] = mq_half(mq_add(x1, x2)) as u16;
+                        blk[j + 2] = mq_mmul(mq_sub(x1, x2), s) as u16;
+                    }
+                }
+            }
+            4 => {
+                for (&s16, blk) in igm.iter().zip(a.chunks_exact_mut(8)) {
+                    let s = s16 as u32;
+                    for j in 0..4 {
+                        let x1 = blk[j] as u32;
+                        let x2 = blk[j + 4] as u32;
+                        blk[j] = mq_half(mq_add(x1, x2)) as u16;
+                        blk[j + 4] = mq_mmul(mq_sub(x1, x2), s) as u16;
+                    }
+                }
+            }
+            _ => {
+                for (&s16, chunk) in igm.iter().zip(a.chunks_exact_mut(dt)) {
+                    let s = s16 as u32;
+                    let (lo, hi) = chunk.split_at_mut(t);
+                    for (p1, p2) in lo.iter_mut().zip(hi.iter_mut()) {
+                        let x1 = *p1 as u32;
+                        let x2 = *p2 as u32;
+                        *p1 = mq_half(mq_add(x1, x2)) as u16;
+                        *p2 = mq_mmul(mq_sub(x1, x2), s) as u16;
+                    }
+                }
+            }
         }
         t = dt;
     }
 }
 
+#[inline(always)]
+fn mqpoly_verify_poly_core(
+    logn: u32,
+    s2i: &[i16],
+    c_ext: &[u16],
+    h_mont: &[u16],
+    t2: &mut [u16],
+) -> (u32, u32) {
+    let n = 1usize << logn;
+    let s2i = &s2i[..n];
+    let c_ext = &c_ext[..n];
+    let h_mont = &h_mont[..n];
+    let t2 = &mut t2[..n];
+
+    // Pass 1: fused signed_to_int(s2i -> t2) and squared norm of s2i.
+    let mut norm2 = 0u32;
+    for (&v, dst) in s2i.iter().zip(t2.iter_mut()) {
+        let vi = v as i32;
+        norm2 = norm2.wrapping_add(vi.wrapping_mul(vi) as u32);
+        let x = vi as u32;
+        let ext = x.wrapping_add((x >> 16) & Q);
+        *dst = ext.wrapping_add(Q & (ext.wrapping_sub(1) >> 16)) as u16;
+    }
+
+    // Forward NTT of s2.
+    mqpoly_int_to_NTT_core(logn, t2);
+
+    // Pointwise multiply by pre-Montgomery verifying key h_mont = h * R^2 mod q.
+    for (p, &hm) in t2.iter_mut().zip(h_mont.iter()) {
+        *p = mq_mmul(*p as u32, hm as u32) as u16;
+    }
+
+    // Inverse NTT of s2 * h.
+    mqpoly_NTT_to_int_core(logn, t2);
+
+    // Pass 2: fused (c_ext - t2_int) -> ext, squared norm, and L-infinity check.
+    let mut norm1 = 0u32;
+    let mut sat = 0u32;
+    for (&ce, &s2h) in c_ext.iter().zip(t2.iter()) {
+        let ce32 = ce as u32;
+        let c_int = ce32.wrapping_add(Q & (ce32.wrapping_sub(1) >> 16));
+        let diff_int = mq_sub(c_int, s2h as u32);
+        let dx = diff_int.wrapping_sub(Q);
+        let x = dx.wrapping_add(Q & (dx >> 16));
+        let m = ((Q - 1) >> 1).wrapping_sub(x) >> 16;
+        let y = x.wrapping_sub(m & Q) as i32;
+        norm1 = norm1.wrapping_add(y.wrapping_mul(y) as u32);
+        sat |= norm1;
+        sat |= B_INF.wrapping_sub(y) as u32;
+        sat |= B_INF.wrapping_add(y) as u32;
+    }
+    let norm1 = norm1 | (sat >> 31).wrapping_neg();
+    (norm1, norm2)
+}
+
+/// Converts a decoded verifying-key polynomial `h` (in internal NTT form) into Montgomery form
+/// (`h[i] * R^2 mod q`) once so each verification uses one Montgomery multiply per coefficient.
+pub fn mqpoly_to_mont(logn: u32, h: &mut [u16]) {
+    for p in &mut h[..(1usize << logn)] {
+        *p = mq_mmul(*p as u32, R2) as u16;
+    }
+}
+
+#[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+fn mqpoly_verify_poly_avx512(
+    logn: u32,
+    s2i: &[i16],
+    c_ext: &[u16],
+    h_mont: &[u16],
+    t2: &mut [u16],
+) -> (u32, u32) {
+    mqpoly_verify_poly_core(logn, s2i, c_ext, h_mont, t2)
+}
+
+#[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+#[target_feature(enable = "avx2")]
+fn mqpoly_verify_poly_avx2(
+    logn: u32,
+    s2i: &[i16],
+    c_ext: &[u16],
+    h_mont: &[u16],
+    t2: &mut [u16],
+) -> (u32, u32) {
+    mqpoly_verify_poly_core(logn, s2i, c_ext, h_mont, t2)
+}
+
+/// Fused polynomial verification kernel returning `(norm1, norm2)` for `s1 = c - s2 * h` given
+/// pre-Montgomery `h_mont`.
+pub fn mqpoly_verify_poly(
+    logn: u32,
+    s2i: &[i16],
+    c_ext: &[u16],
+    h_mont: &[u16],
+    t2: &mut [u16],
+) -> (u32, u32) {
+    #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+        {
+            // SAFETY: AVX-512F/BW/VL availability was just verified at runtime.
+            return unsafe { mqpoly_verify_poly_avx512(logn, s2i, c_ext, h_mont, t2) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was just verified at runtime.
+            return unsafe { mqpoly_verify_poly_avx2(logn, s2i, c_ext, h_mont, t2) };
+        }
+    }
+    mqpoly_verify_poly_core(logn, s2i, c_ext, h_mont, t2)
+}
+
+/// Convert a polynomial from internal representation to NTT (in-place).
+pub fn mqpoly_int_to_NTT(logn: u32, a: &mut [u16]) {
+    mqpoly_int_to_NTT_core(logn, a);
+}
+
+/// Convert a polynomial from NTT to internal representation (in-place).
+pub fn mqpoly_NTT_to_int(logn: u32, a: &mut [u16]) {
+    mqpoly_NTT_to_int_core(logn, a);
+}
+
 /// Multiply polynomial `a` by polynomial `b`; both must be in NTT
 /// representation.
 pub fn mqpoly_mul_ntt(logn: u32, a: &mut [u16], b: &[u16]) {
-    for i in 0..(1usize << logn) {
-        a[i] = mq_mmul(mq_mmul(a[i] as u32, b[i] as u32), R2) as u16;
+    for (pa, &pb) in a[..(1usize << logn)].iter_mut().zip(&b[..(1usize << logn)]) {
+        *pa = mq_mmul(mq_mmul(*pa as u32, pb as u32), R2) as u16;
     }
 }
 
@@ -586,6 +779,64 @@ mod tests {
                 assert!((y * z) % 12289 == x);
             }
             assert!(mq_div(x, 12289) == 12289);
+        }
+    }
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn verify_poly_matches_reference_and_portable_core() {
+        for logn in [4u32, 9u32, 10u32] {
+            let n = 1usize << logn;
+            let mut h = vec![0u16; n];
+            let mut c = vec![0u16; n];
+            let mut s2 = vec![0i16; n];
+            for i in 0..n {
+                h[i] = ((i * 53 + 7) % 12289) as u16;
+                c[i] = ((i * 97 + 19) % 12289) as u16;
+                s2[i] = ((i as i32 * 17) % 600 - 300) as i16;
+            }
+            // Also include boundary values 0 and Q-1 in h and c, and negative/zero s2.
+            h[0] = 0;
+            h[1] = 12288;
+            c[0] = 0;
+            c[1] = 12288;
+            s2[0] = 0;
+            s2[1] = -1;
+            s2[2] = -840;
+            s2[3] = 840;
+
+            // Reference multi-pass pipeline from upstream fn-dsa.
+            mqpoly_ext_to_int(logn, &mut h);
+            let ref_norm2 = signed_poly_sqnorm(logn, &s2);
+            let mut t1_ref = c.clone();
+            mqpoly_ext_to_int(logn, &mut t1_ref);
+            let mut t2_ref = vec![0u16; n];
+            mqpoly_signed_to_ext(logn, &s2, &mut t2_ref);
+            mqpoly_ext_to_int(logn, &mut t2_ref);
+            mqpoly_int_to_NTT(logn, &mut t2_ref);
+            mqpoly_mul_ntt(logn, &mut t2_ref, &h);
+            mqpoly_NTT_to_int(logn, &mut t2_ref);
+            mqpoly_sub_int(logn, &mut t1_ref, &t2_ref);
+            mqpoly_int_to_ext(logn, &mut t1_ref);
+            let ref_norm1 = mqpoly_sqnorm_binf(logn, &t1_ref);
+
+            // Fused portable and runtime-dispatched kernels must match the reference pipeline.
+            let mut h_mont = h.clone();
+            mqpoly_to_mont(logn, &mut h_mont);
+            let mut t2_core = vec![0u16; n];
+            let mut t2_fast = vec![0u16; n];
+            let res_core = mqpoly_verify_poly_core(logn, &s2, &c, &h_mont, &mut t2_core);
+            let res_fast = mqpoly_verify_poly(logn, &s2, &c, &h_mont, &mut t2_fast);
+            assert_eq!(res_core, (ref_norm1, ref_norm2));
+            assert_eq!(res_fast, (ref_norm1, ref_norm2));
+            assert_eq!(t2_fast, t2_core);
+        }
+
+        // Exhaustively verify branchless mod-12289 reduction used by hash_to_point.
+        for w in 0u16..61445 {
+            let q = ((w as u64) * 349_497) >> 32;
+            let rem = w - (q as u16) * 12289;
+            assert_eq!(rem, w % 12289, "mismatch at w={w}");
         }
     }
 }
