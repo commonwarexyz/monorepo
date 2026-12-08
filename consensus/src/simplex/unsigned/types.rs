@@ -3,9 +3,10 @@
 use crate::{
     Epochable, Viewable,
     simplex::{
-        types::Proposal,
+        types::{Finalization, Proposal},
         unsigned::scheme::{
-            Certificate, Finalizer, Never, Signature, validate_pure_floor_candidate,
+            Certificate, Finalizer, Never, Scheme, Signature, Unsigned,
+            validate_pure_floor_candidate,
         },
     },
     types::{Epoch, Round, View},
@@ -17,7 +18,9 @@ use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt, Write,
     util::max_items_size,
 };
-use commonware_cryptography::{Digest, Hasher as _, Sha256, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{
+    Digest, Hasher as _, PublicKey, Sha256, sha256::Digest as Sha256Digest,
+};
 use commonware_utils::bitmap::BitMap;
 use core::fmt::{self, Display, Formatter};
 
@@ -1016,9 +1019,175 @@ impl<D: Digest, A> Floor<D, A> {
     }
 }
 
-/// Returns an upper bound on the encoded wire payload size sent by the engine for finalizer `F`.
-pub fn max_payload_size<D: Digest, F: Finalizer>() -> usize {
-    Batch::<D, F::Signature>::max_encode_size(MAX_BATCH_SIZE)
+/// Wire message carried on the unsigned Simplex engine's single p2p channel.
+///
+/// When finalizations do not transfer (`F = Unsigned`), [`Self::Batch`] encodes without a tag
+/// byte (byte-for-byte identical to [`Batch`]) and decoding can only produce [`Self::Batch`].
+/// When finalizations transfer (`F = Signed<I>`), messages carry a 1-byte discriminant:
+/// - `0`: [`Self::Batch`]
+/// - `1`: [`Self::Have`]
+/// - `2`: [`Self::Finalization`]
+///
+/// # Panics
+///
+/// Encoding or measuring [`Self::Have`] or [`Self::Finalization`] with a non-transferable
+/// finalizer (`F = Unsigned`) panics because the pure wire format carries only untagged
+/// batches.
+#[derive(Clone, Debug)]
+pub enum Message<P: PublicKey, D: Digest, F: Finalizer = Unsigned> {
+    /// Bounded batch of consensus statements.
+    Batch(Batch<D, F::Signature>),
+    /// Periodic certificate watermark advertisement (`view 0` means no certificate held).
+    Have(Round),
+    /// Unicast transferable finalization certificate.
+    Finalization(Finalization<Scheme<P, F>, D>),
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> PartialEq for Message<P, D, F> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Batch(a), Self::Batch(b)) => a == b,
+            (Self::Have(a), Self::Have(b)) => a == b,
+            (Self::Finalization(a), Self::Finalization(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> Eq for Message<P, D, F> {}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> core::hash::Hash for Message<P, D, F> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Self::Batch(b) => b.hash(state),
+            Self::Have(r) => r.hash(state),
+            Self::Finalization(f) => f.hash(state),
+        }
+    }
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> Write for Message<P, D, F> {
+    fn write(&self, writer: &mut impl BufMut) {
+        if !F::TRANSFER.finalizations() {
+            match self {
+                Self::Batch(batch) => batch.write(writer),
+                Self::Have(_) | Self::Finalization(_) => {
+                    panic!(
+                        "Have and Finalization messages are only valid when finalizations transfer"
+                    );
+                }
+            }
+            return;
+        }
+        match self {
+            Self::Batch(batch) => {
+                0u8.write(writer);
+                batch.write(writer);
+            }
+            Self::Have(round) => {
+                1u8.write(writer);
+                round.write(writer);
+            }
+            Self::Finalization(fin) => {
+                2u8.write(writer);
+                fin.write(writer);
+            }
+        }
+    }
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> EncodeSize for Message<P, D, F> {
+    fn encode_size(&self) -> usize {
+        if !F::TRANSFER.finalizations() {
+            return match self {
+                Self::Batch(batch) => batch.encode_size(),
+                Self::Have(_) | Self::Finalization(_) => {
+                    panic!(
+                        "Have and Finalization messages are only valid when finalizations transfer"
+                    );
+                }
+            };
+        }
+        u8::SIZE
+            + match self {
+                Self::Batch(batch) => batch.encode_size(),
+                Self::Have(round) => round.encode_size(),
+                Self::Finalization(fin) => fin.encode_size(),
+            }
+    }
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> Read for Message<P, D, F> {
+    type Cfg = (usize, <Certificate<F::Certificate> as Read>::Cfg);
+
+    fn read_cfg(
+        reader: &mut impl Buf,
+        (max_statements, cert_cfg): &Self::Cfg,
+    ) -> Result<Self, Error> {
+        if !F::TRANSFER.finalizations() {
+            let batch = Batch::read_cfg(reader, max_statements)?;
+            return Ok(Self::Batch(batch));
+        }
+        let tag = u8::read(reader)?;
+        match tag {
+            0 => Ok(Self::Batch(Batch::read_cfg(reader, max_statements)?)),
+            1 => {
+                let round = Round::read(reader)?;
+                if round.view().get() == u64::MAX {
+                    return Err(Error::Invalid(
+                        "consensus::simplex::unsigned::types::Message",
+                        "have view cannot be u64::MAX",
+                    ));
+                }
+                Ok(Self::Have(round))
+            }
+            2 => Ok(Self::Finalization(Finalization::read_cfg(
+                reader, cert_cfg,
+            )?)),
+            _ => Err(Error::InvalidEnum(tag)),
+        }
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<P: PublicKey, D: Digest, F: Finalizer> arbitrary::Arbitrary<'_> for Message<P, D, F>
+where
+    D: for<'a> arbitrary::Arbitrary<'a>,
+    F::Signature: for<'a> arbitrary::Arbitrary<'a>,
+    F::Certificate: for<'a> arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        if !F::TRANSFER.finalizations() {
+            return Ok(Self::Batch(Batch::arbitrary(u)?));
+        }
+        match u.int_in_range(0u8..=2)? {
+            0 => Ok(Self::Batch(Batch::arbitrary(u)?)),
+            1 => Ok(Self::Have(arbitrary_valid_round(u)?)),
+            _ => Ok(Self::Finalization(Finalization::arbitrary(u)?)),
+        }
+    }
+}
+
+/// Returns an upper bound on the encoded wire payload size sent by the engine for finalizer `F`
+/// and a committee of at most `participants` validators.
+///
+/// For the pure unsigned variant (`F = Unsigned`), this equals the untagged [`Batch`] bound and
+/// does not depend on `participants`. For the signed-finalize variant (`F = Signed<I>`), this
+/// includes the 1-byte [`Message`] tag plus the widest of a full [`Batch`], a [`Message::Have`]
+/// round, and a [`Finalization`] certificate for `participants` validators.
+pub fn max_payload_size<D: Digest, F: Finalizer>(participants: u32) -> usize {
+    let batch = Batch::<D, F::Signature>::max_encode_size(MAX_BATCH_SIZE);
+    if !F::TRANSFER.finalizations() {
+        return batch;
+    }
+    let have = Round::MAX_ENCODE_SIZE;
+    let finalization = Proposal::<D>::MAX_ENCODE_SIZE
+        + Certificate::<F::Certificate>::max_signed_encode_size(
+            participants,
+            F::max_certificate_size(participants),
+        );
+    u8::SIZE + batch.max(have).max(finalization)
 }
 
 /// Durable journal record persisted by the consensus state machine.
@@ -1670,7 +1839,7 @@ mod tests {
         .unwrap();
         assert!(
             full_batch.encode().len()
-                <= max_payload_size::<Sha256Digest, super::super::scheme::Unsigned>()
+                <= max_payload_size::<Sha256Digest, super::super::scheme::Unsigned>(4)
         );
     }
 
@@ -1894,7 +2063,7 @@ mod tests {
             // Full 64-item signed Finalize batch fits max_payload_size::<Sha256Digest, Signed<I>>().
             let full_fin_batch =
                 Batch::new(vec![Statement::Finalize(cand, sig0); MAX_BATCH_SIZE]).unwrap();
-            let max_payload = max_payload_size::<Sha256Digest, Signed<I>>();
+            let max_payload = max_payload_size::<Sha256Digest, Signed<I>>(n);
             let fin_bytes = full_fin_batch.encode();
             assert!(fin_bytes.len() <= max_payload);
             assert_eq!(
@@ -1972,18 +2141,183 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_message_wire_format_and_bounds() {
+        use super::super::scheme::{
+            Scheme, Signed, Unsigned, bls12381_multisig, bls12381_threshold, ed25519 as u_ed25519,
+            secp256r1 as u_secp256r1,
+        };
+        use commonware_cryptography::{
+            bls12381::primitives::variant::{MinPk, MinSig},
+            certificate::{Scheme as CertificateScheme, Verifier as _},
+            ed25519::PublicKey as Ed25519PublicKey,
+        };
+        use commonware_utils::test_rng;
+
+        let cand = sample_candidate();
+
+        // Pure unsigned Message::Batch encodes byte-for-byte identically to untagged Batch.
+        let pure_batch = Batch::new(vec![
+            Statement::Notarize(cand.clone()),
+            Statement::Finalize(cand.clone(), Signature),
+            Statement::Finalized(cand),
+        ])
+        .unwrap();
+        let batch_bytes = pure_batch.encode();
+        let pure_msg: Message<Ed25519PublicKey, Sha256Digest, Unsigned> =
+            Message::Batch(pure_batch);
+        let pure_msg_bytes = pure_msg.encode();
+        assert_eq!(pure_msg_bytes, batch_bytes);
+        let pure_cfg = (MAX_BATCH_SIZE, (4usize, ()));
+        let decoded_pure =
+            Message::<Ed25519PublicKey, Sha256Digest, Unsigned>::decode_cfg(batch_bytes, &pure_cfg)
+                .expect("pure untagged batch decodes into Message::Batch");
+        assert_eq!(decoded_pure, pure_msg);
+        assert_eq!(
+            max_payload_size::<Sha256Digest, Unsigned>(50),
+            Batch::<Sha256Digest, Signature>::max_encode_size(MAX_BATCH_SIZE)
+        );
+
+        fn check_signed_message<I>(
+            schemes: Vec<Scheme<I::PublicKey, Signed<I>>>,
+            verifier: Scheme<I::PublicKey, Signed<I>>,
+        ) where
+            I: CertificateScheme
+                + for<'a> commonware_cryptography::certificate::Verifier<
+                    Subject<'a, Sha256Digest> = super::super::scheme::FinalizeSubject<'a>,
+                    Faults = commonware_utils::N3f1,
+                >,
+            I::Certificate: 'static,
+        {
+            let n = verifier.participants().len() as u32;
+            let cand = sample_candidate();
+            let id = cand.id();
+            let votes: Vec<_> = schemes
+                .iter()
+                .take(3)
+                .enumerate()
+                .map(|(i, s)| {
+                    (
+                        commonware_utils::Participant::from_usize(i),
+                        s.finalizer().sign(&id).unwrap(),
+                    )
+                })
+                .collect();
+            let sig0 = votes[0].1.clone();
+            let inner = verifier.finalizer().assemble(votes.into_iter()).unwrap();
+            let cert = Certificate::finalization(cand.parent_id, inner);
+            let fin = Finalization {
+                proposal: cand.proposal(),
+                certificate: cert,
+            };
+
+            let cfg = (MAX_BATCH_SIZE, verifier.certificate_codec_config());
+            let max_payload = max_payload_size::<Sha256Digest, Signed<I>>(n);
+            assert!(
+                max_payload > Batch::<Sha256Digest, I::Signature>::max_encode_size(MAX_BATCH_SIZE)
+            );
+
+            let full_batch =
+                Batch::new(vec![Statement::Finalize(cand, sig0); MAX_BATCH_SIZE]).unwrap();
+            let msgs: Vec<Message<I::PublicKey, Sha256Digest, Signed<I>>> = vec![
+                Message::Batch(full_batch),
+                Message::Have(Round::new(Epoch::new(7), View::zero())),
+                Message::Have(Round::new(Epoch::new(u64::MAX), View::new(u64::MAX - 1))),
+                Message::Finalization(fin),
+            ];
+            for msg in msgs {
+                let bytes = msg.encode();
+                assert!(
+                    bytes.len() <= max_payload,
+                    "encoded message {} exceeded max_payload_size {}",
+                    bytes.len(),
+                    max_payload
+                );
+                let decoded =
+                    Message::<I::PublicKey, Sha256Digest, Signed<I>>::decode_cfg(bytes, &cfg)
+                        .expect("signed message decodes");
+                assert_eq!(decoded, msg);
+            }
+
+            // Have(View::MAX) is rejected at decode.
+            let bad_have: Message<I::PublicKey, Sha256Digest, Signed<I>> =
+                Message::Have(Round::new(Epoch::new(1), View::new(u64::MAX)));
+            assert!(
+                Message::<I::PublicKey, Sha256Digest, Signed<I>>::decode_cfg(
+                    bad_have.encode(),
+                    &cfg
+                )
+                .is_err()
+            );
+
+            // Unknown discriminant tag is rejected at decode.
+            assert!(
+                Message::<I::PublicKey, Sha256Digest, Signed<I>>::decode_cfg(
+                    bytes::Bytes::from_static(&[3u8]),
+                    &cfg
+                )
+                .is_err()
+            );
+        }
+
+        let mut rng = test_rng();
+        let ns = b"types_message_bounds";
+        let fx_ed = u_ed25519::fixture(&mut rng, ns, 4);
+        check_signed_message(
+            fx_ed.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_ed.verifier),
+        );
+        let fx_secp = u_secp256r1::fixture(&mut rng, ns, 4);
+        check_signed_message(
+            fx_secp.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_secp.verifier),
+        );
+        let fx_mpk = bls12381_multisig::fixture::<MinPk, _>(&mut rng, ns, 4);
+        check_signed_message(
+            fx_mpk.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_mpk.verifier),
+        );
+        let fx_msig = bls12381_multisig::fixture::<MinSig, _>(&mut rng, ns, 4);
+        check_signed_message(
+            fx_msig.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_msig.verifier),
+        );
+        let fx_tpk = bls12381_threshold::fixture::<MinPk, _>(&mut rng, ns, 4);
+        check_signed_message(
+            fx_tpk.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_tpk.verifier),
+        );
+        let fx_tsig = bls12381_threshold::fixture::<MinSig, _>(&mut rng, ns, 4);
+        check_signed_message(
+            fx_tsig.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_tsig.verifier),
+        );
+
+        // Verify participant-dependent growth at large n for Ed25519 Finalization certificates.
+        assert!(
+            max_payload_size::<Sha256Digest, Signed<u_ed25519::Scheme>>(1000)
+                > max_payload_size::<Sha256Digest, Signed<u_ed25519::Scheme>>(4)
+        );
+    }
+
     #[cfg(feature = "arbitrary")]
     mod conformance {
-        use super::*;
+        use super::{
+            super::super::scheme::{Signed, Unsigned, ed25519 as u_ed25519},
+            *,
+        };
         use commonware_codec::conformance::CodecConformance;
         use commonware_cryptography::ed25519::{
-            Signature as Ed25519Signature, certificate::Certificate as Ed25519Certificate,
+            PublicKey as Ed25519PublicKey, Signature as Ed25519Signature,
+            certificate::Certificate as Ed25519Certificate,
         };
 
+        type PureMessage = Message<Ed25519PublicKey, Sha256Digest, Unsigned>;
         type SignedVote = Vote<Sha256Digest, Ed25519Signature>;
         type SignedStatement = Statement<Sha256Digest, Ed25519Signature>;
         type SignedBatch = Batch<Sha256Digest, Ed25519Signature>;
         type SignedRecord = Record<Sha256Digest, Ed25519Signature, Ed25519Certificate>;
+        type SignedMessage = Message<Ed25519PublicKey, Sha256Digest, Signed<u_ed25519::Scheme>>;
 
         commonware_conformance::conformance_tests! {
             CodecConformance<Id>,
@@ -1993,10 +2327,12 @@ mod tests {
             CodecConformance<Statement<Sha256Digest>>,
             CodecConformance<Batch<Sha256Digest>>,
             CodecConformance<Record<Sha256Digest>>,
+            CodecConformance<PureMessage>,
             CodecConformance<SignedVote>,
             CodecConformance<SignedStatement>,
             CodecConformance<SignedBatch>,
             CodecConformance<SignedRecord>,
+            CodecConformance<SignedMessage>,
         }
     }
 }

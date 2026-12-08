@@ -1521,7 +1521,7 @@ fn test_e2e_unsigned_engine_with_marshal_inline_offline_catchup() {
     runner.start(|mut context| async move {
         let fx = unsigned_fixture(&mut context, n);
         let max_msg = max_message_size([
-            unsigned_max_payload_size::<Sha256Digest, crate::simplex::unsigned::Unsigned>(),
+            unsigned_max_payload_size::<Sha256Digest, crate::simplex::unsigned::Unsigned>(n),
             1024 * 1024,
         ]);
         let mut oracle = setup_network_with_participants(
@@ -1662,7 +1662,7 @@ fn test_e2e_unsigned_engine_with_marshal_inline_two_notarizations_in_one_view() 
     runner.start(|mut context| async move {
         let fx = unsigned_fixture(&mut context, n);
         let max_msg = max_message_size([
-            unsigned_max_payload_size::<Sha256Digest, crate::simplex::unsigned::Unsigned>(),
+            unsigned_max_payload_size::<Sha256Digest, crate::simplex::unsigned::Unsigned>(n),
             1024 * 1024,
         ]);
         let mut oracle = setup_network_with_participants(
@@ -2537,7 +2537,10 @@ fn test_e2e_unsigned_engine_statement_finality_long_parent_chain_repair() {
     let runner = deterministic::Runner::timed(Duration::from_secs(300));
     runner.start(|mut context| async move {
         let fx = unsigned_fixture(&mut context, n);
-        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest, crate::simplex::unsigned::Unsigned>(), 1024 * 1024]);
+        let max_msg = max_message_size([
+            unsigned_max_payload_size::<Sha256Digest, crate::simplex::unsigned::Unsigned>(n),
+            1024 * 1024,
+        ]);
         let mut oracle = setup_network_with_participants(
             context.child("network"),
             NZUsize!(1),
@@ -2666,7 +2669,7 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
     runner.start(|mut context| async move {
         let fx = unsigned_fixture(&mut context, n);
         let max_msg = max_message_size([
-            unsigned_max_payload_size::<Sha256Digest, crate::simplex::unsigned::Unsigned>(),
+            unsigned_max_payload_size::<Sha256Digest, crate::simplex::unsigned::Unsigned>(n),
             1024 * 1024,
         ]);
         let mut oracle = setup_network_with_participants(
@@ -3411,7 +3414,10 @@ fn test_e2e_signed_finalize_engine_with_marshal_inline_returning_gap_repair() {
         let observer_pk = commonware_cryptography::Signer::public_key(&observer_sk);
         let mut all_peers = fx.participants.clone();
         all_peers.push(observer_pk.clone());
-        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest, SFEd>(), 1024 * 1024]);
+        let max_msg = max_message_size([
+            unsigned_max_payload_size::<Sha256Digest, SFEd>(n),
+            1024 * 1024,
+        ]);
         let mut oracle = setup_network_with_participants(
             context.child("network"),
             NZUsize!(1),

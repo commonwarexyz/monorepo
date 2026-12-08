@@ -13,8 +13,8 @@ use super::{
     },
     state::{Output, State, TimeoutReason},
     types::{
-        Batch, Candidate, Floor, Id, MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Record,
-        Statement, Vote,
+        Batch, Candidate, Floor, Id, MAX_SUMMARY_BATCHES_PER_TICK, Message, NullifiedBitmap,
+        Record, Statement, Vote,
     },
 };
 use crate::{
@@ -107,6 +107,8 @@ impl FuzzFinalizer for SignedEd {
 enum Msg<F: Finalizer> {
     One(Statement<D, F::Signature>),
     Many(Batch<D, F::Signature>),
+    Have(Round),
+    Finalization(Finalization<Scheme<PublicKey, F>, D>),
 }
 
 struct Node<F: Finalizer> {
@@ -793,6 +795,24 @@ impl<F: FuzzFinalizer> Harness<F> {
                         }
                     }
                 }
+                Output::BroadcastHave(round) => {
+                    for to in 0..self.h {
+                        if to != i {
+                            self.pool.push((me, to, Msg::Have(round)));
+                        }
+                    }
+                }
+                Output::Send { to, message } => {
+                    let to_idx = to.get() as usize;
+                    if to_idx < self.h && to_idx != i {
+                        let msg = match message {
+                            Message::Batch(b) => Msg::Many(b),
+                            Message::Have(r) => Msg::Have(r),
+                            Message::Finalization(f) => Msg::Finalization(f),
+                        };
+                        self.pool.push((me, to_idx, msg));
+                    }
+                }
                 Output::Report(Activity::Finalization(fin)) => {
                     if F::TRANSFER.finalizations() {
                         if !fin.certificate.is_finalization() {
@@ -848,6 +868,8 @@ impl<F: FuzzFinalizer> Harness<F> {
         let out = match msg {
             Msg::One(s) => self.nodes[to].state.statement(from, s),
             Msg::Many(b) => self.nodes[to].state.batch(from, b),
+            Msg::Have(r) => self.nodes[to].state.have(from, r),
+            Msg::Finalization(f) => self.nodes[to].state.finalization(from, f),
         };
         let after_cv = self.nodes[to].state.current_view();
         let after_hf = self.nodes[to].state.highest_finalized().view();
@@ -1112,6 +1134,46 @@ impl<F: FuzzFinalizer> Harness<F> {
                             .push((b, to, Msg::One(Statement::NullifiedBitmap(bm.clone()))));
                     }
                 }
+                // Under signed-finalize, also inject garbage Have values and stale or invalid
+                // Finalization messages.
+                if F::TRANSFER.finalizations() {
+                    for to in self.subset() {
+                        if self.rng.random_bool(0.5) {
+                            let hv_epoch = if self.rng.random_bool(0.2) {
+                                Epoch::new(e.get() + 1)
+                            } else {
+                                e
+                            };
+                            let hv = View::new(self.rng.random_range(0..=self.max_cv() + 10));
+                            self.pool.push((b, to, Msg::Have(Round::new(hv_epoch, hv))));
+                        } else if !self.held_certs.is_empty() && self.rng.random_bool(0.5) {
+                            let (_, fin) =
+                                &self.held_certs[self.rng.random_range(0..self.held_certs.len())];
+                            self.pool.push((b, to, Msg::Finalization(fin.clone())));
+                        } else {
+                            let bad_v = View::new(self.rng.random_range(0..=self.max_cv() + 2));
+                            let bad_parent = if bad_v.is_zero() {
+                                View::zero()
+                            } else {
+                                View::new(self.rng.random_range(0..=bad_v.get()))
+                            };
+                            let prop = crate::simplex::types::Proposal::new(
+                                Round::new(e, bad_v),
+                                bad_parent,
+                                self.fresh(),
+                            );
+                            let receipt = Certificate::new(self.n as u32, [b]).expect("valid");
+                            self.pool.push((
+                                b,
+                                to,
+                                Msg::Finalization(Finalization {
+                                    proposal: prop,
+                                    certificate: receipt,
+                                }),
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1124,8 +1186,19 @@ impl<F: FuzzFinalizer> Harness<F> {
 
     fn tick(&mut self, i: usize) {
         let out = self.nodes[i].state.summary_tick();
-        if out.len() > MAX_SUMMARY_BATCHES_PER_TICK {
-            self.fail(format!("summary tick emitted {} batches", out.len()));
+        let batch_count = out
+            .iter()
+            .filter(|o| matches!(o, Output::BroadcastBatch(_)))
+            .count();
+        if batch_count > MAX_SUMMARY_BATCHES_PER_TICK {
+            self.fail(format!("summary tick emitted {batch_count} batches"));
+        }
+        let have_count = out
+            .iter()
+            .filter(|o| matches!(o, Output::BroadcastHave(_)))
+            .count();
+        if have_count > usize::from(F::TRANSFER.finalizations()) {
+            self.fail(format!("summary tick emitted {have_count} Have messages"));
         }
         self.apply(i, out);
     }

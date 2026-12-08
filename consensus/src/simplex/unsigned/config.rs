@@ -34,14 +34,16 @@ use std::{num::NonZeroUsize, time::Duration};
 ///
 /// # Network Channel Sizing
 ///
-/// The engine uses a single authenticated p2p channel carrying bounded [`Batch`](super::Batch)
-/// messages of at most `MAX_BATCH_SIZE` statements:
+/// The engine uses a single authenticated p2p channel carrying [`Message`](super::Message) frames
+/// (untagged [`Batch`](super::Batch) of at most `MAX_BATCH_SIZE` statements under `F = Unsigned`,
+/// or a 1-byte tagged `Batch`, `Have(Round)`, or `Finalization` under `F = Signed<I>`):
 ///
 /// - **Payload limit**: set the channel maximum payload size to at least
-///   [`max_payload_size::<D, F>()`](super::max_payload_size) (wrapped with
-///   `commonware_p2p::max_message_size`). For `F = Unsigned` every `Finalize` signature is 0
-///   bytes. For `F = Signed<I>`, `Batch::max_encode_size` includes `I::Signature::SIZE` on each
-///   `Finalize` statement.
+///   [`max_payload_size::<D, F>(participants)`](super::max_payload_size) (wrapped with
+///   `commonware_p2p::max_message_size`). For `F = Unsigned` this is the untagged `Batch` bound
+///   with 0-byte `Finalize` signatures. For `F = Signed<I>` it is `1` plus the maximum of the
+///   signed `Batch` bound, the `Have` round bound (at most 20 bytes), and the `Finalization`
+///   bound for `participants` validators.
 /// - **Summary byte bounds**: every summary tick sends the bounded fixed priority prefix whole
 ///   (`Finalized(c*)`, newest `NullifiedBitmap`, and own votes of `w*`, stuck `cv`, and `cv - 1`
 ///   including `Notarize` and `Echo` while `cv - 1` is open on a fast exit, at most 37 statements
@@ -54,31 +56,39 @@ use std::{num::NonZeroUsize, time::Duration};
 ///   [`MAX_SUMMARY_BATCHES_PER_TICK`] (4) batches total. For
 ///   `F = Unsigned`, only the `B = 4` batch count cap applies.
 /// - **Signed-finalize delivery and bounds**: under `F = Signed<I>`, the reporter receives
-///   `Activity::Finalization` only when this node holds a real certificate (from `Q` valid
-///   `Finalize` votes, a verified certified floor, or upgrading a statement-derived floor when `Q`
-///   valid `Finalize` votes for that floor candidate arrive). Statement finality alone advances
-///   consensus without reporting, so application finality lags while the node keeps missing one
-///   live vote on an advancing chain. At most `K = max(16, n)` future views are held per peer: a signed
-///   `Finalize` vote above `cv` is verified only when it is admitted into one of that peer's slots
-///   without evicting (the view is already held or a slot is free) and is dropped unverified
-///   otherwise. Each verification is paid for by a message from that peer, so the p2p rate limit
-///   bounds the work.
-///   Voting participants (`Membership::Signer`) must hold signing material, enforced by
+///   `Activity::Finalization` whenever this node holds a verified certificate (from `Q` valid
+///   `Finalize` votes, a peer `Finalization` hand-over, a verified certified floor, or upgrading a
+///   statement-derived floor when `Q` valid `Finalize` votes arrive). At every periodic tick,
+///   each identified participant emits one `Have` broadcast and permits at most one unicast
+///   `Finalization` answer per peer. At
+///   most `K = max(16, n)` future views are held per peer: a signed `Finalize` vote above `cv` is
+///   verified only when it is admitted into one of that peer's slots without evicting (the view is
+///   already held or a slot is free) and is dropped unverified otherwise. Each verification is
+///   paid for by a message from that peer, so the p2p rate limit bounds the work. Voting
+///   participants (`Membership::Signer`) must hold signing material, enforced by
 ///   [`Config::assert`].
-/// - **Rate limit**: live votes and summaries share each peer's single p2p rate-limiter bucket.
-///   Setting `priority = true` on live votes orders queued frames ahead of summaries on the wire
-///   but does not bypass the rate limiter. A periodic tick emits at most `B` (4) summary batches
-///   per [`summary_interval`](Self::summary_interval). In addition, `leader_timeout` and
+/// - **Rate limit**: live votes, summaries, and (under `F = Signed<I>`) `Have` and unicast
+///   `Finalization` hand-over frames share each peer's single p2p rate-limiter bucket. Setting
+///   `priority = true` on live votes orders queued frames ahead of summaries on the wire but does
+///   not bypass the rate limiter. A periodic tick emits at most `B` (4) summary batches per
+///   [`summary_interval`](Self::summary_interval). In addition, `leader_timeout` and
 ///   `certification_timeout` each emit up to `B` summary batches while pushing the next periodic
 ///   deadline forward by one `summary_interval`. One view can emit up to `3 * B` (12) summary
 ///   batches within less than one `summary_interval`, alongside live vote batches (3 per
-///   steady-state view, up to 14 in an equivocated view).
+///   steady-state view, up to 14 in an equivocated view). Under `F = Signed<I>`, certificate
+///   hand-over adds one `Have` broadcast and at most one unicast `Finalization` per peer per
+///   `summary_interval` (at most `m` `Have` frames and `m + 1` certificates over `m` ticks,
+///   adding 2 messages per `summary_interval`, 3 messages of burst per peer, and one maximum
+///   `Finalization` plus one `Have` per `summary_interval` in bytes).
 ///
-///   Operator recipe for the per-peer quota: set sustained message rate above
-///   `(B / summary_interval) + (3 / expected_view_time)` messages per second, burst capacity
-///   above `3 * B + 14` (26) messages, and sustained per-peer bandwidth above
+///   Operator recipe for the per-peer quota: under `F = Unsigned`, set sustained message rate
+///   above `(B / summary_interval) + (3 / expected_view_time)` messages per second, burst
+///   capacity above `3 * B + 14` (26) messages, and sustained per-peer bandwidth above
 ///   `(priority_bytes + summary_rest_byte_budget) / summary_interval` plus live vote bytes per
-///   view so timeout summaries never starve priority live votes.
+///   view. Under `F = Signed<I>`, add `2 / summary_interval` to the sustained message rate, `3`
+///   to the burst capacity (`3 * B + 17` = 29 messages), and
+///   `(max_finalization_bytes + max_have_bytes) / summary_interval` to sustained per-peer
+///   bandwidth so timeout summaries and hand-over never starve priority live votes.
 ///
 /// # Timer Sizing Recipe
 ///
@@ -116,17 +126,18 @@ where
     /// Scheduled leader election configuration with single-view rotating terms (`TermLength::ONE`).
     pub elector: L,
 
-    /// Peer blocker used for non-participants, malformed wire batches, invalid `Finalize`
-    /// signatures, and local voting faults.
+    /// Peer blocker used for non-participants, malformed wire messages, invalid `Finalize`
+    /// signatures, invalid `Finalization` certificates, and local voting faults.
     pub blocker: B,
 
     /// Application automaton for proposal building, verification, and certification.
     ///
     /// The automaton must be able to fetch, verify, and certify a block whose ancestors it has
-    /// not yet seen finalized. Under `Signed<I>`, a node returning from an outage while up to `f`
-    /// peers withhold `Finalize` from it can only certify a new view by casting its own
-    /// `Finalize` vote above its pre-outage finalized tip. Payload digests must commit to their
-    /// parent payload so `verify` rejects forged parent links.
+    /// not yet seen finalized. Under `Signed<I>`, local certification is required to cast an own
+    /// `Finalize` vote, while a verified peer `Finalization` advances the floor and application
+    /// finality without it, so the floor can move ahead of the application's finalized tip before
+    /// Marshal has backfilled. Payload digests must commit to their parent payload so `verify`
+    /// rejects forged parent links.
     pub automaton: A,
 
     /// Relay used to broadcast locally built proposal payloads.

@@ -5,7 +5,7 @@
 //! application interfaces (`CertifiableAutomaton`, `Relay`, `Reporter`, `Blocker`).
 //!
 //! ```text
-//!   p2p Receiver (Batch) --------+
+//!   p2p Receiver (Message) ------+
 //!   t_l / t_a / t_s (Clock) -----+--> State --> leading Output::Relay (immediate)
 //!   propose / verify / certify --+                 |
 //!                                                  v
@@ -13,7 +13,8 @@
 //!                                                  |
 //!                                                  v
 //!                                      synchronous effects in order:
-//!                                      Broadcast(prio), BroadcastBatch, Block,
+//!                                      Broadcast(prio), BroadcastBatch, BroadcastHave,
+//!                                      Send, Block,
 //!                                      Report, Entered (re-arm t_l, t_a), Pruned (abort)
 //!                                                  |
 //!                                                  v
@@ -31,7 +32,7 @@ use crate::{
             config::Floor,
             scheme::{Finalizer, Scheme, Unsigned},
             state::{BlockReason, Output, State, TimeoutReason},
-            types::{Batch, Id, MAX_BATCH_SIZE, Record, Statement, Vote},
+            types::{Batch, Id, MAX_BATCH_SIZE, Message, Record, Statement, Vote},
         },
     },
     types::{Epoch, Round, View},
@@ -128,6 +129,7 @@ enum BlockMetricReason {
     ConflictingFinalize,
     NullifyFinalize,
     InvalidSignature,
+    InvalidCertificate,
 }
 
 impl From<BlockReason> for BlockMetricReason {
@@ -138,6 +140,7 @@ impl From<BlockReason> for BlockMetricReason {
             BlockReason::ConflictingFinalize => Self::ConflictingFinalize,
             BlockReason::NullifyFinalize => Self::NullifyFinalize,
             BlockReason::InvalidSignature => Self::InvalidSignature,
+            BlockReason::InvalidCertificate => Self::InvalidCertificate,
         }
     }
 }
@@ -407,7 +410,7 @@ where
 
     /// Flushes accumulated live votes as priority batches of at most `MAX_BATCH_SIZE`.
     fn flush_live_votes<T: Sender<PublicKey = P>>(
-        sender: &mut WrappedSender<T, Batch<D, F::Signature>>,
+        sender: &mut WrappedSender<T, Message<P, D, F>>,
         live_votes: &mut Vec<Vote<D, F::Signature>>,
     ) {
         if live_votes.is_empty() {
@@ -418,7 +421,7 @@ where
             let statements: Vec<Statement<D, F::Signature>> =
                 chunk.iter().cloned().map(Statement::from).collect();
             let batch = Batch::new(statements).expect("chunk is non-empty");
-            sender.send(Recipients::All, batch, true);
+            sender.send(Recipients::All, Message::Batch(batch), true);
         }
     }
 
@@ -435,7 +438,7 @@ where
     async fn execute_outputs<T: Sender<PublicKey = P>>(
         mut self,
         outputs: Vec<Output<P, D, F>>,
-        sender: &mut WrappedSender<T, Batch<D, F::Signature>>,
+        sender: &mut WrappedSender<T, Message<P, D, F>>,
         pending_propose: &mut PendingPropose<D>,
         pending_verify: &mut PendingVerify,
         certify_pool: &mut AbortablePool<'static, CertifyResult<D>>,
@@ -491,7 +494,17 @@ where
                 Output::BroadcastBatch(batch) => {
                     Self::flush_live_votes(sender, &mut live_votes);
                     self.summaries_sent.inc();
-                    sender.send(Recipients::All, batch, false);
+                    sender.send(Recipients::All, Message::Batch(batch), false);
+                }
+                Output::BroadcastHave(round) => {
+                    Self::flush_live_votes(sender, &mut live_votes);
+                    sender.send(Recipients::All, Message::Have(round), false);
+                }
+                Output::Send { to, message } => {
+                    Self::flush_live_votes(sender, &mut live_votes);
+                    if let Some(peer) = self.scheme.participants().key(to).cloned() {
+                        sender.send(Recipients::One(peer), message, false);
+                    }
                 }
                 Output::Block {
                     sender: peer_id,
@@ -602,9 +615,11 @@ where
         sender: impl Sender<PublicKey = P>,
         receiver: impl Receiver<PublicKey = P>,
     ) {
-        let mut sender: WrappedSender<_, Batch<D, F::Signature>> = WrappedSender::new(sender);
-        let mut receiver: WrappedReceiver<_, Batch<D, F::Signature>> =
-            WrappedReceiver::new(MAX_BATCH_SIZE, receiver);
+        let mut sender: WrappedSender<_, Message<P, D, F>> = WrappedSender::new(sender);
+        let mut receiver: WrappedReceiver<_, Message<P, D, F>> = WrappedReceiver::new(
+            (MAX_BATCH_SIZE, self.scheme.certificate_codec_config()),
+            receiver,
+        );
 
         // Open and replay the journal before emitting or sending anything.
         let start = self.context.current();
@@ -756,16 +771,16 @@ where
                     self.record_block(BlockMetricReason::UnknownParticipant);
                     continue;
                 };
-                if Some(sender_id) == self.state.me() {
-                    debug!(%sender_id, "dropping self-sent batch");
+                if Some(sender_id) == self.state.participant_index() {
+                    debug!(%sender_id, "dropping self-sent message");
                     continue;
                 }
-                let Ok(batch) = message else {
-                    commonware_p2p::block!(self.blocker, peer, "malformed batch");
+                let Ok(msg) = message else {
+                    commonware_p2p::block!(self.blocker, peer, "malformed message");
                     self.record_block(BlockMetricReason::Malformed);
                     continue;
                 };
-                let outputs = self.state.batch(sender_id, batch);
+                let outputs = self.state.message(sender_id, msg);
                 self = self
                     .execute_outputs(
                         outputs,
