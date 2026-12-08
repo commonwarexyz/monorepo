@@ -8,14 +8,13 @@ use crate::authenticated::{
     throttle::Throttle,
 };
 use commonware_codec::Decode;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt,
     telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
 use futures::{FutureExt as _, StreamExt as _};
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
@@ -39,7 +38,7 @@ impl connection::Control for ring::Receiver<Message> {
     }
 }
 
-pub struct Actor<E: Spawner + Clock + Metrics, C: PublicKey> {
+pub struct Actor<E: Spawner + Clock + Metrics, C: Array> {
     context: E,
 
     ping_frequency: Duration,
@@ -54,7 +53,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, C: PublicKey> {
     rate_limited: CounterFamily<metrics::Message<C>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
+impl<E: Spawner + Clock + CryptoRng + Metrics, C: Array> Actor<E, C> {
     pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox, Relay<EncodedData>) {
         let (control_sender, control_receiver) = Mailbox::new(cfg.mailbox_size);
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
@@ -591,7 +590,7 @@ mod tests {
                     context.child("dialer"),
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    remote_pk,
+                    remote_pk.clone(),
                     SakeCupsSuite::keyed(),
                     local_stream,
                     local_sink,

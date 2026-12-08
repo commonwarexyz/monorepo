@@ -1,11 +1,11 @@
 use crate::authenticated::{Mailbox, lookup::actors::tracker::Reservation};
 use commonware_actor::{Feedback, Unreliable, mailbox::UnreliablePolicy};
-use commonware_cryptography::PublicKey;
 use commonware_stream::{Receiver, Sender};
+use commonware_utils::Array;
 use std::collections::VecDeque;
 
 /// Messages that can be processed by the spawner actor.
-pub enum Message<S: Sender, R: Receiver, P: PublicKey> {
+pub enum Message<S: Sender, R: Receiver, P: Array> {
     /// Notify the spawner to create a new task for the given peer.
     Spawn {
         /// The peer's public key.
@@ -17,7 +17,7 @@ pub enum Message<S: Sender, R: Receiver, P: PublicKey> {
     },
 }
 
-impl<S: Sender, R: Receiver, P: PublicKey> UnreliablePolicy for Message<S, R, P> {
+impl<S: Sender, R: Receiver, P: Array> UnreliablePolicy for Message<S, R, P> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -28,7 +28,7 @@ impl<S: Sender, R: Receiver, P: PublicKey> UnreliablePolicy for Message<S, R, P>
     }
 }
 
-impl<S: Sender, R: Receiver, P: PublicKey> Mailbox<Message<S, R, P>> {
+impl<S: Sender, R: Receiver, P: Array> Mailbox<Message<S, R, P>> {
     /// Send a message to the actor to spawn a new task for the given peer.
     ///
     /// This may be rejected when the spawner is backlogged, or return closed after shutdown, which
@@ -125,7 +125,7 @@ mod tests {
                 context.child("dialer"),
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                remote_pk,
+                remote_pk.clone(),
                 SakeCupsSuite::keyed(),
                 local_stream,
                 local_sink,
@@ -150,13 +150,12 @@ mod tests {
             let peer_1 = PrivateKey::from_seed(1).public_key();
             let peer_2 = PrivateKey::from_seed(2).public_key();
 
-            let (mut spawner, mut receiver) =
-                Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
-                    context.child("spawner_mailbox"),
-                    NZUsize!(1),
-                );
+            let (mut spawner, mut receiver) = Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
+                context.child("spawner_mailbox"),
+                NZUsize!(1),
+            );
             let (tracker_sender, mut tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey>>(
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(10),
                 );

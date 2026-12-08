@@ -298,28 +298,42 @@ stability_scope!(BETA {
 
     /// Primary and secondary peers provided together to [`AddressableManager::track`].
     ///
-    /// The same public key may appear in both maps. [`AddressableManager::track`]
-    /// deduplicates overlapping keys, storing them as primary only.
+    /// The same peer may appear in both maps. [`AddressableManager::track`] deduplicates
+    /// overlapping peers, storing them as primary only.
+    ///
+    /// `A` is the per-peer value registered with each peer, such as an [Address] or an [Address]
+    /// with a handshake suite.
     #[derive(Clone, Debug)]
-    pub struct AddressableTrackedPeers<P: Array> {
-        /// Addresses for peers eligible for primary-only policies.
-        pub primary: Map<P, Address>,
-        /// Addresses for peers eligible for secondary-only policies.
-        pub secondary: Map<P, Address>,
+    pub struct AddressableTrackedPeers<P: Array, A = Address> {
+        /// Entries for peers eligible for primary-only policies.
+        pub primary: Map<P, A>,
+        /// Entries for peers eligible for secondary-only policies.
+        pub secondary: Map<P, A>,
     }
 
-    impl<P: Array> AddressableTrackedPeers<P> {
-        pub const fn new(primary: Map<P, Address>, secondary: Map<P, Address>) -> Self {
+    impl<P: Array, A> AddressableTrackedPeers<P, A> {
+        pub const fn new(primary: Map<P, A>, secondary: Map<P, A>) -> Self {
             Self { primary, secondary }
         }
 
-        pub fn primary(primary: Map<P, Address>) -> Self {
+        pub fn primary(primary: Map<P, A>) -> Self {
             Self::new(primary, Map::default())
+        }
+
+        /// Replaces what is registered for each peer with the result of `f`.
+        pub(crate) fn map<B>(
+            self,
+            mut f: impl FnMut(&P, A) -> B,
+        ) -> AddressableTrackedPeers<P, B> {
+            AddressableTrackedPeers::new(
+                self.primary.map_values_into(&mut f),
+                self.secondary.map_values_into(&mut f),
+            )
         }
     }
 
-    impl<P: Array> From<Map<P, Address>> for AddressableTrackedPeers<P> {
-        fn from(primary: Map<P, Address>) -> Self {
+    impl<P: Array, A> From<Map<P, A>> for AddressableTrackedPeers<P, A> {
+        fn from(primary: Map<P, A>) -> Self {
             Self::primary(primary)
         }
     }

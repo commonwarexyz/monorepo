@@ -25,15 +25,24 @@ mod router;
 mod stream;
 mod throttle;
 
-/// The [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to a peer under.
+/// What a tracked peer set registers for each peer: the
+/// [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to that peer under.
+///
+/// A tracker compares suites to tell which ones a peer is accepted under and which connections
+/// an evicted peer set leaves without one.
 pub trait Suite: Clone + Debug + Eq + Send + Sync + 'static {}
 
 impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
 
-/// A [Suite] that follows from a peer's name.
+/// A [Suite] that follows from a peer's name, so a peer set may register the peer without one.
 ///
-/// Every peer is dialed and accepted under the suite its name gives. A suite that needs more than
-/// the name, such as a key the name does not contain, does not implement this.
+/// `track` registers this suite for every peer. A suite that needs more than the name, such as a
+/// key the name does not contain, does not implement this. Its peers are registered with
+/// `track_suites`.
+///
+/// `track` derives the suite from the name in every peer set. A peer whose suite does not follow
+/// from its name must never be registered with `track`, or the node expects the wrong suite from
+/// it for as long as that set is tracked.
 pub trait Named<N>: Suite {
     /// Returns the suite of the peer named `name`.
     fn named(name: &N) -> Self;
@@ -44,12 +53,21 @@ impl<N> Named<N> for () {
     fn named(_: &N) -> Self {}
 }
 
-/// A peer is named by the key it holds, and its suite names no versions.
+/// A peer registered without a suite is named by the key it holds, and its suite names no
+/// versions.
 ///
-/// A name that is a label of the key's type is not told apart from a key, so every peer must be
-/// named by the key it holds.
+/// A name that is a label of the key's type is not told apart from a key, so a network whose
+/// names are labels registers its peers with `track_suites` only.
 impl<P: Clone + Debug + Eq + Send + Sync + 'static> Named<P> for SakeCupsSuite<P> {
     fn named(_: &P) -> Self {
         Self::keyed()
+    }
+}
+
+/// Test suites are small integers that do not depend on the name.
+#[cfg(test)]
+impl<N> Named<N> for u8 {
+    fn named(_: &N) -> Self {
+        0
     }
 }

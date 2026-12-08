@@ -2,8 +2,8 @@
 
 use crate::authenticated::{connection, lookup::metrics};
 use commonware_codec::Error as CodecError;
-use commonware_cryptography::PublicKey;
 use commonware_runtime::telemetry::metrics::CounterFamily;
+use commonware_utils::Array;
 use std::num::NonZeroUsize;
 use thiserror::Error;
 
@@ -13,7 +13,7 @@ pub use actor::Actor;
 mod ingress;
 pub use ingress::{Mailbox, Message};
 
-pub struct Config<C: PublicKey> {
+pub struct Config<C: Array> {
     pub mailbox_size: NonZeroUsize,
     pub send_batch_size: NonZeroUsize,
     pub ping_frequency: std::time::Duration,

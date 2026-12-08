@@ -7,10 +7,9 @@ use commonware_actor::{
     Feedback, Unreliable,
     mailbox::{self, UnreliablePolicy},
 };
-use commonware_cryptography::PublicKey;
 use commonware_runtime::IoBufs;
 use commonware_utils::{
-    NZUsize,
+    Array, NZUsize,
     channel::{oneshot, ring},
     sync::Mutex,
 };
@@ -22,7 +21,7 @@ use std::{
 };
 
 /// Messages that can be processed by the router.
-pub enum Message<P: PublicKey> {
+pub enum Message<P: Array> {
     /// Notify the router that a peer is ready to communicate.
     Ready {
         peer: P,
@@ -41,7 +40,7 @@ pub enum Message<P: PublicKey> {
     SubscribePeers { sender: ring::Sender<Vec<P>> },
 }
 
-impl<P: PublicKey> UnreliablePolicy for Message<P> {
+impl<P: Array> UnreliablePolicy for Message<P> {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) -> bool {
@@ -56,21 +55,21 @@ impl<P: PublicKey> UnreliablePolicy for Message<P> {
 }
 
 /// Mailbox for the router actor.
-pub struct Mailbox<P: PublicKey>(mailbox::UnreliableSender<Message<P>>);
+pub struct Mailbox<P: Array>(mailbox::UnreliableSender<Message<P>>);
 
-impl<P: PublicKey> Clone for Mailbox<P> {
+impl<P: Array> Clone for Mailbox<P> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-impl<P: PublicKey> fmt::Debug for Mailbox<P> {
+impl<P: Array> fmt::Debug for Mailbox<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Mailbox").field(&self.0).finish()
     }
 }
 
-impl<P: PublicKey> Mailbox<P> {
+impl<P: Array> Mailbox<P> {
     /// Returns a router mailbox around the provided sender.
     pub const fn new(sender: mailbox::UnreliableSender<Message<P>>) -> Self {
         Self(sender)
@@ -103,12 +102,12 @@ impl<P: PublicKey> Mailbox<P> {
 
 // Registered channels subscribe before the router mailbox exists. Retain those subscriptions
 // until start binds the mailbox.
-struct Shared<P: PublicKey> {
+struct Shared<P: Array> {
     mailbox: OnceLock<Option<Mailbox<P>>>,
     pending_subscriptions: Mutex<Vec<ring::Sender<Vec<P>>>>,
 }
 
-impl<P: PublicKey> Shared<P> {
+impl<P: Array> Shared<P> {
     const fn new() -> Self {
         Self {
             mailbox: OnceLock::new(),
@@ -133,16 +132,16 @@ impl<P: PublicKey> Shared<P> {
 
 /// Sends messages containing content to the router to send to peers.
 #[derive(Clone)]
-pub struct Messenger<P: PublicKey> {
+pub struct Messenger<P: Array> {
     shared: Arc<Shared<P>>,
 }
 
 #[derive(Debug)]
-pub(in crate::authenticated) struct OwnedMessenger<P: PublicKey> {
+pub(in crate::authenticated) struct OwnedMessenger<P: Array> {
     messenger: Messenger<P>,
 }
 
-impl<P: PublicKey> Drop for OwnedMessenger<P> {
+impl<P: Array> Drop for OwnedMessenger<P> {
     fn drop(&mut self) {
         let shared = &self.messenger.shared;
         if shared.mailbox.set(None).is_ok() {
@@ -151,7 +150,7 @@ impl<P: PublicKey> Drop for OwnedMessenger<P> {
     }
 }
 
-impl<P: PublicKey> OwnedMessenger<P> {
+impl<P: Array> OwnedMessenger<P> {
     pub(in crate::authenticated) fn handle(&self) -> Messenger<P> {
         self.messenger.clone()
     }
@@ -161,7 +160,7 @@ impl<P: PublicKey> OwnedMessenger<P> {
     }
 }
 
-impl<P: PublicKey> Deref for OwnedMessenger<P> {
+impl<P: Array> Deref for OwnedMessenger<P> {
     type Target = Messenger<P>;
 
     fn deref(&self) -> &Self::Target {
@@ -169,7 +168,7 @@ impl<P: PublicKey> Deref for OwnedMessenger<P> {
     }
 }
 
-impl<P: PublicKey> fmt::Debug for Messenger<P> {
+impl<P: Array> fmt::Debug for Messenger<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mailbox = self.shared.mailbox.get();
         f.debug_struct("Messenger")
@@ -179,7 +178,7 @@ impl<P: PublicKey> fmt::Debug for Messenger<P> {
     }
 }
 
-impl<P: PublicKey> Messenger<P> {
+impl<P: Array> Messenger<P> {
     pub(in crate::authenticated) fn unbound() -> Arc<OwnedMessenger<P>> {
         let messenger = Self {
             shared: Arc::new(Shared::new()),
@@ -218,7 +217,7 @@ impl<P: PublicKey> Messenger<P> {
     }
 }
 
-impl<P: PublicKey> Connected for Messenger<P> {
+impl<P: Array> Connected for Messenger<P> {
     type PublicKey = P;
 
     fn subscribe(&self) -> ring::Receiver<Vec<Self::PublicKey>> {
