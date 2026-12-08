@@ -5,9 +5,11 @@ use super::protocol::{
     send_handshake_frame, window,
 };
 use crate::utils::codec::{recv_frame, send_frame};
-use commonware_codec::{DecodeExt, Encode, Error as CodecError, FixedSize};
+use commonware_codec::{
+    Buf, Copying, DecodeExt, Encode, EncodeSize, Error as CodecError, FixedSize, Read, Write,
+};
 use commonware_cryptography::{
-    Kem, PublicKey, Signer,
+    Kem, PublicKey, Signer, Verifier,
     handshake::sake::{
         Ack, Context, ListenState, Names, Syn, SynAck, Version, dial_end, dial_start, listen_end,
         listen_start,
@@ -15,7 +17,7 @@ use commonware_cryptography::{
     transcript::Transcript,
 };
 use commonware_formatting::hex;
-use commonware_runtime::{Clock, IoBuf, IoBufs, Sink, Stream};
+use commonware_runtime::{BufMut, Clock, IoBuf, IoBufs, Sink, Stream};
 use commonware_utils::{Array, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{
@@ -204,6 +206,9 @@ trait Mode: Send + Sync {
     /// configuration.
     fn named(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error>;
 
+    /// Returns the public key type of this configuration.
+    fn key_type(&self) -> TypeId;
+
     /// Encoded size of the `Syn` of this configuration.
     fn syn_size(&self) -> usize;
 
@@ -236,6 +241,27 @@ trait Mode: Send + Sync {
         key: &(dyn Any + Send + Sync),
         syn: IoBuf,
     ) -> Result<(ListenState, IoBuf), Error>;
+
+    /// Encoded size of a signature of this configuration.
+    fn signature_size(&self) -> usize;
+
+    /// Signs `message` in `namespace` with the signer of this configuration, returning the
+    /// encoded signature.
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> IoBuf;
+
+    /// Returns whether `signature` is the encoding of a signature of this configuration that
+    /// verifies `message` in `namespace` under `key`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is not of the public key type of this configuration.
+    fn verify(
+        &self,
+        key: &(dyn Any + Send + Sync),
+        namespace: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool;
 }
 
 /// A signer, the KEM `K` it runs SAKE with, and the default SAKE version.
@@ -279,6 +305,10 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
         Ok(Arc::new(named::<S::PublicKey>(name)?))
     }
 
+    fn key_type(&self) -> TypeId {
+        TypeId::of::<S::PublicKey>()
+    }
+
     fn syn_size(&self) -> usize {
         Syn::<S::Signature, K>::SIZE
     }
@@ -313,6 +343,62 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
         let names = session.names;
         let (state, syn_ack) = listen_start(rng, self.context(session, key), names, syn)?;
         Ok((state, IoBuf::from(syn_ack.encode())))
+    }
+
+    fn signature_size(&self) -> usize {
+        S::Signature::SIZE
+    }
+
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> IoBuf {
+        IoBuf::from(self.signer.sign(namespace, message).encode())
+    }
+
+    fn verify(
+        &self,
+        key: &(dyn Any + Send + Sync),
+        namespace: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        let key = key
+            .downcast_ref::<S::PublicKey>()
+            .expect("key must be of the public key type of its configuration");
+        S::Signature::decode(Copying(signature))
+            .is_ok_and(|signature| key.verify(namespace, message, &signature))
+    }
+}
+
+/// A signature of the configuration a [Suite] selects, held as its encoding.
+///
+/// It encodes as that encoding alone, as the signer of the configuration encodes it, so what a
+/// configuration signs reads the same whether [Multi] or a [Sake](super::Sake) with that signer
+/// made it. A reader takes the width from the configuration the suite of the signature selects
+/// ([Multi::signature_cfg]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct Signature(IoBuf);
+
+impl Write for Signature {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(self.0.as_ref());
+    }
+}
+
+impl EncodeSize for Signature {
+    fn encode_size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Read for Signature {
+    /// Width of the signature.
+    type Cfg = usize;
+
+    fn read_cfg(buf: &mut impl Buf, width: &usize) -> Result<Self, CodecError> {
+        let signature = buf
+            .try_take_owned(*width)
+            .map_err(|_| CodecError::EndOfBuffer)?;
+        Ok(Self(signature))
     }
 }
 
@@ -420,6 +506,66 @@ impl<N> Multi<N> {
             .iter()
             .find(|(types, _)| *types == id.types)
             .map(|(_, mode)| mode)
+    }
+
+    /// Signs `message` in `namespace` with the signer of the configuration `suite` selects.
+    ///
+    /// Returns `None` if no configuration was added for the suite.
+    pub fn sign(&self, suite: &Suite, namespace: &[u8], message: &[u8]) -> Option<Signature> {
+        let mode = self.mode(&suite.id)?;
+        Some(Signature(mode.sign(namespace, message)))
+    }
+
+    /// Returns the width of a [Signature] of the configuration `suite` selects, or `None` if no
+    /// configuration was added for the suite.
+    pub fn signature_cfg(&self, suite: &Suite) -> Option<usize> {
+        Some(self.mode(&suite.id)?.signature_size())
+    }
+
+    /// Returns the width of the largest [Signature] of any added configuration.
+    pub fn max_signature_size(&self) -> usize {
+        self.modes
+            .iter()
+            .map(|(_, mode)| mode.signature_size())
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+impl<N: Array> Multi<N> {
+    /// Returns whether `signature` verifies `message` in `namespace` under the key `suite` gives
+    /// the peer named `name`.
+    ///
+    /// The signature is checked under the configuration the suite selects and no other. Returns
+    /// `false` if no configuration was added for the suite, if the signature is not one of its
+    /// scheme, or if the suite is keyed and `name` is not the encoding of a key of its type.
+    pub fn verify(
+        &self,
+        name: &N,
+        suite: &Suite,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &Signature,
+    ) -> bool {
+        let Some(mode) = self.mode(&suite.id) else {
+            return false;
+        };
+        suite
+            .peer_key(mode.as_ref(), &name.encode())
+            .is_ok_and(|key| mode.verify(key.as_ref(), namespace, message, signature.0.as_ref()))
+    }
+
+    /// Returns whether the key `suite` gives the peer named `name` is `name` itself: a
+    /// configuration was added for the suite, its public keys have the type of the name, and the
+    /// key encodes as the name does.
+    ///
+    /// What the peer signs under such a suite verifies under its name alone, whichever KEM and
+    /// version the suite runs. A keyed suite of a configuration whose keys have another type
+    /// gives the peer another key, even where the two types encode alike.
+    pub fn keyed(&self, name: &N, suite: &Suite) -> bool {
+        let name = name.encode();
+        self.mode(&suite.id)
+            .is_some_and(|mode| mode.key_type() == TypeId::of::<N>() && suite.key(&name) == name)
     }
 }
 
@@ -609,12 +755,13 @@ mod tests {
         },
         utils::codec::Error as FrameError,
     };
-    use commonware_codec::{Copying, varint::UInt};
+    use commonware_codec::{Copying, Decode as _, varint::UInt};
     use commonware_cryptography::{
         ChaCha20Poly1305, ed25519,
         handshake::sake::Error as HandshakeError,
         secp256r1::{recoverable, standard as secp256r1},
     };
+    use commonware_cryptography_ml_dsa as ml_dsa;
     use commonware_cryptography_ml_kem::MlKem768;
     use commonware_runtime::{Runner as _, deterministic, mocks};
     use commonware_utils::{non_empty_vec, sequence::U64};
@@ -1075,6 +1222,10 @@ mod tests {
             self.inner.named(name)
         }
 
+        fn key_type(&self) -> TypeId {
+            self.inner.key_type()
+        }
+
         fn syn_size(&self) -> usize {
             self.inner.syn_size()
         }
@@ -1101,6 +1252,24 @@ mod tests {
         ) -> Result<(ListenState, IoBuf), Error> {
             self.listens.fetch_add(1, Ordering::Relaxed);
             self.inner.listen(rng, session, key, syn)
+        }
+
+        fn signature_size(&self) -> usize {
+            self.inner.signature_size()
+        }
+
+        fn sign(&self, namespace: &[u8], message: &[u8]) -> IoBuf {
+            self.inner.sign(namespace, message)
+        }
+
+        fn verify(
+            &self,
+            key: &(dyn Any + Send + Sync),
+            namespace: &[u8],
+            message: &[u8],
+            signature: &[u8],
+        ) -> bool {
+            self.inner.verify(key, namespace, message, signature)
         }
     }
 
@@ -1728,5 +1897,176 @@ mod tests {
     #[should_panic(expected = "must be added at most once")]
     fn test_configuration_is_added_once() {
         let _ = multi(key(0), 0, &[Kind::Ed25519, Kind::Ed25519]);
+    }
+
+    const NAMESPACE: &[u8] = b"multi_signatures";
+    const MESSAGE: &[u8] = b"message";
+
+    /// Checks that a signature made for a suite verifies under the key that suite gives the peer
+    /// and under no other: not for another message, under a suite that gives another key, or under
+    /// a suite of the other configuration with the same peer's key.
+    #[rstest]
+    fn test_signature_verifies_under_its_configuration(
+        #[values(Kind::Ed25519, Kind::Secp256r1)] kind: Kind,
+    ) {
+        let kinds = [Kind::Ed25519, Kind::Secp256r1];
+        let other = match kind {
+            Kind::Ed25519 => Kind::Secp256r1,
+            Kind::Secp256r1 => Kind::Ed25519,
+        };
+        let signer = multi(label(0), 0, &kinds);
+        let verifier = multi(label(1), 1, &kinds);
+
+        // The signature verifies under the suite it was made for.
+        let suite = labeled(0, kind);
+        let signature = signer.sign(&suite, NAMESPACE, MESSAGE).unwrap();
+        assert!(verifier.verify(&label(0), &suite, NAMESPACE, MESSAGE, &signature));
+        assert!(!verifier.verify(&label(0), &suite, NAMESPACE, b"other", &signature));
+
+        // A suite that gives another key, or selects the other configuration, rejects it.
+        assert!(!verifier.verify(&label(0), &labeled(2, kind), NAMESPACE, MESSAGE, &signature));
+        assert!(!verifier.verify(
+            &label(0),
+            &labeled(0, other),
+            NAMESPACE,
+            MESSAGE,
+            &signature
+        ));
+    }
+
+    /// Checks that a keyed suite verifies under the key the name encodes, and rejects a name that
+    /// is another key or is not a key of the configuration's type.
+    #[test]
+    fn test_keyed_signature_verifies_under_the_name() {
+        let kinds = [Kind::Ed25519, Kind::Secp256r1];
+        let signer = multi(key(0), 0, &kinds);
+        let verifier = multi(key(1), 1, &kinds);
+        let signature = signer.sign(&keyed(None), NAMESPACE, MESSAGE).unwrap();
+        assert!(verifier.verify(&key(0), &keyed(None), NAMESPACE, MESSAGE, &signature));
+        assert!(!verifier.verify(&key(2), &keyed(None), NAMESPACE, MESSAGE, &signature));
+
+        // An Ed25519 name is not the encoding of a secp256r1 key.
+        let secp = Suite::keyed::<secp256r1::PublicKey, _>(&X25519, None);
+        let signature = signer.sign(&secp, NAMESPACE, MESSAGE).unwrap();
+        assert!(!verifier.verify(&key(0), &secp, NAMESPACE, MESSAGE, &signature));
+    }
+
+    /// Checks which suites give a peer the key its name is. A keyed suite does at any version,
+    /// and so does a label for the name's own key. A label for another key does not, nor a suite
+    /// without a configuration, nor a keyed suite of a configuration whose keys have another type
+    /// although they encode as the name does.
+    #[test]
+    fn test_keyed_suites_give_the_name_as_the_key() {
+        let handshake = multi(key(0), 0, &[Kind::Ed25519]);
+
+        // The key is the name under a keyed suite and under a label for the name's own key.
+        assert!(handshake.keyed(&key(1), &keyed(None)));
+        assert!(handshake.keyed(&key(1), &keyed(Some(Version::V0))));
+        assert!(handshake.keyed(&key(1), &labeled(1, Kind::Ed25519)));
+
+        // A label for another key gives that key.
+        assert!(!handshake.keyed(&key(1), &labeled(2, Kind::Ed25519)));
+        assert!(!handshake.keyed(&label(1), &labeled(1, Kind::Ed25519)));
+
+        // A suite without a configuration gives no key.
+        let unconfigured = Suite::keyed::<ed25519::PublicKey, _>(&MlKem768, None);
+        assert!(!handshake.keyed(&key(1), &unconfigured));
+
+        // Two secp256r1 schemes encode keys alike. Only the configuration whose keys have the
+        // type of the name gives the name as the key.
+        type Wide = secp256r1::PublicKey;
+        let standard = secp256r1::PrivateKey::from_seed(0);
+        let handshake: Multi<Wide> =
+            Multi::new(standard.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
+                .with(standard, X25519, Version::V1)
+                .with(recoverable::PrivateKey::from_seed(0), X25519, Version::V1);
+        let name = secp256r1::PrivateKey::from_seed(1).public_key();
+        assert!(handshake.keyed(&name, &Suite::keyed::<Wide, _>(&X25519, None)));
+        assert!(!handshake.keyed(
+            &name,
+            &Suite::keyed::<recoverable::PublicKey, _>(&X25519, None)
+        ));
+    }
+
+    /// Checks that a handshake without the configuration a suite selects neither signs nor
+    /// verifies under it.
+    #[test]
+    fn test_signature_needs_the_configuration() {
+        let full = multi(label(0), 0, &[Kind::Ed25519, Kind::Secp256r1]);
+        let partial = multi(label(1), 1, &[Kind::Ed25519]);
+        let suite = labeled(0, Kind::Secp256r1);
+        assert!(partial.sign(&suite, NAMESPACE, MESSAGE).is_none());
+        let signature = full.sign(&suite, NAMESPACE, MESSAGE).unwrap();
+        assert!(full.verify(&label(0), &suite, NAMESPACE, MESSAGE, &signature));
+        assert!(!partial.verify(&label(0), &suite, NAMESPACE, MESSAGE, &signature));
+    }
+
+    /// Checks that a signature encodes as the signer's encoding alone and reads back at the width
+    /// of the configuration its suite selects, with an Ed25519 and an ML-DSA-65 configuration
+    /// added in either order.
+    #[rstest]
+    fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: bool) {
+        type MlDsa = ml_dsa::PrivateKey<ml_dsa::MlDsa65>;
+        let ed25519_signer = ed25519::PrivateKey::from_seed(0);
+        let ml_dsa_signer = MlDsa::from_seed(0);
+        let handshake = Multi::new(label(0), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+        let handshake = if ml_dsa_first {
+            handshake
+                .with(ml_dsa_signer.clone(), X25519, Version::V1)
+                .with(ed25519_signer.clone(), X25519, Version::V1)
+        } else {
+            handshake
+                .with(ed25519_signer.clone(), X25519, Version::V1)
+                .with(ml_dsa_signer.clone(), X25519, Version::V1)
+        };
+        let ed25519_suite = Suite::labeled(ed25519_signer.public_key(), &X25519, 0);
+        let ml_dsa_suite = Suite::labeled(ml_dsa_signer.public_key(), &X25519, 1);
+        let widths = [
+            (&ed25519_suite, ed25519::Signature::SIZE),
+            (&ml_dsa_suite, ml_dsa::Signature::<ml_dsa::MlDsa65>::SIZE),
+        ];
+        assert_eq!(handshake.max_signature_size(), widths[1].1);
+
+        // Each signature is the signer's encoding and reads back at the width of its suite.
+        for (suite, width) in widths {
+            assert_eq!(handshake.signature_cfg(suite), Some(width));
+            let signature = handshake.sign(suite, NAMESPACE, MESSAGE).unwrap();
+            assert_eq!(signature.encode_size(), width);
+            assert_eq!(
+                Signature::decode_cfg(signature.encode(), &width).unwrap(),
+                signature
+            );
+            assert!(handshake.verify(&label(0), suite, NAMESPACE, MESSAGE, &signature));
+        }
+        let signature = handshake.sign(&ed25519_suite, NAMESPACE, MESSAGE).unwrap();
+        assert_eq!(
+            signature.encode(),
+            ed25519_signer.sign(NAMESPACE, MESSAGE).encode()
+        );
+
+        // A signature read at the width of the other configuration fails.
+        assert!(matches!(
+            Signature::decode_cfg(signature.encode(), &widths[1].1),
+            Err(CodecError::EndOfBuffer)
+        ));
+        let long = handshake.sign(&ml_dsa_suite, NAMESPACE, MESSAGE).unwrap();
+        assert!(matches!(
+            Signature::decode_cfg(long.encode(), &widths[0].1),
+            Err(CodecError::ExtraData(_))
+        ));
+
+        // A suite of a configuration that was not added gives no width.
+        let secp256r1_suite = labeled(0, Kind::Secp256r1);
+        assert_eq!(handshake.signature_cfg(&secp256r1_suite), None);
+    }
+
+    #[cfg(feature = "arbitrary")]
+    mod conformance {
+        use super::*;
+        use commonware_codec::conformance::CodecConformance;
+
+        commonware_conformance::conformance_tests! {
+            CodecConformance<Signature>,
+        }
     }
 }

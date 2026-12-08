@@ -15,18 +15,24 @@ use commonware_actor::{
     Feedback,
     mailbox::{self, Policy},
 };
-use commonware_cryptography::PublicKey;
+use commonware_cryptography::{PublicKey, Verifier};
 use commonware_stream::SakeCupsSuite;
 use commonware_utils::{
     NZUsize,
     channel::{mpsc, oneshot, ring},
     ordered::{Map, Set},
 };
-use std::{collections::VecDeque, fmt, sync::Arc};
+use std::{
+    collections::VecDeque,
+    fmt::{self, Debug},
+    sync::Arc,
+};
 
 /// Messages that can be sent to the tracker actor.
+///
+/// `G` is the signature of an address record.
 #[derive(Debug)]
-pub enum Message<C: PublicKey, S> {
+pub enum Message<C: PublicKey, S, G = <C as Verifier>::Signature> {
     /// Register a peer set at a given index.
     Register {
         index: u64,
@@ -57,18 +63,22 @@ pub enum Message<C: PublicKey, S> {
     /// If the tracker refuses the connection, the channel is dropped (signaling termination).
     /// Otherwise the tracker responds with the greeting info that must be sent to the peer before
     /// any other messages.
+    /// The greeting is signed for the suite of the connection.
     Connect {
         /// The public key of the peer.
         public_key: C,
 
+        /// The suite the connection was authenticated under.
+        suite: S,
+
         /// The mailbox of the peer actor.
-        peer: peer::Mailbox<C>,
+        peer: peer::Mailbox<C, S, G>,
 
         /// `true` if we are the dialer, `false` if we are the listener.
         dialer: bool,
 
         /// One-shot channel to return the greeting info. Dropped if the connection is refused.
-        responder: oneshot::Sender<types::Info<C>>,
+        responder: oneshot::Sender<types::Info<C, G>>,
     },
 
     /// Notify the tracker that this end's router has installed connection `id` with a peer.
@@ -98,8 +108,8 @@ pub enum Message<C: PublicKey, S> {
 
     /// Notify the tracker that a [types::Payload::BitVec] message has been received from a peer.
     ///
-    /// The tracker will construct a [types::Payload::Peers] message in response and send it to the
-    /// mailbox of the connection that received the bit vector.
+    /// The tracker may answer with a [types::Payload::Peers] or [types::Payload::PeersAt] message,
+    /// sent to the mailbox of the connection that received the bit vector.
     BitVec {
         /// The public key of the peer that sent the bit vector.
         public_key: C,
@@ -112,9 +122,16 @@ pub enum Message<C: PublicKey, S> {
     },
 
     /// Notify the tracker that a [types::Payload::Peers] message has been received from a peer.
-    Peers {
-        /// The list of peers received.
+    Named {
+        /// The list of peers received, each verified under the key its name is.
         peers: Vec<types::Info<C>>,
+    },
+
+    /// Notify the tracker that a [types::Payload::PeersAt] message or a greeting has been
+    /// received from a peer.
+    Peers {
+        /// The list of peers received, each with the suite it was verified under.
+        peers: Vec<(types::Info<C, G>, S)>,
     },
 
     /// Request a list of dialable peers.
@@ -173,7 +190,7 @@ pub enum Message<C: PublicKey, S> {
     },
 }
 
-impl<C: PublicKey, S> Policy for Message<C, S> {
+impl<C: PublicKey, S, G> Policy for Message<C, S, G> {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -182,27 +199,38 @@ impl<C: PublicKey, S> Policy for Message<C, S> {
 }
 
 /// Mailbox for sending messages to the tracker actor.
-#[derive(Clone, Debug)]
-pub struct Mailbox<C: PublicKey, S>(mailbox::Sender<Message<C, S>>);
+#[derive(Debug)]
+pub struct Mailbox<C: PublicKey, S, G = <C as Verifier>::Signature>(
+    mailbox::Sender<Message<C, S, G>>,
+);
 
-impl<C: PublicKey, S: Suite> Mailbox<C, S> {
-    pub(crate) const fn new(sender: mailbox::Sender<Message<C, S>>) -> Self {
+impl<C: PublicKey, S, G> Clone for Mailbox<C, S, G> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<C: PublicKey, S: Suite, G> Mailbox<C, S, G> {
+    pub(crate) const fn new(sender: mailbox::Sender<Message<C, S, G>>) -> Self {
         Self(sender)
     }
 
-    /// Send a `Connect` message to the tracker and receive the greeting info.
+    /// Send a `Connect` message to the tracker for a connection authenticated under `suite`
+    /// and receive the greeting info.
     ///
     /// Returns the greeting info once the tracker admits the connection, and `None` if it
     /// refuses the connection or is shut down.
     pub(crate) async fn connect(
         &self,
         public_key: C,
-        peer: peer::Mailbox<C>,
+        suite: S,
+        peer: peer::Mailbox<C, S, G>,
         dialer: bool,
-    ) -> Option<types::Info<C>> {
+    ) -> Option<types::Info<C, G>> {
         let (responder, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Connect {
             public_key,
+            suite,
             peer,
             dialer,
             responder,
@@ -229,8 +257,14 @@ impl<C: PublicKey, S: Suite> Mailbox<C, S> {
         })
     }
 
-    /// Send a `Peers` message to the tracker.
-    pub(crate) fn peers(&self, peers: Vec<types::Info<C>>) -> Feedback {
+    /// Send a `Named` message to the tracker, with entries verified under the keys their names
+    /// are.
+    pub(crate) fn named(&self, peers: Vec<types::Info<C>>) -> Feedback {
+        self.0.enqueue(Message::Named { peers })
+    }
+
+    /// Send a `Peers` message to the tracker, with the suite each entry was verified under.
+    pub(crate) fn peers(&self, peers: Vec<(types::Info<C, G>, S)>) -> Feedback {
         self.0.enqueue(Message::Peers { peers })
     }
 
@@ -298,7 +332,9 @@ impl<C: PublicKey> fmt::Debug for Releaser<C> {
 
 impl<C: PublicKey> Releaser<C> {
     /// Create a new releaser.
-    pub(crate) fn new<S: Suite>(sender: mailbox::Sender<Message<C, S>>) -> Self {
+    pub(crate) fn new<S: Suite, G: Send + 'static>(
+        sender: mailbox::Sender<Message<C, S, G>>,
+    ) -> Self {
         Self {
             release: Arc::new(move |metadata, id| {
                 sender.enqueue(Message::Release { metadata, id })
@@ -312,6 +348,28 @@ impl<C: PublicKey> Releaser<C> {
     }
 }
 
+/// Control messages sent by an [`Oracle`] to the tracker actor with the gossip signature type
+/// erased.
+enum OracleMessage<C: PublicKey, S> {
+    Register {
+        index: u64,
+        peers: TrackedPeers<Map<C, S>>,
+    },
+    PeerSet {
+        index: u64,
+        responder: oneshot::Sender<Option<TrackedPeers<Set<C>>>>,
+    },
+    Subscribe {
+        responder: oneshot::Sender<PeerSetSubscription<C>>,
+    },
+    Block {
+        public_key: C,
+    },
+    SubscribeBlocked {
+        sender: ring::Sender<Set<C>>,
+    },
+}
+
 /// Mechanism to register authorized peers.
 ///
 /// Peers that are not explicitly authorized
@@ -323,21 +381,52 @@ impl<C: PublicKey> Releaser<C> {
 ///
 /// `S` defaults to the suite of a [SakeCups](commonware_stream::SakeCups) network whose peers are
 /// named by their keys.
-#[derive(Debug, Clone)]
 pub struct Oracle<C: PublicKey, S = SakeCupsSuite<C>> {
-    sender: mailbox::Sender<Message<C, S>>,
+    send: Arc<dyn Fn(OracleMessage<C, S>) -> Feedback + Send + Sync>,
     local: C,
     max_peers_per_set: usize,
 }
 
+impl<C: PublicKey, S> Clone for Oracle<C, S> {
+    fn clone(&self) -> Self {
+        Self {
+            send: self.send.clone(),
+            local: self.local.clone(),
+            max_peers_per_set: self.max_peers_per_set,
+        }
+    }
+}
+
+impl<C: PublicKey, S> fmt::Debug for Oracle<C, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Oracle")
+            .field("local", &self.local)
+            .field("max_peers_per_set", &self.max_peers_per_set)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<C: PublicKey, S: Suite> Oracle<C, S> {
-    pub(super) const fn new(
-        sender: mailbox::Sender<Message<C, S>>,
+    pub(super) fn new<G: Send + 'static>(
+        sender: mailbox::Sender<Message<C, S, G>>,
         local: C,
         max_peers_per_set: usize,
     ) -> Self {
         Self {
-            sender,
+            send: Arc::new(move |msg| {
+                let message = match msg {
+                    OracleMessage::Register { index, peers } => Message::Register { index, peers },
+                    OracleMessage::PeerSet { index, responder } => {
+                        Message::PeerSet { index, responder }
+                    }
+                    OracleMessage::Subscribe { responder } => Message::Subscribe { responder },
+                    OracleMessage::Block { public_key } => Message::Block { public_key },
+                    OracleMessage::SubscribeBlocked { sender } => {
+                        Message::SubscribeBlocked { sender }
+                    }
+                };
+                sender.enqueue(message)
+            }),
             local,
             max_peers_per_set,
         }
@@ -373,14 +462,16 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
     ///   set 5 evicted      a connection made under A is closed
     /// ```
     ///
-    /// A bootstrapper is reached under the suite that follows from its name while no tracked
-    /// peer set names it.
+    /// A bootstrapper that no tracked peer set names is reached under the suite the handshake gives
+    /// its name ([Records::named](crate::authenticated::discovery::Records::named)), and not at
+    /// all if it gives none. A peer set that registers another suite for a bootstrapper ends that
+    /// for good, unless both suites give the bootstrapper the key its name is.
     ///
-    /// A peer's gossip is verified under its name. With [SakeCups](commonware_stream::SakeCups)
-    /// the key a peer's suite gives it must therefore be its name, as a keyed suite ensures. A peer
-    /// registered as a label for another key is not reliably dropped: its greeting record is not
-    /// bound to the connection, so the holder of that key can present a record the name signed
-    /// earlier.
+    /// A peer's address records are verified under the key its suite gives it, as its
+    /// connections are. A record learned for a peer is kept while a tracked set registers the
+    /// suite it was verified under, and is shared only for a set that registers that suite. A
+    /// record signs the address and the time but not the name, so two names must never be
+    /// registered with the same key: a record one of them signed would also verify for the other.
     ///
     /// # Panics
     ///
@@ -391,7 +482,7 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
     {
         let peers = peers.into();
         self.assert_peer_set_size(&peers);
-        self.sender.enqueue(Message::Register { index, peers })
+        (self.send)(OracleMessage::Register { index, peers })
     }
 }
 
@@ -400,7 +491,7 @@ impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
 
     async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
         let (responder, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::PeerSet {
+        let _ = (self.send)(OracleMessage::PeerSet {
             index: id,
             responder,
         });
@@ -409,7 +500,7 @@ impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
 
     async fn subscribe(&mut self) -> PeerSetSubscription<Self::PublicKey> {
         let (responder, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Subscribe { responder });
+        let _ = (self.send)(OracleMessage::Subscribe { responder });
         receiver.await.unwrap_or_else(|_| {
             let (_, rx) = mpsc::unbounded_channel();
             rx
@@ -422,8 +513,7 @@ impl<C: PublicKey, S: Named<C>> crate::Manager for Oracle<C, S> {
     where
         R: Into<TrackedPeers<Set<Self::PublicKey>>> + Send,
     {
-        let peers: TrackedPeers<Set<C>> = peers.into();
-        let peers = peers.map_peers(S::named);
+        let peers = peers.into().map_peers(S::named);
         self.track_suites(index, peers)
     }
 }
@@ -432,12 +522,12 @@ impl<C: PublicKey, S: Suite> crate::Blocker for Oracle<C, S> {
     type PublicKey = C;
 
     fn block(&mut self, public_key: Self::PublicKey) -> Feedback {
-        self.sender.enqueue(Message::Block { public_key })
+        (self.send)(OracleMessage::Block { public_key })
     }
 
     fn blocked(&mut self) -> BlockedSubscription<Self::PublicKey> {
         let (sender, receiver) = ring::channel(NZUsize!(1));
-        let _ = self.sender.enqueue(Message::SubscribeBlocked { sender });
+        let _ = (self.send)(OracleMessage::SubscribeBlocked { sender });
         receiver
     }
 }
