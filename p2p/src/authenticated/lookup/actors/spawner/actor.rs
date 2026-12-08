@@ -103,9 +103,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Public
                                 },
                             );
 
-                            // Register peer with tracker before making it routable.
-                            if !tracker.connect(peer.clone(), peer_mailbox).accepted() {
-                                debug!(?peer, "tracker shut down during peer setup");
+                            // Register peer with tracker before making it routable
+                            if !tracker.connect(peer.clone(), peer_mailbox).await {
+                                debug!(?peer, "tracker refused connection");
                                 drop(reservation);
                                 return;
                             }
@@ -133,5 +133,143 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Public
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Address, AddressableManager as _, authenticated::lookup::actors::listener};
+    use commonware_actor::{Feedback, Unreliable};
+    use commonware_cryptography::{
+        Signer as _,
+        ed25519::{PrivateKey, PublicKey},
+    };
+    use commonware_runtime::{IoBufs, Runner as _, Supervisor as _, deterministic};
+    use commonware_utils::{NZUsize, ordered::Map};
+    use std::{
+        convert::Infallible,
+        future::{self, Future},
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
+
+    /// Time a peer waits between two reservations.
+    const COOLDOWN: Duration = Duration::from_millis(200);
+
+    /// Half of a connection that accepts every message and never receives one.
+    struct Silent;
+
+    impl Sender for Silent {
+        type Error = Infallible;
+
+        fn send(
+            &mut self,
+            _message: impl Into<IoBufs> + Send,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            future::ready(Ok(()))
+        }
+    }
+
+    impl Receiver for Silent {
+        type Error = Infallible;
+
+        fn recv(&mut self) -> impl Future<Output = Result<IoBufs, Self::Error>> + Send {
+            future::pending()
+        }
+    }
+
+    /// A tracker that knows one peer and a spawner bound to it. The test reads the router mailbox
+    /// of the spawner.
+    struct Harness {
+        peer: PublicKey,
+        address: SocketAddr,
+        tracker: tracker::Mailbox<PublicKey>,
+        oracle: tracker::Oracle<PublicKey>,
+        spawner: Mailbox<Message<Silent, Silent, PublicKey>>,
+        router: mailbox::UnreliableReceiver<router::Message<PublicKey>>,
+    }
+
+    impl Harness {
+        fn new(context: &deterministic::Context) -> Self {
+            let (listener, _) = listener::Mailbox::new();
+            let (actor, tracker, oracle) = tracker::Actor::new(
+                context.child("tracker"),
+                tracker::Config {
+                    public_key: PrivateKey::from_seed(0).public_key(),
+                    mailbox_size: NZUsize!(16),
+                    max_peers_per_set: 16,
+                    tracked_peer_sets: NZUsize!(2),
+                    peer_connection_cooldown: COOLDOWN,
+                    allow_private_ips: true,
+                    allow_dns: true,
+                    bypass_ip_check: false,
+                    listener,
+                    block_duration: Duration::from_secs(100),
+                },
+            );
+            actor.start();
+            let (router_sender, router) =
+                mailbox::new_unreliable(context.child("router"), NZUsize!(16));
+            let (spawner, mailbox) = Actor::new(
+                context.child("spawner"),
+                Config {
+                    mailbox_size: NZUsize!(16),
+                    send_batch_size: NZUsize!(8),
+                    ping_frequency: Duration::from_secs(1),
+                    max_message_size: 1_024,
+                },
+            );
+            spawner.start(tracker.clone(), router::Mailbox::new(router_sender));
+            Self {
+                peer: PrivateKey::from_seed(1).public_key(),
+                address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1001),
+                tracker,
+                oracle,
+                spawner: mailbox,
+                router,
+            }
+        }
+
+        /// Registers the peer in peer set `index`.
+        fn register(&mut self, index: u64) {
+            let peers: Map<PublicKey, Address> =
+                Map::try_from([(self.peer.clone(), self.address.into())]).unwrap();
+            let _ = self.oracle.track(index, peers);
+        }
+
+        /// Reserves a connection the peer dials.
+        async fn listen(&self) -> Option<tracker::Reservation<PublicKey>> {
+            let ip = self.address.ip();
+            self.tracker.listen(self.peer.clone(), ip).await
+        }
+    }
+
+    /// Checks that the router is never told about a connection the tracker refuses, so its peer
+    /// actor never runs, and that the reservation of that connection is released.
+    #[test]
+    fn test_refused_connection_is_not_routed() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(&context);
+
+            // Reserve, then register the peer at another port. The tracker refuses the connection
+            // once it connects.
+            harness.register(0);
+            let reservation = harness.listen().await.expect("peer must reserve");
+            harness.address.set_port(1002);
+            harness.register(1);
+            assert_eq!(
+                harness.spawner.spawn((Silent, Silent), reservation),
+                Unreliable::new(Feedback::Ok)
+            );
+
+            // The router hears of no connection, and the reservation is released.
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(
+                harness.router.try_recv().is_err(),
+                "a refused connection must not be routed"
+            );
+            assert!(harness.listen().await.is_some());
+        });
     }
 }
