@@ -1,12 +1,10 @@
+//! Gaussian sampling.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
 use super::{flr::FLR, poly::*};
 use crate::fn_dsa::PRNG;
-
-// ========================================================================
-// Gaussian sampling
-// ========================================================================
 
 // The sampler generates random integer values that follow a Gaussian
 // distribution. The centre and standard deviation of that distribution

@@ -1,9 +1,7 @@
+//! Big integers.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
-
-// ========================================================================
-// Big integers.
-// ========================================================================
 
 // We implement some support for big integers that are represented either
 // in base 2^31, or in RNS notation, i.e. modulo a given set of 31-bit
@@ -705,8 +703,6 @@ pub(crate) fn zint_sub_scaled(
         i += xystride;
     }
 }
-
-// ========================================================================
 
 #[cfg(test)]
 mod tests {

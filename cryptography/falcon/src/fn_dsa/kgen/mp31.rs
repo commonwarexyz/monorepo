@@ -1,9 +1,7 @@
+//! Low-level computations modulo a small prime.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
-
-// ========================================================================
-// Low-level computations modulo a small prime.
-// ========================================================================
 
 // All mp_*() functions deal with integers modulo a prime p, such that
 // 1.34*2^30 < p < 2^31.
@@ -214,10 +212,6 @@ pub(crate) fn mp_div(x: u32, y: u32, p: u32) -> u32 {
     // this point.
     v & tbmask(b.wrapping_sub(2))
 }
-
-// ========================================================================
-// Pre-computed moduli and NTT.
-// ========================================================================
 
 // Each modulus is p < 2^31 such that p = 1 mod 2048. The moduli are in
 // decreasing order.

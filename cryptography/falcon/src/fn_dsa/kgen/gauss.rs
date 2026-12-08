@@ -1,11 +1,9 @@
+//! Gaussian sampling for `(f, g)`.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
 use crate::fn_dsa::PRNG;
-
-// ========================================================================
-// Gaussian sampling for (f,g)
-// ========================================================================
 
 // This code samples the secret polynomials f and g deterministically
 // from a given seed. The polynomial coefficients follow a given

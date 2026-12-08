@@ -1,11 +1,9 @@
+//! Fixed-point vector operations.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
 use super::fxp::{FXC, FXR, GM_TAB};
-
-// ========================================================================
-// Fixed-point vector operations
-// ========================================================================
 
 // In FFT representation, we only keep half of the coefficients, because
 // all our vectors are real in non-FFT; thus, the FFT representation is
@@ -203,8 +201,6 @@ pub(crate) fn vect_inv_mul2e_fft(logn: u32, a: &mut [FXR], e: u32) {
         a[i + hn] = im.mul2e(e) / z;
     }
 }
-
-// ========================================================================
 
 #[cfg(test)]
 mod tests {

@@ -1,9 +1,7 @@
+//! Emulated floating-point operations.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
-
-// ========================================================================
-// Floating-point operations: emulated
-// ========================================================================
 
 // This file implements the FLR type for IEEE-754:2008 operations, with
 // the requirements listed in flr.rs (in particular, there is no support

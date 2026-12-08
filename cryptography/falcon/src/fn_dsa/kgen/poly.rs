@@ -1,11 +1,9 @@
+//! Operations on polynomials modulo `X^n + 1`.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
 use super::{fxp::*, mp31::*, zint31::*};
-
-// ========================================================================
-// Operations on polynomials modulo X^n+1
-// ========================================================================
 
 // Compute the roots for NTT and inverse NTT.
 // Inputs:

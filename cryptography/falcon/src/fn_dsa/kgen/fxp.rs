@@ -1,3 +1,5 @@
+//! Fixed-point operations.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
@@ -6,10 +8,6 @@ use core::{
     ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 use zeroize::DefaultIsZeroes;
-
-// ========================================================================
-// Fixed-point operations
-// ========================================================================
 
 // The FXR type is a fixed-point number, internally represented over 64 bits.
 // The integral part is 32 bits, while the fractional part is also 32 bits.
@@ -4891,8 +4889,6 @@ pub(crate) const GM_TAB: [FXC; 1024] = [
         im: FXR(13176774),
     },
 ];
-
-// ========================================================================
 
 #[cfg(test)]
 mod tests {

@@ -1,11 +1,9 @@
+//! Floating-point polynomials.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
 use super::flr::FLR;
-
-// ========================================================================
-// Floating-point polynomials
-// ========================================================================
 
 // We consider here polynomials in R[X]/(X^n+1), for n a power of two
 // between 4 and 1024. We express n = 2^logn for logn in [2, 10]. For

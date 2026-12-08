@@ -1,12 +1,10 @@
+//! Floating-point operations.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use zeroize::DefaultIsZeroes;
-
-// ========================================================================
-// Floating-point operations
-// ========================================================================
 
 // The FLR type represents an IEEE-754:2008 'binary64' value, or more
 // specifically a subset of such values.

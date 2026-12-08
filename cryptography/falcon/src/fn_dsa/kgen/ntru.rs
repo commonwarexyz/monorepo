@@ -1,11 +1,9 @@
+//! Solving the NTRU equation.
+
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
 use super::{fxp::*, mp31::*, poly::*, vect::*, zint31::*};
-
-// ========================================================================
-// Solving the NTRU equation
-// ========================================================================
 
 // Check that (f,g) has an acceptable orthogonalized norm.
 // If this function returns false, then the (f,g) pair should be
