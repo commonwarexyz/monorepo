@@ -1051,13 +1051,13 @@ impl<P: PublicKey, E: Clock> ConnectedPeerProvider<P, E> {
 }
 
 impl<P: PublicKey, E: Clock> Connected for ConnectedPeerProvider<P, E> {
-    type PublicKey = P;
+    type Name = P;
 
-    fn peers(&self) -> Vec<Self::PublicKey> {
+    fn peers(&self) -> Vec<Self::Name> {
         self.peers.clone()
     }
 
-    fn subscribe(&self) -> ring::Receiver<Vec<Self::PublicKey>> {
+    fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
         let (sender, receiver) = ring::channel(NZUsize!(1));
         let _ = self.ingress.send_lossy(ingress::Message::SubscribePeers {
             exclude: self.me.clone(),
@@ -1091,7 +1091,7 @@ impl<P: PublicKey, E: Clock> Clone for UnlimitedSender<P, E> {
 }
 
 impl<P: PublicKey, E: Clock> crate::UnlimitedSender for UnlimitedSender<P, E> {
-    type PublicKey = P;
+    type Name = P;
 
     fn send(
         &mut self,
@@ -1195,7 +1195,7 @@ impl<P: PublicKey, E: Clock> Sender<P, E> {
 }
 
 impl<P: PublicKey, E: Clock> crate::LimitedSender for Sender<P, E> {
-    type PublicKey = P;
+    type Name = P;
     type Checked<'a>
         = crate::utils::limited::CheckedSender<'a, UnlimitedSender<P, E>>
     where
@@ -1203,7 +1203,7 @@ impl<P: PublicKey, E: Clock> crate::LimitedSender for Sender<P, E> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.limited_sender.check(recipients)
     }
@@ -1236,12 +1236,12 @@ impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> std::fmt::Debug for SplitSend
 }
 
 impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::LimitedSender for SplitSender<P, E, F> {
-    type PublicKey = P;
+    type Name = P;
     type Checked<'a> = SplitCheckedSender<'a, P, E, F>;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         Ok(SplitCheckedSender {
             // Perform a rate limit check with the entire set of original recipients although
@@ -1268,9 +1268,9 @@ pub struct SplitCheckedSender<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> 
 impl<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::CheckedSender
     for SplitCheckedSender<'a, P, E, F>
 {
-    type PublicKey = P;
+    type Name = P;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         crate::CheckedSender::recipients(&self.checked)
     }
 
@@ -1311,9 +1311,9 @@ pub struct Receiver<P: PublicKey> {
 
 impl<P: PublicKey> crate::Receiver for Receiver<P> {
     type Error = Error;
-    type PublicKey = P;
+    type Name = P;
 
-    async fn recv(&mut self) -> Result<NetworkMessage<Self::PublicKey>, Error> {
+    async fn recv(&mut self) -> Result<NetworkMessage<Self::Name>, Error> {
         self.receiver.recv().await.ok_or(Error::NetworkClosed)
     }
 

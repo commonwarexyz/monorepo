@@ -26,7 +26,7 @@ where
     S: Scheme<V::Commitment>,
     V: Variant,
     P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
@@ -41,13 +41,13 @@ where
     S: Scheme<V::Commitment>,
     V: Variant,
     P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     /// Runs the service loop until the actor stops or the network receiver closes.
     pub(super) async fn run(
         mut self,
-        sender: &mut impl Sender<PublicKey = P>,
-        receiver: &mut impl Receiver<PublicKey = P>,
+        sender: &mut impl Sender<Name = P>,
+        receiver: &mut impl Receiver<Name = P>,
     ) {
         let mut mailbox_drained = false;
         select_loop! {

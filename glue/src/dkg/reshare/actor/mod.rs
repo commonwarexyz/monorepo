@@ -109,7 +109,7 @@ where
 pub struct Config<C, M, X, P, SS, T, S, MV, R>
 where
     C: Signer,
-    X: Blocker<PublicKey = C::PublicKey>,
+    X: Blocker<Name = C::PublicKey>,
     S: SimplexScheme<MV::Commitment, PublicKey = C::PublicKey>,
     MV: MarshalVariant,
     MV::ApplicationBlock: ReshareBlock<PublicKey = C::PublicKey>,
@@ -193,8 +193,8 @@ where
     B: ReshareBlock<Variant = V, PublicKey = C::PublicKey>,
     V: BlsVariant,
     C: Signer,
-    M: Manager<PublicKey = C::PublicKey, Directory = B::Directory>,
-    X: Blocker<PublicKey = C::PublicKey>,
+    M: Manager<Name = C::PublicKey, Directory = B::Directory>,
+    X: Blocker<Name = C::PublicKey>,
     P: ParticipantsProvider<PublicKey = C::PublicKey, Directory = B::Directory>,
     SS: SecretStore,
     T: Strategy,
@@ -235,8 +235,8 @@ where
     B: ReshareBlock<Variant = V, PublicKey = C::PublicKey> + Codec,
     V: BlsVariant,
     C: Signer,
-    M: Manager<PublicKey = C::PublicKey, Directory = B::Directory>,
-    X: Blocker<PublicKey = C::PublicKey>,
+    M: Manager<Name = C::PublicKey, Directory = B::Directory>,
+    X: Blocker<Name = C::PublicKey>,
     P: ParticipantsProvider<PublicKey = C::PublicKey, Directory = B::Directory>,
     SS: SecretStore,
     T: Strategy,
@@ -307,16 +307,16 @@ where
     /// which it panics.
     pub fn start<SE, RE>(mut self, chan: (SE, RE)) -> Handle<()>
     where
-        SE: Sender<PublicKey = C::PublicKey>,
-        RE: Receiver<PublicKey = C::PublicKey>,
+        SE: Sender<Name = C::PublicKey>,
+        RE: Receiver<Name = C::PublicKey>,
     {
         spawn_cell!(self.context, self.run(chan))
     }
 
     async fn run<SE, RE>(mut self, (sender, receiver): (SE, RE))
     where
-        SE: Sender<PublicKey = C::PublicKey>,
-        RE: Receiver<PublicKey = C::PublicKey>,
+        SE: Sender<Name = C::PublicKey>,
+        RE: Receiver<Name = C::PublicKey>,
     {
         let secret_store = self
             .secret_store
@@ -411,8 +411,8 @@ where
         chan: (SE, RE),
     ) -> ControlFlow<()>
     where
-        SE: Sender<PublicKey = C::PublicKey>,
-        RE: Receiver<PublicKey = C::PublicKey>,
+        SE: Sender<Name = C::PublicKey>,
+        RE: Receiver<Name = C::PublicKey>,
     {
         let requests = if prepared.phase == EpochPhase::Early {
             self.dealing(

@@ -138,7 +138,7 @@ pub struct Config<S, L, B, D, A, R, F, T>
 where
     S: Scheme,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, S::PublicKey>>,
     R: Relay,
@@ -266,7 +266,7 @@ where
 impl<
     S: Scheme,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, S::PublicKey>>,
     R: Relay,

@@ -556,7 +556,7 @@ mod tests {
             deaf: bool,
         ) -> Self
         where
-            M: Manager<PublicKey = mocks::TestPublicKey, Directory = Unit>,
+            M: Manager<Name = mocks::TestPublicKey, Directory = Unit>,
         {
             let public_key = fixture.participants[index].clone();
             let control = oracle.control(public_key.clone());

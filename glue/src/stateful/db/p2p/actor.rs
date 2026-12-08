@@ -40,8 +40,8 @@ type Subscriber<F, DB> = handler::Subscriber<Response<F, Op<DB>, DatabaseRoot<DB
 pub struct Config<P, D, B, DB>
 where
     P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     Shared<DB>: Source,
     Op<DB>: Read,
 {
@@ -98,8 +98,8 @@ pub struct Actor<E, P, D, B, F, DB>
 where
     E: Clock + Spawner + Rng + Metrics,
     P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     F: Family,
     DB: Send + Sync + 'static,
     Shared<DB>: Source<Family = F>,
@@ -120,8 +120,8 @@ impl<E, P, D, B, F, DB> Actor<E, P, D, B, F, DB>
 where
     E: Clock + Spawner + Rng + Metrics,
     P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     F: Family,
     DB: Send + Sync + 'static,
     Shared<DB>: Source<Family = F>,
@@ -149,18 +149,12 @@ where
     }
 
     /// Starts the actor, fetching and serving over `net`.
-    pub fn start(
-        mut self,
-        net: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
-    ) -> Handle<()> {
+    pub fn start(mut self, net: (impl Sender<Name = P>, impl Receiver<Name = P>)) -> Handle<()> {
         spawn_cell!(self.context, self.run(net))
     }
 
     /// Multiplexes mailbox messages and resolver engine callbacks.
-    async fn run(
-        mut self,
-        (sender, receiver): (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
-    ) {
+    async fn run(mut self, (sender, receiver): (impl Sender<Name = P>, impl Receiver<Name = P>)) {
         // Every handler entry is one message the network admitted on the channel, and peer
         // requests are dropped once the ready queue is full, so hold as many as the channel.
         let (handler_tx, mut handler_rx) =
@@ -415,13 +409,13 @@ mod tests {
     struct DummyProvider;
 
     impl Provider for DummyProvider {
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
 
-        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Self::Name>> {
             None
         }
 
-        async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::PublicKey> {
+        async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::Name> {
             let (_tx, rx) = commonware_utils::channel::mpsc::unbounded_channel();
             rx
         }

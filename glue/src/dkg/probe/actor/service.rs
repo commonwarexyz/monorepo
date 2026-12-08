@@ -33,7 +33,7 @@ where
     S: Scheme<V::Commitment>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
@@ -49,13 +49,13 @@ where
     S: Scheme<V::Commitment>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
 {
     /// Runs the serving loop until the actor shuts down.
     pub(super) async fn run(
         mut self,
-        mut sender: impl Sender<PublicKey = S::PublicKey>,
-        mut receiver: impl Receiver<PublicKey = S::PublicKey>,
+        mut sender: impl Sender<Name = S::PublicKey>,
+        mut receiver: impl Receiver<Name = S::PublicKey>,
     ) {
         let mut mailbox_drained = false;
         select_loop! {

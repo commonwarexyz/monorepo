@@ -26,7 +26,7 @@ use tracing::Span;
 /// Per-view state for vote accumulation and certificate tracking.
 pub struct Round<
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     R: Reporter<Activity = Activity<S, D>>,
 > {
@@ -55,7 +55,7 @@ pub struct Round<
 
 impl<
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     R: Reporter<Activity = Activity<S, D>>,
 > Round<S, B, D, R>
