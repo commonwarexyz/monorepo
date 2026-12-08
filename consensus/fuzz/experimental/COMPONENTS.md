@@ -42,6 +42,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 | B13 | Peer-load state bounds | `consensus/fuzz/experimental/core/src/state_bounds.rs` |
 | B14 | Ring workload | `consensus/fuzz/experimental/core/src/workloads/` |
 | B15 | Network clogs | `consensus/fuzz/experimental/core/src/clog.rs` |
+| B17 | Fault summary | `consensus/fuzz/experimental/core/src/fault_log.rs` |
 | C1 | Simplex entry point and mode dispatch | `consensus/fuzz/experimental/simplex/src/lib.rs` |
 | C2 | Simplex safety invariants | `consensus/fuzz/experimental/simplex/src/invariants.rs` |
 | C3 | Happens-before coverage | `consensus/fuzz/experimental/simplex/src/happens_before.rs` |
@@ -267,6 +268,13 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 - **Example:** `consensus/fuzz/experimental/simplex/fuzz_targets/exp_simplex_cert_mock_clog.rs`, `exp_simplex_cert_mock_twins_campaign_clog.rs`; `consensus/fuzz/experimental/marshal/fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog.rs`, `exp_marshal_e2e_standard_app_cert_mock_twins_clog.rs`, `exp_marshal_e2e_coding_cert_mock_disrupter_clog.rs`; `consensus/fuzz/experimental/simplex/tests/clog_families.rs` (one clogged run per fault family)
 - **Gotchas:** A receiver registered before `attach`, or after `release_all` or `settle`, is plain. `settle` waits until the last clog ends, up to `CLOG_WINDOW`, so a clogged run is slower. Checks that assume a fault-free network (the quiet-run check, the omission reachability check) are off when `clogged_run()` is true. The empty input, and an input no longer than the minimum size of `I`, have no clog.
 
+### B17. Fault summary
+- **Goal:** Count the network faults one run applies and keep the last of them, for a crash report or a replay, without printing anything in an ordinary fuzz iteration.
+- **Path:** `consensus/fuzz/experimental/core/src/fault_log.rs` (`arm`, `Armed`, `record`, `reject`, `take`, `Event`, `Rejection`, `Summary`, `MAX_EVENTS`); `consensus/fuzz/experimental/simplex/src/lib.rs` (`with_fault_summary`, `install_fault_summary_panic_hook`, `print_fault_summary`)
+- **When to use:** The Standard, FaultyNet, audit, notarize-omission and Ghost entries run under `with_fault_summary`, so every such run is armed, with or without a fault. Record a new fault where it is applied, never from the decoded plan: today the initial cut (`setup_network` and the adaptive runners), each applied change of `spawn_network_fault_scheduler`, each block the relay filter rejects (by partition or withheld by the input) and the GST heal of `reach_gst`.
+- **Example:** `consensus/fuzz/experimental/simplex/src/lib.rs` (tests `fault_summary_counts_a_static_cut_and_its_heal`, `a_panic_prints_the_fault_summary_once`)
+- **Gotchas:** Outside an armed run `record` and `reject` do nothing, so Twins, ByzzFuzz, Chaos, Mallory, storage copy and marshal runs are unchanged. A panic prints the summary on standard error with or without `CONSENSUS_FUZZ_LOG`, before the previous hook (libFuzzer's, which aborts); a run that ends prints it only when `CONSENSUS_FUZZ_LOG` is set. Clog counts come from `clog::log` and `clog::held_messages`; clog lines are not copied. The summary keeps the last `MAX_EVENTS` events and counts the dropped ones.
+
 ## C. Simplex harness (`consensus/fuzz/experimental/simplex`)
 
 ### C1. Simplex entry point and mode dispatch
@@ -485,7 +493,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
     - `just run <target> -- -max_total_time=<secs>`
     - `just run <target> <crash_file>`
     - `just features=twins build simplex`
-  - Set `CONSENSUS_FUZZ_LOG` to print the input and the ByzzFuzz, Mallory or Chaos decision log on panic.
+  - Set `CONSENSUS_FUZZ_LOG` to print the input and the ByzzFuzz, Mallory or Chaos decision log on panic, and the fault summary (B17) at the end of a run. The fault summary is printed on every panic.
   - `coverage.sh` builds per-target HTML coverage for the simplex targets.
 - **Example:** `cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simplex_cert_mock`
 - **Gotchas:** `consensus/fuzz/experimental` has no manifest, so a bare `cargo fuzz` fails; always pass `--fuzz-dir`. Use the nightly pinned as `nightly` under `[tools]` in `.github/toolchains.toml`.

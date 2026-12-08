@@ -5,6 +5,7 @@ pub mod bounds;
 pub mod byzantine;
 pub mod clog;
 pub mod disrupter;
+pub mod fault_log;
 pub mod network;
 pub mod reach;
 pub mod simplex;
@@ -685,6 +686,12 @@ pub async fn setup_network<P: simplex::Simplex>(
         input.partition.set_partition(),
     )
     .await;
+    if let Some(partition) = input.partition.set_partition() {
+        fault_log::record(fault_log::Event::Cut {
+            at: fault_log::now(context),
+            partition: *partition,
+        });
+    }
 
     if input.partition == Partition::Connected
         && input.configuration == N4F1C3
@@ -2116,7 +2123,7 @@ where
     let schedule = schedule.to_vec();
     let scheduler = context
         .child("network_fault_scheduler")
-        .spawn(move |_| async move {
+        .spawn(move |context| async move {
             let link = default_link();
             let mut active = initial_partition;
             loop {
@@ -2124,6 +2131,11 @@ where
                 let target = scheduled_partition(&schedule, executing_view);
                 if target != active {
                     apply_partition(&oracle, &participants, target.as_ref(), &link).await;
+                    fault_log::record(fault_log::Event::Scheduled {
+                        at: fault_log::now(&context),
+                        view: executing_view,
+                        partition: target,
+                    });
                     active = target;
                 }
                 if executing_view > required_containers {

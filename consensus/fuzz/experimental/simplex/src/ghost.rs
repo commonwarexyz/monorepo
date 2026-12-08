@@ -22,7 +22,7 @@
 
 use crate::{
     check_state_bounds, gst_of, invariants, join_finalizers, post_gst_window, reach_gst,
-    runtime_config, should_bound_standard_liveness, whole_run_engines,
+    runtime_config, should_bound_standard_liveness, whole_run_engines, with_fault_summary,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::{Feedback, Unreliable};
@@ -848,11 +848,12 @@ pub fn run_observed<P: simplex::Simplex>(input: GhostInput) -> GhostEvidence {
     run_inner::<P>(input).0
 }
 
-/// Fuzz entry of `exp_simplex_cert_mock_ghost_cluster`: [`run_observed`], then,
-/// when `CONSENSUS_FUZZ_LOG` is set, one line `ghost evidence: <evidence>` on
-/// standard error.
+/// Fuzz entry of `exp_simplex_cert_mock_ghost_cluster`: [`run_observed`] with
+/// the run's fault summary armed (printed on a panic, and at the end when
+/// `CONSENSUS_FUZZ_LOG` is set), then, when `CONSENSUS_FUZZ_LOG` is set, one
+/// line `ghost evidence: <evidence>` on standard error.
 pub fn fuzz<P: simplex::Simplex>(input: GhostInput) {
-    let evidence = run_observed::<P>(input);
+    let evidence = with_fault_summary(|| run_observed::<P>(input));
     if std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!("ghost evidence: {evidence:?}");
     }
@@ -1023,6 +1024,21 @@ mod tests {
         // engine of cluster 1 finalized view 1.
         assert_eq!(crate::tests::HEALS.take(), vec![1]);
         assert!(evidence.finalized_cluster1 >= 1);
+    }
+
+    #[test]
+    fn fault_summary_counts_the_static_cut_and_its_heal() {
+        let mut input = explicit(0, &[]);
+        input.base.partition =
+            Partition::Static(commonware_consensus_fuzz_core::utils::SetPartition::n4(5));
+        let _armed = commonware_consensus_fuzz_core::fault_log::arm();
+        run_observed::<P>(input);
+        let summary = commonware_consensus_fuzz_core::fault_log::take().expect("armed");
+        assert_eq!(
+            (summary.cuts, summary.scheduled, summary.heals),
+            (1, 0, 1),
+            "{summary:?}"
+        );
     }
 
     #[test]

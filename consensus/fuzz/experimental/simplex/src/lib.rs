@@ -36,7 +36,7 @@ use commonware_consensus_fuzz_core::{
     FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, Mode, N4F0C4, N4F1C3, NetworkChannels,
     PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS, TwinsBackend,
     TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup, TwinsTopology, block_relay,
-    bounded_fuzz_runtime_config, clog, continuation, default_link,
+    bounded_fuzz_runtime_config, clog, continuation, default_link, fault_log,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -117,6 +117,7 @@ fn configure_block_filter<P: simplex::Simplex>(
             && block_view == Some(*view)
             && recipient == target
         {
+            fault_log::reject(fault_log::Rejection::Withheld);
             return false;
         }
         if healed.load(Ordering::Relaxed) {
@@ -140,7 +141,11 @@ fn configure_block_filter<P: simplex::Simplex>(
         else {
             return true;
         };
-        active_partition.connected(sender_idx, recipient_idx)
+        let connected = active_partition.connected(sender_idx, recipient_idx);
+        if !connected {
+            fault_log::reject(fault_log::Rejection::Partition);
+        }
+        connected
     });
 }
 
@@ -279,6 +284,11 @@ where
     apply_partition(oracle, participants, None, &default_link()).await;
     clog::release_all().await;
     let target = views.iter().max().map_or(1, |baseline| baseline + 1);
+    fault_log::record(fault_log::Event::Heal {
+        at: fault_log::now(context),
+        views: views.clone(),
+        target,
+    });
     #[cfg(test)]
     tests::HEALS.with_borrow_mut(|heals| heals.push(target));
     #[cfg(test)]
@@ -757,6 +767,12 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 &default_link(),
             )
             .await;
+            if let Some(partition) = initial_partition {
+                fault_log::record(fault_log::Event::Cut {
+                    at: fault_log::now(&context),
+                    partition,
+                });
+            }
         }
 
         let relay = Arc::new(block_relay::Relay::new());
@@ -1220,6 +1236,12 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 &default_link(),
             )
             .await;
+            if let Some(partition) = initial_partition {
+                fault_log::record(fault_log::Event::Cut {
+                    at: fault_log::now(&context),
+                    partition,
+                });
+            }
         }
 
         let relay = Arc::new(block_relay::Relay::new());
@@ -3105,6 +3127,64 @@ fn install_mallory_panic_hook() {
     });
 }
 
+/// Runs `run` with the fault summary of [`fault_log`] armed. A panic prints the
+/// summary on standard error (see [`install_fault_summary_panic_hook`]); a run
+/// that ends prints it only when `CONSENSUS_FUZZ_LOG` is set.
+pub(crate) fn with_fault_summary<T>(run: impl FnOnce() -> T) -> T {
+    install_fault_summary_panic_hook();
+    let _armed = fault_log::arm();
+    let out = run();
+    if std::env::var_os(FUZZ_LOG_ENV).is_some()
+        && let Some(summary) = fault_log::take()
+    {
+        print_fault_summary(&summary);
+    }
+    out
+}
+
+/// Install (once per process) a panic hook that prints the fault summary of the
+/// run armed on the panicking thread, on every panic and with or without
+/// `CONSENSUS_FUZZ_LOG`, then calls the previous hook. Taking the summary
+/// disarms it, so a run prints it at most once.
+fn install_fault_summary_panic_hook() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let prev = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if let Some(summary) = fault_log::take() {
+                print_fault_summary(&summary);
+            }
+            prev(info);
+        }));
+    });
+}
+
+/// Prints `summary` on standard error: one line of counts, with the clog counts
+/// of a clogged run, then one line per kept event.
+fn print_fault_summary(summary: &fault_log::Summary) {
+    let (clog_changes, clog_held) = if clog::clogged_run() {
+        (clog::log().len(), clog::held_messages())
+    } else {
+        (0, 0)
+    };
+    let mut text = format!(
+        "fault summary: cuts={} scheduled={} heals={} relay_rejections={{partition={} withheld={}}} clog_changes={clog_changes} clog_held={clog_held} events={} dropped_events={}\n",
+        summary.cuts,
+        summary.scheduled,
+        summary.heals,
+        summary.partition_rejections,
+        summary.withheld_rejections,
+        summary.events.len(),
+        summary.dropped_events,
+    );
+    for event in &summary.events {
+        let _ = writeln!(text, "  {event:?}");
+    }
+    eprint!("{text}");
+    #[cfg(test)]
+    tests::FAULT_SUMMARIES.with_borrow_mut(|printed| printed.push(text));
+}
+
 pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput) {
     if matches!(M::MODE, Mode::Byzzfuzz) {
         install_byzzfuzz_panic_hook();
@@ -3125,10 +3205,10 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     let raw_bytes = input.raw_bytes.clone();
     let run_result = match M::MODE {
         Mode::Standard => panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            run::<P>(input, C::STATE, C::HAPPENS_BEFORE, None)
+            with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, None))
         })),
         Mode::FaultyNet => panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            run::<P>(input, C::STATE, C::HAPPENS_BEFORE, None)
+            with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, None))
         })),
         Mode::TwinsMutator => panic::catch_unwind(panic::AssertUnwindSafe(|| {
             run_with_twins_mutator::<P>(input, C::STATE, C::HAPPENS_BEFORE)
@@ -3200,7 +3280,7 @@ pub fn fuzz_audit<P: simplex::Simplex>(mut input: FuzzInput) {
 
     let raw_bytes = input.raw_bytes.clone();
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        run_audited_standard_once::<P>(input)
+        with_fault_summary(|| run_audited_standard_once::<P>(input))
     }));
     if let Err(payload) = run_result {
         println!("Panicked with raw_bytes: {:?}", raw_bytes);
@@ -3222,19 +3302,22 @@ pub fn fuzz_audit_notarize_omission<P: simplex::Simplex>(mut input: FuzzInput) {
     print_fuzz_input::<P>(Mode::Standard, &input);
     let raw_bytes = input.raw_bytes.clone();
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        run_audited_standard_once_with::<P>(input, Some(omission.clone()), None)
+        with_fault_summary(|| {
+            let _ = run_audited_standard_once_with::<P>(input, Some(omission.clone()), None);
+            let incomplete = omission.incomplete().is_some();
+            #[cfg(test)]
+            let incomplete = incomplete || tests::OMISSION_INCOMPLETE.get();
+            // A clog can keep the victim from receiving either kind before the
+            // run ends, so a clogged run does not have to reach both.
+            assert!(
+                clog::clogged_run() || !incomplete,
+                "omission model did not omit both notarize votes and finalization certificates"
+            );
+        })
     }));
-    match run_result {
-        // A clog can keep the victim from receiving either kind before the run
-        // ends, so a clogged run does not have to reach both.
-        Ok(_) => assert!(
-            clog::clogged_run() || omission.incomplete().is_none(),
-            "omission model did not omit both notarize votes and finalization certificates"
-        ),
-        Err(payload) => {
-            println!("Panicked with raw_bytes: {:?}", raw_bytes);
-            panic::resume_unwind(payload);
-        }
+    if let Err(payload) = run_result {
+        println!("Panicked with raw_bytes: {:?}", raw_bytes);
+        panic::resume_unwind(payload);
     }
 }
 
@@ -3281,6 +3364,13 @@ mod tests {
         /// unreachable, as a run that cannot progress after its GST.
         pub(super) static UNREACHABLE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Makes the omission target's final check on this thread fail, as a run
+        /// whose victim did not omit both kinds.
+        pub(super) static OMISSION_INCOMPLETE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Each fault summary printed on this thread, in order.
+        pub(super) static FAULT_SUMMARIES: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
     const PROPERTY_TEST_CONTAINERS: u64 = 30;
     const TERM_LENGTH_BOUNDARIES: [TermLength; 2] = [TermLength::ONE, TermLength::new(NZU32!(5))];
@@ -3583,6 +3673,192 @@ mod tests {
             }
             assert!(!message.contains("now=0}"), "{message}");
         }
+    }
+
+    /// Runs `run` with the fault summary armed and returns it.
+    fn fault_summary_of(run: impl FnOnce()) -> fault_log::Summary {
+        let _armed = fault_log::arm();
+        run();
+        fault_log::take().expect("the run is armed")
+    }
+
+    fn standard(input: FuzzInput) {
+        let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+            input, false, false, false, None, None,
+        );
+    }
+
+    fn adaptive_input(seed: u64) -> FuzzInput {
+        FuzzInput {
+            partition: Partition::Adaptive(Vec::new()),
+            strategy: StrategyChoice::SmallScope {
+                fault_rounds: 2,
+                fault_rounds_bound: 3,
+            },
+            ..test_input(seed, 5, TermLength::ONE)
+        }
+    }
+
+    #[test]
+    fn fault_summary_counts_a_static_cut_and_its_heal() {
+        // A 2-2 cut, {0,1} | {2,3}: nothing is finalized before GST.
+        let input = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, 5, TermLength::ONE)
+        };
+        let audited = fault_summary_of(|| {
+            let _ = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
+                input.clone(),
+                None,
+                None,
+            );
+        });
+        for summary in [fault_summary_of(|| standard(input.clone())), audited] {
+            assert_eq!(
+                (summary.cuts, summary.scheduled, summary.heals),
+                (1, 0, 1),
+                "{summary:?}"
+            );
+            assert_eq!(summary.withheld_rejections, 0);
+            let events: Vec<_> = summary.events.iter().collect();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        fault_log::Event::Cut { partition, .. },
+                        fault_log::Event::Heal { views, target: 1, .. },
+                    ] if *partition == SetPartition::n4(5) && views == &[0, 0, 0]
+                ),
+                "{summary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fault_summary_counts_adaptive_changes_and_relay_rejections() {
+        // Seed 3 cuts at view 2; seed 2's schedule cuts from view 1, at the start.
+        let changed = fault_summary_of(|| standard(adaptive_input(3)));
+        assert_eq!(
+            (changed.cuts, changed.scheduled, changed.heals),
+            (0, 1, 1),
+            "{changed:?}"
+        );
+        assert!(changed.partition_rejections > 0, "{changed:?}");
+        assert!(matches!(
+            changed.events.front(),
+            Some(fault_log::Event::Scheduled {
+                view: 2,
+                partition: Some(_),
+                ..
+            })
+        ));
+        let initial = fault_summary_of(|| standard(adaptive_input(2)));
+        assert_eq!(
+            (initial.cuts, initial.scheduled, initial.heals),
+            (1, 0, 1),
+            "{initial:?}"
+        );
+        assert!(initial.partition_rejections > 0, "{initial:?}");
+    }
+
+    #[test]
+    fn fault_summary_of_a_connected_run_is_empty_or_counts_withheld_blocks() {
+        let connected = test_input(SEED, 5, TermLength::ONE);
+        assert_eq!(
+            fault_summary_of(|| standard(connected.clone())),
+            fault_log::Summary::default()
+        );
+        let withheld = fault_summary_of(|| {
+            standard(FuzzInput {
+                block_filter: BlockFilterChoice::DropRecipient {
+                    view: View::new(1),
+                    target_idx: 1,
+                },
+                ..connected
+            })
+        });
+        assert!(withheld.withheld_rejections > 0, "{withheld:?}");
+        assert_eq!(
+            fault_log::Summary {
+                withheld_rejections: 0,
+                ..withheld
+            },
+            fault_log::Summary::default()
+        );
+    }
+
+    #[test]
+    fn a_panic_prints_the_fault_summary_once() {
+        let input = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, 1, TermLength::ONE)
+        };
+        FAULT_SUMMARIES.take();
+        let message = panic_without_progress_after_gst(|| {
+            with_fault_summary(|| standard(input));
+        });
+        assert!(message.starts_with("simplex: no progress after GST"));
+        let printed = FAULT_SUMMARIES.take();
+        assert_eq!(printed.len(), 1, "{printed:?}");
+        assert!(
+            printed[0].starts_with("fault summary: cuts=1 scheduled=0 heals=1 relay_rejections="),
+            "{}",
+            printed[0]
+        );
+        assert!(printed[0].contains("  Heal {"), "{}", printed[0]);
+        assert_eq!(fault_log::take(), None);
+    }
+
+    #[test]
+    fn a_failed_omission_check_prints_the_fault_summary_once() {
+        if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+            return;
+        }
+        let mut input = test_input(SEED, 4, TermLength::ONE);
+        force_notarize_omission(&mut input);
+        FAULT_SUMMARIES.take();
+        OMISSION_INCOMPLETE.set(true);
+        let result = panic::catch_unwind(|| {
+            fuzz_audit_notarize_omission::<simplex::SimplexCertificateMock>(input)
+        });
+        OMISSION_INCOMPLETE.set(false);
+        let payload = result.expect_err("the forced omission check must fail");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_default()
+            });
+        assert!(
+            message.starts_with("omission model did not omit"),
+            "{message}"
+        );
+        let printed = FAULT_SUMMARIES.take();
+        assert_eq!(printed.len(), 1, "{printed:?}");
+        assert!(
+            printed[0].starts_with("fault summary: cuts=0 scheduled=0 heals=0 "),
+            "{}",
+            printed[0]
+        );
+        assert_eq!(fault_log::take(), None);
+    }
+
+    #[test]
+    fn a_run_that_ends_prints_no_fault_summary_without_the_log_switch() {
+        if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+            return;
+        }
+        let input = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, 5, TermLength::ONE)
+        };
+        FAULT_SUMMARIES.take();
+        with_fault_summary(|| standard(input));
+        assert!(FAULT_SUMMARIES.take().is_empty());
+        assert_eq!(fault_log::take(), None, "the run is disarmed at its end");
     }
 
     #[test]
