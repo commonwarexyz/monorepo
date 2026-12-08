@@ -23,6 +23,7 @@ where
 {
     assert!(n > 0);
 
+    // Generate ordered Ed25519 identity keys.
     let associated = crate::ed25519::certificate::mocks::participants(rng, n);
     let participants = associated.keys().clone();
     let participants_vec: Vec<_> = participants.clone().into();
@@ -36,15 +37,16 @@ where
         })
         .collect();
 
+    // Generate signing keys and pair them with the identity keys.
     let signing_privates: Vec<_> = (0..n).map(|_| K::random(&mut *rng)).collect();
     let signing_publics: Vec<_> = signing_privates.iter().map(|sk| sk.public_key()).collect();
-
     let signers: BiMap<_, _> = participants
         .into_iter()
         .zip(signing_publics)
         .try_collect()
         .expect("ed25519 public keys are unique");
 
+    // Build one signer scheme per participant and a shared verifier.
     let schemes = signing_privates
         .into_iter()
         .map(|sk| {
