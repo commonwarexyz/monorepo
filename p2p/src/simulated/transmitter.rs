@@ -66,7 +66,6 @@ struct Queued {
     message: IoBuf,
     latency: Duration,
     should_deliver: bool,
-    ready_at: Option<SystemTime>,
 }
 
 /// Bandwidth limits for a peer (bytes per second, `None` => unlimited).
@@ -81,7 +80,7 @@ struct Bandwidth {
 struct Status<P: PublicKey> {
     origin: P,
     recipient: P,
-    latency: Duration,
+    delay: Duration, // from sending a byte to receiving it
     channel: Channel,
     message: IoBuf,
     sequence: Option<u128>, // delivered if some
@@ -94,19 +93,15 @@ struct Status<P: PublicKey> {
 ///
 /// Orchestration overview:
 /// - `enqueue` is the public entry point for sending. It records the request, then immediately
-///   calls `launch`, which may start a new flow. When a flow is created, `begin` installs it and
-///   invokes `rebalance` so the bandwidth planner can recompute rates.
-/// - The runtime drives progression with `next`/`advance`. `next` reports the earlier of the
-///   next bandwidth event or transmission-ready time. `advance(now)` drains the events due by
-///   `now` in time order. For a bandwidth event, `rebalance` advances active flows and hands
-///   the finished ones to `finish`. For a transmission-ready event, `wake` starts queued
-///   transmissions whose start time has arrived. A final `wake` at `now` starts anything
-///   eligible by then.
+///   calls `launch`, which starts a new flow unless the peer pair already has one. When a flow
+///   is created, `begin` installs it and invokes `rebalance` so the bandwidth planner can
+///   recompute rates.
+/// - The runtime drives progression with `next`/`advance`. `next` reports the next bandwidth
+///   event. `advance(now)` drains the events due by `now` in time order. For each one,
+///   `rebalance` advances active flows and hands the finished ones to `finish`.
 /// - `finish` produces `Completion`s (via `stash` + `drain`) and immediately tries to `launch` the
 ///   next queued message for that peer pair, allowing back-to-back transmissions without waiting
 ///   for another outer tick. Flows that finish as a result are finalized in the same pass.
-///   `schedule` keeps track of the earliest queued start time so `next` always reflects both
-///   bandwidth expiries and queue readiness.
 pub struct State<P: PublicKey> {
     bandwidth_caps: BTreeMap<P, Bandwidth>,
     next_flow_id: u64,
@@ -116,7 +111,6 @@ pub struct State<P: PublicKey> {
     queued: BTreeMap<(P, P), VecDeque<Queued>>,
     last_arrival_complete: BTreeMap<(P, P), SystemTime>,
     next_bandwidth_event: Option<SystemTime>,
-    next_transmission_ready: Option<SystemTime>,
     expected_sequences: BTreeMap<(P, P), u128>,
     buffered: BTreeMap<(P, P), BTreeMap<u128, Buffered>>,
 }
@@ -133,7 +127,6 @@ impl<P: PublicKey> State<P> {
             queued: BTreeMap::new(),
             last_arrival_complete: BTreeMap::new(),
             next_bandwidth_event: None,
-            next_transmission_ready: None,
             expected_sequences: BTreeMap::new(),
             buffered: BTreeMap::new(),
         }
@@ -157,10 +150,6 @@ impl<P: PublicKey> State<P> {
         );
 
         // Attempt to rebalance flows
-        if self.all_flows.is_empty() {
-            self.schedule(now);
-            return Vec::new();
-        }
         let completed = self.rebalance(now);
         self.finish(completed, now)
     }
@@ -179,50 +168,37 @@ impl<P: PublicKey> State<P> {
             .and_then(|limits| limits.ingress)
     }
 
-    /// Returns the earliest scheduled event (bandwidth update or send readiness).
-    pub fn next(&self) -> Option<SystemTime> {
-        match (self.next_bandwidth_event, self.next_transmission_ready) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+    /// Returns how long a byte sent on the link at `now` takes to be received.
+    ///
+    /// This is the latency, or the time until the message ahead is fully received when that is
+    /// longer. Below, B has less latency than A and is received right after it. C has more and
+    /// is received a latency after it is sent. Receiving a message takes as long as sending it.
+    ///
+    /// ```text
+    ///   sender     |==A==|=B=|=C=|
+    ///   recipient          |==A==|=B=|     |=C=|
+    /// ```
+    fn delay(&self, key: &(P, P), now: SystemTime, latency: Duration) -> Duration {
+        self.last_arrival_complete
+            .get(key)
+            .and_then(|arrival| arrival.duration_since(now).ok())
+            .map_or(latency, |wait| latency.max(wait))
+    }
+
+    /// Returns the time of the next bandwidth event.
+    pub const fn next(&self) -> Option<SystemTime> {
+        self.next_bandwidth_event
     }
 
     /// Advances the simulation to `now`, draining any completed transmissions.
     pub fn advance(&mut self, now: SystemTime) -> Vec<Completion<P>> {
         // Process all events until we arrive at now
         let mut completions = Vec::new();
-        loop {
-            let next_bandwidth = self.next_bandwidth_event.filter(|event| *event <= now);
-            let next_ready = self.next_transmission_ready.filter(|event| *event <= now);
-
-            match (next_bandwidth, next_ready) {
-                (None, None) => break,
-                (Some(band), Some(ready)) => {
-                    if band <= ready {
-                        self.next_bandwidth_event = None;
-                        let completed = self.rebalance(band);
-                        completions.extend(self.finish(completed, band));
-                    } else {
-                        self.next_transmission_ready = None;
-                        completions.extend(self.wake(ready));
-                    }
-                }
-                (Some(band), None) => {
-                    self.next_bandwidth_event = None;
-                    let completed = self.rebalance(band);
-                    completions.extend(self.finish(completed, band));
-                }
-                (None, Some(ready)) => {
-                    self.next_transmission_ready = None;
-                    completions.extend(self.wake(ready));
-                }
-            }
+        while let Some(event) = self.next_bandwidth_event.filter(|event| *event <= now) {
+            self.next_bandwidth_event = None;
+            let completed = self.rebalance(event);
+            completions.extend(self.finish(completed, event));
         }
-
-        // Wake explicitly at now
-        completions.extend(self.wake(now));
 
         completions
     }
@@ -257,7 +233,6 @@ impl<P: PublicKey> State<P> {
             message,
             latency,
             should_deliver,
-            ready_at: None,
         };
 
         self.queued.entry(key).or_default().push_back(entry);
@@ -278,13 +253,10 @@ impl<P: PublicKey> State<P> {
         latency: Duration,
         should_deliver: bool,
     ) -> Vec<Completion<P>> {
-        let key = (origin.clone(), recipient.clone());
-        let last_arrival = self.last_arrival_complete.get(&key).cloned();
-
-        let completions = if should_deliver {
-            let ready_at = Self::compute_ready_at(None, now, last_arrival, latency);
-            let arrival_complete_at = ready_at
-                .checked_add(latency)
+        if should_deliver {
+            let key = (origin.clone(), recipient.clone());
+            let arrival_complete_at = now
+                .checked_add(self.delay(&key, now, latency))
                 .expect("latency overflow computing arrival completion");
             let sequence = Some(self.increment(&origin, &recipient));
             self.register_completion(
@@ -297,81 +269,7 @@ impl<P: PublicKey> State<P> {
             )
         } else {
             self.register_completion(origin, recipient, channel, message, now, None)
-        };
-
-        self.next_bandwidth_event = None;
-        self.schedule(now);
-
-        completions
-    }
-
-    /// Computes the time at which the message can start being sent.
-    fn compute_ready_at(
-        stored: Option<SystemTime>,
-        now: SystemTime,
-        last_arrival_complete: Option<SystemTime>,
-        latency: Duration,
-    ) -> SystemTime {
-        let mut ready_at = stored.unwrap_or(now).max(now);
-        if let Some(arrival_complete) = last_arrival_complete {
-            // If there was a previously broadcast message, we need to respect its arrival time.
-            if let Some(limit) = arrival_complete.checked_sub(latency) {
-                ready_at = ready_at.max(limit);
-            }
         }
-        ready_at
-    }
-
-    /// Refresh the time at which the front of the queue can be sent.
-    fn refresh_front_ready_at(
-        queue: &mut VecDeque<Queued>,
-        now: SystemTime,
-        last_arrival_complete: Option<SystemTime>,
-    ) -> Option<SystemTime> {
-        let front = queue.front_mut()?;
-        let stored = front.ready_at;
-        let ready_at = Self::compute_ready_at(stored, now, last_arrival_complete, front.latency);
-        if ready_at <= now {
-            front.ready_at = None;
-        } else {
-            front.ready_at = Some(ready_at);
-        }
-        Some(ready_at)
-    }
-
-    /// Awakens any queued transmissions that have become ready to send at `now`.
-    fn wake(&mut self, now: SystemTime) -> Vec<Completion<P>> {
-        // Collect all queued keys
-        let queued_keys: Vec<(P, P)> = self.queued.keys().cloned().collect();
-
-        // Check the ready_at values for each queued item
-        let mut ready_pairs = Vec::new();
-        for key in queued_keys {
-            if self.active_flows.contains_key(&key) {
-                continue;
-            }
-
-            let last_arrival = self.last_arrival_complete.get(&key).cloned();
-            let Some(queue) = self.queued.get_mut(&key) else {
-                continue;
-            };
-
-            if let Some(ready_at) = Self::refresh_front_ready_at(queue, now, last_arrival)
-                && ready_at <= now
-            {
-                ready_pairs.push(key.clone());
-            }
-        }
-
-        // Launch any queued transmissions that have become ready to send at `now`
-        let mut completions = Vec::new();
-        for (origin, recipient) in ready_pairs {
-            let completed = self.launch(origin, recipient, now);
-            completions.extend(self.finish(completed, now));
-        }
-        self.schedule(now);
-
-        completions
     }
 
     /// Recomputes bandwidth allocations and removes the flows that finished in the interval,
@@ -465,7 +363,7 @@ impl<P: PublicKey> State<P> {
             let Status {
                 origin,
                 recipient,
-                latency,
+                delay,
                 channel,
                 message,
                 sequence,
@@ -476,7 +374,7 @@ impl<P: PublicKey> State<P> {
             self.active_flows.remove(&key);
 
             let arrival_complete_at = if sequence.is_some() {
-                now.checked_add(latency)
+                now.checked_add(delay)
                     .expect("latency overflow computing arrival completion")
             } else {
                 now
@@ -496,7 +394,6 @@ impl<P: PublicKey> State<P> {
             // so appending preserves finalization order.
             pending.extend(self.launch(origin, recipient, now));
         }
-        self.schedule(now);
 
         outcomes
     }
@@ -511,10 +408,9 @@ impl<P: PublicKey> State<P> {
         arrival_complete_at: SystemTime,
         sequence: Option<u128>,
     ) -> Vec<Completion<P>> {
-        let key = (origin.clone(), recipient.clone());
-        self.last_arrival_complete.insert(key, arrival_complete_at);
-
         if let Some(seq) = sequence {
+            let key = (origin.clone(), recipient.clone());
+            self.last_arrival_complete.insert(key, arrival_complete_at);
             let buffered = Buffered {
                 channel,
                 message,
@@ -578,33 +474,6 @@ impl<P: PublicKey> State<P> {
         delivered
     }
 
-    /// Updates `next_transmission_ready` by peeking at each queue head.
-    fn schedule(&mut self, now: SystemTime) {
-        // Collect all queued keys
-        let queued_keys: Vec<(P, P)> = self.queued.keys().cloned().collect();
-
-        // Check the ready_at values for each queued item
-        let mut next_ready: Option<SystemTime> = None;
-        for key in queued_keys {
-            if self.active_flows.contains_key(&key) {
-                continue;
-            }
-
-            let last_arrival = self.last_arrival_complete.get(&key).cloned();
-            let Some(queue) = self.queued.get_mut(&key) else {
-                continue;
-            };
-
-            if let Some(ready_at) = Self::refresh_front_ready_at(queue, now, last_arrival) {
-                let candidate = if ready_at <= now { now } else { ready_at };
-                next_ready =
-                    next_ready.map_or(Some(candidate), |current| Some(current.min(candidate)));
-            }
-        }
-
-        self.next_transmission_ready = next_ready;
-    }
-
     /// Attempts to start a new flow for the pair, returning the flows that finished in the
     /// rebalance this triggers.
     fn launch(&mut self, origin: P, recipient: P, now: SystemTime) -> Vec<(u64, Status<P>)> {
@@ -613,37 +482,22 @@ impl<P: PublicKey> State<P> {
             return Vec::new();
         }
 
-        let mut entry_to_start = None;
-        let mut remove_queue = false;
-
-        if let Some(queue) = self.queued.get_mut(&key) {
-            let last_arrival = self.last_arrival_complete.get(&key).cloned();
-            match Self::refresh_front_ready_at(queue, now, last_arrival) {
-                Some(ready_at) if ready_at <= now => {
-                    entry_to_start = queue.pop_front();
-                    if queue.is_empty() {
-                        remove_queue = true;
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    remove_queue = true;
-                }
-            }
+        // Take the next message, dropping the queue once it is empty
+        let Entry::Occupied(mut queue) = self.queued.entry(key.clone()) else {
+            return Vec::new();
+        };
+        let entry = queue.get_mut().pop_front();
+        if queue.get().is_empty() {
+            queue.remove();
         }
+        let Some(entry) = entry else {
+            return Vec::new();
+        };
 
-        if remove_queue {
-            self.queued.remove(&key);
-        }
-
-        if let Some(entry) = entry_to_start {
-            let flow_id = self.next_flow_id;
-            self.next_flow_id += 1;
-            self.active_flows.insert(key, flow_id);
-            return self.begin(origin, recipient, flow_id, entry, now);
-        }
-
-        Vec::new()
+        let flow_id = self.next_flow_id;
+        self.next_flow_id += 1;
+        self.active_flows.insert(key, flow_id);
+        self.begin(origin, recipient, flow_id, entry, now)
     }
 
     /// Materializes a flow record and rebalances, returning the flows that finished.
@@ -660,7 +514,6 @@ impl<P: PublicKey> State<P> {
             message,
             latency,
             should_deliver,
-            ..
         } = entry;
 
         let deliver = should_deliver && origin != recipient;
@@ -670,13 +523,14 @@ impl<P: PublicKey> State<P> {
         } else {
             None
         };
+        let delay = self.delay(&(origin.clone(), recipient.clone()), now, latency);
 
         self.all_flows.insert(
             flow_id,
             Status {
                 origin: origin.clone(),
                 recipient: recipient.clone(),
-                latency,
+                delay,
                 channel,
                 message,
                 sequence,
@@ -824,7 +678,7 @@ mod tests {
         );
 
         let completions = state.enqueue(
-            now,
+            first_finish,
             origin.clone(),
             recipient,
             CHANNEL,
@@ -834,22 +688,18 @@ mod tests {
         );
         assert!(completions.is_empty());
 
-        let completions = state.advance(now);
-        assert!(completions.is_empty());
-
-        let next_ready = state.next().expect("second transfer should be scheduled");
-        assert_eq!(next_ready, first_finish + Duration::from_secs(1));
-
-        let completions = state.advance(next_ready);
-        assert!(completions.is_empty());
-
         let second_finish = state.next().expect("second completion scheduled");
-        assert_eq!(second_finish, next_ready + Duration::from_secs(1));
+        assert_eq!(second_finish, first_finish + Duration::from_secs(1));
 
+        // The second message has no latency, but it is received after the first, which arrives
+        // as the second finishes sending.
         let completions = state.advance(second_finish);
         assert_eq!(completions.len(), 1);
         let completion_b = &completions[0];
-        assert_eq!(completion_b.deliver_at, Some(second_finish));
+        assert_eq!(
+            completion_b.deliver_at,
+            Some(second_finish + Duration::from_secs(1))
+        );
         assert_eq!(completion_b.message.len(), 1_000);
         assert_eq!(completion_b.message.as_ref()[0], 2);
     }
@@ -901,26 +751,14 @@ mod tests {
             Some(first_finish + Duration::from_millis(500))
         );
 
-        let next_ready = state.next().expect("message B send should be scheduled");
-        assert_eq!(
-            next_ready,
-            first_finish + Duration::from_millis(500) - Duration::from_millis(100)
-        );
-
-        let completions = state.advance(next_ready);
-        assert!(completions.is_empty());
-
+        // Message B is sent while A is still arriving
         let second_finish = state.next().expect("message B completion scheduled");
-        assert_eq!(second_finish, next_ready + Duration::from_secs_f64(1.0));
+        assert_eq!(second_finish, first_finish + Duration::from_secs(1));
 
         let completions = state.advance(second_finish);
         assert_eq!(completions.len(), 1);
         let completion_b = &completions[0];
         assert_eq!(completion_b.message.len(), msg_b.len());
-        assert_eq!(
-            completion_b.deliver_at,
-            Some(second_finish + Duration::from_millis(100))
-        );
 
         assert_eq!(
             completion_a.deliver_at,
@@ -1046,184 +884,50 @@ mod tests {
     }
 
     #[test]
-    fn wake_schedule_launch_coordinate_serialization() {
+    fn launch_serializes_queued_messages() {
         let mut state = State::new();
         let start = SystemTime::UNIX_EPOCH;
         let origin = key(40);
         let recipient = key(41);
+        let pair = (origin.clone(), recipient.clone());
 
         // Restrict egress so flows take measurable time to complete.
         let completions = state.limit(start, &origin, Some(1_000_000), None); // 1 MB/s
         assert!(completions.is_empty());
 
-        let msg_a = IoBuf::from(vec![0xAA; 3_000_000]);
-        let msg_b = IoBuf::from(vec![0xBB; 1_000_000]);
-        let msg_c = IoBuf::from(vec![0xCC; 1_000_000]);
-
-        let completions = state.enqueue(
-            start,
-            origin.clone(),
-            recipient.clone(),
-            CHANNEL,
-            msg_a.clone(),
-            Duration::from_secs(10),
-            true,
-        );
-        assert!(completions.is_empty());
-
-        let completions = state.enqueue(
-            start,
-            origin.clone(),
-            recipient.clone(),
-            CHANNEL,
-            msg_b.clone(),
-            Duration::from_secs(8),
-            true,
-        );
-        assert!(completions.is_empty());
-
-        let completions = state.enqueue(
-            start,
-            origin.clone(),
-            recipient.clone(),
-            CHANNEL,
-            msg_c.clone(),
-            Duration::from_secs(2),
-            true,
-        );
-        assert!(completions.is_empty());
-
-        let pair = (origin.clone(), recipient);
-
-        // The second and third messages remain in the queue without readiness timestamps yet.
-        {
-            let queued = state
-                .queued
-                .get(&pair)
-                .expect("messages remain queued while first in flight");
-            assert_eq!(queued.len(), 2);
-            assert!(
-                queued
-                    .front()
-                    .expect("front queued entry")
-                    .ready_at
-                    .is_none()
+        // Queue three messages with falling latencies
+        for (megabytes, latency) in [(3, 10), (1, 8), (1, 2)] {
+            let completions = state.enqueue(
+                start,
+                origin.clone(),
+                recipient.clone(),
+                CHANNEL,
+                IoBuf::from(vec![0u8; megabytes * 1_000_000]),
+                Duration::from_secs(latency),
+                true,
             );
-            assert!(
-                queued
-                    .get(1)
-                    .expect("second queued entry")
-                    .ready_at
-                    .is_none()
-            );
-        }
-        assert!(state.active_flows.contains_key(&pair));
-
-        // First send completes after transmitting the payload (3 seconds at 1 MB/s).
-        let first_finish = state.next().expect("first completion scheduled");
-        assert_eq!(first_finish, start + Duration::from_secs(3));
-
-        let completions = state.advance(first_finish);
-        assert_eq!(completions.len(), 1);
-        let completion_a = &completions[0];
-        assert!(completion_a.deliver_at.is_some());
-        assert_eq!(completion_a.message.len(), msg_a.len());
-
-        // Flow is idle, but the next launch is postponed until the prior arrival clears.
-        assert!(!state.active_flows.contains_key(&pair));
-        {
-            let queued = state
-                .queued
-                .get(&pair)
-                .expect("second message still queued after first finishes");
-            assert_eq!(queued.len(), 2);
-            let ready_at = queued
-                .front()
-                .expect("front queued entry present")
-                .ready_at
-                .expect("ready_at populated once head inspected");
-            assert_eq!(ready_at, start + Duration::from_secs(5));
-            assert!(
-                queued
-                    .get(1)
-                    .expect("third message queued")
-                    .ready_at
-                    .is_none()
-            );
+            assert!(completions.is_empty());
         }
 
-        // schedule() should advertise the next wake-up using the refreshed ready_at.
-        assert_eq!(
-            state.next().expect("next transmission readiness scheduled"),
-            start + Duration::from_secs(5)
-        );
+        // Each message starts when the one ahead is sent and is received after it. The first is
+        // sent by 3s and arrives 10s later. The others take 1s each to send and to receive.
+        for (waiting, megabytes, finish, arrival) in [(2, 3, 3, 13), (1, 1, 4, 14), (0, 1, 5, 15)] {
+            assert!(state.active_flows.contains_key(&pair));
+            assert_eq!(state.queued.get(&pair).map_or(0, VecDeque::len), waiting);
 
-        // Advancing exactly to ready_at wakes the queue and triggers launch of the second flow.
-        let wake_outputs = state.advance(start + Duration::from_secs(5));
-        assert!(wake_outputs.is_empty());
-        assert!(state.active_flows.contains_key(&pair));
-        {
-            let queued = state
-                .queued
-                .get(&pair)
-                .expect("third message remains queued while second active");
-            assert_eq!(queued.len(), 1);
-            assert!(
-                queued
-                    .front()
-                    .expect("third queued entry")
-                    .ready_at
-                    .is_none()
+            let finish = start + Duration::from_secs(finish);
+            assert_eq!(state.next(), Some(finish));
+            let completions = state.advance(finish);
+            assert_eq!(completions.len(), 1);
+            assert_eq!(completions[0].message.len(), megabytes * 1_000_000);
+            assert_eq!(
+                completions[0].deliver_at,
+                Some(start + Duration::from_secs(arrival))
             );
         }
-
-        // The second send now proceeds and completes one second later.
-        let second_finish = state.next().expect("second completion scheduled");
-        assert_eq!(second_finish, start + Duration::from_secs(6));
-
-        let completions = state.advance(second_finish);
-        assert_eq!(completions.len(), 1);
-        let completion_b = &completions[0];
-        assert!(completion_b.deliver_at.is_some());
-        assert_eq!(completion_b.message.len(), msg_b.len());
-        assert!(!state.active_flows.contains_key(&pair));
-
-        // Third message now becomes the head and receives a future ready_at.
-        let third_ready = {
-            let queued = state
-                .queued
-                .get(&pair)
-                .expect("third message queued after second completion");
-            assert_eq!(queued.len(), 1);
-            queued
-                .front()
-                .expect("third queued entry present")
-                .ready_at
-                .expect("third ready_at populated")
-        };
-        assert_eq!(third_ready, start + Duration::from_secs(12));
-
-        // schedule() should surface the third ready time.
-        assert_eq!(state.next().expect("third ready scheduled"), third_ready);
-
-        // Advance to third ready to wake and launch it.
-        let wake_outputs = state.advance(third_ready);
-        assert!(wake_outputs.is_empty());
-        assert!(state.active_flows.contains_key(&pair));
-        assert!(!state.queued.contains_key(&pair));
-
-        // Third completes one second later.
-        let third_finish = state.next().expect("third completion scheduled");
-        assert_eq!(third_finish, start + Duration::from_secs(13));
-
-        let completions = state.advance(third_finish);
-        assert_eq!(completions.len(), 1);
-        let completion_c = &completions[0];
-        assert!(completion_c.deliver_at.is_some());
-        assert_eq!(completion_c.message.len(), msg_c.len());
-        assert!(!state.active_flows.contains_key(&pair));
 
         // Queue drained, no further events expected.
+        assert!(!state.active_flows.contains_key(&pair));
         assert!(state.next().is_none());
     }
 
@@ -1569,5 +1273,93 @@ mod tests {
         assert_eq!(completions.len(), QUEUED + 1);
         assert!(completions.iter().all(|c| c.deliver_at == Some(now)));
         assert!(state.next().is_none());
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6061
+    ///
+    /// A message does not wait to start for the arrival of the one ahead of it. Here the third
+    /// message has no latency and arrives right after the second, and the fourth is sent on time
+    /// and arrives after its own latency. This holds on a link without a bandwidth limit while
+    /// another peer has one, and on a link whose limit is far above its traffic.
+    #[test]
+    fn issue_6061_regression() {
+        let start = SystemTime::UNIX_EPOCH;
+        let ms = Duration::from_millis;
+        let origin = key(110);
+        let recipient = key(111);
+        let other = key(112);
+
+        // A limit of 1 KB/s on the sender adds 1ms to send each 1-byte message
+        for (limited, arrivals) in [
+            (&other, [100, 1_010, 1_010, 1_030]),
+            (&origin, [101, 1_011, 1_012, 1_031]),
+        ] {
+            let mut state = State::new();
+            assert!(state.limit(start, limited, Some(1_000), None).is_empty());
+
+            // Send a message every 10ms
+            let mut completions = Vec::new();
+            for (i, latency) in [100, 1_000, 0, 1_000].into_iter().enumerate() {
+                let now = start + ms(10 * i as u64);
+                completions.extend(state.advance(now));
+                completions.extend(state.enqueue(
+                    now,
+                    origin.clone(),
+                    recipient.clone(),
+                    CHANNEL,
+                    IoBuf::from(b"x"),
+                    ms(latency),
+                    true,
+                ));
+            }
+            while let Some(next) = state.next() {
+                completions.extend(state.advance(next));
+            }
+
+            let delivered: Vec<_> = completions.iter().map(|c| c.deliver_at).collect();
+            assert_eq!(delivered, arrivals.map(|arrival| Some(start + ms(arrival))));
+        }
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6063
+    ///
+    /// A dropped message never arrives, so the message after it still arrives no earlier than
+    /// the last one delivered. This holds with and without a bandwidth limit in place.
+    #[test]
+    fn issue_6063_regression() {
+        let start = SystemTime::UNIX_EPOCH;
+        let ms = Duration::from_millis;
+        let origin = key(120);
+        let recipient = key(121);
+        let other = key(122);
+
+        for limited in [false, true] {
+            let mut state = State::new();
+            if limited {
+                assert!(state.limit(start, &other, Some(1), Some(1)).is_empty());
+            }
+
+            // The first message arrives at 1s, the second is dropped, and the third has no latency
+            let sends = [(1_000, true), (0, false), (0, true)];
+            let mut delivered = Vec::new();
+            for (i, (latency, should_deliver)) in sends.into_iter().enumerate() {
+                let completions = state.enqueue(
+                    start + ms(i as u64),
+                    origin.clone(),
+                    recipient.clone(),
+                    CHANNEL,
+                    IoBuf::from(b"x"),
+                    ms(latency),
+                    should_deliver,
+                );
+                assert_eq!(completions.len(), 1);
+                delivered.push(completions[0].deliver_at);
+            }
+
+            assert_eq!(
+                delivered,
+                [Some(start + ms(1_000)), None, Some(start + ms(1_000))]
+            );
+        }
     }
 }

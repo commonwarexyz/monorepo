@@ -68,9 +68,9 @@
 //!    until all flows are processed.
 //!
 //! _Messages between the same pair of peers remain strictly ordered. When one
-//! message finishes, the next message on that link may begin sending at
-//! `arrival_time - new_latency` so that its first byte arrives immediately after
-//! the previous one is fully received._
+//! message finishes sending, the next message on that link begins. Its first byte
+//! arrives after the link latency, or once the previous message is fully received
+//! when that is later, and the rest arrives over the time the message takes to send._
 //!
 //! ## Latency vs. Transmission Delay
 //!
@@ -84,9 +84,10 @@
 //!   properties.
 //!
 //! The final delivery time of a message is the sum of when its transmission completes
-//! plus the simulated network latency. This model ensures that large messages correctly
-//! occupy the network link for longer periods, affecting other concurrent transfers,
-//! while still accounting for the physical travel time of the data.
+//! plus the simulated network latency, or later when the previous message on the link
+//! is still arriving. This model ensures that large messages correctly occupy the
+//! network link for longer periods, affecting other concurrent transfers, while still
+//! accounting for the physical travel time of the data.
 //!
 //! # Example
 //!
@@ -2368,6 +2369,130 @@ mod tests {
                 },
             }
         });
+    }
+
+    /// Sends 600 messages 100ms apart over a link with 500ms latency and 500ms jitter. Returns
+    /// how many arrive within 60s of the last send and the mean delay of the last tenth.
+    ///
+    /// `limit` names a peer by seed and the bandwidth limit set on it in both directions before
+    /// the first send. With `lift`, that limit is removed after the tenth send.
+    fn jittered_link_tail_delay(
+        limit: Option<(u64, Option<usize>)>,
+        lift: bool,
+    ) -> (usize, Duration) {
+        deterministic::Runner::seeded(0).start(|context| async move {
+            let (network, oracle) = Network::new(
+                context.child("network"),
+                Config {
+                    max_size: 1024 * 1024,
+                    max_peers_per_set: NZUsize!(2),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            network.start();
+
+            // Link the sender (seed 1) to the recipient (seed 2)
+            let pk_sender = PrivateKey::from_seed(1).public_key();
+            let pk_receiver = PrivateKey::from_seed(2).public_key();
+            let (mut sender_tx, _) = oracle
+                .control(pk_sender.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+            let (_, mut receiver_rx) = oracle
+                .control(pk_receiver.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+            track_peers(&oracle, [pk_sender.clone(), pk_receiver.clone()]).await;
+            oracle
+                .add_link(
+                    pk_sender,
+                    pk_receiver.clone(),
+                    Link {
+                        latency: Duration::from_millis(500),
+                        jitter: Duration::from_millis(500),
+                        success_rate: probability!(1.0),
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Set the bandwidth limit
+            let limit = limit.map(|(seed, bps)| (PrivateKey::from_seed(seed).public_key(), bps));
+            if let Some((peer, bps)) = limit.clone() {
+                oracle.limit_bandwidth(peer, bps, bps).await.unwrap();
+            }
+
+            // Send the messages, each carrying its index
+            let start = context.current();
+            let gap = Duration::from_millis(100);
+            context.child("sender").spawn(move |context| async move {
+                for i in 0..600u32 {
+                    context.sleep_until(start + gap * i).await;
+                    if lift && i == 10 {
+                        let (peer, _) = limit.clone().unwrap();
+                        oracle.limit_bandwidth(peer, None, None).await.unwrap();
+                    }
+                    let msg = IoBuf::copy_from_slice(&i.to_be_bytes());
+                    sender_tx.send(Recipients::One(pk_receiver.clone()), msg, false);
+                }
+            });
+
+            // Record how long each message takes to arrive
+            let deadline = start + gap * 599 + Duration::from_secs(60);
+            let mut delays = Vec::new();
+            while delays.len() < 600 {
+                select! {
+                    received = receiver_rx.recv() => {
+                        let (_, msg) = received.unwrap();
+                        let i = u32::from_be_bytes(msg.as_ref().try_into().unwrap());
+                        delays.push(context.current().duration_since(start + gap * i).unwrap());
+                    },
+                    _ = context.sleep_until(deadline) => break,
+                }
+            }
+            let tail = &delays[delays.len() * 9 / 10..];
+            (
+                delays.len(),
+                tail.iter().sum::<Duration>() / tail.len().max(1) as u32,
+            )
+        })
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6061
+    ///
+    /// A link keeps its timing when a bandwidth limit is set on another peer, set to `None`,
+    /// lifted, or set far above the link's traffic.
+    #[test]
+    fn issue_6061_regression() {
+        let (arrived, baseline) = jittered_link_tail_delay(None, false);
+        assert_eq!(arrived, 600);
+
+        for (limit, lift) in [
+            // Another peer, without a limit
+            (Some((3, None)), false),
+            // Another peer, with a limit
+            (Some((3, Some(1_000))), false),
+            // The sender, whose limit is lifted
+            (Some((1, Some(1))), true),
+            // The sender, with a limit far above its traffic
+            (Some((1, Some(1_000_000_000))), false),
+        ] {
+            let (arrived, delay) = jittered_link_tail_delay(limit, lift);
+            assert_eq!(
+                arrived, 600,
+                "{limit:?}: tail delay {delay:?} vs {baseline:?}"
+            );
+
+            // A limit on the sender changes when the network wakes, and with it the latencies
+            // drawn, so the delays agree only roughly.
+            assert!(
+                delay.abs_diff(baseline) < Duration::from_secs(2),
+                "{limit:?}: tail delay {delay:?} vs {baseline:?}"
+            );
+        }
     }
 
     #[test]
