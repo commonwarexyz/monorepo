@@ -138,7 +138,7 @@ impl<T: CtEq> Eq for Secret<T> {}
 #[commonware_macros::test_group("miri")]
 mod tests {
     use super::*;
-    use core::cell::Cell;
+    use core::{cell::Cell, mem::MaybeUninit};
 
     /// Counts how many times it is dropped.
     struct CountsDrops<'a>(&'a Cell<u32>);
@@ -154,6 +154,21 @@ mod tests {
         let drops = Cell::new(0);
         drop(Secret::new(CountsDrops(&drops)));
         assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn test_drop_zeroes_memory() {
+        let mut slot = MaybeUninit::new(Secret::new([0xAAu8; 32]));
+        // SAFETY: `slot` holds an initialized `Secret`, which is dropped only here.
+        unsafe { slot.assume_init_drop() };
+        // SAFETY: `slot` still owns its memory, and `Secret::drop` wrote every byte of it.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                slot.as_ptr().cast::<u8>(),
+                core::mem::size_of::<Secret<[u8; 32]>>(),
+            )
+        };
+        assert_eq!(bytes, [0u8; 32]);
     }
 
     #[test]
