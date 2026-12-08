@@ -3,6 +3,7 @@ use crate::{
     storage::{
         Generation, Pending, Sender, Tracker,
         hold::{Held, Hold},
+        read_offset,
     },
 };
 use bytes::{BufMut as _, buf::UninitSlice};
@@ -17,7 +18,6 @@ use futures::{StreamExt as _, stream};
 #[cfg(test)]
 use std::sync::mpsc;
 use std::{
-    alloc,
     fs::File,
     io::IoSlice,
     ops::Deref,
@@ -530,13 +530,6 @@ impl Blob {
     }
 }
 
-/// Return the physical offset of the `len` logical bytes at `offset` in a blob whose data starts at
-/// `data_offset`, or `None` when that offset overflows or no buffer can hold `len` bytes.
-fn physical_offset(data_offset: u64, offset: u64, len: usize) -> Option<u64> {
-    alloc::Layout::array::<u8>(len).ok()?;
-    offset.checked_add(data_offset)
-}
-
 impl crate::Blob for Blob {
     async fn read_at(
         &self,
@@ -544,16 +537,14 @@ impl crate::Blob for Blob {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        // Reject a length no buffer can hold before allocating.
-        alloc::Layout::array::<u8>(len).map_err(|_| Error::OffsetOverflow)?;
+        // Reject a range no buffer or file can hold before allocating.
+        read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
 
         // An uncached read first tries a direct read of the range's aligned superset and hands out
         // the aligned allocation narrowed to the range without copying it.
         #[cfg(target_os = "linux")]
         if options.contains(ReadOptions::DONT_CACHE) && len > 0 {
-            let offset = offset
-                .checked_add(self.data_offset)
-                .ok_or(Error::OffsetOverflow)?;
+            let offset = read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
             let file = self.shared.clone();
             return task::spawn_blocking(move || {
                 if let Some(buf) = aio::read_direct(&file, offset, len) {
@@ -583,9 +574,7 @@ impl crate::Blob for Blob {
         // SAFETY: the buffers are returned only once all `len` bytes are written, through
         // UninitSlice or copy_from_slice, neither of which makes a slice over them.
         unsafe { bufs.set_len(len) };
-        let offset = offset
-            .checked_add(self.data_offset)
-            .ok_or(Error::OffsetOverflow)?;
+        let offset = read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
         if len == 0 {
             return Ok(bufs);
         }
@@ -640,7 +629,7 @@ impl crate::Blob for Blob {
         // a batch with a bad range yields only its error.
         if ranges
             .iter()
-            .any(|&(offset, len)| physical_offset(self.data_offset, offset, len).is_none())
+            .any(|&(offset, len)| read_offset(self.data_offset, offset, len).is_none())
         {
             return stream::iter([Err(Error::OffsetOverflow)]).boxed();
         }
@@ -664,7 +653,7 @@ impl crate::Blob for Blob {
         // Every range is checked before any read starts, so a bad range leaves none behind.
         let mut offsets = Vec::with_capacity(ranges.len());
         for &(offset, len) in ranges {
-            let Some(offset) = physical_offset(self.data_offset, offset, len) else {
+            let Some(offset) = read_offset(self.data_offset, offset, len) else {
                 return Handle::ready(Err(Error::OffsetOverflow));
             };
             offsets.push((offset, len));

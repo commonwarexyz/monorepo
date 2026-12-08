@@ -127,7 +127,7 @@ impl Storage {
         layout: Layout,
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Blob, u64, BlobVersion), crate::Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, Some(name))?;
 
         let key = (partition.to_string(), name.to_vec());
         let mut generations = self.generations.lock();
@@ -211,7 +211,7 @@ impl crate::Storage for Storage {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), crate::Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, name)?;
 
         let mut generations = self.generations.lock();
         let mut partitions = self.partitions.lock();
@@ -236,7 +236,7 @@ impl crate::Storage for Storage {
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, crate::Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, None)?;
 
         let partitions = self.partitions.lock();
         let partition = partitions
@@ -431,8 +431,8 @@ impl crate::Blob for Blob {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, crate::Error> {
-        // Reject a length no buffer can hold before allocating.
-        std::alloc::Layout::array::<u8>(len).map_err(|_| crate::Error::OffsetOverflow)?;
+        // Reject a range no buffer or file can hold before allocating.
+        super::read_offset(self.data_offset, offset, len).ok_or(crate::Error::OffsetOverflow)?;
         self.read_at_buf(offset, len, IoBufMut::with_capacity(len), options)
             .await
     }
@@ -447,8 +447,7 @@ impl crate::Blob for Blob {
         let mut bufs = bufs.into();
         // SAFETY: `len` bytes are filled via copy_from_slice below.
         unsafe { bufs.set_len(len) };
-        let offset = offset
-            .checked_add(self.data_offset)
+        let offset = super::read_offset(self.data_offset, offset, len)
             .ok_or(crate::Error::OffsetOverflow)?;
 
         // A zero-length read reads nothing, so it cannot run past the end of the blob.
@@ -551,7 +550,7 @@ mod tests {
             faulty::{
                 Config as FaultConfig, PartialWriteMode, Storage as FaultyStorage, WriteConfig,
             },
-            tests::run_storage_tests,
+            tests::{is_invalid_name, run_storage_tests},
         },
     };
     use commonware_utils::{ScriptedRng, probability};
@@ -721,6 +720,37 @@ mod tests {
                 Err(crate::Error::OffsetOverflow)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn test_portable_name_limits() {
+        let storage = Storage::new();
+        let partition = "p".repeat(256);
+        let name = [0xab; 128];
+
+        // Names beyond the portable limits are rejected by every namespace operation.
+        assert!(is_invalid_name(&storage.open(&partition, b"blob").await));
+        assert!(is_invalid_name(&storage.remove(&partition, None).await));
+        assert!(is_invalid_name(
+            &storage.remove(&partition, Some(b"blob")).await
+        ));
+        assert!(is_invalid_name(&storage.scan(&partition).await));
+        assert!(is_invalid_name(&storage.open("partition", &name).await));
+        assert!(is_invalid_name(
+            &storage.remove("partition", Some(&name)).await
+        ));
+
+        // Rejected operations leave no partition behind.
+        assert!(storage.partitions.lock().is_empty());
+        assert!(storage.generations.lock().current.is_empty());
+
+        // Names at the portable limits are accepted.
+        let (partition, name) = (&partition[..255], &name[..127]);
+        let (blob, _) = storage.open(partition, name).await.unwrap();
+        drop(blob);
+        assert_eq!(storage.scan(partition).await.unwrap(), [name]);
+        storage.remove(partition, Some(name)).await.unwrap();
+        storage.remove(partition, None).await.unwrap();
     }
 
     #[tokio::test]

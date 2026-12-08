@@ -2843,6 +2843,98 @@ mod tests {
     }
 
     #[test]
+    fn test_storage_fault_extent_write() {
+        // Omitting both bytes keeps a simulated fault from allocating a large buffer.
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([u64::MAX; 2]))
+            .with_storage_fault_config(FaultConfig::default().write(WriteConfig {
+                failure_rate: probability!(1.0),
+                retention_rate: probability!(0.5),
+                mode: PartialWriteMode::Subset,
+            }));
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
+            assert!(matches!(
+                blob.write_at(i64::MAX as u64 - 1, b"xy", WriteOptions::SYNC)
+                    .await,
+                Err(Error::OffsetOverflow)
+            ));
+        });
+    }
+
+    #[test]
+    fn test_storage_fault_extent_resize() {
+        // If sampled, pick the smallest partial size (1 byte).
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([0]))
+            .with_storage_fault_config(FaultConfig::default().resize(ResizeConfig {
+                failure_rate: probability!(1.0),
+                partial_rate: probability!(1.0),
+            }));
+        let (result, checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
+            let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
+            blob.resize(i64::MAX as u64 + 1).await
+        });
+        Runner::from(checkpoint).start(|context| async move {
+            let (_, size) = context.open("fault_extent", b"blob").await.unwrap();
+            assert_eq!(size, 0, "an invalid resize must leave no crash outcome");
+        });
+        assert!(matches!(result, Err(Error::OffsetOverflow)));
+    }
+
+    #[rstest::rstest]
+    fn test_storage_fault_extent_read(#[values(false, true)] buffered: bool) {
+        let cfg = Config::default()
+            .with_storage_fault_config(FaultConfig::default().read(probability!(1.0)));
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
+            let read = async |offset| {
+                if buffered {
+                    blob.read_at_buf(
+                        offset,
+                        1,
+                        crate::IoBufMut::with_capacity(1),
+                        ReadOptions::default(),
+                    )
+                    .await
+                } else {
+                    blob.read_at(offset, 1, ReadOptions::default()).await
+                }
+            };
+
+            // A read ending at the largest file offset draws a fault. One ending past it fails
+            // as the backend rejects it.
+            let last = i64::MAX as u64;
+            assert!(matches!(read(last - 1).await, Err(Error::Io(_))));
+            assert!(matches!(read(last).await, Err(Error::OffsetOverflow)));
+            if !buffered {
+                assert!(matches!(
+                    blob.read_at(0, usize::MAX, ReadOptions::default()).await,
+                    Err(Error::OffsetOverflow)
+                ));
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "read length exceeds buffer capacity")]
+    fn test_storage_fault_extent_read_buf_capacity() {
+        let cfg = Config::default()
+            .with_storage_fault_config(FaultConfig::default().read(probability!(1.0)));
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
+            let _ = blob
+                .read_at_buf(
+                    0,
+                    2,
+                    crate::IoBufMut::with_capacity(1),
+                    ReadOptions::default(),
+                )
+                .await;
+        });
+    }
+
+    #[test]
     fn test_storage_fault_injection_and_recovery() {
         // Phase 1: Run with 100% sync failure rate
         let cfg = deterministic::Config::default().with_storage_fault_config(FaultConfig {
