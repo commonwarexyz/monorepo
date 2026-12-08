@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox, Named,
+    Mailbox, Suite,
     discovery::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -52,7 +52,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::Name: PublicKey,
-    U::Suite: Named<U::Name>,
+    U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         // Create metrics
@@ -96,7 +96,7 @@ where
         stream: Arc<StreamConfig<U>>,
         sink: SinkOf<E>,
         raw_stream: StreamOf<E>,
-        tracker: tracker::Mailbox<U::Name>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         mut supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -105,12 +105,19 @@ where
             >,
         >,
     ) {
+        // Perform handshake under one of the suites accepted for the claimed peer. Keep the
+        // claim and those suites for the log of a failed handshake.
+        let mut claimed = None;
         let attempt = stream.listen(
             context,
             |peer| {
-                let suite = U::Suite::named(&peer);
-                let acceptable = tracker.acceptable(peer);
-                async move { acceptable.await.then(|| NonEmptyVec::new(suite)) }
+                let acceptable = tracker.acceptable(peer.clone());
+                let claimed = &mut claimed;
+                async move {
+                    let suites = acceptable.await;
+                    *claimed = Some((peer, suites.clone()));
+                    NonEmptyVec::try_from(suites).ok()
+                }
             },
             raw_stream,
             sink,
@@ -118,14 +125,22 @@ where
         let (peer, suite, send, recv) = match attempt.await {
             Ok(x) => x,
             Err(err) => {
-                debug!(?err, "failed to complete handshake");
+                let (peer, suites) = claimed.unzip();
+                debug!(
+                    ?err,
+                    ?address,
+                    ?peer,
+                    ?suites,
+                    "failed to complete handshake"
+                );
                 return;
             }
         };
         debug!(?peer, ?address, ?suite, "completed handshake");
 
-        // Attempt to claim the connection
-        let Some(reservation) = tracker.listen(peer.clone()).await else {
+        // Attempt to claim the connection. The tracker refuses a suite the peer is no longer
+        // accepted under.
+        let Some(reservation) = tracker.listen(peer.clone(), suite).await else {
             debug!(?peer, ?address, "unable to reserve connection to peer");
             return;
         };
@@ -138,7 +153,7 @@ where
     #[allow(clippy::type_complexity)]
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::Name>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -153,7 +168,7 @@ where
     #[allow(clippy::type_complexity)]
     async fn run(
         self,
-        tracker: tracker::Mailbox<U::Name>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -280,6 +295,7 @@ mod tests {
         Error as RuntimeError, Runner as _, Stream, Supervisor as _, deterministic,
     };
     use commonware_stream::{
+        SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -328,7 +344,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -336,7 +352,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let _ = responder.send(vec![SakeCupsSuite::keyed()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -481,7 +497,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -489,7 +505,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let _ = responder.send(vec![SakeCupsSuite::keyed()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

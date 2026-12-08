@@ -125,7 +125,7 @@ mod tests {
                 context.child("dialer"),
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                remote_pk,
+                remote_pk.clone(),
                 SakeCupsSuite::keyed(),
                 local_stream,
                 local_sink,
@@ -150,21 +150,20 @@ mod tests {
             let peer_1 = PrivateKey::from_seed(1).public_key();
             let peer_2 = PrivateKey::from_seed(2).public_key();
 
-            let (mut spawner, mut receiver) =
-                Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
-                    context.child("spawner_mailbox"),
-                    NZUsize!(1),
-                );
+            let (mut spawner, mut receiver) = Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
+                context.child("spawner_mailbox"),
+                NZUsize!(1),
+            );
             let (tracker_sender, mut tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey>>(
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(10),
                 );
             let releaser = tracker::ingress::Releaser::new(tracker_sender);
 
             let reservation_1 =
-                Reservation::new(Metadata::Listener(peer_1.clone()), releaser.clone());
-            let reservation_2 = Reservation::new(Metadata::Listener(peer_2.clone()), releaser);
+                Reservation::new(Metadata::Listener(peer_1.clone()), 0, releaser.clone());
+            let reservation_2 = Reservation::new(Metadata::Listener(peer_2.clone()), 0, releaser);
 
             assert_eq!(
                 spawner.spawn(connection_1, reservation_1),
@@ -179,7 +178,7 @@ mod tests {
                 .recv()
                 .await
                 .expect("release should be enqueued");
-            let tracker::Message::Release { metadata } = release else {
+            let tracker::Message::Release { metadata, .. } = release else {
                 panic!("unexpected tracker message");
             };
             assert_eq!(metadata.public_key(), &peer_2);

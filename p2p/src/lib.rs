@@ -301,8 +301,8 @@ stability_scope!(BETA {
     /// The same peer may appear in both maps. [`AddressableManager::track`] deduplicates
     /// overlapping peers, storing them as primary only.
     ///
-    /// `A` is the per-peer value registered with each peer, such as an [Address] or an [Address]
-    /// with a handshake suite.
+    /// `A` is the per-peer value registered with each peer, such as an [Address], a handshake
+    /// suite, or both.
     #[derive(Clone, Debug)]
     pub struct AddressableTrackedPeers<P: Array, A = Address> {
         /// Entries for peers eligible for primary-only policies.
@@ -335,6 +335,17 @@ stability_scope!(BETA {
     impl<P: Array, A> From<Map<P, A>> for AddressableTrackedPeers<P, A> {
         fn from(primary: Map<P, A>) -> Self {
             Self::primary(primary)
+        }
+    }
+
+    impl<P: Array> From<TrackedPeers<P>> for AddressableTrackedPeers<P, ()> {
+        /// Registers nothing for each peer.
+        fn from(peers: TrackedPeers<P>) -> Self {
+            let unit = |peers: Set<P>| {
+                let values = vec![(); peers.len()];
+                Map::from_parts(peers, values).expect("peer count must match value count")
+            };
+            Self::new(unit(peers.primary), unit(peers.secondary))
         }
     }
 

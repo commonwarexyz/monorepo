@@ -1,8 +1,11 @@
 use super::{Metadata, Reservation, bit_set::BitSet, metrics::Metrics, record::Record};
 use crate::{
-    Ingress, PeerSetUpdate, TrackedPeers,
+    AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
-        dialing::{DialStatus, Dialable, ReserveResult, earliest},
+        Named,
+        dialing::{
+            ConnectResult, DialStatus, Dialable, ReserveResult, Slot, Status, Teardown, earliest,
+        },
         discovery::{
             actors::tracker::ingress::Releaser,
             types::{self, Info},
@@ -48,7 +51,7 @@ pub struct Config {
 }
 
 /// Represents a collection of records for all peers.
-pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
+pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     context: E,
 
     /// Whether private IPs are connectable.
@@ -71,7 +74,7 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
     peer_connection_cooldown: Duration,
 
     /// The records of all peers.
-    peers: HashMap<C, Record<C>>,
+    peers: HashMap<C, Record<C, S>>,
 
     /// Primary and secondary peer sets indexed by peer set ID.
     ///
@@ -86,12 +89,18 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
     /// The releaser for the tracker actor.
     releaser: Releaser<C>,
 
+    /// Number of reservations granted. Used as the next reservation ID.
+    reservations: u64,
+
     /// The metrics for the records.
     metrics: Metrics<C>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Directory<E, C, S> {
     /// Create a new set of records using the given bootstrappers and local node information.
+    ///
+    /// A bootstrapper is reached under the suite that follows from its name while no tracked
+    /// peer set names it.
     pub fn init(
         context: E,
         bootstrappers: Vec<(C, Ingress)>,
@@ -102,7 +111,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         // Create the list of peers and add the bootstrappers.
         let mut peers = HashMap::new();
         for (peer, ingress) in bootstrappers {
-            peers.insert(peer, Record::bootstrapper(ingress));
+            let suite = S::named(&peer);
+            peers.insert(peer, Record::bootstrapper(ingress, suite));
         }
 
         // Add myself to the list of peers.
@@ -125,22 +135,34 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             peer_sets: BTreeMap::new(),
             blocked: PrioritySet::new(),
             releaser,
+            reservations: 0,
             metrics,
         }
     }
 
-    /// Releases a peer.
-    pub fn release(&mut self, metadata: Metadata<C>) {
+    /// Releases reservation `id` of a peer.
+    ///
+    /// Returns `true` if this released the peer's connection, and `false` if it released a
+    /// replacement. A replacement left behind becomes the peer's connection.
+    pub fn release(&mut self, metadata: Metadata<C>, id: u64) -> bool {
         let peer = metadata.public_key();
         let Some(record) = self.peers.get_mut(peer) else {
-            return;
+            return false;
         };
-        record.release();
-        self.metrics.connected.remove_by(peer);
         self.metrics.reserved.dec();
+        if !record.release(id) {
+            return false;
+        }
+        let replaced = record.status() == Status::Active;
+        if !replaced {
+            self.metrics.connected.remove_by(peer);
+        }
 
-        // If the reservation was taken by the dialer, record the failure.
-        if let Metadata::Dialer(_, ingress) = &metadata {
+        // If the reservation was taken by the dialer, record the failure. A connection that a
+        // connected replacement took over from did not fail.
+        if let Metadata::Dialer(_, ingress) = &metadata
+            && !replaced
+        {
             record.dial_failure(ingress);
         }
 
@@ -150,31 +172,56 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             entry.primary.update(peer, !want);
         }
         self.delete_if_needed(peer);
+        true
     }
 
-    /// Sets the status of a peer to `connected`.
+    /// Returns which of the peer's connections reservation `id` holds, or `None` if the peer
+    /// does not hold it.
+    pub fn slot(&self, peer: &C, id: u64) -> Option<Slot> {
+        self.peers.get(peer)?.slot(id)
+    }
+
+    /// Returns whether the peer's session and replacement must be closed because the peer is
+    /// blocked or not tracked, or because the connection is stale.
+    pub fn teardown(&self, peer: &C) -> Teardown {
+        if self.is_blocked(peer) {
+            return Teardown::ALL;
+        }
+        self.peers.get(peer).map_or(Teardown::ALL, Record::teardown)
+    }
+
+    /// Marks the reserved connection of a peer as connected.
+    ///
+    /// Returns [ConnectResult::Replacement] if the peer was already connected. The new
+    /// connection then replaces the old one once the old one is released. Returns
+    /// [ConnectResult::Rejected] if the reservation was invalidated.
     ///
     /// # Panics
     ///
-    /// Panics if the peer has no record or if the peer is not in the reserved state.
-    pub fn connect(&mut self, peer: &C, dialer: bool) {
-        // Set the record as connected
+    /// Panics if the peer has no record or if the peer has no reserved connection.
+    pub fn connect(&mut self, peer: &C, dialer: bool) -> ConnectResult {
         let record = self.peers.get_mut(peer).unwrap();
+        let result = record.connect();
+        if result == ConnectResult::Rejected {
+            return result;
+        }
         if dialer {
             record.dial_success();
         }
-        record.connect();
-        let _ = self
-            .metrics
-            .connected
-            .get_or_create_by(peer)
-            .try_set(self.context.current().epoch_millis());
+        if result == ConnectResult::Session {
+            let _ = self
+                .metrics
+                .connected
+                .get_or_create_by(peer)
+                .try_set(self.context.current().epoch_millis());
+        }
 
         // We may have to update the primary sets.
         let want = record.want(self.dial_fail_limit);
         for entry in self.peer_sets.values_mut() {
             entry.primary.update(peer, !want);
         }
+        result
     }
 
     /// Using a list of (already-validated) peer information, update the records.
@@ -203,13 +250,19 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         }
     }
 
-    /// Track new primary and secondary peer sets for the given index.
+    /// Track new primary and secondary peer sets for the given index, with the suite each
+    /// registers for its peers.
     ///
-    /// Returns peers that are no longer eligible after this update. Callers that hold live
-    /// connection handles should disconnect them.
+    /// Returns peers that are no longer eligible after this update, or that are connected under
+    /// a suite they are no longer accepted under. Callers that hold live connection handles
+    /// should disconnect them.
     ///
     /// Returns `None` if the index is invalid.
-    pub fn track(&mut self, index: u64, peers: TrackedPeers<C>) -> Option<OrderedSet<C>> {
+    pub fn track(
+        &mut self,
+        index: u64,
+        peers: AddressableTrackedPeers<C, S>,
+    ) -> Option<OrderedSet<C>> {
         // Check if peer set already exists
         if self.peer_sets.contains_key(&index) {
             warn!(index, "peer set already exists");
@@ -234,13 +287,19 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         );
 
         // Track each primary in `self.peers`, then set the BitVec knowledge slot by index.
-        let mut primary_set = BitSet::new(peers.primary);
+        let mut kill_peers = Vec::new();
+        let mut primary_set = BitSet::new(peers.primary.keys().clone());
         for i in 0..primary_set.len() {
             let primary = primary_set[i].clone();
-            let record = self.peers.entry(primary).or_insert_with(|| {
+            let suite = peers.primary.get_value(&primary).unwrap().clone();
+            let record = self.peers.entry(primary.clone()).or_insert_with(|| {
                 self.metrics.tracked.inc();
                 Record::unknown()
             });
+            record.register(index, suite);
+            if record.needs_teardown() {
+                kill_peers.push(primary);
+            }
             record.increment_primary();
             assert!(
                 primary_set.update_at(i, !record.want(self.dial_fail_limit)),
@@ -250,10 +309,15 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
 
         // Create and store new secondary peer set.
         for secondary in secondary_deduped.iter() {
+            let suite = peers.secondary.get_value(secondary).unwrap().clone();
             let record = self.peers.entry(secondary.clone()).or_insert_with(|| {
                 self.metrics.tracked.inc();
                 Record::unknown()
             });
+            record.register(index, suite);
+            if record.needs_teardown() {
+                kill_peers.push(secondary.clone());
+            }
             record.increment_secondary();
         }
         self.peer_sets.insert(
@@ -265,16 +329,19 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         );
 
         // Remove oldest tracked peer sets if necessary.
-        let mut kill_peers = Vec::new();
         while self.peer_sets.len() > self.max_sets.get() {
             let (index, sets) = self.peer_sets.pop_first().unwrap();
             debug!(index, "removed oldest tracked peer sets");
             sets.primary.into_iter().for_each(|primary| {
-                self.peers.get_mut(primary).unwrap().decrement_primary();
+                let record = self.peers.get_mut(primary).unwrap();
+                record.decrement_primary();
+                record.unregister(index);
                 self.queue_if_ineligible(primary, &mut kill_peers);
             });
             sets.secondary.iter().for_each(|secondary| {
-                self.peers.get_mut(secondary).unwrap().decrement_secondary();
+                let record = self.peers.get_mut(secondary).unwrap();
+                record.decrement_secondary();
+                record.unregister(index);
                 self.queue_if_ineligible(secondary, &mut kill_peers);
             });
         }
@@ -308,9 +375,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
 
     /// Attempt to reserve a peer for the dialer.
     ///
-    /// Returns `None` if the peer is no longer dialable or cannot be reserved. The dialer works
-    /// from a [Self::dialable] snapshot that may predate changes to the peer's record.
-    pub fn dial(&mut self, peer: &C) -> Option<Reservation<C>> {
+    /// Returns the reservation with the suite to dial the peer under. A peer connected under
+    /// another suite is dialed again to replace that connection. Returns `None` if the peer
+    /// is no longer dialable or cannot be reserved. The dialer works from a [Self::dialable]
+    /// snapshot that may predate changes to the peer's record.
+    pub fn dial(&mut self, peer: &C) -> Option<(Reservation<C>, S)> {
         let record = self.peers.get(peer)?;
 
         // Only an unavailable peer is refused here because the reservation enforces the cooldown.
@@ -319,14 +388,22 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             return None;
         }
         let ingress = record.ingress()?.clone();
-        self.reserve(Metadata::Dialer(peer.clone(), ingress))
+        let suite = record.suite()?.clone();
+        let reservation = self.reserve(Metadata::Dialer(peer.clone(), ingress), suite.clone())?;
+        Some((reservation, suite))
     }
 
-    /// Attempt to reserve a peer for the listener.
+    /// Attempt to reserve a peer for the listener after a handshake under `suite`.
     ///
     /// Returns `Some` on success, `None` otherwise.
-    pub fn listen(&mut self, peer: &C) -> Option<Reservation<C>> {
-        self.reserve(Metadata::Listener(peer.clone()))
+    pub fn listen(&mut self, peer: &C, suite: S) -> Option<Reservation<C>> {
+        // Re-check the suite when reserving. The handshake's earlier acceptability check may be
+        // stale if the suite was evicted. The reservation enforces the cooldown and counts a
+        // reservation it turns down for it.
+        if !self.peers.get(peer)?.open().contains(&suite) {
+            return None;
+        }
+        self.reserve(Metadata::Listener(peer.clone()), suite)
     }
 
     /// Returns a [types::BitVec] for a random peer set.
@@ -476,9 +553,22 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         }
     }
 
-    /// Returns true if this peer is acceptable (can accept an incoming connection from them).
-    pub fn acceptable(&self, peer: &C) -> bool {
-        !self.is_blocked(peer) && self.peers.get(peer).is_some_and(|r| r.acceptable())
+    /// Returns the suites to accept this peer under, from its latest peer set to its oldest, or
+    /// none if the peer is not acceptable (we cannot accept an incoming connection from them).
+    ///
+    /// A connected peer is accepted again only under a suite preferred over the one its
+    /// connection runs under, to replace that connection, and not under a suite that must wait
+    /// for the cooldown ([Record::cooling]).
+    pub fn acceptable(&self, peer: &C) -> Vec<S> {
+        if self.is_blocked(peer) {
+            return Vec::new();
+        }
+        let now = self.context.current();
+        self.peers
+            .get(peer)
+            .filter(|record| record.acceptable())
+            .map(|record| record.admitted(now))
+            .unwrap_or_default()
     }
 
     /// Returns the peers that are currently blocked.
@@ -530,7 +620,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// Attempt to reserve a peer.
     ///
     /// Returns `Some(Reservation)` if the peer was successfully reserved, `None` otherwise.
-    fn reserve(&mut self, metadata: Metadata<C>) -> Option<Reservation<C>> {
+    fn reserve(&mut self, metadata: Metadata<C>, suite: S) -> Option<Reservation<C>> {
         let peer = metadata.public_key();
 
         // Not reservable (must be in a peer set)
@@ -540,10 +630,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
 
         // Reserve
         let record = self.peers.get_mut(peer).unwrap();
-        match record.reserve(&mut self.context, self.peer_connection_cooldown) {
+        let id = self.reservations;
+        match record.reserve(&mut self.context, self.peer_connection_cooldown, id, suite) {
             ReserveResult::Reserved => {
+                self.reservations += 1;
                 self.metrics.reserved.inc();
-                Some(Reservation::new(metadata, self.releaser.clone()))
+                Some(Reservation::new(metadata, id, self.releaser.clone()))
             }
             ReserveResult::RateLimited => {
                 self.metrics.limits.get_or_create_by(peer).inc();
@@ -589,12 +681,15 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::discovery::types;
+    use crate::authenticated::discovery::{actors::tracker::ingress, types};
     use commonware_actor::mailbox;
     use commonware_cryptography::{Signer, secp256r1::standard::PrivateKey};
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_utils::{
-        NZUsize, SystemTimeExt, TryCollect, bitmap::BitMap, hostname, ordered::Set as OrderedSet,
+        NZUsize, SystemTimeExt, TryCollect,
+        bitmap::BitMap,
+        hostname,
+        ordered::{Map, Set as OrderedSet},
     };
     use std::net::SocketAddr;
 
@@ -628,7 +723,7 @@ mod tests {
     fn new_releaser<C: commonware_cryptography::PublicKey>(
         metrics: impl commonware_runtime::Metrics,
     ) -> Releaser<C> {
-        let (tx, _rx) = mailbox::new(metrics, NZUsize!(1024));
+        let (tx, _rx) = mailbox::new::<ingress::Message<C, ()>>(metrics, NZUsize!(1024));
         Releaser::new(tx)
     }
 
@@ -651,7 +746,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -660,18 +755,22 @@ mod tests {
             );
 
             let set_0: OrderedSet<_> = [peer_1.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(set_0)).unwrap();
-            let reservation = directory.listen(&peer_1).expect("peer should reserve");
+            directory
+                .track(0, TrackedPeers::from(set_0).into())
+                .unwrap();
+            let reservation = directory.listen(&peer_1, ()).expect("peer must reserve");
             directory.connect(&peer_1, false);
 
             let set_1: OrderedSet<_> = [peer_2.clone()].into_iter().try_collect().unwrap();
-            let kill_peers = directory.track(1, TrackedPeers::from(set_1)).unwrap();
+            let kill_peers = directory
+                .track(1, TrackedPeers::from(set_1).into())
+                .unwrap();
 
             let expected: OrderedSet<_> = [peer_1.clone()].into_iter().try_collect().unwrap();
             assert_eq!(kill_peers, expected);
             let record = directory.peers.get(&peer_1).unwrap();
             assert!(!record.deletable());
-            directory.release(reservation.metadata().clone());
+            directory.release(reservation.metadata().clone(), reservation.id());
             assert!(!directory.peers.contains_key(&peer_1));
             assert_eq!(reservation.metadata().public_key(), &peer_1);
         });
@@ -695,7 +794,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -744,7 +843,8 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, vec![], my_info, config, releaser);
+            let mut directory =
+                Directory::<_, _, ()>::init(context, vec![], my_info, config, releaser);
 
             assert!(
                 directory
@@ -753,7 +853,8 @@ mod tests {
                         TrackedPeers::new(
                             [primary_0].try_into().unwrap(),
                             [secondary_0.clone()].try_into().unwrap(),
-                        ),
+                        )
+                        .into(),
                     )
                     .is_some()
             );
@@ -766,7 +867,8 @@ mod tests {
                         TrackedPeers::new(
                             [primary_1].try_into().unwrap(),
                             [secondary_1.clone()].try_into().unwrap(),
-                        ),
+                        )
+                        .into(),
                     )
                     .is_some()
             );
@@ -777,7 +879,7 @@ mod tests {
                 directory
                     .track(
                         2,
-                        TrackedPeers::from(OrderedSet::try_from([primary_2]).unwrap()),
+                        TrackedPeers::from(OrderedSet::try_from([primary_2]).unwrap()).into(),
                     )
                     .is_some()
             );
@@ -806,7 +908,8 @@ mod tests {
         runtime.start(|context| async move {
             // pk_b in both roles; pk_c secondary-only. pk_b is deduplicated as primary only.
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, vec![], my_info, config, releaser);
+            let mut directory =
+                Directory::<_, _, ()>::init(context, vec![], my_info, config, releaser);
 
             assert!(
                 directory
@@ -815,7 +918,8 @@ mod tests {
                         TrackedPeers::new(
                             [pk_a.clone(), pk_b.clone()].try_into().unwrap(),
                             [pk_b.clone(), pk_c.clone()].try_into().unwrap(),
-                        ),
+                        )
+                        .into(),
                     )
                     .is_some()
             );
@@ -857,7 +961,8 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, vec![], my_info, config, releaser);
+            let mut directory =
+                Directory::<_, _, ()>::init(context, vec![], my_info, config, releaser);
 
             // Index 0: X is primary, Y is secondary.
             assert!(
@@ -867,7 +972,8 @@ mod tests {
                         TrackedPeers::new(
                             OrderedSet::try_from([pk_x.clone()]).unwrap(),
                             OrderedSet::try_from([pk_y.clone()]).unwrap(),
-                        ),
+                        )
+                        .into(),
                     )
                     .is_some()
             );
@@ -884,7 +990,8 @@ mod tests {
                         TrackedPeers::new(
                             OrderedSet::try_from([pk_y.clone()]).unwrap(),
                             OrderedSet::try_from([pk_x.clone()]).unwrap(),
-                        ),
+                        )
+                        .into(),
                     )
                     .is_some()
             );
@@ -909,7 +1016,8 @@ mod tests {
                         TrackedPeers::new(
                             OrderedSet::try_from([pk_y.clone()]).unwrap(),
                             OrderedSet::try_from([pk_x.clone()]).unwrap(),
-                        ),
+                        )
+                        .into(),
                     )
                     .is_some()
             );
@@ -950,7 +1058,8 @@ mod tests {
         runtime.start(|context| async move {
             // pk_overlap is a primary member in set 0 and listed again as secondary in set 1.
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, vec![], my_info, config, releaser);
+            let mut directory =
+                Directory::<_, _, ()>::init(context, vec![], my_info, config, releaser);
 
             assert!(
                 directory
@@ -958,7 +1067,8 @@ mod tests {
                         0,
                         TrackedPeers::from(
                             OrderedSet::try_from([pk_a.clone(), pk_overlap.clone()]).unwrap(),
-                        ),
+                        )
+                        .into(),
                     )
                     .is_some()
             );
@@ -969,7 +1079,8 @@ mod tests {
                         TrackedPeers::new(
                             [pk_b.clone()].try_into().unwrap(),
                             [pk_overlap.clone(), pk_sec.clone()].try_into().unwrap(),
-                        ),
+                        )
+                        .into(),
                     )
                     .is_some()
             );
@@ -1008,7 +1119,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1036,7 +1147,9 @@ mod tests {
 
             // Now track the peer in a set
             let peer_set: OrderedSet<_> = [unknown_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
             // Peer should now be in peers and blocked (via PrioritySet)
             assert!(
@@ -1092,7 +1205,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1100,9 +1213,11 @@ mod tests {
                 releaser,
             );
             let peer_set: OrderedSet<_> = [pk_1.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
-            let _reservation = directory.listen(&pk_1).expect("peer should reserve");
+            let _reservation = directory.listen(&pk_1, ()).expect("peer must reserve");
             let connected_at: i64 = context.current().epoch_millis().try_into().unwrap();
             directory.connect(&pk_1, false);
 
@@ -1114,7 +1229,7 @@ mod tests {
                 Some(connected_at)
             );
 
-            directory.release(Metadata::Listener(pk_1.clone()));
+            directory.release(Metadata::Listener(pk_1.clone()), _reservation.id());
 
             let metrics = context.encode();
             assert_eq!(
@@ -1143,7 +1258,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1154,7 +1269,9 @@ mod tests {
             // Register a peer
             let peer_set: OrderedSet<_> =
                 [registered_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
             assert!(
                 directory.metrics.blocked.get_by(&registered_pk).is_none(),
                 "Peer should not be blocked initially"
@@ -1219,7 +1336,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1229,7 +1346,9 @@ mod tests {
 
             // Add peer to a set
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
             // Block the peer
             directory.block(&peer_pk);
@@ -1290,7 +1409,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1300,7 +1419,9 @@ mod tests {
 
             // Add peer to a set
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
             // Block the peer
             directory.block(&peer_pk);
@@ -1370,7 +1491,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1386,7 +1507,9 @@ mod tests {
 
             // Add pk_1 and block it
             let peer_set: OrderedSet<_> = [pk_1.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
             directory.block(&pk_1);
             assert!(directory.blocked.contains(&pk_1));
             assert!(
@@ -1397,7 +1520,9 @@ mod tests {
             // Add a new set that evicts pk_1 (max_sets=1)
             // The blocked metric should remain since the block persists
             let peer_set_2: OrderedSet<_> = [pk_2.clone()].into_iter().try_collect().unwrap();
-            directory.track(1, TrackedPeers::from(peer_set_2)).unwrap();
+            directory
+                .track(1, TrackedPeers::from(peer_set_2).into())
+                .unwrap();
             assert!(
                 !directory.peers.contains_key(&pk_1),
                 "pk_1 should be removed"
@@ -1409,7 +1534,9 @@ mod tests {
 
             // Re-add pk_1 - should still be blocked because block persists
             let peer_set_3: OrderedSet<_> = [pk_1.clone()].into_iter().try_collect().unwrap();
-            directory.track(2, TrackedPeers::from(peer_set_3)).unwrap();
+            directory
+                .track(2, TrackedPeers::from(peer_set_3).into())
+                .unwrap();
             assert!(
                 directory.blocked.contains(&pk_1),
                 "Re-added pk_1 should still be blocked"
@@ -1455,7 +1582,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1468,7 +1595,9 @@ mod tests {
                 .into_iter()
                 .try_collect()
                 .unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
             assert_eq!(directory.blocked(), 0);
 
             // Block all three peers
@@ -1513,7 +1642,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1523,7 +1652,9 @@ mod tests {
 
             // Add peer to a set
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
             // Update with peer info so it has a dialable address
             let peer_info = create_info(&peer_signer, test_socket(), 200);
@@ -1575,7 +1706,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1585,7 +1716,9 @@ mod tests {
 
             // Add peer to a set
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
             // Update with peer info
             let peer_info = create_info(&peer_signer, test_socket(), 200);
@@ -1593,7 +1726,7 @@ mod tests {
 
             // Peer should be acceptable before blocking
             assert!(
-                directory.acceptable(&peer_pk),
+                !directory.acceptable(&peer_pk).is_empty(),
                 "Peer should be acceptable before blocking"
             );
 
@@ -1602,7 +1735,7 @@ mod tests {
 
             // Peer should NOT be acceptable while blocked
             assert!(
-                !directory.acceptable(&peer_pk),
+                directory.acceptable(&peer_pk).is_empty(),
                 "Blocked peer should not be acceptable"
             );
 
@@ -1612,7 +1745,7 @@ mod tests {
 
             // Peer should be acceptable again after unblock
             assert!(
-                directory.acceptable(&peer_pk),
+                !directory.acceptable(&peer_pk).is_empty(),
                 "Peer should be acceptable after unblock"
             );
         });
@@ -1636,7 +1769,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1646,7 +1779,9 @@ mod tests {
 
             // Add peer to a set
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
             // Peer should be eligible before blocking
             assert!(
@@ -1694,7 +1829,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1704,7 +1839,9 @@ mod tests {
 
             // Add peer to a set
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
             // Update with peer info
             let peer_info = create_info(&peer_signer, test_socket(), 200);
@@ -1725,10 +1862,10 @@ mod tests {
             directory.block(&peer_pk);
 
             // Release the reservation to simulate the connection being killed
-            directory.release(Metadata::Dialer(
-                peer_pk.clone(),
-                Ingress::Socket(test_socket()),
-            ));
+            directory.release(
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                reservation.as_ref().unwrap().0.id(),
+            );
 
             // Now info should NOT be sharable (peer is Inert after block/disconnect)
             assert!(
@@ -1768,7 +1905,7 @@ mod tests {
         runtime.start(|context| async move {
             // Initialize with a bootstrapper
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![(bootstrapper_pk.clone(), bootstrapper_ingress)],
                 my_info,
@@ -1832,7 +1969,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1845,7 +1982,9 @@ mod tests {
                 .into_iter()
                 .try_collect()
                 .unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
 
             // Update with peer info for both (use timestamp 0 to pass the epoch_millis filter)
             let peer_info_1 = create_info(&peer_signer_1, test_socket(), 0);
@@ -1874,10 +2013,10 @@ mod tests {
 
             // Block peer 1 and release their connection
             directory.block(&peer_pk_1);
-            directory.release(Metadata::Dialer(
-                peer_pk_1.clone(),
-                Ingress::Socket(test_socket()),
-            ));
+            directory.release(
+                Metadata::Dialer(peer_pk_1.clone(), Ingress::Socket(test_socket())),
+                reservation_1.as_ref().unwrap().0.id(),
+            );
 
             // Now only peer 2's info should be returned (peer 1 is Inert after disconnect)
             let infos = directory.infos(&bit_vec).unwrap();
@@ -1912,7 +2051,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1921,16 +2060,19 @@ mod tests {
             );
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             let reservation = directory.dial(&peer_pk).expect("first dial should succeed");
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(Metadata::Dialer(
-                peer_pk.clone(),
-                Ingress::Socket(test_socket()),
-            ));
+            directory.release(
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                id,
+            );
 
             assert!(
                 directory.dial(&peer_pk).is_none(),
@@ -1947,6 +2089,59 @@ mod tests {
             directory
                 .dial(&peer_pk)
                 .expect("should succeed after interval");
+        });
+    }
+
+    /// Checks that the peer has one failed dial after its dialed session is released next to a
+    /// connected, dialed replacement and the replacement is released after it.
+    #[test]
+    fn test_replaced_connection_is_not_a_dial_failure() {
+        let runtime = deterministic::Runner::default();
+        let signer = PrivateKey::from_seed(0);
+        let my_info = create_info(&signer, test_socket(), 100);
+        let peer_signer = PrivateKey::from_seed(1);
+        let peer = peer_signer.public_key();
+        let cooldown = Duration::from_millis(100);
+        let config = Config {
+            allow_private_ips: true,
+            allow_dns: true,
+            max_sets: NZUsize!(2),
+            dial_fail_limit: 2,
+            peer_connection_cooldown: cooldown,
+            block_duration: Duration::from_secs(100),
+        };
+
+        runtime.start(|context| async move {
+            let releaser = new_releaser(context.child("releaser"));
+            let mut directory = Directory::<_, _, u8>::init(
+                context.child("directory"),
+                vec![],
+                my_info,
+                config,
+                releaser,
+            );
+            let suited = |suite: u8| Map::try_from([(peer.clone(), suite)]).unwrap().into();
+
+            // Dial the peer under suite 1 and connect.
+            directory.track(0, suited(1)).unwrap();
+            directory.update_peers(vec![create_info(&peer_signer, test_socket(), 200)]);
+            let (old, _) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(directory.connect(&peer, true), ConnectResult::Session);
+
+            // Dial a replacement under suite 2 and connect it. The old connection then closes.
+            directory.track(1, suited(2)).unwrap();
+            context.sleep(cooldown * 2).await;
+            let (new, _) = directory
+                .dial(&peer)
+                .expect("peer must reserve a replacement");
+            assert_eq!(directory.connect(&peer, true), ConnectResult::Replacement);
+            assert!(directory.release(old.metadata().clone(), old.id()));
+
+            // Losing the replacement is the peer's first failed dial.
+            assert!(directory.release(new.metadata().clone(), new.id()));
+            let record = directory.peers.get(&peer).unwrap();
+            assert!(record.want(1));
+            assert!(!record.want(2));
         });
     }
 
@@ -1969,7 +2164,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1978,17 +2173,20 @@ mod tests {
             );
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
             let reservation = directory.dial(&peer_pk).expect("first dial should succeed");
             let reserved_at = context.current();
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(Metadata::Dialer(
-                peer_pk.clone(),
-                Ingress::Socket(test_socket()),
-            ));
+            directory.release(
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                id,
+            );
 
             // next_query_at reflects the jittered next_dial_at (between 1x and 2x interval).
             let dialable = directory.dialable();
@@ -2015,7 +2213,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let directory = Directory::init(
+            let directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2048,7 +2246,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2057,7 +2255,9 @@ mod tests {
             );
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
@@ -2090,7 +2290,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2099,7 +2299,9 @@ mod tests {
             );
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
@@ -2146,7 +2348,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2155,7 +2357,9 @@ mod tests {
             );
 
             let peer_set: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(peer_set)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(peer_set).into())
+                .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
             directory.update_peers(vec![peer_info]);
 
@@ -2197,7 +2401,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2207,7 +2411,9 @@ mod tests {
 
             // The dialer snapshots dialable peers while the peer is primary.
             let primary: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(primary)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(primary).into())
+                .unwrap();
             directory.update_peers(vec![create_info(&peer_signer, test_socket(), 0)]);
             assert_eq!(directory.dialable().peers, vec![peer_pk.clone()]);
 
@@ -2218,7 +2424,8 @@ mod tests {
                     TrackedPeers::new(
                         [other_pk].try_into().unwrap(),
                         [peer_pk.clone()].try_into().unwrap(),
-                    ),
+                    )
+                    .into(),
                 )
                 .unwrap();
             assert!(directory.eligible(&peer_pk));
@@ -2251,7 +2458,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2261,7 +2468,9 @@ mod tests {
 
             // The dialer snapshots the peer while it advertises a dialable socket.
             let primary: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(primary)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(primary).into())
+                .unwrap();
             directory.update_peers(vec![create_info(&peer_signer, test_socket(), 0)]);
             assert_eq!(directory.dialable().peers, vec![peer_pk.clone()]);
 
@@ -2301,7 +2510,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2309,7 +2518,9 @@ mod tests {
                 releaser,
             );
             let primary: OrderedSet<_> = [peer_pk.clone()].into_iter().try_collect().unwrap();
-            directory.track(0, TrackedPeers::from(primary)).unwrap();
+            directory
+                .track(0, TrackedPeers::from(primary).into())
+                .unwrap();
 
             // A block that never expires must not overflow the expiry computation.
             assert!(directory.block(&peer_pk));
