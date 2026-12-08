@@ -1298,8 +1298,9 @@ impl<
                 let verify_wait = Waiter(&mut pending_verify);
                 let certify_wait = certify_pool.next_completed();
 
-                // Wait for a timeout to fire or for a message to arrive
+                // Wait for a timeout to fire, a deferred presignature-slot retry, or a message
                 let (deadline, reason) = self.state.next_timeout();
+                let slot_retry = self.state.next_slot_retry();
                 let start = self.state.current_view();
                 let mut nullify = None;
                 let mut certification = None;
@@ -1320,6 +1321,17 @@ impl<
                 );
                 (self, nullify) = self.timeout(reason).instrument(span).await;
                 view = self.state.current_view();
+            },
+            _ = async {
+                if let Some((_, retry_at)) = slot_retry {
+                    self.context.sleep_until(retry_at).await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => {
+                let retry_view = slot_retry.expect("slot retry must exist").0;
+                self.state.clear_slot_retry(retry_view);
+                view = retry_view;
             },
             (request, span, proposed) = propose_wait => {
                 // Clear propose waiter
