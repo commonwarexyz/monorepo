@@ -272,6 +272,60 @@ mod tests {
         thread,
     };
 
+    /// Check that loading entries into an empty `I` leaves it as inserting them one at a time
+    /// would, whether or not their keys ascend and whether or not their translated keys collide.
+    pub(super) fn check_load_matches_inserts<I>(context: deterministic::Context)
+    where
+        I: Factory<Translator = OneCap, Value = u64> + partitioned::PartitionRange<Value = u64>,
+    {
+        let cases: [&[(&[u8], u64)]; 3] = [
+            &[
+                (&[0x00], 7),
+                (&[0x01], 1),
+                (&[0x01, 0xAA], 2),
+                (&[0x01, 0xBB], 6),
+                (&[0x02], 3),
+                (&[0x04], 4),
+            ],
+            &[
+                (&[0x03], 1),
+                (&[0x01], 2),
+                (&[0x03, 0xAA], 3),
+                (&[0x02], 4),
+                (&[0x01, 0xBB], 5),
+            ],
+            &[],
+        ];
+        for (case, entries) in cases.into_iter().enumerate() {
+            let mut loaded = I::new(context.child("loaded").with_attribute("case", case), OneCap);
+            let mut inserted = I::new(
+                context.child("inserted").with_attribute("case", case),
+                OneCap,
+            );
+            loaded.load(entries.iter().copied());
+            for &(key, value) in entries {
+                inserted.insert(key, value);
+            }
+            assert_eq!(loaded.keys(), inserted.keys(), "case {case}");
+            assert_eq!(loaded.items(), inserted.items(), "case {case}");
+            for &(key, _) in entries {
+                assert_eq!(values(&loaded, key), values(&inserted, key), "case {case}");
+            }
+        }
+    }
+
+    /// Load entries into an `I` twice, which must panic since the second load's target is not
+    /// empty.
+    pub(super) fn load_twice<I>(context: deterministic::Context)
+    where
+        I: Factory<Translator = OneCap, Value = u64> + partitioned::PartitionRange<Value = u64>,
+    {
+        let mut index = I::new(context, OneCap);
+        let entries: [(&[u8], u64); 1] = [(&[0x01], 1)];
+        index.load(entries.into_iter());
+        index.load(entries.into_iter());
+    }
+
     fn values<I: Unordered<Value = u64>>(index: &I, key: &[u8]) -> Vec<u64> {
         index.get(key).copied().collect()
     }

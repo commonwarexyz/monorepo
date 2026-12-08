@@ -39,6 +39,16 @@ pub trait EncodeSize {
     /// Returns the encoded size of this value (in bytes).
     fn encode_size(&self) -> usize;
 
+    /// Returns the encoded size (in bytes) that every value of this type has, or `None` if no
+    /// fixed size is known statically. [FixedSize] types return `Some(SIZE)`.
+    #[inline]
+    fn fixed_encode_size() -> Option<usize>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Returns the total encoded size of a sequence, excluding any container-specific length
     /// prefix.
     ///
@@ -103,6 +113,14 @@ impl<T: FixedSize> EncodeSize for T {
     #[inline]
     fn encode_size(&self) -> usize {
         Self::SIZE
+    }
+
+    #[inline]
+    fn fixed_encode_size() -> Option<usize>
+    where
+        Self: Sized,
+    {
+        Some(Self::SIZE)
     }
 
     #[inline]
@@ -483,6 +501,14 @@ mod tests {
     fn test_extra_data() {
         let encoded = Bytes::from_static(&[0x01, 0x02]);
         assert!(matches!(u8::decode(encoded), Err(Error::ExtraData(1))));
+    }
+
+    #[test]
+    fn test_fixed_encode_size() {
+        assert_eq!(u32::fixed_encode_size(), Some(4));
+        assert_eq!(<[u8; 32]>::fixed_encode_size(), Some(32));
+        assert_eq!(<Vec<u8>>::fixed_encode_size(), None);
+        assert_eq!(<Option<u32>>::fixed_encode_size(), None);
     }
 
     #[test]

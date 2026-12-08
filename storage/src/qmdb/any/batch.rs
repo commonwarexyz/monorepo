@@ -21,7 +21,7 @@ use crate::{
         bitmap::Candidates,
         chain::{self, Bounds, Commitment, Compatible},
         floor::{Action, Entry, Limits, Policy, Proportional, Walk},
-        operation::{Key, Operation as OperationTrait},
+        operation::{Key, Operation as OperationTrait, assert_key_size},
         value::ValueEncoding,
     },
 };
@@ -2122,6 +2122,7 @@ where
     ///
     /// If the same key is written multiple times within a batch, the last value wins.
     pub fn write(mut self, key: U::Key, value: Option<U::Value>) -> Self {
+        assert_key_size(&key);
         self.mutations.insert(key, value);
         self
     }
