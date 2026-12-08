@@ -171,6 +171,20 @@ fn hash_general(parts: &[&[u8]]) -> Digest {
     Digest(finalize_fixed_fresh(&mut scratch, len))
 }
 
+/// Word-major 16-lane state for 42-byte WOTS+C hash chains:
+/// `label[16] || counter_be[8] || chain_idx[1] || pos[1] || val[16]`.
+#[commonware_macros::stability(ALPHA)]
+#[repr(C, align(64))]
+#[derive(Clone, Debug, Default)]
+pub struct WotsLanesX16 {
+    /// Big-endian `W[0..6]` (label[0..16] + counter[0..8]) across 16 lanes.
+    pub prefix: [[u32; 16]; 6],
+    /// `(chain_idx << 24) | (pos << 16)` across 16 lanes.
+    pub w6_hi: [u32; 16],
+    /// Big-endian 16-byte current chain value `h0..h3` across 16 lanes.
+    pub val: [[u32; 16]; 4],
+}
+
 /// SHA-256 hasher.
 #[derive(Debug, Default)]
 pub struct Sha256 {
@@ -182,6 +196,86 @@ impl Sha256 {
     /// single byte.
     pub fn fill(b: u8) -> <Self as Hasher>::Digest {
         <Self as Hasher>::Digest::decode(vec![b; DIGEST_LENGTH]).unwrap()
+    }
+
+    /// Runs `steps` chained single-block (64-byte) SHA-256 compressions on one pre-padded block,
+    /// writing the 16-byte truncated big-endian digest into `block[val_offset..val_offset + 16]`
+    /// and incrementing `block[pos_offset]` on each step.
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    pub fn step_chain_single(
+        block: &mut [u8; 64],
+        pos_offset: usize,
+        val_offset: usize,
+        steps: usize,
+    ) {
+        assert!(pos_offset < BLOCK_LENGTH && val_offset + 16 <= BLOCK_LENGTH);
+        for _ in 0..steps {
+            let mut state = IV;
+            compress256(&mut state, &[*block]);
+            block[val_offset..val_offset + 4].copy_from_slice(&state[0].to_be_bytes());
+            block[val_offset + 4..val_offset + 8].copy_from_slice(&state[1].to_be_bytes());
+            block[val_offset + 8..val_offset + 12].copy_from_slice(&state[2].to_be_bytes());
+            block[val_offset + 12..val_offset + 16].copy_from_slice(&state[3].to_be_bytes());
+            block[pos_offset] = block[pos_offset].wrapping_add(1);
+        }
+    }
+
+    /// Runs `steps` chained single-block (64-byte) SHA-256 compressions across 16 pre-padded
+    /// blocks using the 16-lane AVX-512 kernel when available (or falling back to per-lane
+    /// SHA-NI / hardware SHA2 compression).
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    pub fn step_chain_x16(
+        blocks: &mut [[u8; 64]; 16],
+        pos_offset: usize,
+        val_offset: usize,
+        steps: usize,
+    ) {
+        if steps == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if simd::step_chain_x16(blocks, pos_offset, val_offset, steps) {
+            return;
+        }
+        for block in blocks.iter_mut() {
+            Self::step_chain_single(block, pos_offset, val_offset, steps);
+        }
+    }
+
+    /// Runs `steps` register-resident word-major 42-byte WOTS+C SHA-256 chain steps
+    /// across 16 lanes using AVX-512 when available (or per-lane SHA-NI fallback).
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    pub fn step_wots_x16(lanes: &mut WotsLanesX16, steps: usize) {
+        if steps == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if simd::step_wots_x16(lanes, steps) {
+            return;
+        }
+        for lane in 0..16 {
+            let mut blk = [0u8; 64];
+            for w in 0..6 {
+                blk[w * 4..w * 4 + 4].copy_from_slice(&lanes.prefix[w][lane].to_be_bytes());
+            }
+            blk[24] = (lanes.w6_hi[lane] >> 24) as u8;
+            blk[25] = (lanes.w6_hi[lane] >> 16) as u8;
+            for w in 0..4 {
+                blk[26 + w * 4..30 + w * 4].copy_from_slice(&lanes.val[w][lane].to_be_bytes());
+            }
+            blk[42] = 0x80;
+            blk[62] = 0x01;
+            blk[63] = 0x50;
+            Self::step_chain_single(&mut blk, 25, 26, steps);
+            lanes.w6_hi[lane] = lanes.w6_hi[lane].wrapping_add((steps as u32) << 16);
+            for w in 0..4 {
+                lanes.val[w][lane] =
+                    u32::from_be_bytes(blk[26 + w * 4..30 + w * 4].try_into().unwrap());
+            }
+        }
     }
 }
 

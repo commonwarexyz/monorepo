@@ -1,4 +1,6 @@
 use super::K;
+#[commonware_macros::stability(ALPHA)]
+use crate::sha256::WotsLanesX16;
 use crate::sha256::{DIGEST_LENGTH, Digest, IV, simd::X16_LANES as LANES};
 use core::arch::asm;
 
@@ -17,6 +19,23 @@ type StateWords = [[u32; LANES]; DIGEST_WORDS];
 
 /// Reverses bytes within each 32-bit word to load SHA-256's big-endian words.
 /// The 128-bit shuffle pattern is repeated and broadcast across the vector.
+// [0]=pos_step (1<<16), [1]=pad_byte (0x80<<8), [2]=bitlen (336=0x150),
+// [3]=sigma1(0x150)=0x0082_0000, [4]=sigma0(0x150)=0xA054_0028
+#[commonware_macros::stability(ALPHA)]
+static WOTS_CONSTS: Align64<[u32; 8]> = Align64([
+    0x0001_0000,
+    0x0000_8000,
+    0x0000_0150,
+    0x0082_0000,
+    0xA054_0028,
+    0,
+    0,
+    0,
+]);
+
+#[commonware_macros::stability(ALPHA)]
+static IV_ALIGNED: Align64<[u32; 8]> = Align64(IV);
+
 static BYTE_SWAP_MASK: Align64<[u8; 32]> = Align64([
     3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15,
     14, 13, 12,
@@ -81,6 +100,81 @@ pub(in crate::sha256::simd) unsafe fn hash_x16_equal(inputs: [&[u8]; LANES]) -> 
         }
     }
     output
+}
+
+/// Runs `steps` chained single-block (64-byte) SHA-256 compressions across 16 AVX-512 lanes.
+///
+/// On each step, compresses each pre-padded 64-byte block, writes the 16-byte truncated
+/// big-endian digest directly back into `blocks[lane][val_offset..val_offset + 16]`, and
+/// increments `blocks[lane][pos_offset]` by 1 (wrapping).
+///
+/// # Safety
+///
+/// The caller must establish AVX512F, AVX512BW, and AVX512VL availability,
+/// `pos_offset < BLOCK_LENGTH`, and `val_offset + 16 <= BLOCK_LENGTH`.
+#[commonware_macros::stability(ALPHA)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub(in crate::sha256::simd) unsafe fn step_chain_x16(
+    blocks: &mut [[u8; BLOCK_LENGTH]; LANES],
+    pos_offset: usize,
+    val_offset: usize,
+    steps: usize,
+) {
+    debug_assert!(pos_offset < BLOCK_LENGTH);
+    debug_assert!(val_offset + 16 <= BLOCK_LENGTH);
+    let mut state = Align64([[0u32; LANES]; DIGEST_WORDS]);
+    for _ in 0..steps {
+        for (word, lanes) in state.0.iter_mut().enumerate() {
+            lanes.fill(IV[word]);
+        }
+        let mut ptrs: [*const u8; LANES] = core::array::from_fn(|lane| blocks[lane].as_ptr());
+        // SAFETY: Every pointer addresses a 64-byte initialized block and AVX-512
+        // features are enabled on this function.
+        unsafe { compress_blocks(&mut state, &mut ptrs, 1) };
+        for lane in 0..LANES {
+            let blk = &mut blocks[lane];
+            blk[val_offset..val_offset + 4].copy_from_slice(&state.0[0][lane].to_be_bytes());
+            blk[val_offset + 4..val_offset + 8].copy_from_slice(&state.0[1][lane].to_be_bytes());
+            blk[val_offset + 8..val_offset + 12].copy_from_slice(&state.0[2][lane].to_be_bytes());
+            blk[val_offset + 12..val_offset + 16].copy_from_slice(&state.0[3][lane].to_be_bytes());
+            blk[pos_offset] = blk[pos_offset].wrapping_add(1);
+        }
+    }
+}
+
+/// Runs `steps` register-resident word-major 42-byte WOTS+C SHA-256 chain steps
+/// across 16 AVX-512 lanes (zero transposes, zero byte swaps, precomputed rounds 0..5).
+///
+/// # Safety
+///
+/// The caller must establish AVX512F, AVX512BW, and AVX512VL availability.
+#[commonware_macros::stability(ALPHA)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub(in crate::sha256::simd) unsafe fn step_wots_x16(lanes: &mut WotsLanesX16, steps: usize) {
+    let mut mid = Align64([[0u32; LANES]; DIGEST_WORDS]);
+    // SAFETY: `lanes` and `mid` are 64-byte aligned, `K`, `IV_ALIGNED`, and
+    // `WOTS_CONSTS` are valid static arrays, and AVX-512F/BW/VL are enabled.
+    unsafe {
+        asm!(
+            include_str!("wots_step_x16.asm"),
+            lanes = in(reg) lanes as *mut WotsLanesX16,
+            mid = in(reg) mid.0.as_mut_ptr(),
+            steps = inout(reg) steps => _,
+            k = in(reg) K.0.as_ptr(),
+            iv = in(reg) IV_ALIGNED.0.as_ptr(),
+            consts = in(reg) WOTS_CONSTS.0.as_ptr(),
+            out("r9") _,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+            out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+            out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+            out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+            out("xmm16") _, out("xmm17") _, out("xmm18") _, out("xmm19") _,
+            out("xmm20") _, out("xmm21") _, out("xmm22") _, out("xmm23") _,
+            out("xmm24") _, out("xmm25") _, out("xmm26") _, out("xmm27") _,
+            out("xmm28") _, out("xmm29") _, out("xmm30") _, out("xmm31") _,
+            options(nostack),
+        );
+    }
 }
 
 /// Compress `blocks` consecutive blocks per lane into the word-major state.
