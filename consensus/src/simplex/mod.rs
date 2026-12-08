@@ -694,6 +694,7 @@
 pub mod elector;
 pub mod scheme;
 pub mod types;
+commonware_macros::stability_mod!(ALPHA, pub mod unsigned);
 
 use crate::types::{TermLength, View, ViewDelta};
 
