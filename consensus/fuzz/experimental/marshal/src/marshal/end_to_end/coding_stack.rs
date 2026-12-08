@@ -9,7 +9,7 @@
 
 use super::{
     app::{BlockContextRegistry, BuildableBlock, DeliveryReporter, is_term_end},
-    twins::{PublicKeyOf, SchemeOf},
+    twins::{PublicKeyOf, SchemeOf, stack::spawn_acknowledger},
 };
 use arbitrary::Arbitrary;
 use bytes::BufMut;
@@ -322,6 +322,9 @@ pub(crate) struct CodingValidator<P: Simplex> {
     pub(crate) mailbox: Mailbox<SchemeOf<P>, CodingVariant<P>>,
     pub(crate) application: Application<CodingB<P>>,
     pub(crate) shards: ShardsMailbox<P>,
+    /// The height its marshal dispatches first: one above the last height it
+    /// processed before a restart, genesis otherwise.
+    pub(crate) dispatch_from: Height,
 }
 
 /// Records every peer an honest resolver blocks into the extended poison
@@ -409,13 +412,18 @@ where
         shards_mailbox_size,
         tap,
         None,
+        None,
+        Duration::ZERO,
         reporter,
     )
     .await
 }
 
 /// [`setup_validator_coding`], whose resolver blocks are also recorded into the
-/// extended poison records when `participants` is given.
+/// extended poison records when `participants` is given. A restart passes the
+/// node's `application`, so that its sink keeps every delivery; without one the
+/// node gets a new sink. `ack_delay` paces its acknowledgements as
+/// [`spawn_acknowledger`] does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_coding_recorded<P: Simplex>(
     context: deterministic::Context,
@@ -430,6 +438,8 @@ pub(crate) async fn setup_validator_coding_recorded<P: Simplex>(
     shards_mailbox_size: NonZeroUsize,
     tap: Option<&Arc<ReplicaTap<P>>>,
     participants: Option<Vec<PublicKeyOf<P>>>,
+    application: Option<Application<CodingB<P>>>,
+    ack_delay: Duration,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -447,6 +457,8 @@ where
         shards_mailbox_size,
         tap,
         participants,
+        application,
+        ack_delay,
         |reporter| reporter,
     )
     .await
@@ -468,19 +480,16 @@ pub(crate) async fn setup_validator_coding_reporting<P: Simplex, R>(
     shards_mailbox_size: NonZeroUsize,
     tap: Option<&Arc<ReplicaTap<P>>>,
     participants: Option<Vec<PublicKeyOf<P>>>,
+    application: Option<Application<CodingB<P>>>,
+    ack_delay: Duration,
     reporter: impl FnOnce(DeliveryReporter<CodingB<P>>) -> R,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
     R: Reporter<Activity = commonware_consensus::marshal::Update<CodingB<P>>>,
 {
-    let application = Application::<CodingB<P>>::manual_ack();
-    let acknowledger = application.clone();
-    context.child("acknowledger").spawn(move |_| async move {
-        loop {
-            acknowledger.acknowledged().await;
-        }
-    });
+    let application = application.unwrap_or_else(Application::<CodingB<P>>::manual_ack);
+    spawn_acknowledger(&context, &application, ack_delay);
     let delivery_reporter = DeliveryReporter::new(
         validator_idx,
         application.clone(),
@@ -628,7 +637,7 @@ where
     .await
     .expect("failed to initialize finalized blocks archive");
 
-    let (actor, mailbox, _) = Actor::init(
+    let (actor, mailbox, floor) = Actor::init(
         context.child("actor"),
         finalizations_by_height,
         finalized_blocks,
@@ -641,6 +650,9 @@ where
         mailbox,
         application,
         shards: shard_mailbox,
+        dispatch_from: floor
+            .processed()
+            .map_or(Height::zero(), |processed| processed.height().next()),
     }
 }
 

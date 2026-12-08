@@ -116,6 +116,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_marshal_e2e_coding_app_cert_mock_twins_ring`
 - `exp_marshal_e2e_coding_cert_mock_disrupter`
 - `exp_marshal_e2e_coding_cert_mock_disrupter_clog`
+- `exp_marshal_e2e_coding_cert_mock_disrupter_crash`
 - `exp_marshal_e2e_coding_cert_mock_poison`
 - `exp_marshal_e2e_standard_app_cert_mock_twins`
 - `exp_marshal_e2e_standard_app_cert_mock_twins_clog`
