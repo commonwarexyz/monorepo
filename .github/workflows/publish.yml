@@ -116,6 +116,11 @@ jobs:
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    - name: Publish cryptography-ml-kem
+      run: cargo publish --manifest-path cryptography/ml-kem/Cargo.toml
+      continue-on-error: true
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     - name: Publish runtime-macros
       run: cargo publish --manifest-path runtime/macros/Cargo.toml
       continue-on-error: true
