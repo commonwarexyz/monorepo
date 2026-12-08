@@ -243,9 +243,9 @@ impl<C: PublicKey> Oracle<C> {
 }
 
 impl<C: PublicKey> crate::Provider for Oracle<C> {
-    type PublicKey = C;
+    type Name = C;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
         let (responder, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::PeerSet {
             index: id,
@@ -254,7 +254,7 @@ impl<C: PublicKey> crate::Provider for Oracle<C> {
         receiver.await.ok().flatten()
     }
 
-    async fn subscribe(&mut self) -> PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> PeerSetSubscription<Self::Name> {
         let (responder, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::Subscribe { responder });
         receiver.await.unwrap_or_else(|_| {
@@ -267,26 +267,26 @@ impl<C: PublicKey> crate::Provider for Oracle<C> {
 impl<C: PublicKey> crate::AddressableManager for Oracle<C> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
-        R: Into<AddressableTrackedPeers<Self::PublicKey>> + Send,
+        R: Into<AddressableTrackedPeers<Self::Name>> + Send,
     {
         let peers = peers.into();
         self.assert_peer_set_size(&peers);
         self.sender.enqueue(Message::Register { index, peers })
     }
 
-    fn overwrite(&mut self, peers: Map<Self::PublicKey, Address>) -> Feedback {
+    fn overwrite(&mut self, peers: Map<Self::Name, Address>) -> Feedback {
         self.sender.enqueue(Message::Overwrite { peers })
     }
 }
 
 impl<C: PublicKey> crate::Blocker for Oracle<C> {
-    type PublicKey = C;
+    type Name = C;
 
-    fn block(&mut self, public_key: Self::PublicKey) -> Feedback {
+    fn block(&mut self, public_key: Self::Name) -> Feedback {
         self.sender.enqueue(Message::Block { public_key })
     }
 
-    fn blocked(&mut self) -> BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> BlockedSubscription<Self::Name> {
         let (sender, receiver) = ring::channel(NZUsize!(1));
         let _ = self.sender.enqueue(Message::SubscribeBlocked { sender });
         receiver

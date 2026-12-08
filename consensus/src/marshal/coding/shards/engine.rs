@@ -366,8 +366,8 @@ pub struct Config<P, S, X, D, B, T>
 where
     P: PublicKey,
     S: Provider<Scope = Epoch>,
-    X: Blocker<PublicKey = P>,
-    D: PeerProvider<PublicKey = P>,
+    X: Blocker<Name = P>,
+    D: PeerProvider<Name = P>,
     B: CertifiableBlock + Codec,
     T: Strategy,
 {
@@ -607,7 +607,7 @@ where
     S: Provider<Scope = Epoch>,
     S::Scheme: CertificateScheme<PublicKey = P>,
     X: Blocker,
-    D: PeerProvider<PublicKey = P>,
+    D: PeerProvider<Name = P>,
     C: CodingScheme,
     H: Hasher,
     B: CertifiableBlock + Codec,
@@ -690,8 +690,8 @@ where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
     S::Scheme: CertificateScheme<PublicKey = P>,
-    X: Blocker<PublicKey = P>,
-    D: PeerProvider<PublicKey = P>,
+    X: Blocker<Name = P>,
+    D: PeerProvider<Name = P>,
     C: CodingScheme,
     H: Hasher,
     B: CertifiableBlock + BoundedBlock + Codec,
@@ -733,16 +733,13 @@ where
     /// block bound of [`Config::block_codec_config`].
     pub fn start(
         mut self,
-        network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        network: (impl Sender<Name = P>, impl Receiver<Name = P>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
     }
 
     /// Run the shard engine's event loop.
-    async fn run(
-        mut self,
-        (sender, receiver): (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
-    ) {
+    async fn run(mut self, (sender, receiver): (impl Sender<Name = P>, impl Receiver<Name = P>)) {
         let mut sender = WrappedSender::<_, Shard<B, C, H>>::new(sender);
         let (receiver_service, mut receiver) =
             WrappedBackgroundReceiver::<_, P, X, _, Shard<B, C, H>, T>::new(
@@ -852,7 +849,7 @@ where
     }
 
     /// Handles a decoded shard received from the network.
-    fn handle_network_shard<Sr: Sender<PublicKey = P>>(
+    fn handle_network_shard<Sr: Sender<Name = P>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         peer: P,
@@ -1033,7 +1030,7 @@ where
     /// A commitment that already has a record only records the observation. A reconstructing
     /// record ingested its buffered shards when it was created and handles later ones on
     /// arrival, and a cached block needs no buffered shard.
-    fn handle_gather<Sr: Sender<PublicKey = P>>(
+    fn handle_gather<Sr: Sender<Name = P>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         commitment: Commitment<B, C, H>,
@@ -1213,7 +1210,7 @@ where
     ///
     /// - Participants receive the shard matching their participant index.
     /// - Non-participants in aggregate membership receive the leader's shard.
-    fn disperse_shards<Sr: Sender<PublicKey = P>>(
+    fn disperse_shards<Sr: Sender<Name = P>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         round: Round,
@@ -1307,7 +1304,7 @@ where
     }
 
     /// Gossips a validated [`Shard`] using [`commonware_p2p::Recipients::All`].
-    fn broadcast_shard<Sr: Sender<PublicKey = P>>(
+    fn broadcast_shard<Sr: Sender<Name = P>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         shard: Shard<B, C, H>,
@@ -1323,7 +1320,7 @@ where
 
     /// Broadcasts any pending validated shard and starts reconstruction when enough shards
     /// are available.
-    fn try_advance<Sr: Sender<PublicKey = P>>(
+    fn try_advance<Sr: Sender<Name = P>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         commitment: Commitment<B, C, H>,
@@ -1594,7 +1591,7 @@ where
         sender: P,
         commitment: Commitment<B, C, H>,
         shard: IndexedShard<C>,
-        blocker: &mut impl Blocker<PublicKey = P>,
+        blocker: &mut impl Blocker<Name = P>,
         strategy: &impl Strategy,
     ) -> bool {
         let Ok(checked) = C::check(
@@ -1671,7 +1668,7 @@ where
     ) -> bool
     where
         Sch: CertificateScheme<PublicKey = P>,
-        X: Blocker<PublicKey = P>,
+        X: Blocker<Name = P>,
     {
         let Some(sender_index) = scheme.participants().index(&sender) else {
             commonware_p2p::block!(blocker, sender, "shard sent by non-participant");

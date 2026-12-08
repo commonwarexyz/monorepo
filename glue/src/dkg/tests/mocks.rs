@@ -119,13 +119,13 @@ pub(crate) struct TrackFailed;
 pub(crate) struct FailingManager<M>(pub(crate) M);
 
 impl<M: Provider> Provider for FailingManager<M> {
-    type PublicKey = M::PublicKey;
+    type Name = M::Name;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
         self.0.peer_set(id).await
     }
 
-    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::Name> {
         self.0.subscribe().await
     }
 }
@@ -137,7 +137,7 @@ impl<M: Provider> DkgManager for FailingManager<M> {
     fn track(
         &mut self,
         _epoch: Epoch,
-        _peers: TrackedPeers<Self::PublicKey>,
+        _peers: TrackedPeers<Self::Name>,
         _directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         Err(TrackFailed)
@@ -164,21 +164,21 @@ impl<M> DirectoryManager<M> {
     }
 }
 
-impl<M: Provider<PublicKey = PublicKey>> Provider for DirectoryManager<M> {
-    type PublicKey = PublicKey;
+impl<M: Provider<Name = PublicKey>> Provider for DirectoryManager<M> {
+    type Name = PublicKey;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
         self.inner.peer_set(id).await
     }
 
-    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::Name> {
         self.inner.subscribe().await
     }
 }
 
 impl<M> DkgManager for DirectoryManager<M>
 where
-    M: DkgManager<PublicKey = PublicKey, Directory = Unit>,
+    M: DkgManager<Name = PublicKey, Directory = Unit>,
 {
     type Directory = Addresses<PublicKey>;
     type Error = M::Error;
@@ -186,7 +186,7 @@ where
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::PublicKey>,
+        peers: TrackedPeers<Self::Name>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         self.tracked
@@ -279,9 +279,9 @@ impl<R> FilteredReceiver<R> {
 
 impl<R: Receiver> Receiver for FilteredReceiver<R> {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
-    async fn recv(&mut self) -> Result<P2pMessage<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<P2pMessage<Self::Name>, Self::Error> {
         loop {
             let message = self.inner.recv().await?;
             match &self.filter {

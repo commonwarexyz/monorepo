@@ -7,8 +7,8 @@ use std::num::NonZeroUsize;
 pub struct Config<P, MCfg, D, B, T>
 where
     P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     T: Strategy,
 {
     /// The public key of the participant.

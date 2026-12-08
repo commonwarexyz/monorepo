@@ -36,7 +36,7 @@ use tracing::{debug, info_span};
 pub struct Actor<
     E: Clock + CryptoRng + Metrics + Spawner,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     T: Strategy,
 > {
@@ -61,7 +61,7 @@ pub struct Actor<
 impl<
     E: Clock + CryptoRng + Metrics + Spawner,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     T: Strategy,
 > Actor<E, S, B, D, T>
@@ -91,8 +91,8 @@ impl<
     pub fn start(
         mut self,
         voter: voter::Mailbox<S, D>,
-        sender: impl Sender<PublicKey = S::PublicKey>,
-        receiver: impl Receiver<PublicKey = S::PublicKey>,
+        sender: impl Sender<Name = S::PublicKey>,
+        receiver: impl Receiver<Name = S::PublicKey>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(voter, sender, receiver))
     }
@@ -100,8 +100,8 @@ impl<
     async fn run(
         mut self,
         mut voter: voter::Mailbox<S, D>,
-        sender: impl Sender<PublicKey = S::PublicKey>,
-        receiver: impl Receiver<PublicKey = S::PublicKey>,
+        sender: impl Sender<Name = S::PublicKey>,
+        receiver: impl Receiver<Name = S::PublicKey>,
     ) {
         let participants = self.scheme.participants().clone();
         let me = self
@@ -544,12 +544,12 @@ mod tests {
     }
 
     impl LimitedSender for RateLimitedSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Checked<'a> = InertCheckedSender<PublicKey>;
 
         fn check(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             let Recipients::One(peer) = recipients else {
                 panic!("resolver must check one recipient at a time");

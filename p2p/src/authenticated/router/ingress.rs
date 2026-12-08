@@ -219,9 +219,9 @@ impl<P: PublicKey> Messenger<P> {
 }
 
 impl<P: PublicKey> Connected for Messenger<P> {
-    type PublicKey = P;
+    type Name = P;
 
-    fn subscribe(&self) -> ring::Receiver<Vec<Self::PublicKey>> {
+    fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
         let (sender, receiver) = ring::channel(NZUsize!(1));
         if let Some(mailbox) = self.shared.mailbox.get() {
             if let Some(mailbox) = mailbox {

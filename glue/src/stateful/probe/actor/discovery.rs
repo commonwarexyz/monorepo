@@ -40,7 +40,7 @@ where
     V: Variant,
     T: Strategy,
     P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
@@ -60,7 +60,7 @@ where
     V: Variant,
     T: Strategy,
     P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     /// Runs discovery until a marshal is attached and no subscriber awaits a floor, then runs
     /// [`Service`] in place.
@@ -68,8 +68,8 @@ where
     /// Returns early if the actor stops or the mailbox or network receiver closes.
     pub(super) async fn run(
         mut self,
-        sender: &mut impl Sender<PublicKey = P>,
-        receiver: &mut impl Receiver<PublicKey = P>,
+        sender: &mut impl Sender<Name = P>,
+        receiver: &mut impl Receiver<Name = P>,
     ) {
         let mut deadline = self.context.current() + self.retry_timeout.get();
         let mut marshal = None;
@@ -248,7 +248,7 @@ where
 
     /// Starts a new request round: clears the sample and solicits the minimum epoch's committee
     /// (nothing is sent if that epoch has no known scheme).
-    fn request_latest(&mut self, sender: &mut impl Sender<PublicKey = P>) {
+    fn request_latest(&mut self, sender: &mut impl Sender<Name = P>) {
         self.sample.reset();
         let Some(scheme) = self.provider.scheme(self.sample.minimum_epoch()) else {
             return;

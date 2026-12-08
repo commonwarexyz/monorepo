@@ -71,7 +71,7 @@ where
     fn retry(
         &mut self,
         retry_at: SystemTime,
-        sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        sender: &mut impl Sender<Name = S::PublicKey>,
     ) -> bool {
         self.in_flight = None;
         if self.request_next_block(retry_at, sender) {
@@ -86,7 +86,7 @@ where
     fn request_boundary(
         &mut self,
         retry_at: SystemTime,
-        sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        sender: &mut impl Sender<Name = S::PublicKey>,
     ) {
         let epoch = self.epoch();
         debug!(%epoch, "requesting boundary finalizations");
@@ -101,7 +101,7 @@ where
     fn request_next_block(
         &mut self,
         retry_at: SystemTime,
-        sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        sender: &mut impl Sender<Name = S::PublicKey>,
     ) -> bool {
         let Some(Candidate { peer, finalization }) = self.candidates.pop_front() else {
             return false;
@@ -126,15 +126,12 @@ where
 pub(super) struct Discovery<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
+    M: Manager<Name = S::PublicKey, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
     S: Scheme<V::Commitment>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
@@ -161,15 +158,12 @@ where
 impl<E, M, S, V, T, B> Discovery<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
+    M: Manager<Name = S::PublicKey, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
     S: Scheme<V::Commitment>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
 {
     /// Runs discovery until shutdown or until it can hand off to [`Service`].
     pub(super) async fn run<BSE, BRE>(
@@ -177,8 +171,8 @@ where
         mut boundary_sender: BSE,
         mut boundary_receiver: BRE,
     ) where
-        BSE: Sender<PublicKey = S::PublicKey>,
-        BRE: Receiver<PublicKey = S::PublicKey>,
+        BSE: Sender<Name = S::PublicKey>,
+        BRE: Receiver<Name = S::PublicKey>,
     {
         let mut attached = None;
         let mut sample_retry_at = self.context.current() + self.retry_timeout.get();
@@ -278,7 +272,7 @@ where
     fn subscribe(
         &mut self,
         response: oneshot::Sender<ActorArtifact<S, V>>,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = S::PublicKey>,
     ) -> Result<bool, M::Error> {
         if let Some(artifact) = &self.artifact {
             response.send_lossy(artifact.clone());
@@ -303,7 +297,7 @@ where
 
     /// Clears collected replies and solicits the snapshot dealers' latest
     /// finalizations.
-    fn request_latest(&mut self, boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+    fn request_latest(&mut self, boundary_sender: &mut impl Sender<Name = S::PublicKey>) {
         self.sample.reset();
         boundary_sender.send(
             Recipients::Some(
@@ -324,7 +318,7 @@ where
         &mut self,
         peer: S::PublicKey,
         message: impl Buf,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = S::PublicKey>,
     ) {
         let response = match wire::read_response::<S, V, _>(
             message,
@@ -363,7 +357,7 @@ where
         &mut self,
         peer: S::PublicKey,
         finalization: Finalization<S, V::Commitment>,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = S::PublicKey>,
     ) {
         // Once the floor is selected or the peer has contributed this request
         // round, further replies are ignored without verification.
@@ -402,7 +396,7 @@ where
 
     /// Selects the highest finalization once `f + 1` distinct dealers have
     /// replied and starts a boundary fetch if the epoch is new.
-    fn select(&mut self, boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+    fn select(&mut self, boundary_sender: &mut impl Sender<Name = S::PublicKey>) {
         // Every recorded reply was verified under the all-epoch verifier.
         let Some(floor) = self
             .sample
@@ -459,7 +453,7 @@ where
         &mut self,
         peer: S::PublicKey,
         finalization: Finalization<S, V::Commitment>,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = S::PublicKey>,
     ) {
         let Some(primary) = &mut self.pending else {
             return;
@@ -507,7 +501,7 @@ where
         peer: S::PublicKey,
         epoch: Epoch,
         body: impl Buf,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = S::PublicKey>,
     ) {
         let Some(pending) = self
             .pending

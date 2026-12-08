@@ -52,8 +52,8 @@ where
     E: Clock + Spawner + Metrics,
     P: PublicKey,
     M: Digestible + Codec,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     T: Strategy,
 {
     ////////////////////////////////////////
@@ -122,8 +122,8 @@ where
     E: Clock + Spawner + Metrics,
     P: PublicKey,
     M: Digestible + Codec,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     T: Strategy,
 {
     /// Creates a new engine with the given context and configuration.
@@ -158,13 +158,13 @@ where
     /// Starts the engine with the given network.
     pub fn start(
         mut self,
-        network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        network: (impl Sender<Name = P>, impl Receiver<Name = P>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
     }
 
     /// Inner run loop called by `start`.
-    async fn run(mut self, network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>)) {
+    async fn run(mut self, network: (impl Sender<Name = P>, impl Receiver<Name = P>)) {
         let mut sender = WrappedSender::<_, M>::new(network.0);
         let (ingress, mut receiver) = WrappedBackgroundReceiver::<_, P, B, _, M, T>::new(
             self.context.child("ingress"),
@@ -232,7 +232,7 @@ where
     ////////////////////////////////////////
 
     /// Handles a `broadcast` request from the application.
-    fn handle_broadcast<Sr: Sender<PublicKey = P>>(
+    fn handle_broadcast<Sr: Sender<Name = P>>(
         &mut self,
         sender: &mut WrappedSender<Sr, M>,
         recipients: Recipients<P>,

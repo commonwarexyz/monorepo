@@ -2942,8 +2942,8 @@ mod tests {
     /// Sends one message from `sender` to `to` and reports whether `receiver` gets it.
     async fn delivered(
         context: &deterministic::Context,
-        sender: &mut impl Sender<PublicKey = PublicKey>,
-        receiver: &mut impl Receiver<PublicKey = PublicKey>,
+        sender: &mut impl Sender<Name = PublicKey>,
+        receiver: &mut impl Receiver<Name = PublicKey>,
         to: &PublicKey,
     ) -> bool {
         sender.send(Recipients::One(to.clone()), IoBuf::from(b"ping"), false);
@@ -2954,9 +2954,7 @@ mod tests {
     }
 
     /// Returns the peers `sender` would reach with [`Recipients::All`].
-    fn all_recipients(
-        sender: &mut impl crate::LimitedSender<PublicKey = PublicKey>,
-    ) -> Vec<PublicKey> {
+    fn all_recipients(sender: &mut impl crate::LimitedSender<Name = PublicKey>) -> Vec<PublicKey> {
         sender.check(Recipients::All).unwrap().recipients()
     }
 

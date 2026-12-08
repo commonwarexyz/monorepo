@@ -146,7 +146,7 @@ pub struct Actor<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
     R: Relay,
@@ -183,7 +183,7 @@ impl<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
     R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
@@ -1045,8 +1045,8 @@ impl<
         mut self,
         batcher: batcher::Mailbox<S, D>,
         resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<PublicKey = S::PublicKey>,
-        certificate_sender: impl Sender<PublicKey = S::PublicKey>,
+        vote_sender: impl Sender<Name = S::PublicKey>,
+        certificate_sender: impl Sender<Name = S::PublicKey>,
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -1059,8 +1059,8 @@ impl<
         mut self,
         mut batcher: batcher::Mailbox<S, D>,
         mut resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<PublicKey = S::PublicKey>,
-        certificate_sender: impl Sender<PublicKey = S::PublicKey>,
+        vote_sender: impl Sender<Name = S::PublicKey>,
+        certificate_sender: impl Sender<Name = S::PublicKey>,
     ) {
         // Wrap channels
         let mut vote_sender = WrappedSender::new(vote_sender);

@@ -41,7 +41,7 @@ impl<U: Upgrader> Config<U> {
     pub(crate) fn dial<C, I, O>(
         &self,
         context: C,
-        peer: U::PublicKey,
+        peer: U::Name,
         stream: I,
         sink: O,
     ) -> impl Future<Output = Result<(U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
@@ -71,12 +71,12 @@ impl<U: Upgrader> Config<U> {
         bouncer: B,
         stream: I,
         sink: O,
-    ) -> impl Future<Output = Result<(U::PublicKey, U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
+    ) -> impl Future<Output = Result<(U::Name, U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
-        B: FnOnce(U::PublicKey) -> F + Send,
+        B: FnOnce(U::Name) -> F + Send,
         F: Future<Output = bool> + Send,
     {
         self.upgrader.clone().listen(
@@ -141,7 +141,7 @@ mod tests {
                 let (listener_sink, dialer_stream) = mocks::Channel::init();
                 let config = Config::new(upgrader(0), NAMESPACE, LIMIT);
                 let listener = upgrader(1);
-                let listener_key = listener.public_key();
+                let listener_key = listener.name();
 
                 // Listen with the bare upgrader while dialing through the config.
                 let listen = context.child("listener").spawn(move |context| {

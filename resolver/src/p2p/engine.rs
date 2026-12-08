@@ -37,8 +37,8 @@ pub struct Engine<E, P, D, B, Key, Con, Pro>
 where
     E: Clock + Spawner + Rng + Metrics,
     P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     Key: Span,
     Con: Consumer<Key = Key, Value = Bytes>,
     Pro: Producer<Key = Key>,
@@ -87,8 +87,8 @@ impl<E, P, D, B, Key, Con, Pro> Engine<E, P, D, B, Key, Con, Pro>
 where
     E: Clock + Spawner + Rng + Metrics,
     P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     Key: Span,
     Con: Consumer<Key = Key, Value = Bytes>,
     Pro: Producer<Key = Key>,
@@ -137,7 +137,7 @@ where
     /// The actor will handle:
     /// - Fetching data from other peers and notifying the `Consumer`
     /// - Serving data to other peers by requesting it from the `Producer`
-    pub fn start<NetS: Sender<PublicKey = P>, NetR: Receiver<PublicKey = P>>(
+    pub fn start<NetS: Sender<Name = P>, NetR: Receiver<Name = P>>(
         mut self,
         network: (NetS, NetR),
     ) -> Handle<()> {
@@ -145,7 +145,7 @@ where
     }
 
     /// Inner run loop called by `start`.
-    async fn run<NetS: Sender<PublicKey = P>, NetR: Receiver<PublicKey = P>>(
+    async fn run<NetS: Sender<Name = P>, NetR: Receiver<Name = P>>(
         mut self,
         network: (NetS, NetR),
     ) {
@@ -368,7 +368,7 @@ where
     }
 
     /// Handles the case where the application responds to a request from an external peer.
-    fn handle_serve<NetS: Sender<PublicKey = P>>(
+    fn handle_serve<NetS: Sender<Name = P>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
         peer: P,

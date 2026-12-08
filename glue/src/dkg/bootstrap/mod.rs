@@ -396,8 +396,8 @@ impl<E, V, M, X, SS, T, D> Engine<E, V, M, X, SS, T, D>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    M: Manager<PublicKey = ed25519::PublicKey, Directory = D>,
-    X: Blocker<PublicKey = ed25519::PublicKey>,
+    M: Manager<Name = ed25519::PublicKey, Directory = D>,
+    X: Blocker<Name = ed25519::PublicKey>,
     SS: SecretStore,
     T: Strategy,
     D: Directory<ed25519::PublicKey>,
@@ -411,28 +411,28 @@ where
     pub fn start(
         mut self,
         votes: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         certificates: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         resolver: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         backfill: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         broadcast: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         dkg: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
     ) -> (Handle<()>, oneshot::Receiver<Completion<V, D>>) {
         let (completion_tx, completion_rx) = oneshot::channel();
@@ -455,28 +455,28 @@ where
     async fn run(
         self,
         votes: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         certificates: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         resolver_network: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         backfill: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         broadcast: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         dkg: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         completion: oneshot::Sender<Completion<V, D>>,
     ) {

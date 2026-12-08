@@ -88,7 +88,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::PublicKey: PublicKey,
+    U::Name: PublicKey,
 {
     pub fn new(context: E, cfg: Config<U>, updates: Updates) -> Self {
         // Create metrics
@@ -135,12 +135,12 @@ where
         stream: Arc<StreamConfig<U>>,
         sink: SinkOf<E>,
         raw_stream: StreamOf<E>,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::Name>,
         mut supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
             >,
         >,
     ) {
@@ -177,12 +177,12 @@ where
     #[allow(clippy::type_complexity)]
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::Name>,
         supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
             >,
         >,
     ) -> Handle<()> {
@@ -192,12 +192,12 @@ where
     #[allow(clippy::type_complexity)]
     async fn run(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::Name>,
         supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
             >,
         >,
     ) {

@@ -23,7 +23,7 @@ where
     D: Provider<Scope = Epoch>,
     T: Strategy,
     P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     /// The runtime context.
     pub context: E,
@@ -55,7 +55,7 @@ where
     V: Variant,
     T: Strategy,
     P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     context: ContextCell<E>,
     mailbox: ActorReceiver<Message<S, V>>,
@@ -74,7 +74,7 @@ where
     V: Variant,
     T: Strategy,
     P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     /// Creates a probe actor and its mailbox.
     pub fn new(config: Config<E, D, T, P, B>) -> (Self, Mailbox<S, V>) {
@@ -96,16 +96,13 @@ where
     }
 
     /// Starts the actor on the probe channel `net`.
-    pub fn start(
-        mut self,
-        net: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
-    ) -> Handle<()> {
+    pub fn start(mut self, net: (impl Sender<Name = P>, impl Receiver<Name = P>)) -> Handle<()> {
         spawn_cell!(self.context, self.run(net))
     }
 
     async fn run(
         self,
-        (mut sender, mut receiver): (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        (mut sender, mut receiver): (impl Sender<Name = P>, impl Receiver<Name = P>),
     ) {
         Discovery {
             context: self.context,

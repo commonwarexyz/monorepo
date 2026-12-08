@@ -51,7 +51,7 @@ pub struct Actor<E, S, B, D, Re, Rl, T>
 where
     E: Spawner + Metrics + Clock + CryptoRng,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     Re: Reporter<Activity = Activity<S, D>>,
     Rl: Relay,
@@ -99,7 +99,7 @@ impl<E, S, B, D, Re, Rl, T> Actor<E, S, B, D, Re, Rl, T>
 where
     E: Spawner + Metrics + Clock + CryptoRng,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     Re: Reporter<Activity = Activity<S, D>>,
     Rl: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
@@ -384,8 +384,8 @@ where
     pub fn start(
         mut self,
         voter: voter::Mailbox<S, D>,
-        vote_receiver: impl Receiver<PublicKey = S::PublicKey>,
-        certificate_receiver: impl Receiver<PublicKey = S::PublicKey>,
+        vote_receiver: impl Receiver<Name = S::PublicKey>,
+        certificate_receiver: impl Receiver<Name = S::PublicKey>,
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -396,8 +396,8 @@ where
     pub async fn run(
         mut self,
         mut voter: voter::Mailbox<S, D>,
-        vote_receiver: impl Receiver<PublicKey = S::PublicKey>,
-        certificate_receiver: impl Receiver<PublicKey = S::PublicKey>,
+        vote_receiver: impl Receiver<Name = S::PublicKey>,
+        certificate_receiver: impl Receiver<Name = S::PublicKey>,
     ) {
         // Wrap channels
         let mut vote_receiver: WrappedReceiver<_, Vote<S, D>> =
