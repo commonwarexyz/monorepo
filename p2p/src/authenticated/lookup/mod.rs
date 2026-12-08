@@ -86,22 +86,39 @@
 //! registered through [`AddressableManager::track`](crate::AddressableManager::track) carry the
 //! suite that follows from each peer's name ([`Named`]).
 //!
-//! A connection keeps running under an older suite while a tracked set registers that suite for
-//! the peer. Once the last such set is evicted, the connection closes. The next dial to the peer
-//! runs under the latest suite, and the peer may connect again under any suite that a tracked set
-//! still registers:
+//! Two peers connected under an older suite move to the latest once both register it. They
+//! connect again under the latest suite while the old connection carries traffic:
 //!
 //! ```text
 //!   tracked sets      set 5: P -> A      set 6: P -> B
 //!   connected to P    under A
-//!   set 5 evicted     A closed, then dial P under B, or accept P under B
+//!   dial P            under B, or accept P under B
+//!   B connected       each end installs B in its router, then its tracker closes A
+//!   set 5 evicted     nothing left to close
 //! ```
 //!
+//! When a replacement takes over, this end's router has installed it before the tracker asks the
+//! old connection to close. The tracker asks only if the replacement is still its pending
+//! replacement when it learns of the installation. A replacement that the tracker refused or
+//! withdrew before then, or that the listener refused before the handshake completed, leaves the
+//! old connection open. This does not cover:
+//!
+//! - A replacement that ends on its own once installed, as when the far end dropped it right
+//!   after the handshake because both peers dialed at once, or on an error. The old connection is
+//!   still asked to close, and this end can be without a connection to P until the two connect
+//!   again, after `peer_connection_cooldown`.
+//! - The far end, which closes the old connection at its own step and can be first.
+//! - A block, a suite that no tracked set registers any more, or a changed address, which close a
+//!   connection at once, whatever the state of a replacement.
+//!
+//! Through a replacement, an end's router keeps a connection to P as long as the replacement stays
+//! registered until the old connection is released. Messages queued on a connection when it
+//! closes may be dropped.
+//!
 //! A connection under a suite preferred over the suite last reserved does not wait for
-//! `peer_connection_cooldown` once the peer has no connection. While a connection under an older
-//! suite is held, the peer is neither dialed nor offered a newer suite, even when both suites are
-//! registered. While the tracked sets stay the same, a peer accepted under `n` suites is reserved
-//! at most `n` times within one cooldown.
+//! `peer_connection_cooldown`, so a party that keeps reconnecting under an older suite cannot
+//! hold off the latest one. While the tracked sets stay the same, a peer accepted under `n`
+//! suites is reserved at most `n` times within one cooldown.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -130,6 +147,9 @@
 //!   so its name is as strong as the weakest of those suites. Whoever can complete the
 //!   handshake of the old suite from an address the peer is accepted from can connect under the
 //!   name while the peer has no connection.
+//! - A party on the network path can keep two peers on the old suite by dropping the handshakes
+//!   of the new one, which can differ in size. Once the old suite is evicted, the peers stay
+//!   apart while it drops them.
 //! - A peer that is behind dials the old suite, which the peers ahead of it refuse once they
 //!   evict the old sets. They reach it only if it already accepts the suite they dial under.
 //!   They do not reach a peer they never dial, which stays cut off until it tracks the newer
