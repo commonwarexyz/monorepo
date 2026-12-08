@@ -1830,6 +1830,45 @@ mod tests {
         }
     }
 
+    /// Waits until peer `to` has received a message from every other peer. Each other peer sends
+    /// its key to `to` at once and again every 100 ms until its message arrives, because a message
+    /// sent on a connection that closes right after, as when two peers dial each other at once,
+    /// may be dropped.
+    async fn receive_from_all(
+        context: &deterministic::Context,
+        signers: &[ed25519::PrivateKey],
+        senders: &mut [Option<channels::Sender<ed25519::PublicKey, deterministic::Context>>],
+        receiver: &mut channels::Receiver<ed25519::PublicKey>,
+        to: usize,
+    ) {
+        let mut received = HashSet::new();
+        let mut retry = context.current();
+        while received.len() < signers.len() - 1 {
+            if context.current() >= retry {
+                for (i, sender) in senders.iter_mut().enumerate() {
+                    let key = signers[i].public_key();
+                    if i == to || received.contains(&key) {
+                        continue;
+                    }
+                    let _ = sender.as_mut().unwrap().send(
+                        Recipients::One(signers[to].public_key()),
+                        key.as_ref().to_vec(),
+                        true,
+                    );
+                }
+                retry = context.current() + Duration::from_millis(100);
+            }
+            select! {
+                message = receiver.recv() => {
+                    let (sender, message): (ed25519::PublicKey, _) = message.unwrap();
+                    assert_eq!(message, sender.as_ref());
+                    received.insert(sender);
+                },
+                _ = context.sleep_until(retry) => {},
+            }
+        }
+    }
+
     #[test_traced]
     fn test_many_peer_restart_with_new_address() {
         let base_port = 7500;
@@ -1900,14 +1939,9 @@ mod tests {
             }
 
             // Verify each peer can receive from all others
-            for receiver in receivers.iter_mut() {
+            for (to, receiver) in receivers.iter_mut().enumerate() {
                 let receiver = receiver.as_mut().unwrap();
-                let mut received = HashSet::new();
-                while received.len() < n - 1 {
-                    let (sender, message): (ed25519::PublicKey, _) = receiver.recv().await.unwrap();
-                    assert_eq!(message, sender.as_ref());
-                    received.insert(sender);
-                }
+                receive_from_all(&context, &signers, &mut senders, receiver, to).await;
             }
 
             // Restart each non-first peer with a new port, multiple rounds
@@ -1968,34 +2002,10 @@ mod tests {
                         context.sleep(Duration::from_millis(100)).await;
                     }
 
-                    // Verify other peers can send to the restarted peer
-                    for i in 0..n {
-                        if i == restart_peer_idx {
-                            continue;
-                        }
-                        let sender = senders[i].as_mut().unwrap();
-                        loop {
-                            let sent = sender.send(
-                                Recipients::One(addresses[restart_peer_idx].clone()),
-                                signers[i].public_key().as_ref().to_vec(),
-                                true,
-                            );
-                            if sent.len() == 1 {
-                                break;
-                            }
-                            context.sleep(Duration::from_millis(100)).await;
-                        }
-                    }
-
                     // Verify the restarted peer receives messages from all others
-                    let restarted_receiver = receivers[restart_peer_idx].as_mut().unwrap();
-                    let mut received = HashSet::new();
-                    while received.len() < n - 1 {
-                        let (sender, message): (ed25519::PublicKey, _) =
-                            restarted_receiver.recv().await.unwrap();
-                        assert_eq!(message, sender.as_ref());
-                        received.insert(sender);
-                    }
+                    let receiver = receivers[restart_peer_idx].as_mut().unwrap();
+                    receive_from_all(&context, &signers, &mut senders, receiver, restart_peer_idx)
+                        .await;
                 }
             }
 
@@ -2664,7 +2674,10 @@ mod tests {
             let (slow_relay, _slow_receivers) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
             assert!(
-                mailbox.ready(slow_peer.clone(), slow_relay).await.is_some(),
+                mailbox
+                    .ready(slow_peer.clone(), 0, slow_relay)
+                    .await
+                    .is_some(),
                 "Failed to register slow peer"
             );
 
@@ -2673,7 +2686,10 @@ mod tests {
             let (fast_relay, mut fast_receivers) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
             assert!(
-                mailbox.ready(fast_peer.clone(), fast_relay).await.is_some(),
+                mailbox
+                    .ready(fast_peer.clone(), 0, fast_relay)
+                    .await
+                    .is_some(),
                 "Failed to register fast peer"
             );
 
