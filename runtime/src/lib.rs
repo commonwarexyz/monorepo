@@ -787,6 +787,9 @@ stability_scope!(BETA {
         /// Blobs are versioned. If the blob's version is not in `versions`, returns
         /// [Error::BlobVersionMismatch]. `versions` must be non-empty.
         ///
+        /// Creation uses the highest version in `versions`. Reopening a blob keeps the version
+        /// recorded in its header.
+        ///
         /// # Layout
         ///
         /// New blobs are created with the latest layout allowed by the runtime. Reopening an
@@ -851,7 +854,8 @@ stability_scope!(BETA {
         ///
         /// # Errors
         ///
-        /// Returns [`Error::PartitionMissing`] if the partition does not exist.
+        /// Returns [`Error::PartitionMissing`] if the partition does not exist, and
+        /// [`Error::Io`] with the operating system's error if listing the partition fails.
         fn scan(&self, partition: &str)
         -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send;
     }
@@ -908,7 +912,7 @@ stability_scope!(BETA {
     pub struct WriteOptions(u8);
 
     impl WriteOptions {
-        /// Durably persist the submitted bytes before returning.
+        /// Make the submitted bytes durable before the write returns successfully.
         ///
         /// This is not a durability barrier for earlier writes without
         /// [`WriteOptions::SYNC`] or earlier [`Blob::resize`] calls.
@@ -960,9 +964,25 @@ stability_scope!(BETA {
     ///
     /// # Durability
     ///
-    /// After a crash, a write not covered by a completed [`Blob::sync`] may be torn: any
-    /// subset of its bytes may be durable. Bytes outside the written range remain
-    /// unchanged.
+    /// A successful write with [`WriteOptions::SYNC`] makes its submitted bytes durable. A
+    /// successful [`Blob::sync`], or a successful result from a [`Blob::start_sync`] handle,
+    /// makes every write and resize that completed before the sync was requested durable.
+    /// Concurrent or later mutations can still overwrite or truncate those bytes.
+    ///
+    /// After a crash, a write without either guarantee may be torn: any subset of its bytes
+    /// may be durable. Bytes outside the written range remain unchanged, except that a gap the
+    /// write created past the end of the blob may read as zeros.
+    ///
+    /// # Failures
+    ///
+    /// A read or write that the operating system fails returns [`Error::Io`] with its error. A
+    /// write with [`WriteOptions::SYNC`] whose sync fails may return [`Error::BlobSyncFailed`]
+    /// instead.
+    ///
+    /// A write or resize that fails with an error other than [`Error::OffsetOverflow`] may have
+    /// changed the blob. A failed [`Blob::sync`], [`Blob::start_sync`] or write with
+    /// [`WriteOptions::SYNC`] may also make later durable writes, syncs and opens of the blob
+    /// fail.
     ///
     /// # Concurrency
     ///
@@ -1098,7 +1118,7 @@ stability_scope!(BETA {
         ///
         /// Awaiting this future waits until the runtime accepts responsibility for
         /// the sync. It continues even if the returned [`Handle`] is dropped.
-        /// Awaiting that handle waits for the same durability guarantee as [`Blob::sync`].
+        /// A successful result from that handle gives the same guarantee as [`Blob::sync`].
         fn start_sync(&self) -> impl Future<Output = Handle<()>> + Send;
     }
 

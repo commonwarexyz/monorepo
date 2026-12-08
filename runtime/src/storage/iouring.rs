@@ -292,13 +292,13 @@ impl crate::Storage for Storage {
         // Distinguish missing partitions from other filesystem failures.
         let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
             ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-            _ => Error::ReadFailed,
+            _ => error.into(),
         })?;
 
         let mut blobs = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|_| Error::ReadFailed)?;
-            let file_type = entry.file_type().map_err(|_| Error::ReadFailed)?;
+            let entry = entry?;
+            let file_type = entry.file_type()?;
 
             if !file_type.is_file() {
                 return Err(Error::PartitionCorrupt(partition.into()));
@@ -1162,8 +1162,28 @@ mod tests {
         iouring::Runner::default().start(|_| async move {
             assert!(matches!(
                 blob.write_at(0, buf, WriteOptions::default()).await,
-                Err(Error::WriteFailed)
+                Err(Error::Io(error)) if error.raw_os_error() == Some(libc::ENOSPC)
             ));
+        });
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn test_kernel_errors_keep_their_code() {
+        let directory = create_test_directory();
+        let hold = Hold::acquire(&directory).unwrap();
+        let pending = Arc::new(Pending::default());
+        let open = |file, name: &[u8]| {
+            Blob::new(
+                file,
+                hold.clone(),
+                0,
+                pending.admit("partition", name, false).unwrap().0,
+            )
+        };
+        let path = directory.join("file");
+        iouring::Runner::default().start(|_| async {
+            shared::check_kernel_errors(&path, open, |blob| blob.shared.tracker.failure()).await;
         });
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -2502,7 +2522,7 @@ mod tests {
 
             assert!(matches!(
                 storage.scan("partition").await,
-                Err(Error::ReadFailed)
+                Err(Error::Io(error)) if error.kind() == ErrorKind::NotADirectory
             ));
             assert!(matches!(
                 storage.scan("missing").await,
