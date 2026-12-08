@@ -546,6 +546,7 @@ where
                 application,
                 state.genesis_digest,
                 commonware_consensus::types::Height::zero(),
+                &[],
                 &|_| false,
                 &self.stack_label,
             );
@@ -554,6 +555,7 @@ where
             &state.honest,
             state.genesis_digest,
             commonware_consensus::types::Height::zero(),
+            &[],
             &|context| {
                 HonestApp::<P>::rejects(self.selection.application, self.app_config, context)
             },

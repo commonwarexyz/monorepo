@@ -578,6 +578,7 @@ where
             &honest_apps,
             genesis_commitment,
             floor_height,
+            &[],
             &|_| false,
             Some(&stack_label),
         );

@@ -909,6 +909,7 @@ where
                 application,
                 state.genesis,
                 Height::zero(),
+                &[],
                 &|_| false,
                 &self.stack_label,
             );
@@ -930,6 +931,7 @@ where
                 application,
                 state.genesis,
                 floor,
+                &[],
                 &rejects,
                 &self.stack_label,
             );

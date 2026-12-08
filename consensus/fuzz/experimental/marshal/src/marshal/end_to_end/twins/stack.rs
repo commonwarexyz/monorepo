@@ -377,6 +377,9 @@ pub struct Validator<P: Simplex> {
     /// block-dissemination leader publishes one.
     pub(crate) pressure: Pressure<P>,
     resolver: Option<MarshalResolver<P>>,
+    /// The height the marshal dispatches first, as it recovered its storage: one
+    /// above its processed height, or 0 when it has processed nothing.
+    pub(crate) dispatch_from: Height,
 }
 
 impl<P: Simplex> Validator<P> {
@@ -506,6 +509,8 @@ pub async fn setup_validator<P: Simplex>(
         max_pending_acks,
         wedge,
         None,
+        None,
+        Duration::ZERO,
     )
     .await
 }
@@ -513,7 +518,10 @@ pub async fn setup_validator<P: Simplex>(
 /// [setup_validator] with the backfill and broadcast receivers behind honest replica
 /// `tap`'s marshal gate (below the wedge) and the backfill resolver's blocker recorded
 /// by it. Without a tap the wrappers only forward. A caller-built `resolver` is used
-/// as given.
+/// as given. A restart passes the node's `application`, so that its sink keeps every
+/// delivery; without one the node gets a new sink. With a zero `ack_delay` the sink
+/// acknowledges each delivery at once; otherwise it is a slow application that
+/// acknowledges one pending delivery per `ack_delay`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn setup_validator_tapped<P: Simplex>(
     context: deterministic::Context,
@@ -525,14 +533,28 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     max_pending_acks: NonZeroUsize,
     wedge: Option<WedgeNode<SchemeOf<P>, Sha256Digest>>,
     tap: Option<&Arc<ReplicaTap<P>>>,
+    application: Option<Application<B<P>>>,
+    ack_delay: Duration,
 ) -> Validator<P> {
-    let application = Application::<B<P>>::manual_ack();
+    let application = application.unwrap_or_else(Application::<B<P>>::manual_ack);
     let acknowledger = application.clone();
-    context.child("acknowledger").spawn(move |_| async move {
-        loop {
-            acknowledger.acknowledged().await;
-        }
-    });
+    context
+        .child("acknowledger")
+        .spawn(move |context| async move {
+            if ack_delay.is_zero() {
+                loop {
+                    acknowledger.acknowledged().await;
+                }
+            }
+            loop {
+                if acknowledger.pending_ack_heights().is_empty() {
+                    context.sleep(POLL).await;
+                    continue;
+                }
+                context.sleep(ack_delay).await;
+                acknowledger.acknowledge_next();
+            }
+        });
     let config = Config {
         provider,
         epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -678,7 +700,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     .await
     .expect("failed to initialize finalized blocks archive");
 
-    let (actor, mailbox, _) = Actor::init(
+    let (actor, mailbox, floor) = Actor::init(
         context.child("actor"),
         finalizations_by_height,
         finalized_blocks,
@@ -692,6 +714,9 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         buffer,
         pressure,
         resolver: Some(resolver),
+        dispatch_from: floor
+            .processed()
+            .map_or(Height::zero(), |processed| processed.height().next()),
     }
 }
 

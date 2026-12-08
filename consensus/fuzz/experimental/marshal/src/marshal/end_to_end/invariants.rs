@@ -508,16 +508,28 @@ pub(super) fn check_certificate_backfill_retry<P: commonware_cryptography::Publi
     );
 }
 
+/// Where a node's delivery log continues after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Restart {
+    /// The index in the log of the first delivery of the new incarnation.
+    pub(crate) at: usize,
+    /// The height the recovered marshal dispatches first: one above its
+    /// processed height, or 0 when it had processed nothing.
+    pub(crate) from: Height,
+}
+
 /// Run block-ordering and agreement invariants.
 ///
 /// `floor` is the height every honest node started from (0 for genesis-started
-/// clusters); it anchors [`check_in_order`]'s first-delivery check. `rejects`
+/// clusters); it anchors [`check_in_order`]'s first-delivery check. `restarts`
+/// lists the restarts of each node that restarted (see [`Restart`]). `rejects`
 /// is the honest applications' rejection predicate (see
 /// [`check_no_rejected_delivery`]).
 pub(crate) fn check_all_blocks<B, D, K>(
     honest_apps: &[(usize, Application<B>)],
     genesis: Sha256Digest,
     floor: Height,
+    restarts: &[(usize, Vec<Restart>)],
     rejects: &dyn Fn(&SimplexContext<D, K>) -> bool,
     stack: Option<&str>,
 ) where
@@ -527,7 +539,11 @@ pub(crate) fn check_all_blocks<B, D, K>(
 {
     let stack = stack.unwrap_or("unspecified");
     for (idx, app) in honest_apps {
-        check_local_blocks(*idx, app, genesis, floor, rejects, stack);
+        let own = restarts
+            .iter()
+            .find(|(node, _)| node == idx)
+            .map_or(&[][..], |(_, restarts)| restarts.as_slice());
+        check_local_blocks(*idx, app, genesis, floor, own, rejects, stack);
     }
     agreement(honest_apps, stack);
 }
@@ -535,12 +551,14 @@ pub(crate) fn check_all_blocks<B, D, K>(
 /// Run block-ordering, parent-linkage and rejected-delivery invariants for one
 /// node.
 ///
-/// `floor` is the height the node started from (0 for a genesis-started node).
+/// `floor` is the height the node started from (0 for a genesis-started node);
+/// `restarts` are the node's restarts, in order.
 pub(crate) fn check_local_blocks<B, D, K>(
     idx: usize,
     app: &Application<B>,
     genesis: Sha256Digest,
     floor: Height,
+    restarts: &[Restart],
     rejects: &dyn Fn(&SimplexContext<D, K>) -> bool,
     stack: &str,
 ) where
@@ -548,7 +566,7 @@ pub(crate) fn check_local_blocks<B, D, K>(
     D: ConsensusParentDigest,
     K: PublicKey,
 {
-    check_in_order(idx, &app.delivered(), floor, stack);
+    check_in_order(idx, &app.delivered(), floor, restarts, stack);
     check_parent_linkage(idx, &app.blocks(), genesis, floor, stack);
     check_no_rejected_delivery(idx, &app.blocks(), rejects, stack);
 }
@@ -705,10 +723,17 @@ pub(super) fn check_pending_acks<B: Block>(
 /// `(height, digest)`. Because delivery is at-least-once, any number of exact
 /// duplicates is allowed; an out-of-order delivery, gap, or same-height fork
 /// fails the check.
+///
+/// A [`Restart`] starts a new incarnation at its index. Its first delivery must
+/// be at the recovered height exactly, and that height must not be above the
+/// last delivery before it plus one (a restart may replay, never skip). A height
+/// delivered again after a restart must carry the digest delivered first. Inside
+/// an incarnation the rules above hold.
 fn check_in_order<D: Debug + PartialEq>(
     idx: usize,
     delivered: &[(Height, D)],
     floor: Height,
+    restarts: &[Restart],
     stack: &str,
 ) {
     // A genesis-started node (floor 0) accepts a first delivery at height 0 or
@@ -716,24 +741,48 @@ fn check_in_order<D: Debug + PartialEq>(
     // keeps the genesis floor's anchor at 1, so genesis nodes behave exactly as
     // before.
     let anchor = floor.get().max(1);
-    let first = delivered.first().map_or(0, |(height, _)| height.get());
-    assert!(
-        first == 0 || first == anchor,
-        "node{idx} first delivery at height {first} is neither genesis (0) nor the floor \
-         anchor {anchor}; sequence={delivered:?}; stack={stack}",
-    );
-    for window in delivered.windows(2) {
-        let (height_0, digest_0) = &window[0];
-        let (height_1, digest_1) = &window[1];
-        if height_1 == height_0 && digest_1 == digest_0 {
-            continue;
+    let mut first_digests: BTreeMap<Height, &D> = BTreeMap::new();
+    for (index, (height, digest)) in delivered.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|previous| &delivered[previous]);
+        if let Some(restart) = restarts.iter().rfind(|restart| restart.at == index) {
+            let from = restart.from.get();
+            assert_eq!(
+                height.get(),
+                from,
+                "node{idx} first delivery after the restart at index {index} is not at the \
+                 recovered height; sequence={delivered:?}; stack={stack}",
+            );
+            let ceiling = previous.map_or(anchor, |(height, _)| height.get() + 1);
+            assert!(
+                from <= ceiling,
+                "node{idx} recovered height {from} skips past the last delivery before the \
+                 restart at index {index}; sequence={delivered:?}; stack={stack}",
+            );
+        } else if let Some((height_0, digest_0)) = previous {
+            if !(height == height_0 && digest == digest_0) {
+                assert!(
+                    height_0.get().checked_add(1) == Some(height.get()),
+                    "node{idx} violated in-order delivery (out-of-order, gap, or same-height \
+                     fork): previous_height={} next_height={}; sequence={delivered:?}; \
+                     stack={stack}",
+                    height_0.get(),
+                    height.get(),
+                );
+            }
+        } else {
+            let first = height.get();
+            assert!(
+                first == 0 || first == anchor,
+                "node{idx} first delivery at height {first} is neither genesis (0) nor the \
+                 floor anchor {anchor}; sequence={delivered:?}; stack={stack}",
+            );
         }
+        let recorded = *first_digests.entry(*height).or_insert(digest);
         assert!(
-            height_0.get().checked_add(1) == Some(height_1.get()),
-            "node{idx} violated in-order delivery (out-of-order, gap, or same-height fork): \
-             previous_height={} next_height={}; sequence={delivered:?}; stack={stack}",
-            height_0.get(),
-            height_1.get(),
+            recorded == digest,
+            "node{idx} delivered height {} again with another digest; \
+             sequence={delivered:?}; stack={stack}",
+            height.get(),
         );
     }
 }
@@ -951,6 +1000,7 @@ mod tests {
                 (Height::new(2), digest(0xB)),
             ],
             Height::zero(),
+            &[],
             "test",
         );
     }
@@ -965,6 +1015,7 @@ mod tests {
                 (Height::new(1), digest(0xA)),
             ],
             Height::zero(),
+            &[],
             "test",
         );
     }
@@ -976,6 +1027,7 @@ mod tests {
             0,
             &[(Height::new(1), digest(0xA)), (Height::new(1), digest(0xB))],
             Height::zero(),
+            &[],
             "test",
         );
     }
@@ -987,6 +1039,7 @@ mod tests {
             0,
             &[(Height::new(1), digest(0xA)), (Height::new(3), digest(0xB))],
             Height::zero(),
+            &[],
             "test",
         );
     }
@@ -1003,6 +1056,7 @@ mod tests {
                 (Height::new(7), digest(0xC)),
             ],
             Height::new(5),
+            &[],
             "test",
         );
     }
@@ -1015,6 +1069,7 @@ mod tests {
             0,
             &[(Height::new(5), digest(0xA)), (Height::new(7), digest(0xB))],
             Height::new(5),
+            &[],
             "test",
         );
     }
@@ -1027,6 +1082,7 @@ mod tests {
             0,
             &[(Height::new(3), digest(0xA)), (Height::new(4), digest(0xB))],
             Height::new(5),
+            &[],
             "test",
         );
     }
@@ -1039,14 +1095,106 @@ mod tests {
             0,
             &[(Height::zero(), digest(0xA)), (Height::new(1), digest(0xB))],
             Height::zero(),
+            &[],
             "test",
         );
         check_in_order(
             0,
             &[(Height::new(1), digest(0xA)), (Height::new(2), digest(0xB))],
             Height::zero(),
+            &[],
             "test",
         );
+    }
+
+    /// Heights 1 to `to` with digests `0x10 + height`, the log of one node.
+    fn chain(to: u64) -> Vec<(Height, Sha256Digest)> {
+        (1..=to)
+            .map(|height| (Height::new(height), digest(0x10 + height as u8)))
+            .collect()
+    }
+
+    /// `chain(to)` then, from a restart at its end, the same chain from `from`.
+    fn replayed(to: u64, from: u64, until: u64) -> (Vec<(Height, Sha256Digest)>, Restart) {
+        let mut delivered = chain(to);
+        let restart = Restart {
+            at: delivered.len(),
+            from: Height::new(from),
+        };
+        delivered.extend(chain(until).into_iter().skip(from as usize - 1));
+        (delivered, restart)
+    }
+
+    #[test]
+    fn replay_from_the_recovered_height_after_a_restart_is_allowed() {
+        // The old incarnation delivered 1 to 3; the new one recovered at 3 (the
+        // last delivery was not processed) or at 4, and goes on.
+        for from in [1, 3, 4] {
+            let (delivered, restart) = replayed(3, from, 6);
+            check_in_order(0, &delivered, Height::zero(), &[restart], "test");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "in-order delivery")]
+    fn rewind_inside_one_incarnation_is_rejected() {
+        let (delivered, _) = replayed(3, 2, 5);
+        check_in_order(0, &delivered, Height::zero(), &[], "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "not at the recovered height")]
+    fn replay_below_the_recovered_height_is_rejected() {
+        // The node recovered at 8 but its new incarnation starts again at 1.
+        let (mut delivered, mut restart) = replayed(8, 1, 9);
+        restart.from = Height::new(8);
+        delivered.truncate(restart.at + 2);
+        check_in_order(0, &delivered, Height::zero(), &[restart], "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "skips past the last delivery")]
+    fn recovered_height_above_the_last_delivery_is_rejected() {
+        // The node delivered 1 to 3 but recovered at 5: height 4 is never delivered.
+        let (delivered, restart) = replayed(3, 5, 6);
+        check_in_order(0, &delivered, Height::zero(), &[restart], "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "again with another digest")]
+    fn replay_with_another_digest_is_rejected() {
+        let (mut delivered, restart) = replayed(3, 2, 5);
+        delivered[restart.at + 1].1 = digest(0xEE);
+        check_in_order(0, &delivered, Height::zero(), &[restart], "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "in-order delivery")]
+    fn gap_after_a_restart_is_rejected() {
+        let (mut delivered, restart) = replayed(3, 3, 6);
+        delivered.remove(restart.at + 1);
+        check_in_order(0, &delivered, Height::zero(), &[restart], "test");
+    }
+
+    #[test]
+    #[should_panic(expected = "skips past the last delivery")]
+    fn restart_before_any_delivery_above_the_anchor_is_rejected() {
+        let restart = Restart {
+            at: 0,
+            from: Height::new(3),
+        };
+        let delivered = [(Height::new(3), digest(0xA))];
+        check_in_order(0, &delivered, Height::zero(), &[restart], "test");
+    }
+
+    #[test]
+    fn restart_before_any_delivery_starts_at_genesis_or_the_anchor() {
+        let restart = Restart {
+            at: 0,
+            from: Height::zero(),
+        };
+        let delivered = [(Height::zero(), digest(0xA)), (Height::new(1), digest(0xB))];
+        check_in_order(0, &delivered, Height::zero(), &[restart], "test");
     }
 
     #[test]

@@ -660,6 +660,7 @@ pub fn run_scenario<P: Simplex>(
             &correct,
             genesis_commitment,
             commonware_consensus::types::Height::zero(),
+            &[],
             &|_| false,
             Some("marshal-scenario"),
         );

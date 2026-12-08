@@ -28,6 +28,22 @@
 //!
 //! Safety invariants then assert in-order delivery and cross-node agreement.
 //!
+//! A `_crash` target arms one crash (see [`Crashed`](super::Crashed)) with
+//! Blackout's shape: the run is connected for a lead-in, then holds a cut (the
+//! input's own, or one the plan draws) that leaves the crashed honest node on a
+//! side without a quorum. That node runs every task under one node task, and its
+//! application may be slow to acknowledge, so that it crashes with deliveries
+//! its marshal has not processed. At the planned time the runner aborts that
+//! task and awaits it, waits until the node's storage is free, and after the
+//! planned downtime starts the node again on the same storage, the same
+//! application sink and fresh network registrations, behind the cut, before
+//! GST. Phase 1 then lasts until GST without the early exit, so every crash run
+//! heals and, under the pinned extensions, requires every honest node, the
+//! restarted one included, to progress. The delivery check gets a restart
+//! marker for the node: its new incarnation may replay from the height its
+//! marshal recovered, never above its last delivery, and with the digests it
+//! delivered before.
+//!
 //! Generic over the consensus scheme `P`, so the same driver serves every
 //! certificate scheme (the fuzz targets use the cheap `SimplexCertificateMock`
 //! rather than real threshold signatures).
@@ -60,8 +76,11 @@ use super::{
         coding_marshaled, sample_shards_mailbox_size, setup_validator_coding_recorded,
         start_engine_coding_with_networks,
     },
+    crash,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
-    invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
+    invariants::{
+        self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, Restart,
+    },
     poison_tape,
     ring::{NoWorkload, StandardWorkload},
     trusted::{self, CodingActor, CodingReads, StandardActor, StandardReads},
@@ -95,10 +114,12 @@ use commonware_consensus::{
     types::{Epoch, Height, Participant, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, PINNED_OPTIMISTIC_VIEWS, clog,
+    BYZANTINE_IDX, FAULT_PHASE, NetworkChannels, PINNED_OPTIMISTIC_VIEWS, clog,
     continuation::{
-        Channel, Hook, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized, tap_reporter,
+        Channel, Hook, ReplicaTap, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized,
+        tap_reporter,
     },
+    journaled_votes,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     simplex::Simplex,
     start_disrupter_with_epoch,
@@ -113,10 +134,15 @@ use commonware_cryptography::{
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Link};
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
 use commonware_runtime::{
-    Clock, IoBufs, Metrics as _, Runner, Spawner as _, Supervisor as _, deterministic,
+    Clock, Handle, IoBufs, Metrics as _, Runner, Spawner as _, Supervisor as _, deterministic,
+    reschedule,
 };
 use commonware_utils::{
-    FuzzRng, NZUsize, SystemTimeExt as _, probability, sequence::U64, sync::Mutex,
+    FuzzRng, NZUsize, SystemTimeExt as _,
+    channel::{fallible::OneshotExt as _, oneshot},
+    probability,
+    sequence::U64,
+    sync::Mutex,
 };
 use rand::RngExt as _;
 use std::{
@@ -272,6 +298,12 @@ async fn wait_for_targets<B: Block>(
 /// Shared pre-GST / GST / post-GST liveness window, used by both the standard
 /// and coding liveness runners. A post-GST window that closes short is a
 /// failure only under `Liveness::Checked`.
+///
+/// Without `gst`, phase 1 lasts [`FAULT_PHASE`] from now and ends early once
+/// every honest node reached `required`. With `gst` (a run with a crash), it
+/// lasts until `gst` and never ends early, so the run always heals and checks
+/// progress after it.
+#[allow(clippy::too_many_arguments)]
 async fn run_liveness_phases<BL, KEY>(
     context: &deterministic::Context,
     oracle: &commonware_p2p::simulated::Oracle<KEY, deterministic::Context>,
@@ -279,6 +311,7 @@ async fn run_liveness_phases<BL, KEY>(
     honest_apps: &[(usize, Application<BL>)],
     required: u64,
     liveness: Liveness,
+    gst: Option<SystemTime>,
     on_stall: Option<StallReport<'_>>,
 ) where
     BL: Block,
@@ -292,8 +325,13 @@ async fn run_liveness_phases<BL, KEY>(
         .iter()
         .map(|(idx, _)| (*idx, required))
         .collect();
-    let phase1_early_complete =
-        wait_for_targets(context, honest_apps, &phase1_targets, FAULT_PHASE).await;
+    let phase1_early_complete = match gst {
+        None => wait_for_targets(context, honest_apps, &phase1_targets, FAULT_PHASE).await,
+        Some(gst) => {
+            context.sleep_until(gst).await;
+            false
+        }
+    };
     if phase1_early_complete {
         clog::release_all().await;
     }
@@ -367,6 +405,19 @@ async fn run_liveness_phases<BL, KEY>(
             panic!("marshal: no post-GST progress within {MARSHAL_LIVENESS_WINDOW:?};{diag}");
         }
     }
+}
+
+/// Spawns the task of one incarnation of a node and returns it with a context
+/// under it. Every task spawned from that context, at any depth, descends from
+/// the returned task, so aborting the task stops the whole incarnation.
+async fn node_task(context: &deterministic::Context) -> (Handle<()>, deterministic::Context) {
+    let (sender, receiver) = oneshot::channel();
+    let task = context.child("node").spawn(move |context| async move {
+        sender.send_lossy(context);
+        std::future::pending::<()>().await;
+    });
+    let parent = receiver.await.expect("the node task sends its context");
+    (task, parent)
 }
 
 /// Crypto: `P` (target uses `SimplexCertificateMock`). Marshal: standard,
@@ -597,13 +648,25 @@ where
 
         let required = input.required_containers;
 
+        // The armed crash, as this run's plan. It runs only on the plain
+        // disrupter: no continuation, no poison and no dissemination leader, whose
+        // targets name the nodes they need.
+        let crash = crash::armed().map(|crash| {
+            assert!(
+                runner.is_none() && poison.is_none() && broadcast_fault.is_none(),
+                "a crash plan runs only on the plain disrupter"
+            );
+            crash.plan(&input.partition)
+        });
+
         // Pre-GST network fault held for the bounded fault phase, applied via
         // the simulated-network topology (not byzzfuzz interceptors).
         // `Connected` means no topology fault. A continuation applies it at its
-        // release.
+        // release; a crash run holds its plan's cut, from the end of its lead-in.
         let pre_gst_partition: Option<SetPartition> = input.partition.set_partition().copied();
         if let Some(partition) = pre_gst_partition.as_ref()
             && runner.is_none()
+            && crash.is_none()
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
         }
@@ -645,7 +708,155 @@ where
         let pressure_slot = empty_slot::<P>();
         let victim_idx = participants.len() - 1;
         debug_assert_ne!(victim_idx, BYZANTINE_IDX);
+        let continuation = runner.is_some();
+        let header_mismatch = || {
+            HeaderMismatchInvariant::<P, FaultyConfig>::new(
+                application_choice,
+                faulty_config,
+                rejects,
+                block_contexts.clone(),
+                marshal,
+                stack_label.clone(),
+            )
+        };
 
+        // Builds honest node `idx` on its engine `channels`, with every task under
+        // `parent`: the end-to-end marshal stack plus the Simplex engine, behind the
+        // runner's `tap` under a continuation. A restart passes the node's sink as
+        // `application` and its `header_mismatch`, so both span its incarnations; a
+        // nonzero `ack_delay` makes its application slow to acknowledge.
+        // Returns the sink and the height the node's marshal dispatches first.
+        let start_honest = async |oracle: &mut commonware_p2p::simulated::Oracle<
+            PublicKeyOf<P>,
+            deterministic::Context,
+        >,
+                                  parent: &deterministic::Context,
+                                  idx: usize,
+                                  channels: NetworkChannels<PublicKeyOf<P>>,
+                                  tap: Option<&Arc<ReplicaTap<P>>>,
+                                  application: Option<Application<B<P>>>,
+                                  header_mismatch: HeaderMismatchInvariant<P, FaultyConfig>,
+                                  ack_delay: Duration| {
+            let validator = &participants[idx];
+            let scheme = schemes[idx].clone();
+            let (vote, certificate, resolver) = channels;
+            let (resolver_sender, resolver_receiver) = resolver;
+            let resolver = (
+                resolver_sender,
+                if idx == POISON_IDX {
+                    CertificatePoisonReceiver::<SchemeOf<P>, Sha256Digest, _>::new(
+                        resolver_receiver,
+                        schemes.clone(),
+                        Epoch::zero(),
+                        UNAVAILABLE_PAYLOAD,
+                        Box::new(byzantine_led::<P>(&scheme, term_length)),
+                        poison.clone(),
+                    )
+                } else {
+                    CertificatePoisonReceiver::<SchemeOf<P>, Sha256Digest, _>::observer(
+                        resolver_receiver,
+                        validator.clone(),
+                        participants[POISON_IDX].clone(),
+                        poison.clone(),
+                    )
+                },
+            );
+            let recorder = ledger.clone().filter(|_| idx == POISON_IDX);
+            let resolver_sender = match recorder.clone() {
+                Some(poison) => Recorded::Ledger(LedgerSender::new(resolver.0, Some(poison))),
+                None => Recorded::Plain(resolver.0),
+            };
+            let resolver = (resolver_sender, gate(tap, resolver.1, Channel::Resolver));
+            let validator_ctx = parent
+                .child("validator")
+                .with_attribute("public_key", validator);
+            let provider = ConstantProvider::new(scheme.clone());
+            let mut node = setup_validator_tapped::<P>(
+                validator_ctx.child("marshal"),
+                oracle,
+                validator.clone(),
+                provider,
+                Start::Genesis(ready(genesis_marshal_block.clone())),
+                None,
+                MAX_PENDING_ACKS,
+                None,
+                tap,
+                application,
+                ack_delay,
+            )
+            .await;
+            if let Some(tap) = tap {
+                tap.set_reads(Arc::new(StandardReads::<P>::new(node.mailbox.clone())));
+            }
+            if broadcast_fault == Some(MarshalBroadcastFault::LateEvict)
+                && !continuation
+                && idx == victim_idx
+            {
+                *pressure_slot.lock() = Some(node.pressure.clone());
+            }
+
+            let application = workload.application(
+                idx,
+                genesis_commitment,
+                &block_contexts,
+                <SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>> as TwinsBlockBuilder<P>>::create(
+                    application_choice,
+                    faulty_config,
+                    None,
+                    block_contexts.clone(),
+                    DeliveryReporter::new(idx, node.application.clone(), None, stack_label.clone()),
+                    input.handoff,
+                ),
+            );
+            let builder = <M as TwinsMarshal<P, _>>::create(
+                marshal,
+                &validator_ctx,
+                application.clone(),
+                node.mailbox.clone(),
+            );
+            node.start(application);
+            let observed = ObservedMarshal {
+                validator: idx,
+                probe_input: probe_input.clone(),
+                context: Arc::new(Mutex::new(validator_ctx.child("automaton_invariants"))),
+                inner: builder.clone(),
+                certification_agreement: certification_agreement.clone(),
+                header_mismatch,
+                verified: workload.verified(),
+                refused_blocks: None,
+            };
+
+            let automaton = tap_automaton(tap, observed, &validator_ctx);
+            let reporter = tap_reporter(tap, builder.clone());
+            let reporter = match recorder {
+                Some(poison) => Recorded::Ledger(LedgerReporter::new(reporter, Some(poison))),
+                None => Recorded::Plain(reporter),
+            };
+            let (vote_sender, vote_receiver) = vote;
+            let (certificate_sender, certificate_receiver) = certificate;
+            drop(start_engine_with::<P, _, _, _, _>(
+                validator_ctx,
+                tap_blocker(tap, oracle.control(validator.clone())),
+                scheme,
+                tap_elector(tap, P::elector(term_length, input.optimistic_views)),
+                automaton,
+                builder.clone(),
+                reporter,
+                Floor::Genesis(genesis_commitment),
+                format!("marshal-liveness-{idx}"),
+                input.forwarding,
+                (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
+                (
+                    certificate_sender,
+                    gate(tap, certificate_receiver, Channel::Certificate),
+                ),
+                resolver,
+            ));
+            (node.application, node.dispatch_from)
+        };
+
+        // The crashed node, once built: its task, its sink and its header check.
+        let mut crashed = None;
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
             let (vote, certificate, resolver) =
@@ -709,128 +920,90 @@ where
                 continue;
             }
 
-            // Honest validator: end-to-end marshal stack plus Simplex engine, behind
-            // the runner's taps under a continuation.
             let tap = runner.as_ref().and_then(|runner| runner.tap(idx));
-            let tap = tap.as_ref();
-            let (resolver_sender, resolver_receiver) = resolver;
-            let resolver = (
-                resolver_sender,
-                if idx == POISON_IDX {
-                    CertificatePoisonReceiver::<SchemeOf<P>, Sha256Digest, _>::new(
-                        resolver_receiver,
-                        schemes.clone(),
-                        Epoch::zero(),
-                        UNAVAILABLE_PAYLOAD,
-                        Box::new(byzantine_led::<P>(&scheme, term_length)),
-                        poison.clone(),
+            let channels = (vote, certificate, resolver);
+            let application = match crash {
+                Some(plan) if plan.victim == idx => {
+                    let (node, parent) = node_task(&context).await;
+                    let header_mismatch = header_mismatch();
+                    let (application, _) = start_honest(
+                        &mut oracle,
+                        &parent,
+                        idx,
+                        channels,
+                        tap.as_ref(),
+                        None,
+                        header_mismatch.clone(),
+                        plan.ack_delay,
                     )
-                } else {
-                    CertificatePoisonReceiver::<SchemeOf<P>, Sha256Digest, _>::observer(
-                        resolver_receiver,
-                        validator.clone(),
-                        participants[POISON_IDX].clone(),
-                        poison.clone(),
+                    .await;
+                    crashed = Some((node, application.clone(), header_mismatch));
+                    application
+                }
+                _ => {
+                    start_honest(
+                        &mut oracle,
+                        &context,
+                        idx,
+                        channels,
+                        tap.as_ref(),
+                        None,
+                        header_mismatch(),
+                        Duration::ZERO,
                     )
-                },
-            );
-            let recorder = ledger.clone().filter(|_| idx == POISON_IDX);
-            let resolver_sender = match recorder.clone() {
-                Some(poison) => Recorded::Ledger(LedgerSender::new(resolver.0, Some(poison))),
-                None => Recorded::Plain(resolver.0),
+                    .await
+                    .0
+                }
             };
-            let resolver = (resolver_sender, gate(tap, resolver.1, Channel::Resolver));
-            let validator_ctx = context
-                .child("validator")
-                .with_attribute("public_key", validator);
-            let provider = ConstantProvider::new(scheme.clone());
-            let mut node = setup_validator_tapped::<P>(
-                validator_ctx.child("marshal"),
-                &mut oracle,
-                validator.clone(),
-                provider,
-                Start::Genesis(ready(genesis_marshal_block.clone())),
-                None,
-                MAX_PENDING_ACKS,
-                None,
-                tap,
+            honest_apps.push((idx, application));
+        }
+
+        // The crash: after the lead-in, cut the network; then stop the node's whole
+        // task tree, let its storage go, and restart it on the same storage and
+        // sink behind the cut, before GST. Its new incarnation's first delivery is
+        // recorded as a restart.
+        let mut restarts = Vec::new();
+        let gst = crash.map(|_| context.current() + FAULT_PHASE);
+        if let (Some(plan), Some((node, application, header_mismatch))) = (crash, crashed) {
+            let idx = plan.victim;
+            context.sleep(plan.start).await;
+            apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
+            context.sleep(plan.isolate).await;
+            node.abort();
+            let _ = node.await;
+            // Every task of the node was aborted at once, so the executor drops them
+            // all in one pass. The read waits, a pass at a time, until the voter
+            // journal is free; one more pass then frees the rest of the node's storage.
+            let _ = journaled_votes::<P>(
+                context.child("crash"),
+                &schemes[idx],
+                &format!("marshal-liveness-{idx}"),
+                0,
             )
             .await;
-            if let Some(tap) = tap {
-                tap.set_reads(Arc::new(StandardReads::<P>::new(node.mailbox.clone())));
-            }
-            if broadcast_fault == Some(MarshalBroadcastFault::LateEvict)
-                && runner.is_none()
-                && idx == victim_idx
-            {
-                *pressure_slot.lock() = Some(node.pressure.clone());
-            }
-            honest_apps.push((idx, node.application.clone()));
-
-            let application = workload.application(
+            reschedule().await;
+            context.sleep(plan.down).await;
+            let (_node, parent) = node_task(&context).await;
+            let channels = register_engine_networks::<P>(&oracle, participants[idx].clone()).await;
+            let at = application.delivered().len();
+            let (_, from) = start_honest(
+                &mut oracle,
+                &parent,
                 idx,
-                genesis_commitment,
-                &block_contexts,
-                <SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>> as TwinsBlockBuilder<P>>::create(
-                    application_choice,
-                    faulty_config,
-                    None,
-                    block_contexts.clone(),
-                    DeliveryReporter::new(idx, node.application.clone(), None, stack_label.clone()),
-                    input.handoff,
-                ),
-            );
-            let builder = <M as TwinsMarshal<P, _>>::create(
-                marshal,
-                &validator_ctx,
-                application.clone(),
-                node.mailbox.clone(),
-            );
-            node.start(application);
-            let observed = ObservedMarshal {
-                validator: idx,
-                probe_input: probe_input.clone(),
-                context: Arc::new(Mutex::new(validator_ctx.child("automaton_invariants"))),
-                inner: builder.clone(),
-                certification_agreement: certification_agreement.clone(),
-                header_mismatch: HeaderMismatchInvariant::<P, FaultyConfig>::new(
-                    application_choice,
-                    faulty_config,
-                    rejects,
-                    block_contexts.clone(),
-                    marshal,
-                    stack_label.clone(),
-                ),
-                verified: workload.verified(),
-                refused_blocks: None,
-            };
-
-            let automaton = tap_automaton(tap, observed, &validator_ctx);
-            let reporter = tap_reporter(tap, builder.clone());
-            let reporter = match recorder {
-                Some(poison) => Recorded::Ledger(LedgerReporter::new(reporter, Some(poison))),
-                None => Recorded::Plain(reporter),
-            };
-            let (vote_sender, vote_receiver) = vote;
-            let (certificate_sender, certificate_receiver) = certificate;
-            drop(start_engine_with::<P, _, _, _, _>(
-                validator_ctx,
-                tap_blocker(tap, oracle.control(validator.clone())),
-                scheme,
-                tap_elector(tap, P::elector(term_length, input.optimistic_views)),
-                automaton,
-                builder.clone(),
-                reporter,
-                Floor::Genesis(genesis_commitment),
-                format!("marshal-liveness-{idx}"),
-                input.forwarding,
-                (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
-                (
-                    certificate_sender,
-                    gate(tap, certificate_receiver, Channel::Certificate),
-                ),
-                resolver,
+                channels,
+                None,
+                Some(application),
+                header_mismatch,
+                Duration::ZERO,
+            )
+            .await;
+            #[cfg(test)]
+            seams::push(seams::Event::Restarted(
+                context.current().epoch(),
+                idx,
+                Restart { at, from },
             ));
+            restarts.push((idx, vec![Restart { at, from }]));
         }
 
         if let Some(runner) = runner.as_mut() {
@@ -880,6 +1053,7 @@ where
                 &honest_apps,
                 required,
                 liveness,
+                gst,
                 Some(&on_stall),
             )
             .await;
@@ -898,6 +1072,7 @@ where
             &honest_apps,
             genesis_commitment,
             commonware_consensus::types::Height::zero(),
+            &restarts,
             &|context| {
                 marshal == MarshalChoice::Deferred
                     && rejects(application_choice, faulty_config, context)
@@ -1178,6 +1353,9 @@ pub(crate) mod seams {
         StallPanic,
         /// The end-of-run block checks are about to run.
         CheckAllBlocks,
+        /// A crashed node restarted at the given simulated time, with its restart
+        /// marker.
+        Restarted(Duration, usize, super::Restart),
         /// A victim's buffer adapter answered the `lookup`th lookup of the planned
         /// block: `found` when the answer is a block, `acted` when the leader's
         /// messages were delivered in this lookup, `still` when the engine holds the
@@ -1592,6 +1770,7 @@ where
                 required,
                 liveness,
                 None,
+                None,
             )
             .await;
         }
@@ -1600,6 +1779,7 @@ where
             &honest_apps,
             genesis_digest,
             commonware_consensus::types::Height::zero(),
+            &[],
             &|_| false,
             None,
         );
@@ -1693,7 +1873,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        crash::{Crash, Crashed},
+        *,
+    };
     use crate::{
         assert_adversary_acted, assert_reached,
         marshal::end_to_end::invariants::{
@@ -1756,6 +1939,252 @@ mod tests {
             crate::marshal::end_to_end::twins::stack::labels::take(),
             ["application=always-accept marshal=deferred max_pending_acks=64"],
         );
+    }
+
+    /// Runs the disrupter on `input` with `crash` armed, over the inline wrapper
+    /// when `inline`, else the deferred one, and returns the honest sinks, the
+    /// run's end and its restart events.
+    fn crash_run(
+        inline: bool,
+        input: MarshalDisrupterInput,
+        crash: Crash,
+    ) -> (
+        HonestApps<SimplexCertificateMock>,
+        Duration,
+        Vec<seams::Event>,
+    ) {
+        seams::reset();
+        let (_, end, honest) = Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run(|input| {
+            if inline {
+                run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+                    MarshalChoice::Inline,
+                    input,
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None)
+            }
+        });
+        let restarts = seams::take_trace()
+            .into_iter()
+            .filter(|event| matches!(event, seams::Event::Restarted(..)))
+            .collect();
+        (honest, end, restarts)
+    }
+
+    /// Aborting a node task stops every task spawned under the context it
+    /// hands out, at any depth.
+    #[test]
+    fn node_task_abort_stops_every_task_under_it() {
+        deterministic::Runner::default().start(|context| async move {
+            let (node, parent) = node_task(&context).await;
+            let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            parent.child("outer").spawn({
+                let ticks = ticks.clone();
+                move |context| async move {
+                    context.child("inner").spawn(move |context| async move {
+                        loop {
+                            context.sleep(Duration::from_millis(10)).await;
+                            ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    std::future::pending::<()>().await;
+                }
+            });
+            context.sleep(Duration::from_millis(100)).await;
+            assert!(ticks.load(std::sync::atomic::Ordering::Relaxed) > 0);
+            node.abort();
+            let _ = node.await;
+            let stopped = ticks.load(std::sync::atomic::Ordering::Relaxed);
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(ticks.load(std::sync::atomic::Ordering::Relaxed), stopped);
+        });
+    }
+
+    /// A crash with a connected lead-in of `start`, a crash `isolate` later and
+    /// a downtime `down`, on the node and the cut the bytes 0 pick, whose
+    /// application acknowledges each delivery at once.
+    fn crash(start: Duration, isolate: Duration, down: Duration) -> Crash {
+        Crash {
+            node: 0,
+            cut: 0,
+            start,
+            isolate,
+            down,
+            ack_delay: Duration::ZERO,
+        }
+    }
+
+    /// The restarted node of `restarts` (the run's only restart), its time and
+    /// marker, and its delivery log in `honest`.
+    fn restarted(
+        honest: &HonestApps<SimplexCertificateMock>,
+        restarts: &[seams::Event],
+    ) -> (usize, Duration, Restart, Vec<(Height, Sha256Digest)>) {
+        let [seams::Event::Restarted(restarted_at, node, restart)] = restarts else {
+            panic!("one restart: {restarts:?}");
+        };
+        let (_, app) = honest.iter().find(|(idx, _)| idx == node).unwrap();
+        (*node, *restarted_at, *restart, app.delivered())
+    }
+
+    /// The highest height in `delivered`.
+    fn tip(delivered: &[(Height, Sha256Digest)]) -> Height {
+        delivered.iter().map(|(height, _)| *height).max().unwrap()
+    }
+
+    /// A crashed node restarts on its own storage behind the cut before GST,
+    /// delivers from its recovered height, and after GST delivers past the tip
+    /// it held when it crashed: the run passes `check_all_blocks` with its
+    /// marker, and its phase 1 never ends early. A connected input gets a cut
+    /// drawn by the plan.
+    #[test]
+    fn crashed_node_restarts_and_catches_up() {
+        let input = smoke_input(vec![0], 3);
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        let plan = crash.plan(&input.partition);
+        let (honest, end, restarts) = crash_run(false, input, crash);
+        let (node, restarted_at, restart, delivered) = restarted(&honest, &restarts);
+        assert_eq!(node, plan.victim);
+        assert!(
+            restarted_at >= crash.start + crash.isolate + crash.down && restarted_at < FAULT_PHASE,
+            "{restarted_at:?}"
+        );
+        assert!(end > FAULT_PHASE, "{end:?}");
+        // The old incarnation delivered blocks above genesis in the lead-in, so
+        // the node crashed with state to recover; the new one delivers from the
+        // recovered height and past the old tip.
+        assert!(tip(&delivered[..restart.at]).get() > 0, "{delivered:?}");
+        assert_eq!(delivered[restart.at].0, restart.from, "{delivered:?}");
+        assert!(
+            tip(&delivered[restart.at..]) > tip(&delivered[..restart.at]),
+            "{delivered:?}"
+        );
+    }
+
+    /// Under the input's own 2-2 cut, {0,1} | {2,3}, no side holds a quorum. The
+    /// crashed node cannot progress behind the cut; after GST it catches up past
+    /// the tip it held when it crashed, to at least the required height.
+    #[test]
+    fn restarted_node_catches_up_after_gst() {
+        let input = MarshalDisrupterInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..smoke_input(vec![0], 5)
+        };
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+        );
+        let plan = crash.plan(&input.partition);
+        assert_eq!(plan.cut, SetPartition::n4(5));
+        let (honest, end, restarts) = crash_run(false, input, crash);
+        let (node, _, restart, delivered) = restarted(&honest, &restarts);
+        assert_eq!(node, plan.victim);
+        assert!(end > FAULT_PHASE, "{end:?}");
+        let before = tip(&delivered[..restart.at]);
+        let after = tip(&delivered[restart.at..]);
+        assert!(before.get() > 0, "no state before the crash: {delivered:?}");
+        assert!(after > before && after.get() >= 5, "{delivered:?}");
+    }
+
+    /// A slow application leaves deliveries unacknowledged at the crash, on
+    /// both wrappers: the restarted marshal recovers below the last delivery
+    /// before the crash and replays at least two heights, each with the digest
+    /// it delivered before. Only the restart marker lets the run pass, since
+    /// the rule inside one incarnation allows at most an exact repeat of the tip.
+    #[test]
+    fn crash_replays_unacknowledged_deliveries() {
+        for inline in [false, true] {
+            let crash = Crash {
+                ack_delay: Duration::from_secs(1),
+                ..crash(
+                    Duration::from_secs(3),
+                    Duration::ZERO,
+                    Duration::from_secs(1),
+                )
+            };
+            let (honest, _, restarts) = crash_run(inline, smoke_input(vec![0], 3), crash);
+            let (_, _, restart, delivered) = restarted(&honest, &restarts);
+            let (old, new) = delivered.split_at(restart.at);
+            let before = tip(old);
+            assert!(
+                restart.from < before,
+                "inline={inline}: recovered at {:?}, last delivery {before:?}",
+                restart.from
+            );
+            let replayed: Vec<_> = new
+                .iter()
+                .take_while(|(height, _)| *height <= before)
+                .collect();
+            assert!(replayed.len() >= 2, "inline={inline}: {delivered:?}");
+            for (height, digest) in replayed {
+                assert!(
+                    old.contains(&(*height, *digest)),
+                    "inline={inline}: height {height:?} replayed with another digest: {delivered:?}"
+                );
+            }
+        }
+    }
+
+    /// The earliest and the latest crash of a plan, on both wrappers: each
+    /// restarts once, before GST, and the run passes its checks.
+    #[test]
+    fn earliest_and_latest_crash_restart_before_gst() {
+        let earliest = crash(Duration::ZERO, Duration::ZERO, clog::CLOG_STEP);
+        let latest = crash(crash::MAX_START, crash::MAX_ISOLATE, crash::MAX_DOWN);
+        for inline in [false, true] {
+            for crash in [earliest, latest] {
+                let input = smoke_input(vec![0], 3);
+                let plan = crash.plan(&input.partition);
+                let (honest, end, restarts) = crash_run(inline, input, crash);
+                let (node, restarted_at, restart, delivered) = restarted(&honest, &restarts);
+                assert_eq!(node, plan.victim);
+                assert!(
+                    restarted_at < FAULT_PHASE && end > FAULT_PHASE,
+                    "inline={inline} {crash:?}: restarted at {restarted_at:?}, ended at {end:?}"
+                );
+                // The latest plan still leaves heights to catch up after GST.
+                let before = delivered[..restart.at]
+                    .iter()
+                    .map(|(height, _)| *height)
+                    .max();
+                assert!(
+                    before.is_none_or(|before| before.get() < MAX_REQUIRED)
+                        && tip(&delivered[restart.at..]) > before.unwrap_or_default(),
+                    "inline={inline} {crash:?}: {delivered:?}"
+                );
+            }
+        }
+    }
+
+    /// The liveness check of a crash run covers the restarted node: when it
+    /// cannot reach its target, the run fails.
+    #[test]
+    #[should_panic(expected = "no post-GST progress")]
+    fn crash_run_requires_the_restarted_node_to_progress() {
+        let input = smoke_input(vec![0], 3);
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        seams::force_phase2_miss(vec![crash.plan(&input.partition).victim]);
+        Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run(|input| run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None));
     }
 
     /// The extensions: three-view terms, a lookahead of two and `handoff`.

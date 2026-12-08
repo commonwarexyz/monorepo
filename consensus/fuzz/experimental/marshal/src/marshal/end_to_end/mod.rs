@@ -39,6 +39,7 @@ mod block_disrupter;
 mod cache_pressure;
 mod coding_disrupter;
 pub mod coding_stack;
+mod crash;
 #[cfg(test)]
 mod golden;
 mod input;
@@ -51,6 +52,7 @@ mod trusted;
 pub mod twins;
 
 pub use block_disrupter::HeightOffset;
+pub use crash::{Crash, Crashed, MAX_ACK_DELAY, MAX_DOWN, MAX_ISOLATE, MAX_START};
 pub use input::{
     FloorStart, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
     NotarizationBlockSplitScenarioInput,

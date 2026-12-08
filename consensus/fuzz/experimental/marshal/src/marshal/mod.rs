@@ -54,7 +54,7 @@ pub mod store;
 
 pub use ancestry_stream::{AncestryStreamInput, fuzz_marshal_ancestry_stream};
 pub use end_to_end::{
-    DropRule, FloorStart, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
+    Crash, Crashed, DropRule, FloorStart, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
     NotarizationBlockSplitScenarioInput, PreGstAction, RingDisrupterInput, RingTwinsInput, Role,
     ScenarioTemplate, fuzz_marshal_coding_block_poison,
     fuzz_marshal_coding_block_poison_with_prefix, fuzz_marshal_coding_disrupter,
