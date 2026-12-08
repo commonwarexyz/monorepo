@@ -134,8 +134,9 @@ fn run(plan: Plan) {
                 }
             }
             Op::RemoveAt(slot) => {
-                // Slot numbers range past every capacity, covering out-of-range slots.
-                let slot = usize::from(slot);
+                // Slots range from zero to the capacity, so most name a real slot and one lies
+                // out of range.
+                let slot = usize::from(slot) % (cap + 1);
                 let key = cache.key_at(slot).copied();
                 assert_eq!(cache.remove_at(slot), key.is_some());
                 assert_eq!(cache.key_at(slot), None);

@@ -22,6 +22,16 @@
 //! full key. Stale or out-of-bounds hints therefore return a miss, and callers
 //! can fall back to [Cache::get].
 //!
+//! A caller that tracks which key each slot holds must learn of every change
+//! to a slot's occupant. Such a caller inserts with
+//! [Cache::get_or_insert_mut_with_prior_key], which returns the key its slot
+//! held before, and removes with [Cache::remove_returning_slot] or
+//! [Cache::remove_at]. Evictions by [Cache::put], [Cache::get_or_insert_with],
+//! [Cache::try_get_or_insert_with], [Cache::get_or_insert_mut],
+//! [Cache::get_or_insert_mut_expected], and [Cache::expect] are not reported,
+//! and [Cache::remove], [Cache::retain], and [Cache::clear] do not name the
+//! slots they free.
+//!
 //! # Value Reuse
 //!
 //! Slots grow lazily to capacity and are then reused in place. [Cache::remove]
