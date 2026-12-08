@@ -2011,7 +2011,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
- "commonware-cryptography-falcon",
+ "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
  "commonware-formatting",
  "commonware-invariants",
@@ -2133,7 +2133,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-cryptography-falcon"
+name = "commonware-cryptography-fn-dsa"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",

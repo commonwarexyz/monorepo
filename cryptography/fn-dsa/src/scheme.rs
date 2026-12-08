@@ -1,4 +1,4 @@
-//! Falcon keys and signatures of both parameter sets.
+//! FN-DSA keys and signatures of both parameter sets.
 
 use crate::fn_dsa::{
     DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_EXTMU, compute_mu_start,
@@ -43,15 +43,15 @@ const RND: [u8; RND_LENGTH] = [0; RND_LENGTH];
 
 // The encodings must have the sizes fn-dsa reads and writes
 const _: () = {
-    assert!(<Falcon512 as Variant>::PublicKey::SIZE == vrfy_key_size(FN_DSA_LOGN_512));
-    assert!(<Falcon512 as Variant>::Signature::SIZE == signature_size(FN_DSA_LOGN_512));
-    assert!(<Falcon1024 as Variant>::PublicKey::SIZE == vrfy_key_size(FN_DSA_LOGN_1024));
-    assert!(<Falcon1024 as Variant>::Signature::SIZE == signature_size(FN_DSA_LOGN_1024));
+    assert!(<FnDsa512 as Variant>::PublicKey::SIZE == vrfy_key_size(FN_DSA_LOGN_512));
+    assert!(<FnDsa512 as Variant>::Signature::SIZE == signature_size(FN_DSA_LOGN_512));
+    assert!(<FnDsa1024 as Variant>::PublicKey::SIZE == vrfy_key_size(FN_DSA_LOGN_1024));
+    assert!(<FnDsa1024 as Variant>::Signature::SIZE == signature_size(FN_DSA_LOGN_1024));
 };
 
-/// A Falcon parameter set.
+/// An FN-DSA parameter set.
 ///
-/// The trait is sealed, so [Falcon512] and [Falcon1024] are its only implementations.
+/// The trait is sealed, so [FnDsa512] and [FnDsa1024] are its only implementations.
 pub trait Variant: Clone + Send + Sync + Hash + Ord + Debug + 'static + private::Sealed {
     /// Encoded public key.
     type PublicKey: Array;
@@ -79,39 +79,39 @@ mod private {
     }
 }
 
-/// Falcon-512, NIST security category 1.
+/// FN-DSA-512, NIST security category 1.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Falcon512 {}
+pub struct FnDsa512 {}
 
-impl Variant for Falcon512 {
+impl Variant for FnDsa512 {
     type PublicKey = FixedBytes<897>;
     type Signature = FixedBytes<666>;
 }
 
-impl private::Sealed for Falcon512 {
+impl private::Sealed for FnDsa512 {
     const LOGN: u32 = FN_DSA_LOGN_512;
     type Generator = KeyPairGenerator512;
     type SigningKey = SigningKey512;
     type VerifyingKey = VerifyingKey512;
 }
 
-/// Falcon-1024, NIST security category 5.
+/// FN-DSA-1024, NIST security category 5.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Falcon1024 {}
+pub struct FnDsa1024 {}
 
-impl Variant for Falcon1024 {
+impl Variant for FnDsa1024 {
     type PublicKey = FixedBytes<1793>;
     type Signature = FixedBytes<1280>;
 }
 
-impl private::Sealed for Falcon1024 {
+impl private::Sealed for FnDsa1024 {
     const LOGN: u32 = FN_DSA_LOGN_1024;
     type Generator = KeyPairGenerator1024;
     type SigningKey = SigningKey1024;
     type VerifyingKey = VerifyingKey1024;
 }
 
-/// Falcon private key of the parameter set `V`.
+/// FN-DSA private key of the parameter set `V`.
 ///
 /// The encoding is the 32 byte seed. Decoding expands it once, and clones share the expansion.
 #[derive(Clone)]
@@ -250,7 +250,7 @@ fn compute_union_mu(hashed_key: &[u8; 64], namespace: &[u8], msg: &[u8]) -> [u8;
     mu
 }
 
-/// Falcon public key of the parameter set `V`.
+/// FN-DSA public key of the parameter set `V`.
 ///
 /// The encoding is a header byte that names the degree and the number-theoretic transform of
 /// `h`, packed in 14 bits per value. Decoding rejects another header and any value that is not
@@ -327,7 +327,7 @@ impl<V: Variant> Read for PublicKey<V> {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = V::PublicKey::read(buf)?;
         let Some(verifier) = V::VerifyingKey::decode(raw.as_ref()) else {
-            return Err(CodecError::Invalid("falcon::PublicKey", "malformed"));
+            return Err(CodecError::Invalid("fn_dsa::PublicKey", "malformed"));
         };
         Ok(Self {
             raw,
@@ -376,7 +376,7 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PublicKey<V> {
     }
 }
 
-/// Falcon signature of the parameter set `V`.
+/// FN-DSA signature of the parameter set `V`.
 ///
 /// Any bytes of the size of the parameter set's signature decode. Verification checks the
 /// encoding and accepts one encoding of a signature only.
@@ -509,8 +509,8 @@ macro_rules! impl_fixed_array {
     };
 }
 
-impl_fixed_array!(fallible: PublicKey<Falcon512>, PublicKey<Falcon1024>);
-impl_fixed_array!(infallible: Signature<Falcon512>, Signature<Falcon1024>);
+impl_fixed_array!(fallible: PublicKey<FnDsa512>, PublicKey<FnDsa1024>);
+impl_fixed_array!(infallible: Signature<FnDsa512>, Signature<FnDsa1024>);
 
 #[cfg(test)]
 mod tests {
@@ -546,14 +546,14 @@ mod tests {
         const SIGN: &'static str;
     }
 
-    impl Vectors for Falcon512 {
+    impl Vectors for FnDsa512 {
         const DEGREE: usize = 512;
         const PUBLIC_KEY_HEADER: u8 = 0x09;
         const KEY_GEN: &'static str = include_str!("test_vectors/512/key_gen.txt");
         const SIGN: &'static str = include_str!("test_vectors/512/sign.txt");
     }
 
-    impl Vectors for Falcon1024 {
+    impl Vectors for FnDsa1024 {
         const DEGREE: usize = 1024;
         const PUBLIC_KEY_HEADER: u8 = 0x0A;
         const KEY_GEN: &'static str = include_str!("test_vectors/1024/key_gen.txt");
@@ -622,9 +622,9 @@ mod tests {
     /// an empty namespace.
     #[rstest]
     // NIST security category 1
-    #[case::falcon_512(PhantomData::<Falcon512>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
     // NIST security category 5
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn sign_verify<V: Variant>(#[case] _variant: PhantomData<V>) {
         let signer = PrivateKey::<V>::from_seed(0);
         let signature = signer.sign(NAMESPACE, MESSAGE);
@@ -657,7 +657,7 @@ mod tests {
         #[case] message: &[u8],
         #[case] flip: Option<isize>,
         #[case] verifier: u64,
-        #[values(PhantomData::<Falcon512>, PhantomData::<Falcon1024>)] _variant: PhantomData<V>,
+        #[values(PhantomData::<FnDsa512>, PhantomData::<FnDsa1024>)] _variant: PhantomData<V>,
     ) {
         let mut signature = PrivateKey::<V>::from_seed(0).sign(NAMESPACE, MESSAGE);
         if let Some(flip) = flip {
@@ -673,8 +673,8 @@ mod tests {
     /// Checks the layout the mismatch cases rely on. The first byte is the header of the parameter
     /// set and the last byte is zero padding.
     #[rstest]
-    #[case::falcon_512(PhantomData::<Falcon512>, 0x39)]
-    #[case::falcon_1024(PhantomData::<Falcon1024>, 0x3A)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>, 0x39)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>, 0x3A)]
     fn signature_layout<V: Variant>(#[case] _variant: PhantomData<V>, #[case] header: u8) {
         let signature = PrivateKey::<V>::from_seed(0).sign(NAMESPACE, MESSAGE);
         assert_eq!(signature[0], header);
@@ -684,8 +684,8 @@ mod tests {
     /// Checks that the verifier rejects a second encoding of a signature: a zero coefficient of
     /// `s2` written with a negative sign.
     #[rstest]
-    #[case::falcon_512(PhantomData::<Falcon512>)]
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn rejects_negative_zero<V: Vectors>(#[case] _variant: PhantomData<V>) {
         // Find a signature with a zero coefficient
         let key = PrivateKey::<V>::from_seed(0);
@@ -710,8 +710,8 @@ mod tests {
     /// Checks that the verifier rejects a non-zero padding bit immediately after the last
     /// coefficient of `s2` (both inside the partial final byte and in the following zero byte).
     #[rstest]
-    #[case::falcon_512(PhantomData::<Falcon512>)]
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn rejects_nonzero_padding_bit<V: Vectors>(#[case] _variant: PhantomData<V>) {
         // Find a signature whose compressed s2 ends mid-byte so the first unused padding bit
         // sits in the same byte as the final stop bit
@@ -742,13 +742,13 @@ mod tests {
 
     /// Checks that a public key decodes only when it is well formed.
     #[rstest]
-    #[case::falcon_512(PhantomData::<Falcon512>)]
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn rejects_malformed_public_key<V: Vectors>(#[case] _variant: PhantomData<V>) {
         let malformed = |raw: Vec<u8>| {
             matches!(
                 PublicKey::<V>::decode(raw),
-                Err(CodecError::Invalid("falcon::PublicKey", "malformed"))
+                Err(CodecError::Invalid("fn_dsa::PublicKey", "malformed"))
             )
         };
         let valid = PrivateKey::<V>::from_seed(0).public_key().to_vec();
@@ -782,38 +782,38 @@ mod tests {
     /// Checks the byte array conversions of a public key and a signature.
     #[test]
     fn fixed_array() {
-        let key = PrivateKey::<Falcon512>::from_seed(0);
+        let key = PrivateKey::<FnDsa512>::from_seed(0);
 
         // A public key converts back only if it is well formed
         let public_key = key.public_key();
         let raw: [u8; 897] = (&public_key).into();
-        assert_eq!(PublicKey::<Falcon512>::try_from(&raw).unwrap(), public_key);
+        assert_eq!(PublicKey::<FnDsa512>::try_from(&raw).unwrap(), public_key);
         assert_eq!(
-            PublicKey::<Falcon512>::try_from(&raw[..]).unwrap(),
+            PublicKey::<FnDsa512>::try_from(&raw[..]).unwrap(),
             public_key
         );
         assert_eq!(<[u8; 897]>::from(public_key), raw);
-        assert!(PublicKey::<Falcon512>::try_from([0u8; 897]).is_err());
+        assert!(PublicKey::<FnDsa512>::try_from([0u8; 897]).is_err());
 
         // Any bytes of its size convert to a signature
         let signature = key.sign(NAMESPACE, MESSAGE);
         let raw: [u8; 666] = (&signature).into();
-        assert_eq!(Signature::<Falcon512>::from(&raw), signature);
+        assert_eq!(Signature::<FnDsa512>::from(&raw), signature);
         assert_eq!(
-            Signature::<Falcon512>::try_from(&raw[..]).unwrap(),
+            Signature::<FnDsa512>::try_from(&raw[..]).unwrap(),
             signature
         );
         assert_eq!(<[u8; 666]>::from(signature), raw);
-        let _ = Signature::<Falcon512>::from([0u8; 666]);
+        let _ = Signature::<FnDsa512>::from([0u8; 666]);
     }
 
     /// Checks that every output comes from the RNG alone. The same stream reproduces the key and
     /// its signatures, another stream changes both, and the key encodes the 32 bytes drawn.
     #[rstest]
     // NIST security category 1
-    #[case::falcon_512(PhantomData::<Falcon512>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
     // NIST security category 5
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn deterministic<V: Variant>(#[case] _variant: PhantomData<V>) {
         // The same stream reproduces the key and another stream changes it
         let key = PrivateKey::<V>::random(TestRng::new(1));
@@ -841,9 +841,9 @@ mod tests {
     /// a decoded public key is a duplicate of the original in a set.
     #[rstest]
     // NIST security category 1
-    #[case::falcon_512(PhantomData::<Falcon512>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
     // NIST security category 5
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn codec<V: Variant>(#[case] _variant: PhantomData<V>) {
         let key = PrivateKey::<V>::from_seed(0);
         check_codec(&key);
@@ -861,9 +861,9 @@ mod tests {
     /// format as the hex of their encodings.
     #[rstest]
     // NIST security category 1
-    #[case::falcon_512(PhantomData::<Falcon512>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
     // NIST security category 5
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn formatting<V: Variant>(#[case] _variant: PhantomData<V>) {
         let key = PrivateKey::<V>::from_seed(0);
         assert_eq!(format!("{:?}", key), "PrivateKey(Secret([REDACTED]))");
@@ -881,9 +881,9 @@ mod tests {
     /// Checks that a private key converts to its public key.
     #[rstest]
     // NIST security category 1
-    #[case::falcon_512(PhantomData::<Falcon512>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
     // NIST security category 5
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn from_private_key_to_public_key<V: Variant>(#[case] _variant: PhantomData<V>) {
         let key = PrivateKey::<V>::from_seed(0);
         assert_eq!(key.public_key(), PublicKey::<V>::from(key));
@@ -892,9 +892,9 @@ mod tests {
     /// Checks key generation from the seed against known answers.
     #[rstest]
     // NIST security category 1
-    #[case::falcon_512(PhantomData::<Falcon512>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
     // NIST security category 5
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn known_key_gen<V: Vectors>(#[case] _variant: PhantomData<V>) {
         assert_eq!(V::KEY_GEN.lines().count(), 2);
         for line in V::KEY_GEN.lines() {
@@ -907,9 +907,9 @@ mod tests {
     /// Checks signing against known answers.
     #[rstest]
     // NIST security category 1
-    #[case::falcon_512(PhantomData::<Falcon512>)]
+    #[case::fn_dsa_512(PhantomData::<FnDsa512>)]
     // NIST security category 5
-    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    #[case::fn_dsa_1024(PhantomData::<FnDsa1024>)]
     fn known_sign<V: Vectors>(#[case] _variant: PhantomData<V>) {
         assert_eq!(V::SIGN.lines().count(), 2);
         for line in V::SIGN.lines() {
@@ -941,16 +941,16 @@ mod tests {
             core::array::from_fn(|i| PrivateKey::decode(vec![i as u8 + 1; SEED_LENGTH]).unwrap())
         }
 
-        impl Signers for Falcon512 {
+        impl Signers for FnDsa512 {
             fn signers() -> &'static [PrivateKey<Self>; KEYS] {
-                static SIGNERS: OnceLock<[PrivateKey<Falcon512>; KEYS]> = OnceLock::new();
+                static SIGNERS: OnceLock<[PrivateKey<FnDsa512>; KEYS]> = OnceLock::new();
                 SIGNERS.get_or_init(signers)
             }
         }
 
-        impl Signers for Falcon1024 {
+        impl Signers for FnDsa1024 {
             fn signers() -> &'static [PrivateKey<Self>; KEYS] {
-                static SIGNERS: OnceLock<[PrivateKey<Falcon1024>; KEYS]> = OnceLock::new();
+                static SIGNERS: OnceLock<[PrivateKey<FnDsa1024>; KEYS]> = OnceLock::new();
                 SIGNERS.get_or_init(signers)
             }
         }
@@ -970,14 +970,14 @@ mod tests {
         }
 
         conformance_tests! {
-            CodecConformance<PrivateKey<Falcon512>> => 1024,
-            CodecConformance<PublicKey<Falcon512>> => 1024,
-            CodecConformance<Signature<Falcon512>> => 1024,
-            CodecConformance<PrivateKey<Falcon1024>> => 1024,
-            CodecConformance<PublicKey<Falcon1024>> => 1024,
-            CodecConformance<Signature<Falcon1024>> => 1024,
-            Sign<Falcon512> => 4096,
-            Sign<Falcon1024> => 4096,
+            CodecConformance<PrivateKey<FnDsa512>> => 1024,
+            CodecConformance<PublicKey<FnDsa512>> => 1024,
+            CodecConformance<Signature<FnDsa512>> => 1024,
+            CodecConformance<PrivateKey<FnDsa1024>> => 1024,
+            CodecConformance<PublicKey<FnDsa1024>> => 1024,
+            CodecConformance<Signature<FnDsa1024>> => 1024,
+            Sign<FnDsa512> => 4096,
+            Sign<FnDsa1024> => 4096,
         }
     }
 

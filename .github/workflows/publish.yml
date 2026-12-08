@@ -106,8 +106,8 @@ jobs:
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish cryptography-falcon
-      run: cargo publish --manifest-path cryptography/falcon/Cargo.toml
+    - name: Publish cryptography-fn-dsa
+      run: cargo publish --manifest-path cryptography/fn-dsa/Cargo.toml
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

@@ -1,15 +1,15 @@
 [package]
-name = "commonware-cryptography-falcon"
+name = "commonware-cryptography-fn-dsa"
 edition.workspace = true
 rust-version.workspace = true
 publish = true
 version.workspace = true
 license.workspace = true
-description = "Generate Falcon keys, sign deterministically with integer-only arithmetic, and verify signatures."
+description = "Generate FN-DSA (Falcon) keys, sign deterministically with integer-only arithmetic, and verify signatures."
 readme = "README.md"
 homepage.workspace = true
-repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/falcon"
-documentation = "https://docs.rs/commonware-cryptography-falcon"
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/fn-dsa"
+documentation = "https://docs.rs/commonware-cryptography-fn-dsa"
 
 [lints]
 workspace = true

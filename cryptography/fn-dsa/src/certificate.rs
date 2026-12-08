@@ -1,18 +1,18 @@
-//! Falcon signing scheme implementation.
+//! FN-DSA signing scheme implementation.
 //!
-//! This module instantiates the [`individual`] certificate scheme with Falcon keys and provides a
+//! This module instantiates the [`individual`] certificate scheme with FN-DSA keys and provides a
 //! macro to generate protocol-specific wrappers.
 
 use crate::Signature;
 use commonware_cryptography::certificate::individual;
-// `impl_certificate_falcon!` reaches the macro it wraps through `$crate`.
+// `impl_certificate_fn_dsa!` reaches the macro it wraps through `$crate`.
 #[doc(hidden)]
 pub use commonware_cryptography::impl_certificate_individual;
 
-/// An [`individual::Certificate`] of Falcon signatures.
+/// An [`individual::Certificate`] of FN-DSA signatures.
 pub type Certificate<V> = individual::Certificate<Signature<V>>;
 
-/// Generates a Falcon signing scheme wrapper for a specific protocol.
+/// Generates an FN-DSA signing scheme wrapper for a specific protocol.
 ///
 /// This macro creates a complete wrapper struct with constructors, `Scheme` trait
 /// implementation, and a `fixture` function for testing when the `mocks` feature of
@@ -36,10 +36,10 @@ pub type Certificate<V> = individual::Certificate<Signature<V>>;
 /// # Example
 /// ```ignore
 /// // For non-generic subject types with a single namespace:
-/// impl_certificate_falcon!(MySubject, Vec<u8>, commonware_utils::N3f1);
+/// impl_certificate_fn_dsa!(MySubject, Vec<u8>, commonware_utils::N3f1);
 ///
 /// // For protocols with generic subject types:
-/// impl_certificate_falcon!(
+/// impl_certificate_fn_dsa!(
 ///     Subject<'a, D>,
 ///     Namespace,
 ///     commonware_utils::N3f1
@@ -48,10 +48,10 @@ pub type Certificate<V> = individual::Certificate<Signature<V>>;
 ///
 /// [`Namespace`]: commonware_cryptography::certificate::Namespace
 #[macro_export]
-macro_rules! impl_certificate_falcon {
+macro_rules! impl_certificate_fn_dsa {
     ($subject:ty, $namespace:ty, $faults:ty) => {
         $crate::certificate::impl_certificate_individual!(
-            "Falcon",
+            "FN-DSA",
             $subject,
             $namespace,
             $faults,
@@ -63,23 +63,23 @@ macro_rules! impl_certificate_falcon {
 
 #[cfg(test)]
 mod tests {
-    use crate::Falcon512;
+    use crate::FnDsa512;
 
-    // The tests sign with Falcon-512.
+    // The tests sign with FN-DSA-512.
     commonware_cryptography::certificate::individual::certificate_tests!(
-        impl_certificate_falcon,
-        crate::PrivateKey<Falcon512>,
-        Falcon512
+        impl_certificate_fn_dsa,
+        crate::PrivateKey<FnDsa512>,
+        FnDsa512
     );
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
-        use crate::{Falcon512, Falcon1024, certificate::Certificate};
+        use crate::{FnDsa512, FnDsa1024, certificate::Certificate};
         use commonware_codec::conformance::CodecConformance;
 
         commonware_conformance::conformance_tests! {
-            CodecConformance<Certificate<Falcon512>> => 1024,
-            CodecConformance<Certificate<Falcon1024>> => 1024,
+            CodecConformance<Certificate<FnDsa512>> => 1024,
+            CodecConformance<Certificate<FnDsa1024>> => 1024,
         }
     }
 }

@@ -1,18 +1,18 @@
-//! Falcon implementation of the [commonware_cryptography::Verifier] and
+//! FN-DSA (Falcon) implementation of the [commonware_cryptography::Verifier] and
 //! [commonware_cryptography::Signer] traits, backed by a vendored
 //! [fn-dsa](https://crates.io/crates/fn-dsa) 0.4.0.
 //!
 //! Every type takes its parameter set as a [Variant]. Sizes are in bytes:
 //!
 //! ```text
-//!   variant      NIST category   private key   public key   signature
-//!   ----------   -------------   -----------   ----------   ---------
-//!   Falcon512                1            32          897         666
-//!   Falcon1024               5            32         1793        1280
+//!   variant     NIST category   private key   public key   signature
+//!   ---------   -------------   -----------   ----------   ---------
+//!   FnDsa512                1            32          897         666
+//!   FnDsa1024               5            32         1793        1280
 //! ```
 //!
-//! Falcon is not yet a NIST standard. Keys and signatures are the ones fn-dsa 0.4.0 defines and
-//! may not interoperate with the final FN-DSA (FIPS 206).
+//! FN-DSA (FIPS 206) is not yet a NIST standard. Keys and signatures are the ones fn-dsa 0.4.0
+//! defines and may not interoperate with the final FIPS 206.
 //!
 //! A private key encodes as a 32 byte seed and is expanded by fn-dsa's key generation when decoded.
 //! A public key encodes as a header byte and the number-theoretic transform of `h`, packed in 14
@@ -43,7 +43,7 @@
 //! This crate passes 40 zero bytes as `rnd`, as `commonware_cryptography_ml_dsa` passes 32, so
 //! a key always produces the same signature for a message.
 //!
-//! Falcon signs with floating-point arithmetic. If one key ever signs the same message with two
+//! FN-DSA signs with floating-point arithmetic. If one key ever signs the same message with two
 //! signers that do not compute identical results, the two signatures can reveal the private key
 //! (see [Do Not Disturb a Sleeping Falcon](https://eprint.iacr.org/2024/1709)). The vendored
 //! signer therefore computes floating-point values with integer operations only, which give
@@ -71,14 +71,14 @@
 //! # )))] // ALPHA
 //! # {
 //! use commonware_cryptography::{Signer as _, Verifier as _};
-//! use commonware_cryptography_falcon::{Falcon512, PrivateKey};
+//! use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 //! use commonware_math::algebra::Random;
 //! use commonware_utils::test_rng;
 //!
 //! let mut rng = test_rng();
 //!
 //! // Generate a new private key
-//! let signer = PrivateKey::<Falcon512>::random(&mut rng);
+//! let signer = PrivateKey::<FnDsa512>::random(&mut rng);
 //!
 //! // Create a message to sign
 //! let namespace = b"demo";
@@ -115,5 +115,5 @@ commonware_macros::stability_scope!(ALPHA {
     #[cfg(not(feature = "std"))]
     extern crate alloc;
 
-    pub use scheme::{Falcon512, Falcon1024, PrivateKey, PublicKey, Signature, Variant};
+    pub use scheme::{FnDsa512, FnDsa1024, PrivateKey, PublicKey, Signature, Variant};
 });
