@@ -211,11 +211,7 @@ pub(crate) fn check_no_dropped_shards(metrics: &str) {
     let mut dropped = Vec::new();
     for line in metrics.lines() {
         let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        let name = line.split(['{', ' ']).next().unwrap_or_default();
-        if !name.ends_with(SHARD_DECODE_METRIC) {
+        if !is_decode_sample(line) {
             continue;
         }
         found = true;
@@ -242,12 +238,42 @@ pub(crate) fn check_no_dropped_shards(metrics: &str) {
     );
 }
 
+/// RD-1 at a time when no shard may have been decoded yet: as
+/// [`check_no_dropped_shards`] when `metrics` holds a sample of the decode
+/// metric. Without one no shard was decoded, so none was dropped; the check at
+/// the end of the run keeps the blind guard.
+pub(crate) fn check_no_dropped_shards_so_far(metrics: &str) {
+    if metrics.lines().any(|line| is_decode_sample(line.trim())) {
+        check_no_dropped_shards(metrics);
+    }
+}
+
+/// Whether `line`, a trimmed line of `Metrics::encode`, is a sample of the
+/// metric whose name ends with `shard_ingress_decode_total`.
+fn is_decode_sample(line: &str) -> bool {
+    !line.starts_with('#')
+        && line
+            .split(['{', ' '])
+            .next()
+            .unwrap_or_default()
+            .ends_with(SHARD_DECODE_METRIC)
+}
+
 /// What the voting task saw and did, for the cache checks of a run.
 pub(crate) struct LeaderLog<P: Simplex> {
     /// `(view, commitment)` of every forged-height proposal sent.
     pub(crate) forged: Vec<(View, CommitmentOf<P>)>,
     /// `(view, signer, commitment)` of every finalize vote received.
     pub(crate) finalized: Vec<(View, Participant, CommitmentOf<P>)>,
+}
+
+impl<P: Simplex> Clone for LeaderLog<P> {
+    fn clone(&self) -> Self {
+        Self {
+            forged: self.forged.clone(),
+            finalized: self.finalized.clone(),
+        }
+    }
 }
 
 impl<P: Simplex> Default for LeaderLog<P> {
@@ -2032,6 +2058,33 @@ mod tests {
         assert!(message.starts_with("RD-1 violated: 2 decoded"), "{message}");
         let message =
             rd1_panic("validator_marshal_shards_shard_ingress_decode_total{status=\"Dropped\"} x");
+        assert!(
+            message.starts_with("RD-1 violated: unreadable"),
+            "{message}"
+        );
+    }
+
+    /// Before the first decode the metric has no sample, which passes; a
+    /// sample is judged as at the end of the run.
+    #[test]
+    fn rd1_so_far_passes_without_a_decode_and_judges_samples() {
+        let help =
+            "# HELP validator_marshal_shards_shard_ingress_decode_total Inbound decode outcomes.";
+        check_no_dropped_shards_so_far("");
+        check_no_dropped_shards_so_far(&format!(
+            "{help}
+"
+        ));
+        let dropped = "node_validator_marshal_shards_shard_ingress_decode_total{public_key=\"k\",status=\"Dropped\"} 2";
+        let panic = std::panic::catch_unwind(|| check_no_dropped_shards_so_far(dropped))
+            .expect_err("RD-1 must fail");
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(message.starts_with("RD-1 violated: 2 decoded"), "{message}");
+        let unreadable =
+            "validator_marshal_shards_shard_ingress_decode_total{status=\"Dropped\"} x";
+        let panic = std::panic::catch_unwind(|| check_no_dropped_shards_so_far(unreadable))
+            .expect_err("RD-1 must fail");
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
         assert!(
             message.starts_with("RD-1 violated: unreadable"),
             "{message}"

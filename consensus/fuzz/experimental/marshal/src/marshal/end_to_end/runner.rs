@@ -42,7 +42,10 @@
 //! restarted one included, to progress. The delivery check gets a restart
 //! marker for the node: its new incarnation may replay from the height its
 //! marshal recovered, never above its last delivery, and with the digests it
-//! delivered before.
+//! delivered before. On the coding stack the node's shard engine restarts with
+//! it, empty: the shard checks (RD-1, RB-1 and RB-2) judge its first
+//! incarnation just before the abort and its new one at the end, and RB-2
+//! judges each engine only on blocks that engine held.
 //!
 //! Generic over the consensus scheme `P`, so the same driver serves every
 //! certificate scheme (the fuzz targets use the cheap `SimplexCertificateMock`
@@ -72,9 +75,9 @@ use super::{
     cache_pressure::empty_slot,
     coding_disrupter::{self, CodingFaults, ExtendedPoison, LeaderLog, PoisonRecords, ShardBurst},
     coding_stack::{
-        self, CodingB, CodingCtx, CommitmentOf, DigestLookups, SHARD_RECORDS, coding_genesis,
-        coding_marshaled, sample_shards_mailbox_size, setup_validator_coding_recorded,
-        start_engine_coding_with_networks,
+        self, CodingB, CodingCtx, CommitmentOf, DigestLookups, SHARD_RECORDS, ShardsMailbox,
+        coding_genesis, coding_marshaled, sample_shards_mailbox_size,
+        setup_validator_coding_recorded, start_engine_coding_with_networks,
     },
     crash,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
@@ -121,8 +124,9 @@ use commonware_consensus_fuzz_core::{
     },
     journaled_votes,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
+    release_voter_journal,
     simplex::Simplex,
-    start_disrupter_with_epoch,
+    slow, start_disrupter_with_epoch,
     strategy::StrategyChoice,
     utils::{Partition, SetPartition, apply_partition},
 };
@@ -241,19 +245,25 @@ async fn apply_degraded_network<P: Simplex>(
     let Some(victim) = participants.last() else {
         return;
     };
+    let victim_idx = participants.len() - 1;
     let degraded = degraded_link();
-    for peer in participants
-        .iter()
-        .take(participants.len().saturating_sub(1))
-    {
+    for (peer_idx, peer) in participants.iter().enumerate().take(victim_idx) {
         oracle.remove_link(victim.clone(), peer.clone()).await.ok();
         oracle.remove_link(peer.clone(), victim.clone()).await.ok();
         oracle
-            .add_link(victim.clone(), peer.clone(), degraded.clone())
+            .add_link(
+                victim.clone(),
+                peer.clone(),
+                slow::link(victim_idx, peer_idx, &degraded),
+            )
             .await
             .unwrap();
         oracle
-            .add_link(peer.clone(), victim.clone(), degraded.clone())
+            .add_link(
+                peer.clone(),
+                victim.clone(),
+                slow::link(peer_idx, victim_idx, &degraded),
+            )
             .await
             .unwrap();
     }
@@ -300,9 +310,9 @@ async fn wait_for_targets<B: Block>(
 /// failure only under `Liveness::Checked`.
 ///
 /// Without `gst`, phase 1 lasts [`FAULT_PHASE`] from now and ends early once
-/// every honest node reached `required`. With `gst` (a run with a crash), it
-/// lasts until `gst` and never ends early, so the run always heals and checks
-/// progress after it.
+/// every honest node reached `required`. With `gst` (a run with a crash or with
+/// slow links), it lasts until `gst` and never ends early, so the run always
+/// heals and checks progress after it.
 #[allow(clippy::too_many_arguments)]
 async fn run_liveness_phases<BL, KEY>(
     context: &deterministic::Context,
@@ -359,8 +369,9 @@ async fn run_liveness_phases<BL, KEY>(
         #[cfg(test)]
         seams::raise_phase2_targets(&mut watch_targets);
 
-        // GST heals the network topology. The byzantine `Disrupter` stays
-        // active (its process faults are not gated by GST).
+        // GST heals the network topology and ends the slow links. The byzantine
+        // `Disrupter` stays active (its process faults are not gated by GST).
+        slow::gst().await;
         apply_partition(oracle, participants, None, &LINK).await;
         clog::release_all().await;
 
@@ -670,6 +681,11 @@ where
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
         }
+        // Spells swap links that nothing else changes before GST: not in a
+        // continuation or a crash run, which cut the network later.
+        if runner.is_none() && crash.is_none() {
+            slow::spells(&context, &oracle, &participants);
+        }
 
         // Consensus genesis commitment must equal the marshal genesis block's
         // commitment so view-1 proposals link to the block marshal already
@@ -958,12 +974,14 @@ where
             honest_apps.push((idx, application));
         }
 
+        // A run with a crash or with slow links lasts until GST.
+        let gst = (crash.is_some() || slow::slowed_run()).then(|| context.current() + FAULT_PHASE);
+
         // The crash: after the lead-in, cut the network; then stop the node's whole
         // task tree, let its storage go, and restart it on the same storage and
         // sink behind the cut, before GST. Its new incarnation's first delivery is
         // recorded as a restart.
         let mut restarts = Vec::new();
-        let gst = crash.map(|_| context.current() + FAULT_PHASE);
         if let (Some(plan), Some((node, application, header_mismatch))) = (crash, crashed) {
             let idx = plan.victim;
             context.sleep(plan.start).await;
@@ -1356,6 +1374,15 @@ pub(crate) mod seams {
         /// A crashed node restarted at the given simulated time, with its restart
         /// marker.
         Restarted(Duration, usize, super::Restart),
+        /// The shard checks ran at the given simulated time over these cache
+        /// gauge samples.
+        ShardsChecked(Duration, Vec<String>),
+        /// RB-2 judged an incarnation of a node at the given simulated time over
+        /// these `(view, still cached)` votes.
+        EvictionJudged(Duration, usize, u32, Vec<(super::View, bool)>),
+        /// The held-block probe discarded, at the given simulated time, a hold of
+        /// a node's incarnation that was no longer installed.
+        HoldDiscarded(Duration, usize, u32),
         /// A victim's buffer adapter answered the `lookup`th lookup of the planned
         /// block: `found` when the answer is a block, `acted` when the leader's
         /// messages were delivered in this lookup, `still` when the engine holds the
@@ -1371,6 +1398,28 @@ pub(crate) mod seams {
     thread_local! {
         static RAISED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static HELD_LOOKUP: RefCell<Option<(usize, Duration)>> = const { RefCell::new(None) };
+    }
+
+    /// Makes the held-block probe of this thread's next run keep the first
+    /// answer of `node` that holds a block until the simulated time `until`
+    /// before recording it.
+    pub(crate) fn hold_lookup(node: usize, until: Duration) {
+        HELD_LOOKUP.with(|held| *held.borrow_mut() = Some((node, until)));
+    }
+
+    /// The time until which the probe keeps this answer of `node`, once.
+    pub(super) fn take_held_lookup(node: usize) -> Option<Duration> {
+        HELD_LOOKUP.with(|held| {
+            let mut held = held.borrow_mut();
+            let until = held
+                .filter(|(held, _)| *held == node)
+                .map(|(_, until)| until);
+            if until.is_some() {
+                *held = None;
+            }
+            until
+        })
     }
 
     /// Makes the phase-2 target of each node in `nodes` unreachable on this
@@ -1380,9 +1429,10 @@ pub(crate) mod seams {
         TRACE.with(|trace| trace.borrow_mut().clear());
     }
 
-    /// Clears the forced misses and the trace.
+    /// Clears the forced misses, the held lookup and the trace.
     pub(crate) fn reset() {
         force_phase2_miss(Vec::new());
+        HELD_LOOKUP.with(|held| *held.borrow_mut() = None);
     }
 
     /// Takes the steps recorded on this thread so far.
@@ -1424,6 +1474,211 @@ where
 {
     let run = run_coding_disrupter_observed::<P>(input, poison, hook);
     (run.state, run.end)
+}
+
+/// RD-1, as `no_dropped_shards` judges it, and RB-1 over the current metrics of
+/// `context`, which hold `engines` honest shard engines.
+fn check_shard_engines(
+    context: &deterministic::Context,
+    engines: usize,
+    no_dropped_shards: fn(&str),
+) {
+    let metrics = context.encode();
+    // RD-1: no honest shard engine dropped a decoded shard at a full mailbox.
+    no_dropped_shards(&metrics);
+
+    // RB-1: every honest shard engine keeps its reconstructed-block cache
+    // within the record window.
+    let lines: Vec<&str> = metrics
+        .lines()
+        .filter(|line| !line.starts_with('#') && line.contains("reconstructed_blocks_cache_count"))
+        .collect();
+    let gauges: Vec<u64> = lines
+        .iter()
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .map(|value| value as u64)
+        .collect();
+    assert_eq!(
+        gauges.len(),
+        engines,
+        "RB-1: expected {engines} cache gauges, found {}",
+        gauges.len()
+    );
+    coding_disrupter::check_cache_bound(&gauges, SHARD_RECORDS.get());
+    #[cfg(test)]
+    seams::push(seams::Event::ShardsChecked(
+        context.current().epoch(),
+        lines.iter().map(|line| line.to_string()).collect(),
+    ));
+}
+
+/// RB-2 over one incarnation of a node's shard engine: a node that still
+/// caches a forged block of `log` still caches every block it finalize-voted at
+/// a later view and its shard engine held when the vote was logged, as the
+/// incarnation's holds record them. The finalized commitments are queried
+/// before the forged ones.
+async fn check_eviction<P: Simplex>(
+    context: &deterministic::Context,
+    engine: &Incarnation<ShardsMailbox<P>, CommitmentOf<P>>,
+    log: &LeaderLog<P>,
+) {
+    let Incarnation {
+        node: idx,
+        incarnation,
+        mailbox: shards,
+        holds: held,
+    } = engine;
+    let (idx, incarnation) = (*idx, *incarnation);
+    let mut voted: Vec<(View, CommitmentOf<P>)> = log
+        .finalized
+        .iter()
+        .filter(|(_, signer, _)| usize::try_from(signer.get()).is_ok_and(|s| s == idx))
+        .map(|(view, _, commitment)| (*view, *commitment))
+        .filter(|vote| held.contains(vote))
+        .collect();
+    voted.sort();
+    voted.dedup();
+    let mut later = Vec::with_capacity(voted.len());
+    for (view, commitment) in voted {
+        later.push((view, shards.get(commitment).await.is_some()));
+    }
+    let mut forged_cached = Vec::with_capacity(log.forged.len());
+    for (view, commitment) in &log.forged {
+        forged_cached.push((*view, shards.get(*commitment).await.is_some()));
+    }
+    coding_disrupter::check_eviction_order(idx, &forged_cached, &later);
+    #[cfg(test)]
+    seams::push(seams::Event::EvictionJudged(
+        context.current().epoch(),
+        idx,
+        incarnation,
+        later,
+    ));
+    #[cfg(not(test))]
+    let _ = (context, incarnation);
+}
+
+/// One incarnation of a node's shard engine and the holds the held-block probe
+/// recorded for it.
+#[derive(Debug, PartialEq)]
+struct Incarnation<M, C> {
+    node: usize,
+    incarnation: u32,
+    mailbox: M,
+    holds: Vec<(View, C)>,
+}
+
+/// The shard engine of each honest node, by incarnation, and the blocks the
+/// held-block probe saw each incarnation hold.
+///
+/// A hold is recorded only for the incarnation whose engine answered the
+/// lookup, and only while that incarnation is installed. Freezing a node takes
+/// its engine and holds out at once, so they are every hold that incarnation
+/// will have; installing the node's next incarnation starts an empty record
+/// that counts only votes logged from then on.
+struct HeldBlocks<M, C> {
+    engines: Vec<HeldEngine<M, C>>,
+}
+
+/// One honest node's entry in [`HeldBlocks`].
+struct HeldEngine<M, C> {
+    node: usize,
+    incarnation: u32,
+    /// The engine of the installed incarnation; `None` while the node is frozen.
+    mailbox: Option<M>,
+    /// The index in the leader log of the first vote this incarnation may hold.
+    first_vote: usize,
+    holds: Vec<(View, C)>,
+}
+
+impl<M: Clone, C> HeldBlocks<M, C> {
+    /// Incarnation 0 of every node in `engines`, counting every vote.
+    fn new(engines: Vec<(usize, M)>) -> Self {
+        Self {
+            engines: engines
+                .into_iter()
+                .map(|(node, mailbox)| HeldEngine {
+                    node,
+                    incarnation: 0,
+                    mailbox: Some(mailbox),
+                    first_vote: 0,
+                    holds: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn engine(&mut self, node: usize) -> Option<&mut HeldEngine<M, C>> {
+        self.engines.iter_mut().find(|engine| engine.node == node)
+    }
+
+    /// The installed incarnation of `node` and its engine, when that
+    /// incarnation may hold the vote at index `vote` of the leader log.
+    fn lookup(&mut self, node: usize, vote: usize) -> Option<(u32, M)> {
+        let engine = self.engine(node)?;
+        let mailbox = engine
+            .mailbox
+            .as_ref()
+            .filter(|_| vote >= engine.first_vote)?;
+        Some((engine.incarnation, mailbox.clone()))
+    }
+
+    /// Records that incarnation `incarnation` of `node` held the block of a
+    /// vote; returns false, recording nothing, when that incarnation is no
+    /// longer installed.
+    fn record(&mut self, node: usize, incarnation: u32, view: View, commitment: C) -> bool {
+        match self.engine(node) {
+            Some(engine) if engine.incarnation == incarnation && engine.mailbox.is_some() => {
+                engine.holds.push((view, commitment));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Freezes the installed incarnation of `node` and returns it with every
+    /// hold it will have.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `node` is not honest or is already frozen.
+    fn freeze(&mut self, node: usize) -> Incarnation<M, C> {
+        let engine = self.engine(node).expect("an honest node");
+        let mailbox = engine.mailbox.take().expect("an installed incarnation");
+        Incarnation {
+            node,
+            incarnation: engine.incarnation,
+            mailbox,
+            holds: std::mem::take(&mut engine.holds),
+        }
+    }
+
+    /// Installs the next incarnation of `node` on `mailbox`, which may hold the
+    /// votes from index `first_vote` of the leader log on.
+    fn install(&mut self, node: usize, mailbox: M, first_vote: usize) {
+        let engine = self.engine(node).expect("an honest node");
+        assert!(engine.mailbox.is_none(), "the old incarnation is frozen");
+        engine.incarnation += 1;
+        engine.mailbox = Some(mailbox);
+        engine.first_vote = first_vote;
+    }
+}
+
+impl<M: Clone, C: Clone> HeldBlocks<M, C> {
+    /// Every installed incarnation, with its holds so far.
+    fn installed(&self) -> Vec<Incarnation<M, C>> {
+        self.engines
+            .iter()
+            .filter_map(|engine| {
+                Some(Incarnation {
+                    node: engine.node,
+                    incarnation: engine.incarnation,
+                    mailbox: engine.mailbox.clone()?,
+                    holds: engine.holds.clone(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// What one coding disrupter case did, for tests.
@@ -1499,11 +1754,22 @@ where
 
         let required = input.required_containers;
         let liveness = Liveness::sampled(input.handoff, input.optimistic_views, input.term_length);
+        // The armed crash, as this run's plan. It runs only on the plain
+        // disrupter: no continuation and no poison.
+        let crash = crash::armed().map(|crash| {
+            assert!(
+                runner.is_none() && !poison,
+                "a crash plan runs only on the plain disrupter"
+            );
+            crash.plan(&input.partition)
+        });
 
-        // A continuation applies the partition at its release.
+        // A continuation applies the partition at its release; a crash run holds its
+        // plan's cut, from the end of its lead-in.
         let pre_gst_partition: Option<SetPartition> = input.partition.set_partition().copied();
         if let Some(partition) = pre_gst_partition.as_ref()
             && runner.is_none()
+            && crash.is_none()
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
         }
@@ -1536,7 +1802,134 @@ where
         let mut honest_apps: Vec<(usize, Application<CodingB<P>>)> = Vec::new();
         let mut honest_shards = Vec::new();
         let leader_log = Arc::new(Mutex::new(LeaderLog::<P>::default()));
+        let header_mismatch = || {
+            HeaderMismatchInvariant::<P, FaultyConfig, CommitmentOf<P>>::coding(
+                ApplicationChoice::AlwaysAccept,
+                faulty_config,
+                always_accepts::<CodingCtx<P>>,
+                block_contexts.clone(),
+                stack_label.clone(),
+            )
+        };
 
+        // Builds honest node `idx` on its engine `channels`, with every task under
+        // `parent`: the coding marshal stack with its shard engine plus the Simplex
+        // engine, behind the runner's `tap` under a continuation. Its activities and
+        // automaton carry coding commitments, which the taps do not record. A restart
+        // passes the node's sink as `application` and its `header_mismatch`, so both
+        // span its incarnations; a nonzero `ack_delay` makes its application slow to
+        // acknowledge. Returns the sink, the shard engine's mailbox and the height
+        // the node's marshal dispatches first.
+        let start_honest =
+            async |oracle: &mut commonware_p2p::simulated::Oracle<
+                PublicKeyOf<P>,
+                deterministic::Context,
+            >,
+                   parent: &deterministic::Context,
+                   idx: usize,
+                   channels: NetworkChannels<PublicKeyOf<P>>,
+                   tap: Option<&Arc<ReplicaTap<P>>>,
+                   application: Option<Application<CodingB<P>>>,
+                   header_mismatch: HeaderMismatchInvariant<P, FaultyConfig, CommitmentOf<P>>,
+                   ack_delay: Duration| {
+                let validator = &participants[idx];
+                let scheme = schemes[idx].clone();
+                let validator_ctx = parent
+                    .child("validator")
+                    .with_attribute("public_key", validator);
+                let provider = ConstantProvider::new(scheme.clone());
+                let node = setup_validator_coding_recorded::<P>(
+                    validator_ctx.child("marshal"),
+                    oracle,
+                    validator.clone(),
+                    provider.clone(),
+                    genesis.clone(),
+                    MAX_PENDING_ACKS,
+                    None,
+                    idx,
+                    stack_label.clone(),
+                    shards_mailbox_size,
+                    tap,
+                    claims_rng.as_ref().map(|_| participants.clone()),
+                    application,
+                    ack_delay,
+                )
+                .await;
+                if let Some(rng) = &claims_rng {
+                    drop(coding_disrupter::start_claims::<P>(
+                        &validator_ctx,
+                        idx,
+                        node.mailbox.clone(),
+                        rng.clone(),
+                        participants[BYZANTINE_IDX].clone(),
+                    ));
+                }
+                if let Some(tap) = tap {
+                    tap.set_reads(Arc::new(CodingReads::<P>::new(node.mailbox.clone())));
+                }
+                let built = (
+                    node.application.clone(),
+                    node.shards.clone(),
+                    node.dispatch_from,
+                );
+
+                let application = DigestLookups::<P, _>::new(
+                    AlwaysAcceptBlockBuilderApp::<CodingCtx<P>, SchemeOf<P>, CodingB<P>>::new(
+                        NodeRole::Honest,
+                        input.handoff,
+                        None,
+                    )
+                    .with_ancestry_depth(ancestry_depth)
+                    .with_block_contexts(block_contexts.clone()),
+                    digest_lookups.then(|| node.mailbox.clone()),
+                );
+                let marshaled = coding_marshaled::<P, _>(
+                    &validator_ctx,
+                    provider,
+                    application,
+                    node.mailbox.clone(),
+                    node.shards,
+                );
+                let observed = ObservedMarshal {
+                    validator: idx,
+                    probe_input: probe_input.clone(),
+                    context: Arc::new(Mutex::new(validator_ctx.child("automaton_invariants"))),
+                    inner: marshaled.clone(),
+                    certification_agreement: certification_agreement.clone(),
+                    header_mismatch,
+                    verified: None,
+                    refused_blocks: None,
+                };
+                let (vote, certificate, resolver) = channels;
+                let (vote_sender, vote_receiver) = vote;
+                let (certificate_sender, certificate_receiver) = certificate;
+                let (resolver_sender, resolver_receiver) = resolver;
+                drop(start_engine_coding_with_networks::<P, _, _, _, _>(
+                    validator_ctx,
+                    tap_blocker(tap, oracle.control(validator.clone())),
+                    validator.clone(),
+                    scheme,
+                    tap_elector(tap, P::elector(input.term_length, input.optimistic_views)),
+                    observed,
+                    marshaled.clone(),
+                    tap_finalized(tap, marshaled),
+                    genesis_commitment,
+                    input.forwarding,
+                    (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
+                    (
+                        certificate_sender,
+                        gate(tap, certificate_receiver, Channel::Certificate),
+                    ),
+                    (
+                        resolver_sender,
+                        gate(tap, resolver_receiver, Channel::Resolver),
+                    ),
+                ));
+                built
+            };
+
+        // The crashed node, once built: its task, its sink and its header check.
+        let mut crashed = None;
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
             let validator_ctx = context
@@ -1607,102 +2000,43 @@ where
                 continue;
             }
 
-            // Honest validator, behind the runner's taps under a continuation. Its
-            // activities and automaton carry coding commitments, which the taps do not
-            // record.
+            // Honest validator, behind the runner's taps under a continuation.
             let tap = runner.as_ref().and_then(|runner| runner.tap(idx));
-            let tap = tap.as_ref();
-            let (vote, certificate, resolver) =
-                register_engine_networks::<P>(&oracle, validator.clone()).await;
-            let provider = ConstantProvider::new(scheme.clone());
-            let node = setup_validator_coding_recorded::<P>(
-                validator_ctx.child("marshal"),
-                &mut oracle,
-                validator.clone(),
-                provider.clone(),
-                genesis.clone(),
-                MAX_PENDING_ACKS,
-                None,
-                idx,
-                stack_label.clone(),
-                shards_mailbox_size,
-                tap,
-                claims_rng.as_ref().map(|_| participants.clone()),
-            )
-            .await;
-            if let Some(rng) = &claims_rng {
-                drop(coding_disrupter::start_claims::<P>(
-                    &validator_ctx,
-                    idx,
-                    node.mailbox.clone(),
-                    rng.clone(),
-                    participants[BYZANTINE_IDX].clone(),
-                ));
-            }
-            if let Some(tap) = tap {
-                tap.set_reads(Arc::new(CodingReads::<P>::new(node.mailbox.clone())));
-            }
-            honest_apps.push((idx, node.application.clone()));
-            honest_shards.push((idx, node.shards.clone()));
-
-            let application = DigestLookups::<P, _>::new(
-                AlwaysAcceptBlockBuilderApp::<CodingCtx<P>, SchemeOf<P>, CodingB<P>>::new(
-                    NodeRole::Honest,
-                    input.handoff,
-                    None,
-                )
-                .with_ancestry_depth(ancestry_depth)
-                .with_block_contexts(block_contexts.clone()),
-                digest_lookups.then(|| node.mailbox.clone()),
-            );
-            let marshaled = coding_marshaled::<P, _>(
-                &validator_ctx,
-                provider,
-                application,
-                node.mailbox.clone(),
-                node.shards,
-            );
-            let observed = ObservedMarshal {
-                validator: idx,
-                probe_input: probe_input.clone(),
-                context: Arc::new(Mutex::new(validator_ctx.child("automaton_invariants"))),
-                inner: marshaled.clone(),
-                certification_agreement: certification_agreement.clone(),
-                header_mismatch:
-                    HeaderMismatchInvariant::<P, FaultyConfig, CommitmentOf<P>>::coding(
-                        ApplicationChoice::AlwaysAccept,
-                        faulty_config,
-                        always_accepts::<CodingCtx<P>>,
-                        block_contexts.clone(),
-                        stack_label.clone(),
-                    ),
-                verified: None,
-                refused_blocks: None,
+            let channels = register_engine_networks::<P>(&oracle, validator.clone()).await;
+            let (application, shards, _) = match crash {
+                Some(plan) if plan.victim == idx => {
+                    let (node, parent) = node_task(&context).await;
+                    let header_mismatch = header_mismatch();
+                    let built = start_honest(
+                        &mut oracle,
+                        &parent,
+                        idx,
+                        channels,
+                        tap.as_ref(),
+                        None,
+                        header_mismatch.clone(),
+                        plan.ack_delay,
+                    )
+                    .await;
+                    crashed = Some((node, built.0.clone(), header_mismatch));
+                    built
+                }
+                _ => {
+                    start_honest(
+                        &mut oracle,
+                        &context,
+                        idx,
+                        channels,
+                        tap.as_ref(),
+                        None,
+                        header_mismatch(),
+                        Duration::ZERO,
+                    )
+                    .await
+                }
             };
-            let (vote_sender, vote_receiver) = vote;
-            let (certificate_sender, certificate_receiver) = certificate;
-            let (resolver_sender, resolver_receiver) = resolver;
-            drop(start_engine_coding_with_networks::<P, _, _, _, _>(
-                validator_ctx,
-                tap_blocker(tap, oracle.control(validator.clone())),
-                validator.clone(),
-                scheme,
-                tap_elector(tap, P::elector(input.term_length, input.optimistic_views)),
-                observed,
-                marshaled.clone(),
-                tap_finalized(tap, marshaled),
-                genesis_commitment,
-                input.forwarding,
-                (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
-                (
-                    certificate_sender,
-                    gate(tap, certificate_receiver, Channel::Certificate),
-                ),
-                (
-                    resolver_sender,
-                    gate(tap, resolver_receiver, Channel::Resolver),
-                ),
-            ));
+            honest_apps.push((idx, application));
+            honest_shards.push((idx, shards));
         }
 
         // RB-2 judges only blocks a node's shard engine held. A node can also
@@ -1710,9 +2044,11 @@ where
         // shard engine, so in a forged-height run a probe asks the voter's engine
         // for the block as soon as its finalize vote is logged. A poison run
         // never forges heights and starts no probe.
-        let held = Arc::new(Mutex::new(Vec::<(usize, View, CommitmentOf<P>)>::new()));
+        // A crash freezes the node's shard engine in `held` and its restart
+        // installs the next incarnation.
+        let honest = honest_shards.len();
+        let held = Arc::new(Mutex::new(HeldBlocks::new(honest_shards)));
         if !poison && input.height_offset != HeightOffset::Zero {
-            let shards = honest_shards.clone();
             let log = leader_log.clone();
             let held = held.clone();
             context
@@ -1720,25 +2056,106 @@ where
                 .spawn(move |context| async move {
                     let mut seen = 0;
                     loop {
-                        let votes = {
+                        let (first, votes) = {
                             let log = log.lock();
                             let votes = log.finalized[seen..].to_vec();
+                            let first = seen;
                             seen = log.finalized.len();
-                            votes
+                            (first, votes)
                         };
-                        for (view, signer, commitment) in votes {
-                            let Some((idx, engine)) = shards.iter().find(|(idx, _)| {
-                                usize::try_from(signer.get()).is_ok_and(|s| s == *idx)
-                            }) else {
+                        for (vote, (view, signer, commitment)) in (first..).zip(votes) {
+                            let Ok(idx) = usize::try_from(signer.get()) else {
                                 continue;
                             };
-                            if engine.get(commitment).await.is_some() {
-                                held.lock().push((*idx, view, commitment));
+                            let Some((incarnation, engine)) = held.lock().lookup(idx, vote) else {
+                                continue;
+                            };
+                            if engine.get(commitment).await.is_none() {
+                                continue;
+                            }
+                            #[cfg(test)]
+                            if let Some(until) = seams::take_held_lookup(idx) {
+                                let now = context.current().epoch();
+                                context.sleep(until.saturating_sub(now)).await;
+                            }
+                            // The answer counts only for the incarnation that gave it,
+                            // while that incarnation is still installed.
+                            if !held.lock().record(idx, incarnation, view, commitment) {
+                                #[cfg(test)]
+                                seams::push(seams::Event::HoldDiscarded(
+                                    context.current().epoch(),
+                                    idx,
+                                    incarnation,
+                                ));
                             }
                         }
                         context.sleep(POLL).await;
                     }
                 });
+        }
+
+        // The crash: after the lead-in, cut the network; then stop the node's whole
+        // task tree, shard engine included, let its storage go, and restart it on
+        // the same storage and sink behind the cut, before GST. Its new
+        // incarnation's first delivery is recorded as a restart.
+        let mut restarts = Vec::new();
+        let gst = crash.map(|_| context.current() + FAULT_PHASE);
+        if let (Some(plan), Some((node, application, header_mismatch))) = (crash, crashed) {
+            let idx = plan.victim;
+            context.sleep(plan.start).await;
+            apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
+            context.sleep(plan.isolate).await;
+            // The shard checks judge the node's first incarnation now: RB-2 on the
+            // holds of its shard engine, frozen first so that no hold reaches that
+            // incarnation after its judgment, the others on its metrics, which go
+            // with its tasks. A crash can come before the first decode, so RD-1 here
+            // needs no sample; the end check keeps its blind guard.
+            let frozen = held.lock().freeze(idx);
+            let log = leader_log.lock().clone();
+            check_eviction::<P>(&context, &frozen, &log).await;
+            check_shard_engines(
+                &context,
+                honest,
+                coding_disrupter::check_no_dropped_shards_so_far,
+            );
+            node.abort();
+            let _ = node.await;
+            // Every task of the node was aborted at once, so the executor drops them
+            // all in one pass. The wait goes a pass at a time until the voter
+            // journal is free; one more pass then frees the rest of the node's storage.
+            release_voter_journal::<SchemeOf<P>, CommitmentOf<P>>(
+                context.child("crash"),
+                &schemes[idx],
+                &format!("engine-{}", participants[idx]),
+            )
+            .await;
+            reschedule().await;
+            context.sleep(plan.down).await;
+            let (_node, parent) = node_task(&context).await;
+            let channels = register_engine_networks::<P>(&oracle, participants[idx].clone()).await;
+            let at = application.delivered().len();
+            let (_, shards, from) = start_honest(
+                &mut oracle,
+                &parent,
+                idx,
+                channels,
+                None,
+                Some(application),
+                header_mismatch,
+                Duration::ZERO,
+            )
+            .await;
+            // The new shard engine starts with an empty cache, so RB-2 judges it
+            // only on votes logged from now on.
+            let first_vote = leader_log.lock().finalized.len();
+            held.lock().install(idx, shards, first_vote);
+            #[cfg(test)]
+            seams::push(seams::Event::Restarted(
+                context.current().epoch(),
+                idx,
+                Restart { at, from },
+            ));
+            restarts.push((idx, vec![Restart { at, from }]));
         }
 
         if let Some(runner) = runner.as_mut() {
@@ -1769,7 +2186,7 @@ where
                 &honest_apps,
                 required,
                 liveness,
-                None,
+                gst,
                 None,
             )
             .await;
@@ -1779,7 +2196,7 @@ where
             &honest_apps,
             genesis_digest,
             commonware_consensus::types::Height::zero(),
-            &[],
+            &restarts,
             &|_| false,
             None,
         );
@@ -1805,57 +2222,13 @@ where
         if cfg!(debug_assertions) {
             eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
         }
-        // RD-1: no honest shard engine dropped a decoded shard at a full mailbox.
-        coding_disrupter::check_no_dropped_shards(&context.encode());
         let end = context.current().epoch();
+        check_shard_engines(&context, honest, coding_disrupter::check_no_dropped_shards);
 
-        // RB-1: every honest shard engine keeps its reconstructed-block cache
-        // within the record window.
-        let metrics = context.encode();
-        let gauges: Vec<u64> = metrics
-            .lines()
-            .filter(|line| {
-                !line.starts_with('#') && line.contains("reconstructed_blocks_cache_count")
-            })
-            .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
-            .map(|value| value as u64)
-            .collect();
-        assert_eq!(
-            gauges.len(),
-            honest_shards.len(),
-            "RB-1: expected {} cache gauges, found {}",
-            honest_shards.len(),
-            gauges.len()
-        );
-        coding_disrupter::check_cache_bound(&gauges, SHARD_RECORDS.get());
-
-        // RB-2: a node that still caches a forged block still caches every
-        // block it finalize-voted at a later view and its shard engine held
-        // when the vote was logged. The finalized commitments are queried
-        // before the forged ones.
-        let (forged, finalized) = {
-            let log = leader_log.lock();
-            (log.forged.clone(), log.finalized.clone())
-        };
-        let held = held.lock().clone();
-        for (idx, shards) in &honest_shards {
-            let mut voted: Vec<(View, CommitmentOf<P>)> = finalized
-                .iter()
-                .filter(|(_, signer, _)| usize::try_from(signer.get()).is_ok_and(|s| s == *idx))
-                .map(|(view, _, commitment)| (*view, *commitment))
-                .filter(|(view, commitment)| held.contains(&(*idx, *view, *commitment)))
-                .collect();
-            voted.sort();
-            voted.dedup();
-            let mut later = Vec::with_capacity(voted.len());
-            for (view, commitment) in voted {
-                later.push((view, shards.get(commitment).await.is_some()));
-            }
-            let mut forged_cached = Vec::with_capacity(forged.len());
-            for (view, commitment) in &forged {
-                forged_cached.push((*view, shards.get(*commitment).await.is_some()));
-            }
-            coding_disrupter::check_eviction_order(*idx, &forged_cached, &later);
+        let log = leader_log.lock().clone();
+        let installed = held.lock().installed();
+        for engine in &installed {
+            check_eviction::<P>(&context, engine, &log).await;
         }
 
         CodingRun {
@@ -2185,6 +2558,348 @@ mod tests {
             crash: Some(crash),
         }
         .run(|input| run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None));
+    }
+
+    /// The shard checks of a run: when each ran and the cache gauges it read.
+    type ShardChecks = Vec<(Duration, Vec<String>)>;
+
+    /// Runs the coding disrupter on `input` with `crash` armed and returns the
+    /// run, its restart events and its shard-check events.
+    fn coding_crash_run(
+        input: MarshalDisrupterInput,
+        crash: Crash,
+    ) -> (CodingRun, Vec<seams::Event>, ShardChecks) {
+        seams::reset();
+        let run = Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run(|input| run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None));
+        let (mut restarts, mut checks) = (Vec::new(), Vec::new());
+        for event in seams::take_trace() {
+            match event {
+                seams::Event::Restarted(..) => restarts.push(event),
+                seams::Event::ShardsChecked(at, gauges) => checks.push((at, gauges)),
+                _ => {}
+            }
+        }
+        (run, restarts, checks)
+    }
+
+    /// [`restarted`] over the delivery histories of a coding run.
+    fn coding_restarted(
+        run: &CodingRun,
+        restarts: &[seams::Event],
+    ) -> (usize, Duration, Restart, Vec<(Height, Sha256Digest)>) {
+        let [seams::Event::Restarted(restarted_at, node, restart)] = restarts else {
+            panic!("one restart: {restarts:?}");
+        };
+        let (_, delivered) = run.delivered.iter().find(|(idx, _)| idx == node).unwrap();
+        (*node, *restarted_at, *restart, delivered.clone())
+    }
+
+    /// A crashed coding node restarts, shard engine included, on its own
+    /// storage behind the cut before GST, delivers from its recovered height,
+    /// and after GST delivers past the tip it held when it crashed. The shard
+    /// checks judge every honest engine just before the abort, the crashed
+    /// node's first incarnation included, and again at the end, its new
+    /// incarnation included.
+    #[test]
+    fn coding_crash_restarts_and_catches_up() {
+        let input = smoke_input(vec![0], 3);
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        let plan = crash.plan(&input.partition);
+        let (run, restarts, checks) = coding_crash_run(input, crash);
+        let (node, restarted_at, restart, delivered) = coding_restarted(&run, &restarts);
+        assert_eq!(node, plan.victim);
+        assert!(
+            restarted_at >= crash.start + crash.isolate + crash.down && restarted_at < FAULT_PHASE,
+            "{restarted_at:?}"
+        );
+        assert!(run.end > FAULT_PHASE, "{:?}", run.end);
+        assert!(tip(&delivered[..restart.at]).get() > 0, "{delivered:?}");
+        assert_eq!(delivered[restart.at].0, restart.from, "{delivered:?}");
+        assert!(
+            tip(&delivered[restart.at..]) > tip(&delivered[..restart.at]),
+            "{delivered:?}"
+        );
+        let [(crashed_at, before), (ended_at, after)] = &checks[..] else {
+            panic!("two shard checks: {checks:?}");
+        };
+        assert!(
+            *crashed_at >= crash.start + crash.isolate && *crashed_at < restarted_at,
+            "{crashed_at:?}"
+        );
+        assert_eq!(*ended_at, run.end);
+        for gauges in [before, after] {
+            assert_eq!(gauges.len(), NUM_VALIDATORS as usize - 1, "{gauges:?}");
+            assert_eq!(
+                gauges
+                    .iter()
+                    .filter(|line| line.starts_with("node_"))
+                    .count(),
+                1,
+                "{gauges:?}"
+            );
+        }
+    }
+
+    /// A slow application leaves coding deliveries unacknowledged at the
+    /// crash: the restarted marshal recovers below the last delivery before
+    /// the crash and replays at least two heights, each with the digest it
+    /// delivered before.
+    #[test]
+    fn coding_crash_replays_unacknowledged_deliveries() {
+        let crash = Crash {
+            ack_delay: Duration::from_secs(1),
+            ..crash(
+                Duration::from_secs(3),
+                Duration::ZERO,
+                Duration::from_secs(1),
+            )
+        };
+        let (run, restarts, _) = coding_crash_run(smoke_input(vec![0], 3), crash);
+        let (_, _, restart, delivered) = coding_restarted(&run, &restarts);
+        let (old, new) = delivered.split_at(restart.at);
+        let before = tip(old);
+        assert!(
+            restart.from < before,
+            "recovered at {:?}, last delivery {before:?}",
+            restart.from
+        );
+        let replayed: Vec<_> = new
+            .iter()
+            .take_while(|(height, _)| *height <= before)
+            .collect();
+        assert!(replayed.len() >= 2, "{delivered:?}");
+        for (height, digest) in replayed {
+            assert!(
+                old.contains(&(*height, *digest)),
+                "height {height:?} replayed with another digest: {delivered:?}"
+            );
+        }
+    }
+
+    /// One RB-2 judgment: when, which incarnation, and the `(view, still cached)`
+    /// votes it judged.
+    type Judgment = (Duration, u32, Vec<(View, bool)>);
+
+    /// What a forged-height coding crash run did to its crashed node.
+    struct ForgedCrash {
+        crash: Crash,
+        end: Duration,
+        restarted_at: Duration,
+        /// RB-2's judgments of the node.
+        judged: Vec<Judgment>,
+        /// When the probe discarded a hold of the node, and of which incarnation.
+        discarded: Vec<(Duration, u32)>,
+    }
+
+    /// A forged-height coding crash run whose probe keeps the crashed node's
+    /// first answer that holds a block until `hold`, when given.
+    fn forged_crash_run(hold: Option<Duration>) -> ForgedCrash {
+        let input = MarshalDisrupterInput {
+            height_offset: HeightOffset::One,
+            ..smoke_input(vec![0], 3)
+        };
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        let victim = crash.plan(&input.partition).victim;
+        seams::reset();
+        if let Some(until) = hold {
+            seams::hold_lookup(victim, until);
+        }
+        let run = Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run(|input| run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None));
+        let (mut judged, mut discarded, mut restarted_at) = (Vec::new(), Vec::new(), None);
+        for event in seams::take_trace() {
+            match event {
+                seams::Event::EvictionJudged(at, idx, incarnation, later) if idx == victim => {
+                    judged.push((at, incarnation, later));
+                }
+                seams::Event::HoldDiscarded(at, idx, incarnation) if idx == victim => {
+                    discarded.push((at, incarnation));
+                }
+                seams::Event::Restarted(at, ..) => restarted_at = Some(at),
+                _ => {}
+            }
+        }
+        ForgedCrash {
+            crash,
+            end: run.end,
+            restarted_at: restarted_at.expect("one restart"),
+            judged,
+            discarded,
+        }
+    }
+
+    /// In a forged-height crash run, RB-2 judges the crashed node once per
+    /// incarnation: its first shard engine just before the abort, on the holds
+    /// of that incarnation, and its new one at the end, only on holds it saw.
+    /// Every block the new engine was judged on is still cached, since its cache
+    /// never held what the first engine held.
+    #[test]
+    fn coding_crash_judges_eviction_per_incarnation() {
+        let run = forged_crash_run(None);
+        let [(crashed_at, 0, first), (ended_at, 1, second)] = &run.judged[..] else {
+            panic!("incarnations 0 and 1 judged: {:?}", run.judged);
+        };
+        assert!(
+            *crashed_at >= run.crash.start + run.crash.isolate && *crashed_at < run.restarted_at,
+            "{crashed_at:?}"
+        );
+        assert!(*ended_at >= run.end, "{ended_at:?}");
+        assert!(!first.is_empty() && !second.is_empty(), "{:?}", run.judged);
+        assert!(second.iter().all(|(_, cached)| *cached), "{second:?}");
+        assert!(run.discarded.is_empty(), "{:?}", run.discarded);
+    }
+
+    /// An answer of the crashed node's first shard engine that the probe gets
+    /// before the crash but records only after the freeze (4 s) or after the
+    /// restart (8 s) is discarded: it reaches neither judgment, and RB-2 still
+    /// judges the new engine on its own holds, all still cached.
+    #[test]
+    fn coding_crash_discards_a_hold_held_across_the_boundary() {
+        for until in [Duration::from_secs(4), Duration::from_secs(8)] {
+            let run = forged_crash_run(Some(until));
+            assert_eq!(run.discarded, [(until, 0)], "until {until:?}");
+            let [(crashed_at, 0, _), (_, 1, second)] = &run.judged[..] else {
+                panic!(
+                    "until {until:?}: incarnations 0 and 1 judged: {:?}",
+                    run.judged
+                );
+            };
+            // The answer came back before the freeze and is recorded after it.
+            assert!(
+                *crashed_at < until,
+                "until {until:?}: froze at {crashed_at:?}"
+            );
+            assert_eq!(until > run.restarted_at, until == Duration::from_secs(8));
+            assert!(!second.is_empty(), "until {until:?}: {:?}", run.judged);
+            assert!(
+                second.iter().all(|(_, cached)| *cached),
+                "until {until:?}: {second:?}"
+            );
+        }
+    }
+
+    /// A lookup answered by an incarnation counts only while that incarnation
+    /// is installed: an answer recorded after its freeze or after the next
+    /// install is discarded, the frozen holds are final, and the next
+    /// incarnation counts only votes logged from its install on.
+    #[test]
+    fn held_blocks_keep_each_hold_with_its_incarnation() {
+        let mut held = HeldBlocks::<&str, u8>::new(vec![(1, "old"), (2, "other")]);
+        let (early, _) = held.lookup(1, 0).unwrap();
+        let (late, _) = held.lookup(1, 1).unwrap();
+        assert!(held.record(1, early, View::new(1), 1));
+        assert_eq!(
+            held.freeze(1),
+            Incarnation {
+                node: 1,
+                incarnation: 0,
+                mailbox: "old",
+                holds: vec![(View::new(1), 1)],
+            }
+        );
+        assert!(!held.record(1, late, View::new(2), 2));
+        assert_eq!(held.lookup(1, 2), None);
+        held.install(1, "new", 3);
+        assert!(!held.record(1, late, View::new(2), 2));
+        assert_eq!(held.lookup(1, 2), None);
+        assert_eq!(held.lookup(1, 3), Some((1, "new")));
+        assert!(held.record(1, 1, View::new(4), 4));
+        assert!(held.record(2, 0, View::new(4), 5));
+        assert_eq!(
+            held.installed(),
+            [
+                Incarnation {
+                    node: 1,
+                    incarnation: 1,
+                    mailbox: "new",
+                    holds: vec![(View::new(4), 4)],
+                },
+                Incarnation {
+                    node: 2,
+                    incarnation: 0,
+                    mailbox: "other",
+                    holds: vec![(View::new(4), 5)],
+                },
+            ]
+        );
+    }
+
+    /// The earliest and the latest crash of a plan on the coding stack: each
+    /// restarts once, before GST, and the run passes its checks.
+    #[test]
+    fn coding_earliest_and_latest_crash_restart_before_gst() {
+        let earliest = crash(Duration::ZERO, Duration::ZERO, clog::CLOG_STEP);
+        let latest = crash(crash::MAX_START, crash::MAX_ISOLATE, crash::MAX_DOWN);
+        for crash in [earliest, latest] {
+            let input = smoke_input(vec![0], 3);
+            let plan = crash.plan(&input.partition);
+            let (run, restarts, _) = coding_crash_run(input, crash);
+            let (node, restarted_at, restart, delivered) = coding_restarted(&run, &restarts);
+            assert_eq!(node, plan.victim);
+            assert!(
+                restarted_at < FAULT_PHASE && run.end > FAULT_PHASE,
+                "{crash:?}: restarted at {restarted_at:?}, ended at {:?}",
+                run.end
+            );
+            let before = delivered[..restart.at]
+                .iter()
+                .map(|(height, _)| *height)
+                .max();
+            assert!(
+                before.is_none_or(|before| before.get() < MAX_REQUIRED)
+                    && tip(&delivered[restart.at..]) > before.unwrap_or_default(),
+                "{crash:?}: {delivered:?}"
+            );
+        }
+    }
+
+    /// The shard checks on metrics without a decode sample: the mode of the
+    /// snapshot before an early abort passes, the mode of the end of a run
+    /// fails blind.
+    #[test]
+    #[should_panic(expected = "RD-1 blind")]
+    fn shard_checks_need_a_decode_only_at_the_end() {
+        deterministic::Runner::default().start(|context| async move {
+            check_shard_engines(
+                &context,
+                0,
+                coding_disrupter::check_no_dropped_shards_so_far,
+            );
+            check_shard_engines(&context, 0, coding_disrupter::check_no_dropped_shards);
+        });
+    }
+
+    /// The liveness check of a coding crash run covers the restarted node.
+    #[test]
+    #[should_panic(expected = "no post-GST progress")]
+    fn coding_crash_run_requires_the_restarted_node_to_progress() {
+        let input = smoke_input(vec![0], 3);
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        seams::force_phase2_miss(vec![crash.plan(&input.partition).victim]);
+        Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
     }
 
     /// The extensions: three-view terms, a lookahead of two and `handoff`.
@@ -2564,6 +3279,178 @@ mod tests {
             }
         }
         assert!(any_scope > 0 && other > 0, "{any_scope} {other}");
+    }
+
+    /// Runs the disrupter on `input` with `plan` armed, over the inline wrapper
+    /// when `inline`, else the deferred one, and returns the run's end and the
+    /// links the slow layer gave.
+    fn slow_run(
+        inline: bool,
+        input: MarshalDisrupterInput,
+        plan: slow::SlowPlan,
+    ) -> (Duration, Vec<slow::LinkCall>) {
+        slow::Slowed { inner: input, plan }.run(|input| {
+            let (_, end, _) = if inline {
+                run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+                    MarshalChoice::Inline,
+                    input,
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None)
+            };
+            (end, slow::log())
+        })
+    }
+
+    /// A connected degraded run with slow links, on either wrapper: until GST
+    /// each pair runs its class over its own link, the degraded link with its
+    /// success rate on the last node's six edges. The run lasts until GST, which
+    /// gives every pair its link back, the degraded ones included, and every
+    /// honest node then progresses.
+    #[test]
+    fn slow_classes_compose_with_degraded_links_and_end_at_gst() {
+        // `(sender + receiver) % 4` on each pair: classes 0, 1 and 3 on the last
+        // node's edges.
+        let plan = slow::SlowPlan::new(std::array::from_fn(|sender| {
+            std::array::from_fn(|receiver| {
+                if sender == receiver {
+                    0
+                } else {
+                    ((sender + receiver) % slow::CLASSES) as u8
+                }
+            })
+        }));
+        let last = NUM_VALIDATORS as usize - 1;
+        for inline in [false, true] {
+            let input = MarshalDisrupterInput {
+                degraded_network: true,
+                ..smoke_input(vec![0], 2)
+            };
+            let (end, log) = slow_run(inline, input, plan.clone());
+            assert!(end > FAULT_PHASE, "inline={inline} ends at {end:?}");
+            slow::check_log(&log, &plan, &slow::MARSHAL_CLASSES, |sender, receiver| {
+                if sender == last || receiver == last {
+                    degraded_link()
+                } else {
+                    LINK.clone()
+                }
+            });
+        }
+    }
+
+    /// A spell on a slowed degraded edge, on either wrapper: the edge runs its
+    /// class link `C`, then `C` with the spell's extra latency, then `C` again,
+    /// and from GST its degraded link `U`, all at the degraded success rate.
+    #[test]
+    fn a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_u() {
+        let ms = Duration::from_millis;
+        let mut classes = [[0u8; slow::NODES]; slow::NODES];
+        classes[3][2] = 1;
+        let spell = slow::Spell {
+            sender: 3,
+            receiver: 2,
+            start: ms(2_000),
+            length: ms(50),
+            extra: ms(1_000),
+        };
+        let plan = slow::SlowPlan::new(classes).with_spells(vec![spell]);
+        let delta = slow::MARSHAL_CLASSES[1];
+        let (degraded, class) = (degraded_link(), delta.apply(&degraded_link()));
+        for inline in [false, true] {
+            let input = MarshalDisrupterInput {
+                degraded_network: true,
+                ..smoke_input(vec![0], 2)
+            };
+            let (end, log) = slow_run(inline, input, plan.clone());
+            assert!(end > FAULT_PHASE, "inline={inline} ends at {end:?}");
+            let edge: Vec<_> = log
+                .iter()
+                .filter(|call| (call.sender, call.receiver) == (3, 2))
+                .map(|call| {
+                    (
+                        call.latency,
+                        call.jitter,
+                        call.success_rate,
+                        call.spell.is_some(),
+                        call.after_gst,
+                    )
+                })
+                .collect();
+            let (first, rate) = (delta.apply(&LINK), degraded.success_rate);
+            assert_eq!(
+                edge,
+                [
+                    (
+                        first.latency,
+                        first.jitter,
+                        first.success_rate,
+                        false,
+                        false
+                    ),
+                    (class.latency, class.jitter, rate, false, false),
+                    (class.latency + spell.extra, class.jitter, rate, true, false),
+                    (class.latency, class.jitter, rate, true, false),
+                    (degraded.latency, degraded.jitter, rate, false, true),
+                ],
+                "inline={inline}"
+            );
+        }
+    }
+
+    /// Under a static cut a spell runs only on a pair the cut leaves linked: a
+    /// spell on a cut pair leaves the pair cut.
+    #[test]
+    fn a_spell_on_a_cut_pair_does_nothing() {
+        let ms = Duration::from_millis;
+        let spell = |receiver| slow::Spell {
+            sender: 0,
+            receiver,
+            start: ms(2_000),
+            length: ms(50),
+            extra: ms(500),
+        };
+        // {0,1} | {2,3}: 0->2 is cut, 0->1 is linked.
+        let plan = slow::SlowPlan::default().with_spells(vec![spell(1), spell(2)]);
+        let input = MarshalDisrupterInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..smoke_input(vec![0], 2)
+        };
+        let (end, log) = slow_run(false, input, plan);
+        assert!(end > FAULT_PHASE, "ends at {end:?}");
+        let spelled: Vec<_> = log
+            .iter()
+            .filter(|call| call.spell.is_some())
+            .map(|call| (call.sender, call.receiver, call.latency))
+            .collect();
+        assert_eq!(
+            spelled,
+            [(0, 1, LINK.latency + ms(500)), (0, 1, LINK.latency)]
+        );
+    }
+
+    /// A plan with class 0 on every pair and no spell attaches nothing: the run
+    /// ends as soon as every honest node reaches its target, as without the plan.
+    #[test]
+    fn slow_plan_of_class_zero_keeps_the_early_exit() {
+        let plain = run_standard_disrupter::<SimplexCertificateMock>(
+            smoke_input(vec![0], 2),
+            None,
+            None,
+            None,
+        )
+        .1;
+        assert!(plain < FAULT_PHASE, "{plain:?}");
+        for plan in [
+            slow::SlowPlan::default(),
+            slow::SlowPlan::new([[0; slow::NODES]; slow::NODES]),
+        ] {
+            let (end, log) = slow_run(false, smoke_input(vec![0], 2), plan);
+            assert_eq!(end, plain);
+            assert!(log.is_empty());
+        }
     }
 }
 

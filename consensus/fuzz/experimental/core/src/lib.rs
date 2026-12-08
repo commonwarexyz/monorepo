@@ -5,10 +5,12 @@ pub mod bounds;
 pub mod byzantine;
 pub mod clog;
 pub mod disrupter;
+pub mod fault_log;
 pub mod network;
 pub mod reach;
 pub mod simplex;
 pub mod simplex_audit;
+pub mod slow;
 pub mod state_bounds;
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus::simplex::mocks::scheme as simplex_certificate_mock;
@@ -43,7 +45,9 @@ use commonware_consensus::{
     types::{Delta, Epoch, TermLength, View, ViewDelta},
 };
 use commonware_cryptography::{
-    PublicKey as CryptoPublicKey, Sha256, certificate::Verifier, sha256::Digest as Sha256Digest,
+    Digest, PublicKey as CryptoPublicKey, Sha256,
+    certificate::{Scheme as CertificateScheme, Verifier},
+    sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::simulated::{Config as NetworkConfig, Link, Network, Oracle};
 use commonware_parallel::Sequential;
@@ -53,7 +57,7 @@ use commonware_runtime::{
 };
 use commonware_storage::journal::{
     Error as JournalError,
-    segmented::variable::{Config as JConfig, Journal},
+    segmented::variable::{Config as JConfig, Journal, Recovery},
 };
 use commonware_utils::{
     FuzzRng, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, channel::mpsc, probability,
@@ -99,7 +103,7 @@ pub const FUZZ_RUNTIME_TIMEOUT_FLOOR: Duration = Duration::from_secs(360);
 /// facing an equivocating twin, where a nullify inside a term withholds
 /// finalize votes for the rest of that term (see `Same-Term Vote Safety` in
 /// [commonware_consensus::simplex]), so a finalization costs several views.
-const FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER: Duration = Duration::from_secs(14);
+pub const FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER: Duration = Duration::from_secs(14);
 /// Budget per view of a twins run's scripted adversarial prefix, sized for a
 /// term that stalls rather than one that certifies promptly.
 const FUZZ_RUNTIME_TIMEOUT_PER_PREFIX_VIEW: Duration = Duration::from_secs(3);
@@ -199,7 +203,7 @@ pub const N4F3C1: Configuration = Configuration::new(4, 3, 1);
 pub const N4F0C4: Configuration = Configuration::new(4, 0, 4);
 
 /// The link a degraded network gives every edge of its last participant.
-pub(crate) fn degraded_link() -> Link {
+pub fn degraded_link() -> Link {
     Link {
         latency: Duration::from_millis(50),
         jitter: Duration::from_millis(50),
@@ -223,11 +227,19 @@ async fn setup_degraded_network<P: CryptoPublicKey, E: Clock>(
         oracle.remove_link(victim.clone(), peer.clone()).await.ok();
         oracle.remove_link(peer.clone(), victim.clone()).await.ok();
         oracle
-            .add_link(victim.clone(), peer.clone(), degraded.clone())
+            .add_link(
+                victim.clone(),
+                peer.clone(),
+                slow::link(victim_idx, peer_idx, &degraded),
+            )
             .await
             .unwrap();
         oracle
-            .add_link(peer.clone(), victim.clone(), degraded.clone())
+            .add_link(
+                peer.clone(),
+                victim.clone(),
+                slow::link(peer_idx, victim_idx, &degraded),
+            )
             .await
             .unwrap();
     }
@@ -670,6 +682,7 @@ pub async fn setup_network<P: simplex::Simplex>(
     .await;
     network.start();
     clog::attach(context, &participants);
+    slow::attach(&slow::SIMPLEX_CLASSES);
 
     let registrations = register(&mut oracle, &participants).await;
 
@@ -685,6 +698,12 @@ pub async fn setup_network<P: simplex::Simplex>(
         input.partition.set_partition(),
     )
     .await;
+    if let Some(partition) = input.partition.set_partition() {
+        fault_log::record(fault_log::Event::Cut {
+            at: fault_log::now(context),
+            partition: *partition,
+        });
+    }
 
     if input.partition == Partition::Connected
         && input.configuration == N4F1C3
@@ -1378,35 +1397,7 @@ pub async fn journaled_votes<P: simplex::Simplex>(
     read: u64,
 ) -> JournaledVotes {
     let context = context.with_attribute("read", read);
-    let mut passes = 0;
-    let mut replay = loop {
-        let opened = Journal::<_, Artifact<P::Scheme, Sha256Digest>>::init(
-            context.child("journal"),
-            JConfig {
-                partition: partition.to_string(),
-                compression: None,
-                codec_config: scheme.certificate_codec_config(),
-                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                write_buffer: NZUsize!(1024 * 1024),
-                replay_buffer: NZUsize!(1024 * 1024),
-            },
-            ReadOptions::DONT_CACHE,
-        )
-        .await;
-        match opened {
-            Ok(replay) => break replay,
-            Err(JournalError::Runtime(RuntimeError::BlobAlreadyOpen(_, blob))) => {
-                assert!(
-                    passes < JOURNAL_RELEASE_PASSES,
-                    "voter journal still open after {passes} executor passes: \
-                     blob {blob} of partition {partition} has an owner that no abort reached",
-                );
-                passes += 1;
-                reschedule().await;
-            }
-            Err(error) => panic!("unable to open the voter journal: {error:?}"),
-        }
-    };
+    let mut replay = open_voter_journal::<_, Sha256Digest>(&context, scheme, partition).await;
     let mut votes = JournaledVotes::default();
     while let Some(item) = replay.next().await {
         let (_, _, _, artifact) = item.expect("unable to replay the voter journal");
@@ -1427,6 +1418,66 @@ pub async fn journaled_votes<P: simplex::Simplex>(
     }
     drop(replay);
     votes
+}
+
+/// Waits, as [`journaled_votes`] does, until the tasks of an aborted engine have
+/// released the voter journal in `partition`, whose proposals carry digests of
+/// type `D`. The journal is opened on a child of `context` and closed unread.
+///
+/// Panics as [`journaled_votes`] does when the journal stays open or cannot be
+/// opened.
+pub async fn release_voter_journal<S, D>(
+    context: deterministic::Context,
+    scheme: &S,
+    partition: &str,
+) where
+    S: CertificateScheme,
+    D: Digest,
+{
+    drop(open_voter_journal::<S, D>(&context, scheme, partition).await);
+}
+
+/// Opens the voter journal in `partition` on a child of `context`, as
+/// [`start_validator_engine`] configures it, retrying while the runtime reports
+/// one of its blobs as open (see [`journaled_votes`]).
+async fn open_voter_journal<S, D>(
+    context: &deterministic::Context,
+    scheme: &S,
+    partition: &str,
+) -> Recovery<deterministic::Context, Artifact<S, D>>
+where
+    S: CertificateScheme,
+    D: Digest,
+{
+    let mut passes = 0;
+    loop {
+        let opened = Journal::<_, Artifact<S, D>>::init(
+            context.child("journal"),
+            JConfig {
+                partition: partition.to_string(),
+                compression: None,
+                codec_config: scheme.certificate_codec_config(),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                write_buffer: NZUsize!(1024 * 1024),
+                replay_buffer: NZUsize!(1024 * 1024),
+            },
+            ReadOptions::DONT_CACHE,
+        )
+        .await;
+        match opened {
+            Ok(replay) => return replay,
+            Err(JournalError::Runtime(RuntimeError::BlobAlreadyOpen(_, blob))) => {
+                assert!(
+                    passes < JOURNAL_RELEASE_PASSES,
+                    "voter journal still open after {passes} executor passes: \
+                     blob {blob} of partition {partition} has an owner that no abort reached",
+                );
+                passes += 1;
+                reschedule().await;
+            }
+            Err(error) => panic!("unable to open the voter journal: {error:?}"),
+        }
+    }
 }
 
 /// A reporter family the managed-validator builder can instantiate: how a
@@ -2116,7 +2167,7 @@ where
     let schedule = schedule.to_vec();
     let scheduler = context
         .child("network_fault_scheduler")
-        .spawn(move |_| async move {
+        .spawn(move |context| async move {
             let link = default_link();
             let mut active = initial_partition;
             loop {
@@ -2124,6 +2175,11 @@ where
                 let target = scheduled_partition(&schedule, executing_view);
                 if target != active {
                     apply_partition(&oracle, &participants, target.as_ref(), &link).await;
+                    fault_log::record(fault_log::Event::Scheduled {
+                        at: fault_log::now(&context),
+                        view: executing_view,
+                        partition: target,
+                    });
                     active = target;
                 }
                 if executing_view > required_containers {

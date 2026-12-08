@@ -1,4 +1,4 @@
-use crate::clog;
+use crate::{clog, slow};
 use commonware_consensus::types::View;
 use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::{Link, Oracle, Receiver, Sender};
@@ -144,7 +144,7 @@ pub async fn link_peers<P: PublicKey, E: Clock>(
             match action {
                 Action::Link(ref link) | Action::Update(ref link) => {
                     oracle
-                        .add_link(v1.clone(), v2.clone(), link.clone())
+                        .add_link(v1.clone(), v2.clone(), slow::link(i1, i2, link))
                         .await
                         .unwrap();
                 }
@@ -159,6 +159,7 @@ pub async fn link_peers<P: PublicKey, E: Clock>(
 /// For every ordered pair (i, j), i != j: ensure a link exists if `partition`
 /// permits it, and ensure the link is removed otherwise. Used by the
 /// round-indexed network fault scheduler to toggle topology mid-run.
+/// Each link goes through [`slow::link`].
 pub async fn apply_partition<P: PublicKey, E: Clock>(
     oracle: &Oracle<P, E>,
     validators: &[P],
@@ -174,7 +175,7 @@ pub async fn apply_partition<P: PublicKey, E: Clock>(
             oracle.remove_link(v1.clone(), v2.clone()).await.ok();
             if want {
                 oracle
-                    .add_link(v1.clone(), v2.clone(), link.clone())
+                    .add_link(v1.clone(), v2.clone(), slow::link(i1, i2, link))
                     .await
                     .unwrap();
             }

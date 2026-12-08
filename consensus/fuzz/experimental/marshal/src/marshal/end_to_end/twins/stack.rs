@@ -16,7 +16,7 @@ use super::{
 use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_consensus::{
-    Automaton, CertifiableAutomaton, CertifiableBlock, Handoff, Relay, Reporter,
+    Automaton, Block, CertifiableAutomaton, CertifiableBlock, Handoff, Relay, Reporter,
     marshal::{
         Config, Start, Update,
         core::{Actor, Buffer, Mailbox},
@@ -39,6 +39,7 @@ use commonware_consensus_fuzz_core::{
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
     simplex::Simplex,
+    slow,
 };
 use commonware_cryptography::{
     Digest, Digested, Hasher as _, PublicKey, Sha256,
@@ -465,20 +466,27 @@ pub async fn setup_network<P: Simplex>(
     if let Some(clogs) = &clogs {
         clog::attach(clogs, &participants);
     }
+    slow::attach(&slow::MARSHAL_CLASSES);
     oracle
 }
 
+/// Links every directed pair of `participants` with [`LINK`], through
+/// [`slow::link`].
 pub(crate) async fn setup_network_links<P: Simplex>(
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
     participants: &[PublicKeyOf<P>],
 ) {
-    for sender in participants {
-        for receiver in participants {
+    for (sender_idx, sender) in participants.iter().enumerate() {
+        for (receiver_idx, receiver) in participants.iter().enumerate() {
             if sender == receiver {
                 continue;
             }
             let _ = oracle
-                .add_link(sender.clone(), receiver.clone(), LINK.clone())
+                .add_link(
+                    sender.clone(),
+                    receiver.clone(),
+                    slow::link(sender_idx, receiver_idx, &LINK),
+                )
                 .await;
         }
     }
@@ -515,6 +523,34 @@ pub async fn setup_validator<P: Simplex>(
     .await
 }
 
+/// Acknowledges the deliveries of `application` on a child of `context`: each one
+/// at once with a zero `ack_delay`, otherwise as a slow application that
+/// acknowledges one pending delivery per `ack_delay`.
+pub(crate) fn spawn_acknowledger<Bk: Block>(
+    context: &deterministic::Context,
+    application: &Application<Bk>,
+    ack_delay: Duration,
+) {
+    let acknowledger = application.clone();
+    context
+        .child("acknowledger")
+        .spawn(move |context| async move {
+            if ack_delay.is_zero() {
+                loop {
+                    acknowledger.acknowledged().await;
+                }
+            }
+            loop {
+                if acknowledger.pending_ack_heights().is_empty() {
+                    context.sleep(POLL).await;
+                    continue;
+                }
+                context.sleep(ack_delay).await;
+                acknowledger.acknowledge_next();
+            }
+        });
+}
+
 /// [setup_validator] with the backfill and broadcast receivers behind honest replica
 /// `tap`'s marshal gate (below the wedge) and the backfill resolver's blocker recorded
 /// by it. Without a tap the wrappers only forward. A caller-built `resolver` is used
@@ -537,24 +573,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     ack_delay: Duration,
 ) -> Validator<P> {
     let application = application.unwrap_or_else(Application::<B<P>>::manual_ack);
-    let acknowledger = application.clone();
-    context
-        .child("acknowledger")
-        .spawn(move |context| async move {
-            if ack_delay.is_zero() {
-                loop {
-                    acknowledger.acknowledged().await;
-                }
-            }
-            loop {
-                if acknowledger.pending_ack_heights().is_empty() {
-                    context.sleep(POLL).await;
-                    continue;
-                }
-                context.sleep(ack_delay).await;
-                acknowledger.acknowledge_next();
-            }
-        });
+    spawn_acknowledger(&context, &application, ack_delay);
     let config = Config {
         provider,
         epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),

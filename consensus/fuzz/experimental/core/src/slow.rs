@@ -1,0 +1,1131 @@
+//! Slow links: every directed pair of the simulated network gets a speed class
+//! until GST, drawn from the input's tail bytes.
+//!
+//! A class adds a latency and a jitter to the link the harness gives the pair
+//! (its underlying link) and keeps that link's success rate. The simulated
+//! network itself is never changed: the harness installs the class link in
+//! place of the underlying one, so delivery on the pair keeps the simulator's
+//! order across channels. Class 0 adds nothing.
+//!
+//! A fuzz target opts in by wrapping its input in [`Slowed`] and calling
+//! [`Slowed::run`]. The plan reaches the network builders through a
+//! thread-local, as a clog plan does (see [`crate::clog`]). Each builder calls
+//! [`attach`] once with its family's class table, and the harness passes every
+//! link it installs through [`link`]. At GST the harness calls [`gst`] before it
+//! heals: from then on [`link`] gives each pair its underlying link back, so the
+//! heal restores the links the run had before the classes, per pair. Without an
+//! attached plan [`link`] returns the link it is given, so a target that does
+//! not use [`Slowed`] runs as before.
+//!
+//! The plan also holds slow spells: for a few milliseconds a pair's class link
+//! gets an extra latency of up to 5 s. [`spells`] starts a task that swaps the
+//! pair's link for the slower one and back, with the simulator's
+//! `remove_link` and `add_link`. Messages already sent keep their arrival
+//! times, and the pair keeps its order on every channel. The simulator has no
+//! call that replaces a link at once: a message sent between the two calls is
+//! dropped. So a spell is a delay plus a short loss at its start and at its
+//! end, never a delay alone. [`SlowPlan::loss_only`] makes the same swaps with
+//! the class link, the loss without the delay, as a control. [`gst`] stops the
+//! task before the heal: no spell starts after GST.
+
+use crate::{FAULT_PHASE, clog::PLAN_TAIL_BYTES};
+use arbitrary::{Arbitrary, Unstructured};
+use commonware_cryptography::PublicKey;
+use commonware_macros::select;
+use commonware_p2p::simulated::{Link, Oracle};
+use commonware_runtime::{Clock, Handle, Spawner, Supervisor, deterministic};
+use commonware_utils::{
+    FuzzRng, Probability,
+    channel::{fallible::OneshotExt as _, oneshot},
+};
+use rand::RngExt as _;
+use std::{cell::RefCell, time::Duration};
+
+/// A plan has a class for each directed pair among this many participants, the
+/// committee size of every target that uses it. A pair with a participant past
+/// them keeps its underlying link.
+pub const NODES: usize = 4;
+
+/// The number of speed classes.
+pub const CLASSES: usize = 4;
+
+/// Mixed into every byte of the plan stream, so that the stream differs from
+/// the clog plan's, the crash plan's, the GST's and the runtime's streams over
+/// the same bytes.
+const PLAN_TAG: u8 = 0x3c;
+
+/// What a class adds to a link: a latency and a jitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delta {
+    /// Added to the link's mean latency.
+    pub latency: Duration,
+    /// Added to the link's latency deviation.
+    pub jitter: Duration,
+}
+
+impl Delta {
+    const fn millis(latency: u64, jitter: u64) -> Self {
+        Self {
+            latency: Duration::from_millis(latency),
+            jitter: Duration::from_millis(jitter),
+        }
+    }
+
+    /// `link` slowed by this delta: its success rate is kept.
+    pub fn apply(&self, link: &Link) -> Link {
+        Link {
+            latency: link.latency + self.latency,
+            jitter: link.jitter + self.jitter,
+            success_rate: link.success_rate,
+        }
+    }
+}
+
+/// What each class adds, by class. Class 0 adds nothing.
+pub type ClassTable = [Delta; CLASSES];
+
+/// The classes of the Simplex targets. On their 10 ms / 1 ms link they give
+/// 10 / 1, 50 / 10, 150 / 30 and 400 / 80 ms latency / jitter.
+pub const SIMPLEX_CLASSES: ClassTable = [
+    Delta::millis(0, 0),
+    Delta::millis(40, 9),
+    Delta::millis(140, 29),
+    Delta::millis(390, 79),
+];
+
+/// The classes of the marshal targets. On their 100 ms / 1 ms link they give
+/// 100 / 1, 150 / 10, 250 / 30 and 400 / 60 ms latency / jitter.
+pub const MARSHAL_CLASSES: ClassTable = [
+    Delta::millis(0, 0),
+    Delta::millis(50, 9),
+    Delta::millis(150, 29),
+    Delta::millis(300, 59),
+];
+
+/// The number of spells a pair can get, by draw.
+const SPELL_COUNTS: [usize; 4] = [0, 1, 3, 10];
+
+/// The length of a spell, in milliseconds, by draw.
+const SPELL_LENGTHS: [u64; 4] = [5, 20, 50, 100];
+
+/// The largest extra latency of a spell, in milliseconds, by draw.
+const SPELL_MAX_EXTRA: [u64; 4] = [250, 1_000, 2_500, 5_000];
+
+/// One slow spell: from `start` for `length`, the link from `sender` to
+/// `receiver` is its class link with `extra` more latency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spell {
+    /// The sending participant's index.
+    pub sender: usize,
+    /// The receiving participant's index.
+    pub receiver: usize,
+    /// When the spell starts, from [`spells`].
+    pub start: Duration,
+    /// How long the spell lasts.
+    pub length: Duration,
+    /// The latency the spell adds to the class link.
+    pub extra: Duration,
+}
+
+impl Spell {
+    /// When the spell ends, from [`spells`].
+    pub fn end(&self) -> Duration {
+        self.start + self.length
+    }
+}
+
+/// The link a spell installs at its start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Churn {
+    /// The class link with the spell's extra latency.
+    #[default]
+    Slow,
+    /// The class link itself: the loss of the swaps without their delay.
+    LossOnly,
+}
+
+/// The slow links of one run: a class for each directed pair among the first
+/// [`NODES`] participants, and the pairs' slow spells.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlowPlan {
+    classes: [[u8; NODES]; NODES],
+    /// Ordered by start.
+    spells: Vec<Spell>,
+    churn: Churn,
+}
+
+impl SlowPlan {
+    /// The plan with class `classes[sender][receiver]` on each directed pair.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a class is not below [`CLASSES`], or if a pair of a node with
+    /// itself has a class other than 0.
+    pub fn new(classes: [[u8; NODES]; NODES]) -> Self {
+        for (sender, row) in classes.iter().enumerate() {
+            for (receiver, class) in row.iter().enumerate() {
+                assert!(
+                    usize::from(*class) < CLASSES,
+                    "class {class} of {sender}->{receiver}"
+                );
+                assert!(
+                    sender != receiver || *class == 0,
+                    "a node has no link to itself: {sender}"
+                );
+            }
+        }
+        Self {
+            classes,
+            spells: Vec::new(),
+            churn: Churn::Slow,
+        }
+    }
+
+    /// The plan with the spells `spells` added.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a spell is on a pair of a node with itself or past the first
+    /// [`NODES`] participants, has no length, or starts before the end of an
+    /// earlier spell on its pair.
+    pub fn with_spells(mut self, mut spells: Vec<Spell>) -> Self {
+        spells.sort_by_key(|spell| (spell.start, spell.sender, spell.receiver));
+        for (index, spell) in spells.iter().enumerate() {
+            assert!(
+                spell.sender < NODES && spell.receiver < NODES && spell.sender != spell.receiver,
+                "spell on {}->{}",
+                spell.sender,
+                spell.receiver
+            );
+            assert!(!spell.length.is_zero(), "spell without length: {spell:?}");
+            assert!(
+                spells[..index]
+                    .iter()
+                    .all(|earlier| earlier.sender != spell.sender
+                        || earlier.receiver != spell.receiver
+                        || earlier.end() <= spell.start),
+                "overlapping spell: {spell:?}"
+            );
+        }
+        self.spells = spells;
+        self
+    }
+
+    /// The plan with the same classes and spells, whose spells install the
+    /// class link at their start instead of a slower one ([`Churn::LossOnly`]).
+    pub fn loss_only(mut self) -> Self {
+        self.churn = Churn::LossOnly;
+        self
+    }
+
+    /// The plan of the fuzzer's input `data`. Pure: the same bytes give the same
+    /// plan.
+    ///
+    /// The plan is a [`FuzzRng`] stream over the last [`PLAN_TAIL_BYTES`] bytes
+    /// of `data`, each XOR a tag; it takes no byte from any decoder. The empty
+    /// input has the empty plan. Otherwise each directed pair, sender by sender
+    /// and then receiver by receiver, gets a class drawn uniformly from the
+    /// [`CLASSES`] classes. Then, in the same pair order, each pair gets 0, 1, 3
+    /// or 10 spells. Each spell starts at a millisecond drawn uniformly in
+    /// [`FAULT_PHASE`], lasts 5, 20, 50 or 100 ms, and adds a latency drawn
+    /// uniformly in 1 ms steps up to 250 ms, 1 s, 2.5 s or 5 s. A spell that
+    /// starts before an earlier one on its pair ends is left out.
+    pub fn draw(data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::default();
+        }
+        let tail = &data[data.len().saturating_sub(PLAN_TAIL_BYTES)..];
+        let mut stream = FuzzRng::new(tail.iter().map(|byte| byte ^ PLAN_TAG).collect());
+        let mut classes = [[0u8; NODES]; NODES];
+        for (sender, row) in classes.iter_mut().enumerate() {
+            for (receiver, class) in row.iter_mut().enumerate() {
+                if sender != receiver {
+                    *class = stream.random_range(0..CLASSES as u8);
+                }
+            }
+        }
+        let mut spells = Vec::new();
+        for sender in 0..NODES {
+            for receiver in (0..NODES).filter(|receiver| *receiver != sender) {
+                let count = SPELL_COUNTS[stream.random_range(0..SPELL_COUNTS.len())];
+                let mut pair: Vec<Spell> = (0..count)
+                    .map(|_| {
+                        let start = stream.random_range(0..FAULT_PHASE.as_millis() as u64);
+                        let length = SPELL_LENGTHS[stream.random_range(0..SPELL_LENGTHS.len())];
+                        let max = SPELL_MAX_EXTRA[stream.random_range(0..SPELL_MAX_EXTRA.len())];
+                        Spell {
+                            sender,
+                            receiver,
+                            start: Duration::from_millis(start),
+                            length: Duration::from_millis(length),
+                            extra: Duration::from_millis(stream.random_range(1..=max)),
+                        }
+                    })
+                    .collect();
+                pair.sort_by_key(|spell| spell.start);
+                let mut free = Duration::ZERO;
+                pair.retain(|spell| {
+                    let keep = spell.start >= free;
+                    if keep {
+                        free = spell.end();
+                    }
+                    keep
+                });
+                spells.extend(pair);
+            }
+        }
+        Self::new(classes).with_spells(spells)
+    }
+
+    /// The class of the link from `sender` to `receiver`: 0 for a pair with a
+    /// participant past the first [`NODES`].
+    pub fn class(&self, sender: usize, receiver: usize) -> u8 {
+        self.classes
+            .get(sender)
+            .and_then(|row| row.get(receiver))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The spells, ordered by start.
+    pub fn spells(&self) -> &[Spell] {
+        &self.spells
+    }
+
+    /// Whether the plan slows nothing: every class is 0 and there is no spell.
+    pub fn is_empty(&self) -> bool {
+        self.classes.iter().flatten().all(|class| *class == 0) && self.spells.is_empty()
+    }
+}
+
+/// A fuzz target's input `inner` with the slow links of its run.
+///
+/// It decodes `inner` from all the bytes, as the typed entry of a target with
+/// input `I` does, and draws `plan` with [`SlowPlan::draw`] over the same
+/// bytes. So every input of `I` decodes to the same `inner` here. Never wrap an
+/// input in both [`Slowed`] and [`crate::clog::Clogged`]: both read the tail.
+#[derive(Clone, Debug)]
+pub struct Slowed<I> {
+    /// The target's own input.
+    pub inner: I,
+    /// The slow links of the run.
+    pub plan: SlowPlan,
+}
+
+impl<'a, I: Arbitrary<'a>> Slowed<I> {
+    /// The plan of the fuzzer's input `data`: [`SlowPlan::draw`], except that an
+    /// input no longer than the minimum size of `I` (the shortest input the
+    /// typed entry accepts) has the empty plan. So the empty and the minimal
+    /// inputs keep their baseline scenario without slow links.
+    pub fn plan_of(data: &[u8]) -> SlowPlan {
+        if data.len() <= I::size_hint(0).0 {
+            return SlowPlan::default();
+        }
+        SlowPlan::draw(data)
+    }
+}
+
+impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for Slowed<I> {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let plan = Self::plan_of(u.peek_bytes(u.len()).unwrap_or_default());
+        Ok(Self {
+            inner: I::arbitrary(u)?,
+            plan,
+        })
+    }
+
+    fn arbitrary_take_rest(u: Unstructured<'a>) -> arbitrary::Result<Self> {
+        let plan = Self::plan_of(u.peek_bytes(u.len()).unwrap_or_default());
+        Ok(Self {
+            inner: I::arbitrary_take_rest(u)?,
+            plan,
+        })
+    }
+
+    /// The lower bound of `I`; the plan reads bytes beyond those `I` needs.
+    fn size_hint(depth: usize) -> (usize, Option<usize>) {
+        (I::size_hint(depth).0, None)
+    }
+
+    fn try_size_hint(
+        depth: usize,
+    ) -> Result<(usize, Option<usize>), arbitrary::MaxRecursionReached> {
+        Ok((I::try_size_hint(depth)?.0, None))
+    }
+}
+
+impl<I> Slowed<I> {
+    /// Runs `f` on the inner input with the plan armed on this thread: the first
+    /// [`attach`] that `f` reaches starts it. The plan is disarmed and detached
+    /// when `f` returns or unwinds. [`log`] is cleared at the start.
+    pub fn run<R>(self, f: impl FnOnce(I) -> R) -> R {
+        LOG.with_borrow_mut(Vec::clear);
+        let _armed = Armed::new(self.plan);
+        f(self.inner)
+    }
+}
+
+/// One link that [`link`] gave or that a spell installed while a plan was
+/// attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkCall {
+    /// The sending participant's index.
+    pub sender: usize,
+    /// The receiving participant's index.
+    pub receiver: usize,
+    /// The link's mean latency.
+    pub latency: Duration,
+    /// The link's latency deviation.
+    pub jitter: Duration,
+    /// The link's success rate.
+    pub success_rate: Probability,
+    /// Whether [`gst`] had been called.
+    pub after_gst: bool,
+    /// For a link a spell installed, when it was in place, from [`spells`];
+    /// `None` for a link that [`link`] gave.
+    pub spell: Option<Duration>,
+}
+
+/// The attached plan of the current run.
+struct Active {
+    plan: SlowPlan,
+    table: &'static ClassTable,
+    /// The underlying link of each pair: the last one the harness asked for
+    /// before GST.
+    underlying: [[Option<Link>; NODES]; NODES],
+    after_gst: bool,
+}
+
+/// The spell task of the current run.
+struct Spells {
+    stop: oneshot::Sender<()>,
+    handle: Handle<()>,
+}
+
+thread_local! {
+    static ARMED: RefCell<Option<SlowPlan>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+    static SPELLS: RefCell<Option<Spells>> = const { RefCell::new(None) };
+    static LOG: RefCell<Vec<LinkCall>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Arms a plan for the life of the guard.
+struct Armed;
+
+impl Armed {
+    fn new(plan: SlowPlan) -> Self {
+        ARMED.set(Some(plan));
+        ACTIVE.set(None);
+        SPELLS.set(None);
+        Self
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        ARMED.set(None);
+        ACTIVE.set(None);
+        SPELLS.set(None);
+    }
+}
+
+/// Starts the armed plan with the classes of `table`, on a network whose links
+/// the harness has not installed yet.
+///
+/// With no armed plan, or an empty one, it does nothing, so [`link`] keeps
+/// returning the link it is given. A later [`attach`] in the same run starts
+/// the plan again.
+pub fn attach(table: &'static ClassTable) {
+    let Some(plan) = ARMED.with_borrow(Clone::clone) else {
+        return;
+    };
+    if plan.is_empty() {
+        return;
+    }
+    ACTIVE.set(Some(Active {
+        plan,
+        table,
+        underlying: Default::default(),
+        after_gst: false,
+    }));
+    SPELLS.set(None);
+}
+
+/// Whether this run attached a plan that slows a link. Checks that assume no
+/// network fault read it. False outside [`Slowed::run`].
+pub fn slowed_run() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
+/// The link to install from participant `sender` to participant `receiver` in
+/// place of `base`, the link the harness would install without slow links.
+///
+/// Without an attached plan it is `base`. Before [`gst`] it is `base` slowed by
+/// the pair's class, and `base` becomes the pair's underlying link. After
+/// [`gst`] it is the pair's underlying link, or `base` for a pair that had none.
+pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
+    ACTIVE.with_borrow_mut(|active| {
+        let Some(active) = active else {
+            return base.clone();
+        };
+        let underlying =
+            (sender < NODES && receiver < NODES).then(|| &mut active.underlying[sender][receiver]);
+        let link = match underlying {
+            Some(underlying) if active.after_gst => {
+                underlying.clone().unwrap_or_else(|| base.clone())
+            }
+            Some(underlying) => {
+                *underlying = Some(base.clone());
+                active.table[usize::from(active.plan.class(sender, receiver))].apply(base)
+            }
+            None => base.clone(),
+        };
+        record(sender, receiver, &link, active.after_gst, None);
+        link
+    })
+}
+
+/// Appends one link to [`log`].
+fn record(sender: usize, receiver: usize, link: &Link, after_gst: bool, spell: Option<Duration>) {
+    LOG.with_borrow_mut(|log| {
+        log.push(LinkCall {
+            sender,
+            receiver,
+            latency: link.latency,
+            jitter: link.jitter,
+            success_rate: link.success_rate,
+            after_gst,
+            spell,
+        });
+    });
+}
+
+/// The class link of the pair from `sender` to `receiver`: its underlying link
+/// slowed by its class. `None` for a pair with no underlying link.
+fn class_link(sender: usize, receiver: usize) -> Option<Link> {
+    ACTIVE.with_borrow(|active| {
+        let active = active.as_ref()?;
+        let underlying = active.underlying.get(sender)?.get(receiver)?.as_ref()?;
+        Some(active.table[usize::from(active.plan.class(sender, receiver))].apply(underlying))
+    })
+}
+
+/// Starts the slow spells of the attached plan on the links of `participants`
+/// that the harness has installed. Times count from this call.
+///
+/// Call it once, after the harness installed its links for the time before
+/// GST (a static cut included), in a run that changes no link until GST: not
+/// in a run whose adaptive cut changes the links by view. A spell on a pair
+/// with no link, such as a pair a static cut separates, does nothing. A spell
+/// that is still on at [`gst`] keeps its link until the heal replaces it.
+///
+/// Without an attached plan, or one without spells, it does nothing and
+/// creates no context.
+pub fn spells<P: PublicKey>(
+    context: &deterministic::Context,
+    oracle: &Oracle<P, deterministic::Context>,
+    participants: &[P],
+) {
+    let Some((spells, churn)) = ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .filter(|active| !active.plan.spells.is_empty())
+            .map(|active| (active.plan.spells.clone(), active.plan.churn))
+    }) else {
+        return;
+    };
+    let (stop, stopped) = oneshot::channel();
+    let oracle = oracle.clone();
+    let participants = participants.to_vec();
+    let handle = context
+        .child("spells")
+        .spawn(move |context| run_spells(context, oracle, participants, spells, churn, stopped));
+    SPELLS.set(Some(Spells { stop, handle }));
+}
+
+/// Swaps the links of `spells` in time order, until `stopped` fires. A swap is
+/// never stopped half done.
+async fn run_spells<P: PublicKey>(
+    context: deterministic::Context,
+    oracle: Oracle<P, deterministic::Context>,
+    participants: Vec<P>,
+    spells: Vec<Spell>,
+    churn: Churn,
+    mut stopped: oneshot::Receiver<()>,
+) {
+    let origin = context.current();
+    // Each spell's start and end; at one time, ends come first.
+    let mut events: Vec<(Duration, bool, usize)> = spells
+        .iter()
+        .enumerate()
+        .flat_map(|(index, spell)| [(spell.start, true, index), (spell.end(), false, index)])
+        .collect();
+    events.sort();
+    let mut on = vec![false; spells.len()];
+    for (at, start, index) in events {
+        let stop = select! {
+            _ = &mut stopped => true,
+            _ = context.sleep_until(origin + at) => false,
+        };
+        if stop {
+            return;
+        }
+        let spell = &spells[index];
+        if !start && !on[index] {
+            continue;
+        }
+        let (Some(class), Some(sender), Some(receiver)) = (
+            class_link(spell.sender, spell.receiver),
+            participants.get(spell.sender),
+            participants.get(spell.receiver),
+        ) else {
+            continue;
+        };
+        let link = match churn {
+            Churn::Slow if start => Link {
+                latency: class.latency + spell.extra,
+                ..class
+            },
+            _ => class,
+        };
+        if oracle
+            .remove_link(sender.clone(), receiver.clone())
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        oracle
+            .add_link(sender.clone(), receiver.clone(), link.clone())
+            .await
+            .expect("no other link change before GST");
+        on[index] = start;
+        let elapsed = context.current().duration_since(origin).unwrap_or_default();
+        record(spell.sender, spell.receiver, &link, false, Some(elapsed));
+    }
+}
+
+/// Ends the slow links of this run at GST: stops the spells, after the swap in
+/// progress, so that no spell starts later. Call it before the heal: the heal's
+/// links then pass through [`link`] and restore each pair's underlying link.
+/// Without an attached plan it does nothing.
+pub async fn gst() {
+    if let Some(Spells { stop, handle }) = SPELLS.take() {
+        stop.send_lossy(());
+        let _ = handle.await;
+    }
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(active) = active {
+            active.after_gst = true;
+        }
+    });
+}
+
+/// The links [`link`] gave in the last slowed run on this thread, in order.
+/// Cleared when [`Slowed::run`] starts.
+pub fn log() -> Vec<LinkCall> {
+    LOG.with_borrow(Clone::clone)
+}
+
+/// Checks the links of a run of `plan` with the classes of `table`, as [`log`]
+/// gives them: before GST the last link that [`link`] gave each directed pair
+/// among the first [`NODES`] participants is `underlying(sender, receiver)`
+/// slowed by the pair's class, and after GST each pair gets
+/// `underlying(sender, receiver)` exactly once.
+///
+/// # Panics
+///
+/// Panics if a link differs, if a pair has no link before GST, or if a pair is
+/// not restored exactly once after it.
+pub fn check_log(
+    log: &[LinkCall],
+    plan: &SlowPlan,
+    table: &ClassTable,
+    underlying: impl Fn(usize, usize) -> Link,
+) {
+    let speed = |link: &Link| (link.latency, link.jitter, link.success_rate);
+    let logged = |call: &LinkCall| (call.latency, call.jitter, call.success_rate);
+    let mut pairs = 0;
+    for sender in 0..NODES {
+        for receiver in (0..NODES).filter(|receiver| *receiver != sender) {
+            pairs += 1;
+            let base = underlying(sender, receiver);
+            let class = usize::from(plan.class(sender, receiver));
+            let of_pair = log
+                .iter()
+                .filter(|call| call.sender == sender && call.receiver == receiver);
+            let last = of_pair
+                .clone()
+                .rfind(|call| !call.after_gst && call.spell.is_none())
+                .unwrap_or_else(|| panic!("{sender}->{receiver} has no link before GST"));
+            assert_eq!(
+                logged(last),
+                speed(&table[class].apply(&base)),
+                "{sender}->{receiver} before GST"
+            );
+            let restored: Vec<_> = of_pair.filter(|call| call.after_gst).collect();
+            assert_eq!(restored.len(), 1, "{sender}->{receiver} after GST");
+            assert_eq!(
+                logged(restored[0]),
+                speed(&base),
+                "{sender}->{receiver} after GST"
+            );
+        }
+    }
+    assert_eq!(log.iter().filter(|call| call.after_gst).count(), pairs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        FuzzInput, N4F1C3, default_link, degraded_link, setup_network,
+        simplex::SimplexCertificateMock,
+        utils::{Partition, apply_partition},
+    };
+    use commonware_p2p::{Receiver as _, Recipients, Sender as _};
+    use commonware_runtime::Runner as _;
+    use commonware_utils::probability;
+    use std::collections::BTreeSet;
+
+    /// The leader timeout of every target that uses slow links.
+    const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// The marshal targets' underlying link (`commonware_consensus` marshal
+    /// harness `LINK`).
+    fn marshal_link() -> Link {
+        Link {
+            latency: Duration::from_millis(100),
+            jitter: Duration::from_millis(1),
+            success_rate: probability!(1.0),
+        }
+    }
+
+    fn speed(link: &Link) -> (Duration, Duration, Probability) {
+        (link.latency, link.jitter, link.success_rate)
+    }
+
+    #[test]
+    fn class_tables_give_the_planned_links() {
+        let ms = Duration::from_millis;
+        let simplex: Vec<_> = SIMPLEX_CLASSES
+            .iter()
+            .map(|delta| speed(&delta.apply(&default_link())))
+            .collect();
+        let one = probability!(1.0);
+        assert_eq!(
+            simplex,
+            [
+                (ms(10), ms(1), one),
+                (ms(50), ms(10), one),
+                (ms(150), ms(30), one),
+                (ms(400), ms(80), one),
+            ]
+        );
+        let marshal: Vec<_> = MARSHAL_CLASSES
+            .iter()
+            .map(|delta| speed(&delta.apply(&marshal_link())))
+            .collect();
+        assert_eq!(
+            marshal,
+            [
+                (ms(100), ms(1), one),
+                (ms(150), ms(10), one),
+                (ms(250), ms(30), one),
+                (ms(400), ms(60), one),
+            ]
+        );
+        // On a degraded edge a class keeps the success rate.
+        let degraded = SIMPLEX_CLASSES[3].apply(&degraded_link());
+        assert_eq!(speed(&degraded), (ms(440), ms(129), probability!(0.6)));
+        assert_eq!(
+            speed(&MARSHAL_CLASSES[3].apply(&degraded_link())),
+            (ms(350), ms(109), probability!(0.6))
+        );
+    }
+
+    /// The slowest class stays below the leader timeout at its mean plus three
+    /// deviations, on ordinary and on degraded links.
+    #[test]
+    fn slowest_class_stays_below_the_leader_timeout() {
+        for (table, base) in [
+            (&SIMPLEX_CLASSES, default_link()),
+            (&SIMPLEX_CLASSES, degraded_link()),
+            (&MARSHAL_CLASSES, marshal_link()),
+            (&MARSHAL_CLASSES, degraded_link()),
+        ] {
+            let slowest = table[CLASSES - 1].apply(&base);
+            assert!(slowest.latency + 3 * slowest.jitter < LEADER_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn draw_covers_every_class_on_every_pair() {
+        assert!(SlowPlan::draw(&[]).is_empty());
+        assert_eq!(SlowPlan::draw(&[7, 9]), SlowPlan::draw(&[7, 9]));
+        let plans: Vec<SlowPlan> = (0u16..2000)
+            .map(|seed| SlowPlan::draw(&seed.to_le_bytes()))
+            .collect();
+        for sender in 0..NODES {
+            assert!(plans.iter().all(|plan| plan.class(sender, sender) == 0));
+            for receiver in (0..NODES).filter(|receiver| *receiver != sender) {
+                let drawn: std::collections::BTreeSet<u8> = plans
+                    .iter()
+                    .map(|plan| plan.class(sender, receiver))
+                    .collect();
+                assert_eq!(drawn.len(), CLASSES, "{sender}->{receiver}");
+            }
+        }
+        // Only the last bytes count.
+        let mut long = vec![0xAA; 64];
+        let plan = SlowPlan::draw(&long);
+        long[..64 - PLAN_TAIL_BYTES].fill(0x55);
+        assert_eq!(SlowPlan::draw(&long), plan);
+    }
+
+    #[test]
+    fn minimal_input_has_the_empty_plan() {
+        assert!(Slowed::<[u8; 4]>::plan_of(&[1, 2, 3, 4]).is_empty());
+        let longer = (0u8..=u8::MAX)
+            .filter(|byte| !Slowed::<[u8; 4]>::plan_of(&[1, 2, 3, 4, *byte]).is_empty())
+            .count();
+        assert!(longer > 250, "{longer}");
+        let empty = Slowed::<FuzzInput>::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+        assert!(empty.plan.is_empty());
+    }
+
+    #[test]
+    fn slowed_input_decodes_its_inner_input() {
+        let data: Vec<u8> = (0..200u8).collect();
+        let slowed = Slowed::<FuzzInput>::arbitrary_take_rest(Unstructured::new(&data)).unwrap();
+        let plain = FuzzInput::arbitrary_take_rest(Unstructured::new(&data)).unwrap();
+        assert_eq!(format!("{:?}", slowed.inner), format!("{plain:?}"));
+        assert_eq!(slowed.plan, SlowPlan::draw(&data));
+    }
+
+    #[test]
+    fn link_overlays_the_class_until_gst_and_then_restores() {
+        let mut classes = [[0u8; NODES]; NODES];
+        classes[0][1] = 3;
+        classes[3][0] = 1;
+        let plan = SlowPlan::new(classes);
+        let degraded = degraded_link();
+        let out_of_plan = NODES;
+        let calls = Slowed { inner: (), plan }.run(|()| {
+            // Unattached: every link passes.
+            assert_eq!(speed(&link(0, 1, &default_link())), speed(&default_link()));
+            assert!(!slowed_run());
+            attach(&SIMPLEX_CLASSES);
+            assert!(slowed_run());
+            let slow = link(0, 1, &default_link());
+            assert_eq!(
+                speed(&slow),
+                speed(&SIMPLEX_CLASSES[3].apply(&default_link()))
+            );
+            assert_eq!(speed(&link(1, 0, &default_link())), speed(&default_link()));
+            // A later base becomes the underlying link; the class still applies.
+            let slow = link(3, 0, &degraded);
+            assert_eq!(speed(&slow), speed(&SIMPLEX_CLASSES[1].apply(&degraded)));
+            assert_eq!(speed(&link(0, out_of_plan, &degraded)), speed(&degraded));
+            futures::executor::block_on(gst());
+            // The heal's link is replaced by each pair's underlying one.
+            assert_eq!(speed(&link(0, 1, &default_link())), speed(&default_link()));
+            assert_eq!(speed(&link(3, 0, &default_link())), speed(&degraded));
+            // A pair that had no link before GST takes the heal's link.
+            assert_eq!(speed(&link(2, 1, &default_link())), speed(&default_link()));
+            log()
+        });
+        assert!(!slowed_run());
+        let after: Vec<bool> = calls.iter().map(|call| call.after_gst).collect();
+        assert_eq!(after, [false, false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn empty_plan_attaches_nothing() {
+        Slowed {
+            inner: (),
+            plan: SlowPlan::default(),
+        }
+        .run(|()| {
+            attach(&SIMPLEX_CLASSES);
+            assert!(!slowed_run());
+            assert_eq!(
+                speed(&link(0, 1, &degraded_link())),
+                speed(&degraded_link())
+            );
+            assert!(log().is_empty());
+        });
+    }
+
+    #[test]
+    fn draw_gives_spells_within_their_bounds() {
+        let ms = Duration::from_millis;
+        let mut counts = BTreeSet::new();
+        let mut lengths = BTreeSet::new();
+        let mut largest = Duration::ZERO;
+        for seed in 0u16..2000 {
+            let plan = SlowPlan::draw(&seed.to_le_bytes());
+            assert!(
+                plan.spells()
+                    .windows(2)
+                    .all(|pair| pair[0].start <= pair[1].start)
+            );
+            for sender in 0..NODES {
+                for receiver in (0..NODES).filter(|receiver| *receiver != sender) {
+                    let pair: Vec<&Spell> = plan
+                        .spells()
+                        .iter()
+                        .filter(|spell| (spell.sender, spell.receiver) == (sender, receiver))
+                        .collect();
+                    counts.insert(pair.len());
+                    assert!(pair.windows(2).all(|two| two[0].end() <= two[1].start));
+                }
+            }
+            for spell in plan.spells() {
+                assert!(spell.start < FAULT_PHASE, "{spell:?}");
+                assert_eq!(spell.start.subsec_nanos() % 1_000_000, 0, "{spell:?}");
+                assert_eq!(spell.extra.subsec_nanos() % 1_000_000, 0, "{spell:?}");
+                assert!(
+                    spell.extra >= ms(1) && spell.extra <= ms(5_000),
+                    "{spell:?}"
+                );
+                lengths.insert(spell.length);
+                largest = largest.max(spell.extra);
+            }
+        }
+        assert!(
+            counts.is_superset(&BTreeSet::from([0, 1, 3, 10])),
+            "{counts:?}"
+        );
+        assert!(counts.iter().all(|count| *count <= 10), "{counts:?}");
+        assert_eq!(lengths, BTreeSet::from([ms(5), ms(20), ms(50), ms(100)]));
+        assert!(largest > ms(2_500), "{largest:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "overlapping spell")]
+    fn overlapping_spells_on_a_pair_are_refused() {
+        let spell = |start| Spell {
+            sender: 0,
+            receiver: 1,
+            start: Duration::from_millis(start),
+            length: Duration::from_millis(20),
+            extra: Duration::from_millis(1),
+        };
+        let _ = SlowPlan::default().with_spells(vec![spell(0), spell(10)]);
+    }
+
+    /// One message node 1 received from node 0: its channel (0 for votes, 1 for
+    /// certificates), its bytes, and when it arrived, from [`spells`].
+    type Arrival = (u64, Vec<u8>, Duration);
+
+    /// Runs a connected Simplex network of four ([`setup_network`]) with `plan`
+    /// armed and its spells started. Node 0 sends each of `sends`, a time from
+    /// [`spells`], a channel and bytes, to node 1, which reads both channels
+    /// until `until`. At `gst_at`, when given, the run calls [`gst`] and heals
+    /// with the default link. Returns what node 1 received and [`log`].
+    fn spell_world(
+        plan: SlowPlan,
+        sends: Vec<(Duration, u64, &'static [u8])>,
+        gst_at: Option<Duration>,
+        until: Duration,
+    ) -> (Vec<Arrival>, Vec<LinkCall>) {
+        Slowed { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let mut input = FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+                input.configuration = N4F1C3;
+                input.partition = Partition::Connected;
+                input.degraded_network = false;
+                let (oracle, participants, _, mut registrations) =
+                    setup_network::<SimplexCertificateMock>(&mut context, &input).await;
+                spells(&context, &oracle, &participants);
+                let origin = context.current();
+                let ((mut votes, _), (mut certificates, _), _) =
+                    registrations.remove(&participants[0]).unwrap();
+                let ((_, mut vote_inbox), (_, mut certificate_inbox), _) =
+                    registrations.remove(&participants[1]).unwrap();
+                let to = participants[1].clone();
+                context.child("sender").spawn(move |context| async move {
+                    for (at, channel, bytes) in sends {
+                        context.sleep_until(origin + at).await;
+                        let sender = if channel == 0 {
+                            &mut votes
+                        } else {
+                            &mut certificates
+                        };
+                        let sent = sender.send(Recipients::One(to.clone()), bytes.to_vec(), false);
+                        assert_eq!(sent, vec![to.clone()]);
+                    }
+                });
+                let mut arrivals = Vec::new();
+                let mut gst_at = gst_at;
+                loop {
+                    let elapsed = || context.current().duration_since(origin).unwrap();
+                    select! {
+                        message = vote_inbox.recv() => {
+                            arrivals.push((0, message.unwrap().1.as_ref().to_vec(), elapsed()));
+                        },
+                        message = certificate_inbox.recv() => {
+                            arrivals.push((1, message.unwrap().1.as_ref().to_vec(), elapsed()));
+                        },
+                        _ = context.sleep_until(origin + gst_at.unwrap_or(until)) => {
+                            if gst_at.take().is_none() {
+                                break;
+                            }
+                            gst().await;
+                            apply_partition(&oracle, &participants, None, &default_link()).await;
+                        },
+                    }
+                }
+                (arrivals, log())
+            })
+        })
+    }
+
+    /// The pair from node 0 to node 1 has class 1 and one spell from 1 s to
+    /// 1.05 s that adds 2 s. A vote sent before the spell arrives over the class
+    /// link; a vote sent in the spell arrives late by the extra latency; a
+    /// certificate sent after the spell, over the class link again, arrives
+    /// after that vote. The loss-only control swaps the pair's link at the same
+    /// times and delivers the same messages in the same order, without the
+    /// delay.
+    #[test]
+    fn a_spell_delays_its_pair_in_order_and_the_control_only_swaps() {
+        let ms = Duration::from_millis;
+        let mut classes = [[0u8; NODES]; NODES];
+        classes[0][1] = 1;
+        let spell = Spell {
+            sender: 0,
+            receiver: 1,
+            start: ms(1_000),
+            length: ms(50),
+            extra: ms(2_000),
+        };
+        let plan = SlowPlan::new(classes).with_spells(vec![spell]);
+        let sends: Vec<(Duration, u64, &'static [u8])> = vec![
+            (ms(500), 0, b"vote 1"),
+            (ms(1_020), 0, b"vote 2"),
+            (ms(1_100), 1, b"certificate 2"),
+        ];
+        let class = SIMPLEX_CLASSES[1].apply(&default_link());
+        let mut swaps = Vec::new();
+        for (loss_only, plan) in [(false, plan.clone()), (true, plan.loss_only())] {
+            let (arrivals, log) = spell_world(plan, sends.clone(), None, ms(5_000));
+            let order: Vec<(u64, &[u8])> = arrivals
+                .iter()
+                .map(|(channel, bytes, _)| (*channel, bytes.as_slice()))
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    (0, b"vote 1".as_slice()),
+                    (0, b"vote 2".as_slice()),
+                    (1, b"certificate 2".as_slice())
+                ],
+                "loss_only={loss_only} {arrivals:?}"
+            );
+            assert!(arrivals[0].2 < ms(1_000), "{arrivals:?}");
+            if loss_only {
+                assert!(arrivals[2].2 < ms(1_500), "{arrivals:?}");
+            } else {
+                assert!(arrivals[1].2 >= ms(3_000), "{arrivals:?}");
+                assert!(arrivals[2].2 >= arrivals[1].2, "{arrivals:?}");
+            }
+            let entry = if loss_only {
+                class.latency
+            } else {
+                class.latency + spell.extra
+            };
+            let spelled: Vec<_> = log
+                .iter()
+                .filter(|call| call.spell.is_some())
+                .map(|call| (call.sender, call.receiver, call.latency, call.jitter))
+                .collect();
+            assert_eq!(
+                spelled,
+                [
+                    (0, 1, entry, class.jitter),
+                    (0, 1, class.latency, class.jitter)
+                ],
+                "loss_only={loss_only}"
+            );
+            swaps.push(log.iter().filter_map(|call| call.spell).collect::<Vec<_>>());
+        }
+        assert_eq!(swaps[0], swaps[1]);
+        let (start, end) = (swaps[0][0], swaps[0][1]);
+        assert!(start >= ms(1_000) && start < ms(1_020), "{swaps:?}");
+        assert!(end >= ms(1_050) && end < ms(1_100), "{swaps:?}");
+    }
+
+    /// Two spells back to back on a pair: the first one's end swaps the class
+    /// link back before the second one's start swaps it out again.
+    #[test]
+    fn back_to_back_spells_end_before_the_next_starts() {
+        let ms = Duration::from_millis;
+        let spell = |start, extra| Spell {
+            sender: 2,
+            receiver: 0,
+            start: ms(start),
+            length: ms(50),
+            extra: ms(extra),
+        };
+        let plan = SlowPlan::default().with_spells(vec![spell(1_000, 300), spell(1_050, 600)]);
+        let (_, log) = spell_world(plan, Vec::new(), None, ms(2_000));
+        let latency = default_link().latency;
+        let swaps: Vec<_> = log
+            .iter()
+            .filter(|call| call.spell.is_some())
+            .map(|call| (call.sender, call.receiver, call.latency))
+            .collect();
+        assert_eq!(
+            swaps,
+            [
+                (2, 0, latency + ms(300)),
+                (2, 0, latency),
+                (2, 0, latency + ms(600)),
+                (2, 0, latency),
+            ]
+        );
+    }
+
+    /// [`gst`] in the middle of a spell stops the spells: the spell's link stays
+    /// until the heal gives the pair its underlying link, the spell never ends
+    /// with its class link, and a later spell never starts.
+    #[test]
+    fn gst_stops_the_spells_before_the_heal() {
+        let ms = Duration::from_millis;
+        let mut classes = [[0u8; NODES]; NODES];
+        classes[0][1] = 2;
+        let spell = |start, length| Spell {
+            sender: 0,
+            receiver: 1,
+            start: ms(start),
+            length: ms(length),
+            extra: ms(500),
+        };
+        let plan = SlowPlan::new(classes).with_spells(vec![spell(1_000, 1_000), spell(3_000, 100)]);
+        let (arrivals, log) = spell_world(
+            plan,
+            vec![(ms(2_500), 0, b"vote")],
+            Some(ms(1_500)),
+            ms(5_000),
+        );
+        // The pair runs its underlying link after the heal.
+        assert_eq!(arrivals.len(), 1, "{arrivals:?}");
+        assert!(arrivals[0].2 < ms(2_600), "{arrivals:?}");
+        let class = SIMPLEX_CLASSES[2].apply(&default_link());
+        let pair: Vec<_> = log
+            .iter()
+            .filter(|call| (call.sender, call.receiver) == (0, 1))
+            .map(|call| (call.latency, call.spell.is_some(), call.after_gst))
+            .collect();
+        assert_eq!(
+            pair,
+            [
+                (class.latency, false, false),
+                (class.latency + ms(500), true, false),
+                (default_link().latency, false, true),
+            ]
+        );
+    }
+}
