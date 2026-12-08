@@ -2708,6 +2708,9 @@ fn run_twins_full<P: simplex::Simplex>(
     // Twins reuse the standard input; a certify variant sampled for an
     // all-honest configuration would stall this quorum-tight one.
     input.certify = CertifyChoice::Always;
+    // The Twins setup replaces every link with `TWINS_LINK` before any engine
+    // starts, so a degraded link drawn by the decode has no meaning here.
+    input.degraded_network = false;
     let mode = match role {
         TwinsRole::Mutator => Mode::TwinsMutator,
         TwinsRole::Campaign => Mode::TwinsCampaign,
@@ -3692,6 +3695,32 @@ mod tests {
         assert!(run.end > FAULT_PHASE, "the run ends at {:?}", run.end);
         // The heal is the only step that replaces links after setup.
         assert!(HEALS.take().is_empty());
+    }
+
+    #[test]
+    fn twins_runs_ignore_a_drawn_degraded_link() {
+        // The decode draws a degraded link only for a connected N4F1C3 input.
+        for role in [TwinsRole::Campaign, TwinsRole::Mutator] {
+            let ends = [false, true].map(|degraded_network| {
+                twin_config::observe::start();
+                let _ = run_twins::<simplex::SimplexCertificateMock>(
+                    FuzzInput {
+                        degraded_network,
+                        ..test_input(SEED, 3, TermLength::ONE)
+                    },
+                    role,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+                twin_config::observe::take()
+                    .auditor
+                    .expect("a Twins run records its end state")
+            });
+            assert_eq!(ends[0], ends[1]);
+        }
     }
 
     #[test]
