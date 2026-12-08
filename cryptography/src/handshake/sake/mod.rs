@@ -11,6 +11,7 @@
 //!
 //! Each peer supplies a [Context] with an application namespace, its signer, the expected peer
 //! identity, a local timestamp, an accepted peer timestamp range, a KEM, and a [Version].
+//! It starts the handshake with the [Names] of both peers, its own first.
 //! Timestamps are in milliseconds. Let `D` and `L` be the public identities, `t_D` and `t_L`
 //! their timestamps, `X` the dialer's fresh encapsulation key, and `Y` the listener's ciphertext.
 //!
@@ -35,15 +36,21 @@
 //! # Transcript
 //!
 //! The transcript commits the application namespace as one packet, then forks it with the
-//! version's protocol namespace. V1 then commits a single-byte mode packet containing `1`. V0
-//! omits it. Each field below is committed as a separate encoded packet, in order. Signatures
-//! authenticate the transcript at the indicated point and are not themselves committed.
+//! version's protocol namespace. V1 then commits a single-byte mode packet containing `1`, and
+//! V2 one containing `2`. V0 omits it. Each field below is committed as a separate encoded
+//! packet, in order. Signatures authenticate the transcript at the indicated point and are not
+//! themselves committed.
 //!
-//! | Point | V0 fields | V1 fields |
-//! |-------|-----------|-----------|
-//! | Before `sig_D` | `t_D, L, X` | `t_D, L, D, X` |
-//! | Before `sig_L` | `t_D, L, X, D, t_L, Y` | `t_D, L, D, X, t_L, Y` |
-//! | Before confirmation | Append the KEM shared secret | Append the KEM shared secret |
+//! | Version | Fields before `sig_D` | Fields before `sig_L` |
+//! |---------|-----------------------|-----------------------|
+//! | V0 | `t_D, L, X` | `t_D, L, X, D, t_L, Y` |
+//! | V1 | `t_D, L, D, X` | `t_D, L, D, X, t_L, Y` |
+//! | V2 | `s, N_D, N_L, t_D, L, D, X` | `s, N_D, N_L, t_D, L, D, X, t_L, Y` |
+//!
+//! `s` is the scheme byte of [Version::V2].
+//! `N_D` and `N_L` are the names the dialer and the listener go by ([Names]). Names are
+//! committed dialer first and identities listener first. Every version then appends the KEM
+//! shared secret before the confirmations.
 //!
 //! From the final transcript `T`, the confirmations are
 //! `T.fork(b"confirmation_l2d").summarize()` and `T.fork(b"confirmation_d2l").summarize()`.
@@ -64,6 +71,14 @@
 //! - [Version::V1] uses `_COMMONWARE_CRYPTOGRAPHY_SAKE` and
 //!   [transcript::Version::V1](crate::transcript::Version::V1). Both identities precede every
 //!   signature, binding each signer to its declared identity.
+//! - [Version::V2] uses the namespace and framing of V1, commits mode `2`, then its scheme byte
+//!   and both names. V0 and V1 authenticate keys alone. That binds a connection to a name
+//!   only if each peer is named by the key it uses. If a name is a label that the caller maps to
+//!   a key, and two names map to one key, a third party can relay a V0 or V1 handshake so that an
+//!   honest peer files the connection under the wrong name. Under V2 the dialer signs its view
+//!   of both names, and a listener whose view differs rejects the [Syn] before it answers. The
+//!   caller chooses the bytes of a name and must give distinct names distinct bytes. A
+//!   disagreement on a name fails with the same error as a wrong key.
 //!
 //! # Security
 //!
@@ -92,8 +107,8 @@ pub use exchange::{EphemeralPublicKey, SecretKey, X25519};
 
 mod protocol;
 pub use protocol::{
-    Ack, Context, DialState, ListenState, Syn, SynAck, Version, dial_end, dial_start, listen_end,
-    listen_start,
+    Ack, Context, DialState, ListenState, Names, Syn, SynAck, Version, dial_end, dial_start,
+    listen_end, listen_start,
 };
 
 #[cfg(all(test, feature = "arbitrary"))]
