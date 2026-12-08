@@ -404,7 +404,9 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
 /// Configuration for a [Journal].
 #[derive(Clone)]
 pub struct Config<C> {
-    /// Base partition name. Sub-partitions will be created by appending DATA_SUFFIX and OFFSETS_SUFFIX.
+    /// Base partition name. Sub-partitions will be created by appending DATA_SUFFIX and
+    /// OFFSETS_SUFFIX (and `-metadata` for offsets metadata), so this prefix must be at most
+    /// 238 bytes to stay within `Storage`'s 255-byte partition name limit.
     pub partition: String,
 
     /// The number of items to store in each blob.
@@ -2561,10 +2563,11 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     /// crash. Also tries to advance the recovery watermark to the previous proven durable
     /// size, bounding startup recovery. Only `sync()` guarantees a current watermark.
     ///
-    /// At most one data sync and one watermark sync are in flight at a time. This call waits for
-    /// the prior data sync before starting its own, and for the prior watermark sync only if it
-    /// starts a new one, so it can start and complete its data sync while an earlier call's
-    /// watermark sync is pending. It does not wait for a pending rollover fsync: the returned
+    /// At most one data sync, one offsets sync, and one watermark sync are in flight at a time.
+    /// This call waits for the prior data and offsets syncs before starting its own, and for the
+    /// prior watermark sync only if it starts a new one, so it can start and complete its data
+    /// and offsets syncs while an earlier call's watermark sync is pending. It does not wait for
+    /// a pending rollover fsync: the returned
     /// handle joins it, so an earlier call's handle may still be pending when this call returns.
     /// Reads proceed while the returned handle is pending, and appends proceed while they fit in
     /// the write buffer.

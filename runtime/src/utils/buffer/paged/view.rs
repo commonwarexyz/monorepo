@@ -225,6 +225,7 @@ impl<B: Blob> View<'_, B> {
     /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         self.checked_end(offset, len)?;
+        std::alloc::Layout::array::<u8>(len).map_err(|_| Error::OffsetOverflow)?;
         let mut buf = IoBufMut::with_capacity(len);
         self.fill(&mut buf.chunk_mut()[..len], offset).await?;
         // SAFETY: fill returned Ok, so it wrote all `len` bytes.
@@ -234,8 +235,9 @@ impl<B: Blob> View<'_, B> {
 
     /// Reads up to `len` bytes starting at `offset`, but only as many as are available.
     ///
-    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns an
-    /// error if no bytes are available at the given offset.
+    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. A
+    /// zero-length read returns `Ok((bufs, 0))` at any offset. Otherwise returns an error if no
+    /// bytes are available at the given offset.
     ///
     /// # Panics
     ///

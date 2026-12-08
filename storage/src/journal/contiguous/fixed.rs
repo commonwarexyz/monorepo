@@ -357,7 +357,8 @@ pub struct Config {
     /// Prefix for the journal partitions.
     ///
     /// Blobs are stored in `partition` (legacy) if it contains data, otherwise in
-    /// `{partition}-blobs`. Metadata is stored in `{partition}-metadata`.
+    /// `{partition}-blobs`. Metadata is stored in `{partition}-metadata`, so this prefix must
+    /// be at most 246 bytes to stay within `Storage`'s 255-byte partition name limit.
     pub partition: String,
 
     /// The maximum number of journal items to store in each blob.

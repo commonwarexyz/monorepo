@@ -146,8 +146,8 @@ impl<B: Blob> Write<B> {
     /// Merge `buf` into the in-memory tip buffer at `offset`.
     ///
     /// Returns whether `buf` fit. Returns `false` without changing the writer when it does not
-    /// fit. Performs no I/O and does not make the write durable. Callers can fall back to
-    /// [`Self::write_at`] when it does not fit.
+    /// fit. An empty slice returns `true` at any offset. Performs no I/O and does not make the
+    /// write durable. Callers can fall back to [`Self::write_at`] when it does not fit.
     pub fn try_write_at(&mut self, offset: u64, buf: &[u8]) -> bool {
         buf.is_empty()
             || (offset.checked_add(buf.len() as u64).is_some() && self.buffer.merge(buf, offset))
@@ -156,7 +156,8 @@ impl<B: Blob> Write<B> {
     /// Write bytes from `buf` at `offset`.
     ///
     /// Data is merged into the in-memory tip buffer when possible, otherwise buffered data may be
-    /// flushed and chunks are written directly to the underlying blob.
+    /// flushed and chunks are written directly to the underlying blob. An empty write changes
+    /// nothing and succeeds at any offset without touching the underlying blob.
     ///
     /// Returns [Error::OffsetOverflow] when `offset + bufs.len()` overflows.
     pub async fn write_at(

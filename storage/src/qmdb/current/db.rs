@@ -676,8 +676,10 @@ where
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit],
     /// plus a best-effort attempt to bound the recovery needed on startup.
-    /// Bitmap metadata is not persisted by this call or by [Self::commit]. A new sync waits for
-    /// the prior sync before starting. Failures surface as described on
+    /// Bitmap metadata is not persisted by this call or by [Self::commit]. A new call waits for
+    /// the current tail's prior data sync before starting its own (joining any pending rollover
+    /// on the returned handle), and for the prior watermark sync only if it starts a new one.
+    /// Failures surface as described on
     /// [`any::Db::start_sync`](crate::qmdb::any::Db::start_sync).
     #[tracing::instrument(name = "qmdb.current.db.start_sync", level = "info", skip_all)]
     #[boxed]
