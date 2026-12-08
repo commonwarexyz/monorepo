@@ -240,8 +240,8 @@ where
 /// Merkleize collects ancestors through weak parent links, so it cannot read the operations of a
 /// dropped ancestor or of anything older, whether or not they were applied. For a database still
 /// below the oldest reachable ancestor's base, [`validate_batch_applicable`] then returns
-/// [`Error::StaleBatch`]. Value reads are unaffected, because merkleized batches retain their
-/// ancestors' diffs and operation chunks.
+/// [`Error::StaleBatch`]. Value reads are unaffected, because merkleized batches retain what
+/// their ancestors wrote.
 pub(crate) fn effective_boundary<F: Family, D: Digest>(
     inherited: Commitment<F, D>,
     oldest_live_base: Option<Commitment<F, D>>,
