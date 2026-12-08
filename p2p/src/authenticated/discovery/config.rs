@@ -17,7 +17,8 @@ use std::{
     time::Duration,
 };
 
-/// Known peer and its accompanying ingress address that will be dialed on startup.
+/// Known peer and its accompanying ingress address. It is dialed once it has a suite: on startup
+/// if the handshake gives its name one, and otherwise once a tracked peer set names it.
 pub type Bootstrapper<P> = (P, Ingress);
 
 /// Configuration for the peer-to-peer instance.
@@ -45,7 +46,7 @@ where
     /// Dialable ingress address of the peer.
     pub dialable: Ingress,
 
-    /// Peers dialed on startup.
+    /// Peers dialed without being discovered first, each once it has a suite ([Bootstrapper]).
     pub bootstrappers: Vec<Bootstrapper<U::Name>>,
 
     /// Whether or not to allow DNS-based ingress addresses.
@@ -62,8 +63,9 @@ where
     /// The largest supported value is [`crate::authenticated::max_size::<U>()`]. Peer discovery
     /// messages share each connection with application payloads, so the network sizes its frames
     /// for the larger of this value and the peer discovery message bound. That bound depends on
-    /// [`Config::max_peers_per_set`] and [`Config::peer_gossip_max_count`]. This value alone
-    /// bounds application payloads.
+    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the maximum signature
+    /// size of the upgrader ([`super::Upgrader::max_signature_size`]). This value alone bounds
+    /// application payloads.
     ///
     /// [`crate::max_message_size`] computes this value from the largest payload of each component
     /// that sends on the network. Output from wrappers such as codecs and multiplexers is part of
@@ -153,8 +155,8 @@ where
     /// If there is no other network activity, this message is used as a ping
     /// and should be sent more often than the read_timeout.
     ///
-    /// This also determines the rate limit for incoming BitVec and Peers messages
-    /// (one per half this frequency to account for jitter).
+    /// This also determines the rate limit for incoming BitVec messages and for incoming Peers
+    /// and PeersAt messages (one per half this frequency to account for jitter).
     pub gossip_bit_vec_frequency: Duration,
 
     /// Maximum number of peers we will send or consider valid when receiving in a single message.
@@ -167,17 +169,24 @@ where
     pub block_duration: Duration,
 }
 
+impl<U: super::Upgrader> Config<U> {
+    /// Returns an upper bound on the encoded size of a peer discovery message under this
+    /// configuration's [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the
+    /// maximum signature size of the upgrader.
+    pub(crate) fn max_gossip_size(&self) -> usize {
+        let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
+        types::max_gossip_size::<U::Name>(
+            max_peers_per_set,
+            self.peer_gossip_max_count,
+            self.handshake.max_signature_size(),
+        )
+    }
+}
+
 impl<U: Upgrader> Config<U>
 where
     U::Name: PublicKey,
 {
-    /// Returns an upper bound on the encoded size of a peer discovery message under this
-    /// configuration's [`Config::max_peers_per_set`] and [`Config::peer_gossip_max_count`].
-    pub(crate) fn max_gossip_size(&self) -> usize {
-        let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
-        types::max_gossip_size::<U::Name>(max_peers_per_set, self.peer_gossip_max_count)
-    }
-
     /// Generates a configuration with reasonable defaults for usage in production.
     #[allow(clippy::too_many_arguments)]
     pub fn recommended(

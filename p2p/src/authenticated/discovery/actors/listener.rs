@@ -90,18 +90,19 @@ where
     }
 
     #[allow(clippy::type_complexity)]
-    async fn handshake(
+    async fn handshake<G: Send + 'static>(
         context: E,
         address: SocketAddr,
         stream: Arc<StreamConfig<U>>,
         sink: SinkOf<E>,
         raw_stream: StreamOf<E>,
-        tracker: tracker::Mailbox<U::Name, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
         mut supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) {
@@ -140,25 +141,27 @@ where
 
         // Attempt to claim the connection. The tracker refuses a suite the peer is no longer
         // accepted under.
-        let Some(reservation) = tracker.listen(peer.clone(), suite).await else {
+        let Some(reservation) = tracker.listen(peer.clone(), suite.clone()).await else {
             debug!(?peer, ?address, "unable to reserve connection to peer");
             return;
         };
         debug!(?peer, ?address, "reserved connection");
 
         // Start peer to handle messages
-        let _ = supervisor.spawn((send, recv), reservation);
+        let _ = supervisor.spawn((send, recv), reservation, suite);
     }
 
+    /// Start the listener actor. `G` is the signature of an address record.
     #[allow(clippy::type_complexity)]
-    pub fn start(
+    pub fn start<G: Send + 'static>(
         mut self,
-        tracker: tracker::Mailbox<U::Name, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) -> Handle<()> {
@@ -166,14 +169,15 @@ where
     }
 
     #[allow(clippy::type_complexity)]
-    async fn run(
+    async fn run<G: Send + 'static>(
         self,
-        tracker: tracker::Mailbox<U::Name, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) {
