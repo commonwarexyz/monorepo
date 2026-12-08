@@ -6,7 +6,7 @@ use crate::aws::{
     deployer_directory,
     ec2::{self, *},
     images,
-    s3::{self, *},
+    s3::*,
     services::*,
     utils::*,
 };
@@ -29,7 +29,7 @@ use tracing::info;
 /// Maximum number of instance IDs per DescribeInstances API call
 const MAX_DESCRIBE_BATCH: usize = 1000;
 
-/// Pre-signed URLs for tools per architecture
+/// Download URLs for tools per architecture
 struct ToolUrls {
     docker: String,
     logrotate: String,
@@ -180,6 +180,8 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     // Validate the configuration before allocating any AWS resources.
     validate_names(&config)?;
     validate_storage_config(&config)?;
+    let access = Access::from_env()?;
+    info!(?access, "read download access from environment");
 
     // Determine unique regions
     let mut regions: BTreeSet<String> = config.instances.iter().map(|i| i.region.clone()).collect();
@@ -303,21 +305,17 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Setup S3 bucket and cache tools
-    let bucket_name = get_bucket_name();
-    info!(bucket = bucket_name.as_str(), "setting up S3 bucket");
-    let s3_client = s3::create_client(Region::new(MONITORING_REGION)).await;
-    ensure_bucket_exists(&s3_client, &bucket_name, MONITORING_REGION).await?;
+    let downloads = Downloads::create(access).await?;
 
     // Cache tools for each architecture needed
     info!("uploading tools to S3");
     let cache_tool = |s3_key: String, download_url: String| {
         let tag_directory = tag_directory.clone();
-        let s3_client = s3_client.clone();
-        let bucket_name = bucket_name.clone();
+        let downloads = downloads.clone();
         async move {
-            if object_exists(&s3_client, &bucket_name, &s3_key).await? {
+            if downloads.exists(&s3_key).await? {
                 info!(key = s3_key.as_str(), "tool already in S3");
-                return presign_url(&s3_client, &bucket_name, &s3_key, PRESIGN_DURATION).await;
+                return downloads.url(&s3_key).await;
             }
             info!(
                 key = s3_key.as_str(),
@@ -325,14 +323,9 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             );
             let temp_path = tag_directory.join(s3_key.replace('/', "_"));
             download_file(&download_url, &temp_path).await?;
-            let url = cache_and_presign(
-                &s3_client,
-                &bucket_name,
-                &s3_key,
-                UploadSource::File(&temp_path),
-                PRESIGN_DURATION,
-            )
-            .await?;
+            let url = downloads
+                .cache(&s3_key, UploadSource::File(&temp_path))
+                .await?;
             std::fs::remove_file(&temp_path)?;
             Ok::<_, Error>(url)
         }
@@ -369,10 +362,11 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     info!("tools uploaded");
 
     // Cache required container images as `docker save` tarballs in S3 (one per architecture).
-    // Instances `docker load` these via pre-signed URLs, so they never authenticate against a
-    // registry. Distinct images are cached concurrently, but a single image's architectures are
-    // cached sequentially: `docker pull --platform`/`docker save` share docker's per-tag local
-    // image store, so caching two architectures of the same image at once would corrupt the save.
+    // Instances `docker load` these after downloading them from S3, so they never authenticate
+    // against a registry. Distinct images are cached concurrently, but a single image's
+    // architectures are cached sequentially: `docker pull --platform`/`docker save` share docker's
+    // per-tag local image store, so caching two architectures of the same image at once would
+    // corrupt the save.
     info!("caching container images in S3");
     let mut arches_by_image: HashMap<&'static str, HashSet<Architecture>> = HashMap::new();
     for image in monitoring_images() {
@@ -388,15 +382,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         }
     }
     let cached = try_join_all(arches_by_image.into_iter().map(|(image, arches)| {
-        let s3_client = s3_client.clone();
-        let bucket_name = bucket_name.clone();
+        let downloads = downloads.clone();
         let tag_directory = tag_directory.clone();
         async move {
             let mut urls = Vec::new();
             for arch in arches {
-                let url =
-                    images::cache_image(&s3_client, &bucket_name, &tag_directory, image, arch)
-                        .await?;
+                let url = images::cache_image(&downloads, &tag_directory, image, arch).await?;
                 urls.push((arch, image, url));
             }
             Ok::<_, Error>(urls)
@@ -415,8 +406,9 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
 
     // Upload unique binaries and configs to S3 (deduplicated by digest)
     info!("uploading unique binaries and configs to S3");
-    let instance_file_urls =
-        s3::upload_instance_files(&s3_client, &bucket_name, tag, &config.instances).await?;
+    let instance_file_urls = downloads
+        .upload_instance_files(tag, &config.instances)
+        .await?;
     let instance_binary_urls = instance_file_urls.binary_urls;
     let instance_config_urls = instance_file_urls.config_urls;
     info!("uploaded all instance binaries and configs");
@@ -725,6 +717,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Launch monitoring instance (uses start_idx=0 since there's only one)
+    let instance_profile = downloads.access().instance_profile();
     let monitoring_launch_future = {
         let key_name = key_name.clone();
         let tag = tag.clone();
@@ -740,6 +733,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
                 config.monitoring.storage_throughput,
                 config.monitoring.bandwidth_weighting,
                 &key_name,
+                instance_profile,
                 &monitoring_subnets,
                 &monitoring_az_support,
                 0,
@@ -785,6 +779,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
                     instance.storage_throughput,
                     instance.bandwidth_weighting,
                     &key_name,
+                    instance_profile,
                     &subnets,
                     &az_support,
                     idx,
@@ -901,54 +896,33 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         pyroscope_agent_service_url,
         pyroscope_agent_timer_url,
     ]: [String; 7] = try_join_all([
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &grafana_datasources_s3_key(),
             UploadSource::Static(DATASOURCES_YML.as_bytes()),
-            PRESIGN_DURATION,
         ),
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &grafana_dashboards_s3_key(),
             UploadSource::Static(ALL_YML.as_bytes()),
-            PRESIGN_DURATION,
         ),
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &loki_config_s3_key(),
             UploadSource::Static(LOKI_CONFIG.as_bytes()),
-            PRESIGN_DURATION,
         ),
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &pyroscope_config_s3_key(),
             UploadSource::Static(PYROSCOPE_CONFIG.as_bytes()),
-            PRESIGN_DURATION,
         ),
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &tempo_config_s3_key(),
             UploadSource::Static(TEMPO_CONFIG.as_bytes()),
-            PRESIGN_DURATION,
         ),
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &pyroscope_agent_service_s3_key(),
             UploadSource::Static(PYROSCOPE_AGENT_SERVICE.as_bytes()),
-            PRESIGN_DURATION,
         ),
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &pyroscope_agent_timer_s3_key(),
             UploadSource::Static(PYROSCOPE_AGENT_TIMER.as_bytes()),
-            PRESIGN_DURATION,
         ),
     ])
     .await?
@@ -961,14 +935,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         let binary_service_content = binary_service();
         let temp_path = tag_directory.join(format!("binary-{}.service", arch.as_str()));
         std::fs::write(&temp_path, &binary_service_content)?;
-        let binary_service_url = cache_and_presign(
-            &s3_client,
-            &bucket_name,
-            &binary_service_s3_key_for_arch(*arch),
-            UploadSource::File(&temp_path),
-            PRESIGN_DURATION,
-        )
-        .await?;
+        let binary_service_url = downloads
+            .cache(
+                &binary_service_s3_key_for_arch(*arch),
+                UploadSource::File(&temp_path),
+            )
+            .await?;
         std::fs::remove_file(&temp_path)?;
         binary_service_urls_by_arch.insert(*arch, binary_service_url);
     }
@@ -993,19 +965,13 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     let dashboard_path = std::path::PathBuf::from(&config.monitoring.dashboard);
     let dashboard_digest = hash_file(&dashboard_path).await?;
     let [prometheus_config_url, dashboard_url]: [String; 2] = try_join_all([
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &monitoring_s3_key(tag, &prom_digest),
             UploadSource::File(&prom_path),
-            PRESIGN_DURATION,
         ),
-        cache_and_presign(
-            &s3_client,
-            &bucket_name,
+        downloads.cache(
             &monitoring_s3_key(tag, &dashboard_digest),
             UploadSource::File(&dashboard_path),
-            PRESIGN_DURATION,
         ),
     ])
     .await?
@@ -1031,14 +997,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     let hosts_digest = Sha256::hash(&[hosts_yaml.as_bytes()]).to_string();
     let hosts_path = tag_directory.join("hosts.yaml");
     std::fs::write(&hosts_path, &hosts_yaml)?;
-    let hosts_url = cache_and_presign(
-        &s3_client,
-        &bucket_name,
-        &hosts_s3_key(tag, &hosts_digest),
-        UploadSource::File(&hosts_path),
-        PRESIGN_DURATION,
-    )
-    .await?;
+    let hosts_url = downloads
+        .cache(
+            &hosts_s3_key(tag, &hosts_digest),
+            UploadSource::File(&hosts_path),
+        )
+        .await?;
 
     // Write per-instance config files locally and compute digests
     let mut promtail_digests: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
@@ -1090,20 +1054,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         async {
             Ok::<_, Error>(
                 try_join_all(promtail_digests.iter().map(|(digest, path)| {
-                    let s3_client = s3_client.clone();
-                    let bucket_name = bucket_name.clone();
+                    let downloads = downloads.clone();
                     let digest = digest.clone();
                     let key = promtail_s3_key(tag, &digest);
                     let path = path.clone();
                     async move {
-                        let url = cache_and_presign(
-                            &s3_client,
-                            &bucket_name,
-                            &key,
-                            UploadSource::File(&path),
-                            PRESIGN_DURATION,
-                        )
-                        .await?;
+                        let url = downloads.cache(&key, UploadSource::File(&path)).await?;
                         Ok::<_, Error>((digest, url))
                     }
                 }))
@@ -1115,20 +1071,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         async {
             Ok::<_, Error>(
                 try_join_all(pyroscope_digests.iter().map(|(digest, path)| {
-                    let s3_client = s3_client.clone();
-                    let bucket_name = bucket_name.clone();
+                    let downloads = downloads.clone();
                     let digest = digest.clone();
                     let key = pyroscope_s3_key(tag, &digest);
                     let path = path.clone();
                     async move {
-                        let url = cache_and_presign(
-                            &s3_client,
-                            &bucket_name,
-                            &key,
-                            UploadSource::File(&path),
-                            PRESIGN_DURATION,
-                        )
-                        .await?;
+                        let url = downloads.cache(&key, UploadSource::File(&path)).await?;
                         Ok::<_, Error>((digest, url))
                     }
                 }))
@@ -1205,6 +1153,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             (instance, deployment_id, ec2_client, ip, urls, nvme)
         })
         .collect();
+    let access = downloads.access();
     let binary_futures = binary_configs.into_iter().map(
         |(instance, deployment_id, ec2_client, ip, urls, nvme)| async move {
             let start = Instant::now();
@@ -1220,7 +1169,12 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             if nvme {
                 ssh_execute(private_key, &ip, &nvme_setup_cmd()).await?;
             }
-            ssh_execute(private_key, &ip, &install_binary_download_cmd(&urls)).await?;
+            ssh_execute(
+                private_key,
+                &ip,
+                &install_binary_download_cmd(&urls, access),
+            )
+            .await?;
             let download = format!("{:.1}s", download_start.elapsed().as_secs_f64());
 
             let setup_start = Instant::now();
@@ -1276,7 +1230,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             ssh_execute(
                 private_key,
                 &monitoring_ip,
-                &install_monitoring_download_cmd(&monitoring_urls),
+                &install_monitoring_download_cmd(&monitoring_urls, access),
             )
             .await?;
             let download = format!("{:.1}s", download_start.elapsed().as_secs_f64());
