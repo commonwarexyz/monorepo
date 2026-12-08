@@ -376,6 +376,20 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     /// Only use this when decoding data from trusted local storage, it must not be exposed to
     /// adversarial inputs or network payloads.
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg;
+
+    /// Encoding configuration to decode a certificate produced in `scope`, derived from `cfg`.
+    ///
+    /// A caller that knows the scope of a certificate before it decodes the certificate passes
+    /// its configuration through this function first. The default returns `cfg` and suits a
+    /// scheme whose certificates are encoded alike in every scope. A scheme that combines several
+    /// encodings picks the one in force at `scope`.
+    fn certificate_codec_config_scoped<T: 'static>(
+        cfg: &<Self::Certificate as Read>::Cfg,
+        scope: &T,
+    ) -> <Self::Certificate as Read>::Cfg {
+        let _ = scope;
+        cfg.clone()
+    }
 }
 
 /// Cryptographic surface for multi-party certificate schemes.
@@ -638,6 +652,15 @@ impl<S: Scheme> Scoped<S> {
     pub fn into_scheme(self) -> Option<Arc<S>> {
         self.can_sign.then_some(self.scheme)
     }
+
+    /// Wraps the scheme in another one, keeping whether it may sign.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn map<T: Scheme>(self, f: impl FnOnce(Arc<S>) -> T) -> Scoped<T> {
+        Scoped {
+            scheme: Arc::new(f(self.scheme)),
+            can_sign: self.can_sign,
+        }
+    }
 }
 
 impl<S: Scheme> Verifier for Scoped<S> {
@@ -690,6 +713,13 @@ impl<S: Scheme> Verifier for Scoped<S> {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
         S::certificate_codec_config_unbounded()
     }
+
+    fn certificate_codec_config_scoped<T: 'static>(
+        cfg: &<Self::Certificate as Read>::Cfg,
+        scope: &T,
+    ) -> <Self::Certificate as Read>::Cfg {
+        S::certificate_codec_config_scoped(cfg, scope)
+    }
 }
 
 /// Supplies the signing scheme for a given scope.
@@ -717,6 +747,17 @@ pub trait Provider: Clone + Send + Sync + 'static {
     /// for scopes that [`Provider::scoped`] serves with a verify-only result.
     fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
         self.scoped(scope).and_then(Scoped::into_scheme)
+    }
+
+    /// Encoding configuration to decode certificates of every scope from trusted local storage.
+    ///
+    /// The default is [`Verifier::certificate_codec_config_unbounded`]. A provider whose scopes
+    /// do not all encode certificates alike returns a configuration that
+    /// [`Verifier::certificate_codec_config_scoped`] resolves for each scope.
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        Self::Scheme::certificate_codec_config_unbounded()
     }
 }
 

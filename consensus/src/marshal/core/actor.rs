@@ -204,6 +204,7 @@ where
             context.child("cache"),
             prunable_config,
             config.block_codec_config.clone(),
+            config.provider.certificate_codec_config_unbounded(),
         )
         .await;
 

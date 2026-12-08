@@ -795,6 +795,7 @@ mod tests {
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
             (),
+            (),
         )
         .await
     }
@@ -2013,6 +2014,7 @@ mod tests {
                     context.child("write"),
                     make_cfg(),
                     (),
+                    (),
                 )
                 .await;
                 let (_mgr, handle) = mgr.put_notarized(round, digest, &block).await;
@@ -2021,9 +2023,13 @@ mod tests {
 
             // Re-init the cache (simulating restart). find_block should fail
             // before loading persisted epochs.
-            let mut mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("read"), make_cfg(), ())
-                    .await;
+            let mut mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("read"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await;
             assert_eq!(
                 mgr.find_block_matching(digest, |_| true).await,
                 None,
@@ -2073,14 +2079,19 @@ mod tests {
                     context.child("write"),
                     make_cfg(),
                     (),
+                    (),
                 )
                 .await;
                 let _mgr = mgr.put_finalization(round, digest, &finalization).await;
             }
 
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("read"), make_cfg(), ())
-                    .await;
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("read"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await;
             let mgr = mgr.load_persisted_epochs().await;
             assert!(
                 mgr.get_finalization_for(digest).await.is_some(),
@@ -2194,6 +2205,7 @@ mod tests {
                     context.child("write"),
                     make_cfg(),
                     (),
+                    (),
                 )
                 .await;
                 let _mgr = mgr
@@ -2202,11 +2214,15 @@ mod tests {
             }
 
             // The restart skips the empty epochs below 64.
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("reopen"), make_cfg(), ())
-                    .await
-                    .load_persisted_epochs()
-                    .await;
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("reopen"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await
+            .load_persisted_epochs()
+            .await;
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![64]);
 
             // A late notarization for skipped epoch 10 opens that epoch's cache.
@@ -2226,11 +2242,15 @@ mod tests {
             drop(mgr);
 
             // The next restart finds both written epochs.
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("again"), make_cfg(), ())
-                    .await
-                    .load_persisted_epochs()
-                    .await;
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("again"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await
+            .load_persisted_epochs()
+            .await;
             assert_eq!(opened_cache_epochs(&context, "again"), vec![10, 64]);
             assert!(mgr.get_notarization(old_round).await.is_some());
             assert!(mgr.get_finalization_for(far.digest()).await.is_some());
@@ -2300,6 +2320,7 @@ mod tests {
                         context.child("write"),
                         make_cfg(),
                         (),
+                        (),
                     )
                     .await;
                     let _mgr = mgr.put_finalization(round, digest, &finalization).await;
@@ -2335,6 +2356,7 @@ mod tests {
                 let mgr = cache::Manager::<_, Standard<B>, S>::init(
                     context.child("reopen"),
                     make_cfg(),
+                    (),
                     (),
                 )
                 .await
@@ -2410,6 +2432,7 @@ mod tests {
                         context.child("write"),
                         make_cfg(),
                         (),
+                        (),
                     )
                     .await
                     .put_finalization(round, digest, &finalization)
@@ -2439,6 +2462,7 @@ mod tests {
                 let _mgr = cache::Manager::<_, Standard<B>, S>::init(
                     context.child("restart"),
                     make_cfg(),
+                    (),
                     (),
                 )
                 .await
@@ -2501,6 +2525,7 @@ mod tests {
                     context.child("write"),
                     make_cfg(),
                     (),
+                    (),
                 )
                 .await;
                 let (mgr, handle) = mgr.put_notarization(round, digest, &notarization).await;
@@ -2509,9 +2534,13 @@ mod tests {
                 sync.await.expect("failed to sync notarizations");
             }
 
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("read"), make_cfg(), ())
-                    .await;
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("read"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await;
             let mgr = mgr.load_persisted_epochs().await;
             assert!(
                 mgr.get_notarization(round).await.is_some(),
@@ -2560,6 +2589,14 @@ mod tests {
     fn test_standard_broadcast_caches_block() {
         harness::broadcast_caches_block::<InlineHarness>();
         harness::broadcast_caches_block::<DeferredHarness>();
+    }
+
+    /// Runs [harness::scheme_change] once for the standard marshal. The inline and deferred
+    /// harnesses would run the same steps, since each method the case calls is a trait default
+    /// or forwards to [StandardHarness].
+    #[test_traced("WARN")]
+    fn test_standard_scheme_change() {
+        harness::scheme_change::<StandardHarness>();
     }
 
     #[test_traced("INFO")]

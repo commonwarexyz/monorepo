@@ -60,6 +60,7 @@ pub mod ed25519;
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
 commonware_macros::stability_mod!(ALPHA, pub mod falcon);
 commonware_macros::stability_mod!(ALPHA, pub mod ml_dsa);
+commonware_macros::stability_mod!(ALPHA, pub mod either);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reporter;
