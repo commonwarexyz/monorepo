@@ -1032,7 +1032,8 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         self.view().try_read_sync_into(buf, offset)
     }
 
-    /// Read exactly `len` immutable bytes starting at `offset`.
+    /// Read exactly `len` immutable bytes starting at `offset`. A zero-length read succeeds at any
+    /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         self.view().read_at(offset, len).await
     }
@@ -1075,7 +1076,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
     /// holds the ranges back to back.
     ///
     /// Returns how many ranges were served entirely from the in-memory tail and page cache before
-    /// any blob read. Empty ranges count as served.
+    /// any blob read. Empty ranges count as served, at any offset.
     ///
     /// # Panics
     ///
@@ -1106,7 +1107,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         self.view().try_read_ranges_sync_into(buf, ranges)
     }
 
-    /// Reads bytes starting at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf`. An empty `buf` succeeds at any offset.
     pub async fn read_into(&self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
         self.view().read_into(buf, offset).await
     }

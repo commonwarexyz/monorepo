@@ -50,7 +50,9 @@ pub enum PartialWriteMode {
 /// the blob's durable contents and retires its pending crash outcomes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WriteConfig {
-    /// Probability that `write_at` returns an injected failure.
+    /// Probability that a non-empty `write_at` returns an injected failure. An empty write, or one
+    /// that ends past the largest file offset, is never faulted and draws nothing from the fault
+    /// RNG.
     pub failure_rate: Probability,
 
     /// Probability used by the selected mode when retaining submitted bytes.
@@ -822,9 +824,17 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         if total_bytes == 0 {
             return self.inner.write_at(offset, bufs, options).await;
         }
-        offset
+
+        // The inner backend owns the exact bound on a write's end and rejects one past the
+        // largest file offset, so no fault applies to it either. The injector does not know the
+        // header size, so a write ending within a header's length below that offset still draws
+        // a fault.
+        let end = offset
             .checked_add(total_bytes)
             .ok_or(Error::OffsetOverflow)?;
+        if end > i64::MAX as u64 {
+            return self.inner.write_at(offset, bufs, options).await;
+        }
         let (should_fail, write_retention) = self.ctx.check_write_fault();
         let _mutation = self.generation.mutation.lock().await;
         if should_fail {
@@ -1923,6 +1933,31 @@ mod tests {
                 .await,
             Err(Error::OffsetOverflow)
         ));
+        let (_, len) = h.inner.open("partition", b"blob").await.unwrap();
+        assert_eq!(len, 0);
+    }
+
+    #[tokio::test]
+    async fn test_write_past_largest_offset_is_not_faulted() {
+        let h = Harness::new(Config::default().write(WriteConfig {
+            failure_rate: probability!(1.0),
+            retention_rate: probability!(0.0),
+            mode: PartialWriteMode::Prefix,
+        }));
+        let (blob, _) = h.storage.open("partition", b"blob").await.unwrap();
+
+        // A write ending past the largest file offset fails as the inner backend rejects it,
+        // whether it starts below that offset or past it.
+        let last = i64::MAX as u64;
+        for offset in [last - 1, last + 1] {
+            let result = blob
+                .write_at(offset, vec![1, 2], WriteOptions::default())
+                .await;
+            assert!(
+                matches!(result, Err(Error::OffsetOverflow)),
+                "offset={offset} result={result:?}"
+            );
+        }
         let (_, len) = h.inner.open("partition", b"blob").await.unwrap();
         assert_eq!(len, 0);
     }

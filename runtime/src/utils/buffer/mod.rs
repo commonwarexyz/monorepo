@@ -1279,17 +1279,21 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_write_zero_length_read_past_eof_errors() {
+    fn test_write_zero_length_read_past_eof_succeeds() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (blob, size) = context.open("partition", b"zero_len_probe").await.unwrap();
             let mut writer = Write::new(blob, size, NZUsize!(8));
             writer = writer.write_at(0, b"abc").await.unwrap();
 
-            let empty = writer.read_at(3, 0).await.unwrap();
-            assert!(empty.is_empty());
+            // A zero-length read succeeds at every offset, including past the end.
+            for offset in [0, 3, 4, i64::MAX as u64 + 1, u64::MAX] {
+                let empty = writer.read_at(offset, 0).await.unwrap();
+                assert!(empty.is_empty(), "offset={offset}");
+            }
 
-            let err = writer.read_at(4, 0).await.unwrap_err();
+            // A nonempty read past the end still fails.
+            let err = writer.read_at(3, 1).await.unwrap_err();
             assert!(matches!(err, Error::BlobInsufficientLength));
         });
     }

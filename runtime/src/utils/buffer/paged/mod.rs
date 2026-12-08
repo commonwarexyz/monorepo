@@ -187,7 +187,8 @@ pub async fn corrupt_page(
     blob.sync().await.unwrap();
 }
 
-/// Ensure every requested range lies within the blob's size.
+/// Ensure every requested range lies within the blob's size. An empty range lies within it at
+/// every offset.
 ///
 /// # Panics
 ///
@@ -213,7 +214,7 @@ fn validate_read_ranges(
                 "ranges must be sorted and non-overlapping"
             );
         }
-        if end > size {
+        if len != 0 && end > size {
             return Err(Error::BlobInsufficientLength);
         }
         previous_end = Some(end);
