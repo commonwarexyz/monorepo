@@ -9,7 +9,9 @@ mod tip;
 mod write;
 
 pub use read::Read;
-pub use write::{Snapshot, Write};
+#[commonware_macros::stability(ALPHA)]
+pub use write::Snapshot;
+pub use write::Write;
 
 /// A shared sync result.
 ///

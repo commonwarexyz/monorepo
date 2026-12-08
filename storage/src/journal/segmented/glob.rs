@@ -40,13 +40,15 @@ use commonware_codec::{Codec, CodecShared, FixedSize, Viewing};
 use commonware_cryptography::{Crc32, crc32};
 #[cfg(any(test, feature = "test-utils"))]
 use commonware_runtime::WriteOptions;
+#[commonware_macros::stability(ALPHA)]
+use commonware_runtime::buffer::Snapshot;
 // Shared by the ALPHA reader and the test-only corrupt_frame helper.
 #[cfg_attr(
     not(any(test, feature = "test-utils")),
     commonware_macros::stability(ALPHA)
 )]
 use commonware_runtime::{Blob, ReadOptions, Storage};
-use commonware_runtime::{BufMut, Error as RError, Handle, buffer::Snapshot};
+use commonware_runtime::{BufMut, Error as RError, Handle};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 #[commonware_macros::stability(ALPHA)]
 use std::{iter, ops::Range, sync::Arc};

@@ -1,8 +1,12 @@
+#[commonware_macros::stability(ALPHA)]
+use crate::IoBufsMut;
 use crate::{
-    Blob, Buf, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    Blob, Buf, Error, Handle, IoBufs, ReadOptions, WriteOptions,
     buffer::{SyncState, tip::Buffer},
 };
-use std::{num::NonZeroUsize, sync::Arc};
+use std::num::NonZeroUsize;
+#[commonware_macros::stability(ALPHA)]
+use std::sync::Arc;
 
 /// A writer that buffers the raw content of a [Blob] to optimize the performance of appending or
 /// updating data.
