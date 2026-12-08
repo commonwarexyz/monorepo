@@ -12,7 +12,7 @@ use commonware_utils::{
     ordered::{Map, Set},
 };
 use rand_distr::Normal;
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 pub enum Message<P: PublicKey, E: Clock> {
     Register {
@@ -54,6 +54,11 @@ pub enum Message<P: PublicKey, E: Clock> {
         public_key: P,
         egress_cap: Option<usize>,
         ingress_cap: Option<usize>,
+        result: oneshot::Sender<()>,
+    },
+    LimitBacklog {
+        public_key: P,
+        messages: Option<NonZeroUsize>,
         result: oneshot::Sender<()>,
     },
     AddLink {
@@ -120,6 +125,7 @@ impl<P: PublicKey, E: Clock> std::fmt::Debug for Message<P, E> {
                 .field("exclude", exclude)
                 .finish_non_exhaustive(),
             Self::LimitBandwidth { .. } => f.debug_struct("LimitBandwidth").finish_non_exhaustive(),
+            Self::LimitBacklog { .. } => f.debug_struct("LimitBacklog").finish_non_exhaustive(),
             Self::AddLink { .. } => f.debug_struct("AddLink").finish_non_exhaustive(),
             Self::RemoveLink { .. } => f.debug_struct("RemoveLink").finish_non_exhaustive(),
             Self::Block { from, to } => f
@@ -165,10 +171,16 @@ where
     sender.request(make_msg).await
 }
 
-/// Describes a connection between two peers.
+/// Describes a link from one peer to another.
 ///
 /// Links are unidirectional (and must be set up in both directions
-/// for a bidirectional connection).
+/// for two peers to exchange messages).
+///
+/// A link carries one message at a time. Among waiting messages, priority messages are sent
+/// first, and messages arrive in the order the link carries them. Each message draws its own
+/// latency, in whole milliseconds, and is delivered or lost independently. A message waits for
+/// any earlier delivered message that arrives later, so jitter can raise the delay of closely
+/// spaced messages above `latency`.
 #[derive(Clone)]
 pub struct Link {
     /// Mean latency for the delivery of a message.
@@ -177,7 +189,9 @@ pub struct Link {
     /// Standard deviation of the latency for the delivery of a message.
     pub jitter: Duration,
 
-    /// Probability of a message being delivered successfully.
+    /// Probability of a message being delivered successfully. A lost message still takes its
+    /// turn on the link and uses the sender's bandwidth, but no later message waits for it to
+    /// arrive.
     pub success_rate: Probability,
 }
 
@@ -268,10 +282,31 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
         .ok_or(Error::NetworkClosed)
     }
 
+    /// Limit how many messages a peer holds per recipient while they wait to be sent.
+    ///
+    /// Messages wait while a bandwidth limit keeps an earlier message to that recipient sending.
+    /// Only waiting messages count, not the one being sent. Priority and non-priority messages
+    /// are counted separately, and a message that finds its queue full is dropped. Lowering the
+    /// limit does not drop messages already waiting. Use `None` to remove the limit.
+    pub async fn limit_backlog(
+        &self,
+        public_key: P,
+        messages: Option<NonZeroUsize>,
+    ) -> Result<(), Error> {
+        request(&self.sender, move |result| Message::LimitBacklog {
+            public_key,
+            messages,
+            result,
+        })
+        .await
+        .ok_or(Error::NetworkClosed)
+    }
+
     /// Create a unidirectional link between two peers.
     ///
-    /// Link can be called multiple times for the same sender/receiver. The latest
-    /// setting will be used.
+    /// A pair has at most one link, and adding a second returns [Error::LinkExists]. To change
+    /// a link's settings, remove it and add it again. A message keeps the settings of the link
+    /// it was sent over.
     ///
     /// Link can be called before a peer is registered or bandwidth is specified.
     pub async fn add_link(&self, sender: P, receiver: P, config: Link) -> Result<(), Error> {
@@ -299,6 +334,9 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
     }
 
     /// Remove a unidirectional link between two peers.
+    ///
+    /// Messages the link has already accepted are not affected, including those still waiting to
+    /// be sent.
     ///
     /// If no link exists, this will return an error.
     pub async fn remove_link(&self, sender: P, receiver: P) -> Result<(), Error> {
