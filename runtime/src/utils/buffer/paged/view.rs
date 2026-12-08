@@ -126,12 +126,12 @@ impl<B: Blob> Copy for View<'_, B> {}
 
 impl<B: Blob> View<'_, B> {
     /// Returns the end of the `len` bytes at `offset`, or the error a read of them returns when
-    /// they do not all lie in the view.
+    /// they do not all lie in the view. A zero-length read lies in the view at every offset.
     fn checked_end(&self, offset: u64, len: usize) -> Result<u64, Error> {
         let end = offset
             .checked_add(Widen::widen(len))
             .ok_or(Error::OffsetOverflow)?;
-        if end > self.size {
+        if len != 0 && end > self.size {
             return Err(Error::BlobInsufficientLength);
         }
         Ok(end)
@@ -173,7 +173,7 @@ impl<B: Blob> View<'_, B> {
         self.lease.read_cached(&mut buf[..dst_start], offset) == dst_start
     }
 
-    /// Reads bytes starting at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf`. An empty `buf` succeeds at any offset.
     pub async fn read_into(&self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
         self.fill(UninitSlice::new(buf), offset).await
     }
@@ -182,6 +182,9 @@ impl<B: Blob> View<'_, B> {
     /// every byte of `buf` was written.
     async fn fill(&self, buf: &mut UninitSlice, offset: u64) -> Result<(), Error> {
         let end_offset = self.checked_end(offset, buf.len())?;
+        if buf.len() == 0 {
+            return Ok(());
+        }
 
         // Copy any suffix from the in-memory tail, leaving the prefix below `tail_offset` to be
         // served from the page cache or blob.
@@ -211,7 +214,8 @@ impl<B: Blob> View<'_, B> {
             .await
     }
 
-    /// Read exactly `len` immutable bytes starting at `offset`.
+    /// Read exactly `len` immutable bytes starting at `offset`. A zero-length read succeeds at any
+    /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         self.checked_end(offset, len)?;
         let mut buf = IoBufMut::with_capacity(len);
@@ -274,7 +278,7 @@ impl<B: Blob> View<'_, B> {
     /// holds the ranges back to back.
     ///
     /// Returns how many ranges were served entirely from the in-memory tail and page cache before
-    /// any blob read. Empty ranges count as served.
+    /// any blob read. Empty ranges count as served, at any offset.
     ///
     /// # Panics
     ///
@@ -503,6 +507,64 @@ mod tests {
             assert!(matches!(
                 sealed.read_at(u64::MAX, 1).await,
                 Err(super::Error::OffsetOverflow)
+            ));
+        });
+    }
+
+    #[test]
+    fn test_zero_length_reads_succeed_past_end() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = super::CacheRef::new(PAGE_SIZE, NZUsize!(1));
+            let (blob, size) = context
+                .open("test_partition", b"zero_length")
+                .await
+                .unwrap();
+            let mut writer = Writer::new(blob, size, BUFFER_SIZE, cache).await.unwrap();
+            (writer, _) = writer.append(b"abc").await.unwrap();
+            let (writer, sealed) = writer.snapshot().await.unwrap();
+
+            // A zero-length read succeeds at the end, past it, past the largest file offset, and
+            // at the largest offset.
+            for offset in [3, 4, i64::MAX as u64 + 1, u64::MAX] {
+                let message = format!("offset={offset}");
+                assert!(
+                    writer.read_at(offset, 0).await.unwrap().is_empty(),
+                    "{message}"
+                );
+                assert!(
+                    sealed.read_at(offset, 0).await.unwrap().is_empty(),
+                    "{message}"
+                );
+                writer.read_into(&mut [], offset).await.expect(&message);
+                sealed.read_into(&mut [], offset).await.expect(&message);
+                assert!(writer.try_read_sync_into(&mut [], offset), "{message}");
+                assert!(sealed.try_read_sync_into(&mut [], offset), "{message}");
+                let (_, read) = writer
+                    .read_up_to(offset, 0, super::IoBufMut::default())
+                    .await
+                    .unwrap();
+                assert_eq!(read, 0, "{message}");
+
+                // An empty range is in bounds in a batch as well.
+                let mut buf = [0u8; 2];
+                let ranges = [(1, 2), (offset, 0)];
+                writer
+                    .read_ranges_into(&mut buf, &ranges)
+                    .await
+                    .expect(&message);
+                assert_eq!(&buf, b"bc", "{message}");
+                let misses = writer.try_read_ranges_sync_into(&mut buf, &ranges);
+                assert!(!misses.contains(&1), "{message}");
+            }
+
+            // A nonempty read past the end still fails.
+            assert!(matches!(
+                writer.read_at(3, 1).await,
+                Err(super::Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                writer.read_ranges_into(&mut [0], &[(3, 1)]).await,
+                Err(super::Error::BlobInsufficientLength)
             ));
         });
     }

@@ -821,11 +821,13 @@ stability_scope!(BETA {
         /// [`WriteOptions::SYNC`] and [`Blob::resize`] act on the removed blob as they do on a
         /// stored one, and its other handles observe them.
         ///
-        /// Nothing written to a removed blob can become durable. [`Blob::sync`],
-        /// [`Blob::start_sync`] and [`Blob::write_at`] with [`WriteOptions::SYNC`] either succeed
-        /// or return [`Error::BlobMissing`]. The bytes of such a write are visible to the removed
-        /// blob's handles in both cases. A write whose offsets [`Blob::write_at`] rejects returns
-        /// [`Error::OffsetOverflow`] instead, as it does on a stored blob.
+        /// Nothing written to a removed blob can become durable. The removal may cause
+        /// [`Blob::sync`], [`Blob::start_sync`] and [`Blob::write_at`] with [`WriteOptions::SYNC`]
+        /// to return [`Error::BlobMissing`]. Other errors, such as I/O failures, can still
+        /// propagate from them. A write that succeeds or returns [`Error::BlobMissing`] leaves its
+        /// bytes visible to the removed blob's existing handles. A write whose offsets
+        /// [`Blob::write_at`] rejects returns [`Error::OffsetOverflow`] instead, as it does on a
+        /// stored blob.
         ///
         /// # Reclamation
         ///
