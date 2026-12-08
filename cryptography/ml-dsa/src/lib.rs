@@ -77,7 +77,7 @@
 
 #[cfg(all(
     not(feature = "std"),
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    any(test, not(any(target_arch = "x86_64", target_arch = "aarch64")))
 ))]
 extern crate alloc;
 
@@ -86,6 +86,7 @@ extern crate alloc;
 #[cfg(all(
     any(
         feature = "std",
+        test,
         not(any(target_arch = "x86_64", target_arch = "aarch64"))
     ),
     not(any(
@@ -101,6 +102,7 @@ pub mod certificate;
 #[cfg(all(
     any(
         feature = "std",
+        test,
         not(any(target_arch = "x86_64", target_arch = "aarch64"))
     ),
     not(any(
@@ -127,14 +129,7 @@ mod scheme;
 mod aws_lc;
 
 #[cfg(all(
-    any(
-        test,
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
-    ),
-    any(
-        feature = "std",
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
-    ),
+    any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))),
     not(any(
         commonware_stability_BETA,
         commonware_stability_GAMMA,
@@ -157,9 +152,11 @@ mod rustcrypto;
     ))
 ))] // ALPHA
 use aws_lc::AwsLc as Selected;
-
 #[cfg(all(
-    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    any(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(test, not(feature = "std"))
+    ),
     not(any(
         commonware_stability_BETA,
         commonware_stability_GAMMA,
@@ -169,10 +166,10 @@ use aws_lc::AwsLc as Selected;
     ))
 ))] // ALPHA
 use rustcrypto::RustCrypto as Selected;
-
 #[cfg(all(
     any(
         feature = "std",
+        test,
         not(any(target_arch = "x86_64", target_arch = "aarch64"))
     ),
     not(any(

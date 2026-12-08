@@ -1,5 +1,4 @@
 use super::Selected;
-use commonware_cryptography::Secret;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
 use bytes::BufMut;
@@ -7,6 +6,7 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write,
 };
+use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
@@ -371,7 +371,11 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
             .take(len)
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(commonware_cryptography::Signer::sign(&private_key, &[], &message))
+        Ok(commonware_cryptography::Signer::sign(
+            &private_key,
+            &[],
+            &message,
+        ))
     }
 }
 
@@ -425,17 +429,17 @@ impl_fixed_array!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     use crate::aws_lc;
     use crate::rustcrypto;
-    use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_codec::{DecodeExt, Encode};
+    use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_formatting::{from_hex, hex};
     use commonware_utils::TestRng;
     use core::marker::PhantomData;
     use rand_core::Rng as _;
     use rstest::rstest;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     use sha3::{
         Shake256,
         digest::{ExtendableOutput as _, Update as _, XofReader as _},
@@ -485,7 +489,7 @@ mod tests {
     }
 
     /// FIPS 204 parameters that fix the layout of a private key and of a signature's hint.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     trait Layout: Variant {
         /// Most hint indices a signature holds (`omega`).
         const OMEGA: usize;
@@ -500,7 +504,7 @@ mod tests {
         const ETA: u32;
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     impl Layout for MlDsa44 {
         const OMEGA: usize = 80;
         const K: usize = 4;
@@ -508,7 +512,7 @@ mod tests {
         const ETA: u32 = 2;
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     impl Layout for MlDsa65 {
         const OMEGA: usize = 55;
         const K: usize = 6;
@@ -516,7 +520,7 @@ mod tests {
         const ETA: u32 = 4;
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     impl Layout for MlDsa87 {
         const OMEGA: usize = 75;
         const K: usize = 8;
@@ -768,7 +772,7 @@ mod tests {
         };
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     backend_tests!(on_aws_lc, aws_lc::AwsLc);
     backend_tests!(on_rustcrypto, rustcrypto::RustCrypto);
 
@@ -782,7 +786,7 @@ mod tests {
     ///              ^ indices of polynomial 0, 1, ...       ^ indices used after
     ///                in increasing order, then zeros         each polynomial
     /// ```
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[rstest]
     // NIST security category 2
     #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
@@ -883,7 +887,7 @@ mod tests {
     }
 
     /// Packs `count` copies of `value` in `bits` bits each, least significant bit first.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn pack(value: u32, bits: usize, count: usize) -> Vec<u8> {
         let mut packed = vec![0u8; count * bits / 8];
         for bit in (0..count * bits).filter(|bit| value >> (bit % bits) & 1 == 1) {
@@ -904,7 +908,7 @@ mod tests {
     ///                 |<------ rho (32) ------>|<----------- t1 ------------>|
     ///   also reads as | header (22) | key of the smaller set | trailing bytes |
     /// ```
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[rstest]
     // An ML-DSA-65 key that starts as the encoding of an ML-DSA-44 key
     #[case::ml_dsa_65(PhantomData::<MlDsa65>, 0x11, 1312)]

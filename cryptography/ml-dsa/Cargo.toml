@@ -53,7 +53,7 @@ sha3.workspace = true
 bench = false
 
 [features]
-default = ["std"]
+default = [ "std" ]
 arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-cryptography/arbitrary",
