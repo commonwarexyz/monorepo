@@ -697,11 +697,17 @@ impl CompactTxBody {
         sender_indices: &[u32],
         strategy: &S,
     ) -> Vec<Vec<u8>> {
+        if transactions.is_empty() {
+            return Vec::new();
+        }
         let ranges: Vec<std::ops::Range<usize>> = (0..transactions.len())
             .step_by(COMPACT_ENTRY_CHUNK)
             .map(|start| start..(start + COMPACT_ENTRY_CHUNK).min(transactions.len()))
             .collect();
-        strategy.map_collect_vec(&ranges, |range| {
+        // Report average entries per chunk so a ramp of small single-chunk blocks cannot pin
+        // large multi-chunk encodes to serial execution.
+        let per_chunk_txs = (transactions.len() / ranges.len()).max(1);
+        strategy.map_collect_vec_with_multiplier(&ranges, per_chunk_txs, |range| {
             let mut buf = Vec::with_capacity(range.len().saturating_mul(38));
             for (&idx, tx) in sender_indices[range.clone()]
                 .iter()
@@ -2844,5 +2850,163 @@ mod tests {
 
         // Unknown variant tag is rejected.
         assert!(ColumnMessage::decode_cfg(Copying(&[3u8, 0, 0]), &cfg).is_err());
+    }
+
+    #[test]
+    fn compact_body_encode_entry_chunks_supplies_tx_work_multiplier() {
+        use commonware_utils::sync::Mutex;
+        use std::sync::Arc;
+
+        #[derive(Clone, Debug, Default)]
+        struct RecordingStrategy {
+            calls: Arc<Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl Strategy for RecordingStrategy {
+            fn spawn<F, T>(
+                &self,
+                len: usize,
+                f: F,
+            ) -> impl core::future::Future<Output = T> + Send + 'static + use<F, T>
+            where
+                F: FnOnce(Self) -> T + Send + 'static,
+                T: Send + 'static,
+            {
+                let this = self.clone();
+                Sequential.spawn(len, move |_| f(this))
+            }
+
+            fn run<R, SEQ, PAR>(&self, len: usize, serial: SEQ, parallel: PAR) -> R
+            where
+                R: Send,
+                SEQ: FnOnce() -> R + Send,
+                PAR: FnOnce() -> R + Send,
+            {
+                Sequential.run(len, serial, parallel)
+            }
+
+            fn try_run<R, E, SEQ, PAR>(
+                &self,
+                len: usize,
+                serial: SEQ,
+                parallel: PAR,
+            ) -> Result<R, E>
+            where
+                R: Send,
+                E: Send,
+                SEQ: FnOnce() -> Result<R, E> + Send,
+                PAR: FnOnce() -> Result<R, E> + Send,
+            {
+                Sequential.try_run(len, serial, parallel)
+            }
+
+            fn fold_init<I, INIT, T, R, ID, F, RD>(
+                &self,
+                iter: I,
+                init: INIT,
+                identity: ID,
+                fold_op: F,
+                reduce_op: RD,
+            ) -> R
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                INIT: Fn() -> T + Send + Sync,
+                T: Send,
+                R: Send,
+                ID: Fn() -> R + Send + Sync,
+                F: Fn(R, &mut T, I::Item) -> R + Send + Sync,
+                RD: Fn(R, R) -> R + Send + Sync,
+            {
+                Sequential.fold_init(iter, init, identity, fold_op, reduce_op)
+            }
+
+            fn try_fold<I, R, E, ID, F, RD>(
+                &self,
+                iter: I,
+                identity: ID,
+                fold_op: F,
+                reduce_op: RD,
+            ) -> Result<R, E>
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                R: Send,
+                E: Send,
+                ID: Fn() -> R + Send + Sync,
+                F: Fn(R, I::Item) -> Result<R, E> + Send + Sync,
+                RD: Fn(R, R) -> R + Send + Sync,
+            {
+                Sequential.try_fold(iter, identity, fold_op, reduce_op)
+            }
+
+            fn map_init_collect_vec_with_multiplier<I, INIT, T, F, R>(
+                &self,
+                iter: I,
+                multiplier: usize,
+                init: INIT,
+                map_op: F,
+            ) -> Vec<R>
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                INIT: Fn() -> T + Send + Sync,
+                T: Send,
+                F: Fn(&mut T, I::Item) -> R + Send + Sync,
+                R: Send,
+            {
+                let items: Vec<I::Item> = iter.into_iter().collect();
+                self.calls.lock().push((items.len(), multiplier));
+                Sequential.map_init_collect_vec(items, init, map_op)
+            }
+
+            fn join<A, B, RA, RB>(&self, a: A, b: B) -> (RA, RB)
+            where
+                A: FnOnce() -> RA + Send,
+                B: FnOnce() -> RB + Send,
+                RA: Send,
+                RB: Send,
+            {
+                Sequential.join(a, b)
+            }
+
+            fn sort_by<T, C>(&self, items: &mut [T], compare: C)
+            where
+                T: Send,
+                C: Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,
+            {
+                Sequential.sort_by(items, compare)
+            }
+
+            fn sort_unstable_by<T, C>(&self, items: &mut [T], compare: C)
+            where
+                T: Send,
+                C: Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,
+            {
+                Sequential.sort_unstable_by(items, compare)
+            }
+        }
+
+        let make_txs = |n: usize| -> Vec<Transaction> {
+            (0..n as u64)
+                .map(|i| Transaction {
+                    account: Account::from_bytes([(i % 7) as u8; 32]),
+                    epoch: Epoch::zero(),
+                    nonce: i,
+                    to: Account::from_bytes([99u8; 32]),
+                    amount: 1 + i,
+                })
+                .collect()
+        };
+
+        let strat = RecordingStrategy::default();
+        let small = make_txs(64);
+        let small_body = CompactTxBody::from_transactions_with(&small, &strat);
+        assert_eq!(*strat.calls.lock(), vec![(1, 64)]);
+        assert_eq!(small_body.into_encoded(), encode_transactions(&small));
+        strat.calls.lock().clear();
+
+        let multi_n = COMPACT_ENTRY_CHUNK * 3 + 100;
+        let multi = make_txs(multi_n);
+        let multi_body = CompactTxBody::from_transactions_with(&multi, &strat);
+        assert_eq!(*strat.calls.lock(), vec![(4, multi_n / 4)]);
+        assert_eq!(multi_body.into_encoded(), encode_transactions(&multi));
     }
 }

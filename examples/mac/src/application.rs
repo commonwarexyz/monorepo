@@ -38,8 +38,8 @@ use crate::{
     report::Report,
     tag::{Tag, Tags},
     types::{
-        Account, Block, BlockCommitment, Column, ColumnMessage, CompactTxBody, ConsensusScheme,
-        EarlyId, Submission, Transaction, ValidatorKey,
+        Block, BlockCommitment, Column, ColumnMessage, CompactTxBody, ConsensusScheme, EarlyId,
+        Submission, Transaction, ValidatorKey,
     },
 };
 use ahash::RandomState;
@@ -50,14 +50,12 @@ use commonware_consensus::{
     simplex::types::{Context as SimplexContext, Notarization},
     types::{Epoch, EpochDelta, Epocher as _, FixedEpocher, Height, Round, View},
 };
-use commonware_cryptography::{
-    Digest as _, Digested, Digestible as _, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Digested, Digestible as _, sha256::Digest as Sha256Digest};
 use commonware_p2p::Recipients;
 use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{IoBuf, Spawner};
 use commonware_utils::{
-    NZUsize, Participant,
+    Participant,
     channel::{fallible::OneshotExt as _, oneshot},
     ordered::Set,
     sync::Mutex,
@@ -846,9 +844,12 @@ fn transpose_columns_with<S: Strategy>(
         .collect();
     // Transpose each L2-sized tile of rows in parallel so no full-block flat matrix is allocated
     // or filled serially. Because TRANSPOSE_TILE_ROWS is a multiple of 8, every non-final tile
-    // ends on an exact byte boundary for any tag width in 1..=256.
-    let tiles: Vec<Vec<Tags>> = strategy.map_init_collect_vec(
+    // ends on an exact byte boundary for any tag width in 1..=256. Pass average tile bytes as
+    // the work multiplier so small blocks cannot pin large multi-tile transposes to serial.
+    let per_tile_bytes = (submissions.len().saturating_mul(row_bytes)).div_ceil(tile_count);
+    let tiles: Vec<Vec<Tags>> = strategy.map_init_collect_vec_with_multiplier(
         &tile_ranges,
+        per_tile_bytes,
         || Vec::<u8>::with_capacity(TRANSPOSE_TILE_ROWS * row_bytes),
         |flat, range| {
             let slice = &submissions[range.clone()];
@@ -903,56 +904,18 @@ fn extract_txs_and_entries<S: Strategy>(
     own_idx: usize,
     strategy: &S,
 ) -> (Vec<Transaction>, Vec<CheckEntry>, Arc<Vec<Sha256Digest>>) {
-    let n = submissions.len();
-    if n == 0 {
+    if submissions.is_empty() {
         return (Vec::new(), Vec::new(), Arc::new(Vec::new()));
     }
-    let zero_acct = Account::from_bytes([0u8; 32]);
-    let zero_tx = Transaction {
-        account: zero_acct,
-        epoch: Epoch::zero(),
-        nonce: 0,
-        to: zero_acct,
-        amount: 0,
-    };
-    let mut transactions = vec![zero_tx; n];
-    let mut entries = vec![(Epoch::zero(), zero_acct, Sha256Digest::EMPTY, Tag::zero()); n];
-    let mut tx_digests = vec![Sha256Digest::EMPTY; n];
-    strategy.run_batches(n, NZUsize!(256), 1, |batches| {
-        batches.map_collect_vec(
-            |ranges| {
-                let mut t_rem = transactions.as_mut_slice();
-                let mut e_rem = entries.as_mut_slice();
-                let mut d_rem = tx_digests.as_mut_slice();
-                ranges
-                    .into_iter()
-                    .map(|range| {
-                        let len = range.len();
-                        let (t_head, t_tail) = std::mem::take(&mut t_rem).split_at_mut(len);
-                        let (e_head, e_tail) = std::mem::take(&mut e_rem).split_at_mut(len);
-                        let (d_head, d_tail) = std::mem::take(&mut d_rem).split_at_mut(len);
-                        t_rem = t_tail;
-                        e_rem = e_tail;
-                        d_rem = d_tail;
-                        (range, t_head, e_head, d_head)
-                    })
-                    .collect::<Vec<_>>()
-            },
-            |(range, t_out, e_out, d_out)| {
-                for (((tx_digest, sub), t_dst), (e_dst, d_dst)) in submissions[range]
-                    .iter()
-                    .zip(t_out.iter_mut())
-                    .zip(e_out.iter_mut().zip(d_out.iter_mut()))
-                {
-                    let tx = sub.transaction;
-                    let tag = sub.tags.get(own_idx).unwrap_or_else(Tag::zero);
-                    *t_dst = tx;
-                    *e_dst = (tx.epoch, tx.account, *tx_digest, tag);
-                    *d_dst = *tx_digest;
-                }
-            },
-        )
+    // Collect each output vector directly through Strategy::map_collect_vec so Rayon writes
+    // into uninitialized capacity in parallel without a serial zero-fill pass or concatenation.
+    let transactions = strategy.map_collect_vec(submissions, |(_, sub)| sub.transaction);
+    let entries = strategy.map_collect_vec(submissions, |(tx_digest, sub)| {
+        let tx = sub.transaction;
+        let tag = sub.tags.get(own_idx).unwrap_or_else(Tag::zero);
+        (tx.epoch, tx.account, *tx_digest, tag)
     });
+    let tx_digests = strategy.map_collect_vec(submissions, |(tx_digest, _)| *tx_digest);
     (transactions, entries, Arc::new(tx_digests))
 }
 
@@ -2118,7 +2081,7 @@ mod tests {
         simplex::types::{Proposal, Subject},
         types::Round,
     };
-    use commonware_cryptography::certificate::Scheme as _;
+    use commonware_cryptography::{Digest as _, certificate::Scheme as _};
     use commonware_runtime::{
         Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     };
@@ -6425,7 +6388,7 @@ mod tests {
             }
         };
 
-        // 1. transpose_columns_with gather pass (needs > 1 tile to run the gather pass).
+        // 1. transpose_columns_with tile and gather passes (needs > 1 tile for the gather pass).
         let gather_len = TRANSPOSE_TILE_ROWS + 16;
         let subs: Vec<(Sha256Digest, Arc<Submission>)> = (0..gather_len as u64)
             .map(|i| {
@@ -6434,8 +6397,13 @@ mod tests {
             })
             .collect();
         let cols = transpose_columns_with(25, 6, &subs, &strategy);
+        let row_bytes = Tags::packed_len(25, 6);
+        let expected_tile = (gather_len * row_bytes).div_ceil(2);
         let expected_gather = Tags::packed_len(25, gather_len);
-        assert_eq!(*strategy.calls.lock(), vec![(6, expected_gather)]);
+        assert_eq!(
+            *strategy.calls.lock(),
+            vec![(2, expected_tile), (6, expected_gather)]
+        );
         strategy.calls.lock().clear();
 
         // 2. encode_early_columns_with pass.
@@ -6552,9 +6520,76 @@ mod tests {
                 .await
                 .unwrap();
             let calls = strategy.calls.lock().clone();
-            // The 2 added txs fit in one transpose tile, so only the combined 5-tx Full pairs map
-            // invokes map_collect_vec_with_multiplier.
-            assert_eq!(calls, vec![(6, Tags::packed_len(25, 5))]);
+            // Top-up invokes: CompactTxBody::encode_entry_chunks (1 chunk of 2 txs),
+            // transpose_columns_with tile pass (1 tile of 2 rows x row_bytes), and the combined
+            // 5-tx Full pairs map.
+            assert_eq!(
+                calls,
+                vec![(1, 2), (1, 2 * row_bytes), (6, Tags::packed_len(25, 5)),]
+            );
         });
+    }
+
+    #[test]
+    fn extract_txs_and_entries_matches_serial_reference_across_sizes_and_strategies() {
+        let par = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+        )
+        .unwrap();
+        let make_sub = |i: u64, short_tags: bool| -> (Sha256Digest, Arc<Submission>) {
+            let mut tags = Tags::new(25);
+            let tag_count = if short_tags { 1 } else { 4 };
+            for v in 0..tag_count {
+                let key = crate::tag::TagKey::new([(i as u8).wrapping_add(v); 32]);
+                let tag = key.tag(
+                    Binding::None,
+                    Epoch::new(i % 3),
+                    Participant::new(v as u32),
+                    &Sha256Digest::from([i as u8; 32]),
+                    25,
+                );
+                tags.push(&tag);
+            }
+            let sub = Submission {
+                transaction: Transaction {
+                    account: Account::from_bytes([(i % 19) as u8; 32]),
+                    epoch: Epoch::new(i % 3),
+                    nonce: i,
+                    to: Account::from_bytes([77u8; 32]),
+                    amount: 10 + i,
+                },
+                tags,
+            };
+            (sub.transaction.digest(), Arc::new(sub))
+        };
+
+        for n in [0usize, 1, 255, 256, 600] {
+            let subs: Vec<_> = (0..n as u64).map(|i| make_sub(i, i % 11 == 0)).collect();
+            let own_idx = 2usize;
+            let expected_txs: Vec<Transaction> = subs.iter().map(|(_, s)| s.transaction).collect();
+            let expected_entries: Vec<CheckEntry> = subs
+                .iter()
+                .map(|(d, s)| {
+                    (
+                        s.transaction.epoch,
+                        s.transaction.account,
+                        *d,
+                        s.tags.get(own_idx).unwrap_or_else(Tag::zero),
+                    )
+                })
+                .collect();
+            let expected_digests: Vec<Sha256Digest> = subs.iter().map(|(d, _)| *d).collect();
+
+            let (seq_txs, seq_entries, seq_digests) =
+                extract_txs_and_entries(&subs, own_idx, &Sequential);
+            let (par_txs, par_entries, par_digests) = extract_txs_and_entries(&subs, own_idx, &par);
+
+            assert_eq!(seq_txs, expected_txs);
+            assert_eq!(seq_entries, expected_entries);
+            assert_eq!(*seq_digests, expected_digests);
+            assert_eq!(par_txs, expected_txs);
+            assert_eq!(par_entries, expected_entries);
+            assert_eq!(*par_digests, expected_digests);
+        }
     }
 }
