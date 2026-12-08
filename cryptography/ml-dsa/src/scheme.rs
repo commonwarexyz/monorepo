@@ -53,9 +53,9 @@ pub(super) mod private {
         /// of pure `ML-DSA.Sign` and returns the encoded signature.
         fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8>;
 
-        /// Verifies `signature` over `message` with pure `ML-DSA.Verify` and an empty context.
-        /// `public_key` and `signature` are encodings of the sizes of `V`.
-        fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool;
+        /// Verifies `signature` over `message` under `context`, of at most 255 bytes, with pure
+        /// `ML-DSA.Verify`. `public_key` and `signature` are encodings of the sizes of `V`.
+        fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool;
 
         /// Decodes the FIPS 204 private key `sk`.
         #[cfg(test)]
@@ -151,7 +151,9 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
     type PublicKey = PublicKey<V>;
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
-        // The module signs under an empty context
+        // FIPS 204 caps the context string at 255 bytes and permits an empty default (`0x00 ||
+        // 0x00` still separates pure ML-DSA from HashML-DSA). Because `namespace` is unbounded,
+        // domain separation lives in `union_unique(namespace, msg)` under an empty context.
         let message = union_unique(namespace, msg);
         let signature = V::Backend::sign(&self.keys.signing_key, &[], &message);
         Signature::decode(signature)
@@ -239,8 +241,11 @@ impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
     type Signature = Signature<V>;
 
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
+        // Match `Signer::sign`: domain-separate unbounded `namespace` via `union_unique` under an
+        // empty FIPS 204 context.
         V::Backend::verify(
             self.raw.as_ref(),
+            &[],
             &union_unique(namespace, msg),
             sig.raw.as_ref(),
         )
@@ -738,8 +743,8 @@ mod tests {
                     }
                 }
 
-                /// Checks deterministic pure ML-DSA signing against NIST ACVP vectors. One of them
-                /// has the empty context the module signs under, and the backend must verify it.
+                /// Checks deterministic pure ML-DSA signing and verification against NIST ACVP
+                /// vectors, covering both empty and non-empty contexts.
                 #[rstest]
                 // NIST security category 2
                 #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
@@ -757,13 +762,14 @@ mod tests {
                         let key = <$backend as Backend<V>>::decode(&signing_key);
                         let signature = <$backend as Backend<V>>::sign(&key, &context, &message);
                         assert_eq!(signature, expected);
+                        assert!(<$backend as Backend<V>>::verify(
+                            &public_key,
+                            &context,
+                            &message,
+                            &signature
+                        ));
                         if context.is_empty() {
                             empty_contexts += 1;
-                            assert!(<$backend as Backend<V>>::verify(
-                                &public_key,
-                                &message,
-                                &signature
-                            ));
                         }
                     }
                     assert_eq!(empty_contexts, 1);
@@ -813,24 +819,62 @@ mod tests {
                 <rustcrypto::RustCrypto as Backend<V>>::encode(&rust_key)
             );
 
-            // The same key, context, and message yield the same signature
+            // The same key, context, and message yield the same signature and verify identically
+            // across empty and custom contexts.
             let mut message = vec![0u8; (rng.next_u32() % 256) as usize];
             rng.fill_bytes(&mut message);
             for context in [&[][..], b"context", &[7u8; 255]] {
+                let sig = <aws_lc::AwsLc as Backend<V>>::sign(&aws_key, context, &message);
                 assert_eq!(
-                    <aws_lc::AwsLc as Backend<V>>::sign(&aws_key, context, &message),
+                    sig,
                     <rustcrypto::RustCrypto as Backend<V>>::sign(&rust_key, context, &message)
                 );
+                assert!(<aws_lc::AwsLc as Backend<V>>::verify(
+                    &public_key,
+                    context,
+                    &message,
+                    &sig
+                ));
+                assert!(<rustcrypto::RustCrypto as Backend<V>>::verify(
+                    &public_key,
+                    context,
+                    &message,
+                    &sig
+                ));
+
+                // Reject verifying under a different context.
+                let wrong_context = if context.is_empty() {
+                    &b"x"[..]
+                } else {
+                    &[][..]
+                };
+                assert!(!<aws_lc::AwsLc as Backend<V>>::verify(
+                    &public_key,
+                    wrong_context,
+                    &message,
+                    &sig
+                ));
+                assert!(!<rustcrypto::RustCrypto as Backend<V>>::verify(
+                    &public_key,
+                    wrong_context,
+                    &message,
+                    &sig
+                ));
             }
 
             // Both accept the signature under an empty context
             let signature = <aws_lc::AwsLc as Backend<V>>::sign(&aws_key, &[], &message);
             let agree = |public_key: &[u8], signature: &[u8]| {
                 let accepted =
-                    <aws_lc::AwsLc as Backend<V>>::verify(public_key, &message, signature);
+                    <aws_lc::AwsLc as Backend<V>>::verify(public_key, &[], &message, signature);
                 assert_eq!(
                     accepted,
-                    <rustcrypto::RustCrypto as Backend<V>>::verify(public_key, &message, signature)
+                    <rustcrypto::RustCrypto as Backend<V>>::verify(
+                        public_key,
+                        &[],
+                        &message,
+                        signature
+                    )
                 );
                 accepted
             };
@@ -982,11 +1026,13 @@ mod tests {
         );
         assert!(<rustcrypto::RustCrypto as Backend<V>>::verify(
             &public_key,
+            &[],
             MESSAGE,
             &signature
         ));
         assert!(<aws_lc::AwsLc as Backend<V>>::verify(
             &public_key,
+            &[],
             MESSAGE,
             &signature
         ));

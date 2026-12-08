@@ -33,8 +33,13 @@ fn sign<P: MlDsaParams>(key: &ExpandedSigningKey<P>, context: &[u8], message: &[
         .to_vec()
 }
 
-/// Verifies `signature` over `message` with pure FIPS 204 `ML-DSA.Verify` and an empty context.
-fn verify<P: MlDsaParams>(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+/// Verifies `signature` over `message` under `context` with pure FIPS 204 `ML-DSA.Verify`.
+fn verify<P: MlDsaParams>(
+    public_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
     let public_key = EncodedVerifyingKey::<P>::try_from(public_key)
         .expect("the public key must have the size of its parameter set");
     let signature = EncodedSignature::<P>::try_from(signature)
@@ -44,7 +49,7 @@ fn verify<P: MlDsaParams>(public_key: &[u8], message: &[u8], signature: &[u8]) -
     let Some(signature) = Signature::<P>::decode(&signature) else {
         return false;
     };
-    VerifyingKey::<P>::decode(&public_key).verify_with_context(message, &[], &signature)
+    VerifyingKey::<P>::decode(&public_key).verify_with_context(message, context, &signature)
 }
 
 /// Implements [Backend] for [RustCrypto] and the parameter set `$variant` with the `ml-dsa`
@@ -62,8 +67,13 @@ macro_rules! impl_backend {
                 sign::<$params>(key, context, message)
             }
 
-            fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-                verify::<$params>(public_key, message, signature)
+            fn verify(
+                public_key: &[u8],
+                context: &[u8],
+                message: &[u8],
+                signature: &[u8],
+            ) -> bool {
+                verify::<$params>(public_key, context, message, signature)
             }
 
             #[cfg(test)]

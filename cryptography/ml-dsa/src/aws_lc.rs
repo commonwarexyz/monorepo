@@ -237,12 +237,18 @@ fn sign(algorithm: &Algorithm, signing_key: &[u8], context: &[u8], message: &[u8
     signature
 }
 
-/// Verifies `signature` over `message` with pure FIPS 204 `ML-DSA.Verify` and an empty context.
+/// Verifies `signature` over `message` under `context` with pure FIPS 204 `ML-DSA.Verify`.
 ///
 /// The verifier reads `public_key` as `rho || t1` only. The aws-lc-rs verifier first tries to
 /// read a key as a DER SubjectPublicKeyInfo, and rejects a key of this parameter set whose first
 /// bytes happen to encode a key of a smaller one.
-fn verify(algorithm: &Algorithm, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+fn verify(
+    algorithm: &Algorithm,
+    public_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
     assert_eq!(
         public_key.len(),
         algorithm.public_key_length,
@@ -250,8 +256,8 @@ fn verify(algorithm: &Algorithm, public_key: &[u8], message: &[u8], signature: &
     );
 
     // SAFETY: `algorithm.verify` reads a public key of `algorithm.public_key_length` bytes, which
-    // `public_key` holds. `signature` and `message` each hold as many readable bytes as their
-    // lengths, and the context is empty. aws-lc keeps no pointer to any buffer.
+    // `public_key` holds. `signature`, `message`, and `context` each hold as many readable bytes as
+    // their lengths. aws-lc keeps no pointer to any buffer.
     let ok = unsafe {
         (algorithm.verify)(
             public_key.as_ptr(),
@@ -259,8 +265,8 @@ fn verify(algorithm: &Algorithm, public_key: &[u8], message: &[u8], signature: &
             signature.len(),
             message.as_ptr(),
             message.len(),
-            [].as_ptr(),
-            0,
+            context.as_ptr(),
+            context.len(),
         )
     };
     ok == 1
@@ -281,8 +287,8 @@ macro_rules! impl_backend {
                 sign(&$algorithm, key, context, message)
             }
 
-            fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-                verify(&$algorithm, public_key, message, signature)
+            fn verify(public_key: &[u8], context: &[u8], message: &[u8], signature: &[u8]) -> bool {
+                verify(&$algorithm, public_key, context, message, signature)
             }
 
             #[cfg(test)]
