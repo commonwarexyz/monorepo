@@ -29,10 +29,11 @@ use super::{
     },
     input::{FloorStart, MarshalMode, MarshalTwinsInput},
     invariants::{self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness},
+    ring::{NoWorkload, StandardTwinsWorkload},
     trusted::StandardReads,
 };
 pub use coding::fuzz_marshal_coding_twins;
-pub(super) use coding::run_coding_twins;
+pub(super) use coding::{run_coding_twins, run_coding_twins_workload};
 use commonware_consensus::{
     marshal::{
         Start,
@@ -54,6 +55,7 @@ use commonware_consensus_fuzz_core::{
     run_twins_with_backend_and_hook,
     simplex::Simplex,
     strategy::StrategyChoice,
+    workloads::FloorCopy,
 };
 use commonware_cryptography::{
     Digestible, certificate::ConstantProvider, sha256::Digest as Sha256Digest,
@@ -61,12 +63,12 @@ use commonware_cryptography::{
 use commonware_macros::select;
 use commonware_p2p::{
     Receiver, Sender,
-    simulated::{Link, Oracle},
+    simulated::{Link, Oracle, SplitOrigin},
 };
 use commonware_runtime::{Clock as _, Handle, Runner, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZUsize, SystemTimeExt as _, sync::Mutex};
 use layout::{AttackLayout, attack_layout};
-pub(crate) use observer::ObservedMarshal;
+pub(crate) use observer::{ObservedMarshal, RefusedBlocks, VerifiedHook};
 use stack::{
     ATTACK_SLOW_VERIFY_DELAY, ATTACK_VICTIM_VERIFY_DELAY, DEFAULT_MAX_PENDING_ACKS,
     DeferredMarshal, InlineMarshal, MarshalChoice, POLL, SelectedMarshal, TwinsBlockBuilder,
@@ -153,6 +155,17 @@ pub type PublicKeyOf<P> =
 pub type Ctx<P> = SimplexContext<Sha256Digest, PublicKeyOf<P>>;
 pub type B<P> = MockBlock<Sha256Digest, Ctx<P>>;
 type PrimaryApp<P> = AlwaysAcceptBlockBuilderApp<Ctx<P>, SchemeOf<P>>;
+
+/// The second instance of the Byzantine identity in a Twins run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SecondInstance {
+    /// The basic target's own: the core disrupter in the standard run, the
+    /// double voter in the coding run. It builds no block.
+    Disrupter,
+    /// A second engine over the identity's one marshal, with a storage
+    /// partition of its own and an application like the first instance's.
+    Engine,
+}
 type BackendMarker<P, A, M> = std::marker::PhantomData<fn() -> (P, A, M)>;
 
 #[derive(Clone, Copy)]
@@ -169,7 +182,7 @@ struct StackSelection {
     ancestry_depth: u8,
 }
 
-struct MarshalTwinsBackend<P: Simplex, A: TwinsBlockBuilder<P>, M> {
+struct MarshalTwinsBackend<P: Simplex, A: TwinsBlockBuilder<P>, M, W = NoWorkload> {
     input: MarshalTwinsInput,
     probe_input: Arc<str>,
     app_config: FaultyConfig,
@@ -182,6 +195,10 @@ struct MarshalTwinsBackend<P: Simplex, A: TwinsBlockBuilder<P>, M> {
     floor: Option<FloorStart>,
     /// The honest node that joined from a floor, with its anchor height.
     floor_node: Option<(usize, Height)>,
+    /// The workload the run takes; [NoWorkload] leaves the run as it is.
+    workload: W,
+    /// The second instance of the Byzantine identity.
+    second: SecondInstance,
     _marker: BackendMarker<P, A, M>,
 }
 
@@ -214,7 +231,13 @@ struct MarshalTwinsState<P: Simplex> {
     actors: Vec<(Role, Handle<()>)>,
 }
 
-impl<P: Simplex, A: TwinsBlockBuilder<P>, M> MarshalTwinsBackend<P, A, M> {
+impl<P, A, M, W> MarshalTwinsBackend<P, A, M, W>
+where
+    P: Simplex,
+    A: TwinsBlockBuilder<P>,
+    W: StandardTwinsWorkload<P, A>,
+{
+    #[allow(clippy::too_many_arguments)]
     fn new(
         input: MarshalTwinsInput,
         probe_input: Arc<str>,
@@ -222,6 +245,8 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>, M> MarshalTwinsBackend<P, A, M> {
         selection: StackSelection,
         stack_label: Arc<str>,
         entropy: Vec<u8>,
+        workload: W,
+        second: SecondInstance,
     ) -> Self {
         let fault_injection_rounds = if matches!(case_policy, CasePolicy::AttackLayout) {
             input.rounds.max(4)
@@ -255,6 +280,8 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>, M> MarshalTwinsBackend<P, A, M> {
             ancestry_depth: selection.ancestry_depth,
             floor,
             floor_node: None,
+            workload,
+            second,
             _marker: std::marker::PhantomData,
         }
     }
@@ -298,6 +325,7 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>, M> MarshalTwinsBackend<P, A, M> {
         verification_delay: Option<(View, Duration)>,
         floor: Floor<SchemeOf<P>, Sha256Digest>,
         channels: NetworkChannels<PublicKeyOf<P>>,
+        floor_copy: Option<FloorCopy<Sha256Digest>>,
     ) where
         M: TwinsMarshal<P, A>,
     {
@@ -322,6 +350,13 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>, M> MarshalTwinsBackend<P, A, M> {
             self.input.handoff,
         )
         .with_ancestry_depth(self.ancestry_depth);
+        let application = self.workload.honest(
+            idx,
+            state.genesis,
+            floor_copy,
+            &state.block_contexts,
+            application,
+        );
         let builder = <M as TwinsMarshal<P, A>>::create(
             self.marshal_choice,
             &context,
@@ -346,6 +381,8 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>, M> MarshalTwinsBackend<P, A, M> {
                 self.marshal_choice,
                 self.stack_label.clone(),
             ),
+            verified: self.workload.verified(),
+            refused_blocks: self.workload.refused_blocks(),
         };
         let automaton = tap_automaton(tap, observed, &context);
         let ((vote_sender, vote_receiver), (certificate_sender, certificate_receiver), resolver) =
@@ -392,20 +429,30 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>, M> MarshalTwinsBackend<P, A, M> {
             .iter()
             .map(|(idx, _)| state.validators[*idx].mailbox.clone())
             .collect::<Vec<_>>();
+        // A workload's node also waits, within the same deadline, for the floor
+        // copy of the finalized block.
+        let waits_for_copy = self.workload.waits_for_floor_copy();
+        let workload = &self.workload;
         let anchor = select! {
-            finalization = async {
+            anchor = async {
                 loop {
                     for mailbox in &references {
                         if let Some(finalization) = mailbox.get_finalization(pending.height).await {
-                            return finalization;
+                            if !waits_for_copy {
+                                return (finalization, None);
+                            }
+                            if let Some(copy) = workload.floor_copy(finalization.proposal.payload) {
+                                return (finalization, Some(copy));
+                            }
                         }
                     }
                     context.sleep(POLL).await;
                 }
-            } => Some(finalization),
+            } => Some(anchor),
             _ = context.sleep(FLOOR_START_DEADLINE) => None,
         };
-        let floor = match anchor {
+        let floor_copy = anchor.as_ref().and_then(|(_, copy)| *copy);
+        let floor = match anchor.map(|(finalization, _)| finalization) {
             Some(finalization) => {
                 // The genesis-configured actor is replaced on the same partition,
                 // so the floor actor recovers only the stored genesis block.
@@ -450,15 +497,17 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>, M> MarshalTwinsBackend<P, A, M> {
             pending.verification_delay,
             floor,
             pending.channels,
+            floor_copy,
         );
     }
 }
 
-impl<P, A, M> TwinsBackend<P> for MarshalTwinsBackend<P, A, M>
+impl<P, A, M, W> TwinsBackend<P> for MarshalTwinsBackend<P, A, M, W>
 where
     P: Simplex,
     A: TwinsBlockBuilder<P>,
-    M: TwinsMarshal<P, A> + TwinsMarshal<P, PrimaryApp<P>>,
+    W: StandardTwinsWorkload<P, A> + Send + Sync + 'static,
+    M: TwinsMarshal<P, A> + TwinsMarshal<P, W::Primary>,
 {
     type State = MarshalTwinsState<P>;
     type Case = Option<AttackLayout>;
@@ -655,7 +704,14 @@ where
             self.pending_ack_invariant_limit(),
             self.stack_label.clone(),
         ));
-        let primary_builder = <M as TwinsMarshal<P, PrimaryApp<P>>>::create(
+        let primary_application = self.workload.primary(
+            idx,
+            SplitOrigin::Primary,
+            state.genesis,
+            &state.block_contexts,
+            primary_application,
+        );
+        let primary_builder = <M as TwinsMarshal<P, W::Primary>>::create(
             self.marshal_choice,
             &context,
             primary_application.clone(),
@@ -686,11 +742,80 @@ where
     }
 
     fn disrupter(&self) -> Option<TwinsDisrupter> {
-        Some(TwinsDisrupter {
-            strategy: self.input.strategy,
-            required_containers: self.input.rounds.into(),
-            epoch: Epoch::zero(),
-        })
+        match self.second {
+            SecondInstance::Disrupter => Some(TwinsDisrupter {
+                strategy: self.input.strategy,
+                required_containers: self.input.rounds.into(),
+                epoch: Epoch::zero(),
+            }),
+            SecondInstance::Engine => None,
+        }
+    }
+
+    fn spawn_secondary(
+        &mut self,
+        context: deterministic::Context,
+        state: &mut Self::State,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        _participants: &Arc<[PublicKeyOf<P>]>,
+        scheme: P::Scheme,
+        validator: PublicKeyOf<P>,
+        idx: usize,
+        topology: &TwinsTopology<P, Self::Case>,
+        vote: (
+            impl Sender<PublicKey = PublicKeyOf<P>>,
+            impl Receiver<PublicKey = PublicKeyOf<P>>,
+        ),
+        certificate: (
+            impl Sender<PublicKey = PublicKeyOf<P>>,
+            impl Receiver<PublicKey = PublicKeyOf<P>>,
+        ),
+        resolver: (
+            impl Sender<PublicKey = PublicKeyOf<P>>,
+            impl Receiver<PublicKey = PublicKeyOf<P>>,
+        ),
+    ) {
+        // Only a second engine gets here: the core runs the disrupter itself.
+        // The identity's marshal actor already runs with the first instance's
+        // application, so this engine only adds a wrapper over its mailbox.
+        let application = AlwaysAcceptBlockBuilderApp::<Ctx<P>, SchemeOf<P>>::new(
+            NodeRole::Compromised,
+            self.input.handoff,
+            None,
+        )
+        .with_ancestry_depth(self.ancestry_depth)
+        .with_block_contexts(state.block_contexts.clone());
+        let application = self.workload.primary(
+            idx,
+            SplitOrigin::Secondary,
+            state.genesis,
+            &state.block_contexts,
+            application,
+        );
+        let builder = <M as TwinsMarshal<P, W::Primary>>::create(
+            self.marshal_choice,
+            &context,
+            application,
+            state.validators[idx].mailbox.clone(),
+        );
+        let engine = start_engine_with::<P, _, _, _, _>(
+            context,
+            oracle.control(validator),
+            scheme,
+            topology.elector.clone(),
+            builder.clone(),
+            builder.clone(),
+            builder,
+            Floor::Genesis(state.genesis),
+            "marshal-twins-secondary".into(),
+            self.input.forwarding,
+            vote,
+            certificate,
+            resolver,
+        );
+        if !state.taps.is_empty() {
+            state.actors.push((Role::Secondary, engine));
+        }
     }
 
     fn spawn_honest(
@@ -741,6 +866,7 @@ where
             verification_delay,
             Floor::Genesis(state.genesis),
             channels,
+            None,
         );
     }
 
@@ -764,6 +890,7 @@ where
                 self.input.optimistic_views,
                 self.input.term_length,
             ),
+            self.workload.excused(),
         )
         .await;
     }
@@ -774,6 +901,7 @@ where
         state: &mut Self::State,
         _topology: &TwinsTopology<P, Self::Case>,
     ) {
+        self.workload.check_end();
         // The compromised primary's application accepts everything.
         for (idx, application) in &state.primaries {
             invariants::check_local_blocks(
@@ -848,6 +976,26 @@ pub(super) fn run_standard_twins(
     input: MarshalTwinsInput,
     hook: Option<Hook<SimplexCertificateMock>>,
 ) -> TwinsRun {
+    run_standard_twins_workload::<
+        SelectedBlockBuilderApp<Ctx<SimplexCertificateMock>, SchemeOf<SimplexCertificateMock>>,
+        _,
+    >(input, hook, NoWorkload, SecondInstance::Disrupter)
+}
+
+/// [run_standard_twins] with the honest application `A` and the workload
+/// `workload`; with [NoWorkload] and the basic application it is
+/// [run_standard_twins].
+pub(crate) fn run_standard_twins_workload<A, W>(
+    input: MarshalTwinsInput,
+    hook: Option<Hook<SimplexCertificateMock>>,
+    workload: W,
+    second: SecondInstance,
+) -> TwinsRun
+where
+    A: TwinsBlockBuilder<SimplexCertificateMock>,
+    W: StandardTwinsWorkload<SimplexCertificateMock, A> + Send + Sync + 'static,
+    SelectedMarshal: TwinsMarshal<SimplexCertificateMock, W::Primary>,
+{
     let Some(marshal) = input.marshal.standard() else {
         panic!(
             "harness bug: standard Twins run given marshal mode {:?}",
@@ -855,11 +1003,15 @@ pub(super) fn run_standard_twins(
         );
     };
     let (selection, entropy) = select_general_stack(&input.raw_bytes, marshal);
-    fuzz_marshal_twins_with::<
-        SimplexCertificateMock,
-        SelectedBlockBuilderApp<Ctx<SimplexCertificateMock>, SchemeOf<SimplexCertificateMock>>,
-        SelectedMarshal,
-    >(input, CasePolicy::General, selection, entropy, hook)
+    fuzz_marshal_twins_workload::<SimplexCertificateMock, A, SelectedMarshal, W>(
+        input,
+        CasePolicy::General,
+        selection,
+        entropy,
+        hook,
+        workload,
+        second,
+    )
 }
 
 /// Crypto: `SimplexCertificateMock`. Marshal: standard, deferred. Cluster:
@@ -979,6 +1131,33 @@ where
     A: TwinsBlockBuilder<P>,
     M: TwinsMarshal<P, A> + TwinsMarshal<P, PrimaryApp<P>>,
 {
+    fuzz_marshal_twins_workload::<P, A, M, NoWorkload>(
+        input,
+        case_policy,
+        selection,
+        entropy,
+        hook,
+        NoWorkload,
+        SecondInstance::Disrupter,
+    )
+}
+
+/// [fuzz_marshal_twins_with] that runs `workload`.
+fn fuzz_marshal_twins_workload<P, A, M, W>(
+    input: MarshalTwinsInput,
+    case_policy: CasePolicy,
+    selection: StackSelection,
+    entropy: Vec<u8>,
+    hook: Option<Hook<P>>,
+    workload: W,
+    second: SecondInstance,
+) -> TwinsRun
+where
+    P: Simplex,
+    A: TwinsBlockBuilder<P>,
+    W: StandardTwinsWorkload<P, A> + Send + Sync + 'static,
+    M: TwinsMarshal<P, A> + TwinsMarshal<P, W::Primary>,
+{
     let stack_label: Arc<str> = format!(
         "application={} marshal={} max_pending_acks={} ancestry_depth={}",
         selection.application,
@@ -999,13 +1178,15 @@ where
 
     executor.start(|mut context| async move {
         let scenario_entropy = entropy.clone();
-        let mut backend = MarshalTwinsBackend::<P, A, M>::new(
+        let mut backend = MarshalTwinsBackend::<P, A, M, W>::new(
             input,
             probe_input,
             case_policy,
             selection,
             stack_label,
             entropy,
+            workload,
+            second,
         );
         run_twins_with_backend_and_hook::<P, _>(&mut context, &mut backend, scenario_entropy, hook)
             .await;

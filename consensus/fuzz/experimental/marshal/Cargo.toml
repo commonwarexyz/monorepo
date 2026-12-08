@@ -85,6 +85,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring"
+path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "exp_marshal_e2e_standard_inline_cert_mock_disrupter"
 path = "fuzz_targets/exp_marshal_e2e_standard_inline_cert_mock_disrupter.rs"
 test = false
@@ -92,8 +99,22 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring"
+path = "fuzz_targets/exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination"
 path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring"
+path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring.rs"
 test = false
 doc = false
 bench = false
@@ -120,8 +141,22 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exp_marshal_e2e_standard_app_cert_mock_twins_ring"
+path = "fuzz_targets/exp_marshal_e2e_standard_app_cert_mock_twins_ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "exp_marshal_e2e_coding_app_cert_mock_twins"
 path = "fuzz_targets/exp_marshal_e2e_coding_app_cert_mock_twins.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exp_marshal_e2e_coding_app_cert_mock_twins_ring"
+path = "fuzz_targets/exp_marshal_e2e_coding_app_cert_mock_twins_ring.rs"
 test = false
 doc = false
 bench = false

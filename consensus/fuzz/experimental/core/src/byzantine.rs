@@ -17,6 +17,12 @@
 //! The counts are thread-local. The deterministic runtime executes every task
 //! inline on the thread that started it, so a run's actions all land on the
 //! caller's counters and concurrent test threads never share them.
+//!
+//! A test can also turn on the twin record ([`start_twin_record`]): which half
+//! of a twin pair built each block a workload records ([`record_twin_built`]),
+//! and every notarize vote a twin half sent, with the honest recipients the
+//! split forwarder resolved ([`record_twin_notarize`]). The record is off by
+//! default, so a fuzz run keeps nothing.
 
 use commonware_actor::{Feedback, Unreliable};
 use commonware_cryptography::PublicKey;
@@ -29,6 +35,85 @@ use std::{cell::RefCell, collections::BTreeMap, time::SystemTime};
 
 thread_local! {
     static COUNTS: RefCell<BTreeMap<&'static str, u64>> = const { RefCell::new(BTreeMap::new()) };
+    static TWINS: RefCell<Option<TwinRecord>> = const { RefCell::new(None) };
+}
+
+/// A block that one half of a twin pair built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwinBuilt {
+    /// The participant index of the twin pair.
+    pub twin: usize,
+    /// The half that built the block.
+    pub origin: SplitOrigin,
+    /// The round of the block: epoch and view.
+    pub round: (u64, u64),
+    /// The digest of the block.
+    pub digest: Vec<u8>,
+    /// Whether the block is valid for the workload.
+    pub valid: bool,
+}
+
+/// A notarize vote that one half of a twin pair sent. In the view it leads, a
+/// half's notarize vote is its proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwinNotarize {
+    /// The participant index of the twin pair.
+    pub twin: usize,
+    /// The half that sent the vote.
+    pub origin: SplitOrigin,
+    /// The round of the proposal: epoch and view.
+    pub round: (u64, u64),
+    /// The encoded payload of the proposal.
+    pub payload: Vec<u8>,
+    /// The participant indices the split forwarder handed the vote to, the
+    /// twin itself left out, sorted.
+    pub recipients: Vec<usize>,
+    /// The participant indices of the sending half's partition in this view,
+    /// the twin itself left out, sorted.
+    pub half: Vec<usize>,
+}
+
+/// What the twin record holds since [`start_twin_record`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TwinRecord {
+    /// The blocks the halves of twin pairs built, in build order.
+    pub built: Vec<TwinBuilt>,
+    /// The notarize votes the halves of twin pairs sent, in send order.
+    pub notarizes: Vec<TwinNotarize>,
+}
+
+/// Start an empty twin record on this thread.
+pub fn start_twin_record() {
+    TWINS.with(|record| *record.borrow_mut() = Some(TwinRecord::default()));
+}
+
+/// Stop the twin record on this thread and return what it holds; empty when
+/// it was not started.
+pub fn stop_twin_record() -> TwinRecord {
+    TWINS.with(|record| record.borrow_mut().take().unwrap_or_default())
+}
+
+/// Whether the twin record runs on this thread.
+pub fn twin_record_started() -> bool {
+    TWINS.with(|record| record.borrow().is_some())
+}
+
+/// Record `built` when the twin record runs; otherwise do nothing.
+pub fn record_twin_built(built: TwinBuilt) {
+    TWINS.with(|record| {
+        if let Some(record) = record.borrow_mut().as_mut() {
+            record.built.push(built);
+        }
+    });
+}
+
+/// Record `notarize` when the twin record runs; otherwise do nothing.
+pub fn record_twin_notarize(notarize: TwinNotarize) {
+    TWINS.with(|record| {
+        if let Some(record) = record.borrow_mut().as_mut() {
+            record.notarizes.push(notarize);
+        }
+    });
 }
 
 /// Label of the secondary half of a twin pair, counted by [`twin_secondary`].

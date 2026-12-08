@@ -44,6 +44,7 @@ mod golden;
 mod input;
 pub(crate) mod invariants;
 pub mod poison_tape;
+mod ring;
 mod runner;
 mod scenario;
 mod trusted;
@@ -58,6 +59,11 @@ pub use invariants::{
     CORRUPTED_PARENT_VOTE, PREPARE_REUSE, PREPARE_STAGE, PREPARE_VOTE, PREPARE_WAIT,
     REJECTED_PARENT_VOTE, REJECTED_VIEW_OFFER, SINGLE_CERTIFIER_QUORUM,
     SINGLE_CERTIFIER_TERM_START,
+};
+pub use ring::{
+    RingDisrupterInput, RingTwinsInput, fuzz_marshal_coding_twins_ring,
+    fuzz_marshal_standard_block_dissemination_ring, fuzz_marshal_standard_disrupter_ring,
+    fuzz_marshal_standard_inline_disrupter_ring, fuzz_marshal_standard_twins_ring,
 };
 pub use runner::{
     fuzz_marshal_coding_block_poison, fuzz_marshal_coding_disrupter,

@@ -17,6 +17,7 @@ pub use twins_network::{resolver_view as twins_resolver_view, within_mask as twi
 pub mod continuation;
 pub mod types;
 pub mod utils;
+pub mod workloads;
 pub mod yielding_sync;
 use crate::{
     disrupter::Disrupter,
@@ -2696,7 +2697,13 @@ where
 
     let (vote_sender_primary, vote_sender_secondary) =
         vote_sender.split_with(byzantine::twin_secondary(
-            twins_network::vote_forwarder::<P, B::Digest>(
+            twins_network::recording_vote_forwarder::<P, B::Digest>(
+                twins_network::vote_forwarder::<P, B::Digest>(
+                    participants.clone(),
+                    topology.scenario.clone(),
+                    term_length,
+                ),
+                idx,
                 participants.clone(),
                 topology.scenario.clone(),
                 term_length,

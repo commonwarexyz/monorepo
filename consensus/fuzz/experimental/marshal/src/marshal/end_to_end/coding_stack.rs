@@ -212,7 +212,7 @@ pub type CodingCtx<P> = SimplexContext<CommitmentOf<P>, PublicKeyOf<P>>;
 /// A block's context carries the commitment over that same block, so the block
 /// type appears inside its own definition. A newtype breaks the cycle a type
 /// alias cannot express; every trait it needs forwards to the inner mock block.
-pub struct CodingB<P: Simplex>(MockBlock<Sha256Digest, CodingCtx<P>>);
+pub struct CodingB<P: Simplex>(pub(crate) MockBlock<Sha256Digest, CodingCtx<P>>);
 
 impl<P: Simplex> BuildableBlock for CodingB<P> {
     fn build(context: CodingCtx<P>, parent: Sha256Digest, height: Height, timestamp: u64) -> Self {
@@ -374,9 +374,10 @@ where
 /// channel carries shards rather than buffered blocks. With honest replica
 /// `tap`, the backfill and shard receivers sit behind its marshal gate and the
 /// resolver's and shard engine's blockers are recorded by it; without one the
-/// wrappers only forward.
+/// wrappers only forward. The marshal actor reports to what `reporter` makes
+/// of the validator's delivery reporter.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn setup_validator_coding<P: Simplex>(
+pub(crate) async fn setup_validator_coding<P: Simplex, R>(
     context: deterministic::Context,
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
     validator: PublicKeyOf<P>,
@@ -388,11 +389,13 @@ pub(crate) async fn setup_validator_coding<P: Simplex>(
     stack: Arc<str>,
     shards_mailbox_size: NonZeroUsize,
     tap: Option<&Arc<ReplicaTap<P>>>,
+    reporter: impl FnOnce(DeliveryReporter<CodingB<P>>) -> R,
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+    R: Reporter<Activity = commonware_consensus::marshal::Update<CodingB<P>>>,
 {
-    setup_validator_coding_recorded(
+    setup_validator_coding_reporting(
         context,
         oracle,
         validator,
@@ -405,6 +408,7 @@ where
         shards_mailbox_size,
         tap,
         None,
+        reporter,
     )
     .await
 }
@@ -428,6 +432,46 @@ pub(crate) async fn setup_validator_coding_recorded<P: Simplex>(
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+{
+    setup_validator_coding_reporting(
+        context,
+        oracle,
+        validator,
+        provider,
+        genesis,
+        max_pending_acks,
+        pending_ack_invariant_limit,
+        validator_idx,
+        stack,
+        shards_mailbox_size,
+        tap,
+        participants,
+        |reporter| reporter,
+    )
+    .await
+}
+
+/// [`setup_validator_coding_recorded`] whose marshal actor reports to what
+/// `reporter` makes of the validator's delivery reporter.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn setup_validator_coding_reporting<P: Simplex, R>(
+    context: deterministic::Context,
+    oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+    validator: PublicKeyOf<P>,
+    provider: ConstantProvider<SchemeOf<P>, Epoch>,
+    genesis: CodingCoded<P>,
+    max_pending_acks: NonZeroUsize,
+    pending_ack_invariant_limit: Option<NonZeroUsize>,
+    validator_idx: usize,
+    stack: Arc<str>,
+    shards_mailbox_size: NonZeroUsize,
+    tap: Option<&Arc<ReplicaTap<P>>>,
+    participants: Option<Vec<PublicKeyOf<P>>>,
+    reporter: impl FnOnce(DeliveryReporter<CodingB<P>>) -> R,
+) -> CodingValidator<P>
+where
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+    R: Reporter<Activity = commonware_consensus::marshal::Update<CodingB<P>>>,
 {
     let application = Application::<CodingB<P>>::manual_ack();
     let acknowledger = application.clone();
@@ -588,7 +632,7 @@ where
         config,
     )
     .await;
-    actor.start(delivery_reporter, shard_mailbox.clone(), resolver);
+    actor.start(reporter(delivery_reporter), shard_mailbox.clone(), resolver);
 
     CodingValidator {
         mailbox,
@@ -968,6 +1012,58 @@ where
     R: Relay<Digest = CommitmentOf<P>, PublicKey = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
     X: Blocker<PublicKey = PublicKeyOf<P>>,
 {
+    let partition = format!("engine-{validator}");
+    start_engine_coding_with_partition::<P, _, _, _, _>(
+        context,
+        blocker,
+        partition,
+        scheme,
+        elector,
+        automaton,
+        relay,
+        reporter,
+        genesis_commitment,
+        forwarding,
+        vote,
+        certificate,
+        resolver,
+    )
+}
+
+/// [`start_engine_coding_with_networks`] whose engine stores its consensus
+/// state in the storage partition `partition`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_engine_coding_with_partition<P: Simplex, EC, A, R, X>(
+    context: deterministic::Context,
+    blocker: X,
+    partition: String,
+    scheme: SchemeOf<P>,
+    elector: EC,
+    automaton: A,
+    relay: R,
+    reporter: impl Reporter<Activity = Activity<SchemeOf<P>, CommitmentOf<P>>>,
+    genesis_commitment: CommitmentOf<P>,
+    forwarding: ForwardPolicy,
+    vote: (
+        impl Sender<PublicKey = PublicKeyOf<P>>,
+        impl Receiver<PublicKey = PublicKeyOf<P>>,
+    ),
+    certificate: (
+        impl Sender<PublicKey = PublicKeyOf<P>>,
+        impl Receiver<PublicKey = PublicKeyOf<P>>,
+    ),
+    resolver: (
+        impl Sender<PublicKey = PublicKeyOf<P>>,
+        impl Receiver<PublicKey = PublicKeyOf<P>>,
+    ),
+) -> Handle<()>
+where
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+    EC: ElectorConfig<SchemeOf<P>>,
+    A: CertifiableAutomaton<Context = CodingCtx<P>, Digest = CommitmentOf<P>>,
+    R: Relay<Digest = CommitmentOf<P>, PublicKey = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
+    X: Blocker<PublicKey = PublicKeyOf<P>>,
+{
     let engine = Engine::new(
         context.child("engine"),
         config::Config {
@@ -977,7 +1073,7 @@ where
             automaton,
             relay,
             reporter,
-            partition: format!("engine-{validator}"),
+            partition,
             mailbox_size: NZUsize!(1024),
             epoch: Epoch::zero(),
             floor: Floor::Genesis(genesis_commitment),
