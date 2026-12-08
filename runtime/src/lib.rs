@@ -733,13 +733,22 @@ stability_scope!(BETA {
     /// Runtimes must ensure that no operation issued by a previous run against
     /// the same storage is still in flight when a new run begins.
     ///
-    /// # Partition Names
+    /// # Names
     ///
     /// Partition names must be non-empty and contain only ASCII alphanumeric
     /// characters, dashes (`-`), or underscores (`_`). Names containing other
     /// characters (e.g., `/`, `.`, spaces) will return an error. On case-insensitive
     /// filesystems, partition names that differ only by letter case must not both
     /// be used.
+    ///
+    /// Blob names are non-empty byte strings. Passing `None` to [Storage::remove] removes the
+    /// entire partition.
+    ///
+    /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. An open,
+    /// remove, or scan given an empty blob name or a name beyond these limits returns
+    /// [Error::Io] with [std::io::ErrorKind::InvalidInput] before changing the namespace.
+    ///
+    /// An open that fails while creating a blob can leave an empty partition behind.
     pub trait Storage: Send + Sync + 'static {
         /// The readable/writeable storage buffer that can be opened by this Storage.
         type Blob: Blob;
@@ -819,13 +828,13 @@ stability_scope!(BETA {
         ///
         /// A handle opened before the removal still takes mutations. [`Blob::write_at`] without
         /// [`WriteOptions::SYNC`] and [`Blob::resize`] act on the removed blob as they do on a
-        /// stored one, and its other handles observe them.
+        /// stored one, and reads through the handle and its shared owners observe them.
         ///
         /// Nothing written to a removed blob can become durable. The removal may cause
         /// [`Blob::sync`], [`Blob::start_sync`] and [`Blob::write_at`] with [`WriteOptions::SYNC`]
         /// to return [`Error::BlobMissing`]. Other errors, such as I/O failures, can still
         /// propagate from them. A write that succeeds or returns [`Error::BlobMissing`] leaves its
-        /// bytes visible to the removed blob's existing handles. A write whose offsets
+        /// bytes visible through the handle and its shared owners. A write whose offsets
         /// [`Blob::write_at`] rejects returns [`Error::OffsetOverflow`] instead, as it does on a
         /// stored blob.
         ///
@@ -847,7 +856,9 @@ stability_scope!(BETA {
             name: Option<&[u8]>,
         ) -> impl Future<Output = Result<(), Error>> + Send;
 
-        /// Return all blobs in a given partition.
+        /// Return the names of all blobs in a given partition, in unspecified order.
+        ///
+        /// An empty partition returns an empty list.
         ///
         /// # Errors
         ///
@@ -1059,6 +1070,12 @@ stability_scope!(BETA {
     /// effect after later operations complete, including a later [`Blob::sync`]. Opening the
     /// blob again after every handle to this open is dropped waits for such a mutation to finish
     /// (see [`Storage`]).
+    ///
+    /// # Offsets
+    ///
+    /// A blob stores its data after a header whose size its [`BlobLayout`] sets. An offset a blob
+    /// can have is one that is at most `i64::MAX`, the largest file offset, once the header size
+    /// is added to it. An offset that passes this check need not fit in the backend's storage.
     pub trait Blob: Send + Sync + 'static {
         /// Read exactly `len` bytes at `offset` into caller-provided buffers.
         ///
@@ -1066,9 +1083,12 @@ stability_scope!(BETA {
         ///
         /// # Errors
         ///
-        /// Returns [`Error::BlobInsufficientLength`] if `len` is not zero and the range ends past
-        /// the end of the blob. A range whose end is not an offset a blob can have may fail with
-        /// another error instead.
+        /// Returns [`Error::OffsetOverflow`] if `len` is not zero and the range's end is not an
+        /// offset a blob can have, even if the range also ends past the end of the blob. A
+        /// zero-length read only requires `offset` plus the header size to fit in `u64`.
+        ///
+        /// Otherwise returns [`Error::BlobInsufficientLength`] if `len` is not zero and the range
+        /// ends past the end of the blob.
         ///
         /// # Panics
         ///
@@ -1084,6 +1104,9 @@ stability_scope!(BETA {
         /// Read exactly `len` bytes at `offset`.
         ///
         /// To reuse a buffer(s), use [`Blob::read_at_buf`].
+        ///
+        /// The read may allocate `len` bytes before it finds the end of the blob, so bound
+        /// lengths taken from untrusted input.
         ///
         /// # Errors
         ///
@@ -1104,7 +1127,10 @@ stability_scope!(BETA {
         ///
         /// # Errors
         ///
-        /// A range fails as it does for [`Blob::read_at_buf`].
+        /// A range fails as it does for [`Blob::read_at_buf`]. When several ranges fail, the error
+        /// of any of them may be the one returned. A batch can also fail with
+        /// [`Error::OffsetOverflow`] when the buffer for all of its ranges cannot be one
+        /// allocation.
         fn read_many(
             &self,
             ranges: &[(u64, usize)],
@@ -1131,7 +1157,9 @@ stability_scope!(BETA {
         /// Write every remaining byte in `bufs` to the blob at `offset`.
         ///
         /// The buffers are treated as one logical byte sequence in chunk order. An empty write
-        /// changes nothing, even past the end of the blob.
+        /// changes nothing, even past the end of the blob, and is not a durability barrier,
+        /// whatever the options. A non-empty write that starts past the end of the blob extends
+        /// it, and the gap reads as zeros.
         ///
         /// # Errors
         ///
@@ -1147,7 +1175,12 @@ stability_scope!(BETA {
         /// Resize the blob to the given length.
         ///
         /// If the length is greater than the current length, the blob is extended with zeros.
-        /// If the length is less than the current length, the blob is resized.
+        /// If the length is less than the current length, the blob is truncated.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::OffsetOverflow`] before changing the blob if `len` is not an offset a
+        /// blob can have.
         fn resize(&self, len: u64) -> impl Future<Output = Result<(), Error>> + Send;
 
         /// Make every write and resize that completed before this call durable.

@@ -238,8 +238,9 @@ fn submit(
             // integer address, so it exposes the slab's provenance.
             aio_buf: Widen::widen(unsafe { slab_ptr.add(start) }.expose_provenance()),
             aio_nbytes: Widen::widen(aligned_len),
-            // An offset past the largest signed file offset wraps negative. The kernel
-            // rejects it at submission and the read is served positioned.
+            // Rounding down a nonempty range's validated start keeps the offset representable.
+            // An empty range's start past the largest signed file offset wraps negative. The
+            // kernel rejects it at submission and the range is served positioned.
             aio_offset: aligned_offset as i64,
             ..Iocb::default()
         })
@@ -406,7 +407,7 @@ pub(super) fn read_many(
     // the call before anything is read, whether the reads would be direct or buffered.
     let mut reads = Vec::with_capacity(ranges.len());
     for (index, &(offset, len)) in ranges.iter().enumerate() {
-        let Some(offset) = physical_offset(data_offset, offset, len) else {
+        let Some(offset) = read_offset(data_offset, offset, len) else {
             return stream::iter(vec![Err(Error::OffsetOverflow)]).boxed();
         };
         reads.push(Read { index, offset, len });
