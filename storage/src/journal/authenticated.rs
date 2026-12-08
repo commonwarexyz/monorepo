@@ -1381,10 +1381,9 @@ where
 {
     /// Capture an owned immutable [Snapshot] of the journal and its Merkle structure.
     ///
-    /// Capture writes to the journal's blobs and keeps them open, as
-    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
-    /// The snapshot shares most of the in-memory Merkle state with the journal rather than
-    /// copying it.
+    /// See [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) for
+    /// blob behavior. Capture copies a bounded amount of in-memory Merkle state and shares the
+    /// rest with the journal.
     ///
     /// # Errors
     ///
@@ -1394,7 +1393,7 @@ where
         (self.journal, reader) = self.journal.snapshot().await?;
         debug_assert_eq!(reader.bounds().end, *self.merkle.leaves());
         let snapshot = Snapshot {
-            merkle: self.merkle.clone(),
+            merkle: self.merkle.snapshot(),
             journal: reader,
             hasher: self.hasher.clone(),
         };
@@ -1847,8 +1846,11 @@ mod tests {
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, probability};
     use futures::{FutureExt as _, StreamExt as _};
+    use rstest::rstest;
     use std::{
+        collections::BTreeMap,
         future::Future,
+        marker::PhantomData,
         num::{NonZeroU16, NonZeroU64, NonZeroUsize},
         time::Duration,
     };
@@ -5060,6 +5062,13 @@ mod tests {
             .await
             .unwrap();
 
+        // A size between the journal's last flush and the capture.
+        let earlier = Location::new(53);
+        let (live_earlier, live_earlier_ops) = journal
+            .historical_proof(earlier, Location::new(5), NZU64!(5), 0)
+            .await
+            .unwrap();
+
         let live_pins = journal.pinned_nodes_at(Location::new(5)).await.unwrap();
         let live_tip_pins = journal.pinned_nodes_at(size).await.unwrap();
 
@@ -5193,6 +5202,21 @@ mod tests {
                 .map(Encode::encode)
                 .collect::<Vec<_>>()
         );
+        let (historical, historical_ops) = snapshot
+            .historical_proof(earlier, Location::new(5), NZU64!(5), 0)
+            .await
+            .unwrap();
+        assert_eq!(historical.encode(), live_earlier.encode());
+        assert_eq!(
+            historical_ops
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>(),
+            live_earlier_ops
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>()
+        );
         assert!(matches!(
             snapshot.proof(size, NZU64!(1), 0).await,
             Err(Error::Merkle(merkle::Error::RangeOutOfBounds(_)))
@@ -5281,6 +5305,151 @@ mod tests {
     fn test_snapshot_after_bounded_initialization_mmb() {
         deterministic::Runner::default()
             .start(test_snapshot_after_bounded_initialization_inner::<mmb::Family>);
+    }
+
+    /// A snapshot pins exactly the peaks of its size and the boundary pins, however many appends
+    /// the journal has applied since its last flush. A capture leaves the journal's own pins as
+    /// they were, and the snapshot still proves its size and earlier sizes.
+    #[rstest]
+    #[case::mmr(PhantomData::<mmr::Family>)]
+    #[case::mmb(PhantomData::<mmb::Family>)]
+    #[test_traced]
+    fn test_snapshot_pins_own_peaks_and_boundary<F: Family + PartialEq>(
+        #[case] _family: PhantomData<F>,
+    ) {
+        const ROUNDS: usize = 64;
+        deterministic::Runner::default().start(|context| async move {
+            // Prune to a boundary inside the journal, so the boundary pins are not empty.
+            let mut journal = create_journal_with_ops::<F>(context, "snapshot-pins", 50).await;
+            let boundary;
+            (journal, boundary) = journal.prune(Location::new(20)).await.unwrap();
+            let base = journal.size();
+            assert!(*boundary > 0 && boundary < base);
+            let boundary_pins: Vec<_> = F::nodes_to_pin(boundary).collect();
+            assert!(!boundary_pins.is_empty());
+
+            // Each round appends one item and captures a snapshot, with no flush in between.
+            // Entry `i` of `roots` is the root at size `base + i`.
+            let mut roots = vec![journal_root(&journal)];
+            let mut snapshots = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                (journal, _) = journal
+                    .append(&create_operation::<F>(100 + round as u8))
+                    .await
+                    .unwrap();
+                roots.push(journal_root(&journal));
+
+                // A capture leaves the journal's pins unchanged.
+                let held = journal.merkle.mem().pinned_nodes();
+                let snapshot;
+                (journal, snapshot) = journal.snapshot().await.unwrap();
+                assert_eq!(journal.merkle.mem().pinned_nodes(), held, "round {round}");
+
+                // The journal's map is not shared, so its next append copies nothing.
+                assert!(!Arc::ptr_eq(
+                    &journal.merkle.view(),
+                    &snapshot.merkle.view()
+                ));
+
+                // The journal's digests at capture for the positions the snapshot must pin.
+                let expected: BTreeMap<_, _> = F::nodes_to_pin(snapshot.size())
+                    .chain(boundary_pins.iter().copied())
+                    .map(|pos| (pos, held[&pos]))
+                    .collect();
+                snapshots.push((snapshot, expected));
+            }
+
+            // Every snapshot pins those positions and no others, with the digests held at capture.
+            for (snapshot, expected) in &snapshots {
+                assert_eq!(
+                    snapshot.merkle.mem().pinned_nodes(),
+                    *expected,
+                    "size {}",
+                    snapshot.size()
+                );
+            }
+
+            // The first, middle and last snapshots prove their own size and an earlier size from
+            // the boundary on, against the roots the journal reported at those sizes.
+            for index in [0, ROUNDS / 2, ROUNDS - 1] {
+                let (snapshot, _) = &snapshots[index];
+                let (proof, ops) = snapshot.proof(boundary, NZU64!(1000), 0).await.unwrap();
+                assert_eq!(ops.len() as u64, *snapshot.size() - *boundary);
+                assert!(verify_proof(
+                    &proof,
+                    &journal.hasher,
+                    boundary,
+                    &ops,
+                    &roots[index + 1]
+                ));
+
+                let earlier = base + (index / 2) as u64;
+                let (proof, ops) = snapshot
+                    .historical_proof(earlier, boundary, NZU64!(1000), 0)
+                    .await
+                    .unwrap();
+                assert_eq!(ops.len() as u64, *earlier - *boundary);
+                assert!(verify_proof(
+                    &proof,
+                    &journal.hasher,
+                    boundary,
+                    &ops,
+                    &roots[index / 2]
+                ));
+
+                // The journal still holds the pins of the earlier size, and the snapshot
+                // rebuilds them.
+                assert_eq!(
+                    snapshot.pinned_nodes_at(earlier).await.unwrap(),
+                    journal.pinned_nodes_at(earlier).await.unwrap()
+                );
+            }
+        });
+    }
+
+    /// A capture leaves the journal's pins of earlier sizes in place, so an applied batch keeps
+    /// serving its speculative proof and pinned nodes after it.
+    #[rstest]
+    #[case::mmr(PhantomData::<mmr::Family>)]
+    #[case::mmb(PhantomData::<mmb::Family>)]
+    #[test_traced]
+    fn test_snapshot_keeps_speculative_reads<F: Family + PartialEq>(
+        #[case] _family: PhantomData<F>,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // Apply a batch whose proof and pinned nodes read peaks of the size before it.
+            let mut journal =
+                create_journal_with_ops::<F>(context, "snapshot-speculative", 10).await;
+            let ops: Vec<_> = (100..103).map(create_operation::<F>).collect();
+            let batch = journal
+                .new_batch()
+                .add_many(ops.clone())
+                .merkleize(journal.merkle.mem());
+            journal = journal.apply_batch(&batch).await.unwrap();
+
+            // The current size has merged a peak of the earlier size, so only the pins of the
+            // earlier size still hold it.
+            let merged = F::nodes_to_pin(Location::new(10))
+                .any(|pos| F::nodes_to_pin(Location::new(13)).all(|tip| tip != pos));
+            assert!(merged);
+
+            // Record what the journal serves for the batch before the capture.
+            let proof = journal.speculative_proof(&batch, 0).unwrap();
+            let pins = journal.speculative_pinned_nodes(&batch).unwrap();
+            assert!(verify_proof(
+                &proof,
+                &journal.hasher,
+                Location::new(10),
+                &ops,
+                &batch_root(&journal, &batch)
+            ));
+
+            // A capture changes neither read.
+            let _snapshot;
+            (journal, _snapshot) = journal.snapshot().await.unwrap();
+            assert_eq!(journal.speculative_proof(&batch, 0).unwrap(), proof);
+            assert_eq!(journal.speculative_pinned_nodes(&batch).unwrap(), pins);
+        });
     }
 
     /// Merkleization retains a speculative suffix after its committed prefix is released.
