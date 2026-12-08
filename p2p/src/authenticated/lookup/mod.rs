@@ -161,6 +161,7 @@
 //! let p2p_cfg = lookup::Config::local(
 //!     Cups::<_, ChaCha20Poly1305>::new(
 //!         Sake {
+//!             name: signer.public_key(),
 //!             signer: signer.clone(),
 //!             kem: sake::X25519,
 //!             synchrony_bound: Duration::from_secs(5),
@@ -214,6 +215,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
+    Named, Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -243,7 +245,7 @@ mod tests {
         tokio,
     };
     use commonware_stream::{
-        Receiver as StreamReceiver, SakeCups, Sender as StreamSender, Upgrader,
+        Receiver as StreamReceiver, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
     };
@@ -253,6 +255,7 @@ mod tests {
         hostname,
         ordered::{Map, Set},
         sync::Mutex,
+        vec::NonEmptyVec,
     };
     use rand_core::{CryptoRng, Rng};
     use std::{
@@ -2351,6 +2354,7 @@ mod tests {
         const MAX_SIZE: u32 = MAX_SIZE;
 
         type Name = ed25519::PublicKey;
+        type Suite = ();
         type Error = TestHandshakeError;
         type Sender<I: Stream, O: Sink> =
             TestSender<<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
@@ -2368,6 +2372,7 @@ mod tests {
             namespace: &[u8],
             max_message_size: u32,
             expected_peer: ed25519::PublicKey,
+            _suite: Self::Suite,
             stream: I,
             sink: O,
         ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
@@ -2391,6 +2396,7 @@ mod tests {
             self.authenticate().await?;
             let (sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: self.transport_signer.public_key(),
                     signer: self.transport_signer,
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),
@@ -2403,7 +2409,8 @@ mod tests {
                 context,
                 namespace,
                 max_message_size,
-                transport_peer,
+                transport_peer.clone(),
+                SakeCupsSuite::keyed(),
                 stream,
                 sink,
             )
@@ -2423,13 +2430,21 @@ mod tests {
             bouncer: B,
             stream: I,
             sink: O,
-        ) -> Result<(ed25519::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+        ) -> Result<
+            (
+                ed25519::PublicKey,
+                Self::Suite,
+                Self::Sender<I, O>,
+                Self::Receiver<I, O>,
+            ),
+            Self::Error,
+        >
         where
             C: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(ed25519::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send,
+            F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
         {
             assert!(
                 max_message_size <= Self::MAX_SIZE,
@@ -2437,8 +2452,9 @@ mod tests {
             );
             self.observations.listens.fetch_add(1, Ordering::Relaxed);
             let handshake = self.clone();
-            let (transport_peer, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
+            let (transport_peer, _, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: self.transport_signer.public_key(),
                     signer: self.transport_signer.clone(),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),
@@ -2452,13 +2468,10 @@ mod tests {
                 namespace,
                 max_message_size,
                 move |transport_peer| async move {
-                    let Some(application_peer) =
-                        handshake.transport_to_application.get(&transport_peer)
-                    else {
-                        return false;
-                    };
+                    let application_peer =
+                        handshake.transport_to_application.get(&transport_peer)?;
                     let acceptable = bouncer(application_peer.clone()).await;
-                    if !acceptable
+                    if acceptable.is_none()
                         || handshake
                             .observations
                             .reject_inbound
@@ -2468,9 +2481,13 @@ mod tests {
                             .observations
                             .rejections
                             .fetch_add(1, Ordering::Relaxed);
-                        return false;
+                        return None;
                     }
-                    handshake.authenticate().await.is_ok()
+                    handshake
+                        .authenticate()
+                        .await
+                        .ok()
+                        .map(|()| NonEmptyVec::new(SakeCupsSuite::keyed()))
                 },
                 stream,
                 sink,
@@ -2486,6 +2503,7 @@ mod tests {
 
             Ok((
                 application_peer,
+                (),
                 TestSender { inner: sender },
                 TestReceiver { inner: receiver },
             ))

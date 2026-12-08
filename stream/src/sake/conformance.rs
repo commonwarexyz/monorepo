@@ -1,7 +1,7 @@
 //! SAKE and CUPS wire conformance tests.
 
 use crate::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -13,7 +13,7 @@ use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
     mocks,
 };
-use commonware_utils::sync::Mutex;
+use commonware_utils::{non_empty_vec, sync::Mutex};
 use rand::RngExt as _;
 use std::{ops::RangeInclusive, sync::Arc, time::Duration};
 
@@ -47,14 +47,18 @@ impl Sink for Tap {
     }
 }
 
-/// Runs a full connection at the given SAKE and CUPS versions and returns every byte each peer
-/// wrote.
+/// Runs a full connection at the CUPS version and the SAKE version `sake` draws, and returns
+/// every byte each peer wrote.
 ///
 /// The log covers the identity prelude, the handshake messages, and records of every length class
 /// in both directions, so it pins the handshake and the record format of each version.
 /// Ephemeral keys and timestamps come from the deterministic runtime, so a change to its scheduling
 /// can also move the log.
-fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
+fn exchange(
+    seed: u64,
+    sake: impl FnOnce(&mut deterministic::Context) -> sake::Version + Send + 'static,
+    cups: cups::Version,
+) -> Vec<u8> {
     let runner = deterministic::Runner::new(deterministic::Config::default().with_seed(seed));
     runner.start(|mut context| async move {
         // Start at a seeded time so handshake timestamps have nonzero upper bytes.
@@ -62,6 +66,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         context.sleep(Duration::from_millis(start)).await;
         let dialer = PrivateKey::from_seed(context.random());
         let listener = PrivateKey::from_seed(context.random());
+        let sake = sake(&mut context);
 
         // Connect the peers through sinks that record what each one writes.
         let d2l = Arc::new(Mutex::new(Vec::new()));
@@ -80,6 +85,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         // Complete the handshake.
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: listener.public_key(),
                 signer: listener.clone(),
                 kem: X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -94,7 +100,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { true },
+                    |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -102,6 +108,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         });
         let (mut dialer_tx, mut dialer_rx) = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: dialer.public_key(),
                 signer: dialer,
                 kem: X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -115,12 +122,13 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
             NAMESPACE,
             MAX_MESSAGE_SIZE,
             listener.public_key(),
+            SakeCupsSuite::keyed(),
             dialer_stream,
             dialer_sink,
         )
         .await
         .unwrap();
-        let (_, mut listener_tx, mut listener_rx) = handle.await.unwrap().unwrap();
+        let (_, _, mut listener_tx, mut listener_rx) = handle.await.unwrap().unwrap();
 
         // Send one record of each length class in each direction.
         for lengths in LENGTHS {
@@ -153,7 +161,7 @@ struct CupsV0;
 
 impl Conformance for CupsV0 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, sake::Version::V0, cups::Version::V0)
+        exchange(seed, |_| sake::Version::V0, cups::Version::V0)
     }
 }
 
@@ -162,7 +170,7 @@ struct CupsV1;
 
 impl Conformance for CupsV1 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, sake::Version::V1, cups::Version::V1)
+        exchange(seed, |_| sake::Version::V1, cups::Version::V1)
     }
 }
 
@@ -171,7 +179,7 @@ struct SakeV0CupsV1;
 
 impl Conformance for SakeV0CupsV1 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, sake::Version::V0, cups::Version::V1)
+        exchange(seed, |_| sake::Version::V0, cups::Version::V1)
     }
 }
 
@@ -180,7 +188,20 @@ struct SakeV1CupsV0;
 
 impl Conformance for SakeV1CupsV0 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, sake::Version::V1, cups::Version::V0)
+        exchange(seed, |_| sake::Version::V1, cups::Version::V0)
+    }
+}
+
+/// Pins a SAKE V2 connection with a nonzero scheme byte carrying CUPS V1 records, between peers
+/// named by their keys.
+struct SakeV2CupsV1;
+
+impl Conformance for SakeV2CupsV1 {
+    async fn commit(seed: u64) -> Vec<u8> {
+        let sake = |context: &mut deterministic::Context| {
+            sake::Version::V2(context.random_range(1..=u8::MAX))
+        };
+        exchange(seed, sake, cups::Version::V1)
     }
 }
 
@@ -189,4 +210,5 @@ conformance_tests! {
     CupsV1 => 256,
     SakeV0CupsV1 => 256,
     SakeV1CupsV0 => 256,
+    SakeV2CupsV1 => 256,
 }
