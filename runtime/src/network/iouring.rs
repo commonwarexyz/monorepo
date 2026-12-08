@@ -23,7 +23,7 @@
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use crate::{
-    Buf, Error, IoBufMut, IoBufs,
+    Buf, BufMut as _, Error, IoBufMut, IoBufs,
     iouring::{
         operation::Operation,
         request::{ConnectRequest, PollRequest, RecvRequest, Request, RequestOutput, SendRequest},
@@ -482,9 +482,9 @@ impl crate::Stream for Stream {
         self.poisoned = true;
 
         let result = async {
+            // The loop writes the first `bytes_received` bytes of the spare capacity, by copying
+            // and by receiving, and sets the length once all `len` are written.
             let mut owned_buf = IoBufMut::with_capacity(len);
-            // SAFETY: `len` bytes are written by the recv loop below.
-            unsafe { owned_buf.set_len(len) };
             let mut bytes_received = 0;
             let deadline = Instant::now() + self.timeout;
 
@@ -493,9 +493,10 @@ impl crate::Stream for Stream {
                 let buffered = self.buffer.len() - self.buffer_pos;
                 if buffered > 0 {
                     let to_copy = std::cmp::min(buffered, len - bytes_received);
-                    owned_buf.as_mut()[bytes_received..bytes_received + to_copy].copy_from_slice(
-                        &self.buffer.as_ref()[self.buffer_pos..self.buffer_pos + to_copy],
-                    );
+                    owned_buf.chunk_mut()[bytes_received..bytes_received + to_copy]
+                        .copy_from_slice(
+                            &self.buffer.as_ref()[self.buffer_pos..self.buffer_pos + to_copy],
+                        );
                     self.buffer_pos += to_copy;
                     bytes_received += to_copy;
                     continue;
@@ -518,6 +519,8 @@ impl crate::Stream for Stream {
                 }
             }
 
+            // SAFETY: the loop above wrote all `len` bytes.
+            unsafe { owned_buf.advance_mut(len) };
             Ok(IoBufs::from(owned_buf.freeze()))
         }
         .await;
