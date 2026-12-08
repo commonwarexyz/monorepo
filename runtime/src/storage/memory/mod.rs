@@ -30,6 +30,28 @@ fn resolve_header(
     )
 }
 
+/// Convert a physical extent to the length of a byte vector, which holds at most `isize::MAX`
+/// bytes. On 32-bit targets this is below the largest file offset.
+fn memory_len(end: u64) -> Result<usize, crate::Error> {
+    bounded_len(end, isize::MAX as usize)
+}
+
+/// Convert `end` to a length of at most `max` bytes.
+fn bounded_len(end: u64, max: usize) -> Result<usize, crate::Error> {
+    usize::try_from(end)
+        .ok()
+        .filter(|len| *len <= max)
+        .ok_or(crate::Error::OffsetOverflow)
+}
+
+/// Resize a byte vector to a validated length, avoiding a capacity doubling past `isize::MAX`.
+fn resize_vec(content: &mut Vec<u8>, len: usize) {
+    if len > content.capacity() && content.capacity() > isize::MAX as usize / 2 {
+        content.reserve_exact(len - content.len());
+    }
+    content.resize(len, 0);
+}
+
 type BlobKey = (String, Vec<u8>);
 type Partition = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -336,7 +358,7 @@ impl Blob {
             .and_then(|partition| partition.get_mut(&self.name))
             .expect("a current blob generation has durable content");
         if end > content.len() {
-            content.resize(end, 0);
+            resize_vec(content, end);
         }
         content[offset..end].copy_from_slice(buf);
         Ok(())
@@ -349,15 +371,13 @@ impl Blob {
         mut bufs: IoBufs,
         mut keep: impl FnMut() -> bool,
     ) -> Result<(), crate::Error> {
-        let offset = offset
+        let len = bufs.remaining();
+        let end = offset
             .checked_add(self.data_offset)
-            .ok_or(crate::Error::OffsetOverflow)?;
-        let offset: usize = offset
-            .try_into()
-            .map_err(|_| crate::Error::OffsetOverflow)?;
-        offset
-            .checked_add(bufs.remaining())
-            .ok_or(crate::Error::OffsetOverflow)?;
+            .and_then(|offset| offset.checked_add(Widen::widen(len)))
+            .ok_or(crate::Error::OffsetOverflow)
+            .and_then(memory_len)?;
+        let offset = end - len;
 
         let generations = self.generations.lock();
         if self.ensure_current(&generations).is_err() {
@@ -379,7 +399,7 @@ impl Blob {
                 let physical_start = offset + position + run_start;
                 let physical_end = offset + position + run_end;
                 if physical_end > content.len() {
-                    content.resize(physical_end, 0);
+                    resize_vec(content, physical_end);
                 }
                 content[physical_start..physical_end].copy_from_slice(&chunk[run_start..run_end]);
             };
@@ -407,8 +427,8 @@ impl Blob {
     pub(crate) fn retain_crash_resize(&self, len: u64) -> Result<(), crate::Error> {
         let len = len
             .checked_add(self.data_offset)
-            .ok_or(crate::Error::OffsetOverflow)?;
-        let len: usize = len.try_into().map_err(|_| crate::Error::OffsetOverflow)?;
+            .ok_or(crate::Error::OffsetOverflow)
+            .and_then(memory_len)?;
 
         let generations = self.generations.lock();
         if self.ensure_current(&generations).is_err() {
@@ -419,7 +439,7 @@ impl Blob {
             .get_mut(&self.partition)
             .and_then(|partition| partition.get_mut(&self.name))
             .expect("a current blob generation has durable content");
-        content.resize(len, 0);
+        resize_vec(content, len);
         Ok(())
     }
 }
@@ -488,22 +508,19 @@ impl crate::Blob for Blob {
             return Ok(());
         }
 
-        // Reject extents a file cannot represent, as the filesystem backends do.
-        offset
+        // Reject extents a file cannot represent, as the filesystem backends do, and extents a
+        // vector cannot hold.
+        let required = offset
             .checked_add(Widen::widen(bufs.len()))
             .filter(|end| *end <= i64::MAX as u64)
-            .ok_or(crate::Error::OffsetOverflow)?;
+            .ok_or(crate::Error::OffsetOverflow)
+            .and_then(memory_len)?;
         let buf = bufs.coalesce();
-        let offset: usize = offset
-            .try_into()
-            .map_err(|_| crate::Error::OffsetOverflow)?;
-        let required = offset
-            .checked_add(buf.len())
-            .ok_or(crate::Error::OffsetOverflow)?;
+        let offset = required - buf.len();
         {
             let mut content = self.content.write();
             if required > content.len() {
-                content.resize(required, 0);
+                resize_vec(&mut content, required);
             }
             content[offset..offset + buf.len()].copy_from_slice(buf.as_ref());
         }
@@ -515,14 +532,14 @@ impl crate::Blob for Blob {
     }
 
     async fn resize(&self, len: u64) -> Result<(), crate::Error> {
-        // Reject lengths a file cannot represent, as the filesystem backends do.
+        // Reject lengths a file cannot represent, as the filesystem backends do, and lengths a
+        // vector cannot hold.
         let len = len
             .checked_add(self.data_offset)
             .filter(|len| *len <= i64::MAX as u64)
-            .ok_or(crate::Error::OffsetOverflow)?;
-        let len: usize = len.try_into().map_err(|_| crate::Error::OffsetOverflow)?;
-        let mut content = self.content.write();
-        content.resize(len, 0);
+            .ok_or(crate::Error::OffsetOverflow)
+            .and_then(memory_len)?;
+        resize_vec(&mut self.content.write(), len);
         Ok(())
     }
 
@@ -707,6 +724,27 @@ mod tests {
             let storage = crate::mocks::Storage::new();
             run_storage_tests(context, storage).await;
         });
+    }
+
+    #[test]
+    fn test_vec_extent_boundaries() {
+        // The bound of this target.
+        let limit = isize::MAX as u64;
+        assert_eq!(memory_len(limit).unwrap(), isize::MAX as usize);
+        assert!(matches!(
+            memory_len(limit + 1),
+            Err(crate::Error::OffsetOverflow)
+        ));
+
+        // The bound of a 32-bit target, where a vector cannot reach the largest file offset.
+        let max = i32::MAX as usize;
+        assert_eq!(bounded_len(i32::MAX as u64, max).unwrap(), max);
+        for end in [i32::MAX as u64 + 1, u32::MAX as u64, i64::MAX as u64] {
+            assert!(matches!(
+                bounded_len(end, max),
+                Err(crate::Error::OffsetOverflow)
+            ));
+        }
     }
 
     #[tokio::test]

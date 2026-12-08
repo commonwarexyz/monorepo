@@ -419,3 +419,41 @@ pub(crate) async fn check_recreate_clean<S: crate::Storage>(storage: &S, pending
         );
     }
 }
+
+/// A buffered read and a plain write that fail in the kernel return [Error::Io] with its code,
+/// and the failed write retains no durability failure.
+///
+/// `open` wraps a descriptor as a blob named after its second argument, and `failure` returns a
+/// blob's retained durability failure. `/dev/full` rejects writes with `ENOSPC`.
+#[cfg(target_os = "linux")]
+pub(crate) async fn check_kernel_errors<B: crate::Blob>(
+    path: &std::path::Path,
+    open: impl Fn(std::fs::File, &[u8]) -> B,
+    failure: impl Fn(&B) -> Option<Error>,
+) {
+    let options = std::fs::File::options;
+    std::fs::write(path, b"abc").unwrap();
+    let write_only = open(options().write(true).open(path).unwrap(), b"write");
+    let read_only = open(options().read(true).open(path).unwrap(), b"read");
+    let full = open(options().write(true).open("/dev/full").unwrap(), b"full");
+    let io = |result: Result<(), Error>, code| {
+        assert!(
+            matches!(&result, Err(Error::Io(error)) if error.raw_os_error() == Some(code)),
+            "expected I/O error {code}: {result:?}"
+        );
+    };
+
+    let read = write_only.read_at(0, 1, ReadOptions::default()).await;
+    io(read.map(drop), libc::EBADF);
+
+    io(
+        read_only.write_at(0, b"x", WriteOptions::default()).await,
+        libc::EBADF,
+    );
+    io(
+        full.write_at(0, b"x", WriteOptions::default()).await,
+        libc::ENOSPC,
+    );
+    assert!(failure(&read_only).is_none());
+    assert!(failure(&full).is_none());
+}
