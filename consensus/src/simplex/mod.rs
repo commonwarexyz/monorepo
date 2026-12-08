@@ -552,8 +552,7 @@
 //! [commonware_cryptography_ml_dsa] signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
 //! a post-quantum scheme with three parameter sets. ML-DSA-65 has 1952 byte public keys and 3309 byte signatures.
 //! Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
-//! For 34 ML-DSA-65 signers, a certificate is about 112 KB. It runs on aws-lc on x86_64 and aarch64 and on a pure Rust
-//! implementation on every other target.
+//! For 34 ML-DSA-65 signers, a certificate is about 112 KB.
 //!
 //! ### [scheme::bls12381_threshold]
 //!
