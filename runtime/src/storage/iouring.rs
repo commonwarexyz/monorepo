@@ -2333,8 +2333,8 @@ mod tests {
             let mut read = Box::pin(blob.read_at(0, 1, ReadOptions::default()));
             assert!(futures::poll!(read.as_mut()).is_pending());
 
-            // The write is registered beyond the ring's size and dropped before
-            // any driver service. Worker ownership must survive that drop.
+            // The write is registered behind the read and dropped before any
+            // driver service. Worker ownership must survive that drop.
             let mut write = Box::pin(blob.write_at(0, b"x", WriteOptions::default()));
             assert!(futures::poll!(write.as_mut()).is_pending());
             drop(write);
@@ -3814,11 +3814,15 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// Batches larger than the ring are admitted together and yield every range once.
+    /// Batches larger than the ring and the storage queue depth are admitted together and yield
+    /// every range once.
     #[rstest::rstest]
     fn test_read_many_serves_more_ranges_than_the_ring_holds(#[values(1, 2, 128)] size: u32) {
-        // Every ring size here holds fewer entries than the batch has ranges.
-        let config = iouring::Config::default().with_ring_size(size);
+        // Every size here is smaller than the batch, so its ranges take several submissions and
+        // most of them wait for reads in flight to finish.
+        let config = iouring::Config::default()
+            .with_ring_size(size)
+            .with_storage_queue_depth(size);
         iouring::Runner::new(config).start(|context| async move {
             // Sixteen 2048-byte chunks, read as 257 ranges cycling through them.
             let data: Vec<u8> = (0..16 * 2048).map(|i| (i % 251) as u8).collect();
@@ -3830,7 +3834,7 @@ mod tests {
                 (0..257).map(|i| (((i % 16) * 2048) as u64, 2048)).collect();
             let expected = expected(&data, &ranges);
 
-            // Both batch APIs return every range despite the small ring.
+            // Both batch APIs return every range despite the small ring and depth.
             assert_eq!(
                 collect_many(&blob, &ranges, ReadOptions::DONT_CACHE)
                     .await

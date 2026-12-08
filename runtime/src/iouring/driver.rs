@@ -3401,17 +3401,34 @@ pub mod tests {
 
     #[test]
     fn test_partial_completion_requeues_behind_queued_request() {
+        // A one-entry SQ, so the second receive waits in the queue while the
+        // first is submitted.
         let mut harness = Harness::new(1);
         let (first, mut first_peer) = UnixStream::pair().unwrap();
         first_peer.write_all(b"a").unwrap();
-        harness.admit(recv(first, 2, None), 0);
+        let first = harness.admit(recv(first, 2, None), 0);
 
         let (second, mut second_peer) = UnixStream::pair().unwrap();
         second_peer.write_all(b"x").unwrap();
-        harness.admit(recv(second, 1, None), 1);
+        let second = harness.admit(recv(second, 1, None), 1);
+
+        // Submit the first receive alone. One of its two bytes waits, so it
+        // completes at submission with partial progress.
+        assert!(harness.driver.state.stage_ready_requests(
+            &mut harness.driver.ring.submission(),
+            None,
+            &mut harness.deferred,
+        ));
+        Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
+        let reaped = harness
+            .driver
+            .state
+            .reap(harness.driver.ring.completion(), &mut harness.deferred);
+        assert_eq!(reaped, 1);
 
         // The first request needs another SQE. Its follow-up rejoins the
         // queue behind the second request.
+        assert_eq!(harness.driver.state.ready_queue.queue, [second, first]);
         harness.until(1);
 
         assert!(matches!(
