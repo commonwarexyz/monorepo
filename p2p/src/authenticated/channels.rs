@@ -46,11 +46,11 @@ pub struct UnlimitedSender<P: PublicKey> {
 }
 
 impl<P: PublicKey> crate::UnlimitedSender for UnlimitedSender<P> {
-    type PublicKey = P;
+    type Name = P;
 
     fn send(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Unreliable<Feedback> {
@@ -107,7 +107,7 @@ where
     P: PublicKey,
     C: Clock,
 {
-    type PublicKey = P;
+    type Name = P;
     type Checked<'a>
         = CheckedSender<'a, UnlimitedSender<P>>
     where
@@ -115,7 +115,7 @@ where
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.limited_sender.check(recipients)
     }
@@ -148,13 +148,13 @@ impl<P: PublicKey> Receiver<P> {
 
 impl<P: PublicKey> crate::Receiver for Receiver<P> {
     type Error = Error;
-    type PublicKey = P;
+    type Name = P;
 
     /// Receives a message from the channel.
     ///
     /// This method will block until a message is received or the underlying
     /// network shuts down.
-    async fn recv(&mut self) -> Result<NetworkMessage<Self::PublicKey>, Error> {
+    async fn recv(&mut self) -> Result<NetworkMessage<Self::Name>, Error> {
         let Inbound((sender, message)) = self.receiver.recv().await.ok_or(Error::NetworkClosed)?;
 
         // We don't check that the message is too large here because we already enforce

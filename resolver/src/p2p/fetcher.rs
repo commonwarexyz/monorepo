@@ -375,7 +375,7 @@ where
     /// `retry_delay` after failed sends. An earlier pending deadline wakes the
     /// queue sooner. With no eligible peers or future deadlines, waits for an
     /// external change.
-    pub fn fetch<NetS: Sender<PublicKey = P>>(
+    pub fn fetch<NetS: Sender<Name = P>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
     ) {
@@ -762,13 +762,13 @@ mod tests {
     #[derive(Debug)]
     struct CheckedSender<'a, S: UnlimitedSender> {
         sender: &'a mut S,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     }
 
     impl<'a, S: UnlimitedSender> commonware_p2p::CheckedSender for CheckedSender<'a, S> {
-        type PublicKey = S::PublicKey;
+        type Name = S::Name;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
+        fn recipients(&self) -> Vec<Self::Name> {
             match &self.recipients {
                 Recipients::All => Vec::new(),
                 Recipients::Some(peers) => peers.clone(),
@@ -785,11 +785,11 @@ mod tests {
     struct FailMockSenderInner;
 
     impl UnlimitedSender for FailMockSenderInner {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn send(
             &mut self,
-            _recipients: Recipients<Self::PublicKey>,
+            _recipients: Recipients<Self::Name>,
             _message: impl Into<IoBufs> + Send,
             _priority: bool,
         ) -> Unreliable<Feedback> {
@@ -802,12 +802,12 @@ mod tests {
     struct FailMockSender(FailMockSenderInner);
 
     impl LimitedSender for FailMockSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Checked<'a> = CheckedSender<'a, FailMockSenderInner>;
 
         fn check(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             Ok(CheckedSender {
                 sender: &mut self.0,
@@ -821,11 +821,11 @@ mod tests {
     struct SuccessMockSenderInner;
 
     impl UnlimitedSender for SuccessMockSenderInner {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn send(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
             _message: impl Into<IoBufs> + Send,
             _priority: bool,
         ) -> Unreliable<Feedback> {
@@ -841,12 +841,12 @@ mod tests {
     struct SuccessMockSender(SuccessMockSenderInner);
 
     impl LimitedSender for SuccessMockSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Checked<'a> = CheckedSender<'a, SuccessMockSenderInner>;
 
         fn check(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             Ok(CheckedSender {
                 sender: &mut self.0,
@@ -881,15 +881,13 @@ mod tests {
         }
     }
 
-    impl<E: Clock, S: UnlimitedSender<PublicKey = PublicKey>> LimitedSender
-        for LimitedMockSender<E, S>
-    {
-        type PublicKey = PublicKey;
+    impl<E: Clock, S: UnlimitedSender<Name = PublicKey>> LimitedSender for LimitedMockSender<E, S> {
+        type Name = PublicKey;
         type Checked<'a> = CheckedSender<'a, S>;
 
         fn check(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             let peer = match &recipients {
                 Recipients::One(p) => p,
@@ -981,7 +979,7 @@ mod tests {
     }
 
     /// Sends the only pending fetch and returns its request ID and peer.
-    fn send_next<S: Sender<PublicKey = PublicKey>>(
+    fn send_next<S: Sender<Name = PublicKey>>(
         fetcher: &mut Fetcher<Context, PublicKey, MockKey>,
         sender: &mut WrappedSender<S, wire::Message<MockKey>>,
     ) -> (ID, PublicKey) {
@@ -3079,11 +3077,11 @@ mod tests {
     struct RecordingSender(Arc<RwLock<SendState>>);
 
     impl UnlimitedSender for RecordingSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn send(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
             _message: impl Into<IoBufs> + Send,
             _priority: bool,
         ) -> Unreliable<Feedback> {
@@ -3105,12 +3103,12 @@ mod tests {
     }
 
     impl LimitedSender for RecordingSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Checked<'a> = CheckedSender<'a, Self>;
 
         fn check(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             Ok(CheckedSender {
                 sender: self,

@@ -31,7 +31,7 @@ pub type Bootstrapper<P> = (P, Ingress);
 #[derive(Clone)]
 pub struct Config<U: Upgrader>
 where
-    U::PublicKey: PublicKey,
+    U::Name: PublicKey,
 {
     /// Authenticates peers, establishes their message streams, and signs discovery gossip.
     pub handshake: U,
@@ -46,7 +46,7 @@ where
     pub dialable: Ingress,
 
     /// Peers dialed on startup.
-    pub bootstrappers: Vec<Bootstrapper<U::PublicKey>>,
+    pub bootstrappers: Vec<Bootstrapper<U::Name>>,
 
     /// Whether or not to allow DNS-based ingress addresses.
     ///
@@ -168,13 +168,13 @@ where
 
 impl<U: Upgrader> Config<U>
 where
-    U::PublicKey: PublicKey,
+    U::Name: PublicKey,
 {
     /// Returns an upper bound on the encoded size of a peer discovery message under this
     /// configuration's [`Config::max_peers_per_set`] and [`Config::peer_gossip_max_count`].
     pub(crate) fn max_gossip_size(&self) -> usize {
         let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
-        types::max_gossip_size::<U::PublicKey>(max_peers_per_set, self.peer_gossip_max_count)
+        types::max_gossip_size::<U::Name>(max_peers_per_set, self.peer_gossip_max_count)
     }
 
     /// Generates a configuration with reasonable defaults for usage in production.
@@ -184,7 +184,7 @@ where
         namespace: &[u8],
         listen: SocketAddr,
         dialable: impl Into<Ingress>,
-        bootstrappers: Vec<Bootstrapper<U::PublicKey>>,
+        bootstrappers: Vec<Bootstrapper<U::Name>>,
         max_peers_per_set: NonZeroUsize,
         max_message_size: u32,
         mailbox_size: NonZeroUsize,
@@ -230,7 +230,7 @@ where
         namespace: &[u8],
         listen: SocketAddr,
         dialable: impl Into<Ingress>,
-        bootstrappers: Vec<Bootstrapper<U::PublicKey>>,
+        bootstrappers: Vec<Bootstrapper<U::Name>>,
         max_peers_per_set: NonZeroUsize,
         max_message_size: u32,
         mailbox_size: NonZeroUsize,

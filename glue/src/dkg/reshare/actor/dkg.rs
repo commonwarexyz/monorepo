@@ -33,8 +33,8 @@ where
     B: ReshareBlock<Variant = V, PublicKey = C::PublicKey> + Codec,
     V: BlsVariant,
     C: Signer,
-    M: Manager<PublicKey = C::PublicKey, Directory = B::Directory>,
-    X: Blocker<PublicKey = C::PublicKey>,
+    M: Manager<Name = C::PublicKey, Directory = B::Directory>,
+    X: Blocker<Name = C::PublicKey>,
     P: ParticipantsProvider<PublicKey = C::PublicKey, Directory = B::Directory>,
     SS: SecretStore,
     T: Strategy,
@@ -49,7 +49,7 @@ where
         store: &mut Store<E, SS, V, C::PublicKey, B::Directory>,
         dealing_mux: &mut MuxHandle<SE>,
     ) where
-        SE: Sender<PublicKey = C::PublicKey>,
+        SE: Sender<Name = C::PublicKey>,
     {
         let epoch = Epoch::zero();
         let completion = self.dkg_completion();

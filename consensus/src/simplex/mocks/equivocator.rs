@@ -57,7 +57,7 @@ impl<E: Clock + Rng + Spawner, S: Scheme<H::Digest>, L: elector::Config<S>, H: H
 
     pub fn start(
         mut self,
-        vote_network: (impl Sender<PublicKey = S::PublicKey>, impl Receiver),
+        vote_network: (impl Sender<Name = S::PublicKey>, impl Receiver),
         certificate_network: (impl Sender, impl Receiver),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(vote_network, certificate_network))
@@ -65,7 +65,7 @@ impl<E: Clock + Rng + Spawner, S: Scheme<H::Digest>, L: elector::Config<S>, H: H
 
     async fn run(
         mut self,
-        vote_network: (impl Sender<PublicKey = S::PublicKey>, impl Receiver),
+        vote_network: (impl Sender<Name = S::PublicKey>, impl Receiver),
         certificate_network: (impl Sender, impl Receiver),
     ) {
         let (mut vote_sender, _) = vote_network;

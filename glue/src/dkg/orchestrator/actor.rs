@@ -49,9 +49,9 @@ use tracing::{debug, error, info, warn};
 
 struct Channels<S: Sender> {
     vote: MuxHandle<S>,
-    vote_backup: mpsc::Receiver<(Channel, P2pMessage<S::PublicKey>)>,
+    vote_backup: mpsc::Receiver<(Channel, P2pMessage<S::Name>)>,
     certificate: MuxHandle<S>,
-    certificate_backup: mpsc::Receiver<(Channel, P2pMessage<S::PublicKey>)>,
+    certificate_backup: mpsc::Receiver<(Channel, P2pMessage<S::Name>)>,
     resolver: MuxHandle<S>,
 }
 
@@ -192,9 +192,9 @@ where
 pub struct Actor<E, B, M, P, MV, A, L, T, ACK = Exact>
 where
     E: Spawner + Metrics + CryptoRng + Clock + Storage + Network,
-    B: Blocker<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
     M: Manager<
-            PublicKey = <P::Scheme as Verifier>::PublicKey,
+            Name = <P::Scheme as Verifier>::PublicKey,
             Directory = <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
     P: Provider<Scope = Epoch>,
@@ -232,9 +232,9 @@ where
 impl<E, B, M, P, MV, A, L, T, ACK> Actor<E, B, M, P, MV, A, L, T, ACK>
 where
     E: Spawner + Metrics + CryptoRng + Clock + Storage + Network,
-    B: Blocker<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
     M: Manager<
-            PublicKey = <P::Scheme as Verifier>::PublicKey,
+            Name = <P::Scheme as Verifier>::PublicKey,
             Directory = <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
     P: Provider<Scope = Epoch>,
@@ -298,8 +298,8 @@ where
         resolver: (S, R),
     ) -> Handle<()>
     where
-        S: Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
-        R: Receiver<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+        R: Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
     {
         spawn_cell!(self.context, self.run(votes, certificates, resolver,))
     }
@@ -312,8 +312,8 @@ where
         (certificate_sender, certificate_receiver): (S, R),
         (resolver_sender, resolver_receiver): (S, R),
     ) where
-        S: Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
-        R: Receiver<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+        R: Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
     {
         let mut channels = self.create_channels(
             (vote_sender, vote_receiver),
@@ -525,8 +525,8 @@ where
         (resolver_sender, resolver_receiver): (S, R),
     ) -> Channels<S>
     where
-        S: Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
-        R: Receiver<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+        R: Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
     {
         let (mux, vote, vote_backup) =
             Muxer::builder(self.context.child("vote_mux"), vote_sender, vote_receiver)
@@ -607,7 +607,7 @@ where
         channels: &mut Channels<S>,
     ) -> bool
     where
-        S: Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
     {
         let current = active.epoch;
         let last = epocher
@@ -673,7 +673,7 @@ where
         channels: &mut Channels<S>,
     ) -> Result<ActiveEpoch, EnterEpochError<M::Error>>
     where
-        S: Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
     {
         // Shutdown is polled first so a stop signal wins over an
         // already-marked gate.

@@ -8,8 +8,8 @@ use std::{num::NonZeroUsize, time::Duration};
 /// Configuration for the peer actor.
 pub struct Config<
     P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    D: Provider<Name = P>,
+    B: Blocker<Name = P>,
     Key: Span,
     Con: Consumer<Key = Key, Value = Bytes>,
     Pro: Producer<Key = Key>,

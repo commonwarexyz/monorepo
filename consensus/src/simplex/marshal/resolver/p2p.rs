@@ -16,8 +16,8 @@ use std::{num::NonZeroUsize, time::Duration};
 pub struct Config<P, C, B>
 where
     P: PublicKey,
-    C: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    C: Provider<Name = P>,
+    B: Blocker<Name = P>,
 {
     /// The public key to identify this node.
     pub public_key: P,
@@ -61,11 +61,11 @@ pub fn init<E, C, B, D, S, R, P>(
 ) -> (HandlerReceiver<D>, Mailbox<D, P>)
 where
     E: Rng + Spawner + Clock + Metrics,
-    C: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    C: Provider<Name = P>,
+    B: Blocker<Name = P>,
     D: Digest,
-    S: Sender<PublicKey = P>,
-    R: P2pReceiver<PublicKey = P>,
+    S: Sender<Name = P>,
+    R: P2pReceiver<Name = P>,
     P: PublicKey,
 {
     // Every handler entry is one message the network admitted on the backfill channel, and peer
