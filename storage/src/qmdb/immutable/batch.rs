@@ -484,21 +484,13 @@ where
             })
     }
 
-    /// Yield the retained operation chunks whose end location exceeds `min_end`, newest first.
-    pub(super) fn chunks_above(
-        &self,
-        min_end: u64,
-    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
-        self.chunks()
-            .take_while(move |(base, items)| base + Widen::widen(items.len()) > min_end)
-    }
-
     /// Yield the unapplied operation chunks for a compatible database at `db_size`, newest first.
     pub(super) fn unapplied_chunks(
         &self,
         db_size: Location<F>,
     ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
-        self.chunks_above(*db_size)
+        self.chunks()
+            .take_while(move |(base, items)| base + Widen::widen(items.len()) > *db_size)
     }
 
     /// The operation chunks a read consults before a compatible database at `db_size`, newest
