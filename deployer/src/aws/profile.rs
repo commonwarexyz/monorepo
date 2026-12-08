@@ -60,9 +60,9 @@ pub async fn profile(
     }
     let private_key = private_key_path.to_str().unwrap();
 
-    // Download the way the instances were launched for, whatever the environment says now
-    let access = Access::deployed(&tag_directory, tag)?;
-    info!(?access, "loaded download access from metadata");
+    // Read how instances download from the environment, as `create` did
+    let access = Access::from_env()?;
+    info!(?access, "read download access from environment");
 
     // Query AWS to find the instance IP
     let ec2_client = ec2::create_client(Region::new(instance_region.clone())).await;

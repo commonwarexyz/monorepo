@@ -278,11 +278,10 @@
 //! hands out plain object URLs. Each instance signs its downloads with its role's temporary
 //! credentials from the instance metadata service (IMDSv2). The variable belongs to the machine,
 //! not to the deployment's configuration. An empty value counts as unset, and a value that is not
-//! a profile name (`[A-Za-z0-9+=,.@_-]{1,128}`) fails `aws create`.
+//! a profile name (`[A-Za-z0-9+=,.@_-]{1,128}`) is an error.
 //!
-//! `aws create` records the profile (or none) in the deployment's `metadata.yaml`. `aws update`
-//! and `aws profile` follow that record, whatever the environment says later. A deployment
-//! without the record uses pre-signed URLs.
+//! `aws update` and `aws profile` read the variable too. Run them with the environment
+//! `aws create` ran with: instances launched without a profile cannot sign their own downloads.
 //!
 //! Instance-profile mode requires:
 //!
@@ -343,10 +342,7 @@ use std::net::IpAddr;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "aws")] {
-        use std::{
-            fs::File,
-            path::{Path, PathBuf},
-        };
+        use std::path::PathBuf;
         use thiserror::Error;
 
         /// CPU architecture for EC2 instances
@@ -386,29 +382,6 @@ cfg_if::cfg_if! {
 
             /// Number of binary instances
             pub instance_count: usize,
-
-            /// Instance profile every instance was launched with, which `update` and `profile`
-            /// use instead of the environment.
-            ///
-            /// `None` means instances download through pre-signed URLs, including for metadata
-            /// written by deployers that predate the field.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            pub instance_profile: Option<String>,
-        }
-
-        impl Metadata {
-            /// Reads the metadata `create` wrote to a deployment's directory.
-            fn load(tag_directory: &Path, tag: &str) -> Result<Self, Error> {
-                let path = tag_directory.join(METADATA_FILE_NAME);
-                let file = match File::open(&path) {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(Error::MetadataNotFound(tag.to_string()));
-                    }
-                    Err(err) => return Err(err.into()),
-                };
-                Ok(serde_yaml::from_reader(file)?)
-            }
         }
 
         mod create;

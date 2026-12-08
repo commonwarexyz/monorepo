@@ -242,7 +242,6 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             .as_secs(),
         regions: regions.iter().cloned().collect(),
         instance_count: config.instances.len(),
-        instance_profile: access.instance_profile().map(str::to_string),
     };
     let metadata_file = File::create(tag_directory.join(METADATA_FILE_NAME))?;
     serde_yaml::to_writer(metadata_file, &metadata)?;

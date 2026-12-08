@@ -42,9 +42,9 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
         return Err(Error::PrivateKeyNotFound);
     }
 
-    // Download the way the instances were launched for, whatever the environment says now
-    let access = Access::deployed(&tag_directory, tag)?;
-    info!(?access, "loaded download access from metadata");
+    // Read how instances download from the environment, as `create` did
+    let access = Access::from_env()?;
+    info!(?access, "read download access from environment");
 
     // Create a map from instance name to InstanceConfig for lookup
     let instance_map: HashMap<String, InstanceConfig> = config

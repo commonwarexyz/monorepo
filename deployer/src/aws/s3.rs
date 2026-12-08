@@ -1,7 +1,7 @@
 //! AWS S3 SDK function wrappers for caching deployer artifacts
 
 use crate::aws::{
-    Error, INSTANCE_PROFILE_ENV, InstanceConfig, MONITORING_REGION, Metadata, deployer_directory,
+    Error, INSTANCE_PROFILE_ENV, InstanceConfig, MONITORING_REGION, deployer_directory,
     utils::{MAX_SDK_ATTEMPTS, SDK_INITIAL_BACKOFF, SDK_MAX_BACKOFF},
 };
 use aws_config::BehaviorVersion;
@@ -207,9 +207,8 @@ const MAX_PROFILE_NAME_LENGTH: usize = 128;
 
 /// How instances authenticate their downloads from the deployer's bucket
 ///
-/// `create` reads the instance profile from [INSTANCE_PROFILE_ENV] and records it in the
-/// deployment's [Metadata]. `update` and `profile` read it back from there, so every command of a
-/// deployment uses the download mode its instances were launched for.
+/// Every command reads it from [INSTANCE_PROFILE_ENV], because whether pre-signed URLs work
+/// depends on the machine running the deployer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Access {
     /// The deployer pre-signs each URL with its own credentials for [PRESIGN_DURATION], and
@@ -222,8 +221,7 @@ pub enum Access {
 }
 
 impl Access {
-    /// Returns the access of the instances `create` launches, read from [INSTANCE_PROFILE_ENV]
-    /// (see [Self::parse]).
+    /// Returns how instances download, read from [INSTANCE_PROFILE_ENV] (see [Self::parse]).
     pub(crate) fn from_env() -> Result<Self, Error> {
         Self::parse(std::env::var_os(INSTANCE_PROFILE_ENV).as_deref())
     }
@@ -246,28 +244,6 @@ impl Access {
             })
             .map(|name| Self::InstanceProfile(name.to_string()))
             .ok_or_else(|| Error::InvalidInstanceProfile(value.to_string_lossy().into_owned()))
-    }
-
-    /// Returns the access of a created deployment's instances, from the instance profile they were
-    /// launched with as recorded in `tag_directory/metadata.yaml`.
-    ///
-    /// If `metadata.yaml` is missing (for example, a deployment created before metadata was
-    /// persisted), logs a warning and defaults to [Self::Presigned]. I/O and parse errors on an
-    /// existing file are still returned.
-    pub(crate) fn deployed(tag_directory: &Path, tag: &str) -> Result<Self, Error> {
-        match Metadata::load(tag_directory, tag) {
-            Ok(metadata) => Ok(metadata
-                .instance_profile
-                .map_or(Self::Presigned, Self::InstanceProfile)),
-            Err(Error::MetadataNotFound(_)) => {
-                warn!(
-                    tag,
-                    "deployment metadata not found, defaulting to pre-signed URLs"
-                );
-                Ok(Self::Presigned)
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Returns the name of the instance profile the instances launch with, or `None` when they
@@ -1115,10 +1091,7 @@ mod tests {
         Access, Bucket, ByteStream, Downloads, S3_DOWNLOAD_FUNCTION, S3Client,
         describe_upload_error, object_url,
     };
-    use crate::aws::{
-        BucketForbiddenReason, Error, INSTANCE_PROFILE_ENV, METADATA_FILE_NAME, Metadata,
-        S3Operation,
-    };
+    use crate::aws::{BucketForbiddenReason, Error, INSTANCE_PROFILE_ENV, S3Operation};
     use aws_config::{BehaviorVersion, Region, retry::RetryConfig};
     use aws_sdk_s3::{
         config::{AsyncSleep, Credentials, Sleep},
@@ -1790,80 +1763,5 @@ x-amz-security-token:session-token
                 Err(Error::InvalidInstanceProfile(_))
             ));
         }
-    }
-
-    #[test]
-    fn metadata_round_trips_the_instance_profile() {
-        // Metadata written by deployers that predate the field reads as pre-signed, and writing
-        // it back does not add the field.
-        const OLD: &str = "tag: tag\ncreated_at: 1\nregions:\n- us-east-1\ninstance_count: 1\n";
-        let old: Metadata = serde_yaml::from_str(OLD).unwrap();
-        assert_eq!(old.instance_profile, None);
-        assert_eq!(serde_yaml::to_string(&old).unwrap(), OLD);
-
-        let created = Metadata {
-            instance_profile: Some("created".to_string()),
-            ..old
-        };
-        let yaml = serde_yaml::to_string(&created).unwrap();
-        assert_eq!(yaml, format!("{OLD}instance_profile: created\n"));
-        let parsed: Metadata = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(parsed.instance_profile.as_deref(), Some("created"));
-    }
-
-    #[test]
-    fn deployments_read_the_profile_from_their_metadata_file() {
-        let directory = std::env::temp_dir().join(format!(
-            "commonware-deployer-metadata-test-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(METADATA_FILE_NAME);
-
-        // A deployment created with a role keeps it.
-        std::fs::write(
-            &path,
-            "tag: tag\ncreated_at: 1\nregions: []\ninstance_count: 0\ninstance_profile: created\n",
-        )
-        .unwrap();
-        assert_eq!(
-            Access::deployed(&directory, "tag").unwrap(),
-            Access::InstanceProfile("created".to_string())
-        );
-
-        // A deployment created without a role, or by an older deployer, stays on pre-signed URLs.
-        std::fs::write(
-            &path,
-            "tag: tag\ncreated_at: 1\nregions: []\ninstance_count: 0\n",
-        )
-        .unwrap();
-        assert_eq!(
-            Access::deployed(&directory, "tag").unwrap(),
-            Access::Presigned
-        );
-
-        // Corrupt metadata still fails instead of silently falling back to pre-signed URLs.
-        std::fs::write(&path, "not: [valid: yaml").unwrap();
-        assert!(matches!(
-            Access::deployed(&directory, "tag"),
-            Err(Error::Yaml(_))
-        ));
-
-        // A missing metadata.yaml falls back to pre-signed URLs for backward compatibility.
-        std::fs::remove_file(&path).unwrap();
-        assert!(matches!(
-            Metadata::load(&directory, "tag"),
-            Err(Error::MetadataNotFound(tag)) if tag == "tag"
-        ));
-        assert_eq!(
-            Access::deployed(&directory, "tag").unwrap(),
-            Access::Presigned
-        );
-
-        // A non-file at metadata.yaml returns an error rather than being treated as missing.
-        std::fs::create_dir(&path).unwrap();
-        assert!(Access::deployed(&directory, "tag").is_err());
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::remove_dir(&directory).unwrap();
     }
 }
