@@ -1,5 +1,6 @@
 use super::{Config, Error, Mailbox, Message};
 use crate::authenticated::{
+    Suite,
     channels::Channels,
     connection::{self, Inbox, Outbox},
     data::EncodedData,
@@ -99,12 +100,15 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
         )
     }
 
-    pub async fn run<S: Sender, R: Receiver>(
+    /// Runs the connection with `peer` that reservation `id` holds. Gossip requests carry `id`
+    /// so the tracker answers on this connection.
+    pub async fn run<S: Sender, R: Receiver, T: Suite>(
         self,
         peer: C,
+        id: u64,
         greeting: types::Info<C>,
         (mut conn_sender, mut conn_receiver): (S, R),
-        tracker: tracker::Mailbox<C>,
+        tracker: tracker::Mailbox<C, T>,
         channels: Channels<C>,
     ) -> Result<(), Error<S::Error, R::Error>> {
         // Create per-connection counters and rate limiters
@@ -170,7 +174,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                     on_stopped => {},
                     _ = context.sleep_until(deadline) => {
                         // Get latest bitset from tracker (also used as ping)
-                        tracker.construct(peer.clone());
+                        tracker.construct(peer.clone(), id);
 
                         // Reset ticker
                         deadline = context.current() + self.gossip_bit_vec_frequency;
@@ -254,7 +258,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                             first_bit_vec_received = true;
 
                             // Gather useful peers
-                            tracker.bit_vec(peer.clone(), bit_vec);
+                            tracker.bit_vec(peer.clone(), id, bit_vec);
                         }
                         types::Payload::Peers(peers) => {
                             // Rate limit every Peers message after the first
@@ -301,6 +305,7 @@ mod tests {
         utils::Timeout,
     };
     use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, non_empty_vec};
+    use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -399,10 +404,11 @@ mod tests {
 
             // Queue application data before startup so greeting ordering is exercised too.
             let messages: [&[u8]; 2] = [b"from dialer", b"from listener"];
-            let (tracker_mailbox, _tracker_receiver) = mailbox::new::<tracker::Message<PublicKey>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(10),
-            );
+            let (tracker_mailbox, _tracker_receiver) =
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                    context.child("tracker_mailbox"),
+                    NZUsize!(10),
+                );
             let tracker = tracker::Mailbox::new(tracker_mailbox);
             let mut peer_mailboxes = Vec::new();
             let mut families = Vec::new();
@@ -444,8 +450,9 @@ mod tests {
                 let peer = public_keys[1 - index].clone();
                 let tracker = tracker.clone();
                 tasks.push(
-                    context
-                        .spawn(move |_| actor.run(peer, greeting, connection, tracker, channels)),
+                    context.spawn(move |_| {
+                        actor.run(peer, 0, greeting, connection, tracker, channels)
+                    }),
                 );
             }
 
@@ -554,10 +561,11 @@ mod tests {
             );
 
             // Create tracker mailbox
-            let (tracker_mailbox, _tracker_receiver) = mailbox::new::<tracker::Message<PublicKey>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(1024),
-            );
+            let (tracker_mailbox, _tracker_receiver) =
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                    context.child("tracker_mailbox"),
+                    NZUsize!(1024),
+                );
 
             // Create empty channels
             let channels = create_channels(context.child("channels"));
@@ -576,6 +584,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
+                    0,
                     greeting,
                     (remote_sender, remote_receiver),
                     tracker::Mailbox::new(tracker_mailbox),
@@ -663,10 +672,11 @@ mod tests {
             );
 
             // Create tracker mailbox
-            let (tracker_mailbox, _tracker_receiver) = mailbox::new::<tracker::Message<PublicKey>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(1024),
-            );
+            let (tracker_mailbox, _tracker_receiver) =
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                    context.child("tracker_mailbox"),
+                    NZUsize!(1024),
+                );
 
             // Create empty channels
             let channels = create_channels(context.child("channels"));
@@ -689,6 +699,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
+                    0,
                     greeting,
                     (remote_sender, remote_receiver),
                     tracker::Mailbox::new(tracker_mailbox),
@@ -703,10 +714,14 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_greeting_public_key_mismatch_returns_error() {
+    /// Checks that a greeting that names another key, or whose signature does not verify, ends
+    /// the connection with its error.
+    #[rstest]
+    #[case::public_key_mismatch(true)]
+    #[case::invalid_signature(false)]
+    fn test_invalid_greeting_returns_error(#[case] mismatch: bool) {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.start(move |context| async move {
             let signer = PrivateKey::from_seed(1);
             let remote_signer = PrivateKey::from_seed(2);
             let wrong_signer = PrivateKey::from_seed(3);
@@ -777,15 +792,17 @@ mod tests {
             );
 
             // Create tracker mailbox
-            let (tracker_mailbox, _tracker_receiver) = mailbox::new::<tracker::Message<PublicKey>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(1024),
-            );
+            let (tracker_mailbox, _tracker_receiver) =
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                    context.child("tracker_mailbox"),
+                    NZUsize!(1024),
+                );
 
             // Create empty channels
             let channels = create_channels(context.child("channels"));
 
-            // Send greeting with wrong public key (claims to be wrong_pk instead of local_pk)
+            // Send a greeting that claims to be wrong_pk instead of local_pk, or one whose
+            // timestamp changed after it was signed.
             let mut wrong_greeting = types::Info::sign(
                 signer.public_key(),
                 IP_NAMESPACE,
@@ -793,17 +810,22 @@ mod tests {
                 context.current().epoch().as_millis() as u64,
                 |namespace, message| signer.sign(namespace, message),
             );
-            wrong_greeting.public_key = wrong_pk;
+            if mismatch {
+                wrong_greeting.public_key = wrong_pk;
+            } else {
+                wrong_greeting.timestamp += 1;
+            }
             let greeting_payload = types::Payload::<PublicKey>::Greeting(wrong_greeting);
             local_sender
                 .send(greeting_payload.encode())
                 .await
                 .expect("send failed");
 
-            // Run peer actor and expect GreetingMismatch error
+            // Run peer actor and expect the error of the failed check
             let result = peer_actor
                 .run(
                     local_pk,
+                    0,
                     greeting,
                     (remote_sender, remote_receiver),
                     tracker::Mailbox::new(tracker_mailbox),
@@ -811,10 +833,17 @@ mod tests {
                 )
                 .await;
 
-            assert!(
-                matches!(result, Err(Error::GreetingMismatch)),
-                "Expected GreetingMismatch error, got: {result:?}"
-            );
+            if mismatch {
+                assert!(
+                    matches!(result, Err(Error::GreetingMismatch)),
+                    "Expected GreetingMismatch error, got: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Types(types::Error::InvalidSignature))),
+                    "Expected InvalidSignature error, got: {result:?}"
+                );
+            }
         });
     }
 
@@ -890,10 +919,11 @@ mod tests {
                 |namespace, message| signer.sign(namespace, message),
             );
 
-            let (tracker_mailbox, _tracker_receiver) = mailbox::new::<tracker::Message<PublicKey>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(1024),
-            );
+            let (tracker_mailbox, _tracker_receiver) =
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                    context.child("tracker_mailbox"),
+                    NZUsize!(1024),
+                );
 
             // Only channel 0 is registered. Any other channel value is
             // attacker-controlled and must not produce a metric label.
@@ -934,6 +964,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk_clone.clone(),
+                    0,
                     greeting,
                     (remote_sender, remote_receiver),
                     tracker::Mailbox::new(tracker_mailbox),
@@ -1028,10 +1059,11 @@ mod tests {
                 context.current().epoch_millis(),
                 |namespace, message| signer.sign(namespace, message),
             );
-            let (tracker_mailbox, _tracker_receiver) = mailbox::new::<tracker::Message<PublicKey>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(1024),
-            );
+            let (tracker_mailbox, _tracker_receiver) =
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                    context.child("tracker_mailbox"),
+                    NZUsize!(1024),
+                );
             let mut channels = create_channels(context.child("channels"));
             let (_sender, _receiver) =
                 channels.register(0, Quota::per_second(NZU32!(100)), context.child("channel"));
@@ -1060,6 +1092,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
+                    0,
                     greeting,
                     (remote_sender, remote_receiver),
                     tracker::Mailbox::new(tracker_mailbox),
