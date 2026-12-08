@@ -14,31 +14,127 @@
 //!
 //! # Locking
 //!
-//! [`SharedPool`] protects [`Pool`] with a read-write lock. Read-only queries, top-up candidate
-//! scans, and the parallel digest lookups inside [`SharedPool::select_excluding_with_strategy`]
-//! hold only the shared read lock. The exclusive write lock is never held during parallel work.
-//! Inserts record a monotonic `insert_seq` without moving existing entries and never invalidate
-//! an optimistic probe: the stamped scan skips entries newer than the probed `insert_epoch` and
-//! only removals that compact or free slots force a retry. The longest exclusive hold is
-//! generation stamping plus the sequential round-robin scan, bounded by
-//! `O(|hits| + |accounts| + scanned entries)` on the optimistic path and
-//! `O(|excluded| + |accounts| + scanned entries)` on the sequential fallback after repeated
-//! concurrent removals.
+//! [`SharedPool`] protects [`Pool`] with a read-write lock. Every query and selection method,
+//! including [`SharedPool::select_excluding`], [`SharedPool::select_excluding_with_strategy`],
+//! and `SharedPool::select_excluding_slices_snapshot`, holds only the shared read lock
+//! throughout and mutates nothing in the pool. Only inserts, execution removals, and epoch
+//! pruning take the exclusive write lock.
+//!
+//! ```text
+//! SharedPool::select_excluding_slices_snapshot (one shared read lock, no mutation)
+//!   1. FIFO account walk (serial)     -> per-account mask offsets, active_span <= 2*M + 15
+//!   2. Parallel probe + atomic mask   -> by_digest lookups set per-account bitmasks
+//!   3. Partition FIFO accounts        -> non-pipelined accounts first, pipelined second
+//!   4. Parallel account-first scan    -> per-batch round buckets with exact max pruning
+//!   5. Cutoff round + par materialize -> exact global round-robin order, Arc::clone in chunks
+//! ```
 
 use crate::types::{Account, Submission};
 use ahash::RandomState;
 use commonware_consensus::types::{Epoch, Height};
 use commonware_cryptography::{Digestible as _, sha256::Digest as Sha256Digest};
 use commonware_parallel::Strategy;
-use commonware_utils::sync::RwLock;
+use commonware_utils::{NZUsize, sync::RwLock};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    num::NonZeroUsize,
     ops::RangeInclusive,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Sentinel index for intrusive doubly-linked list ends.
 const NONE: u32 = u32::MAX;
+
+/// Maximum number of selected entries materialized in one parallel chunk.
+const MATERIALIZE_CHUNK: usize = 2048;
+
+/// Account count threshold at or below which a scan batch stores entries in one flat vector plus
+/// per-account spans instead of per-round vectors, avoiding O(depth) allocations on deep queues.
+const FLAT_BATCH_ACCOUNTS: usize = 64;
+
+/// Per-batch output of Step 4 account-major scanning.
+enum BatchScan {
+    /// Flat CSR storage for narrow batches (`<= FLAT_BATCH_ACCOUNTS` accounts).
+    Flat {
+        entries: Vec<(u32, u32)>,
+        /// `(cursor, end)` slice bounds into `entries` for each non-empty account in batch order.
+        acct_spans: Vec<(usize, usize)>,
+        /// Kept entry count per round in this batch.
+        round_lens: Vec<usize>,
+    },
+    /// Per-round buckets for wide batches (`> FLAT_BATCH_ACCOUNTS` accounts).
+    Rounds(Vec<Vec<(u32, u32)>>),
+}
+
+impl BatchScan {
+    const fn rounds_len(&self) -> usize {
+        match self {
+            Self::Flat { round_lens, .. } => round_lens.len(),
+            Self::Rounds(rounds) => rounds.len(),
+        }
+    }
+
+    fn add_round_counts(&self, counts: &mut [usize]) {
+        match self {
+            Self::Flat { round_lens, .. } => {
+                for (r, &len) in round_lens.iter().enumerate() {
+                    counts[r] += len;
+                }
+            }
+            Self::Rounds(rounds) => {
+                for (r, entries) in rounds.iter().enumerate() {
+                    counts[r] += entries.len();
+                }
+            }
+        }
+    }
+
+    /// Emits up to `limit` entries for round `r` in account order into `out`, advancing flat
+    /// cursors in place. Must be called strictly in increasing round order `r = 0, 1, ...` with
+    /// every earlier round emitted in full.
+    fn emit_next_round(&mut self, r: usize, limit: usize, out: &mut Vec<(u32, u32)>) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        match self {
+            Self::Flat {
+                entries,
+                acct_spans,
+                ..
+            } => {
+                let mut emitted = 0usize;
+                let mut write_idx = 0usize;
+                for read_idx in 0..acct_spans.len() {
+                    let (cur, end) = acct_spans[read_idx];
+                    if emitted < limit {
+                        out.push(entries[cur]);
+                        emitted += 1;
+                        if cur + 1 < end {
+                            acct_spans[write_idx] = (cur + 1, end);
+                            write_idx += 1;
+                        }
+                    } else {
+                        acct_spans[write_idx] = (cur, end);
+                        write_idx += 1;
+                    }
+                }
+                acct_spans.truncate(write_idx);
+                emitted
+            }
+            Self::Rounds(rounds) => {
+                let Some(slice) = rounds.get(r) else {
+                    return 0;
+                };
+                let take = slice.len().min(limit);
+                out.extend_from_slice(&slice[..take]);
+                take
+            }
+        }
+    }
+}
 
 /// Outcome of attempting to insert a [`Submission`] into a [`Pool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,15 +147,11 @@ pub enum InsertResult {
     Full,
 }
 
-/// Sentinel packed location returned when a digest is absent from the pool.
-const NO_LOC: u64 = u64::MAX;
-
 /// Compact per-entry metadata scanned during selection without touching submission payloads.
 #[derive(Clone, Copy, Debug)]
 struct EntryMeta {
     epoch: Epoch,
     insert_seq: u64,
-    excluded_gen: u32,
     live: bool,
 }
 
@@ -73,7 +165,6 @@ struct AccountNode {
     data: Vec<Option<(Sha256Digest, Arc<Submission>)>>,
     prev: u32,
     next: u32,
-    excluded_gen: u32,
     served_gen: u64,
 }
 
@@ -82,7 +173,7 @@ struct AccountNode {
 /// Accounts live in an intrusive doubly-linked slab for O(1) rotation, and each account stores
 /// its entries in contiguous `meta` and `data` vectors indexed by wrapping sequence number so
 /// execution removal runs in amortized O(removals) and selection scans compact metadata
-/// sequentially without hash probes in the round-robin loop.
+/// sequentially without mutating pool state.
 #[derive(Debug)]
 pub struct Pool {
     max_per_account: usize,
@@ -93,7 +184,6 @@ pub struct Pool {
     free_accounts: Vec<u32>,
     order_head: u32,
     order_tail: u32,
-    exclude_gen: u32,
     served_gen: u64,
     removal_epoch: u64,
     insert_epoch: u64,
@@ -102,7 +192,9 @@ pub struct Pool {
     pruned_floor: Epoch,
 }
 
-/// Snapshot returned by [`SharedPool::select_excluding_snapshot`].
+/// Snapshot returned by `SharedPool::select_excluding_slices_snapshot`.
+///
+/// `max_acct_slot` is `0` when `submissions` is empty (fast path on `max == 0` or an empty pool).
 pub(crate) struct PoolSelection {
     pub(crate) submissions: Vec<(Sha256Digest, Arc<Submission>)>,
     pub(crate) acct_slots: Vec<u32>,
@@ -124,7 +216,6 @@ impl Pool {
             free_accounts: Vec::new(),
             order_head: NONE,
             order_tail: NONE,
-            exclude_gen: 0,
             served_gen: 0,
             removal_epoch: 0,
             insert_epoch: 0,
@@ -189,7 +280,6 @@ impl Pool {
             acct.meta.push(EntryMeta {
                 epoch,
                 insert_seq,
-                excluded_gen: 0,
                 live: true,
             });
             acct.data.push(Some((digest, sub)));
@@ -288,13 +378,68 @@ impl Pool {
         selected
     }
 
-    /// Selects up to `max` eligible submissions excluding `excluded_digests`, stamping matched
-    /// entries in-place by generation so the round-robin pass performs no hash probes.
+    /// Upper bound on `active_span = acct.meta.len() - acct.head` for any live account.
+    ///
+    /// `insert_with_digest` caps `acct.len` at `M = min(max_per_account, max_total)` without
+    /// adding tombstones. Every removal (`on_executed` or `prune_below`) that leaves an account
+    /// alive (`1 <= L <= M - 1`) calls `advance_head_and_compact`, which compacts whenever
+    /// `active_span > 2 * L + 16`, bounding tombstones to `T <= L + 16 <= M + 15`. Subsequent
+    /// inserts raise `L` to at most `M`, so `active_span <= 2 * M + 15`. Reached for `M >= 2`
+    /// (for `M = 1` the reachable maximum is `1` because removing the sole entry drops the
+    /// account; at fleet `M = 65` alternating one interior removal and one insert reaches
+    /// `active_span = 145`, fitting in 3 `u64` words per account).
+    const fn max_active_span(&self) -> usize {
+        let max_live = if self.max_per_account < self.max_total {
+            self.max_per_account
+        } else {
+            self.max_total
+        };
+        if max_live == 0 {
+            0
+        } else {
+            max_live.saturating_mul(2).saturating_add(15)
+        }
+    }
+
+    /// Walks live accounts in FIFO order and assigns each account a tight slice of 64-bit mask
+    /// words sized to its current `active_span = acct.meta.len() - acct.head`.
+    ///
+    /// Every live entry satisfies `0 <= idx - acct.head < active_span <= words * 64`, so no
+    /// overflow path is needed and memory stays proportional to live spans regardless of how
+    /// large `max_per_account` is configured.
+    fn build_fifo_mask_layout(&self) -> (Vec<(u32, u32, u32)>, Vec<u32>, usize) {
+        let max_span = self.max_active_span();
+        let mut fifo = Vec::with_capacity(self.by_account.len());
+        let mut offsets = vec![0u32; self.accounts.len()];
+        let mut total_words = 0usize;
+        let mut acct_slot = self.order_head;
+        while acct_slot != NONE {
+            let acct = self.accounts[acct_slot as usize]
+                .as_ref()
+                .expect("live account slot");
+            let active_span = acct.meta.len() - acct.head;
+            debug_assert!(
+                active_span <= max_span,
+                "account active_span exceeds 2 * max_live + 15 invariant"
+            );
+            let words = active_span.div_ceil(64);
+            let base = u32::try_from(total_words).expect("exclusion bitmask fits u32 words");
+            let word_count = u32::try_from(words).expect("account mask fits u32 words");
+            offsets[acct_slot as usize] = base;
+            fifo.push((acct_slot, base, word_count));
+            total_words += words;
+            acct_slot = acct.next;
+        }
+        (fifo, offsets, total_words)
+    }
+
+    /// Selects up to `max` eligible submissions excluding `excluded_digests` without mutating
+    /// pool state or building an external hash set.
     ///
     /// Produces the exact same submissions in the exact same order as [`Self::select`] with a
     /// `HashSet` containing `excluded_digests`.
     pub fn select_excluding(
-        &mut self,
+        &self,
         max: usize,
         allowed_epochs: RangeInclusive<Epoch>,
         excluded_digests: impl IntoIterator<Item = Sha256Digest>,
@@ -303,212 +448,110 @@ impl Pool {
             return Vec::new();
         }
 
-        let stamp = self.next_exclude_gen();
-        let mut any_excluded = false;
-        for digest in excluded_digests {
+        let mut iter = excluded_digests.into_iter().peekable();
+        if iter.peek().is_none() {
+            let mut cursors: Vec<(u32, usize)> = Vec::with_capacity(self.by_account.len());
+            let mut acct_slot = self.order_head;
+            while acct_slot != NONE {
+                let acct = self.accounts[acct_slot as usize]
+                    .as_ref()
+                    .expect("live account slot");
+                cursors.push((acct_slot, acct.head));
+                acct_slot = acct.next;
+            }
+            return self.select_unexcluded_serial(max, allowed_epochs, cursors);
+        }
+
+        let (fifo, offsets, total_words) = self.build_fifo_mask_layout();
+        let mut masks = vec![0u64; total_words];
+        for digest in iter {
             if let Some(&(acct_slot, seq)) = self.by_digest.get(&digest) {
                 let acct = self.accounts[acct_slot as usize]
-                    .as_mut()
+                    .as_ref()
                     .expect("live account slot");
                 let idx = seq.wrapping_sub(acct.base_seq) as usize;
-                acct.meta[idx].excluded_gen = stamp;
-                acct.excluded_gen = stamp;
-                any_excluded = true;
+                let rel = idx
+                    .checked_sub(acct.head)
+                    .expect("live entry index at or after head");
+                let base = offsets[acct_slot as usize] as usize;
+                masks[base + (rel >> 6)] |= 1u64 << (rel & 63);
             }
         }
-        self.select_stamped_with_slots(max, allowed_epochs, stamp, any_excluded, None)
-            .0
-    }
 
-    fn select_excluding_with_slots(
-        &mut self,
-        max: usize,
-        allowed_epochs: RangeInclusive<Epoch>,
-        excluded_digests: impl IntoIterator<Item = Sha256Digest>,
-    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
-        if max == 0 || self.by_digest.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        let stamp = self.next_exclude_gen();
-        let mut any_excluded = false;
-        for digest in excluded_digests {
-            if let Some(&(acct_slot, seq)) = self.by_digest.get(&digest) {
-                let acct = self.accounts[acct_slot as usize]
-                    .as_mut()
-                    .expect("live account slot");
-                let idx = seq.wrapping_sub(acct.base_seq) as usize;
-                acct.meta[idx].excluded_gen = stamp;
-                acct.excluded_gen = stamp;
-                any_excluded = true;
-            }
-        }
-        self.select_stamped_with_slots(max, allowed_epochs, stamp, any_excluded, None)
-    }
-
-    /// Probes `by_digest` in parallel for every digest in `excluded_digests`, returning packed
-    /// `(account_slot, seq)` locations.
-    fn probe_excluded(
-        &self,
-        excluded_digests: &[Sha256Digest],
-        strategy: &impl Strategy,
-    ) -> Vec<u64> {
-        let by_digest = &self.by_digest;
-        strategy.map_collect_vec(excluded_digests, |digest| {
-            by_digest
-                .get(digest)
-                .map_or(NO_LOC, |&(acct, seq)| ((acct as u64) << 32) | (seq as u64))
-        })
-    }
-
-    /// Probes `by_digest` in parallel across multiple disjoint exclusion slices without
-    /// concatenating them into a single buffer.
-    fn probe_excluded_slices(
-        &self,
-        excluded_slices: &[&[Sha256Digest]],
-        strategy: &impl Strategy,
-    ) -> Vec<Vec<u64>> {
-        excluded_slices
-            .iter()
-            .filter(|slice| !slice.is_empty())
-            .map(|slice| self.probe_excluded(slice, strategy))
-            .collect()
-    }
-
-    /// Applies pre-probed exclusion locations and runs the sequential round-robin scan,
-    /// skipping entries inserted after `max_insert_seq` when provided.
-    fn stamp_and_select_slices_with_slots(
-        &mut self,
-        max: usize,
-        allowed_epochs: RangeInclusive<Epoch>,
-        hit_slices: &[Vec<u64>],
-        max_insert_seq: Option<u64>,
-    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
-        let stamp = self.next_exclude_gen();
-        let mut any_excluded = false;
-        for hits in hit_slices {
-            for &loc in hits {
-                if loc == NO_LOC {
-                    continue;
-                }
-                let acct_slot = (loc >> 32) as u32;
-                let seq = loc as u32;
-                let acct = self.accounts[acct_slot as usize]
-                    .as_mut()
-                    .expect("live account slot");
-                let idx = seq.wrapping_sub(acct.base_seq) as usize;
-                acct.meta[idx].excluded_gen = stamp;
-                acct.excluded_gen = stamp;
-                any_excluded = true;
-            }
-        }
-        self.select_stamped_with_slots(max, allowed_epochs, stamp, any_excluded, max_insert_seq)
-    }
-
-    fn stamp_and_select_with_slots(
-        &mut self,
-        max: usize,
-        allowed_epochs: RangeInclusive<Epoch>,
-        hits: &[u64],
-        max_insert_seq: Option<u64>,
-    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
-        let stamp = self.next_exclude_gen();
-        let mut any_excluded = false;
-        for &loc in hits {
-            if loc == NO_LOC {
-                continue;
-            }
-            let acct_slot = (loc >> 32) as u32;
-            let seq = loc as u32;
+        let mut cursors: Vec<(u32, usize, u32)> = Vec::with_capacity(fifo.len());
+        let mut pipelined: Vec<(u32, usize, u32)> = Vec::new();
+        for (acct_slot, base, words) in fifo {
             let acct = self.accounts[acct_slot as usize]
-                .as_mut()
+                .as_ref()
                 .expect("live account slot");
-            let idx = seq.wrapping_sub(acct.base_seq) as usize;
-            acct.meta[idx].excluded_gen = stamp;
-            acct.excluded_gen = stamp;
-            any_excluded = true;
-        }
-        self.select_stamped_with_slots(max, allowed_epochs, stamp, any_excluded, max_insert_seq)
-    }
-
-    #[cfg(test)]
-    fn stamp_and_select(
-        &mut self,
-        max: usize,
-        allowed_epochs: RangeInclusive<Epoch>,
-        hits: &[u64],
-        max_insert_seq: Option<u64>,
-    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
-        self.stamp_and_select_with_slots(max, allowed_epochs, hits, max_insert_seq)
-            .0
-    }
-
-    /// Like [`Self::select_excluding`], probing the digest index in parallel with `strategy`
-    /// before scanning account queues without hash probes.
-    pub fn select_excluding_with_strategy(
-        &mut self,
-        max: usize,
-        allowed_epochs: RangeInclusive<Epoch>,
-        excluded_digests: &[Sha256Digest],
-        strategy: &impl Strategy,
-    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
-        if max == 0 || self.by_digest.is_empty() {
-            return Vec::new();
-        }
-        if excluded_digests.is_empty() {
-            return self
-                .select_stamped_with_slots(max, allowed_epochs, 0, false, None)
-                .0;
-        }
-        let hits = self.probe_excluded(excluded_digests, strategy);
-        self.stamp_and_select_with_slots(max, allowed_epochs, &hits, None)
-            .0
-    }
-
-    fn select_stamped_with_slots(
-        &self,
-        max: usize,
-        allowed_epochs: RangeInclusive<Epoch>,
-        stamp: u32,
-        any_excluded: bool,
-        max_insert_seq: Option<u64>,
-    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
-        if max == 0 || self.by_digest.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        let mut cursors: Vec<(u32, usize)> = Vec::with_capacity(self.by_account.len());
-        if !any_excluded {
-            let mut acct_slot = self.order_head;
-            while acct_slot != NONE {
-                let acct = self.accounts[acct_slot as usize]
-                    .as_ref()
-                    .expect("live account slot");
-                if !max_insert_seq.is_some_and(|cap| acct.meta[acct.head].insert_seq > cap) {
-                    cursors.push((acct_slot, acct.head));
-                }
-                acct_slot = acct.next;
+            let b = base as usize;
+            let w = words as usize;
+            if masks[b..b + w].iter().any(|&word| word != 0) {
+                pipelined.push((acct_slot, acct.head, base));
+            } else {
+                cursors.push((acct_slot, acct.head, base));
             }
-        } else {
-            let mut pipelined = Vec::new();
-            let mut acct_slot = self.order_head;
-            while acct_slot != NONE {
-                let acct = self.accounts[acct_slot as usize]
-                    .as_ref()
-                    .expect("live account slot");
-                if !max_insert_seq.is_some_and(|cap| acct.meta[acct.head].insert_seq > cap) {
-                    if acct.excluded_gen == stamp {
-                        pipelined.push((acct_slot, acct.head));
-                    } else {
-                        cursors.push((acct_slot, acct.head));
-                    }
-                }
-                acct_slot = acct.next;
-            }
-            cursors.extend(pipelined);
         }
+        let non_pipelined_len = cursors.len();
+        cursors.extend(pipelined);
 
         let cap = max.min(self.by_digest.len());
         let mut selected = Vec::with_capacity(cap);
-        let mut acct_slots = Vec::with_capacity(cap);
+        let mut active: Vec<(u32, usize, u32, bool)> = cursors
+            .into_iter()
+            .enumerate()
+            .map(|(pos, (slot, head, base))| (slot, head, base, pos >= non_pipelined_len))
+            .collect();
+        while !active.is_empty() {
+            let mut write_idx = 0usize;
+            for read_idx in 0..active.len() {
+                let (acct_slot, mut idx, base, is_pipelined) = active[read_idx];
+                let acct = self.accounts[acct_slot as usize]
+                    .as_ref()
+                    .expect("live account slot");
+                let head = acct.head;
+                let meta = &acct.meta;
+                let len = meta.len();
+                let mut picked = false;
+                while idx < len {
+                    let m = meta[idx];
+                    let cur = idx;
+                    idx += 1;
+                    if !m.live || !allowed_epochs.contains(&m.epoch) {
+                        continue;
+                    }
+                    if is_pipelined {
+                        let rel = cur - head;
+                        if (masks[base as usize + (rel >> 6)] & (1u64 << (rel & 63))) != 0 {
+                            continue;
+                        }
+                    }
+                    let (digest, sub) = acct.data[cur].as_ref().expect("live entry data");
+                    selected.push((*digest, Arc::clone(sub)));
+                    picked = true;
+                    break;
+                }
+                if selected.len() == max {
+                    return selected;
+                }
+                if picked && idx < len {
+                    active[write_idx] = (acct_slot, idx, base, is_pipelined);
+                    write_idx += 1;
+                }
+            }
+            active.truncate(write_idx);
+        }
+        selected
+    }
+
+    fn select_unexcluded_serial(
+        &self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        mut cursors: Vec<(u32, usize)>,
+    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
+        let cap = max.min(self.by_digest.len());
+        let mut selected = Vec::with_capacity(cap);
         while !cursors.is_empty() {
             let mut write_idx = 0usize;
             for read_idx in 0..cursors.len() {
@@ -521,27 +564,18 @@ impl Pool {
                 let mut picked = false;
                 while idx < len {
                     let m = meta[idx];
-                    if max_insert_seq.is_some_and(|cap| m.insert_seq > cap) {
-                        // Per-account entries are strictly ordered by insert_seq.
-                        idx = len;
-                        break;
-                    }
                     let cur = idx;
                     idx += 1;
-                    if !m.live || (any_excluded && m.excluded_gen == stamp) {
-                        continue;
-                    }
-                    if !allowed_epochs.contains(&m.epoch) {
+                    if !m.live || !allowed_epochs.contains(&m.epoch) {
                         continue;
                     }
                     let (digest, sub) = acct.data[cur].as_ref().expect("live entry data");
                     selected.push((*digest, Arc::clone(sub)));
-                    acct_slots.push(acct_slot);
                     picked = true;
                     break;
                 }
                 if selected.len() == max {
-                    return (selected, acct_slots);
+                    return selected;
                 }
                 if picked && idx < len {
                     cursors[write_idx] = (acct_slot, idx);
@@ -550,7 +584,317 @@ impl Pool {
             }
             cursors.truncate(write_idx);
         }
-        (selected, acct_slots)
+        selected
+    }
+
+    /// Like [`Self::select_excluding`], probing exclusions, scanning account queues, and
+    /// materializing selected entries in parallel with `strategy` without mutating pool state.
+    pub fn select_excluding_with_strategy(
+        &self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        excluded_digests: &[Sha256Digest],
+        strategy: &impl Strategy,
+    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
+        self.select_excluding_slices_with_slots(max, allowed_epochs, &[excluded_digests], strategy)
+            .0
+    }
+
+    /// Read-only parallel selection across multiple exclusion slices returning both selected
+    /// submissions and their owning account slots in exact global round-robin order.
+    fn select_excluding_slices_with_slots(
+        &self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        excluded_slices: &[&[Sha256Digest]],
+        strategy: &impl Strategy,
+    ) -> (Vec<(Sha256Digest, Arc<Submission>)>, Vec<u32>) {
+        if max == 0 || self.by_digest.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let accounts = &self.accounts;
+        let any_excluded_input = excluded_slices.iter().any(|s| !s.is_empty());
+
+        // Step 1-3: build FIFO account order and, when exclusions are present, mark a per-account
+        // bitmask in parallel before partitioning non-pipelined accounts ahead of pipelined ones.
+        let (ordered, non_pipelined_len, masks): (Vec<(u32, u32)>, usize, Vec<AtomicU64>) =
+            if !any_excluded_input {
+                let mut ordered = Vec::with_capacity(self.by_account.len());
+                let mut acct_slot = self.order_head;
+                while acct_slot != NONE {
+                    let acct = accounts[acct_slot as usize]
+                        .as_ref()
+                        .expect("live account slot");
+                    ordered.push((acct_slot, 0));
+                    acct_slot = acct.next;
+                }
+                let len = ordered.len();
+                (ordered, len, Vec::new())
+            } else {
+                let (fifo, offsets, total_words) = self.build_fifo_mask_layout();
+                let mut masks: Vec<AtomicU64> =
+                    (0..total_words).map(|_| AtomicU64::new(0)).collect();
+                let by_digest = &self.by_digest;
+                for &slice in excluded_slices {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    strategy.run_batches(slice.len(), NZUsize!(256), 1, |batches| {
+                        batches.map_collect_vec(
+                            |ranges| ranges,
+                            |range| {
+                                for digest in &slice[range] {
+                                    if let Some(&(acct_slot, seq)) = by_digest.get(digest) {
+                                        let acct = accounts[acct_slot as usize]
+                                            .as_ref()
+                                            .expect("live account slot");
+                                        let idx = seq.wrapping_sub(acct.base_seq) as usize;
+                                        let rel = idx
+                                            .checked_sub(acct.head)
+                                            .expect("live entry index at or after head");
+                                        let base = offsets[acct_slot as usize] as usize;
+                                        masks[base + (rel >> 6)]
+                                            .fetch_or(1u64 << (rel & 63), Ordering::Relaxed);
+                                    }
+                                }
+                            },
+                        );
+                    });
+                }
+
+                let mut ordered = Vec::with_capacity(fifo.len());
+                let mut pipelined = Vec::new();
+                for (acct_slot, base, words) in fifo {
+                    let b = base as usize;
+                    let w = words as usize;
+                    let has_excl = masks[b..b + w].iter_mut().any(|word| *word.get_mut() != 0);
+                    if has_excl {
+                        pipelined.push((acct_slot, base));
+                    } else {
+                        ordered.push((acct_slot, base));
+                    }
+                }
+                let non_pipelined_len = ordered.len();
+                ordered.extend(pipelined);
+                (ordered, non_pipelined_len, masks)
+            };
+
+        // Shared eligibility filter (liveness, epoch window, and exclusion bitmask) used by the
+        // single-account fast path, Flat CSR batch scan, and wide Rounds batch scan.
+        let is_eligible = |m: EntryMeta, idx: usize, head: usize, base: u32, is_pipelined: bool| {
+            if !m.live || !allowed_epochs.contains(&m.epoch) {
+                return false;
+            }
+            if is_pipelined {
+                let rel = idx - head;
+                let word = masks[base as usize + (rel >> 6)].load(Ordering::Relaxed);
+                if (word & (1u64 << (rel & 63))) != 0 {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // Step 4-5a: collect kept (acct_slot, idx) pairs in exact global round-robin order into
+        // one flat vector so Step 5b always chunks into at most ceil(total / MATERIALIZE_CHUNK)
+        // pieces regardless of pool depth.
+        let chosen: Vec<(u32, u32)> = if ordered.len() == 1 {
+            // Single-account fast path: no cross-account interleaving and zero per-round Vecs.
+            let (acct_slot, base) = ordered[0];
+            let is_pipelined = non_pipelined_len == 0;
+            let acct = accounts[acct_slot as usize]
+                .as_ref()
+                .expect("live account slot");
+            let head = acct.head;
+            let mut out = Vec::with_capacity(max.min(acct.len));
+            for (idx, &m) in acct.meta.iter().enumerate().skip(head) {
+                if !is_eligible(m, idx, head, base, is_pipelined) {
+                    continue;
+                }
+                out.push((acct_slot, idx as u32));
+                if out.len() == max {
+                    break;
+                }
+            }
+            out
+        } else {
+            // Bound reported scan work by max plus expected excluded skips on visited accounts
+            // so small-max calls do not share an adaptive policy bucket with full-block scans.
+            let excl_len: usize = excluded_slices.iter().map(|s| s.len()).sum();
+            let visited_accts = ordered.len().min(max);
+            let est_excl_skipped = excl_len.saturating_mul(visited_accts) / ordered.len().max(1);
+            let est_scan = self
+                .by_digest
+                .len()
+                .min(max.saturating_add(est_excl_skipped));
+            let per_acct_work = est_scan / ordered.len().max(1);
+            let min_batch_accts = NonZeroUsize::new((64 / per_acct_work.max(1)).max(1))
+                .expect("positive batch floor");
+
+            let mut batch_scans: Vec<BatchScan> =
+                strategy.run_batches(ordered.len(), min_batch_accts, per_acct_work, |batches| {
+                    batches.map_collect_vec(
+                        |ranges| ranges,
+                        |range| {
+                            if range.len() <= FLAT_BATCH_ACCOUNTS {
+                                let mut entries: Vec<(u32, u32)> = Vec::new();
+                                let mut acct_spans: Vec<(usize, usize)> =
+                                    Vec::with_capacity(range.len());
+                                let mut round_lens: Vec<usize> = Vec::new();
+                                for pos in range {
+                                    if round_lens.first().is_some_and(|&r0| r0 >= max) {
+                                        break;
+                                    }
+                                    let (acct_slot, base) = ordered[pos];
+                                    let is_pipelined = pos >= non_pipelined_len;
+                                    let acct = accounts[acct_slot as usize]
+                                        .as_ref()
+                                        .expect("live account slot");
+                                    let head = acct.head;
+                                    let start = entries.len();
+                                    let mut r = 0usize;
+                                    let mut cum = 0usize;
+                                    for (idx, &m) in acct.meta.iter().enumerate().skip(head) {
+                                        if !is_eligible(m, idx, head, base, is_pipelined) {
+                                            continue;
+                                        }
+                                        let r_len = round_lens.get(r).copied().unwrap_or(0);
+                                        if cum.saturating_add(r_len) >= max {
+                                            break;
+                                        }
+                                        if r == round_lens.len() {
+                                            round_lens.push(0);
+                                        }
+                                        round_lens[r] += 1;
+                                        entries.push((acct_slot, idx as u32));
+                                        cum += r_len + 1;
+                                        r += 1;
+                                    }
+                                    if entries.len() > start {
+                                        acct_spans.push((start, entries.len()));
+                                    }
+                                }
+                                BatchScan::Flat {
+                                    entries,
+                                    acct_spans,
+                                    round_lens,
+                                }
+                            } else {
+                                let mut rounds: Vec<Vec<(u32, u32)>> = Vec::new();
+                                for pos in range {
+                                    if rounds.first().is_some_and(|r0| r0.len() >= max) {
+                                        break;
+                                    }
+                                    let (acct_slot, base) = ordered[pos];
+                                    let is_pipelined = pos >= non_pipelined_len;
+                                    let acct = accounts[acct_slot as usize]
+                                        .as_ref()
+                                        .expect("live account slot");
+                                    let head = acct.head;
+                                    let mut r = 0usize;
+                                    let mut cum = 0usize;
+                                    for (idx, &m) in acct.meta.iter().enumerate().skip(head) {
+                                        if !is_eligible(m, idx, head, base, is_pipelined) {
+                                            continue;
+                                        }
+                                        let r_len = rounds.get(r).map_or(0, Vec::len);
+                                        if cum.saturating_add(r_len) >= max {
+                                            break;
+                                        }
+                                        if r == rounds.len() {
+                                            rounds.push(Vec::new());
+                                        }
+                                        rounds[r].push((acct_slot, idx as u32));
+                                        cum += r_len + 1;
+                                        r += 1;
+                                    }
+                                }
+                                BatchScan::Rounds(rounds)
+                            }
+                        },
+                    )
+                });
+
+            let max_rounds = batch_scans
+                .iter()
+                .map(BatchScan::rounds_len)
+                .max()
+                .unwrap_or(0);
+            let mut round_counts = vec![0usize; max_rounds];
+            for bs in &batch_scans {
+                bs.add_round_counts(&mut round_counts);
+            }
+            let mut total = 0usize;
+            let mut full_rounds = 0usize;
+            let mut partial_rem = 0usize;
+            for &cnt in &round_counts {
+                let room = max - total;
+                if cnt >= room {
+                    partial_rem = room;
+                    total = max;
+                    break;
+                }
+                total += cnt;
+                full_rounds += 1;
+            }
+            if total == 0 {
+                return (Vec::new(), Vec::new());
+            }
+
+            let mut flat = Vec::with_capacity(total);
+            for r in 0..full_rounds {
+                for bs in &mut batch_scans {
+                    bs.emit_next_round(r, usize::MAX, &mut flat);
+                }
+            }
+            if partial_rem > 0 {
+                let mut rem = partial_rem;
+                for bs in &mut batch_scans {
+                    if rem == 0 {
+                        break;
+                    }
+                    rem -= bs.emit_next_round(full_rounds, rem, &mut flat);
+                }
+                debug_assert_eq!(rem, 0);
+            }
+            debug_assert_eq!(flat.len(), total);
+            flat
+        };
+
+        let total = chosen.len();
+        if total == 0 {
+            return (Vec::new(), Vec::new());
+        }
+
+        // Step 5b: materialize chunks of at most MATERIALIZE_CHUNK entries in parallel.
+        let chunks: Vec<&[(u32, u32)]> = chosen.chunks(MATERIALIZE_CHUNK).collect();
+        let materialize_chunk = |chunk: &[(u32, u32)]| {
+            let mut subs = Vec::with_capacity(chunk.len());
+            let mut slots = Vec::with_capacity(chunk.len());
+            for &(acct_slot, idx) in chunk {
+                let acct = accounts[acct_slot as usize]
+                    .as_ref()
+                    .expect("live account slot");
+                let (digest, sub) = acct.data[idx as usize].as_ref().expect("live entry data");
+                subs.push((*digest, Arc::clone(sub)));
+                slots.push(acct_slot);
+            }
+            (subs, slots)
+        };
+        if chunks.len() == 1 {
+            return materialize_chunk(chunks[0]);
+        }
+        let avg_chunk = (total / chunks.len()).max(1);
+        let parts = strategy
+            .map_collect_vec_with_multiplier(&chunks, avg_chunk, |&chunk| materialize_chunk(chunk));
+        let mut submissions = Vec::with_capacity(total);
+        let mut acct_slots = Vec::with_capacity(total);
+        for (subs, slots) in parts {
+            submissions.extend(subs);
+            acct_slots.extend(slots);
+        }
+        (submissions, acct_slots)
     }
 
     /// Collects the deduplicated digests of live top-up candidates in `allowed_epochs` from
@@ -619,7 +963,7 @@ impl Pool {
     /// rejected by `is_excluded`.
     ///
     /// Runs in `O(log |pool| + |new inserts| + |released_digests|)` under a read lock without
-    /// scanning unrelated accounts or stamping generations.
+    /// scanning unrelated accounts.
     pub(crate) fn select_topup(
         &self,
         max: usize,
@@ -951,7 +1295,6 @@ impl Pool {
             data: Vec::new(),
             prev: NONE,
             next: NONE,
-            excluded_gen: 0,
             served_gen: 0,
         });
         self.push_account_tail(slot);
@@ -1069,21 +1412,6 @@ impl Pool {
         self.free_accounts.push(acct_slot);
     }
 
-    fn next_exclude_gen(&mut self) -> u32 {
-        if self.exclude_gen == u32::MAX {
-            for acct in self.accounts.iter_mut().flatten() {
-                for m in &mut acct.meta {
-                    m.excluded_gen = 0;
-                }
-                acct.excluded_gen = 0;
-            }
-            self.exclude_gen = 1;
-        } else {
-            self.exclude_gen += 1;
-        }
-        self.exclude_gen
-    }
-
     fn next_served_gen(&mut self) -> u64 {
         if self.served_gen == u64::MAX {
             for acct in self.accounts.iter_mut().flatten() {
@@ -1143,8 +1471,8 @@ impl SharedPool {
         self.0.read().select(max, allowed_epochs, exclude)
     }
 
-    /// Selects up to `max` eligible submissions excluding `excluded_digests` without building
-    /// an external hash set.
+    /// Selects up to `max` eligible submissions excluding `excluded_digests` under the shared
+    /// read lock without mutating pool state.
     pub fn select_excluding(
         &self,
         max: usize,
@@ -1152,13 +1480,13 @@ impl SharedPool {
         excluded_digests: impl IntoIterator<Item = Sha256Digest>,
     ) -> Vec<(Sha256Digest, Arc<Submission>)> {
         self.0
-            .write()
+            .read()
             .select_excluding(max, allowed_epochs, excluded_digests)
     }
 
-    /// Selects up to `max` eligible submissions excluding `excluded_digests`, running parallel
-    /// digest probes under a shared read lock and holding the exclusive write lock only for
-    /// generation stamping and the sequential round-robin scan.
+    /// Selects up to `max` eligible submissions excluding `excluded_digests` under the shared
+    /// read lock, using `strategy` to parallelize exclusion probes, account scans, and entry
+    /// materialization.
     pub fn select_excluding_with_strategy(
         &self,
         max: usize,
@@ -1166,24 +1494,15 @@ impl SharedPool {
         excluded_digests: &[Sha256Digest],
         strategy: &impl Strategy,
     ) -> Vec<(Sha256Digest, Arc<Submission>)> {
-        self.select_excluding_snapshot(max, allowed_epochs, excluded_digests, strategy)
+        self.select_excluding_slices_snapshot(max, allowed_epochs, &[excluded_digests], strategy)
             .submissions
     }
 
-    /// Like [`Self::select_excluding_with_strategy`], also returning the pool's `removal_epoch`
-    /// and `insert_epoch` captured atomically with the selection.
-    pub(crate) fn select_excluding_snapshot(
-        &self,
-        max: usize,
-        allowed_epochs: RangeInclusive<Epoch>,
-        excluded_digests: &[Sha256Digest],
-        strategy: &impl Strategy,
-    ) -> PoolSelection {
-        self.select_excluding_slices_snapshot(max, allowed_epochs, &[excluded_digests], strategy)
-    }
-
-    /// Like [`Self::select_excluding_snapshot`], probing multiple exclusion slices directly
-    /// without concatenating them into an intermediate vector.
+    /// Selects up to `max` eligible submissions across multiple exclusion slices under one shared
+    /// read lock without mutating the pool, capturing `removal_epoch` and `insert_epoch`
+    /// atomically with the selection.
+    ///
+    /// Returns `max_acct_slot = 0` on the empty-selection fast path (`max == 0` or empty pool).
     pub(crate) fn select_excluding_slices_snapshot(
         &self,
         max: usize,
@@ -1191,85 +1510,26 @@ impl SharedPool {
         excluded_slices: &[&[Sha256Digest]],
         strategy: &impl Strategy,
     ) -> PoolSelection {
-        if max == 0 {
-            let pool = self.0.read();
+        let pool = self.0.read();
+        let removal_epoch = pool.removal_epoch();
+        let insert_epoch = pool.insert_epoch();
+        if max == 0 || pool.by_digest.is_empty() {
             return PoolSelection {
                 submissions: Vec::new(),
                 acct_slots: Vec::new(),
                 max_acct_slot: 0,
-                removal_epoch: pool.removal_epoch(),
-                insert_epoch: pool.insert_epoch(),
+                removal_epoch,
+                insert_epoch,
             };
         }
-        let any_excluded_input = excluded_slices.iter().any(|s| !s.is_empty());
-        if !any_excluded_input {
-            let pool = self.0.read();
-            let (submissions, acct_slots) = if pool.by_digest.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                pool.select_stamped_with_slots(max, allowed_epochs, 0, false, None)
-            };
-            return PoolSelection {
-                submissions,
-                acct_slots,
-                max_acct_slot: pool.accounts.len(),
-                removal_epoch: pool.removal_epoch(),
-                insert_epoch: pool.insert_epoch(),
-            };
-        }
-
-        // Probe under the shared read lock so concurrent reads proceed and no parallel work runs
-        // under the exclusive write lock. Inserts append with higher insert_seq without moving
-        // existing entries and are skipped during the stamped scan, so only removals that
-        // compact or free slots bump removal_epoch and force a retry.
-        for _ in 0..2 {
-            let (removal_before, snap_insert_epoch, hit_slices) = {
-                let pool = self.0.read();
-                if pool.by_digest.is_empty() {
-                    return PoolSelection {
-                        submissions: Vec::new(),
-                        acct_slots: Vec::new(),
-                        max_acct_slot: 0,
-                        removal_epoch: pool.removal_epoch(),
-                        insert_epoch: pool.insert_epoch(),
-                    };
-                }
-                (
-                    pool.removal_epoch,
-                    pool.insert_epoch,
-                    pool.probe_excluded_slices(excluded_slices, strategy),
-                )
-            };
-            let mut pool = self.0.write();
-            if pool.removal_epoch == removal_before {
-                let (submissions, acct_slots) = pool.stamp_and_select_slices_with_slots(
-                    max,
-                    allowed_epochs,
-                    &hit_slices,
-                    Some(snap_insert_epoch),
-                );
-                return PoolSelection {
-                    submissions,
-                    acct_slots,
-                    max_acct_slot: pool.accounts.len(),
-                    removal_epoch: pool.removal_epoch(),
-                    insert_epoch: snap_insert_epoch,
-                };
-            }
-        }
-
-        let mut pool = self.0.write();
-        let (submissions, acct_slots) = pool.select_excluding_with_slots(
-            max,
-            allowed_epochs,
-            excluded_slices.iter().flat_map(|s| s.iter().copied()),
-        );
+        let (submissions, acct_slots) =
+            pool.select_excluding_slices_with_slots(max, allowed_epochs, excluded_slices, strategy);
         PoolSelection {
             submissions,
             acct_slots,
             max_acct_slot: pool.accounts.len(),
-            removal_epoch: pool.removal_epoch(),
-            insert_epoch: pool.insert_epoch(),
+            removal_epoch,
+            insert_epoch,
         }
     }
 
@@ -1374,6 +1634,95 @@ mod tests {
     };
     use commonware_utils::test_rng;
     use rand::RngExt as _;
+
+    /// Serial round-robin reference using a HashSet of excluded digests, returning both
+    /// selected digests and owning account slots.
+    fn select_serial_reference_with_slots(
+        pool: &Pool,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        exclude: &HashSet<Sha256Digest>,
+    ) -> (Vec<Sha256Digest>, Vec<u32>) {
+        if max == 0 || pool.by_digest.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let check_exclude = !exclude.is_empty();
+        let mut cursors: Vec<(u32, usize)> = Vec::with_capacity(pool.by_account.len());
+        let mut pipelined = Vec::new();
+        let mut acct_slot = pool.order_head;
+        while acct_slot != NONE {
+            let acct = pool.accounts[acct_slot as usize]
+                .as_ref()
+                .expect("live account slot");
+            let has_excl = check_exclude
+                && acct.data[acct.head..]
+                    .iter()
+                    .any(|slot| slot.as_ref().is_some_and(|(d, _)| exclude.contains(d)));
+            if has_excl {
+                pipelined.push((acct_slot, acct.head));
+            } else {
+                cursors.push((acct_slot, acct.head));
+            }
+            acct_slot = acct.next;
+        }
+        cursors.extend(pipelined);
+
+        let mut digests = Vec::new();
+        let mut slots = Vec::new();
+        while !cursors.is_empty() {
+            let mut write_idx = 0usize;
+            for read_idx in 0..cursors.len() {
+                let (acct_slot, mut idx) = cursors[read_idx];
+                let acct = pool.accounts[acct_slot as usize]
+                    .as_ref()
+                    .expect("live account slot");
+                let len = acct.meta.len();
+                let mut picked = false;
+                while idx < len {
+                    let meta = acct.meta[idx];
+                    let cur = idx;
+                    idx += 1;
+                    if !meta.live || !allowed_epochs.contains(&meta.epoch) {
+                        continue;
+                    }
+                    let (digest, _) = acct.data[cur].as_ref().expect("live entry data");
+                    if check_exclude && exclude.contains(digest) {
+                        continue;
+                    }
+                    digests.push(*digest);
+                    slots.push(acct_slot);
+                    picked = true;
+                    break;
+                }
+                if digests.len() == max {
+                    return (digests, slots);
+                }
+                if picked && idx < len {
+                    cursors[write_idx] = (acct_slot, idx);
+                    write_idx += 1;
+                }
+            }
+            cursors.truncate(write_idx);
+        }
+        (digests, slots)
+    }
+
+    fn make_sub_account(account: Account, epoch: u64, nonce: u64) -> Submission {
+        let mut tags = Tags::new(16);
+        for _ in 0..6 {
+            tags.push(&Tag::zero());
+        }
+        Submission {
+            transaction: Transaction {
+                account,
+                epoch: Epoch::new(epoch),
+                nonce,
+                to: Account::from_bytes([99u8; 32]),
+                amount: 10,
+            },
+            tags,
+        }
+    }
 
     fn make_sub(account_byte: u8, epoch: u64, nonce: u64) -> Submission {
         let mut tags = Tags::new(16);
@@ -1606,6 +1955,9 @@ mod tests {
                 let excl_set: HashSet<Sha256Digest> = excl_vec.iter().copied().collect();
 
                 let expected = oracle.select(max, range.clone(), &excl_set);
+                let (ref_digests, ref_slots) =
+                    select_serial_reference_with_slots(&pool, max, range.clone(), &excl_set);
+                assert_eq!(ref_digests, expected, "serial ref mismatch at step {step}");
                 let got_set: Vec<Sha256Digest> = pool
                     .select(max, range.clone(), &excl_set)
                     .into_iter()
@@ -1618,6 +1970,16 @@ mod tests {
                     .collect();
                 let got_par: Vec<Sha256Digest> = pool
                     .select_excluding_with_strategy(max, range.clone(), &excl_vec, &strategy)
+                    .into_iter()
+                    .map(|(d, _)| d)
+                    .collect();
+                let got_seq: Vec<Sha256Digest> = pool
+                    .select_excluding_with_strategy(
+                        max,
+                        range.clone(),
+                        &excl_vec,
+                        &commonware_parallel::Sequential,
+                    )
                     .into_iter()
                     .map(|(d, _)| d)
                     .collect();
@@ -1672,6 +2034,10 @@ mod tests {
                 }
                 let got_slices: Vec<Sha256Digest> =
                     snap.submissions.into_iter().map(|(d, _)| d).collect();
+                assert_eq!(
+                    snap.acct_slots, ref_slots,
+                    "acct_slots diverged from serial reference at step {step}"
+                );
                 assert_eq!(got_set, expected, "select mismatch at step {step}");
                 assert_eq!(
                     got_excl, expected,
@@ -1680,6 +2046,10 @@ mod tests {
                 assert_eq!(
                     got_par, expected,
                     "select_excluding_with_strategy mismatch at step {step}"
+                );
+                assert_eq!(
+                    got_seq, expected,
+                    "sequential select_excluding_with_strategy mismatch at step {step}"
                 );
                 assert_eq!(
                     got_shared, expected,
@@ -1881,10 +2251,13 @@ mod tests {
     }
 
     #[test]
-    fn optimistic_selection_under_interleaved_inserts_matches_probe_epoch_oracle() {
+    fn snapshot_selection_with_interleaved_inserts_removals_and_topup_matches_oracle() {
         let mut rng = test_rng();
-        let strategy = commonware_parallel::Sequential;
-        let mut pool = Pool::new(8, 256);
+        let strategy = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(2)),
+        )
+        .unwrap();
+        let shared = SharedPool::new(8, 256);
         let mut oracle = ReferencePool::new(8, 256);
         let mut next_nonce = [0u64; 24];
         let mut all_digests: Vec<Sha256Digest> = Vec::new();
@@ -1897,12 +2270,10 @@ mod tests {
                 next_nonce[acct as usize] += 1;
                 let sub = make_sub(acct + 1, epoch, nonce);
                 let digest = sub.transaction.digest();
-                assert_eq!(pool.insert(sub.clone()), oracle.insert(sub));
+                assert_eq!(shared.insert(sub.clone()), oracle.insert(sub));
                 all_digests.push(digest);
             }
 
-            // Build an exclusion list that also includes a digest about to be inserted
-            // between the probe and the stamped scan.
             let late_acct = rng.random_range(0..24u8);
             let late_epoch = rng.random_range(0..=3u64);
             let late_nonce = next_nonce[late_acct as usize];
@@ -1925,20 +2296,29 @@ mod tests {
             }
             let excl_set: HashSet<Sha256Digest> = excl_vec.iter().copied().collect();
 
-            // Phase 1: probe and record oracle answer at the probe epoch.
-            let expected_at_probe = oracle.select(max, range.clone(), &excl_set);
-            let removal_before = pool.removal_epoch();
-            let snap_insert_epoch = pool.insert_epoch();
-            let hits = pool.probe_excluded(&excl_vec, &strategy);
+            // Take an atomic read-only snapshot and verify against the oracle.
+            let expected_at_snap = oracle.select(max, range.clone(), &excl_set);
+            let snap = shared.select_excluding_slices_snapshot(
+                max,
+                range.clone(),
+                &[&excl_vec],
+                &strategy,
+            );
+            let got_at_snap: Vec<Sha256Digest> =
+                snap.submissions.into_iter().map(|(d, _)| d).collect();
+            assert_eq!(
+                got_at_snap, expected_at_snap,
+                "snapshot selection diverged from oracle at step {step}"
+            );
 
-            // Interleave inserts (including the pre-excluded digest and new accounts)
-            // between probe and stamped scan. Inserts must never bump removal_epoch.
-            let mut post_probe_inserted: Vec<Sha256Digest> = Vec::new();
-            let r_late = pool.insert(late_excluded_sub.clone());
+            // Insert new submissions (including the pre-excluded digest) after the snapshot.
+            // Inserts must never bump removal_epoch and must be visible to select_topup.
+            let mut post_snap_inserted: Vec<Sha256Digest> = Vec::new();
+            let r_late = shared.insert(late_excluded_sub.clone());
             assert_eq!(r_late, oracle.insert(late_excluded_sub));
             if r_late == InsertResult::Inserted {
                 all_digests.push(late_excluded_digest);
-                post_probe_inserted.push(late_excluded_digest);
+                post_snap_inserted.push(late_excluded_digest);
             }
             for _ in 0..rng.random_range(1..=6) {
                 let acct = rng.random_range(0..24u8);
@@ -1947,33 +2327,21 @@ mod tests {
                 next_nonce[acct as usize] += 1;
                 let sub = make_sub(acct + 1, epoch, nonce);
                 let digest = sub.transaction.digest();
-                let r = pool.insert(sub.clone());
+                let r = shared.insert(sub.clone());
                 assert_eq!(r, oracle.insert(sub));
                 if r == InsertResult::Inserted {
                     all_digests.push(digest);
-                    post_probe_inserted.push(digest);
+                    post_snap_inserted.push(digest);
                 }
             }
             assert_eq!(
-                pool.removal_epoch(),
-                removal_before,
-                "inserts must not invalidate optimistic selection at step {step}"
+                shared.removal_epoch(),
+                snap.removal_epoch,
+                "inserts must not bump removal_epoch at step {step}"
             );
 
-            // Phase 2: stamped scan pinned to snap_insert_epoch must equal the probe oracle.
-            let got_at_probe: Vec<Sha256Digest> = pool
-                .stamp_and_select(max, range.clone(), &hits, Some(snap_insert_epoch))
-                .into_iter()
-                .map(|(d, _)| d)
-                .collect();
-            assert_eq!(
-                got_at_probe, expected_at_probe,
-                "interleaved-insert selection diverged from probe epoch at step {step}"
-            );
-
-            // Top-up from snap_insert_epoch plus a released digest (and a duplicate + absent
-            // digest) must match the exact post-probe plus released candidate set even when
-            // the prefix selection hit max.
+            // Top-up from snap.insert_epoch plus a released digest (and duplicate + absent
+            // digests) must match the exact post-snapshot plus released candidate set.
             let mut released = vec![Sha256Digest::from([0xee; 32])];
             if !excl_vec.is_empty() {
                 let rel = excl_vec[excl_vec.len() - 1];
@@ -1981,7 +2349,7 @@ mod tests {
                 released.push(rel);
             }
             let mut topup_excl = excl_set;
-            for &d in &got_at_probe {
+            for &d in &got_at_snap {
                 topup_excl.insert(d);
             }
             if let Some(&rel) = released.get(1) {
@@ -1991,24 +2359,24 @@ mod tests {
                 .select(usize::MAX, range.clone(), &topup_excl)
                 .into_iter()
                 .collect();
-            let expected_candidates: HashSet<Sha256Digest> = post_probe_inserted
+            let expected_candidates: HashSet<Sha256Digest> = post_snap_inserted
                 .iter()
                 .chain(released.iter())
                 .copied()
                 .filter(|d| oracle_eligible.contains(d))
                 .collect();
-            if got_at_probe.len() < max {
+            if got_at_snap.len() < max {
                 assert_eq!(
                     expected_candidates, oracle_eligible,
                     "below-cap prefix must leave no older non-released candidate at step {step}"
                 );
             }
 
-            let topup_all: Vec<Sha256Digest> = pool
+            let topup_all: Vec<Sha256Digest> = shared
                 .select_topup(
                     usize::MAX,
                     range.clone(),
-                    snap_insert_epoch,
+                    snap.insert_epoch,
                     &released,
                     |d| topup_excl.contains(d),
                 )
@@ -2026,8 +2394,8 @@ mod tests {
                 "unbounded select_topup diverged from candidate oracle at step {step}"
             );
 
-            let topup_capped: Vec<Sha256Digest> = pool
-                .select_topup(max, range, snap_insert_epoch, &released, |d| {
+            let topup_capped: Vec<Sha256Digest> = shared
+                .select_topup(max, range, snap.insert_epoch, &released, |d| {
                     topup_excl.contains(d)
                 })
                 .into_iter()
@@ -2042,14 +2410,21 @@ mod tests {
             assert_eq!(topup_capped.len(), expected_candidates.len().min(max));
             assert!(topup_capped_set.is_subset(&expected_candidates));
 
-            // Periodically execute entries so insert_log compaction and removal_epoch run.
+            // Periodically execute or prune entries between selections and verify removal_epoch.
             if !all_digests.is_empty() && step % 3 == 0 {
                 let k = rng.random_range(1..=all_digests.len().min(12));
                 let exec: Vec<Sha256Digest> = (0..k)
                     .map(|_| all_digests[rng.random_range(0..all_digests.len())])
                     .collect();
-                pool.on_executed(Height::new(step as u64 + 1), exec.iter().copied());
+                let before_len = shared.len();
+                shared.on_executed(Height::new(step as u64 + 1), exec.iter().copied());
                 oracle.on_executed(&exec);
+                if shared.len() < before_len {
+                    assert!(
+                        shared.removal_epoch() > snap.removal_epoch,
+                        "removal must advance removal_epoch at step {step}"
+                    );
+                }
             }
         }
     }
@@ -2187,5 +2562,715 @@ mod tests {
         assert_eq!(pool.prune_below(Epoch::new(2)), 1);
         assert_eq!(pool.0.read().pruned_floor, Epoch::new(2));
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn select_excluding_edge_cases_duplicates_multi_slice_and_cutoff_boundary() {
+        let par = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+        )
+        .unwrap();
+        let seq = commonware_parallel::Sequential;
+        let range = Epoch::zero()..=Epoch::zero();
+
+        // Empty pool with empty and non-empty exclusions.
+        let empty = SharedPool::new(8, 64);
+        let absent = Sha256Digest::from([0xaa; 32]);
+        for max in [0, 1, 10] {
+            let snap =
+                empty.select_excluding_slices_snapshot(max, range.clone(), &[&[absent]], &par);
+            assert!(snap.submissions.is_empty());
+            assert!(snap.acct_slots.is_empty());
+        }
+
+        // Populate 5 accounts with 3 entries each (15 total).
+        let shared = SharedPool::new(8, 64);
+        let mut oracle = ReferencePool::new(8, 64);
+        let mut all = Vec::new();
+        for acct in 1..=5u8 {
+            for nonce in 0..3u64 {
+                let sub = make_sub(acct, 0, nonce);
+                all.push(sub.transaction.digest());
+                assert_eq!(shared.insert(sub.clone()), InsertResult::Inserted);
+                assert_eq!(oracle.insert(sub), InsertResult::Inserted);
+            }
+        }
+
+        // Exclusions that hit nothing, hit everything, contain duplicates, and span two slices.
+        let miss = vec![
+            Sha256Digest::from([0xbb; 32]),
+            Sha256Digest::from([0xcc; 32]),
+        ];
+        let dup_and_overlap_a = vec![all[0], all[0], all[3], all[14], absent];
+        let dup_and_overlap_b = vec![all[3], all[6], all[14], all[14]];
+        let cases: Vec<(&str, Vec<&[Sha256Digest]>)> = vec![
+            ("empty", vec![]),
+            ("miss", vec![&miss]),
+            ("all", vec![&all]),
+            (
+                "overlap_dups",
+                vec![&dup_and_overlap_a, &[], &dup_and_overlap_b],
+            ),
+        ];
+
+        // Sweep max across 0, < eligible, exact round boundaries (5, 10), mid-round (7), == eligible, > eligible.
+        for (name, slices) in cases {
+            let excl_set: HashSet<Sha256Digest> =
+                slices.iter().flat_map(|s| s.iter().copied()).collect();
+            for max in [0, 1, 4, 5, 6, 7, 10, 11, 15, 20] {
+                let expected = oracle.select(max, range.clone(), &excl_set);
+                let (ref_d, ref_slots) = select_serial_reference_with_slots(
+                    &shared.0.read(),
+                    max,
+                    range.clone(),
+                    &excl_set,
+                );
+                assert_eq!(ref_d, expected);
+
+                let snap_par =
+                    shared.select_excluding_slices_snapshot(max, range.clone(), &slices, &par);
+                let snap_seq =
+                    shared.select_excluding_slices_snapshot(max, range.clone(), &slices, &seq);
+                let got_par: Vec<_> = snap_par.submissions.iter().map(|(d, _)| *d).collect();
+                let got_seq: Vec<_> = snap_seq.submissions.iter().map(|(d, _)| *d).collect();
+                assert_eq!(got_par, expected, "par mismatch for case={name} max={max}");
+                assert_eq!(got_seq, expected, "seq mismatch for case={name} max={max}");
+                assert_eq!(
+                    snap_par.acct_slots, ref_slots,
+                    "par slots mismatch for case={name} max={max}"
+                );
+                assert_eq!(
+                    snap_seq.acct_slots, ref_slots,
+                    "seq slots mismatch for case={name} max={max}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_excluding_handles_max_tombstone_span_and_highest_mask_bit() {
+        // Fleet config M = 65: reach active_span = 2 * 65 + 15 = 145 (3 u64 words) while keeping
+        // live entries at every 64-bit word boundary (rel 0, 63, 64, 127, 128, 144) and verify
+        // exclusions at those exact relative offsets.
+        let m = 65usize;
+        let par = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+        )
+        .unwrap();
+        let seq = commonware_parallel::Sequential;
+        let shared = SharedPool::new(m, 512);
+        let mut oracle = ReferencePool::new(m, 512);
+        let range = Epoch::zero()..=Epoch::zero();
+
+        // Keep rel 0, 63, 64, 127, 128, 144 live across all 80 interior removals.
+        let pinned_rels: [usize; 6] = [0, 63, 64, 127, 128, 144];
+        let mut acct1_live: Vec<(usize, Sha256Digest)> = Vec::new();
+        let mut next_nonce = 0u64;
+        for _ in 0..m {
+            let rel = next_nonce as usize;
+            let sub = make_sub(1, 0, next_nonce);
+            next_nonce += 1;
+            acct1_live.push((rel, sub.transaction.digest()));
+            assert_eq!(shared.insert(sub.clone()), InsertResult::Inserted);
+            assert_eq!(oracle.insert(sub), InsertResult::Inserted);
+        }
+        for n in 0..2u64 {
+            let sub = make_sub(2, 0, n);
+            assert_eq!(shared.insert(sub.clone()), InsertResult::Inserted);
+            assert_eq!(oracle.insert(sub), InsertResult::Inserted);
+        }
+
+        // Alternate removing 1 non-pinned interior entry (L = 64, active_span <= 144 so no
+        // interior compaction) and inserting 1 new entry until active_span reaches 145.
+        for h in 1..=80u64 {
+            let pos = acct1_live
+                .iter()
+                .position(|(rel, _)| !pinned_rels.contains(rel))
+                .expect("non-pinned interior entry exists");
+            let (_, victim) = acct1_live.remove(pos);
+            shared.on_executed(Height::new(h), [victim]);
+            oracle.on_executed(&[victim]);
+
+            let rel = next_nonce as usize;
+            let sub = make_sub(1, 0, next_nonce);
+            next_nonce += 1;
+            acct1_live.push((rel, sub.transaction.digest()));
+            assert_eq!(shared.insert(sub.clone()), InsertResult::Inserted);
+            assert_eq!(oracle.insert(sub), InsertResult::Inserted);
+        }
+
+        let boundary_excl: Vec<Sha256Digest> = {
+            let pool = shared.0.read();
+            let slot = pool.by_account[&Account::from_bytes([1u8; 32])];
+            let acct = pool.accounts[slot as usize].as_ref().unwrap();
+            let span = acct.meta.len() - acct.head;
+            assert_eq!(span, 2 * m + 15, "expected active_span = 145 at M = 65");
+            assert_eq!(pool.max_active_span(), 145);
+            assert_eq!(span.div_ceil(64), 3);
+
+            // Verify each pinned offset is live at its exact runtime rel = idx - head.
+            pinned_rels
+                .iter()
+                .map(|&target_rel| {
+                    let digest = acct1_live
+                        .iter()
+                        .find_map(|&(r, d)| (r == target_rel).then_some(d))
+                        .expect("pinned rel must be live");
+                    let &(d_slot, seq_num) = pool.by_digest.get(&digest).expect("live in index");
+                    assert_eq!(d_slot, slot);
+                    let idx = seq_num.wrapping_sub(acct.base_seq) as usize;
+                    assert_eq!(idx - acct.head, target_rel);
+                    digest
+                })
+                .collect()
+        };
+
+        let excl_set: HashSet<Sha256Digest> = boundary_excl.iter().copied().collect();
+        let expected = oracle.select(128, range.clone(), &excl_set);
+        let (ref_d, ref_slots) =
+            select_serial_reference_with_slots(&shared.0.read(), 128, range.clone(), &excl_set);
+        assert_eq!(ref_d, expected);
+
+        let snap_par =
+            shared.select_excluding_slices_snapshot(128, range.clone(), &[&boundary_excl], &par);
+        let snap_seq =
+            shared.select_excluding_slices_snapshot(128, range.clone(), &[&boundary_excl], &seq);
+        let got_par: Vec<_> = snap_par.submissions.iter().map(|(d, _)| *d).collect();
+        let got_seq: Vec<_> = snap_seq.submissions.iter().map(|(d, _)| *d).collect();
+        let got_iter: Vec<_> = shared
+            .select_excluding(128, range, boundary_excl.iter().copied())
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        assert_eq!(got_par, expected);
+        assert_eq!(got_seq, expected);
+        assert_eq!(got_iter, expected);
+        assert_eq!(snap_par.acct_slots, ref_slots);
+        assert_eq!(snap_seq.acct_slots, ref_slots);
+        for d in &boundary_excl {
+            assert!(!got_par.contains(d));
+            assert!(!got_iter.contains(d));
+        }
+    }
+
+    #[test]
+    fn select_excluding_single_and_multi_thread_match_across_batches_and_tombstones() {
+        // 300 accounts x ~12 live entries with interior tombstones and >= 512 excluded digests
+        // in slice_a so Step 2 splits across batches. Each max uses a fresh Rayon(4) strategy so
+        // the adaptive policy deterministically runs Step 4 in 4 parallel Rounds batches (killing
+        // batch-major merge mutants) and Step 5b in parallel chunks for max > MATERIALIZE_CHUNK.
+        let seq = commonware_parallel::Sequential;
+        let r1 = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(1)),
+        )
+        .unwrap();
+        let shared = SharedPool::new(24, 8192);
+        let range = Epoch::zero()..=Epoch::new(1);
+
+        let mut slice_a = Vec::new();
+        let mut slice_b = Vec::new();
+        let mut tombstones = Vec::new();
+        for acct_idx in 0..300u32 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&acct_idx.to_le_bytes());
+            let account = Account::from_bytes(key);
+            for nonce in 0..14u64 {
+                let epoch = if nonce == 13 { 2 } else { nonce % 2 };
+                let sub = make_sub_account(account, epoch, nonce);
+                let d = sub.transaction.digest();
+                assert_eq!(shared.insert(sub), InsertResult::Inserted);
+                if acct_idx % 2 == 0 && (nonce == 2 || nonce == 5) {
+                    tombstones.push(d);
+                } else if nonce == 0 || (acct_idx % 2 == 1 && nonce == 1) || nonce == 3 {
+                    slice_a.push(d);
+                } else if acct_idx % 5 == 0 && nonce == 4 {
+                    slice_b.push(d);
+                }
+            }
+        }
+        assert!(
+            slice_a.len() >= 512,
+            "slice_a must have >= 512 digests so Step 2 splits across batches"
+        );
+        shared.on_executed(Height::new(1), tombstones);
+
+        let excl_set: HashSet<Sha256Digest> = slice_a.iter().chain(&slice_b).copied().collect();
+        for max in [0, 1, 63, 64, 65, 299, 300, 301, 1000, 2048, 2049, 10_000] {
+            let r4 = commonware_parallel::Rayon::new(
+                commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+            )
+            .unwrap();
+            let (ref_d, ref_slots) =
+                select_serial_reference_with_slots(&shared.0.read(), max, range.clone(), &excl_set);
+            let s_seq = shared.select_excluding_slices_snapshot(
+                max,
+                range.clone(),
+                &[&slice_a, &slice_b],
+                &seq,
+            );
+            let s_r1 = shared.select_excluding_slices_snapshot(
+                max,
+                range.clone(),
+                &[&slice_a, &slice_b],
+                &r1,
+            );
+            let s_r4 = shared.select_excluding_slices_snapshot(
+                max,
+                range.clone(),
+                &[&slice_a, &slice_b],
+                &r4,
+            );
+            let d_seq: Vec<_> = s_seq.submissions.iter().map(|(d, _)| *d).collect();
+            let d_r1: Vec<_> = s_r1.submissions.iter().map(|(d, _)| *d).collect();
+            let d_r4: Vec<_> = s_r4.submissions.iter().map(|(d, _)| *d).collect();
+            assert_eq!(d_seq, ref_d, "seq digest mismatch at max={max}");
+            assert_eq!(d_r1, ref_d, "rayon(1) digest mismatch at max={max}");
+            assert_eq!(d_r4, ref_d, "rayon(4) digest mismatch at max={max}");
+            assert_eq!(
+                s_seq.acct_slots, ref_slots,
+                "seq slots mismatch at max={max}"
+            );
+            assert_eq!(
+                s_r1.acct_slots, ref_slots,
+                "rayon(1) slots mismatch at max={max}"
+            );
+            assert_eq!(
+                s_r4.acct_slots, ref_slots,
+                "rayon(4) slots mismatch at max={max}"
+            );
+        }
+
+        // Wide single-round case: 2,500 eligible accounts (> MATERIALIZE_CHUNK = 2,048) with
+        // max = 3,000 so round 0 alone exceeds 2,048 and Step 5b splits into 2 chunks in parallel.
+        let wide = SharedPool::new(4, 8192);
+        let mut wide_excl = Vec::new();
+        for acct_idx in 0..2500u32 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&acct_idx.to_le_bytes());
+            let account = Account::from_bytes(key);
+            for nonce in 0..2u64 {
+                let sub = make_sub_account(account, 0, nonce);
+                let d = sub.transaction.digest();
+                assert_eq!(wide.insert(sub), InsertResult::Inserted);
+                if acct_idx < 600 && nonce == 0 {
+                    wide_excl.push(d);
+                }
+            }
+        }
+        let wide_set: HashSet<Sha256Digest> = wide_excl.iter().copied().collect();
+        let (wide_ref_d, wide_ref_slots) =
+            select_serial_reference_with_slots(&wide.0.read(), 3000, range.clone(), &wide_set);
+        assert_eq!(wide_ref_d.len(), 3000);
+        let wide_r4 = commonware_parallel::Rayon::new(
+            commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+        )
+        .unwrap();
+        let wide_snap = wide.select_excluding_slices_snapshot(3000, range, &[&wide_excl], &wide_r4);
+        let wide_got: Vec<_> = wide_snap.submissions.iter().map(|(d, _)| *d).collect();
+        assert_eq!(wide_got, wide_ref_d);
+        assert_eq!(wide_snap.acct_slots, wide_ref_slots);
+    }
+
+    #[test]
+    fn select_excluding_deep_single_and_few_accounts_match_reference() {
+        // Legal extreme shapes: (1) a single very deep account (10,000 entries under
+        // Pool::new(usize::MAX, 20_000)) and (2) 6 deep accounts (1,500 to 2,500 entries deep,
+        // 12,000 total), exercising the single-account fast path, Flat CSR batch scan, Step 4
+        // multi-batch splits with scaled min_batch_accts, and flat Step 5b chunking.
+        let range = Epoch::zero()..=Epoch::zero();
+        let seq = commonware_parallel::Sequential;
+
+        // Case 1: single deep account with tombstones and >= 512 exclusions.
+        let single = SharedPool::new(usize::MAX, 20_000);
+        let mut s_excl = Vec::new();
+        let mut s_tomb = Vec::new();
+        let acct0 = Account::from_bytes([1u8; 32]);
+        for nonce in 0..10_000u64 {
+            let sub = make_sub_account(acct0, 0, nonce);
+            let d = sub.transaction.digest();
+            assert_eq!(single.insert(sub), InsertResult::Inserted);
+            if nonce > 0 && nonce % 17 == 0 {
+                s_tomb.push(d);
+            } else if nonce % 13 == 0 {
+                s_excl.push(d);
+            }
+        }
+        single.on_executed(Height::new(1), s_tomb);
+        assert!(s_excl.len() >= 512);
+        let s_set: HashSet<Sha256Digest> = s_excl.iter().copied().collect();
+        for max in [64, 2048, 2049, 5000, 10_000] {
+            let r4 = commonware_parallel::Rayon::new(
+                commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+            )
+            .unwrap();
+            let (ref_d, ref_slots) =
+                select_serial_reference_with_slots(&single.0.read(), max, range.clone(), &s_set);
+            let snap_par =
+                single.select_excluding_slices_snapshot(max, range.clone(), &[&s_excl], &r4);
+            let snap_seq =
+                single.select_excluding_slices_snapshot(max, range.clone(), &[&s_excl], &seq);
+            let got_par: Vec<_> = snap_par.submissions.iter().map(|(d, _)| *d).collect();
+            let got_seq: Vec<_> = snap_seq.submissions.iter().map(|(d, _)| *d).collect();
+            assert_eq!(got_par, ref_d, "single deep par mismatch at max={max}");
+            assert_eq!(got_seq, ref_d, "single deep seq mismatch at max={max}");
+            assert_eq!(snap_par.acct_slots, ref_slots);
+            assert_eq!(snap_seq.acct_slots, ref_slots);
+        }
+
+        // Case 2: 6 deep accounts (1,500 to 2,500 entries deep, 12,000 total); Step 4 splits
+        // across 4 Rayon batches for max >= 6 (at max = 1 the batch floor is 4, so Step 4 runs
+        // as one batch).
+        let few = SharedPool::new(usize::MAX, 20_000);
+        let mut f_excl = Vec::new();
+        let mut f_tomb = Vec::new();
+        for acct_idx in 0..6u8 {
+            let acct = Account::from_bytes([acct_idx + 10; 32]);
+            let depth = 1500 + (acct_idx as u64) * 200; // asymmetric depths to test cursor retirement
+            for nonce in 0..depth {
+                let sub = make_sub_account(acct, 0, nonce);
+                let d = sub.transaction.digest();
+                assert_eq!(few.insert(sub), InsertResult::Inserted);
+                if nonce > 0 && nonce % 23 == 0 {
+                    f_tomb.push(d);
+                } else if acct_idx % 2 == 0 && nonce % 11 == 0 {
+                    f_excl.push(d);
+                }
+            }
+        }
+        few.on_executed(Height::new(1), f_tomb);
+        let f_set: HashSet<Sha256Digest> = f_excl.iter().copied().collect();
+        for max in [1, 6, 7, 500, 2049, 5000, 15_000] {
+            let r4 = commonware_parallel::Rayon::new(
+                commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+            )
+            .unwrap();
+            let (ref_d, ref_slots) =
+                select_serial_reference_with_slots(&few.0.read(), max, range.clone(), &f_set);
+            let snap_par =
+                few.select_excluding_slices_snapshot(max, range.clone(), &[&f_excl], &r4);
+            let snap_seq =
+                few.select_excluding_slices_snapshot(max, range.clone(), &[&f_excl], &seq);
+            let got_par: Vec<_> = snap_par.submissions.iter().map(|(d, _)| *d).collect();
+            let got_seq: Vec<_> = snap_seq.submissions.iter().map(|(d, _)| *d).collect();
+            assert_eq!(got_par, ref_d, "few deep par mismatch at max={max}");
+            assert_eq!(got_seq, ref_d, "few deep seq mismatch at max={max}");
+            assert_eq!(snap_par.acct_slots, ref_slots);
+            assert_eq!(snap_seq.acct_slots, ref_slots);
+        }
+    }
+
+    #[test]
+    fn select_excluding_reports_work_multipliers_to_strategy() {
+        use commonware_utils::sync::Mutex;
+
+        #[derive(Clone, Debug, Default)]
+        struct RecordingStrategy {
+            batch_calls: Arc<Mutex<Vec<(usize, usize)>>>,
+            mult_calls: Arc<Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl Strategy for RecordingStrategy {
+            fn spawn<F, T>(
+                &self,
+                len: usize,
+                f: F,
+            ) -> impl core::future::Future<Output = T> + Send + 'static + use<F, T>
+            where
+                F: FnOnce(Self) -> T + Send + 'static,
+                T: Send + 'static,
+            {
+                let this = self.clone();
+                commonware_parallel::Sequential.spawn(len, move |_| f(this))
+            }
+
+            fn run<R, SEQ, PAR>(&self, len: usize, serial: SEQ, parallel: PAR) -> R
+            where
+                R: Send,
+                SEQ: FnOnce() -> R + Send,
+                PAR: FnOnce() -> R + Send,
+            {
+                commonware_parallel::Sequential.run(len, serial, parallel)
+            }
+
+            fn try_run<R, E, SEQ, PAR>(
+                &self,
+                len: usize,
+                serial: SEQ,
+                parallel: PAR,
+            ) -> Result<R, E>
+            where
+                R: Send,
+                E: Send,
+                SEQ: FnOnce() -> Result<R, E> + Send,
+                PAR: FnOnce() -> Result<R, E> + Send,
+            {
+                commonware_parallel::Sequential.try_run(len, serial, parallel)
+            }
+
+            fn run_batches<R, F>(
+                &self,
+                len: usize,
+                minimum_batch_len: core::num::NonZeroUsize,
+                multiplier: usize,
+                run: F,
+            ) -> R
+            where
+                R: Send,
+                F: for<'scope> FnOnce(commonware_parallel::Batches<'scope, Self>) -> R + Send,
+            {
+                self.batch_calls.lock().push((len, multiplier));
+                match self.try_run_batches(len, minimum_batch_len, multiplier, |batches| {
+                    Ok::<_, core::convert::Infallible>(run(batches))
+                }) {
+                    Ok(res) => res,
+                    Err(e) => match e {},
+                }
+            }
+
+            fn fold_init<I, INIT, T, R, ID, F, RD>(
+                &self,
+                iter: I,
+                init: INIT,
+                identity: ID,
+                fold_op: F,
+                reduce_op: RD,
+            ) -> R
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                INIT: Fn() -> T + Send + Sync,
+                T: Send,
+                R: Send,
+                ID: Fn() -> R + Send + Sync,
+                F: Fn(R, &mut T, I::Item) -> R + Send + Sync,
+                RD: Fn(R, R) -> R + Send + Sync,
+            {
+                commonware_parallel::Sequential.fold_init(iter, init, identity, fold_op, reduce_op)
+            }
+
+            fn try_fold<I, R, E, ID, F, RD>(
+                &self,
+                iter: I,
+                identity: ID,
+                fold_op: F,
+                reduce_op: RD,
+            ) -> Result<R, E>
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                R: Send,
+                E: Send,
+                ID: Fn() -> R + Send + Sync,
+                F: Fn(R, I::Item) -> Result<R, E> + Send + Sync,
+                RD: Fn(R, R) -> R + Send + Sync,
+            {
+                commonware_parallel::Sequential.try_fold(iter, identity, fold_op, reduce_op)
+            }
+
+            fn map_init_collect_vec_with_multiplier<I, INIT, T, F, R>(
+                &self,
+                iter: I,
+                multiplier: usize,
+                init: INIT,
+                map_op: F,
+            ) -> Vec<R>
+            where
+                I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+                INIT: Fn() -> T + Send + Sync,
+                T: Send,
+                F: Fn(&mut T, I::Item) -> R + Send + Sync,
+                R: Send,
+            {
+                let items: Vec<I::Item> = iter.into_iter().collect();
+                self.mult_calls.lock().push((items.len(), multiplier));
+                commonware_parallel::Sequential.map_init_collect_vec(items, init, map_op)
+            }
+
+            fn join<A, B, RA, RB>(&self, a: A, b: B) -> (RA, RB)
+            where
+                A: FnOnce() -> RA + Send,
+                B: FnOnce() -> RB + Send,
+                RA: Send,
+                RB: Send,
+            {
+                commonware_parallel::Sequential.join(a, b)
+            }
+
+            fn sort_by<T, C>(&self, items: &mut [T], compare: C)
+            where
+                T: Send,
+                C: Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,
+            {
+                commonware_parallel::Sequential.sort_by(items, compare)
+            }
+
+            fn sort_unstable_by<T, C>(&self, items: &mut [T], compare: C)
+            where
+                T: Send,
+                C: Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,
+            {
+                commonware_parallel::Sequential.sort_unstable_by(items, compare)
+            }
+        }
+
+        // 100 accounts x 30 entries = 3000 entries; selecting 2500 flattens into 2500 pairs and
+        // chunks at MATERIALIZE_CHUNK = 2048 into ceil(2500 / 2048) = 2 chunks.
+        let shared = SharedPool::new(40, 4096);
+        let mut excl = Vec::new();
+        for acct_idx in 0..100u32 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&acct_idx.to_le_bytes());
+            let account = Account::from_bytes(key);
+            for nonce in 0..30u64 {
+                let sub = make_sub_account(account, 0, nonce);
+                if nonce < 2 {
+                    excl.push(sub.transaction.digest());
+                }
+                assert_eq!(shared.insert(sub), InsertResult::Inserted);
+            }
+        }
+
+        let strat = RecordingStrategy::default();
+        let snap = shared.select_excluding_slices_snapshot(
+            2500,
+            Epoch::zero()..=Epoch::zero(),
+            &[&excl],
+            &strat,
+        );
+        assert_eq!(snap.submissions.len(), 2500);
+
+        // Step 2 reports excl.len() (200, mult=1). Step 4 bounds work by max + est_excl_skipped =
+        // 2500 + 200 = 2700 -> per_acct_work = 2700 / 100 = 27.
+        let batches = strat.batch_calls.lock().clone();
+        assert_eq!(batches, vec![(200, 1), (100, 27)]);
+
+        // Step 5b chunks 2500 flattened pairs into 2 chunks (2048 + 452), multiplier = 2500 / 2.
+        let mults = strat.mult_calls.lock().clone();
+        assert_eq!(mults, vec![(2, 1250)]);
+
+        // A small max (64) on the same populated pool must report much smaller Step 4 work
+        // (est_scan = 64 + 128 = 192 -> per_acct_work = 1 vs 27) so it cannot share a policy
+        // bucket with full-block selections, and Step 5b stays on the single-chunk fast path.
+        strat.batch_calls.lock().clear();
+        strat.mult_calls.lock().clear();
+        let small = shared.select_excluding_slices_snapshot(
+            64,
+            Epoch::zero()..=Epoch::zero(),
+            &[&excl],
+            &strat,
+        );
+        assert_eq!(small.submissions.len(), 64);
+        assert_eq!(*strat.batch_calls.lock(), vec![(200, 1), (100, 1)]);
+        assert!(strat.mult_calls.lock().is_empty());
+    }
+
+    #[test]
+    fn select_excluding_rounds_word_boundary_and_mixed_flat_rounds_batches() {
+        let range = Epoch::zero()..=Epoch::zero();
+        let seq = commonware_parallel::Sequential;
+
+        // Case 1: wide Rounds batches (300 accounts / 4 Rayon threads = 75 > FLAT_BATCH_ACCOUNTS)
+        // where accounts span > 64 entries and exclude rel == 64 (word 1, bit 0).
+        let wide = SharedPool::new(80, 30_000);
+        let mut wide_excl = Vec::new();
+        let mut rel64_digests = Vec::new();
+        for acct_idx in 0..300u32 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&acct_idx.to_le_bytes());
+            let account = Account::from_bytes(key);
+            let depth = if acct_idx % 30 == 0 { 70u64 } else { 4u64 };
+            for nonce in 0..depth {
+                let sub = make_sub_account(account, 0, nonce);
+                let d = sub.transaction.digest();
+                assert_eq!(wide.insert(sub), InsertResult::Inserted);
+                if depth == 70 && nonce == 64 {
+                    wide_excl.push(d);
+                    rel64_digests.push(d);
+                } else if depth == 70 && nonce == 63 {
+                    wide_excl.push(d);
+                }
+            }
+        }
+        {
+            let pool = wide.0.read();
+            for &d in &rel64_digests {
+                let &(slot, seq_num) = pool.by_digest.get(&d).expect("live in index");
+                let acct = pool.accounts[slot as usize].as_ref().unwrap();
+                let idx = seq_num.wrapping_sub(acct.base_seq) as usize;
+                assert_eq!(
+                    idx - acct.head,
+                    64,
+                    "expected exact rel == 64 in wide batch"
+                );
+            }
+        }
+        let wide_set: HashSet<Sha256Digest> = wide_excl.iter().copied().collect();
+        for max in [500, 2500] {
+            let r4 = commonware_parallel::Rayon::new(
+                commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+            )
+            .unwrap();
+            let (ref_d, ref_slots) =
+                select_serial_reference_with_slots(&wide.0.read(), max, range.clone(), &wide_set);
+            let snap_par =
+                wide.select_excluding_slices_snapshot(max, range.clone(), &[&wide_excl], &r4);
+            let snap_seq =
+                wide.select_excluding_slices_snapshot(max, range.clone(), &[&wide_excl], &seq);
+            let got_par: Vec<_> = snap_par.submissions.iter().map(|(d, _)| *d).collect();
+            let got_seq: Vec<_> = snap_seq.submissions.iter().map(|(d, _)| *d).collect();
+            assert_eq!(got_par, ref_d, "wide Rounds par mismatch at max={max}");
+            assert_eq!(got_seq, ref_d, "wide Rounds seq mismatch at max={max}");
+            assert_eq!(snap_par.acct_slots, ref_slots);
+            assert_eq!(snap_seq.acct_slots, ref_slots);
+            for d in &rel64_digests {
+                assert!(!got_par.contains(d));
+            }
+        }
+
+        // Case 2: mixed Rounds + Flat batches in one selection. 129 accounts split into 2
+        // balanced batches give 65 accounts (> 64, Rounds) and 64 accounts (<= 64, Flat).
+        let mixed = SharedPool::new(16, 4096);
+        let mut mixed_excl = Vec::new();
+        let mut mixed_tomb = Vec::new();
+        for acct_idx in 0..129u32 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&acct_idx.to_le_bytes());
+            let account = Account::from_bytes(key);
+            let depth = 1 + (acct_idx % 9) as u64;
+            for nonce in 0..depth {
+                let sub = make_sub_account(account, 0, nonce);
+                let d = sub.transaction.digest();
+                assert_eq!(mixed.insert(sub), InsertResult::Inserted);
+                if depth > 3 && nonce == 1 {
+                    mixed_tomb.push(d);
+                } else if acct_idx % 4 == 0 && nonce == 0 {
+                    mixed_excl.push(d);
+                }
+            }
+        }
+        mixed.on_executed(Height::new(1), mixed_tomb);
+        let mixed_set: HashSet<Sha256Digest> = mixed_excl.iter().copied().collect();
+        for max in [100, 129, 200, 400, 2000] {
+            let r2 = commonware_parallel::Rayon::new(
+                commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(2)),
+            )
+            .unwrap();
+            let (ref_d, ref_slots) =
+                select_serial_reference_with_slots(&mixed.0.read(), max, range.clone(), &mixed_set);
+            let snap_par =
+                mixed.select_excluding_slices_snapshot(max, range.clone(), &[&mixed_excl], &r2);
+            let snap_seq =
+                mixed.select_excluding_slices_snapshot(max, range.clone(), &[&mixed_excl], &seq);
+            let got_par: Vec<_> = snap_par.submissions.iter().map(|(d, _)| *d).collect();
+            let got_seq: Vec<_> = snap_seq.submissions.iter().map(|(d, _)| *d).collect();
+            assert_eq!(
+                got_par, ref_d,
+                "mixed Flat+Rounds par mismatch at max={max}"
+            );
+            assert_eq!(
+                got_seq, ref_d,
+                "mixed Flat+Rounds seq mismatch at max={max}"
+            );
+            assert_eq!(snap_par.acct_slots, ref_slots);
+            assert_eq!(snap_seq.acct_slots, ref_slots);
+        }
     }
 }
