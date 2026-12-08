@@ -19,7 +19,6 @@ use crate::{
     consensus::FalconValidatorKey,
     types::{
         DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_CHAIN_ID, DEFAULT_TERM_LENGTH,
-        derive_address,
     },
 };
 use alloy_primitives::Address;
@@ -392,9 +391,15 @@ fn generate_cluster_keys(spec: &ClusterSpec) -> anyhow::Result<GeneratedKeys> {
         "at least 4 validators are required for BFT consensus"
     );
 
-    let admin_sk = falcon_key_from_seed(spec.seed.wrapping_add(99_999));
-    let admin_address = derive_address::<Sha256, _>(&admin_sk.public_key());
-    let admin_private_key_hex = commonware_formatting::hex(&admin_sk.encode());
+    let admin_seed = <Sha256 as commonware_cryptography::Hasher>::hash(&[
+        b"_COMMONWARE_EVM_ADMIN_HC_SEED_V1".as_slice(),
+        spec.seed.wrapping_add(99_999).to_le_bytes().as_slice(),
+    ]);
+    let mut admin_master = [0u8; 32];
+    admin_master.copy_from_slice(admin_seed.as_ref());
+    let admin_acct = crate::types::HashChainAccount::from_master_seed(admin_master);
+    let admin_address = admin_acct.address();
+    let admin_private_key_hex = commonware_formatting::hex(&admin_master);
 
     let mut validator_keys = Vec::with_capacity(spec.validators);
     let mut validators_pub = Vec::with_capacity(spec.validators);

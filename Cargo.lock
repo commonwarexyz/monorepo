@@ -2940,7 +2940,6 @@ dependencies = [
  "exoware-simulator",
  "futures",
  "prometheus-client",
- "rand_chacha 0.10.0",
  "rand_core 0.10.1",
  "reqwest",
  "serde",

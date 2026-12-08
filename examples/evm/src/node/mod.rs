@@ -25,14 +25,11 @@ use crate::{
         stable_leader_elector,
     },
     indexer::ExowarePublisher,
-    mempool::{
-        Mempool, MempoolConfig, MempoolError, TxVerifier,
-        validate::validate_txs_batch_with_registry,
-    },
+    mempool::{Mempool, MempoolConfig, MempoolError, validate::validate_txs_batch_with_registry},
     state::{EvmDatabases, EvmDbConfigs, db_configs},
     types::{
         Block, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_OPTIMISTIC_VIEWS, DEFAULT_STALL_TIMEOUT, Header,
-        MAX_BLOCK_TXS, MAX_PARTICIPANTS, SignedTx, derive_address, receipts_root, txs_root,
+        MAX_BLOCK_TXS, MAX_PARTICIPANTS, SignedTx, receipts_root, txs_root,
     },
 };
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -86,11 +83,8 @@ use commonware_runtime::{
     buffer::paged::CacheRef,
 };
 use commonware_storage::archive::prunable;
-use commonware_utils::{
-    NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng, channel::mpsc, ordered::Set,
-};
-use rand_chacha::ChaCha20Rng;
-use rand_core::{CryptoRng, SeedableRng as _};
+use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize, channel::mpsc, ordered::Set};
+use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use std::{
     marker::PhantomData,
@@ -135,26 +129,24 @@ pub enum NodeRole {
 }
 
 /// Constructs the canonical genesis [`Block`] (height 0, empty QMDB sync targets).
-pub fn build_genesis_block<E, H, P, S, TxP>(
+pub fn build_genesis_block<E, H, P, S>(
     leader: P,
     genesis_state: &GenesisState<P>,
-) -> Block<H, P, ReedSolomon<H>, TxP>
+) -> Block<H, P, ReedSolomon<H>>
 where
     E: commonware_storage::Context + Spawner,
     H: Hasher,
     P: PublicKey,
     S: Strategy,
-    TxP: PublicKey,
 {
     let (accounts_target, storage_target, code_target) =
         <EvmDatabases<E, H, S> as commonware_glue::stateful::db::DatabaseSet<E>>::initial_sync_targets();
-    let empty_commitment =
-        Commitment::<Block<H, P, ReedSolomon<H>, TxP>, ReedSolomon<H>, H>::from((
-            H::Digest::EMPTY,
-            H::Digest::EMPTY,
-            H::Digest::EMPTY,
-            GENESIS_CODING_CONFIG,
-        ));
+    let empty_commitment = Commitment::<Block<H, P, ReedSolomon<H>>, ReedSolomon<H>, H>::from((
+        H::Digest::EMPTY,
+        H::Digest::EMPTY,
+        H::Digest::EMPTY,
+        GENESIS_CODING_CONFIG,
+    ));
     Block {
         header: Header {
             context: Context {
@@ -173,7 +165,7 @@ where
             storage_root: storage_target.root,
             storage_target,
             code_target,
-            txs_root: txs_root::<H, TxP>(&[]),
+            txs_root: txs_root::<H>(&[]),
             receipts_root: receipts_root::<H>(&[]),
         },
         transactions: Vec::new(),
@@ -182,17 +174,13 @@ where
 }
 
 /// Coded block alias used by the Reed-Solomon Marshal stack.
-pub type CodedEvmBlock<H, P, TxP = P> =
-    CodedBlock<Block<H, P, ReedSolomon<H>, TxP>, ReedSolomon<H>, H>;
+pub type CodedEvmBlock<H, P> = CodedBlock<Block<H, P, ReedSolomon<H>>, ReedSolomon<H>, H>;
 
 /// Wraps the genesis [`Block`] into a precomputed [`CodedBlock`] for coding Marshal.
-pub fn genesis_coded_block<H, P, TxP>(
-    genesis: Block<H, P, ReedSolomon<H>, TxP>,
-) -> Arc<CodedEvmBlock<H, P, TxP>>
+pub fn genesis_coded_block<H, P>(genesis: Block<H, P, ReedSolomon<H>>) -> Arc<CodedEvmBlock<H, P>>
 where
     H: Hasher,
     P: PublicKey,
-    TxP: PublicKey,
 {
     let digest = genesis.digest();
     let commitment = Commitment::from((
@@ -227,17 +215,15 @@ pub struct SubmitTxsBatchResponse {
     pub first_tx_hash: Option<B256>,
 }
 
-struct IngressState<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static> {
-    mempool: Mempool<H, P>,
-    rng: Arc<commonware_utils::sync::Mutex<R>>,
+struct IngressState<H: Hasher> {
+    mempool: Mempool<H>,
     verify_permits: Arc<tokio::sync::Semaphore>,
 }
 
-impl<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static> Clone for IngressState<H, P, R> {
+impl<H: Hasher> Clone for IngressState<H> {
     fn clone(&self) -> Self {
         Self {
             mempool: self.mempool.clone(),
-            rng: Arc::clone(&self.rng),
             verify_permits: Arc::clone(&self.verify_permits),
         }
     }
@@ -245,35 +231,33 @@ impl<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static> Clone for IngressS
 
 /// Builds the private local HTTP router for submitting transactions into a
 /// validator's closed mempool (never exposed to the open internet; no gossip).
-pub fn mempool_ingress_router<H: Hasher, P: TxVerifier>(mempool: Mempool<H, P>) -> Router {
-    mempool_ingress_router_with_rng(mempool, TestRng::new(0), 8)
+pub fn mempool_ingress_router<H: Hasher>(mempool: Mempool<H>) -> Router {
+    mempool_ingress_router_with_concurrency(mempool, 8)
 }
 
-/// Builds the private local HTTP router offloading batch decoding and
-/// multi-scalar batch signature verification off Tokio worker threads onto
-/// bounded blocking workers so consensus and P2P never starve.
-pub fn mempool_ingress_router_with_rng<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static>(
-    mempool: Mempool<H, P>,
-    rng: R,
+/// Builds the private local HTTP router offloading batch decoding and WOTS+C
+/// signature verification off Tokio worker threads onto bounded blocking workers
+/// so consensus and P2P never starve.
+pub fn mempool_ingress_router_with_concurrency<H: Hasher>(
+    mempool: Mempool<H>,
     max_concurrent_batches: usize,
 ) -> Router {
     Router::new()
-        .route("/tx", post(handle_submit_tx::<H, P, R>))
-        .route("/txs", post(handle_submit_txs_batch::<H, P, R>))
+        .route("/tx", post(handle_submit_tx::<H>))
+        .route("/txs", post(handle_submit_txs_batch::<H>))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(IngressState {
             mempool,
-            rng: Arc::new(commonware_utils::sync::Mutex::new(rng)),
             verify_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_batches.max(1))),
         })
 }
 
-async fn handle_submit_tx<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static>(
-    State(state): State<IngressState<H, P, R>>,
+async fn handle_submit_tx<H: Hasher>(
+    State(state): State<IngressState<H>>,
     Json(body): Json<SubmitTxRequest>,
 ) -> impl IntoResponse {
-    let signed = match SignedTx::<P>::decode(Copying(body.raw_tx.as_ref())) {
+    let signed = match SignedTx::decode(Copying(body.raw_tx.as_ref())) {
         Ok(tx) => tx,
         Err(err) => {
             return (StatusCode::BAD_REQUEST, format!("invalid tx codec: {err}")).into_response();
@@ -296,8 +280,8 @@ async fn handle_submit_tx<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'stati
     }
 }
 
-async fn handle_submit_txs_batch<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static>(
-    State(state): State<IngressState<H, P, R>>,
+async fn handle_submit_txs_batch<H: Hasher>(
+    State(state): State<IngressState<H>>,
     body: AxumBytes,
 ) -> impl IntoResponse {
     // Fast capacity gate before acquiring a worker permit or decoding.
@@ -313,12 +297,9 @@ async fn handle_submit_txs_batch<H: Hasher, P: TxVerifier, R: CryptoRng + Send +
     }
 
     let mempool = state.mempool.clone();
-    let mut seed = [0u8; 32];
-    state.rng.lock().fill_bytes(&mut seed);
-    let mut rng = ChaCha20Rng::from_seed(seed);
     let res = tokio::task::spawn_blocking(move || {
         let body_len = body.len();
-        let signed_txs = match Vec::<SignedTx<P>>::decode_cfg(
+        let signed_txs = match Vec::<SignedTx>::decode_cfg(
             Copying(body.as_ref()),
             &(RangeCfg::from(0..=MAX_BLOCK_TXS), ()),
         ) {
@@ -343,17 +324,16 @@ async fn handle_submit_txs_batch<H: Hasher, P: TxVerifier, R: CryptoRng + Send +
 
         let validation_cfg = *mempool.validation_config();
         let sig_cache = mempool.verified_sig_cache();
-        let sender_registry = mempool.sender_key_registry();
+        let hc_registry = mempool.hash_chain_registry();
         let batch_len = signed_txs.len();
         let (verified, static_rejected) =
             info_span!("evm.mempool.batch_verify", tx_count = batch_len).in_scope(|| {
-                validate_txs_batch_with_registry::<H, P, _, _>(
-                    &mut rng,
+                validate_txs_batch_with_registry::<H, _>(
                     &commonware_parallel::Sequential,
                     signed_txs,
                     &validation_cfg,
                     Some(&sig_cache),
-                    Some(&sender_registry),
+                    Some(&hc_registry),
                 )
             });
         if verified.is_empty() {
@@ -394,26 +374,21 @@ async fn handle_submit_txs_batch<H: Hasher, P: TxVerifier, R: CryptoRng + Send +
 }
 
 /// Serves the private local mempool HTTP ingress on `addr`.
-pub async fn serve_mempool_ingress<H: Hasher, P: TxVerifier>(
+pub async fn serve_mempool_ingress<H: Hasher>(
     addr: SocketAddr,
-    mempool: Mempool<H, P>,
+    mempool: Mempool<H>,
 ) -> std::io::Result<()> {
-    serve_mempool_ingress_with_rng(addr, mempool, TestRng::new(0), 8).await
+    serve_mempool_ingress_with_concurrency(addr, mempool, 8).await
 }
 
 /// Serves the private local mempool HTTP ingress on `addr` with non-blocking
-/// batch decoding and multi-scalar batch signature verification.
-pub async fn serve_mempool_ingress_with_rng<
-    H: Hasher,
-    P: TxVerifier,
-    R: CryptoRng + Send + 'static,
->(
+/// batch decoding and WOTS+C signature verification.
+pub async fn serve_mempool_ingress_with_concurrency<H: Hasher>(
     addr: SocketAddr,
-    mempool: Mempool<H, P>,
-    rng: R,
+    mempool: Mempool<H>,
     max_concurrent_batches: usize,
 ) -> std::io::Result<()> {
-    let app = mempool_ingress_router_with_rng(mempool, rng, max_concurrent_batches);
+    let app = mempool_ingress_router_with_concurrency(mempool, max_concurrent_batches);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(%addr, max_concurrent_batches, "private local mempool ingress listening (no tx gossip)");
     axum::serve(listener, app).await
@@ -444,7 +419,7 @@ pub struct DevnetNodeEntry {
 
 /// Generates a local devnet configuration with `num_validators` voting validators,
 /// 1 non-voting secondary indexer (all with Falcon-512 P2P + consensus keys),
-/// and a funded Ed25519 admin account.
+/// and a funded WOTS+C hash-chain admin account.
 pub fn generate_devnet_config(
     out_dir: &Path,
     num_validators: usize,
@@ -457,8 +432,10 @@ pub fn generate_devnet_config(
     );
     std::fs::create_dir_all(out_dir)?;
 
-    let admin_signer = falcon_key_from_seed(seed.wrapping_add(999_999));
-    let admin_address = derive_address::<Sha256, FalconValidatorKey>(&admin_signer.public_key());
+    let mut admin_seed = [0u8; 32];
+    admin_seed[..8].copy_from_slice(&seed.wrapping_add(999_999).to_le_bytes());
+    let admin_acct = crate::types::HashChainAccount::from_master_seed(admin_seed);
+    let admin_address = admin_acct.address();
 
     let mut validators = Vec::with_capacity(num_validators);
     for i in 0..num_validators {
@@ -486,7 +463,7 @@ pub fn generate_devnet_config(
         chain_id: crate::types::DEFAULT_CHAIN_ID,
         blocks_per_epoch,
         admin_address,
-        admin_private_key_hex: commonware_formatting::hex(&admin_signer.encode()),
+        admin_private_key_hex: commonware_formatting::hex(&admin_seed),
         validators,
         indexer,
     };
@@ -518,13 +495,11 @@ pub fn archive_config<C>(
 }
 
 /// Parameters for initializing a single node's complete consensus + execution stack,
-/// generic over the P2P/consensus signer `C`, consensus [`SchemeBuilder`] `SB`,
-/// and execution-layer transaction key `TxP`.
-pub struct StackParams<C, SB, M, X, S, TxP>
+/// generic over the P2P/consensus signer `C` and consensus [`SchemeBuilder`] `SB`.
+pub struct StackParams<C, SB, M, X, S>
 where
     C: Signer,
     SB: SchemeBuilder<PublicKey = C::PublicKey>,
-    TxP: PublicKey,
 {
     pub role: NodeRole,
     pub signer: C,
@@ -538,28 +513,26 @@ where
     pub strategy: S,
     pub page_size: NonZeroU16,
     pub page_cache_size: NonZeroUsize,
-    pub mempool: Mempool<Sha256, TxP>,
-    pub indexer_tx: Option<EvmIndexerSender<C::PublicKey, TxP>>,
+    pub mempool: Mempool<Sha256>,
+    pub indexer_tx: Option<EvmIndexerSender<C::PublicKey>>,
     pub leader_timeout: Duration,
     pub certification_timeout: Duration,
     pub empty_block_delay: Duration,
 }
 
 /// Finalized-block channel sender type for the default SHA-256 + Reed-Solomon node stack.
-pub type EvmIndexerSender<P, TxP = P> =
-    mpsc::Sender<IndexerDelivery<Sha256, P, ReedSolomon<Sha256>, TxP>>;
+pub type EvmIndexerSender<P> = mpsc::Sender<IndexerDelivery<Sha256, P, ReedSolomon<Sha256>>>;
 
 /// Marshal mailbox type for the default SHA-256 + Reed-Solomon node stack.
-pub type EvmMarshalMailbox<Sch, TxP = <Sch as CertificateVerifier>::PublicKey> =
-    commonware_consensus::marshal::core::Mailbox<
-        Sch,
-        Coding<
-            Block<Sha256, <Sch as CertificateVerifier>::PublicKey, ReedSolomon<Sha256>, TxP>,
-            ReedSolomon<Sha256>,
-            Sha256,
-            <Sch as CertificateVerifier>::PublicKey,
-        >,
-    >;
+pub type EvmMarshalMailbox<Sch> = commonware_consensus::marshal::core::Mailbox<
+    Sch,
+    Coding<
+        Block<Sha256, <Sch as CertificateVerifier>::PublicKey, ReedSolomon<Sha256>>,
+        ReedSolomon<Sha256>,
+        Sha256,
+        <Sch as CertificateVerifier>::PublicKey,
+    >,
+>;
 
 /// Channel bundle required by [`init_node_stack`].
 pub struct NodeChannels<S: Sender, R: Receiver> {
@@ -572,42 +545,36 @@ pub struct NodeChannels<S: Sender, R: Receiver> {
 }
 
 /// Running actor handles and inspectable mailboxes returned by [`init_node_stack`].
-pub struct StartedNodeStack<Sch, TxP = <Sch as CertificateVerifier>::PublicKey>
+pub struct StartedNodeStack<Sch>
 where
     Sch: CertificateScheme,
-    TxP: PublicKey,
 {
     pub handles: Vec<Handle<()>>,
-    pub marshal: EvmMarshalMailbox<Sch, TxP>,
+    pub marshal: EvmMarshalMailbox<Sch>,
     pub finalized_tracker: FinalizedHeightTracker,
     pub provider: DynamicProvider<Sch>,
 }
 
 /// Initializes and wires all Commonware actors for either a Primary Validator
-/// or a Secondary Indexer node, generic over the P2P/consensus signer `C`,
-/// consensus [`SchemeBuilder`] `SB`, and execution transaction verifier `TxP`.
+/// or a Secondary Indexer node, generic over the P2P/consensus signer `C` and
+/// consensus [`SchemeBuilder`] `SB`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[commonware_macros::boxed]
-pub async fn init_node_stack<E, C, SB, TxP, M, X, S, NS, NR, Rep>(
+pub async fn init_node_stack<E, C, SB, M, X, S, NS, NR, Rep>(
     context: E,
-    params: StackParams<C, SB, M, X, S, TxP>,
+    params: StackParams<C, SB, M, X, S>,
     channels: NodeChannels<NS, NR>,
     extra_reporter: Rep,
-) -> StartedNodeStack<SB::Scheme, TxP>
+) -> StartedNodeStack<SB::Scheme>
 where
     E: Spawner + Metrics + Clock + Storage + RuntimeNetwork + CryptoRng,
     C: Signer,
     SB: SchemeBuilder<PublicKey = C::PublicKey>,
     SB::Scheme: SimplexScheme<
-        Commitment<
-            Block<Sha256, C::PublicKey, ReedSolomon<Sha256>, TxP>,
-            ReedSolomon<Sha256>,
-            Sha256,
-        >,
+        Commitment<Block<Sha256, C::PublicKey, ReedSolomon<Sha256>>, ReedSolomon<Sha256>, Sha256>,
     >,
     <<SB::Scheme as CertificateVerifier>::Certificate as CodecRead>::Cfg:
         Clone + Send + Sync + 'static,
-    TxP: TxVerifier,
     M: P2pManager<PublicKey = C::PublicKey>,
     X: Blocker<PublicKey = C::PublicKey>,
     S: Strategy,
@@ -615,12 +582,12 @@ where
     NR: Receiver<PublicKey = C::PublicKey>,
     Rep: commonware_consensus::Reporter<
             Activity = commonware_consensus::marshal::Update<
-                Block<Sha256, C::PublicKey, ReedSolomon<Sha256>, TxP>,
+                Block<Sha256, C::PublicKey, ReedSolomon<Sha256>>,
             >,
         >,
 {
-    type B<P, TxP> = Block<Sha256, P, ReedSolomon<Sha256>, TxP>;
-    type MV<P, TxP> = Coding<B<P, TxP>, ReedSolomon<Sha256>, Sha256, P>;
+    type B<P> = Block<Sha256, P, ReedSolomon<Sha256>>;
+    type MV<P> = Coding<B<P>, ReedSolomon<Sha256>, Sha256, P>;
 
     let pk = params.signer.public_key();
     let page_cache = CacheRef::new(params.page_size, params.page_cache_size);
@@ -717,10 +684,8 @@ where
         .next()
         .cloned()
         .unwrap_or_else(|| pk.clone());
-    let genesis_block = build_genesis_block::<E, Sha256, C::PublicKey, S, TxP>(
-        genesis_leader,
-        &params.genesis_state,
-    );
+    let genesis_block =
+        build_genesis_block::<E, Sha256, C::PublicKey, S>(genesis_leader, &params.genesis_state);
     let coded_genesis = genesis_coded_block(genesis_block.clone());
 
     let sync_plan = SyncPlan::init(
@@ -730,7 +695,7 @@ where
     .await;
 
     let (marshal_actor, marshal_mailbox, floor) =
-        MarshalActor::<_, MV<C::PublicKey, TxP>, _, _, _, _, _>::init(
+        MarshalActor::<_, MV<C::PublicKey>, _, _, _, _, _>::init(
             context.child("marshal"),
             finalizations_by_height,
             finalized_blocks,
@@ -824,19 +789,18 @@ where
     let finalized_tracker = FinalizedHeightTracker::default();
     let evm_ctx = context.child("evm");
     let evm_metrics = crate::metrics::EvmAppMetrics::register(&evm_ctx);
-    let evm_app =
-        EvmApplication::<E, Sha256, SB::Scheme, ReedSolomon<Sha256>, S, TxP>::with_metrics(
-            genesis_block,
-            params.genesis_state.clone(),
-            params.blocks_per_epoch,
-            params.strategy.clone(),
-            finalized_tracker.clone(),
-            (params.role == NodeRole::Validator).then(|| params.mempool.clone()),
-            params.indexer_tx,
-            evm_metrics,
-        )
-        .with_term_length(params.term_length)
-        .with_empty_block_delay(params.empty_block_delay);
+    let evm_app = EvmApplication::<E, Sha256, SB::Scheme, ReedSolomon<Sha256>, S>::with_metrics(
+        genesis_block,
+        params.genesis_state.clone(),
+        params.blocks_per_epoch,
+        params.strategy.clone(),
+        finalized_tracker.clone(),
+        (params.role == NodeRole::Validator).then(|| params.mempool.clone()),
+        params.indexer_tx,
+        evm_metrics,
+    )
+    .with_term_length(params.term_length)
+    .with_empty_block_delay(params.empty_block_delay);
     let cfgs: EvmDbConfigs<S> = db_configs(
         &params.partition_prefix,
         page_cache.clone(),
@@ -969,9 +933,9 @@ where
 }
 
 /// Helper to build a default [`Mempool`] from [`GenesisState`].
-pub fn default_mempool_for_genesis<H: Hasher, P: PublicKey, TxP: PublicKey>(
+pub fn default_mempool_for_genesis<H: Hasher, P: PublicKey>(
     genesis: &GenesisState<P>,
-) -> Mempool<H, TxP> {
+) -> Mempool<H> {
     Mempool::new(MempoolConfig::default_for_chain(
         genesis.chain_id,
         genesis.base_fee,
@@ -981,18 +945,17 @@ pub fn default_mempool_for_genesis<H: Hasher, P: PublicKey, TxP: PublicKey>(
 
 /// Launches a standalone [`ExowarePublisher`] task on Commonware's runtime
 /// consuming finalized blocks emitted by a Secondary Indexer node.
-pub fn spawn_exoware_indexer<E, H, P, C, TxP>(
+pub fn spawn_exoware_indexer<E, H, P, C>(
     context: E,
     exoware_url: &str,
     chain_id: u64,
-    rx: mpsc::Receiver<IndexerDelivery<H, P, C, TxP>>,
+    rx: mpsc::Receiver<IndexerDelivery<H, P, C>>,
 ) -> Handle<()>
 where
     E: Spawner + Clock + Metrics,
     H: Hasher,
     P: PublicKey,
     C: commonware_coding::Scheme,
-    TxP: PublicKey,
 {
     let metrics = crate::metrics::IndexerMetrics::register(&context);
     spawn_exoware_indexer_with_metrics(context, exoware_url, None, chain_id, metrics, rx)
@@ -1000,20 +963,19 @@ where
 
 /// Launches a standalone [`ExowarePublisher`] task on Commonware's runtime
 /// wired to registered [`crate::metrics::IndexerMetrics`] and an optional API key.
-pub fn spawn_exoware_indexer_with_metrics<E, H, P, C, TxP>(
+pub fn spawn_exoware_indexer_with_metrics<E, H, P, C>(
     context: E,
     exoware_url: &str,
     exoware_api_key: Option<&str>,
     chain_id: u64,
     metrics: crate::metrics::IndexerMetrics,
-    rx: mpsc::Receiver<IndexerDelivery<H, P, C, TxP>>,
+    rx: mpsc::Receiver<IndexerDelivery<H, P, C>>,
 ) -> Handle<()>
 where
     E: Spawner + Clock,
     H: Hasher,
     P: PublicKey,
     C: commonware_coding::Scheme,
-    TxP: PublicKey,
 {
     let publisher =
         ExowarePublisher::with_metrics_and_key(exoware_url, exoware_api_key, chain_id, metrics);
@@ -1118,23 +1080,22 @@ where
     }
 }
 
-struct NoopMarshalReporter<P: PublicKey, TxP: PublicKey>(PhantomData<(P, TxP)>);
+struct NoopMarshalReporter<P: PublicKey>(PhantomData<P>);
 
-impl<P: PublicKey, TxP: PublicKey> Default for NoopMarshalReporter<P, TxP> {
+impl<P: PublicKey> Default for NoopMarshalReporter<P> {
     fn default() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<P: PublicKey, TxP: PublicKey> Clone for NoopMarshalReporter<P, TxP> {
+impl<P: PublicKey> Clone for NoopMarshalReporter<P> {
     fn clone(&self) -> Self {
         Self(PhantomData)
     }
 }
 
-impl<P: PublicKey, TxP: PublicKey> commonware_consensus::Reporter for NoopMarshalReporter<P, TxP> {
-    type Activity =
-        commonware_consensus::marshal::Update<Block<Sha256, P, ReedSolomon<Sha256>, TxP>>;
+impl<P: PublicKey> commonware_consensus::Reporter for NoopMarshalReporter<P> {
+    type Activity = commonware_consensus::marshal::Update<Block<Sha256, P, ReedSolomon<Sha256>>>;
 
     fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
         use commonware_utils::Acknowledgement as _;
@@ -1155,19 +1116,18 @@ fn parse_log_level(level: &str) -> tracing::Level {
     }
 }
 
-/// Computes the maximum P2P message size for any consensus scheme `Sch`,
-/// peer identity key `P`, and execution transaction public key `TxP`.
-pub fn p2p_max_message_size<P, Sch, TxP>() -> u32
+/// Computes the maximum P2P message size for consensus scheme `Sch` and
+/// peer identity key `P`.
+pub fn p2p_max_message_size<P, Sch>() -> u32
 where
     P: PublicKey,
-    TxP: PublicKey,
     Sch: SimplexScheme<
-            Commitment<Block<Sha256, P, ReedSolomon<Sha256>, TxP>, ReedSolomon<Sha256>, Sha256>,
+            Commitment<Block<Sha256, P, ReedSolomon<Sha256>>, ReedSolomon<Sha256>, Sha256>,
             PublicKey = P,
         >,
 {
-    type B<P, TxP> = Block<Sha256, P, ReedSolomon<Sha256>, TxP>;
-    type MV<P, TxP> = Coding<B<P, TxP>, ReedSolomon<Sha256>, Sha256, P>;
+    type B<P> = Block<Sha256, P, ReedSolomon<Sha256>>;
+    type MV<P> = Coding<B<P>, ReedSolomon<Sha256>, Sha256, P>;
 
     let participants = MAX_PARTICIPANTS.get();
     let qmdb = qmdb_resolver::max_payload_size::<
@@ -1176,11 +1136,11 @@ where
     >(NZU64!(16), 32 * 1024);
     let simplex_payload = simplex::max_payload_size::<
         Sch,
-        Commitment<B<P, TxP>, ReedSolomon<Sha256>, Sha256>,
+        Commitment<B<P>, ReedSolomon<Sha256>, Sha256>,
     >(participants);
     commonware_p2p::max_message_size([
         commonware_p2p::utils::mux::prefixed(simplex_payload),
-        marshal::max_payload_size::<MV<P, TxP>, Sch>(participants, &()),
+        marshal::max_payload_size::<MV<P>, Sch>(participants, &()),
         commonware_p2p::utils::mux::prefixed(qmdb),
     ])
 }
@@ -1484,8 +1444,7 @@ fn run_p2p_node(
             },
             cups::Version::V1,
         );
-        let max_msg_size =
-            p2p_max_message_size::<FalconValidatorKey, FalconConsensusScheme, FalconValidatorKey>();
+        let max_msg_size = p2p_max_message_size::<FalconValidatorKey, FalconConsensusScheme>();
         let p2p_cfg = if is_remote {
             discovery::Config::recommended(
                 handshake,
@@ -1524,7 +1483,7 @@ fn run_p2p_node(
 
         let mempool_ctx = context.child("mempool");
         let mempool_metrics = crate::metrics::MempoolMetrics::register(&mempool_ctx);
-        let mempool = Mempool::<Sha256, FalconValidatorKey>::with_metrics(
+        let mempool = Mempool::<Sha256>::with_metrics(
             MempoolConfig::default_for_chain(
                 genesis_state.chain_id,
                 genesis_state.base_fee,
@@ -1540,10 +1499,10 @@ fn run_p2p_node(
         {
             let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), http_port);
             let mp = mempool.clone();
-            let ingress_concurrency = rayon_threads.get().clamp(8, 24);
-            context.child("mempool_http").spawn(move |ctx| async move {
+            let ingress_concurrency = (rayon_threads.get() / 2).clamp(6, 10);
+            context.child("mempool_http").spawn(move |_| async move {
                 if let Err(err) =
-                    serve_mempool_ingress_with_rng(bind, mp, ctx, ingress_concurrency).await
+                    serve_mempool_ingress_with_concurrency(bind, mp, ingress_concurrency).await
                 {
                     tracing::error!(?err, "private mempool HTTP ingress exited");
                 }
@@ -1655,11 +1614,7 @@ mod tests {
                     Ingress::Socket(listen),
                     boot,
                     NZUsize!(4),
-                    p2p_max_message_size::<
-                        FalconValidatorKey,
-                        FalconConsensusScheme,
-                        FalconValidatorKey,
-                    >(),
+                    p2p_max_message_size::<FalconValidatorKey, FalconConsensusScheme>(),
                     crate::types::MAILBOX_SIZE,
                 )
             };

@@ -52,7 +52,6 @@ exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "9c547e8e8
 exoware-simulator = { git = "https://github.com/exowarexyz/monorepo", rev = "9c547e8e83e52fa094a36d2b8c1a5ecd5153eb6f" }
 futures.workspace = true
 prometheus-client.workspace = true
-rand_chacha.workspace = true
 rand_core.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 serde = { workspace = true, features = ["derive"] }

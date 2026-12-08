@@ -2,19 +2,16 @@
 
 use alloy_primitives::{Address, Bytes, U256};
 use clap::Parser;
-use commonware_codec::{Copying, DecodeExt as _, Encode as _};
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _,
-    falcon::{self, Falcon512},
-};
+use commonware_codec::Encode as _;
+use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_evm::{
     evm::clob::{
         clob_ask_slot, clob_bid_slot, clob_contract_initcode, clob_seq_slot, clob_trader_slot,
         encode_clob_calldata,
     },
     types::{
-        AccessListEntry, AccessMode, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, SignedTx, UnsignedTx,
-        derive_address,
+        AccessListEntry, AccessMode, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, HashChainAccount,
+        SignedTx, UnsignedTx,
     },
 };
 use commonware_parallel::{Rayon, Strategy as _, rayon::ThreadPoolBuilder};
@@ -32,13 +29,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-type TxPrivateKey = falcon::PrivateKey<Falcon512>;
-type TxPublicKey = falcon::PublicKey<Falcon512>;
+fn hc_account_from_seed(seed: u64) -> HashChainAccount {
+    HashChainAccount::from_seed(seed)
+}
 
-fn signing_key_from_seed(seed: u64) -> TxPrivateKey {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&seed.to_le_bytes());
-    TxPrivateKey::decode(Copying(bytes.as_slice())).expect("32-byte falcon-512 seed")
+fn sign_hc_tx(unsigned: UnsignedTx, acct: &HashChainAccount, next_key_hash: [u8; 16]) -> SignedTx {
+    unsigned.sign_hash_chain_auto::<Sha256>(acct, next_key_hash)
 }
 
 fn deterministic_address(seed: u64) -> Address {
@@ -386,28 +382,31 @@ fn run_presign_only(args: &Args, admin_addr: Address) -> anyhow::Result<()> {
     let specs = presign_phase_specs(args);
     let total_senders: usize = specs.iter().map(|s| s.active_senders).sum();
 
-    // Determine which global sender indices belong to this shard across all phases.
-    let mut my_global_indices: Vec<usize> = Vec::new();
+    // Determine max rounds required per global sender index so we precompute K_0..=K_R once via AVX-512.
+    let mut rounds_for_sender: BTreeMap<usize, usize> = BTreeMap::new();
     for spec in &specs {
         for local_idx in 0..spec.active_senders {
             let w = local_idx % spec.workers;
             if w % args.num_shards == args.shard_id {
-                my_global_indices.push(spec.sender_offset + local_idx);
+                let g_idx = spec.sender_offset + local_idx;
+                rounds_for_sender
+                    .entry(g_idx)
+                    .and_modify(|r| *r = (*r).max(spec.rounds))
+                    .or_insert(spec.rounds);
             }
         }
     }
-    my_global_indices.sort_unstable();
-    my_global_indices.dedup();
+    let sender_jobs: Vec<(usize, usize)> = rounds_for_sender.into_iter().collect();
 
     let t0 = Instant::now();
-    let owned_keys: Vec<(usize, TxPrivateKey, Address)> =
-        pool.map_collect_vec(&my_global_indices, |&g_idx| {
-            let sk = signing_key_from_seed(args.sender_seed_offset + g_idx as u64);
-            let addr = derive_address::<Sha256, _>(&sk.public_key());
-            (g_idx, sk, addr)
+    let owned_keys: Vec<(usize, HashChainAccount, Vec<[u8; 16]>)> =
+        pool.map_collect_vec(&sender_jobs, |&(g_idx, n_rounds)| {
+            let acct = hc_account_from_seed(args.sender_seed_offset + g_idx as u64);
+            let next_keys = acct.key_hashes_range(args.start_nonce + 1, n_rounds);
+            (g_idx, acct, next_keys)
         });
     eprintln!(
-        "[presign shard {}/{}] keygen {} of {} senders in {:.2}s ({threads} threads)",
+        "[presign shard {}/{}] WOTS+C keygen {} of {} senders (with chained K_1..K_R) in {:.2}s ({threads} threads)",
         args.shard_id,
         args.num_shards,
         owned_keys.len(),
@@ -419,11 +418,12 @@ fn run_presign_only(args: &Args, admin_addr: Address) -> anyhow::Result<()> {
     let addr_path = dir.join(format!("addrs_shard_{}.bin", args.shard_id));
     let mut addr_w = BufWriter::new(File::create(&addr_path)?);
     addr_w.write_all(&(owned_keys.len() as u32).to_le_bytes())?;
-    let mut key_map: BTreeMap<usize, TxPrivateKey> = BTreeMap::new();
-    for (g_idx, sk, addr) in owned_keys {
+    let mut key_map: BTreeMap<usize, (HashChainAccount, Vec<[u8; 16]>)> = BTreeMap::new();
+    for (g_idx, acct, next_keys) in owned_keys {
+        let addr = acct.address();
         addr_w.write_all(&(g_idx as u32).to_le_bytes())?;
         addr_w.write_all(addr.as_slice())?;
-        key_map.insert(g_idx, sk);
+        key_map.insert(g_idx, (acct, next_keys));
     }
     addr_w.flush()?;
 
@@ -433,7 +433,6 @@ fn run_presign_only(args: &Args, admin_addr: Address) -> anyhow::Result<()> {
         let phase_path = dir.join(format!("{}_shard_{}.bin", spec.name, args.shard_id));
         let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(&phase_path)?);
 
-        // Build per-worker sender lists for workers assigned to this shard.
         let my_workers: Vec<(usize, Vec<usize>)> = (0..spec.workers)
             .filter(|w| w % args.num_shards == args.shard_id)
             .map(|w| {
@@ -445,8 +444,6 @@ fn run_presign_only(args: &Args, admin_addr: Address) -> anyhow::Result<()> {
             .filter(|(_, s_list)| !s_list.is_empty())
             .collect();
 
-        // Build all (round, worker_id, chunk_of_local_senders) jobs in round order,
-        // batching multiple rounds together for small sender sets so all CPU cores stay busy.
         let mut total_txs = 0usize;
         let round_stride = if spec.active_senders <= 2_048 { 64 } else { 4 };
         for round_start in (0..spec.rounds).step_by(round_stride) {
@@ -460,15 +457,14 @@ fn run_presign_only(args: &Args, admin_addr: Address) -> anyhow::Result<()> {
                     }
                 }
             }
-            // Sign all batches in this round window in parallel across all cores!
             let signed_batches: Vec<(usize, usize, Vec<u8>)> =
                 pool.map_collect_vec(&jobs, |(round, w, local_chunk)| {
                     let nonce = args.start_nonce + *round as u64;
-                    let mut batch: Vec<SignedTx<TxPublicKey>> =
-                        Vec::with_capacity(local_chunk.len());
+                    let mut batch: Vec<SignedTx> = Vec::with_capacity(local_chunk.len());
                     for &local_idx in local_chunk {
                         let g_idx = spec.sender_offset + local_idx;
-                        let sk = &key_map[&g_idx];
+                        let (ref acct, ref next_keys) = key_map[&g_idx];
+                        let next_key_hash = next_keys[*round];
                         let recipient =
                             deterministic_address(args.sender_seed_offset + 500_000 + g_idx as u64);
                         let unsigned = build_unsigned_tx(
@@ -480,11 +476,7 @@ fn run_presign_only(args: &Args, admin_addr: Address) -> anyhow::Result<()> {
                             recipient,
                             args.clob_markets,
                         );
-                        if args.registered_txs && *round > 0 {
-                            batch.push(unsigned.sign_registered::<Sha256, _>(sk));
-                        } else {
-                            batch.push(unsigned.sign::<Sha256, _>(sk));
-                        }
+                        batch.push(sign_hc_tx(unsigned, acct, next_key_hash));
                     }
                     let encoded = batch.encode().to_vec();
                     (*w, batch.len(), encoded)
@@ -774,8 +766,15 @@ async fn async_main() -> anyhow::Result<()> {
     let args = Args::parse();
     let admin_bytes = commonware_formatting::from_hex(&args.admin_key_hex)
         .ok_or_else(|| anyhow::anyhow!("invalid admin_key_hex"))?;
-    let admin_sk = TxPrivateKey::decode(Copying(admin_bytes.as_slice()))?;
-    let admin_addr = derive_address::<Sha256, _>(&admin_sk.public_key());
+    anyhow::ensure!(
+        admin_bytes.len() == 32,
+        "admin_key_hex must be 32-byte hash-chain master seed (got {} bytes)",
+        admin_bytes.len()
+    );
+    let mut admin_master = [0u8; 32];
+    admin_master.copy_from_slice(&admin_bytes);
+    let admin_acct = HashChainAccount::from_master_seed(admin_master);
+    let admin_addr = admin_acct.address();
 
     if args.presign_only {
         return run_presign_only(&args, admin_addr);
@@ -822,12 +821,12 @@ async fn async_main() -> anyhow::Result<()> {
         std::num::NonZeroUsize::new(threads).expect("non-zero threads"),
     ))?;
 
-    // 1. Load pre-signed sender addresses OR derive Falcon-512 sender accounts live.
-    let (live_senders, fund_addresses): (Option<Arc<Vec<_>>>, Vec<Address>) =
+    // 1. Load pre-signed sender addresses OR derive WOTS+C hash-chain sender accounts live.
+    let (live_senders, fund_addresses): (Option<Arc<Vec<HashChainAccount>>>, Vec<Address>) =
         if let Some(dir) = &args.presign_dir {
             let addrs = load_presigned_addresses(dir)?;
             eprintln!(
-                "[setup] loaded {} pre-signed sender addresses from {}",
+                "[setup] loaded {} pre-signed WOTS+C sender addresses from {}",
                 addrs.len(),
                 dir.display()
             );
@@ -837,22 +836,18 @@ async fn async_main() -> anyhow::Result<()> {
             let sender_seeds: Vec<u64> = (0..args.senders)
                 .map(|i| args.sender_seed_offset + i as u64)
                 .collect();
-            let senders: Vec<(TxPrivateKey, Address)> =
-                keygen_pool.map_collect_vec(&sender_seeds, |&seed| {
-                    let sk = signing_key_from_seed(seed);
-                    let addr = derive_address::<Sha256, _>(&sk.public_key());
-                    (sk, addr)
-                });
+            let senders: Vec<HashChainAccount> =
+                keygen_pool.map_collect_vec(&sender_seeds, |&seed| hc_account_from_seed(seed));
             eprintln!(
-                "[setup] generated {} Falcon-512 sender keys in {:.2}s across {threads} threads",
+                "[setup] generated {} WOTS+C sender accounts in {:.2}s across {threads} threads",
                 senders.len(),
                 keygen_start.elapsed().as_secs_f64()
             );
-            let addrs = senders.iter().map(|(_, a)| *a).collect();
+            let addrs = senders.iter().map(HashChainAccount::address).collect();
             (Some(Arc::new(senders)), addrs)
         };
 
-    // 2. Deploy contract & tree-fund all sender addresses via 64 distributors.
+    // 2. Deploy contract & tree-fund all sender addresses via 128 WOTS+C distributors.
     let (contract_addr, deploy_hash) = if let Some(addr) = args.existing_contract {
         eprintln!(
             "[setup] reusing existing funded senders ({}) and contract {addr:#x} (start_nonce={})",
@@ -865,30 +860,36 @@ async fn async_main() -> anyhow::Result<()> {
         let dist_seeds: Vec<u64> = (0..num_distributors)
             .map(|i| args.sender_seed_offset + 900_000 + i as u64)
             .collect();
-        let distributors: Vec<(TxPrivateKey, Address)> =
+        let distributors: Vec<(HashChainAccount, Address)> =
             keygen_pool.map_collect_vec(&dist_seeds, |&seed| {
-                let sk = signing_key_from_seed(seed);
-                let addr = derive_address::<Sha256, _>(&sk.public_key());
-                (sk, addr)
+                let acct = hc_account_from_seed(seed);
+                let addr = acct.address();
+                (acct, addr)
             });
 
+        let admin_next_keys = admin_acct.key_hashes_range(admin_nonce + 1, 1 + num_distributors);
+        let mut admin_key_cursor = 0usize;
         let contract_addr = admin_addr.create(admin_nonce);
-        let mut stage1_batch: Vec<SignedTx<TxPublicKey>> = Vec::with_capacity(1 + num_distributors);
-        let deploy_tx = UnsignedTx {
-            chain_id: args.chain_id,
-            nonce: admin_nonce,
-            gas_limit: if args.clob { 500_000 } else { 250_000 },
-            max_fee_per_gas: DEFAULT_BASE_FEE,
-            to: None,
-            value: U256::ZERO,
-            data: if args.clob {
-                clob_contract_initcode()
-            } else {
-                jit_bench_initcode()
+        let mut stage1_batch: Vec<SignedTx> = Vec::with_capacity(1 + num_distributors);
+        let deploy_tx = sign_hc_tx(
+            UnsignedTx {
+                chain_id: args.chain_id,
+                nonce: admin_nonce,
+                gas_limit: if args.clob { 500_000 } else { 250_000 },
+                max_fee_per_gas: DEFAULT_BASE_FEE,
+                to: None,
+                value: U256::ZERO,
+                data: if args.clob {
+                    clob_contract_initcode()
+                } else {
+                    jit_bench_initcode()
+                },
+                access_list: vec![AccessListEntry::write(contract_addr, Vec::new())],
             },
-            access_list: vec![AccessListEntry::write(contract_addr, Vec::new())],
-        }
-        .sign::<Sha256, _>(&admin_sk);
+            &admin_acct,
+            admin_next_keys[admin_key_cursor],
+        );
+        admin_key_cursor += 1;
         let deploy_hash = format!(
             "{:#x}",
             commonware_evm::indexer::digest_to_b256(deploy_tx.hash::<Sha256>().as_ref())
@@ -899,17 +900,21 @@ async fn async_main() -> anyhow::Result<()> {
         let eth_unit = U256::from(10u64).pow(U256::from(18u64));
         let dist_fund = U256::from(4_000u64) * eth_unit;
         for (_, daddr) in &distributors {
-            let tx = UnsignedTx {
-                chain_id: args.chain_id,
-                nonce: admin_nonce,
-                gas_limit: 26_000,
-                max_fee_per_gas: DEFAULT_BASE_FEE,
-                to: Some(*daddr),
-                value: dist_fund,
-                data: Bytes::new(),
-                access_list: vec![AccessListEntry::write(*daddr, Vec::new())],
-            }
-            .sign::<Sha256, _>(&admin_sk);
+            let tx = sign_hc_tx(
+                UnsignedTx {
+                    chain_id: args.chain_id,
+                    nonce: admin_nonce,
+                    gas_limit: 26_000,
+                    max_fee_per_gas: DEFAULT_BASE_FEE,
+                    to: Some(*daddr),
+                    value: dist_fund,
+                    data: Bytes::new(),
+                    access_list: vec![AccessListEntry::write(*daddr, Vec::new())],
+                },
+                &admin_acct,
+                admin_next_keys[admin_key_cursor],
+            );
+            admin_key_cursor += 1;
             stage1_batch.push(tx);
             admin_nonce += 1;
         }
@@ -957,22 +962,27 @@ async fn async_main() -> anyhow::Result<()> {
             let txs_url = txs_urls[d_idx % txs_urls.len()].clone();
             let chain_id = args.chain_id;
             fund_handles.push(tokio::spawn(async move {
+                let dist_next_keys = d_sk.key_hashes_range(1, targets.len());
                 let mut nonce = 0u64;
                 for chunk in targets.chunks(256) {
-                    let batch: Vec<SignedTx<TxPublicKey>> = chunk
+                    let batch: Vec<SignedTx> = chunk
                         .iter()
                         .map(|&to| {
-                            let tx = UnsignedTx {
-                                chain_id,
-                                nonce,
-                                gas_limit: 26_000,
-                                max_fee_per_gas: DEFAULT_BASE_FEE,
-                                to: Some(to),
-                                value: sender_fund,
-                                data: Bytes::new(),
-                                access_list: vec![AccessListEntry::write(to, Vec::new())],
-                            }
-                            .sign::<Sha256, _>(&d_sk);
+                            let next_k = dist_next_keys[nonce as usize];
+                            let tx = sign_hc_tx(
+                                UnsignedTx {
+                                    chain_id,
+                                    nonce,
+                                    gas_limit: 26_000,
+                                    max_fee_per_gas: DEFAULT_BASE_FEE,
+                                    to: Some(to),
+                                    value: sender_fund,
+                                    data: Bytes::new(),
+                                    access_list: vec![AccessListEntry::write(to, Vec::new())],
+                                },
+                                &d_sk,
+                                next_k,
+                            );
                             nonce += 1;
                             tx
                         })
@@ -1117,7 +1127,7 @@ async fn async_main() -> anyhow::Result<()> {
                          duration_secs: u64,
                          client: reqwest::Client,
                          txs_url: String,
-                         senders: Arc<Vec<(TxPrivateKey, Address)>>,
+                         senders: Arc<Vec<HashChainAccount>>,
                          recipients: Arc<Vec<Address>>,
                          nonces: Arc<Vec<AtomicU64>>,
                          concurrency: usize,
@@ -1160,7 +1170,7 @@ async fn async_main() -> anyhow::Result<()> {
                         for _ in 0..effective_batch {
                             let s_idx = my_senders[offset % my_senders.len()];
                             offset += 1;
-                            let (ref sk, _) = senders[s_idx];
+                            let acct = &senders[s_idx];
                             let nonce = nonces[s_idx].load(Ordering::Relaxed);
                             let tx = build_unsigned_tx(
                                 mode,
@@ -1171,7 +1181,8 @@ async fn async_main() -> anyhow::Result<()> {
                                 recipients[s_idx],
                                 clob_markets,
                             );
-                            batch.push(tx.sign::<Sha256, _>(sk));
+                            let next_k = acct.key_hash(nonce + 1);
+                            batch.push(sign_hc_tx(tx, acct, next_k));
                             batch_senders.push((s_idx, nonce));
                         }
                         let payload = batch.encode();

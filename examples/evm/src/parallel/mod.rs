@@ -46,6 +46,42 @@ const OSAKA_TX_GAS_LIMIT_CAP: u64 = 16_777_216;
 /// for any contract call, precompile call, CREATE, or invalid/edge-case tx so
 /// the caller falls back to full evm2 execution with 100% identical semantics.
 #[inline]
+const fn apply_hc_update_to_record(
+    rec: &mut AccountRecord,
+    hc_update: (Option<[u8; 16]>, [u8; 16]),
+) {
+    let (label_opt, next_key) = hc_update;
+    if let Some(label) = label_opt {
+        rec.hc_label = label;
+    }
+    rec.hc_key = next_key;
+}
+
+/// Preserves existing hash-chain account state `(hc_label, hc_key)` across `evm2`
+/// account updates and applies every executed transaction's key rotation in block order.
+fn finalize_hash_chain_accounts(
+    snapshot: &PrewarmSnapshot,
+    overlay: &mut StateDiff,
+    updates: impl Iterator<Item = (Address, (Option<[u8; 16]>, [u8; 16]))>,
+) {
+    for (addr, opt_rec) in overlay.accounts.iter_mut() {
+        if let Some(rec) = opt_rec.as_mut()
+            && rec.hc_label == [0u8; 16]
+            && let Some(Some(prev)) = snapshot.get_account(addr)
+            && prev.hc_label != [0u8; 16]
+        {
+            rec.hc_label = prev.hc_label;
+            rec.hc_key = prev.hc_key;
+        }
+    }
+    for (sender, hc_update) in updates {
+        if let Some(Some(rec)) = overlay.accounts.get_mut(&sender) {
+            apply_hc_update_to_record(rec, hc_update);
+        }
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn try_execute_eoa_fast_path(
     orig_idx: usize,
@@ -55,6 +91,7 @@ fn try_execute_eoa_fast_path(
     rights: &TxAccessRights,
     sender: Address,
     tx: &UnsignedTx,
+    sender_hc_update: (Option<[u8; 16]>, [u8; 16]),
     chunk_diff: &mut FlatDiff,
 ) -> Option<TxExecSummary> {
     let dest = tx.to?;
@@ -125,18 +162,24 @@ fn try_execute_eoa_fast_path(
     let new_nonce = sender_acc.nonce.checked_add(1)?;
 
     if dest == sender {
-        let new_sender = AccountRecord {
+        let mut new_sender = AccountRecord {
             nonce: new_nonce,
             balance: sender_acc.balance - fee_burned,
             code_hash: KECCAK256_EMPTY,
+            hc_label: sender_acc.hc_label,
+            hc_key: sender_acc.hc_key,
         };
+        apply_hc_update_to_record(&mut new_sender, sender_hc_update);
         chunk_diff.accounts.push((sender, Some(new_sender)));
     } else {
-        let new_sender = AccountRecord {
+        let mut new_sender = AccountRecord {
             nonce: new_nonce,
             balance: sender_acc.balance - fee_burned - tx.value,
             code_hash: KECCAK256_EMPTY,
+            hc_label: sender_acc.hc_label,
+            hc_key: sender_acc.hc_key,
         };
+        apply_hc_update_to_record(&mut new_sender, sender_hc_update);
         chunk_diff.accounts.push((sender, Some(new_sender)));
         if !tx.value.is_zero() {
             let new_dest_balance = dest_acc.balance.checked_add(tx.value)?;
@@ -144,6 +187,8 @@ fn try_execute_eoa_fast_path(
                 nonce: dest_acc.nonce,
                 balance: new_dest_balance,
                 code_hash: KECCAK256_EMPTY,
+                hc_label: dest_acc.hc_label,
+                hc_key: dest_acc.hc_key,
             };
             chunk_diff.accounts.push((dest, Some(new_dest)));
         }
@@ -309,9 +354,9 @@ pub struct VerifyLeanExecutionOutput<H: Hasher> {
 
 /// Output of executing a full block (either during proposal or verification).
 #[derive(Clone, Debug)]
-pub struct BlockExecutionOutput<H: Hasher, P: PublicKey> {
+pub struct BlockExecutionOutput<H: Hasher> {
     /// Accepted transactions included in the block, in canonical block order.
-    pub accepted_txs: Vec<VerifiedTx<H, P>>,
+    pub accepted_txs: Vec<VerifiedTx<H>>,
     /// Candidate transactions rejected during block building (empty on verify).
     pub rejected_txs: Vec<(Address, u64)>,
     /// Ordered execution receipts matching `accepted_txs`.
@@ -372,12 +417,7 @@ struct ChunkProposeBatch {
     chunk_gas: u64,
 }
 
-fn execute_chunk_propose_generic<
-    H: Hasher,
-    ValP: PublicKey,
-    TxP: PublicKey,
-    T: AsRef<VerifiedTx<H, TxP>>,
->(
+fn execute_chunk_propose_generic<H: Hasher, ValP: PublicKey, T: AsRef<VerifiedTx<H>>>(
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     overlay: &StateDiff,
@@ -406,6 +446,7 @@ fn execute_chunk_propose_generic<
             &rights.borrow(),
             vtx.sender,
             vtx.tx(),
+            vtx.signed.auth.hash_chain_update(),
             &mut chunk_diff,
         ) {
             chunk_gas = chunk_gas.saturating_add(summary.gas_used);
@@ -456,9 +497,10 @@ trait VerifyTxInput<H: Hasher> {
     fn sender(&self) -> Address;
     fn hash(&self) -> H::Digest;
     fn tx(&self) -> &UnsignedTx;
+    fn hc_update(&self) -> (Option<[u8; 16]>, [u8; 16]);
 }
 
-impl<H: Hasher, P: PublicKey> VerifyTxInput<H> for VerifiedTx<H, P> {
+impl<H: Hasher> VerifyTxInput<H> for VerifiedTx<H> {
     #[inline]
     fn sender(&self) -> Address {
         self.sender
@@ -471,9 +513,13 @@ impl<H: Hasher, P: PublicKey> VerifyTxInput<H> for VerifiedTx<H, P> {
     fn tx(&self) -> &UnsignedTx {
         self.tx()
     }
+    #[inline]
+    fn hc_update(&self) -> (Option<[u8; 16]>, [u8; 16]) {
+        self.signed.auth.hash_chain_update()
+    }
 }
 
-impl<H: Hasher, P: PublicKey> VerifyTxInput<H> for VerifiedTxRef<'_, H, P> {
+impl<H: Hasher> VerifyTxInput<H> for VerifiedTxRef<'_, H> {
     #[inline]
     fn sender(&self) -> Address {
         self.sender
@@ -485,6 +531,10 @@ impl<H: Hasher, P: PublicKey> VerifyTxInput<H> for VerifiedTxRef<'_, H, P> {
     #[inline]
     fn tx(&self) -> &UnsignedTx {
         self.tx()
+    }
+    #[inline]
+    fn hc_update(&self) -> (Option<[u8; 16]>, [u8; 16]) {
+        self.signed.auth.hash_chain_update()
     }
 }
 
@@ -518,6 +568,7 @@ fn execute_chunk_verify_generic<H: Hasher, ValP: PublicKey, T: VerifyTxInput<H>>
             &rights.borrow(),
             sender,
             tx,
+            vtx.hc_update(),
             &mut chunk_diff,
         ) {
             summaries.push(summary);
@@ -551,23 +602,23 @@ fn execute_chunk_verify_generic<H: Hasher, ValP: PublicKey, T: VerifyTxInput<H>>
 /// insufficient balance, gas exhaustion over block limit, or access-list
 /// violation) are skipped and reported in `rejected_txs` so valid concurrent
 /// transactions in the same wave still commit.
-pub fn execute_block_propose<H, P, S>(
+pub fn execute_block_propose<H, ValP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    candidates: &[VerifiedTx<H, P>],
-) -> BlockExecutionOutput<H, P>
+    candidates: &[VerifiedTx<H>],
+) -> BlockExecutionOutput<H>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
     S: Strategy,
 {
     let schedule_inputs: Vec<(Address, &crate::types::UnsignedTx)> =
         candidates.iter().map(|tx| (tx.sender, tx.tx())).collect();
     let schedule = WaveSchedule::build(&schedule_inputs);
-    execute_block_propose_scheduled(
+    execute_block_propose_scheduled::<H, ValP, S>(
         strategy,
         block_ctx,
         snapshot,
@@ -581,22 +632,21 @@ where
 /// Executes candidate transactions using a pre-built [`WaveSchedule`].
 /// Executes Arc-wrapped candidate transactions without cloning VerifiedTx
 /// before or after execution, folding PendingStates on worker threads in parallel.
-pub fn execute_block_propose_arcs<H, ValP, TxP, S>(
+pub fn execute_block_propose_arcs<H, ValP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    candidates: &[Arc<VerifiedTx<H, TxP>>],
+    candidates: &[Arc<VerifiedTx<H>>],
     schedule: &WaveSchedule,
 ) -> ProposeArcExecutionOutput<H>
 where
     H: Hasher,
     ValP: PublicKey,
-    TxP: PublicKey,
     S: Strategy,
 {
-    execute_block_propose_generic::<H, ValP, TxP, S, _>(
+    execute_block_propose_generic::<H, ValP, S, _>(
         strategy,
         block_ctx,
         snapshot,
@@ -607,7 +657,7 @@ where
     )
 }
 
-fn execute_block_propose_generic<H, ValP, TxP, S, T>(
+fn execute_block_propose_generic<H, ValP, S, T>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
@@ -619,9 +669,8 @@ fn execute_block_propose_generic<H, ValP, TxP, S, T>(
 where
     H: Hasher,
     ValP: PublicKey,
-    TxP: PublicKey,
     S: Strategy,
-    T: AsRef<VerifiedTx<H, TxP>> + Sync,
+    T: AsRef<VerifiedTx<H>> + Sync,
 {
     let wave_count = schedule.num_waves();
     let wave_sizes: Vec<usize> = schedule.waves().map(<[usize]>::len).collect();
@@ -692,9 +741,17 @@ where
                 }
             }
             drop(evm);
-            let diff = Rc::try_unwrap(local_overlay)
+            let mut diff = Rc::try_unwrap(local_overlay)
                 .expect("unique component overlay ownership")
                 .into_inner();
+            finalize_hash_chain_accounts(
+                snapshot,
+                &mut diff,
+                accepted.iter().map(|s| {
+                    let v = candidates[s.orig_idx].as_ref();
+                    (v.sender, v.signed.auth.hash_chain_update())
+                }),
+            );
             ComponentProposeBin {
                 accepted,
                 rejected,
@@ -841,7 +898,7 @@ where
             let overlay_guard = overlay.borrow();
             let overlay_ref: &StateDiff = &overlay_guard;
             let run_chunk = |chunk: &&[usize]| {
-                execute_chunk_propose_generic::<H, ValP, TxP, T>(
+                execute_chunk_propose_generic::<H, ValP, T>(
                     block_ctx,
                     snapshot,
                     overlay_ref,
@@ -898,7 +955,7 @@ where
         }
     }
     drop(seq_evm);
-    let overlay = Rc::try_unwrap(overlay)
+    let mut overlay = Rc::try_unwrap(overlay)
         .expect("unique overlay ownership")
         .into_inner();
 
@@ -926,6 +983,14 @@ where
         accepted_indices.push(summary.orig_idx);
     }
 
+    finalize_hash_chain_accounts(
+        snapshot,
+        &mut overlay,
+        accepted_indices.iter().map(|&i| {
+            let v = candidates[i].as_ref();
+            (v.sender, v.signed.auth.hash_chain_update())
+        }),
+    );
     ProposeArcExecutionOutput {
         accepted_indices,
         rejected_txs,
@@ -937,21 +1002,21 @@ where
     }
 }
 
-pub fn execute_block_propose_scheduled<H, P, S>(
+pub fn execute_block_propose_scheduled<H, ValP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    candidates: &[VerifiedTx<H, P>],
+    candidates: &[VerifiedTx<H>],
     schedule: &WaveSchedule,
-) -> BlockExecutionOutput<H, P>
+) -> BlockExecutionOutput<H>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
     S: Strategy,
 {
-    let lean = execute_block_propose_generic::<H, P, P, S, _>(
+    let lean = execute_block_propose_generic::<H, ValP, S, _>(
         strategy,
         block_ctx,
         snapshot,
@@ -980,23 +1045,23 @@ where
 ///
 /// Returns `None` if any transaction fails validation/execution, violates its
 /// mandatory access list, or causes total block gas to exceed `block_ctx.gas_limit`.
-pub fn execute_block_verify<H, P, S>(
+pub fn execute_block_verify<H, ValP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    txs: &[VerifiedTx<H, P>],
-) -> Option<BlockExecutionOutput<H, P>>
+    txs: &[VerifiedTx<H>],
+) -> Option<BlockExecutionOutput<H>>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
     S: Strategy,
 {
     let schedule_inputs: Vec<(Address, &crate::types::UnsignedTx)> =
         txs.iter().map(|tx| (tx.sender, tx.tx())).collect();
     let schedule = WaveSchedule::build(&schedule_inputs);
-    execute_block_verify_scheduled(
+    execute_block_verify_scheduled::<H, ValP, S>(
         strategy,
         block_ctx,
         snapshot,
@@ -1011,22 +1076,21 @@ where
 /// Verification execution returning only receipts, state diff, and gas
 /// without cloning the verified transaction vector.
 /// Zero-clone verification execution operating directly on borrowed VerifiedTxRef views.
-pub fn execute_block_verify_refs<H, ValP, TxP, S>(
+pub fn execute_block_verify_refs<H, ValP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    txs: &[VerifiedTxRef<'_, H, TxP>],
+    txs: &[VerifiedTxRef<'_, H>],
     schedule: &WaveSchedule,
 ) -> Option<VerifyLeanExecutionOutput<H>>
 where
     H: Hasher,
     ValP: PublicKey,
-    TxP: PublicKey,
     S: Strategy,
 {
-    execute_block_verify_generic::<H, ValP, S, VerifiedTxRef<'_, H, TxP>>(
+    execute_block_verify_generic::<H, ValP, S, VerifiedTxRef<'_, H>>(
         strategy,
         block_ctx,
         snapshot,
@@ -1037,21 +1101,21 @@ where
     )
 }
 
-pub fn execute_block_verify_lean<H, P, S>(
+pub fn execute_block_verify_lean<H, ValP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    txs: &[VerifiedTx<H, P>],
+    txs: &[VerifiedTx<H>],
     schedule: &WaveSchedule,
 ) -> Option<VerifyLeanExecutionOutput<H>>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
     S: Strategy,
 {
-    execute_block_verify_generic::<H, P, S, VerifiedTx<H, P>>(
+    execute_block_verify_generic::<H, ValP, S, VerifiedTx<H>>(
         strategy,
         block_ctx,
         snapshot,
@@ -1125,9 +1189,17 @@ where
                 bin_summaries.push(TxExecSummary::from_outcome(idx, &outcome));
             }
             drop(evm);
-            let diff = Rc::try_unwrap(local_overlay)
+            let mut diff = Rc::try_unwrap(local_overlay)
                 .expect("unique component overlay ownership")
                 .into_inner();
+            finalize_hash_chain_accounts(
+                snapshot,
+                &mut diff,
+                bin_summaries.iter().map(|s| {
+                    let v = &txs[s.orig_idx];
+                    (v.sender(), v.hc_update())
+                }),
+            );
             Ok::<_, ()>((bin_summaries, diff))
         };
         let bin_results: Vec<(Vec<TxExecSummary>, StateDiff)> = if bins.len() <= 1 {
@@ -1278,7 +1350,7 @@ where
         }
     }
     drop(seq_evm);
-    let overlay = Rc::try_unwrap(overlay)
+    let mut overlay = Rc::try_unwrap(overlay)
         .expect("unique overlay ownership")
         .into_inner();
 
@@ -1304,6 +1376,11 @@ where
         });
     }
 
+    finalize_hash_chain_accounts(
+        snapshot,
+        &mut overlay,
+        txs.iter().map(|v| (v.sender(), v.hc_update())),
+    );
     Some(VerifyLeanExecutionOutput {
         receipts,
         gas_used: cumulative_gas,
@@ -1375,6 +1452,7 @@ fn eval_eoa_direct_slot(
     dest_acc: AccountRecord,
     same_account: bool,
     tx: &UnsignedTx,
+    sender_hc_update: (Option<[u8; 16]>, [u8; 16]),
 ) -> Result<(u64, AccountRecord, Option<AccountRecord>), ()> {
     let dest = tx.to.ok_or(())?;
     if !tx.data.is_empty() || dest.as_slice()[..18] == [0u8; 18] {
@@ -1411,27 +1489,32 @@ fn eval_eoa_direct_slot(
     let fee_burned = U256::from(gas_used).checked_mul(gas_price).ok_or(())?;
     let new_nonce = sender_acc.nonce.checked_add(1).ok_or(())?;
     if same_account {
-        Ok((
-            gas_used,
-            AccountRecord {
-                nonce: new_nonce,
-                balance: sender_acc.balance - fee_burned,
-                code_hash: KECCAK256_EMPTY,
-            },
-            None,
-        ))
+        let mut new_sender = AccountRecord {
+            nonce: new_nonce,
+            balance: sender_acc.balance - fee_burned,
+            code_hash: KECCAK256_EMPTY,
+            hc_label: sender_acc.hc_label,
+            hc_key: sender_acc.hc_key,
+        };
+        apply_hc_update_to_record(&mut new_sender, sender_hc_update);
+        Ok((gas_used, new_sender, None))
     } else {
-        let new_sender = AccountRecord {
+        let mut new_sender = AccountRecord {
             nonce: new_nonce,
             balance: sender_acc.balance - fee_burned - tx.value,
             code_hash: KECCAK256_EMPTY,
+            hc_label: sender_acc.hc_label,
+            hc_key: sender_acc.hc_key,
         };
+        apply_hc_update_to_record(&mut new_sender, sender_hc_update);
         let new_dest = if !tx.value.is_zero() {
             let new_dest_balance = dest_acc.balance.checked_add(tx.value).ok_or(())?;
             Some(AccountRecord {
                 nonce: dest_acc.nonce,
                 balance: new_dest_balance,
                 code_hash: KECCAK256_EMPTY,
+                hc_label: dest_acc.hc_label,
+                hc_key: dest_acc.hc_key,
             })
         } else {
             None
@@ -1444,18 +1527,17 @@ fn eval_eoa_direct_slot(
 /// pure-EOA blocks. Eliminates `snapshot.accounts`, `overlay.accounts`, serial
 /// `Receipt` assembly, and (on validators) `StateDiff` construction entirely.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_block_propose_fast_eoa<H, P, S>(
+pub fn execute_block_propose_fast_eoa<H, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     rw_acc_vals: &[Option<AccountRecord>],
     eoa_fast_slots: &[(u32, u32)],
-    candidates: &[Arc<VerifiedTx<H, P>>],
+    candidates: &[Arc<VerifiedTx<H>>],
     need_state_diff: bool,
     writable_addrs: &[Address],
 ) -> Option<FastEoaProposeOutput<H>>
 where
     H: Hasher,
-    P: PublicKey,
     S: Strategy,
 {
     let n = candidates.len();
@@ -1515,7 +1597,14 @@ where
             } else {
                 rw_acc_vals[d_slot as usize].unwrap_or_default()
             };
-            match eval_eoa_direct_slot(block_ctx, sender_acc, dest_acc, same, tx) {
+            match eval_eoa_direct_slot(
+                block_ctx,
+                sender_acc,
+                dest_acc,
+                same,
+                tx,
+                vtx.signed.auth.hash_chain_update(),
+            ) {
                 Ok((gas_used, new_sender, new_dest)) => {
                     chunk_gas = chunk_gas.saturating_add(gas_used);
                     if let Some(slabs) = slab_updates.as_mut() {
@@ -1661,18 +1750,17 @@ where
 /// Direct slot-indexed parallel verification execution for conflict-free
 /// single-wave pure-EOA blocks.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_block_verify_fast_eoa<H, P, S>(
+pub fn execute_block_verify_fast_eoa<H, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     rw_acc_vals: &[Option<AccountRecord>],
     eoa_fast_slots: &[(u32, u32)],
-    txs: &[VerifiedTxRef<'_, H, P>],
+    txs: &[VerifiedTxRef<'_, H>],
     need_state_diff: bool,
     writable_addrs: &[Address],
 ) -> Option<FastEoaVerifyOutput<H>>
 where
     H: Hasher,
-    P: PublicKey,
     S: Strategy,
 {
     let n = txs.len();
@@ -1728,8 +1816,14 @@ where
             } else {
                 rw_acc_vals[d_slot as usize].unwrap_or_default()
             };
-            let (gas_used, new_sender, new_dest) =
-                eval_eoa_direct_slot(block_ctx, sender_acc, dest_acc, same, tx)?;
+            let (gas_used, new_sender, new_dest) = eval_eoa_direct_slot(
+                block_ctx,
+                sender_acc,
+                dest_acc,
+                same,
+                tx,
+                vtx.signed.auth.hash_chain_update(),
+            )?;
             chunk_gas = chunk_gas.checked_add(gas_used).ok_or(())?;
             if let Some(slabs) = slab_updates.as_mut() {
                 slabs[(s_slot as usize) / slab_stride].push((s_slot, new_sender));
@@ -1866,21 +1960,21 @@ where
     })
 }
 
-pub fn execute_block_verify_scheduled<H, P, S>(
+pub fn execute_block_verify_scheduled<H, ValP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    txs: &[VerifiedTx<H, P>],
+    txs: &[VerifiedTx<H>],
     schedule: &WaveSchedule,
-) -> Option<BlockExecutionOutput<H, P>>
+) -> Option<BlockExecutionOutput<H>>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
     S: Strategy,
 {
-    let lean = execute_block_verify_lean(
+    let lean = execute_block_verify_lean::<H, ValP, S>(
         strategy,
         block_ctx,
         snapshot,
@@ -1903,12 +1997,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AccessListEntry, AccessMode, AccountRecord, UnsignedTx, derive_address};
+    use crate::types::{AccessListEntry, AccessMode, AccountRecord, HashChainAccount, UnsignedTx};
     use alloy_primitives::{Bytes, U256, keccak256};
-    use commonware_cryptography::{Sha256, Signer as _, ed25519};
+    use commonware_cryptography::{Sha256, ed25519};
     use commonware_parallel::{Rayon, Sequential};
     use commonware_utils::NZUsize;
     use evm2::interpreter::op;
+
+    fn hc_acct(seed: u64) -> HashChainAccount {
+        HashChainAccount::from_seed(seed)
+    }
+
+    fn sign_init(tx: UnsignedTx, acct: &HashChainAccount) -> VerifiedTx<Sha256> {
+        let next_key = acct.key_hash(tx.nonce + 1);
+        tx.sign_hash_chain_init::<Sha256>(acct, next_key)
+            .verify::<Sha256>()
+            .expect("valid WOTS+C init tx")
+    }
 
     /// Runtime bytecode that reads slot `calldataload(0)`, adds 1, and stores it back.
     fn counter_bytecode() -> Bytes {
@@ -1936,18 +2041,14 @@ mod tests {
         snapshot.bytecodes.insert(code_hash, code);
         snapshot.insert_account(
             contract,
-            Some(AccountRecord {
-                nonce: 1,
-                balance: U256::ZERO,
-                code_hash,
-            }),
+            Some(AccountRecord::new_contract(1, U256::ZERO, code_hash)),
         );
 
         // 16 distinct senders calling the same counter contract: 8 disjoint slots, 2 increments each.
-        let signers: Vec<_> = (0..16u64).map(ed25519::PrivateKey::from_seed).collect();
+        let accts: Vec<_> = (0..16u64).map(hc_acct).collect();
         let mut txs = Vec::new();
-        for (i, signer) in signers.iter().enumerate() {
-            let sender = derive_address::<Sha256, _>(&signer.public_key());
+        for (i, acct) in accts.iter().enumerate() {
+            let sender = acct.address();
             snapshot.insert_account(
                 sender,
                 Some(AccountRecord::new_eoa(
@@ -1956,22 +2057,22 @@ mod tests {
                 )),
             );
             let slot = U256::from((i % 8) as u64);
-            let tx = UnsignedTx {
-                chain_id: 13370,
-                nonce: 0,
-                gas_limit: 100_000,
-                max_fee_per_gas: 1_000_000_000,
-                to: Some(contract),
-                value: U256::ZERO,
-                data: Bytes::copy_from_slice(&slot.to_be_bytes::<32>()),
-                access_list: vec![AccessListEntry::read(
-                    contract,
-                    vec![(slot, AccessMode::Write)],
-                )],
-            }
-            .sign::<Sha256, _>(signer)
-            .verify::<Sha256>()
-            .unwrap();
+            let tx = sign_init(
+                UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 0,
+                    gas_limit: 100_000,
+                    max_fee_per_gas: 1_000_000_000,
+                    to: Some(contract),
+                    value: U256::ZERO,
+                    data: Bytes::copy_from_slice(&slot.to_be_bytes::<32>()),
+                    access_list: vec![AccessListEntry::read(
+                        contract,
+                        vec![(slot, AccessMode::Write)],
+                    )],
+                },
+                acct,
+            );
             txs.push(tx);
         }
 
@@ -2031,18 +2132,14 @@ mod tests {
         let contract = Address::repeat_byte(0xc1);
         let code = counter_bytecode();
         let code_hash = keccak256(&code);
-        let signer = ed25519::PrivateKey::from_seed(55);
-        let sender = derive_address::<Sha256, _>(&signer.public_key());
+        let acct = hc_acct(55);
+        let sender = acct.address();
 
         let mut snapshot = PrewarmSnapshot::default();
         snapshot.bytecodes.insert(code_hash, code);
         snapshot.insert_account(
             contract,
-            Some(AccountRecord {
-                nonce: 1,
-                balance: U256::ZERO,
-                code_hash,
-            }),
+            Some(AccountRecord::new_contract(1, U256::ZERO, code_hash)),
         );
         snapshot.insert_account(
             sender,
@@ -2053,22 +2150,22 @@ mod tests {
         );
 
         // Declares slot 0 as Read only, but contract executes SSTORE on slot 0 -> rejected!
-        let bad_tx = UnsignedTx {
-            chain_id: 13370,
-            nonce: 0,
-            gas_limit: 100_000,
-            max_fee_per_gas: 1_000_000_000,
-            to: Some(contract),
-            value: U256::ZERO,
-            data: Bytes::copy_from_slice(&U256::ZERO.to_be_bytes::<32>()),
-            access_list: vec![AccessListEntry::read(
-                contract,
-                vec![(U256::ZERO, AccessMode::Read)],
-            )],
-        }
-        .sign::<Sha256, _>(&signer)
-        .verify::<Sha256>()
-        .unwrap();
+        let bad_tx = sign_init(
+            UnsignedTx {
+                chain_id: 13370,
+                nonce: 0,
+                gas_limit: 100_000,
+                max_fee_per_gas: 1_000_000_000,
+                to: Some(contract),
+                value: U256::ZERO,
+                data: Bytes::copy_from_slice(&U256::ZERO.to_be_bytes::<32>()),
+                access_list: vec![AccessListEntry::read(
+                    contract,
+                    vec![(U256::ZERO, AccessMode::Read)],
+                )],
+            },
+            &acct,
+        );
 
         let block_ctx = BlockContext {
             chain_id: 13370,
@@ -2095,12 +2192,12 @@ mod tests {
     fn value_transfers_to_precompile_address_schedule_and_match_propose_verify() {
         let target = alloy_primitives::address!("0000000000000000000000000000000000000004");
         let shared = Address::repeat_byte(0x99);
-        let signer_r = ed25519::PrivateKey::from_seed(301);
-        let signer_a = ed25519::PrivateKey::from_seed(302);
-        let signer_b = ed25519::PrivateKey::from_seed(303);
-        let sender_r = derive_address::<Sha256, _>(&signer_r.public_key());
-        let sender_a = derive_address::<Sha256, _>(&signer_a.public_key());
-        let sender_b = derive_address::<Sha256, _>(&signer_b.public_key());
+        let acct_r = hc_acct(301);
+        let acct_a = hc_acct(302);
+        let acct_b = hc_acct(303);
+        let sender_r = acct_r.address();
+        let sender_a = acct_a.address();
+        let sender_b = acct_b.address();
 
         let mut snapshot = PrewarmSnapshot::default();
         let ten_eth = U256::from(10_000_000_000_000_000_000_u128);
@@ -2111,48 +2208,48 @@ mod tests {
         snapshot.insert_account(target, None);
         snapshot.insert_account(shared, None);
 
-        let tx_r = UnsignedTx {
-            chain_id: 13370,
-            nonce: 0,
-            gas_limit: 40_000,
-            max_fee_per_gas: 1_000_000_000,
-            to: Some(shared),
-            value: U256::from(1u64),
-            data: Bytes::new(),
-            access_list: vec![AccessListEntry::write(shared, vec![])],
-        }
-        .sign::<Sha256, _>(&signer_r)
-        .verify::<Sha256>()
-        .unwrap();
-        let tx_a = UnsignedTx {
-            chain_id: 13370,
-            nonce: 0,
-            gas_limit: 50_000,
-            max_fee_per_gas: 1_000_000_000,
-            to: Some(target),
-            value: U256::from(100u64),
-            data: Bytes::new(),
-            access_list: vec![
-                AccessListEntry::write(shared, vec![]),
-                AccessListEntry::write(target, vec![]),
-            ],
-        }
-        .sign::<Sha256, _>(&signer_a)
-        .verify::<Sha256>()
-        .unwrap();
-        let tx_b = UnsignedTx {
-            chain_id: 13370,
-            nonce: 0,
-            gas_limit: 40_000,
-            max_fee_per_gas: 1_000_000_000,
-            to: Some(target),
-            value: U256::from(250u64),
-            data: Bytes::new(),
-            access_list: vec![AccessListEntry::write(target, vec![])],
-        }
-        .sign::<Sha256, _>(&signer_b)
-        .verify::<Sha256>()
-        .unwrap();
+        let tx_r = sign_init(
+            UnsignedTx {
+                chain_id: 13370,
+                nonce: 0,
+                gas_limit: 40_000,
+                max_fee_per_gas: 1_000_000_000,
+                to: Some(shared),
+                value: U256::from(1u64),
+                data: Bytes::new(),
+                access_list: vec![AccessListEntry::write(shared, vec![])],
+            },
+            &acct_r,
+        );
+        let tx_a = sign_init(
+            UnsignedTx {
+                chain_id: 13370,
+                nonce: 0,
+                gas_limit: 50_000,
+                max_fee_per_gas: 1_000_000_000,
+                to: Some(target),
+                value: U256::from(100u64),
+                data: Bytes::new(),
+                access_list: vec![
+                    AccessListEntry::write(shared, vec![]),
+                    AccessListEntry::write(target, vec![]),
+                ],
+            },
+            &acct_a,
+        );
+        let tx_b = sign_init(
+            UnsignedTx {
+                chain_id: 13370,
+                nonce: 0,
+                gas_limit: 40_000,
+                max_fee_per_gas: 1_000_000_000,
+                to: Some(target),
+                value: U256::from(250u64),
+                data: Bytes::new(),
+                access_list: vec![AccessListEntry::write(target, vec![])],
+            },
+            &acct_b,
+        );
 
         let block_ctx = BlockContext {
             chain_id: 13370,
@@ -2202,14 +2299,14 @@ mod tests {
 
     #[test]
     fn eoa_fast_path_matches_evm2_bit_for_bit() {
-        let s1 = ed25519::PrivateKey::from_seed(101);
-        let s2 = ed25519::PrivateKey::from_seed(102);
-        let s3 = ed25519::PrivateKey::from_seed(103);
-        let s4 = ed25519::PrivateKey::from_seed(104);
-        let a1 = derive_address::<Sha256, _>(&s1.public_key());
-        let a2 = derive_address::<Sha256, _>(&s2.public_key());
-        let a3 = derive_address::<Sha256, _>(&s3.public_key());
-        let a4 = derive_address::<Sha256, _>(&s4.public_key());
+        let s1 = hc_acct(101);
+        let s2 = hc_acct(102);
+        let s3 = hc_acct(103);
+        let s4 = hc_acct(104);
+        let a1 = s1.address();
+        let a2 = s2.address();
+        let a3 = s3.address();
+        let a4 = s4.address();
         let new_dest = Address::repeat_byte(0x99);
         let zero_dest = Address::repeat_byte(0x88);
         let existing_dest = Address::repeat_byte(0x77);
@@ -2232,61 +2329,61 @@ mod tests {
         snapshot.insert_account(zero_dest, None);
 
         let txs = vec![
-            UnsignedTx {
-                chain_id: 13370,
-                nonce: 0,
-                gas_limit: 30_000,
-                max_fee_per_gas: 2_000_000_000,
-                to: Some(new_dest),
-                value: U256::from(12345u64),
-                data: Bytes::new(),
-                access_list: vec![AccessListEntry::write(new_dest, vec![])],
-            }
-            .sign::<Sha256, _>(&s1)
-            .verify::<Sha256>()
-            .unwrap(),
-            UnsignedTx {
-                chain_id: 13370,
-                nonce: 0,
-                gas_limit: 30_000,
-                max_fee_per_gas: 1_500_000_000,
-                to: Some(zero_dest),
-                value: U256::ZERO,
-                data: Bytes::new(),
-                access_list: vec![AccessListEntry::read(zero_dest, vec![])],
-            }
-            .sign::<Sha256, _>(&s2)
-            .verify::<Sha256>()
-            .unwrap(),
-            UnsignedTx {
-                chain_id: 13370,
-                nonce: 0,
-                gas_limit: 40_000,
-                max_fee_per_gas: 1_000_000_000,
-                to: Some(a3),
-                value: U256::from(999u64),
-                data: Bytes::new(),
-                access_list: vec![AccessListEntry::write(
-                    a3,
-                    vec![(U256::from(1u64), AccessMode::Read)],
-                )],
-            }
-            .sign::<Sha256, _>(&s3)
-            .verify::<Sha256>()
-            .unwrap(),
-            UnsignedTx {
-                chain_id: 13370,
-                nonce: 0,
-                gas_limit: 30_000,
-                max_fee_per_gas: 1_000_000_000,
-                to: Some(existing_dest),
-                value: U256::from(700u64),
-                data: Bytes::new(),
-                access_list: vec![AccessListEntry::write(existing_dest, vec![])],
-            }
-            .sign::<Sha256, _>(&s4)
-            .verify::<Sha256>()
-            .unwrap(),
+            sign_init(
+                UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 0,
+                    gas_limit: 30_000,
+                    max_fee_per_gas: 2_000_000_000,
+                    to: Some(new_dest),
+                    value: U256::from(12345u64),
+                    data: Bytes::new(),
+                    access_list: vec![AccessListEntry::write(new_dest, vec![])],
+                },
+                &s1,
+            ),
+            sign_init(
+                UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 0,
+                    gas_limit: 30_000,
+                    max_fee_per_gas: 1_500_000_000,
+                    to: Some(zero_dest),
+                    value: U256::ZERO,
+                    data: Bytes::new(),
+                    access_list: vec![AccessListEntry::read(zero_dest, vec![])],
+                },
+                &s2,
+            ),
+            sign_init(
+                UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 0,
+                    gas_limit: 40_000,
+                    max_fee_per_gas: 1_000_000_000,
+                    to: Some(a3),
+                    value: U256::from(999u64),
+                    data: Bytes::new(),
+                    access_list: vec![AccessListEntry::write(
+                        a3,
+                        vec![(U256::from(1u64), AccessMode::Read)],
+                    )],
+                },
+                &s3,
+            ),
+            sign_init(
+                UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 0,
+                    gas_limit: 30_000,
+                    max_fee_per_gas: 1_000_000_000,
+                    to: Some(existing_dest),
+                    value: U256::from(700u64),
+                    data: Bytes::new(),
+                    access_list: vec![AccessListEntry::write(existing_dest, vec![])],
+                },
+                &s4,
+            ),
         ];
 
         let block_ctx = BlockContext {
@@ -2315,6 +2412,12 @@ mod tests {
             expected_gas += outcome.result.tx_gas_used();
             expected_diff.apply_pending(&outcome.pending_state);
         }
+        finalize_hash_chain_accounts(
+            &snapshot,
+            &mut expected_diff,
+            txs.iter()
+                .map(|v| (v.sender, v.signed.auth.hash_chain_update())),
+        );
 
         let proposed = execute_block_propose::<Sha256, ed25519::PublicKey, _>(
             &Sequential,
@@ -2347,8 +2450,8 @@ mod tests {
         let mut snapshot = PrewarmSnapshot::default();
         let mut txs = Vec::new();
         for i in 0..16u64 {
-            let signer = ed25519::PrivateKey::from_seed(500 + i);
-            let sender = derive_address::<Sha256, _>(&signer.public_key());
+            let acct = hc_acct(500 + i);
+            let sender = acct.address();
             let dest = Address::from_slice(&[(i as u8) + 1; 20]);
             snapshot.insert_account(
                 sender,
@@ -2370,22 +2473,22 @@ mod tests {
             } else {
                 U256::from(1_000 + i)
             };
-            let tx = UnsignedTx {
-                chain_id: 13370,
-                nonce: 0,
-                gas_limit: 26_000,
-                max_fee_per_gas: 1_000_000_000,
-                to: Some(dest),
-                value,
-                data: Bytes::new(),
-                access_list: vec![
-                    AccessListEntry::write(sender, Vec::new()),
-                    AccessListEntry::write(dest, Vec::new()),
-                ],
-            }
-            .sign::<Sha256, _>(&signer)
-            .verify::<Sha256>()
-            .unwrap();
+            let tx = sign_init(
+                UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 0,
+                    gas_limit: 26_000,
+                    max_fee_per_gas: 1_000_000_000,
+                    to: Some(dest),
+                    value,
+                    data: Bytes::new(),
+                    access_list: vec![
+                        AccessListEntry::write(sender, Vec::new()),
+                        AccessListEntry::write(dest, Vec::new()),
+                    ],
+                },
+                &acct,
+            );
             txs.push(tx);
         }
 
@@ -2428,9 +2531,8 @@ mod tests {
         )
         .expect("standard verify");
 
-        let arc_txs: Vec<Arc<VerifiedTx<Sha256, ed25519::PublicKey>>> =
-            txs.iter().cloned().map(Arc::new).collect();
-        let fast_propose = execute_block_propose_fast_eoa::<Sha256, ed25519::PublicKey, _>(
+        let arc_txs: Vec<Arc<VerifiedTx<Sha256>>> = txs.iter().cloned().map(Arc::new).collect();
+        let fast_propose = execute_block_propose_fast_eoa::<Sha256, _>(
             &Sequential,
             &block_ctx,
             &rw_acc_vals,
@@ -2441,11 +2543,11 @@ mod tests {
         )
         .expect("fast propose");
 
-        let ref_txs: Vec<VerifiedTxRef<'_, Sha256, ed25519::PublicKey>> = txs
+        let ref_txs: Vec<VerifiedTxRef<'_, Sha256>> = txs
             .iter()
             .map(|t| VerifiedTxRef::new(&t.signed, t.sender, t.hash))
             .collect();
-        let fast_verify = execute_block_verify_fast_eoa::<Sha256, ed25519::PublicKey, _>(
+        let fast_verify = execute_block_verify_fast_eoa::<Sha256, _>(
             &Sequential,
             &block_ctx,
             &rw_acc_vals,
@@ -2489,8 +2591,8 @@ mod tests {
         for step in 0..32u64 {
             for (m, &dest) in hot_dests.iter().enumerate() {
                 seed += 1;
-                let signer = ed25519::PrivateKey::from_seed(seed);
-                let sender = derive_address::<Sha256, _>(&signer.public_key());
+                let acct = hc_acct(seed);
+                let sender = acct.address();
                 snapshot.insert_account(
                     sender,
                     Some(AccountRecord::new_eoa(
@@ -2498,29 +2600,29 @@ mod tests {
                         U256::from(10_000_000_000_000_000u64),
                     )),
                 );
-                let tx = UnsignedTx {
-                    chain_id: 13370,
-                    nonce: 0,
-                    gas_limit: 30_000,
-                    max_fee_per_gas: 1_000_000_000,
-                    to: Some(dest),
-                    value: U256::from(100 + step + m as u64),
-                    data: Bytes::new(),
-                    access_list: vec![
-                        AccessListEntry::write(dest, Vec::new()),
-                        AccessListEntry::read(shared_ro, Vec::new()),
-                    ],
-                }
-                .sign::<Sha256, _>(&signer)
-                .verify::<Sha256>()
-                .unwrap();
+                let tx = sign_init(
+                    UnsignedTx {
+                        chain_id: 13370,
+                        nonce: 0,
+                        gas_limit: 30_000,
+                        max_fee_per_gas: 1_000_000_000,
+                        to: Some(dest),
+                        value: U256::from(100 + step + m as u64),
+                        data: Bytes::new(),
+                        access_list: vec![
+                            AccessListEntry::write(dest, Vec::new()),
+                            AccessListEntry::read(shared_ro, Vec::new()),
+                        ],
+                    },
+                    &acct,
+                );
                 txs.push(tx);
             }
         }
         for t in 0..64u64 {
             seed += 1;
-            let signer = ed25519::PrivateKey::from_seed(seed);
-            let sender = derive_address::<Sha256, _>(&signer.public_key());
+            let acct = hc_acct(seed);
+            let sender = acct.address();
             let dest = Address::from_slice(&[0x40 + (t as u8); 20]);
             snapshot.insert_account(
                 sender,
@@ -2530,22 +2632,22 @@ mod tests {
                 )),
             );
             snapshot.insert_account(dest, None);
-            let tx = UnsignedTx {
-                chain_id: 13370,
-                nonce: 0,
-                gas_limit: 30_000,
-                max_fee_per_gas: 1_000_000_000,
-                to: Some(dest),
-                value: U256::from(50 + t),
-                data: Bytes::new(),
-                access_list: vec![
-                    AccessListEntry::write(dest, Vec::new()),
-                    AccessListEntry::read(shared_ro, Vec::new()),
-                ],
-            }
-            .sign::<Sha256, _>(&signer)
-            .verify::<Sha256>()
-            .unwrap();
+            let tx = sign_init(
+                UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 0,
+                    gas_limit: 30_000,
+                    max_fee_per_gas: 1_000_000_000,
+                    to: Some(dest),
+                    value: U256::from(50 + t),
+                    data: Bytes::new(),
+                    access_list: vec![
+                        AccessListEntry::write(dest, Vec::new()),
+                        AccessListEntry::read(shared_ro, Vec::new()),
+                    ],
+                },
+                &acct,
+            );
             txs.push(tx);
         }
 

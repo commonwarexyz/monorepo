@@ -24,8 +24,8 @@ use crate::{
         init_node_stack, standard_channels,
     },
     types::{
-        AccessListEntry, AccessMode, Block, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, MAX_PARTICIPANTS,
-        ReceiptStatus, SignedTx, UnsignedTx, derive_address,
+        AccessListEntry, AccessMode, Block, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, HashChainAccount,
+        MAX_PARTICIPANTS, ReceiptStatus, SignedTx, UnsignedTx,
     },
 };
 use alloy_primitives::{Address, Bytes, U256};
@@ -41,7 +41,6 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Sha256, Signer as _,
     certificate::{Provider as _, Scheme as _},
-    ed25519,
     falcon::{self, Falcon512},
 };
 use commonware_glue::{
@@ -70,10 +69,9 @@ use std::{
     time::Duration,
 };
 
-type SimBlock = Block<Sha256, FalconValidatorKey, ReedSolomon<Sha256>, ed25519::PublicKey>;
+type SimBlock = Block<Sha256, FalconValidatorKey, ReedSolomon<Sha256>>;
 type SimCoding = Coding<SimBlock, ReedSolomon<Sha256>, Sha256, FalconValidatorKey>;
-type SimEvent =
-    FinalizedBlockEvent<Sha256, FalconValidatorKey, ReedSolomon<Sha256>, ed25519::PublicKey>;
+type SimEvent = FinalizedBlockEvent<Sha256, FalconValidatorKey, ReedSolomon<Sha256>>;
 
 const SIM_QUOTA: Quota = Quota::per_second(NZU32!(4_096));
 
@@ -138,11 +136,9 @@ struct EvmSimEngine<S: Strategy> {
     observers: Set<FalconValidatorKey>,
     blocks_per_epoch: NonZeroU64,
     genesis_state: GenesisState<FalconValidatorKey>,
-    mempools: Arc<
-        Mutex<BTreeMap<FalconValidatorKey, crate::mempool::Mempool<Sha256, ed25519::PublicKey>>>,
-    >,
+    mempools: Arc<Mutex<BTreeMap<FalconValidatorKey, crate::mempool::Mempool<Sha256>>>>,
     /// Transactions pre-seeded into every voting validator's closed local mempool.
-    initial_txs: Arc<Vec<SignedTx<ed25519::PublicKey>>>,
+    initial_txs: Arc<Vec<SignedTx>>,
     /// Finalized blocks captured by the Secondary Indexer node.
     indexed_events: Arc<Mutex<Vec<SimEvent>>>,
     /// Finalized QMDB roots captured by every node (for agreement assertions).
@@ -163,7 +159,7 @@ impl<S: Strategy> EvmSimEngine<S> {
         blocks_per_epoch: NonZeroU64,
         admin: Address,
         balances: Vec<(Address, U256)>,
-        initial_txs: Vec<SignedTx<ed25519::PublicKey>>,
+        initial_txs: Vec<SignedTx>,
         strategy: S,
     ) -> Self {
         let total_validators = initial_committee + standby_validators;
@@ -269,7 +265,7 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             match pools.entry(public_key.clone()) {
                 Entry::Occupied(e) => e.get().clone(),
                 Entry::Vacant(v) => {
-                    let pool = default_mempool_for_genesis::<Sha256, _, _>(&self.genesis_state);
+                    let pool = default_mempool_for_genesis::<Sha256, _>(&self.genesis_state);
                     if role == NodeRole::Validator {
                         for tx in self.initial_txs.iter() {
                             pool.insert(tx.clone())
@@ -287,7 +283,6 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
                 Sha256,
                 FalconValidatorKey,
                 ReedSolomon<Sha256>,
-                ed25519::PublicKey,
             >,
         >(32);
         let capture_indexer = role == NodeRole::SecondaryIndexer;
@@ -363,13 +358,8 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
     }
 }
 
-fn make_transfer_tx(
-    signer: &ed25519::PrivateKey,
-    nonce: u64,
-    to: Address,
-    value: U256,
-) -> SignedTx<ed25519::PublicKey> {
-    let sender = derive_address::<Sha256, _>(&signer.public_key());
+fn make_transfer_tx(acct: &HashChainAccount, nonce: u64, to: Address, value: U256) -> SignedTx {
+    let sender = acct.address();
     UnsignedTx {
         chain_id: DEFAULT_CHAIN_ID,
         nonce,
@@ -383,15 +373,11 @@ fn make_transfer_tx(
             AccessListEntry::write(to, Vec::new()),
         ],
     }
-    .sign::<Sha256, _>(signer)
+    .sign_hash_chain_auto::<Sha256>(acct, acct.key_hash(nonce + 1))
 }
 
-fn make_precompile_tx(
-    signer: &ed25519::PrivateKey,
-    nonce: u64,
-    calldata: Vec<u8>,
-) -> SignedTx<ed25519::PublicKey> {
-    let sender = derive_address::<Sha256, _>(&signer.public_key());
+fn make_precompile_tx(acct: &HashChainAccount, nonce: u64, calldata: Vec<u8>) -> SignedTx {
+    let sender = acct.address();
     UnsignedTx {
         chain_id: DEFAULT_CHAIN_ID,
         nonce,
@@ -405,7 +391,7 @@ fn make_precompile_tx(
             AccessListEntry::write(VALIDATOR_PRECOMPILE_ADDRESS, Vec::new()),
         ],
     }
-    .sign::<Sha256, _>(signer)
+    .sign_hash_chain_auto::<Sha256>(acct, acct.key_hash(nonce + 1))
 }
 
 /// 1. End-to-end multi-epoch simulation with erasure-coded Falcon-512 Simplex,
@@ -414,17 +400,17 @@ fn make_precompile_tx(
 #[test]
 fn sim_multi_epoch_parallel_evm_and_secondary_indexer() {
     let one_eth = U256::from(1_000_000_000_000_000_000u128);
-    let admin_sk = ed25519::PrivateKey::from_seed(900);
-    let admin_addr = derive_address::<Sha256, _>(&admin_sk.public_key());
+    let admin = HashChainAccount::from_seed(900);
+    let admin_addr = admin.address();
 
     // 4 disjoint user senders for parallel wave-0 execution + 1 contract deployer.
-    let users: Vec<ed25519::PrivateKey> = (1..=4)
-        .map(|i| ed25519::PrivateKey::from_seed(1000 + i))
+    let users: Vec<HashChainAccount> = (1..=4)
+        .map(|i| HashChainAccount::from_seed(1000 + i))
         .collect();
     let mut balances = vec![(admin_addr, one_eth * U256::from(100u64))];
     let mut txs = Vec::new();
     for (i, u) in users.iter().enumerate() {
-        let addr = derive_address::<Sha256, _>(&u.public_key());
+        let addr = u.address();
         balances.push((addr, one_eth * U256::from(10u64)));
         let recipient = Address::repeat_byte(0x50 + i as u8);
         txs.push(make_transfer_tx(u, 0, recipient, U256::from(10_000u64)));
@@ -448,7 +434,7 @@ fn sim_multi_epoch_parallel_evm_and_secondary_indexer() {
             AccessListEntry::write(created_addr, vec![(U256::ZERO, AccessMode::Write)]),
         ],
     }
-    .sign::<Sha256, _>(&admin_sk);
+    .sign_hash_chain_init::<Sha256>(&admin, admin.key_hash(1));
     txs.push(deploy_tx);
 
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).expect("rayon pool");
@@ -530,12 +516,12 @@ fn sim_multi_epoch_parallel_evm_and_secondary_indexer() {
 #[test]
 fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
     let one_eth = U256::from(1_000_000_000_000_000_000u128);
-    let admin_sk = ed25519::PrivateKey::from_seed(2000);
-    let new_admin_sk = ed25519::PrivateKey::from_seed(2001);
-    let outsider_sk = ed25519::PrivateKey::from_seed(2002);
-    let admin_addr = derive_address::<Sha256, _>(&admin_sk.public_key());
-    let new_admin_addr = derive_address::<Sha256, _>(&new_admin_sk.public_key());
-    let outsider_addr = derive_address::<Sha256, _>(&outsider_sk.public_key());
+    let admin_sk = HashChainAccount::from_seed(2000);
+    let new_admin_sk = HashChainAccount::from_seed(2001);
+    let outsider_sk = HashChainAccount::from_seed(2002);
+    let admin_addr = admin_sk.address();
+    let new_admin_addr = new_admin_sk.address();
+    let outsider_addr = outsider_sk.address();
 
     // Pre-derive the 5th (standby) validator's Falcon-512 key matching
     // EvmSimEngine::new(seed=19, 4, 1, ...).
@@ -691,14 +677,14 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
 /// 3. Validator crash & restart recovery across an epoch boundary.
 #[test]
 fn sim_validator_crash_and_restart_recovery() {
-    let admin_sk = ed25519::PrivateKey::from_seed(3000);
-    let admin_addr = derive_address::<Sha256, _>(&admin_sk.public_key());
+    let admin = HashChainAccount::from_seed(3000);
+    let admin_addr = admin.address();
     let recipient = Address::repeat_byte(0x99);
     let one_eth = U256::from(1_000_000_000_000_000_000u128);
 
-    // Nonce 0 registers admin's public key in CodeQmdb (0x7e); nonces 1..=3 use
-    // compact 0x7f Registered txs so consensus verification, CodeQmdb persistence,
-    // and crash/restart replay are all exercised end-to-end.
+    // Nonce 0 initializes admin's WOTS+C hash chain (0x7c); nonces 1..=3 rotate
+    // keys via steady-state 0x7d txs so consensus verification, AccountsQmdb
+    // persistence, and crash/restart replay are all exercised end-to-end.
     let mut initial_txs = Vec::new();
     for nonce in 0..4u64 {
         let unsigned = UnsignedTx {
@@ -711,11 +697,8 @@ fn sim_validator_crash_and_restart_recovery() {
             data: Bytes::new(),
             access_list: vec![AccessListEntry::write(recipient, Vec::new())],
         };
-        if nonce == 0 {
-            initial_txs.push(unsigned.sign::<Sha256, _>(&admin_sk));
-        } else {
-            initial_txs.push(unsigned.sign_registered::<Sha256, _>(&admin_sk));
-        }
+        initial_txs
+            .push(unsigned.sign_hash_chain_auto::<Sha256>(&admin, admin.key_hash(nonce + 1)));
     }
 
     let engine = EvmSimEngine::new(
