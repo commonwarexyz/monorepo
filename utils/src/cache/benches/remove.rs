@@ -51,9 +51,10 @@ fn bench_remove(c: &mut Criterion) {
                             }
                             elapsed += begin.elapsed();
 
-                            // Restore the removed keys so the cache stays full.
+                            // The free list is LIFO, so reverse insertion restores each key to
+                            // its original slot.
                             if resident {
-                                for page in pages {
+                                for page in pages.rev() {
                                     cache.put((0, page), page);
                                 }
                             }
@@ -77,23 +78,16 @@ fn bench_remove(c: &mut Criterion) {
                         let start = next % (capacity - REMOVES_PER_ITERATION);
                         next += REMOVES_PER_ITERATION;
                         let slots = start..start + REMOVES_PER_ITERATION;
-                        let keys: Vec<(u64, u64)> = slots
-                            .clone()
-                            .map(|slot| {
-                                *cache
-                                    .key_at(slot)
-                                    .expect("a full cache must fill every slot")
-                            })
-                            .collect();
                         let begin = Instant::now();
-                        for slot in slots {
+                        for slot in slots.clone() {
                             black_box(cache.remove_at(slot));
                         }
                         elapsed += begin.elapsed();
 
-                        // Restore the removed keys so the cache stays full.
-                        for (blob, page) in keys {
-                            cache.put((blob, page), page);
+                        // Reverse insertion preserves the initial key-to-slot mapping.
+                        for slot in slots.rev() {
+                            let page: u64 = Widen::widen(slot);
+                            cache.put((0, page), page);
                         }
                     }
                     elapsed
