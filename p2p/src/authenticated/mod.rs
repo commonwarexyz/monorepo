@@ -7,6 +7,9 @@
 //! [lookup] operates under the assumption that peer addresses are known in advance,
 //! and that they can be looked up by their identifiers.
 
+use commonware_stream::SakeCupsSuite;
+use std::fmt::Debug;
+
 mod channels;
 mod connection;
 mod data;
@@ -21,3 +24,32 @@ mod relay;
 mod router;
 mod stream;
 mod throttle;
+
+/// The [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to a peer under.
+pub trait Suite: Clone + Debug + Eq + Send + Sync + 'static {}
+
+impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
+
+/// A [Suite] that follows from a peer's name.
+///
+/// Every peer is dialed and accepted under the suite its name gives. A suite that needs more than
+/// the name, such as a key the name does not contain, does not implement this.
+pub trait Named<N>: Suite {
+    /// Returns the suite of the peer named `name`.
+    fn named(name: &N) -> Self;
+}
+
+/// An upgrader with one way to connect uses the unit suite for every peer.
+impl<N> Named<N> for () {
+    fn named(_: &N) -> Self {}
+}
+
+/// A peer is named by the key it holds, and its suite names no versions.
+///
+/// A name that is a label of the key's type is not told apart from a key, so every peer must be
+/// named by the key it holds.
+impl<P: Clone + Debug + Eq + Send + Sync + 'static> Named<P> for SakeCupsSuite<P> {
+    fn named(_: &P) -> Self {
+        Self::keyed()
+    }
+}

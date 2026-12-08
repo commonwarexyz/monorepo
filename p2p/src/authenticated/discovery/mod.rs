@@ -213,6 +213,7 @@
 //! let p2p_cfg = discovery::Config::local(
 //!     Cups::<_, ChaCha20Poly1305>::new(
 //!         Sake {
+//!             name: signer.public_key(),
 //!             signer: signer.clone(),
 //!             kem: sake::X25519,
 //!             synchrony_bound: Duration::from_secs(5),
@@ -268,6 +269,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
+    Named, Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -282,6 +284,7 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
 }
 
+/// Gossip is verified under a peer's name, so the name must be the signer's public key.
 impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> S::Signature {
         self.signer.sign(namespace, message)
@@ -295,7 +298,10 @@ pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
 }
 
-impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
+impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
+where
+    H::Suite: Send,
+{
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::Name as Verifier>::Signature {
         self.handshake.sign(namespace, message)
     }

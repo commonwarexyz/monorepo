@@ -3,11 +3,12 @@
 use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake, X25519},
     utils::Timeout,
 };
+use commonware_utils::non_empty_vec;
 use futures::join;
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
@@ -110,6 +111,7 @@ fn fuzz(input: FuzzInput) {
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: dialer_signer.public_key(),
                 signer: dialer_signer.clone(),
                 kem: X25519,
                 synchrony_bound,
@@ -122,6 +124,7 @@ fn fuzz(input: FuzzInput) {
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: listener_signer.public_key(),
                 signer: listener_signer.clone(),
                 kem: X25519,
                 synchrony_bound,
@@ -140,7 +143,7 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |_| async { true },
+                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -154,13 +157,14 @@ fn fuzz(input: FuzzInput) {
                 &input.namespace,
                 max_message_size,
                 listener_signer.public_key(),
+                SakeCupsSuite::keyed(),
                 dialer_stream,
                 dialer_sink,
             )
             .await
             .unwrap();
 
-        let (listener_peer, mut listener_sender, mut listener_receiver) =
+        let (listener_peer, _, mut listener_sender, mut listener_receiver) =
             listener_handle.await.unwrap().unwrap();
         assert_eq!(listener_peer, dialer_signer.public_key());
 

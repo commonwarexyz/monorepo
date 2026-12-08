@@ -57,12 +57,12 @@ mod tests {
     };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{
-        SakeCups, Upgrader,
+        SakeCups, SakeCupsSuite, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, non_empty_vec};
     use futures::FutureExt as _;
     use std::time::Duration;
 
@@ -78,6 +78,7 @@ mod tests {
     fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PrivateKey, ChaCha20Poly1305>> {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: signer.public_key(),
                 signer,
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(10),
@@ -107,12 +108,12 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
                         remote_stream,
                         remote_sink,
                     )
                     .await
-                    .map(|(peer, sender, receiver)| {
+                    .map(|(peer, _, sender, receiver)| {
                         assert_eq!(peer, expected);
                         (sender, receiver)
                     })
@@ -125,6 +126,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 remote_pk,
+                SakeCupsSuite::keyed(),
                 local_stream,
                 local_sink,
             )
@@ -142,8 +144,9 @@ mod tests {
     #[test]
     fn spawn_overflow_rejects_message_and_releases_reservation() {
         deterministic::Runner::default().start(|context| async move {
-            let (connection_1, connection_2) =
-                connections(&context, PrivateKey::from_seed(1), PrivateKey::from_seed(2)).await;
+            let connecting =
+                connections(&context, PrivateKey::from_seed(1), PrivateKey::from_seed(2));
+            let (connection_1, connection_2) = Box::pin(connecting).await;
             let peer_1 = PrivateKey::from_seed(1).public_key();
             let peer_2 = PrivateKey::from_seed(2).public_key();
 

@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD,
+        MAX_PAYLOAD_OVERHEAD, Named,
         channels::{self, Channels},
         max_size, router,
         stream::Config as StreamConfig,
@@ -46,6 +46,7 @@ where
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
     U::Name: PublicKey,
+    U::Suite: Named<U::Name>,
 {
     /// Create a new instance of an `authenticated` network.
     ///
