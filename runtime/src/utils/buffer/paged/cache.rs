@@ -1856,18 +1856,29 @@ impl Cache {
 pub(super) struct PageLease {
     cache_ref: CacheRef,
     id: u64,
+    /// The blob's pruning bound, kept here as well so reading it does not take the cache's lock.
+    bound: AtomicU64,
 }
 
 impl PageLease {
     /// Lease a fresh blob id from `cache_ref`.
     pub(super) fn new(cache_ref: CacheRef) -> Self {
         let id = cache_ref.next_id();
-        Self { cache_ref, id }
+        Self {
+            cache_ref,
+            id,
+            bound: AtomicU64::new(0),
+        }
     }
 
     /// The page cache this lease reads and fills.
     pub(super) const fn cache_ref(&self) -> &CacheRef {
         &self.cache_ref
+    }
+
+    /// The first page this blob may cache. A concurrent prune may raise it after this returns.
+    pub(super) fn pruning_bound(&self) -> u64 {
+        self.bound.load(Ordering::Relaxed)
     }
 
     /// The blob's page-cache id.
@@ -1934,6 +1945,10 @@ impl PageLease {
 
     /// [CacheRef::evict] for this blob.
     pub(super) fn evict(&self, below: u64) {
+        // Record the bound first, so a warm that starts during the eviction already skips the
+        // pages it covers.
+        let page_size: u64 = self.cache_ref.page_size.widen();
+        self.bound.fetch_max(below / page_size, Ordering::Relaxed);
         self.cache_ref.evict(self.id, below);
     }
 }
@@ -5434,11 +5449,12 @@ mod tests {
         let longest = Rc::new(Cell::new(0usize));
         let yields = Rc::new(Cell::new(0usize));
         let (visited, held, yielded) = (visits.clone(), longest.clone(), yields.clone());
-        let last = Cell::new(0usize);
+        let last = Rc::new(Cell::new(0usize));
+        let last_yield = last.clone();
         let churn = cache_ref.clone();
         EVICTION_YIELD.set(Some(Box::new(move |next| {
-            held.set(held.get().max(visited.get() - last.get()));
-            last.set(visited.get());
+            held.set(held.get().max(visited.get() - last_yield.get()));
+            last_yield.set(visited.get());
             yielded.set(yielded.get() + 1);
             if yielded.get() == 4 {
                 let next = next.unwrap();
@@ -5457,8 +5473,9 @@ mod tests {
         }
         EVICTION_YIELD.set(None);
 
-        // The walk went on past the restart, and no stretch between two yields visited more
-        // slots than one lock hold allows.
+        // Include the final stretch after the last yield. The walk went on past the restart,
+        // and no lock hold visited more slots than allowed.
+        longest.set(longest.get().max(visits.get() - last.get()));
         assert!(visits.get() > capacity && yields.get() > 4);
         assert!(longest.get() <= PAGES_PER_LOCK, "{}", longest.get());
         assert_eq!(cache_ref.cache.read().residency.len(0), capacity - 1);
@@ -5919,11 +5936,42 @@ mod tests {
             let id = lease.id();
             lease.evict(5 * PAGE_SIZE_U64);
 
-            // A warm across the bound caches only the pages at or above it.
+            // A warm below the bound reads nothing. A warm across it reads and caches only the
+            // pages at or above it.
             let view = full_view(&blob, &lease, 20);
-            assert_eq!(view.warm(&[(0, 10 * PAGE_SIZE_U64)]).await.unwrap(), 10);
+            assert_eq!(view.warm(&[(0, 5 * PAGE_SIZE_U64)]).await.unwrap(), 0);
+            assert_eq!(view.warm(&[(0, 10 * PAGE_SIZE_U64)]).await.unwrap(), 5);
             for page in 0..10 {
                 assert_eq!(is_cached(&cache_ref, id, page), page >= 5, "page {page}");
+            }
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_pruned_pages_do_not_consume_budget() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let limit: u64 = Widen::widen(cache_ref.main_capacity() / 2);
+            let bound = limit + 1;
+            let pages = bound + limit + 1;
+            let blob = checksummed_blob(&context, pages).await;
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            lease.evict(bound * PAGE_SIZE_U64);
+
+            // The pruned prefix exceeds the budget, but the warm spends it on the retained suffix.
+            let view = full_view(&blob, &lease, pages);
+            assert_eq!(
+                view.warm(&[(0, pages * PAGE_SIZE_U64)]).await.unwrap(),
+                limit as usize
+            );
+            for page in 0..pages {
+                assert_eq!(
+                    is_cached(&cache_ref, id, page),
+                    (bound..bound + limit).contains(&page),
+                    "page {page}"
+                );
             }
             cache_ref.cache.read().check_residency();
         });

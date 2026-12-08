@@ -192,17 +192,19 @@ impl<B: Blob> Sealed<B> {
     ///
     /// Each call considers at most half of the page cache's Main capacity (at least one page),
     /// starting at the lowest offsets. This limit includes resident pages and pages already
-    /// being read. Use a smaller total budget when warming multiple blobs together.
+    /// being read. Pages entirely below the shared pruning bound are skipped before applying the
+    /// limit. Use a smaller total budget when warming multiple blobs together.
     ///
     /// Residency is best effort. Warmed pages are not pinned. They stay cached until their first
     /// read only while the page cache's Main section, not the whole cache, has room for them
-    /// alongside the pages it admits in the meantime.
+    /// alongside the pages it admits in the meantime. A concurrent prune can keep pages out of
+    /// the cache after the warm has selected them.
     ///
     /// A page that fails validation, or that a failed read never supplies, is not cached. A
     /// failed read does not stop the others. Once every read finishes, the error includes how
-    /// many valid pages the warm read and cached. A read that joins a failed read of the warm's
-    /// fails with it. Dropping the future releases the reads it joined. A read it started still
-    /// completes if another reader joined it.
+    /// many valid pages the warm read. A read that joins a failed read of the warm's fails with it.
+    /// Dropping the future releases the reads it joined. A read it started still completes if
+    /// another reader joined it.
     pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         self.view().warm(ranges).await
     }

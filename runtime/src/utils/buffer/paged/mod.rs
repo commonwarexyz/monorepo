@@ -70,7 +70,7 @@ pub use sealed::Sealed;
 #[derive(Debug, thiserror::Error)]
 #[error("page cache warm failed after reading {pages_read} pages")]
 pub struct WarmError {
-    /// Valid pages read and cached by this warm's own batch, excluding joined reads.
+    /// Valid pages read by this warm's own batch, excluding joined reads.
     pub pages_read: usize,
     /// The error reported by the warm.
     pub source: Error,
