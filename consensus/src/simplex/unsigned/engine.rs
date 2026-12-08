@@ -9,7 +9,7 @@ use crate::{
         unsigned::{
             actor::{Actor, ActorConfig},
             config::Config,
-            scheme::Scheme,
+            scheme::{Finalizer, Scheme, Unsigned},
         },
     },
 };
@@ -19,44 +19,46 @@ use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell};
 use tracing::debug;
 
-/// Signature-free Simplex consensus engine.
+/// Signature-free Simplex consensus engine (pure unsigned or signed-finalize).
 ///
 /// Wraps a single consensus actor that owns the protocol state machine, segmented journal,
 /// runtime timers, application interfaces, and one authenticated p2p channel.
-pub struct Engine<E, P, L, B, D, A, R, F>
+pub struct Engine<E, P, L, B, D, A, R, Rep, F = Unsigned>
 where
     E: Clock + Spawner + Storage + Metrics,
     P: PublicKey,
-    L: elector::Config<Scheme<P>>,
-    L::Elector: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Scheme<P, F>>,
+    L::Elector: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
     context: ContextCell<E>,
-    actor: Actor<E, P, L::Elector, B, D, A, R, F>,
+    actor: Actor<E, P, L::Elector, B, D, A, R, Rep, F>,
 }
 
-impl<E, P, L, B, D, A, R, F> Engine<E, P, L, B, D, A, R, F>
+impl<E, P, L, B, D, A, R, Rep, F> Engine<E, P, L, B, D, A, R, Rep, F>
 where
     E: Clock + Spawner + Storage + Metrics,
     P: PublicKey,
-    L: elector::Config<Scheme<P>>,
-    L::Elector: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Scheme<P, F>>,
+    L::Elector: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
     /// Creates a new signature-free Simplex engine after validating `cfg`.
     ///
     /// # Panics
     ///
     /// Panics if `cfg` fails [`Config::assert`].
-    pub fn new(context: E, cfg: Config<P, L, B, D, A, R, F>) -> Self {
+    pub fn new(context: E, cfg: Config<P, L, B, D, A, R, Rep, F>) -> Self {
         cfg.assert();
 
         let elector = cfg.elector.build(cfg.scheme.participants());
@@ -93,13 +95,12 @@ where
     ///
     /// # Network Channel
     ///
-    /// `network` must be scoped to this engine's epoch (for example, a muxed sub-channel per
-    /// epoch) because any peer outside this epoch's participant set is blocked on its first
-    /// message. It carries bounded [`Batch`](super::Batch) messages containing live votes,
-    /// periodic `Finalized` statements, and compact `NullifiedBitmap` summaries. Peers are
-    /// authenticated exclusively by their connection identity. Non-participants and peers
-    /// sending malformed bytes or conflicting votes are blocked, while wrong-epoch statements
-    /// from current participants are dropped silently. Size the channel using
+    /// `network` must be dedicated to this exact protocol instance `(application, variant, epoch,
+    /// validator)` because non-participants are blocked on their first message, pure and
+    /// signed-finalize variants have different wire formats, and the six unsigned statement kinds
+    /// carry no instance tag. Non-participants and peers sending malformed bytes, invalid
+    /// `Finalize` signatures, or conflicting votes are blocked, while wrong-epoch statements from
+    /// current participants are dropped silently. Size the channel using
     /// [`max_payload_size`](super::max_payload_size) and the quota guidance on [`Config`].
     pub fn start(
         mut self,

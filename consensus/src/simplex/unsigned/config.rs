@@ -1,82 +1,36 @@
 //! Configuration and starting floor for signature-free Simplex.
 
+pub use crate::simplex::unsigned::types::Floor;
 use crate::{
-    CertifiableAutomaton, Epochable, Relay, Reporter, Viewable,
+    CertifiableAutomaton, Relay, Reporter,
     simplex::{
         Plan,
         elector::{self, Elector, Scheduled},
         types::{Activity, Context},
         unsigned::{
-            scheme::Scheme,
-            types::{Candidate, MAX_BATCH_SIZE, MAX_SUMMARY_BATCHES_PER_TICK},
+            scheme::{Finalizer, Scheme, Unsigned},
+            types::{
+                MAX_BATCH_SIZE, MAX_SUMMARY_BATCHES_PER_TICK, MAX_SUMMARY_REST_BYTES_PER_TICK,
+            },
         },
     },
-    types::{Epoch, TermLength, View},
+    types::{Epoch, TermLength},
 };
 use commonware_cryptography::{Digest, PublicKey, certificate::Scheme as _};
 use commonware_p2p::Blocker;
 use commonware_runtime::buffer::paged::CacheRef;
 use std::{num::NonZeroUsize, time::Duration};
 
-/// Finalized root from which an unsigned Simplex instance starts.
-///
-/// The effective floor is the higher (by view) of this configured floor and the highest
-/// `Finalized` or `Floor` record in the node's own journal.
-///
-/// A configured `Floor::Finalized` candidate is trusted by both this node and the network
-/// because unsigned Simplex has no transferable quorum proofs and the node advertises its
-/// floor in periodic `Finalized` statements. Honest nodes must agree on any configured floor
-/// (mismatched floors break agreement). On startup, a configured floor above the journal's
-/// highest finalized view is persisted as a `Record::Floor` entry before any other effect so a
-/// later restart with a lower configured floor cannot roll back. A configured floor is never
-/// reported as `Activity::Finalization`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Floor<D: Digest> {
-    /// Start from the epoch genesis payload at view 0.
-    Genesis(D),
-    /// Start from a trusted finalized candidate strictly above view 0.
-    Finalized(Candidate<D>),
-}
-
-impl<D: Digest> Floor<D> {
-    /// Returns the view of this floor (`View::zero()` for genesis).
-    pub const fn view(&self) -> View {
-        match self {
-            Self::Genesis(_) => View::zero(),
-            Self::Finalized(candidate) => candidate.round.view(),
-        }
-    }
-
-    /// Converts this floor into its concrete [`Candidate`].
-    pub fn candidate(&self, epoch: Epoch) -> Candidate<D> {
-        match self {
-            Self::Genesis(payload) => Candidate::genesis(epoch, *payload),
-            Self::Finalized(candidate) => candidate.clone(),
-        }
-    }
-
-    /// Validates floor invariants against `epoch`.
-    pub fn assert(&self, epoch: Epoch) {
-        if let Self::Finalized(candidate) = self {
-            assert_eq!(
-                candidate.epoch(),
-                epoch,
-                "floor candidate epoch must match engine epoch"
-            );
-            assert!(!candidate.view().is_zero(), "use Floor::Genesis for view 0");
-            assert!(
-                candidate.view().get() < u64::MAX,
-                "floor view cannot be u64::MAX"
-            );
-            assert!(
-                candidate.parent_view < candidate.view(),
-                "floor parent view must be strictly less than floor view"
-            );
-        }
-    }
-}
-
 /// Configuration for the signature-free Simplex consensus [`Engine`](super::Engine).
+///
+/// # Instance Separation
+///
+/// Each protocol instance is identified by `(application, variant, epoch, validator)` and must
+/// use its own dedicated p2p channel and journal partition. The pure unsigned variant
+/// (`F = Unsigned`) and signed-finalize variant (`F = Signed<I>`) have incompatible wire formats
+/// on `Finalize` statements and must never share a channel or partition. The six unsigned
+/// statement kinds carry no instance tag, so traffic from another instance must never reach the
+/// engine.
 ///
 /// # Network Channel Sizing
 ///
@@ -84,23 +38,46 @@ impl<D: Digest> Floor<D> {
 /// messages of at most `MAX_BATCH_SIZE` statements:
 ///
 /// - **Payload limit**: set the channel maximum payload size to at least
-///   [`max_payload_size::<D>()`](super::max_payload_size) (wrapped with
-///   `commonware_p2p::max_message_size`).
+///   [`max_payload_size::<D, F>()`](super::max_payload_size) (wrapped with
+///   `commonware_p2p::max_message_size`). For `F = Unsigned` every `Finalize` signature is 0
+///   bytes. For `F = Signed<I>`, `Batch::max_encode_size` includes `I::Signature::SIZE` on each
+///   `Finalize` statement.
+/// - **Summary byte bounds**: every summary tick sends the bounded fixed priority prefix whole
+///   (`Finalized(c*)`, newest `NullifiedBitmap`, and own votes of `w*`, stuck `cv`, and `cv - 1`,
+///   at most 33 statements and at most 3 signed `Finalize` votes), followed by a rotating slice
+///   of the remaining own statements. When `Finalize` carries non-zero signature bytes
+///   (`F = Signed<I>`), the rotating slice is bounded in encoded bytes by
+///   [`summary_rest_byte_budget`](super::summary_rest_byte_budget) (default
+///   [`MAX_SUMMARY_REST_BYTES_PER_TICK`] = 32 KiB,
+///   floored at one maximum-size [`Statement`](super::Statement)) and at most `B` =
+///   [`MAX_SUMMARY_BATCHES_PER_TICK`] (4) batches total. For
+///   `F = Unsigned`, only the `B = 4` batch count cap applies.
+/// - **Signed-finalize delivery and bounds**: under `F = Signed<I>`, the reporter receives
+///   `Activity::Finalization` only when this node holds a real certificate (from `Q` valid
+///   `Finalize` votes, a verified certified floor, or upgrading a statement-derived floor when `Q`
+///   valid `Finalize` votes for that floor candidate arrive). Statement finality alone advances
+///   consensus without reporting, so application finality lags while the node keeps missing one
+///   live vote on an advancing chain. At most `K = max(16, n)` future views are held per peer: a signed
+///   `Finalize` vote above `cv` is verified only when it is admitted into one of that peer's slots
+///   without evicting (the view is already held or a slot is free) and is dropped unverified
+///   otherwise. Each verification is paid for by a message from that peer, so the p2p rate limit
+///   bounds the work.
+///   Voting participants (`Membership::Signer`) must hold signing material, enforced by
+///   [`Config::assert`].
 /// - **Rate limit**: live votes and summaries share each peer's single p2p rate-limiter bucket.
 ///   Setting `priority = true` on live votes orders queued frames ahead of summaries on the wire
-///   but does not bypass the rate limiter. A periodic tick emits at most `B` =
-///   [`MAX_SUMMARY_BATCHES_PER_TICK`] (4) summary batches
+///   but does not bypass the rate limiter. A periodic tick emits at most `B` (4) summary batches
 ///   per [`summary_interval`](Self::summary_interval). In addition, `leader_timeout` and
 ///   `certification_timeout` each emit up to `B` summary batches while pushing the next periodic
-///   deadline forward by one `summary_interval`. Because a periodic tick can fire right before
-///   `leader_timeout` and `certification_timeout - leader_timeout` can be shorter than
-///   `summary_interval`, one view can emit up to `3 * B` (12) summary batches within less than
-///   one `summary_interval`, alongside live vote batches (3 per steady-state view, up to 14 in an
-///   equivocated view).
+///   deadline forward by one `summary_interval`. One view can emit up to `3 * B` (12) summary
+///   batches within less than one `summary_interval`, alongside live vote batches (3 per
+///   steady-state view, up to 14 in an equivocated view).
 ///
-///   Operator recipe for the per-peer quota: set sustained rate above
-///   `(B / summary_interval) + (3 / expected_view_time)` messages per second, and burst capacity
-///   above `3 * B + 14` (26) messages so timeout summaries never starve priority live votes.
+///   Operator recipe for the per-peer quota: set sustained message rate above
+///   `(B / summary_interval) + (3 / expected_view_time)` messages per second, burst capacity
+///   above `3 * B + 14` (26) messages, and sustained per-peer bandwidth above
+///   `(priority_bytes + summary_rest_byte_budget) / summary_interval` plus live vote bytes per
+///   view so timeout summaries never starve priority live votes.
 ///
 /// # Timer Sizing Recipe
 ///
@@ -108,50 +85,56 @@ impl<D: Digest> Floor<D> {
 /// - `Delta`: post-GST one-way network message delay bound between honest participants.
 /// - `P`: upper bound on application `propose` latency.
 /// - `C`: upper bound on application `verify` or `certify` latency (including payload fetch).
+/// - `V`: upper bound on signing one `Finalize`, verifying up to `n` peer `Finalize` signatures
+///   in a view, assembling the certificate, and syncing the journal (zero for `F = Unsigned`).
 /// - `t_s`: [`summary_interval`](Self::summary_interval), `t_l`:
 ///   [`leader_timeout`](Self::leader_timeout), `t_a`:
 ///   [`certification_timeout`](Self::certification_timeout).
 ///
 /// Choose `t_s > 0` first (fast enough for prompt recovery without exceeding the p2p quota).
-/// Set `t_l >= 3 * Delta + C + P + t_s` so it covers up to `2 * Delta` of view-entry spread,
-/// `Delta` for the leader's proposal to arrive, `P` to propose, `C` to verify, and one `t_s`
-/// summary tick. Set `t_a >= 4 * Delta + 3 * C + P + t_s` so an honest leader's view can
-/// complete certification and finalization before `Nullify` fires. Configuration validation
-/// enforces `0 < t_s < t_l < t_a`.
-pub struct Config<P, L, B, D, A, R, F>
+/// Set `t_l >= 3 * Delta + C + P + V + t_s` and `t_a >= 4 * Delta + 3 * C + P + V + t_s` so an
+/// honest leader's view completes certification, signature verification, and finalization before
+/// `Nullify` fires. Configuration validation enforces `0 < t_s < t_l < t_a`.
+pub struct Config<P, L, B, D, A, R, Rep, F = Unsigned>
 where
     P: PublicKey,
-    L: elector::Config<Scheme<P>>,
-    L::Elector: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Scheme<P, F>>,
+    L::Elector: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
-    /// Unsigned scheme carrying the ordered epoch participant set and local membership role.
-    pub scheme: Scheme<P>,
+    /// Consensus scheme carrying the ordered epoch participant set, local membership role, and
+    /// finalizer (pure [`Unsigned`] or [`Signed`](super::Signed)).
+    pub scheme: Scheme<P, F>,
 
     /// Scheduled leader election configuration with single-view rotating terms (`TermLength::ONE`).
     pub elector: L,
 
-    /// Peer blocker used for non-participants, malformed wire batches, and local voting faults.
+    /// Peer blocker used for non-participants, malformed wire batches, invalid `Finalize`
+    /// signatures, and local voting faults.
     pub blocker: B,
 
     /// Application automaton for proposal building, verification, and certification.
     ///
-    /// The automaton must be able to fetch and certify a notarized payload without waiting for
-    /// finality, and payload digests must commit to their parent payload so `verify` rejects
-    /// forged parent links.
+    /// The automaton must be able to fetch, verify, and certify a block whose ancestors it has
+    /// not yet seen finalized. Under `Signed<I>`, a node returning from an outage while up to `f`
+    /// peers withhold `Finalize` from it can only certify a new view by casting its own
+    /// `Finalize` vote above its pre-outage finalized tip. Payload digests must commit to their
+    /// parent payload so `verify` rejects forged parent links.
     pub automaton: A,
 
     /// Relay used to broadcast locally built proposal payloads.
     pub relay: R,
 
     /// Reporter receiving local quorum and certification activities.
-    pub reporter: F,
+    pub reporter: Rep,
 
-    /// Storage partition for the consensus journal. Must be unique per validator and per epoch.
+    /// Storage partition for the consensus journal. Must be unique per application, variant,
+    /// validator, and epoch.
     ///
     /// A journal written by a signer cannot be reopened as an observer (`me = None`), and an
     /// observer journal must not be reused to start a signer.
@@ -161,7 +144,7 @@ where
     pub epoch: Epoch,
 
     /// Starting finalized root for this engine.
-    pub floor: Floor<D>,
+    pub floor: Floor<D, F::FloorAnchor<P, D>>,
 
     /// Number of bytes buffered per section when replaying the journal on startup.
     pub replay_buffer: NonZeroUsize,
@@ -175,20 +158,18 @@ where
     /// Leader timeout (`t_l`): time to wait in a view before a missing leader proposal triggers
     /// `Nullify` and an immediate summary.
     ///
-    /// Must satisfy `t_l >= 3 * Delta + C + P + t_s` (where `Delta` is the post-GST one-way delay
-    /// bound, `P` is application `propose` latency, and `C` is application `verify` or `certify`
-    /// latency including payload fetch) and `summary_interval < leader_timeout < certification_timeout`.
+    /// Must satisfy `t_l >= 3 * Delta + C + P + V + t_s` and
+    /// `summary_interval < leader_timeout < certification_timeout`.
     pub leader_timeout: Duration,
 
     /// Advance timeout (`t_a`): time to wait in a view before an unlocked participant sends
     /// `Nullify` and an immediate summary. Never cancelled by a proposal or `Finalize`.
     ///
-    /// Must satisfy `t_a >= 4 * Delta + 3 * C + P + t_s` (with `Delta`, `C`, and `P` as defined on
-    /// [`Self::leader_timeout`]) and `certification_timeout > leader_timeout`.
+    /// Must satisfy `t_a >= 4 * Delta + 3 * C + P + V + t_s` and
+    /// `certification_timeout > leader_timeout`.
     pub certification_timeout: Duration,
 
-    /// Periodic summary interval (`t_s`): cadence for stubborn re-broadcast of owned statements
-    /// (at most `MAX_SUMMARY_BATCHES_PER_TICK` batches of `MAX_BATCH_SIZE` statements per tick).
+    /// Periodic summary interval (`t_s`): cadence for stubborn re-broadcast of owned statements.
     ///
     /// Must be greater than zero and strictly less than `leader_timeout` so dropped live
     /// proposals and votes are repaired by a summary before `leader_timeout` expires.
@@ -196,18 +177,23 @@ where
 }
 
 // Keep documentation constants referenced even when docs are not built.
-const _: (usize, usize) = (MAX_BATCH_SIZE, MAX_SUMMARY_BATCHES_PER_TICK);
+const _: (usize, usize, usize) = (
+    MAX_BATCH_SIZE,
+    MAX_SUMMARY_BATCHES_PER_TICK,
+    MAX_SUMMARY_REST_BYTES_PER_TICK,
+);
 
-impl<P, L, B, D, A, R, F> Config<P, L, B, D, A, R, F>
+impl<P, L, B, D, A, R, Rep, F> Config<P, L, B, D, A, R, Rep, F>
 where
     P: PublicKey,
-    L: elector::Config<Scheme<P>>,
-    L::Elector: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Scheme<P, F>>,
+    L::Elector: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
     /// Validates all configuration invariants and panics on invalid settings.
     pub fn assert(&self) {
@@ -215,6 +201,12 @@ where
             !self.scheme.participants().is_empty(),
             "there must be at least one participant"
         );
+        if self.scheme.me().and_then(|m| m.signer()).is_some() {
+            assert!(
+                self.scheme.finalizer().can_sign(),
+                "voting participant scheme must hold signing material"
+            );
+        }
         let elector = self.elector.clone().build(self.scheme.participants());
         assert_eq!(
             elector.terms().length(),
@@ -233,7 +225,9 @@ where
             self.certification_timeout > self.leader_timeout,
             "certification timeout must be greater than leader timeout"
         );
-        self.floor.assert(self.epoch);
+        let _ = self
+            .floor
+            .resolve::<P, F>(self.epoch, self.scheme.finalizer());
     }
 }
 
@@ -241,14 +235,94 @@ where
 mod tests {
     use super::*;
     use crate::{
+        Automaton,
         simplex::{
             elector::{Config as _, RoundRobin, RoundRobinElector},
-            unsigned::{scheme::fixture, types::Id},
+            types::Finalization,
+            unsigned::{
+                scheme::{
+                    Certificate, Signed, ed25519 as u_ed25519, fixture, signed_ed25519_fixture,
+                },
+                types::{Candidate, Id},
+            },
         },
-        types::{Round, ViewDelta},
+        types::{Round, View, ViewDelta},
     };
-    use commonware_cryptography::{Sha256, ed25519::PublicKey, sha256::Digest as Sha256Digest};
-    use commonware_utils::{NZU32, test_rng};
+    use commonware_cryptography::{
+        Sha256, certificate::Membership, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
+    use commonware_utils::{NZU16, NZU32, NZUsize, Participant, channel::oneshot, test_rng};
+
+    #[derive(Clone)]
+    struct StubBlocker;
+
+    impl Blocker for StubBlocker {
+        type PublicKey = PublicKey;
+
+        fn block(&mut self, _peer: Self::PublicKey) -> commonware_actor::Feedback {
+            unimplemented!()
+        }
+
+        fn blocked(
+            &mut self,
+        ) -> commonware_utils::channel::ring::Receiver<
+            commonware_utils::ordered::Set<Self::PublicKey>,
+        > {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Clone)]
+    struct StubAutomaton;
+
+    impl Automaton for StubAutomaton {
+        type Context = Context<Sha256Digest, PublicKey>;
+        type Digest = Sha256Digest;
+
+        async fn propose(&mut self, _context: Self::Context) -> oneshot::Receiver<Self::Digest> {
+            let (_tx, rx) = oneshot::channel();
+            rx
+        }
+
+        async fn verify(
+            &mut self,
+            _context: Self::Context,
+            _payload: Self::Digest,
+        ) -> oneshot::Receiver<bool> {
+            let (_tx, rx) = oneshot::channel();
+            rx
+        }
+    }
+
+    impl CertifiableAutomaton for StubAutomaton {}
+
+    #[derive(Clone)]
+    struct StubRelay;
+
+    impl Relay for StubRelay {
+        type Digest = Sha256Digest;
+        type PublicKey = PublicKey;
+        type Plan = Plan<PublicKey>;
+
+        fn broadcast(
+            &mut self,
+            _payload: Self::Digest,
+            _plan: Self::Plan,
+        ) -> commonware_actor::Feedback {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Clone)]
+    struct StubReporter<F: Finalizer>(core::marker::PhantomData<F>);
+
+    impl<F: Finalizer> Reporter for StubReporter<F> {
+        type Activity = Activity<Scheme<PublicKey, F>, Sha256Digest>;
+
+        fn report(&mut self, _activity: Self::Activity) -> commonware_actor::Feedback {
+            unimplemented!()
+        }
+    }
 
     #[test]
     fn test_floor_validation_and_candidate() {
@@ -322,5 +396,150 @@ mod tests {
             TermLength::ONE,
             "unsigned simplex requires single-view rotating leaders (term length 1)"
         );
+    }
+
+    #[test]
+    fn test_signed_floor_builds_candidate_from_certificate() {
+        let mut rng = test_rng();
+        let fx = signed_ed25519_fixture(&mut rng, b"floor_test", 4);
+        let epoch = Epoch::new(3);
+        let parent_id = Id::new(Sha256Digest::from([11u8; 32]));
+        let cand = Candidate::new(
+            Round::new(epoch, View::new(5)),
+            View::new(4),
+            parent_id,
+            Sha256Digest::from([22u8; 32]),
+        );
+        let id = cand.id();
+        let votes = fx
+            .schemes
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(i, s)| (Participant::from_usize(i), s.finalizer().sign(&id).unwrap()));
+        let inner = fx.verifier.finalizer().assemble(votes).unwrap();
+        let cert = Certificate::finalization(parent_id, inner);
+        let fin: Finalization<Scheme<PublicKey, Signed<u_ed25519::Scheme>>, Sha256Digest> =
+            Finalization {
+                proposal: cand.proposal(),
+                certificate: cert.clone(),
+            };
+        let floor = Floor::Finalized(fin);
+        let (resolved, resolved_cert) =
+            floor.resolve::<PublicKey, _>(epoch, fx.verifier.finalizer());
+        assert_eq!(resolved, cand);
+        assert_eq!(resolved_cert, Some(cert));
+    }
+
+    #[test]
+    #[should_panic(expected = "floor finalization certificate must verify")]
+    fn test_signed_floor_rejects_tampered_parent_id() {
+        let mut rng = test_rng();
+        let fx = signed_ed25519_fixture(&mut rng, b"floor_tamper_test", 4);
+        let epoch = Epoch::new(3);
+        let parent_id = Id::new(Sha256Digest::from([11u8; 32]));
+        let cand = Candidate::new(
+            Round::new(epoch, View::new(5)),
+            View::new(4),
+            parent_id,
+            Sha256Digest::from([22u8; 32]),
+        );
+        let id = cand.id();
+        let votes = fx
+            .schemes
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(i, s)| (Participant::from_usize(i), s.finalizer().sign(&id).unwrap()));
+        let inner = fx.verifier.finalizer().assemble(votes).unwrap();
+        let tampered = Certificate::finalization(Id::new(Sha256Digest::from([99u8; 32])), inner);
+        let fin: Finalization<Scheme<PublicKey, Signed<u_ed25519::Scheme>>, Sha256Digest> =
+            Finalization {
+                proposal: cand.proposal(),
+                certificate: tampered,
+            };
+        let floor = Floor::Finalized(fin);
+        let _ = floor.resolve::<PublicKey, _>(epoch, fx.verifier.finalizer());
+    }
+
+    #[test]
+    #[should_panic(expected = "floor finalization must carry a cryptographic certificate")]
+    fn test_signed_floor_rejects_receipt() {
+        let mut rng = test_rng();
+        let fx = signed_ed25519_fixture(&mut rng, b"floor_receipt_test", 4);
+        let epoch = Epoch::new(3);
+        let cand = Candidate::new(
+            Round::new(epoch, View::new(5)),
+            View::new(4),
+            Id::ZERO,
+            Sha256Digest::from([22u8; 32]),
+        );
+        let receipt = fx
+            .verifier
+            .receipt([0, 1, 2].map(Participant::new))
+            .unwrap();
+        let fin: Finalization<Scheme<PublicKey, Signed<u_ed25519::Scheme>>, Sha256Digest> =
+            Finalization {
+                proposal: cand.proposal(),
+                certificate: receipt,
+            };
+        let floor = Floor::Finalized(fin);
+        let _ = floor.resolve::<PublicKey, _>(epoch, fx.verifier.finalizer());
+    }
+
+    #[test]
+    #[should_panic(expected = "voting participant scheme must hold signing material")]
+    fn test_config_rejects_voting_participant_without_signing_material() {
+        let mut rng = test_rng();
+        let fx = signed_ed25519_fixture(&mut rng, b"cfg_no_sign_test", 4);
+        let bad_scheme = Scheme::with_finalizer(
+            fx.verifier.participants().clone(),
+            Some(Membership::Signer(Participant::new(0))),
+            fx.verifier.finalizer().clone(),
+        );
+        let cfg = Config {
+            scheme: bad_scheme,
+            elector: RoundRobin::<Sha256>::default(),
+            blocker: StubBlocker,
+            automaton: StubAutomaton,
+            relay: StubRelay,
+            reporter: StubReporter(core::marker::PhantomData),
+            partition: "cfg-test".to_string(),
+            epoch: Epoch::new(1),
+            floor: Floor::Genesis(Sha256Digest::from([0u8; 32])),
+            replay_buffer: NZUsize!(1024),
+            write_buffer: NZUsize!(1024),
+            page_cache: CacheRef::new(NZU16!(1024), NZUsize!(4)),
+            leader_timeout: Duration::from_secs(2),
+            certification_timeout: Duration::from_secs(4),
+            summary_interval: Duration::from_secs(1),
+        };
+        cfg.assert();
+    }
+
+    #[test]
+    #[should_panic(expected = "there must be at least one participant")]
+    fn test_config_rejects_certificate_only_verifier() {
+        let mut rng = test_rng();
+        let fx = u_ed25519::fixture(&mut rng, b"cfg_light_client_test", 4);
+        let light = Scheme::certificate_verifier(fx.verifier);
+        let cfg = Config {
+            scheme: light,
+            elector: RoundRobin::<Sha256>::default(),
+            blocker: StubBlocker,
+            automaton: StubAutomaton,
+            relay: StubRelay,
+            reporter: StubReporter(core::marker::PhantomData),
+            partition: "cfg-light-test".to_string(),
+            epoch: Epoch::new(1),
+            floor: Floor::Genesis(Sha256Digest::from([0u8; 32])),
+            replay_buffer: NZUsize!(1024),
+            write_buffer: NZUsize!(1024),
+            page_cache: CacheRef::new(NZU16!(1024), NZUsize!(4)),
+            leader_timeout: Duration::from_secs(2),
+            certification_timeout: Duration::from_secs(4),
+            summary_interval: Duration::from_secs(1),
+        };
+        cfg.assert();
     }
 }
