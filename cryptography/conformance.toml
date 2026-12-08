@@ -234,6 +234,30 @@ hash = "9be54ef3e3180d630fef4b8693dad907f491b8973821a02561c2ad3b89d4e40b"
 n_cases = 1024
 hash = "026520fb7a2ef6748caa5efe4c9d83478fb2c1eccca255756e3620f4c03c3489"
 
+["commonware_cryptography::ml_kem::conformance::CodecConformance<Ciphertext<MlKem1024>>"]
+n_cases = 65536
+hash = "83384d114e49f3b05413935584f63102cb6cbd3ad8253ac6ecc75a801e960d8d"
+
+["commonware_cryptography::ml_kem::conformance::CodecConformance<Ciphertext<MlKem512>>"]
+n_cases = 65536
+hash = "6d90ae8fee3686de065ed2ba9cb8ea5c3becd841df9caa912d859d96c3494df3"
+
+["commonware_cryptography::ml_kem::conformance::CodecConformance<Ciphertext<MlKem768>>"]
+n_cases = 65536
+hash = "db16ffbf509c90bc90e598478edddad34376d20c83618adf9269bc1fdc57dca3"
+
+["commonware_cryptography::ml_kem::conformance::CodecConformance<EncapsulationKey<MlKem1024>>"]
+n_cases = 65536
+hash = "83384d114e49f3b05413935584f63102cb6cbd3ad8253ac6ecc75a801e960d8d"
+
+["commonware_cryptography::ml_kem::conformance::CodecConformance<EncapsulationKey<MlKem512>>"]
+n_cases = 65536
+hash = "b94d741a6b732eb1414a4dcee340d2e6f34c0acac9fa5df54643a647d24561f5"
+
+["commonware_cryptography::ml_kem::conformance::CodecConformance<EncapsulationKey<MlKem768>>"]
+n_cases = 65536
+hash = "16844fc12403dd77c1715c64204a235806d864b705da410692ee694d2c5c6b1a"
+
 ["commonware_cryptography::secp256r1::certificate::tests::conformance::CodecConformance<Certificate>"]
 n_cases = 1024
 hash = "c708aa3df9cc2918aaf2d8db673c96729a2d2fd41b470ac5f6843489fc380951"

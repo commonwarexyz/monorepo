@@ -85,6 +85,8 @@ commonware_macros::stability_scope!(ALPHA {
 
     #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     mod aws_lc;
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub mod ml_kem;
 
     pub mod sha512;
     pub use crate::sha512::{CoreSha512, Sha512};
