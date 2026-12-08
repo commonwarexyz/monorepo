@@ -7,7 +7,7 @@ use crate::{Handler, Monitor};
 use ahash::AHashMap;
 use commonware_actor::mailbox;
 use commonware_codec::Codec;
-use commonware_cryptography::{Committable, PublicKey};
+use commonware_cryptography::Committable;
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender, utils::codec::wrap};
 use commonware_runtime::{
@@ -17,19 +17,19 @@ use commonware_runtime::{
         status::{self, Status},
     },
 };
-use commonware_utils::{channel::oneshot, futures::Pool};
+use commonware_utils::{Array, channel::oneshot, futures::Pool};
 use tracing::{debug, error};
 
 /// Sends requests and collects their responses, and serves the requests of other peers.
-pub struct Engine<E, B, Rq, Rs, P, M, H>
+pub struct Engine<E, B, Rq, Rs, N, M, H>
 where
     E: Clock + Spawner + Metrics,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    B: Blocker<PublicKey = N>,
     Rq: Committable + Codec,
     Rs: Committable<Commitment = Rq::Commitment> + Codec,
-    M: Monitor<Response = Rs, PublicKey = P>,
-    H: Handler<Request = Rq, Response = Rs, PublicKey = P>,
+    M: Monitor<Response = Rs, Name = N>,
+    H: Handler<Request = Rq, Response = Rs, Name = N>,
 {
     // Configuration
     context: ContextCell<E>,
@@ -42,10 +42,10 @@ where
     // Message passing
     monitor: M,
     handler: H,
-    mailbox: mailbox::Receiver<Message<P, Rq>>,
+    mailbox: mailbox::Receiver<Message<N, Rq>>,
 
     // Collections by commitment, each with a responded flag per recipient and how many responded
-    tracked: AHashMap<Rq::Commitment, (AHashMap<P, bool>, usize)>,
+    tracked: AHashMap<Rq::Commitment, (AHashMap<N, bool>, usize)>,
 
     // Commitments being collected
     outstanding: Gauge,
@@ -64,18 +64,18 @@ where
     invalid: Counter,
 }
 
-impl<E, B, Rq, Rs, P, M, H> Engine<E, B, Rq, Rs, P, M, H>
+impl<E, B, Rq, Rs, N, M, H> Engine<E, B, Rq, Rs, N, M, H>
 where
     E: Clock + Spawner + Metrics,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    B: Blocker<PublicKey = N>,
     Rq: Committable + Codec,
     Rs: Committable<Commitment = Rq::Commitment> + Codec,
-    M: Monitor<Response = Rs, PublicKey = P>,
-    H: Handler<Request = Rq, Response = Rs, PublicKey = P>,
+    M: Monitor<Response = Rs, Name = N>,
+    H: Handler<Request = Rq, Response = Rs, Name = N>,
 {
     /// Creates a new engine and the [Mailbox] that enqueues requests and cancellations to it.
-    pub fn new(context: E, cfg: Config<B, M, H, Rq::Cfg, Rs::Cfg>) -> (Self, Mailbox<P, Rq>) {
+    pub fn new(context: E, cfg: Config<B, M, H, Rq::Cfg, Rs::Cfg>) -> (Self, Mailbox<N, Rq>) {
         // Create mailbox
         let (tx, rx) = mailbox::new(context.child("mailbox"), cfg.mailbox_size);
 
@@ -121,12 +121,12 @@ where
     /// been handled. A peer that only serves requests must therefore keep its [Mailbox].
     pub fn start(
         mut self,
-        network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        network: (impl Sender<PublicKey = N>, impl Receiver<PublicKey = N>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
     }
 
-    async fn run(mut self, network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>)) {
+    async fn run(mut self, network: (impl Sender<PublicKey = N>, impl Receiver<PublicKey = N>)) {
         // Wrap channel
         let (mut sender, mut receiver) = wrap::<_, _, wire::Message<Rq, Rs>>(
             (self.request_codec_config, self.response_codec_config),
@@ -135,7 +135,7 @@ where
         );
 
         // Requests the handler has neither answered nor declined
-        let mut processed: Pool<'_, (P, Result<Rs, oneshot::error::RecvError>)> = Pool::default();
+        let mut processed: Pool<'_, (N, Result<Rs, oneshot::error::RecvError>)> = Pool::default();
         select_loop! {
             self.context,
             on_start => {

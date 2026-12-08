@@ -2,12 +2,11 @@
 
 use crate::{BlockedSubscription, Blocker, CheckedSender, LimitedSender, Receiver, Recipients};
 use commonware_actor::{Feedback, Unreliable};
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     IoBuf, IoBufs, Metrics as RuntimeMetrics, Name, Supervisor,
     telemetry::metrics::{Metric, Registered},
 };
-use commonware_utils::{NZUsize, channel::ring};
+use commonware_utils::{Array, NZUsize, channel::ring};
 use core::future;
 use std::{
     convert::Infallible, marker::PhantomData, num::NonZeroUsize, sync::Arc, time::SystemTime,
@@ -67,7 +66,7 @@ pub struct InertReceiver<P> {
     _phantom: PhantomData<P>,
 }
 
-impl<P: PublicKey> LimitedSender for InertSender<P> {
+impl<P: Array> LimitedSender for InertSender<P> {
     type PublicKey = P;
     type Checked<'a>
         = InertCheckedSender<P>
@@ -88,7 +87,7 @@ impl<P: PublicKey> LimitedSender for InertSender<P> {
     }
 }
 
-impl<P: PublicKey> CheckedSender for InertCheckedSender<P> {
+impl<P: Array> CheckedSender for InertCheckedSender<P> {
     type PublicKey = P;
 
     fn recipients(&self) -> Vec<Self::PublicKey> {
@@ -100,7 +99,7 @@ impl<P: PublicKey> CheckedSender for InertCheckedSender<P> {
     }
 }
 
-impl<P: PublicKey> Receiver for InertReceiver<P> {
+impl<P: Array> Receiver for InertReceiver<P> {
     type Error = Infallible;
     type PublicKey = P;
 
@@ -114,7 +113,7 @@ impl<P: PublicKey> Receiver for InertReceiver<P> {
 }
 
 /// Construct an inert point-to-point channel over a static peer set.
-pub fn inert_channel<P: PublicKey>(peers: impl AsRef<[P]>) -> (InertSender<P>, InertReceiver<P>) {
+pub fn inert_channel<P: Array>(peers: impl AsRef<[P]>) -> (InertSender<P>, InertReceiver<P>) {
     (
         InertSender {
             peers: Arc::from(peers.as_ref()),
@@ -139,7 +138,7 @@ impl<P> Default for NoopBlocker<P> {
     }
 }
 
-impl<P: PublicKey> Blocker for NoopBlocker<P> {
+impl<P: Array> Blocker for NoopBlocker<P> {
     type PublicKey = P;
 
     fn block(&mut self, _peer: P) -> Feedback {
@@ -161,11 +160,11 @@ mod tests {
     use commonware_utils::test_rng;
 
     #[derive(Clone)]
-    struct RejectingSender<P: PublicKey> {
+    struct RejectingSender<P: Array> {
         peer: P,
     }
 
-    impl<P: PublicKey> LimitedSender for RejectingSender<P> {
+    impl<P: Array> LimitedSender for RejectingSender<P> {
         type PublicKey = P;
         type Checked<'a>
             = Self
@@ -180,7 +179,7 @@ mod tests {
         }
     }
 
-    impl<P: PublicKey> CheckedSender for RejectingSender<P> {
+    impl<P: Array> CheckedSender for RejectingSender<P> {
         type PublicKey = P;
 
         fn recipients(&self) -> Vec<Self::PublicKey> {

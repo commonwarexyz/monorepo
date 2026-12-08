@@ -17,12 +17,12 @@ use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, MaxEncodeSize, RangeCfg, Read, Write,
 };
 use commonware_consensus::types::Epoch;
-use commonware_cryptography::PublicKey;
 use commonware_p2p::{
     Address, AddressableManager as P2pAddressableManager, AddressableTrackedPeers,
     Manager as P2pManager, Provider, TrackedPeers,
 };
 use commonware_utils::{
+    Array,
     ordered::{Map, Set},
     sequence::Unit,
 };
@@ -37,7 +37,7 @@ use thiserror::Error;
 /// players, and next players. Decoding an
 /// [`EpochInfo`](crate::dkg::types::EpochInfo) rejects a directory for which
 /// [`matches`](Self::matches) returns `false`.
-pub trait Directory<P: PublicKey>:
+pub trait Directory<P: Array>:
     Clone + Debug + Eq + Send + Sync + 'static + Read + Write + EncodeSize
 {
     /// Derives codec configuration for a directory containing exactly `peers`.
@@ -51,7 +51,7 @@ pub trait Directory<P: PublicKey>:
 }
 
 /// Key-only directory for transports that dial by public key alone.
-impl<P: PublicKey> Directory<P> for Unit {
+impl<P: Array> Directory<P> for Unit {
     fn codec_config(_: &Set<P>) -> Self::Cfg {}
 
     fn max_encode_size(_: usize) -> usize {
@@ -65,9 +65,9 @@ impl<P: PublicKey> Directory<P> for Unit {
 
 /// Address directory for transports that dial by [`Address`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Addresses<P: PublicKey>(Map<P, Address>);
+pub struct Addresses<P: Array>(Map<P, Address>);
 
-impl<P: PublicKey> Addresses<P> {
+impl<P: Array> Addresses<P> {
     /// Returns the address recorded for `peer`, if any.
     pub fn get(&self, peer: &P) -> Option<&Address> {
         self.0.get_value(peer)
@@ -79,31 +79,31 @@ impl<P: PublicKey> Addresses<P> {
     }
 }
 
-impl<P: PublicKey> From<Map<P, Address>> for Addresses<P> {
+impl<P: Array> From<Map<P, Address>> for Addresses<P> {
     fn from(addresses: Map<P, Address>) -> Self {
         Self(addresses)
     }
 }
 
-impl<P: PublicKey> FromIterator<(P, Address)> for Addresses<P> {
+impl<P: Array> FromIterator<(P, Address)> for Addresses<P> {
     fn from_iter<I: IntoIterator<Item = (P, Address)>>(iter: I) -> Self {
         Self(Map::from_iter_dedup(iter))
     }
 }
 
-impl<P: PublicKey> Write for Addresses<P> {
+impl<P: Array> Write for Addresses<P> {
     fn write(&self, writer: &mut impl bytes::BufMut) {
         self.0.write(writer);
     }
 }
 
-impl<P: PublicKey> EncodeSize for Addresses<P> {
+impl<P: Array> EncodeSize for Addresses<P> {
     fn encode_size(&self) -> usize {
         self.0.encode_size()
     }
 }
 
-impl<P: PublicKey> Read for Addresses<P> {
+impl<P: Array> Read for Addresses<P> {
     /// Number of address entries accepted by the decoder.
     ///
     /// An [`EpochInfo`](crate::dkg::types::EpochInfo) derives an exact bound
@@ -115,7 +115,7 @@ impl<P: PublicKey> Read for Addresses<P> {
     }
 }
 
-impl<P: PublicKey> Directory<P> for Addresses<P> {
+impl<P: Array> Directory<P> for Addresses<P> {
     fn codec_config(peers: &Set<P>) -> Self::Cfg {
         RangeCfg::exact(peers.len())
     }
@@ -130,7 +130,7 @@ impl<P: PublicKey> Directory<P> for Addresses<P> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<P: PublicKey> arbitrary::Arbitrary<'_> for Addresses<P>
+impl<P: Array> arbitrary::Arbitrary<'_> for Addresses<P>
 where
     P: for<'a> arbitrary::Arbitrary<'a>,
 {
@@ -214,7 +214,7 @@ where
 /// The epoch directory omitted a tracked peer.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("epoch directory omitted peer {0:?}")]
-pub struct MissingAddress<P: PublicKey>(pub P);
+pub struct MissingAddress<P: Array>(pub P);
 
 impl<M> Manager for AddressableManager<M>
 where
@@ -238,7 +238,7 @@ where
     }
 }
 
-fn resolve<P: PublicKey>(
+fn resolve<P: Array>(
     peers: &Set<P>,
     directory: &Addresses<P>,
 ) -> Result<Map<P, Address>, MissingAddress<P>> {

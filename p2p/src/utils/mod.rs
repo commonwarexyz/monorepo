@@ -1,8 +1,8 @@
 //! Utility functions for exchanging messages with many peers.
 
 use crate::{PeerSetUpdate, Provider, TrackedPeers};
-use commonware_cryptography::PublicKey;
 use commonware_utils::{
+    Array,
     channel::{
         fallible::FallibleExt,
         mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -28,13 +28,13 @@ pub(crate) struct PeerSetsAtIndex<Primary, Secondary> {
 
 /// A [Provider] over a static set of peers.
 #[derive(Debug, Clone)]
-pub struct StaticProvider<P: PublicKey> {
+pub struct StaticProvider<P: Array> {
     id: u64,
     peers: Set<P>,
     senders: Vec<UnboundedSender<PeerSetUpdate<P>>>,
 }
 
-impl<P: PublicKey> StaticProvider<P> {
+impl<P: Array> StaticProvider<P> {
     /// Create a new [StaticProvider] with the given ID and peers.
     pub const fn new(id: u64, peers: Set<P>) -> Self {
         Self {
@@ -45,7 +45,7 @@ impl<P: PublicKey> StaticProvider<P> {
     }
 }
 
-impl<P: PublicKey> Provider for StaticProvider<P> {
+impl<P: Array> Provider for StaticProvider<P> {
     type PublicKey = P;
 
     async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<P>> {

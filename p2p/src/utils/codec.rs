@@ -3,7 +3,6 @@
 use crate::{Blocker, CheckedSender, Receiver, Recipients, Sender};
 use commonware_actor::{Feedback, Unreliable, mailbox};
 use commonware_codec::{Codec, Decode, Encode, Error};
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -15,7 +14,7 @@ use commonware_runtime::{
         status::{self, Status},
     },
 };
-use commonware_utils::futures::Pool;
+use commonware_utils::{Array, futures::Pool};
 use std::{collections::VecDeque, time::SystemTime};
 
 /// Wrap a [Sender] and [Receiver] with some [Codec].
@@ -133,9 +132,9 @@ impl<R: Receiver, V: Decode> WrappedReceiver<R, V> {
 }
 
 /// A decoded message with the peer that sent it.
-struct Decoded<P: PublicKey, V>(P, V);
+struct Decoded<P: Array, V>(P, V);
 
-impl<P: PublicKey, V> mailbox::UnreliablePolicy for Decoded<P, V> {
+impl<P: Array, V> mailbox::UnreliablePolicy for Decoded<P, V> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -144,11 +143,11 @@ impl<P: PublicKey, V> mailbox::UnreliablePolicy for Decoded<P, V> {
 }
 
 /// Receiver half for successfully decoded messages from a [`WrappedBackgroundReceiver`].
-pub struct BackgroundReceiver<P: PublicKey, V> {
+pub struct BackgroundReceiver<P: Array, V> {
     receiver: mailbox::UnreliableReceiver<Decoded<P, V>>,
 }
 
-impl<P: PublicKey, V> BackgroundReceiver<P, V> {
+impl<P: Array, V> BackgroundReceiver<P, V> {
     /// Receive the next successfully decoded message.
     pub async fn recv(&mut self) -> Option<(P, V)> {
         self.receiver
@@ -173,7 +172,7 @@ impl<P: PublicKey, V> BackgroundReceiver<P, V> {
 pub struct WrappedBackgroundReceiver<E, P, B, R, V, T>
 where
     E: Spawner,
-    P: PublicKey,
+    P: Array,
     B: Blocker<PublicKey = P>,
     R: Receiver<PublicKey = P>,
     V: Decode + Send,
@@ -191,7 +190,7 @@ where
 impl<E, P, B, R, V, T> WrappedBackgroundReceiver<E, P, B, R, V, T>
 where
     E: Spawner + Metrics,
-    P: PublicKey,
+    P: Array,
     B: Blocker<PublicKey = P>,
     R: Receiver<PublicKey = P>,
     V: Decode + Send + 'static,
