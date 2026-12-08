@@ -66,9 +66,14 @@ struct Validator {
     #[arg(long, default_value = "40")]
     epoch_length: NonZeroU64,
 
-    /// First epoch that runs post-quantum cryptography.
+    /// First epoch that runs post-quantum cryptography in fixed mode.
     #[arg(long, default_value_t = 2)]
     upgrade_epoch: u64,
+
+    /// Pick Classical, ML-DSA, or Falcon dynamically at each epoch boundary from the finalized
+    /// boundary block digest instead of a single fixed upgrade.
+    #[arg(long, default_value_t = false)]
+    random: bool,
 
     /// Directory that holds the storage of every node.
     #[arg(long, default_value = "./data")]
@@ -87,9 +92,10 @@ impl Validator {
 
     /// Returns what this node runs with.
     fn config(&self) -> validator::Config {
-        let plan = Plan {
-            epoch_length: self.epoch_length,
-            upgrade_epoch: Epoch::new(self.upgrade_epoch),
+        let plan = if self.random {
+            Plan::random(self.epoch_length)
+        } else {
+            Plan::fixed(self.epoch_length, Epoch::new(self.upgrade_epoch))
         };
         validator::Config {
             keys: Keys::from_seed(self.index),

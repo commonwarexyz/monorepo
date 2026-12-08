@@ -2732,6 +2732,7 @@ dependencies = [
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-falcon",
  "commonware-cryptography-ml-dsa",
  "commonware-cryptography-ml-kem",
  "commonware-macros",

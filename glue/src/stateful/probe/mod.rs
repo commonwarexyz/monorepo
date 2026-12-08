@@ -356,6 +356,12 @@ mod test {
         fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
             self.0.lock().get(&scope).cloned().map(Scoped::scheme)
         }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as Verifier>::Certificate as commonware_codec::Read>::Cfg {
+            <Scheme as certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
+        }
     }
 
     /// Wraps the mock scheme so it can verify certificates without exposing participants.
@@ -442,10 +448,12 @@ mod test {
         fn certificate_codec_config(&self) -> <Self::Certificate as commonware_codec::Read>::Cfg {
             self.inner.certificate_codec_config()
         }
+    }
 
+    impl certificate::StaticCodecConfig for MaybeEnumerableScheme {
         fn certificate_codec_config_unbounded() -> <Self::Certificate as commonware_codec::Read>::Cfg
         {
-            Scheme::certificate_codec_config_unbounded()
+            <Scheme as certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
         }
     }
 
@@ -576,6 +584,12 @@ mod test {
 
         fn scheme(&self, _: Epoch) -> Option<Arc<MaybeEnumerableScheme>> {
             Some(self.scheme.clone())
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as Verifier>::Certificate as commonware_codec::Read>::Cfg {
+            <MaybeEnumerableScheme as certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
         }
     }
 

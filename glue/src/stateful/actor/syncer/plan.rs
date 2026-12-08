@@ -26,6 +26,7 @@ pub struct SyncPlan<E, S, V>
 where
     E: Context,
     S: Scheme,
+    <S::Certificate as commonware_codec::Read>::Cfg: commonware_consensus::simplex::scheme::EpochCfg,
     V: Variant,
 {
     metadata: Metadata<E, FixedBytes<1>, SyncState<S, V::Commitment>>,
@@ -35,6 +36,7 @@ impl<E, S, V> SyncPlan<E, S, V>
 where
     E: Context,
     S: Scheme,
+    <S::Certificate as commonware_codec::Read>::Cfg: commonware_consensus::simplex::scheme::EpochCfg,
     V: Variant,
 {
     /// Loads the state sync metadata stored under `partition_prefix`, creating it if needed.
@@ -44,7 +46,10 @@ where
     /// Panics if the metadata store cannot be opened. A node that cannot
     /// determine whether state sync already completed cannot safely choose a
     /// startup path.
-    pub async fn init(context: E, partition_prefix: impl AsRef<str>) -> Self {
+    pub async fn init(context: E, partition_prefix: impl AsRef<str>) -> Self
+    where
+        S: commonware_cryptography::certificate::StaticCodecConfig,
+    {
         let partition_prefix = partition_prefix.as_ref();
         let metadata = Metadata::init(
             context.child("metadata"),

@@ -370,26 +370,19 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 
     /// Encoding configuration for bounded-size certificate decoding used in network payloads.
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg;
+}
 
+/// A [`Verifier`] whose certificates share one static unbounded codec configuration across every
+/// scope.
+///
+/// Schemes that combine several certificate encodings across scopes do not implement this trait;
+/// obtain their storage configuration from their [`Provider`] instead.
+pub trait StaticCodecConfig: Verifier {
     /// Encoding configuration that allows unbounded certificate decoding.
     ///
     /// Only use this when decoding data from trusted local storage, it must not be exposed to
     /// adversarial inputs or network payloads.
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg;
-
-    /// Encoding configuration to decode a certificate produced in `scope`, derived from `cfg`.
-    ///
-    /// A caller that knows the scope of a certificate before it decodes the certificate passes
-    /// its configuration through this function first. The default returns `cfg` and suits a
-    /// scheme whose certificates are encoded alike in every scope. A scheme that combines several
-    /// encodings picks the one in force at `scope`.
-    fn certificate_codec_config_scoped<T: 'static>(
-        cfg: &<Self::Certificate as Read>::Cfg,
-        scope: &T,
-    ) -> <Self::Certificate as Read>::Cfg {
-        let _ = scope;
-        cfg.clone()
-    }
 }
 
 /// Cryptographic surface for multi-party certificate schemes.
@@ -709,16 +702,11 @@ impl<S: Scheme> Verifier for Scoped<S> {
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
         self.scheme.certificate_codec_config()
     }
+}
 
+impl<S: Scheme + StaticCodecConfig> StaticCodecConfig for Scoped<S> {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
         S::certificate_codec_config_unbounded()
-    }
-
-    fn certificate_codec_config_scoped<T: 'static>(
-        cfg: &<Self::Certificate as Read>::Cfg,
-        scope: &T,
-    ) -> <Self::Certificate as Read>::Cfg {
-        S::certificate_codec_config_scoped(cfg, scope)
     }
 }
 
@@ -751,14 +739,11 @@ pub trait Provider: Clone + Send + Sync + 'static {
 
     /// Encoding configuration to decode certificates of every scope from trusted local storage.
     ///
-    /// The default is [`Verifier::certificate_codec_config_unbounded`]. A provider whose scopes
-    /// do not all encode certificates alike returns a configuration that
-    /// [`Verifier::certificate_codec_config_scoped`] resolves for each scope.
+    /// Only use this when decoding data from trusted local storage, it must not be exposed to
+    /// adversarial inputs or network payloads.
     fn certificate_codec_config_unbounded(
         &self,
-    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
-        Self::Scheme::certificate_codec_config_unbounded()
-    }
+    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg;
 }
 
 /// Bitmap wrapper that tracks which participants signed a certificate.
@@ -909,14 +894,20 @@ impl<S: Scheme, Sc> ConstantProvider<S, Sc> {
     }
 }
 
-impl<S: Scheme, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
-    for ConstantProvider<S, Sc>
+impl<S: Scheme + StaticCodecConfig, Sc: Clone + Send + Sync + 'static>
+    crate::certificate::Provider for ConstantProvider<S, Sc>
 {
     type Scope = Sc;
     type Scheme = S;
 
     fn scoped(&self, _: Sc) -> Option<Scoped<S>> {
         Some(Scoped::scheme(self.scheme.clone()))
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        S::certificate_codec_config_unbounded()
     }
 }
 
@@ -1306,7 +1297,7 @@ mod tests {
                 <Ed25519Scheme as Verifier>::max_certificate_size(participants),
             );
         }
-        let _ = <Scoped<Ed25519Scheme> as Verifier>::certificate_codec_config_unbounded();
+        let _ = <Scoped<Ed25519Scheme> as StaticCodecConfig>::certificate_codec_config_unbounded();
 
         // A verify-only scope never yields its scheme; a full scope always does.
         assert!(as_verifier.into_scheme().is_none());
@@ -1736,7 +1727,10 @@ mod tests {
         fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
             self.inner.certificate_codec_config()
         }
+    }
 
+    #[cfg(feature = "bls12381")]
+    impl<S: Scheme + StaticCodecConfig> StaticCodecConfig for Recording<S> {
         fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
             S::certificate_codec_config_unbounded()
         }

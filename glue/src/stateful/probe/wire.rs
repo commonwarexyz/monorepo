@@ -98,6 +98,7 @@ where
 impl<S, V> Read for Message<S, V>
 where
     S: Scheme,
+    <S::Certificate as Read>::Cfg: commonware_consensus::simplex::scheme::EpochCfg,
     V: Variant,
 {
     type Cfg = <S::Certificate as Read>::Cfg;

@@ -125,7 +125,9 @@ mod tests {
     use commonware_codec::{Buf, DecodeExt as _, Encode, FixedSize, Read, Write};
     use commonware_cryptography::{
         Digested, Digestible, Hasher as _,
-        certificate::{ConstantProvider, Provider, Scoped, Verifier as _, mocks::Fixture},
+        certificate::{
+            ConstantProvider, Provider, Scoped, StaticCodecConfig as _, Verifier, mocks::Fixture,
+        },
         ed25519::PublicKey,
         sha256::Sha256,
     };
@@ -343,6 +345,12 @@ mod tests {
         fn scoped(&self, _: Epoch) -> Option<Scoped<S>> {
             Some(Scoped::verifier(self.scheme.clone()))
         }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+            <S as commonware_cryptography::certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
+        }
     }
 
     /// A signing provider whose scopes each survive a fixed number of lookups
@@ -379,6 +387,12 @@ mod tests {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .ok()?;
             Some(Scoped::scheme(Arc::clone(scheme)))
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+            <S as commonware_cryptography::certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
         }
     }
 

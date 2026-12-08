@@ -1871,6 +1871,13 @@ mod tests {
         fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
             self.schemes.get(&scope).cloned().map(Scoped::scheme)
         }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+        {
+            <Scheme as commonware_cryptography::certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
+        }
     }
 
     /// A one-epoch scheme provider that churns to `None` after a fixed number
@@ -1902,6 +1909,13 @@ mod tests {
                 return None;
             }
             Some(Scoped::scheme(Arc::clone(&self.scheme)))
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+        {
+            <Scheme as commonware_cryptography::certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
         }
     }
 

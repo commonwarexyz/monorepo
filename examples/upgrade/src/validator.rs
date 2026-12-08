@@ -11,7 +11,7 @@ use crate::{
     handshake::{Connections, Observed},
     keys::{Keys, Network},
     orchestrator,
-    types::{Block, Bls, Digest, Marshal, MlDsa, Scheme},
+    types::{Block, Bls, Digest, Falcon, Marshal, MlDsa, Scheme},
 };
 use commonware_broadcast::buffered;
 use commonware_consensus::{
@@ -86,6 +86,7 @@ fn max_message_size(participants: u32) -> u32 {
     commonware_p2p::max_message_size([
         prefixed(simplex::max_payload_size::<Bls, Digest>(participants)),
         prefixed(simplex::max_payload_size::<MlDsa, Digest>(participants)),
+        prefixed(simplex::max_payload_size::<Falcon, Digest>(participants)),
         marshal::max_payload_size::<Standard<Block>, Scheme>(participants, &()),
     ])
 }
@@ -144,7 +145,7 @@ where
     // peer sets select the one each connection runs.
     let participants = u32::try_from(network.validators.len()).expect("validators must fit in u32");
     let mut p2p_config = lookup::Config::local(
-        Observed::new(keys.handshake(), connections),
+        Observed::new(keys.handshake(), network.clone(), connections),
         &union(NAMESPACE, P2P_SUFFIX),
         listen,
         authenticated::peer_set_limit(&network.names(), &name),

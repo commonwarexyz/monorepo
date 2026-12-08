@@ -1,18 +1,24 @@
-//! The upgrade plan and shared parameters. The post-quantum suite uses ML-DSA-65 for
-//! signatures and ML-KEM-768 for key exchange.
+//! The upgrade plan and shared parameters.
+//!
+//! Post-quantum eras use ML-KEM-768 for key exchange and either ML-DSA-65 or Falcon-512 for
+//! handshake authentication and consensus certificates.
 //!
 //! ```text
-//!   Plan::era(epoch) --> engine's certificate scheme
-//!                    --> Epochs::name --> marshal's schedule
-//!                    --> Plan::peer_sets --> Identity::suite for each registered era
+//!   Plan::era(epoch, parent) --> engine's certificate scheme
+//!                            --> Epochs::name --> marshal's schedule
+//!                            --> Plan::peer_sets --> Identity::suite for each registered era
 //! ```
 
+pub use crate::types::Era;
+use crate::types::Digest;
 use commonware_consensus::{
-    simplex::scheme::{self, either::Side},
+    simplex::scheme,
     types::{Epoch, FixedEpocher},
 };
+use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
+use commonware_cryptography_falcon::{self as falcon, Falcon512};
 use commonware_runtime::Quota;
 use commonware_utils::{NZU16, NZU32, NZU64, NZUsize};
 use std::{
@@ -29,10 +35,19 @@ pub type MlDsaPublicKey = ml_dsa::PublicKey<MlDsa65>;
 /// ML-DSA certificate scheme over participants named by `P`.
 pub type MlDsaScheme<P> = scheme::ml_dsa::Scheme<P, MlDsa65>;
 
-/// KEM of the post-quantum handshake.
+/// Falcon key for authenticating handshakes and signing consensus votes.
+pub type FalconPrivateKey = falcon::PrivateKey<Falcon512>;
+
+/// Public key of a [FalconPrivateKey].
+pub type FalconPublicKey = falcon::PublicKey<Falcon512>;
+
+/// Falcon certificate scheme over participants named by `P`.
+pub type FalconScheme<P> = scheme::falcon::Scheme<P, Falcon512>;
+
+/// KEM of the post-quantum handshakes.
 pub type Kem = MlKem768;
 
-/// [Kem] instance the post-quantum handshake runs.
+/// [Kem] instance the post-quantum handshakes run.
 pub const KEM: Kem = MlKem768;
 
 /// Namespace of every message this example signs.
@@ -62,8 +77,11 @@ pub const MESSAGE_RATE: Quota = Quota::per_second(NZU32!(128));
 /// Capacity of every actor mailbox.
 pub const MAILBOX_SIZE: NonZeroUsize = NZUsize!(128);
 
-/// Number of peer sets a node tracks. Each epoch from `A` on registers one set, so a node
-/// evicts the classical set of epoch `A-1` when it enters `A + TRACKED_PEER_SETS - 1`.
+/// Number of peer sets a node tracks.
+///
+/// In fixed upgrade mode, each epoch from `A` on registers one set, so a node evicts the
+/// classical set of epoch `A-1` when it enters `A + TRACKED_PEER_SETS - 1`. In random mode,
+/// each epoch registers all three eras, so every era stays accepted across any boundary.
 pub(crate) const TRACKED_PEER_SETS: NonZeroUsize = NZUsize!(4);
 
 /// Size of a page in the storage page cache.
@@ -84,126 +102,171 @@ pub const SYNCHRONY_BOUND: Duration = Duration::from_secs(5);
 /// Age after which a handshake message is rejected.
 pub const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
 
-/// Cryptography of one side of the upgrade.
-///
-/// ```text
-///                   Classical                     PostQuantum
-///   handshake       SAKE V0, X25519, Ed25519      SAKE V2, ML-KEM-768, ML-DSA-65
-///   records         CUPS V0                       CUPS V1
-///   certificates    BLS12-381 multisig            ML-DSA-65
-/// ```
+/// How the network chooses the [Era] of each epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Era {
-    /// Cryptography that a quantum computer can break.
-    Classical,
-    /// Cryptography designed to resist a quantum computer.
-    PostQuantum,
+pub enum Mode {
+    /// Run [Era::Classical] before `upgrade_epoch`, then [Era::MlDsa] from `upgrade_epoch` on.
+    Fixed {
+        /// First epoch of [Era::MlDsa].
+        upgrade_epoch: Epoch,
+    },
+    /// Choose [Era::Classical], [Era::MlDsa], or [Era::Falcon] dynamically at each epoch boundary
+    /// from the finalized boundary block digest.
+    Random,
 }
 
-impl Era {
-    /// Returns the side of [Scheme](crate::types::Scheme) that holds the certificates of this era.
-    pub const fn side(self) -> Side {
-        match self {
-            Self::Classical => Side::Left,
-            Self::PostQuantum => Side::Right,
-        }
-    }
-}
-
-/// When the network changes its cryptography. Every node must hold the same plan.
+/// When and how the network changes its cryptography. Every node must hold the same plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// Number of heights in an epoch. It must exceed one.
     pub epoch_length: NonZeroU64,
 
-    /// First epoch of [Era::PostQuantum].
-    pub upgrade_epoch: Epoch,
+    /// Selection rule for each epoch's era.
+    pub mode: Mode,
 }
 
 impl Plan {
+    /// Returns a fixed-upgrade plan that switches from [Era::Classical] to [Era::MlDsa] at
+    /// `upgrade_epoch`.
+    pub const fn fixed(epoch_length: NonZeroU64, upgrade_epoch: Epoch) -> Self {
+        Self {
+            epoch_length,
+            mode: Mode::Fixed { upgrade_epoch },
+        }
+    }
+
+    /// Returns a dynamic plan that picks the next era at each epoch boundary from the finalized
+    /// boundary block digest.
+    pub const fn random(epoch_length: NonZeroU64) -> Self {
+        Self {
+            epoch_length,
+            mode: Mode::Random,
+        }
+    }
+
     /// Returns the epocher that maps each height to its epoch.
     pub const fn epocher(&self) -> FixedEpocher {
         FixedEpocher::new(self.epoch_length)
     }
 
-    /// Returns the era `epoch` belongs to.
-    pub const fn era(&self, epoch: Epoch) -> Era {
-        if epoch.get() < self.upgrade_epoch.get() {
-            Era::Classical
-        } else {
-            Era::PostQuantum
+    /// Returns the era `epoch` belongs to, given the digest of its boundary parent block.
+    pub fn era(&self, epoch: Epoch, parent: Digest) -> Era {
+        match self.mode {
+            Mode::Fixed { upgrade_epoch } => {
+                if epoch.get() < upgrade_epoch.get() {
+                    Era::Classical
+                } else {
+                    Era::MlDsa
+                }
+            }
+            Mode::Random => {
+                if epoch.is_zero() {
+                    return Era::Classical;
+                }
+                let digest = Sha256::hash(&[parent.as_ref(), &epoch.get().to_be_bytes()]);
+                Era::ALL[usize::from(digest.as_ref()[0]) % Era::ALL.len()]
+            }
         }
     }
 
-    /// Returns the peer sets a node registers when it enters `epoch`, as the id of each set
-    /// and the era of the suites it names, in the order to register them.
+    /// Returns the peer sets a node registers when it enters `epoch` in `era`, as the id of each
+    /// set and the era of the suites it names, in the order to register them.
     ///
     /// Lookup dials with the newest suite. A disconnected peer can reconnect with any tracked
-    /// suite. Before the upgrade each epoch registers the post-quantum suites first:
+    /// suite:
     ///
     /// ```text
-    ///   epoch e     set 2e          set 2e + 1     dials under
-    ///   e <  A      post-quantum    classical      classical
-    ///   e >= A      post-quantum    -              post-quantum
+    ///   Fixed mode:
+    ///     e <  A   set 2e: MlDsa      set 2e + 1: Classical   dials Classical
+    ///     e >= A   set 2e: MlDsa      -                       dials MlDsa (evicts Classical at A+3)
+    ///
+    ///   Random mode:
+    ///     any e    set 3e: other1     set 3e + 1: other2      set 3e + 2: era   dials era
     /// ```
-    ///
-    /// A node registers the two sets of an epoch one at a time, so a dial that starts between
-    /// them in a classical epoch runs under the post-quantum suite.
-    ///
-    /// A node that is behind the upgrade cannot tell that the network moved on. The nodes ahead
-    /// of it dial it under the post-quantum suite, and it accepts that suite in every epoch. A
-    /// node accepts the classical suite until it evicts the sets of the last classical epoch.
-    /// Registering the post-quantum suite only from the upgrade on would strand such a node, as
-    /// the [lookup](commonware_p2p::authenticated::lookup) documentation describes.
-    pub fn peer_sets(&self, epoch: Epoch) -> Vec<(u64, Era)> {
-        let first = epoch
-            .get()
-            .checked_mul(2)
-            .expect("peer set id must fit in u64");
-        let mut sets = vec![(first, Era::PostQuantum)];
-        if matches!(self.era(epoch), Era::Classical) {
-            sets.push((first + 1, Era::Classical));
+    pub fn peer_sets(&self, epoch: Epoch, era: Era) -> Vec<(u64, Era)> {
+        match self.mode {
+            Mode::Fixed { .. } => {
+                let first = epoch
+                    .get()
+                    .checked_mul(2)
+                    .expect("peer set id must fit in u64");
+                let mut sets = vec![(first, Era::MlDsa)];
+                if era == Era::Classical {
+                    sets.push((first + 1, Era::Classical));
+                }
+                sets
+            }
+            Mode::Random => {
+                let first = epoch
+                    .get()
+                    .checked_mul(Era::ALL.len() as u64)
+                    .expect("peer set id must fit in u64");
+                let mut sets = Vec::with_capacity(Era::ALL.len());
+                let mut id = first;
+                for candidate in Era::ALL {
+                    if candidate != era {
+                        sets.push((id, candidate));
+                        id += 1;
+                    }
+                }
+                sets.push((id, era));
+                sets
+            }
         }
-        sets
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Block;
+    use commonware_cryptography::Digestible as _;
 
-    const PLAN: Plan = Plan {
-        epoch_length: NZU64!(10),
-        upgrade_epoch: Epoch::new(2),
-    };
+    const FIXED: Plan = Plan::fixed(NZU64!(10), Epoch::new(2));
+    const RANDOM: Plan = Plan::random(NZU64!(10));
 
-    /// Checks that the era and the certificate side change at the upgrade epoch and not before.
+    /// Checks that fixed mode switches from Classical to MlDsa at the upgrade epoch.
     #[test]
     fn era_changes_at_the_upgrade_epoch() {
-        for (epoch, era, side) in [
-            (0, Era::Classical, Side::Left),
-            (1, Era::Classical, Side::Left),
-            (2, Era::PostQuantum, Side::Right),
-            (9, Era::PostQuantum, Side::Right),
+        let genesis = Block::genesis().digest();
+        for (epoch, era) in [
+            (0, Era::Classical),
+            (1, Era::Classical),
+            (2, Era::MlDsa),
+            (9, Era::MlDsa),
         ] {
-            assert_eq!(PLAN.era(Epoch::new(epoch)), era);
-            assert_eq!(PLAN.era(Epoch::new(epoch)).side(), side);
+            assert_eq!(FIXED.era(Epoch::new(epoch), genesis), era);
         }
     }
 
-    /// Checks that peer set ids increase from one epoch to the next, that the first set of every
-    /// epoch is post-quantum, and that the newest set of an epoch names the suites of its era.
+    /// Checks that peer set ids increase from one epoch to the next and end on the active era.
     #[test]
     fn peer_sets_increase_and_end_on_the_era() {
+        let genesis = Block::genesis().digest();
         let mut last = None;
         for epoch in (0..5).map(Epoch::new) {
-            let sets = PLAN.peer_sets(epoch);
+            let era = FIXED.era(epoch, genesis);
+            let sets = FIXED.peer_sets(epoch, era);
             for (id, _) in &sets {
                 assert!(last < Some(*id));
                 last = Some(*id);
             }
-            assert_eq!(sets[0].1, Era::PostQuantum);
-            assert_eq!(sets.last().unwrap().1, PLAN.era(epoch));
+            assert_eq!(sets[0].1, Era::MlDsa);
+            assert_eq!(sets.last().unwrap().1, era);
+        }
+
+        let mut last = None;
+        for (i, era) in [Era::Classical, Era::Falcon, Era::MlDsa, Era::Classical]
+            .into_iter()
+            .enumerate()
+        {
+            let sets = RANDOM.peer_sets(Epoch::new(i as u64), era);
+            assert_eq!(sets.len(), Era::ALL.len());
+            for (id, _) in &sets {
+                assert!(last < Some(*id));
+                last = Some(*id);
+            }
+            assert_eq!(sets.last().unwrap().1, era);
         }
     }
 }

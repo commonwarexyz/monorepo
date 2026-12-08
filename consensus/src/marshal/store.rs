@@ -1,6 +1,6 @@
 //! Interfaces for stores of finalized certificates and blocks.
 
-use crate::{Block, simplex::types::Finalization, types::Height};
+use crate::{Block, simplex::{scheme::EpochCfg, types::Finalization}, types::Height};
 use commonware_codec::Codec;
 use commonware_cryptography::{Digest, Digestible, certificate::Scheme};
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
@@ -242,6 +242,7 @@ where
     B: Digest,
     C: Digest,
     S: Scheme,
+    <S::Certificate as commonware_codec::Read>::Cfg: EpochCfg,
 {
     type BlockDigest = B;
     type Commitment = C;
@@ -347,6 +348,7 @@ where
     B: Digest,
     C: Digest,
     S: Scheme,
+    <S::Certificate as commonware_codec::Read>::Cfg: EpochCfg,
 {
     type BlockDigest = B;
     type Commitment = C;

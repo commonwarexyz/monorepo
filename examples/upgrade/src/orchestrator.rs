@@ -46,9 +46,7 @@ use commonware_actor::{
 use commonware_consensus::{
     Heightable as _, Reporter,
     marshal::{Update, standard::Inline},
-    simplex::{
-        self, Floor, ForwardPolicy, SkipBudget, SkipPolicy, elector::RoundRobin, scheme::either,
-    },
+    simplex::{self, Floor, ForwardPolicy, SkipBudget, SkipPolicy, elector::RoundRobin},
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
 use commonware_cryptography::{Digestible as _, Sha256, certificate::Verifier};
@@ -394,42 +392,36 @@ where
         };
 
         // Name the era of the epoch before its engine starts, so marshal can verify every
-        // certificate of the epoch. A network that decides the upgrade on chain would read the
-        // era from its finalized state here.
+        // certificate of the epoch. In random mode the era is derived directly from the
+        // finalized boundary block digest.
         let plan = self.network.plan;
-        let era = plan.era(epoch);
+        let floor = parent.digest();
+        let era = plan.era(epoch, floor);
         self.epochs.name(epoch, era).await;
 
         // Register the peer sets of the epoch in the order `Plan::peer_sets` returns them. The
         // network keeps a connection made under an older suite until its replacement connects.
-        for (id, era) in plan.peer_sets(epoch) {
+        for (id, era) in plan.peer_sets(epoch, era) {
             let _ = self.oracle.track_suites(id, self.network.peer_set(era));
         }
 
-        // Start the engine on the scheme of the epoch. Its certificates reach marshal as the
-        // side of that scheme.
+        // Start the engine on the scheme of the epoch. Its certificates reach marshal wrapped
+        // as that era's variant.
         let started = match era {
             Era::Classical => {
                 let scheme = self.schemes.classical.clone();
-                self.engine(
-                    epoch,
-                    parent.digest(),
-                    scheme,
-                    either::Certificate::Left,
-                    channels,
-                )
-                .await
+                self.engine(epoch, floor, scheme, Certificate::Classical, channels)
+                    .await
             }
-            Era::PostQuantum => {
-                let scheme = self.schemes.post_quantum.clone();
-                self.engine(
-                    epoch,
-                    parent.digest(),
-                    scheme,
-                    either::Certificate::Right,
-                    channels,
-                )
-                .await
+            Era::MlDsa => {
+                let scheme = self.schemes.ml_dsa.clone();
+                self.engine(epoch, floor, scheme, Certificate::MlDsa, channels)
+                    .await
+            }
+            Era::Falcon => {
+                let scheme = self.schemes.falcon.clone();
+                self.engine(epoch, floor, scheme, Certificate::Falcon, channels)
+                    .await
             }
         };
         let handle = match started {

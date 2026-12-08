@@ -74,6 +74,7 @@ where
 impl<S, C> Read for SyncState<S, C>
 where
     S: Scheme,
+    <S::Certificate as Read>::Cfg: commonware_consensus::simplex::scheme::EpochCfg,
     C: Digest,
 {
     type Cfg = <S::Certificate as Read>::Cfg;

@@ -577,7 +577,9 @@ macro_rules! impl_certificate_ed25519 {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
+        }
 
+        impl $crate::certificate::StaticCodecConfig for Scheme {
             fn certificate_codec_config_unbounded(
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()

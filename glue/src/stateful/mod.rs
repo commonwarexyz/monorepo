@@ -179,7 +179,11 @@ pub struct Input<Upstream, Provider> {
 pub trait Application<E>: Clone + Send + 'static {
     /// The signing scheme used by the application and by the marshal supplied through
     /// [`Config::marshal`](crate::stateful::Config::marshal).
-    type SigningScheme: Scheme;
+    type SigningScheme: Scheme<
+            Certificate: commonware_codec::Read<
+                Cfg: commonware_consensus::simplex::scheme::EpochCfg,
+            >,
+        >;
 
     /// Consensus metadata for a block (for example its proposer, epoch, and view).
     type Context: Clone + Epochable + Viewable + Send;

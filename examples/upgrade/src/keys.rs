@@ -2,12 +2,12 @@
 
 use crate::{
     config::{
-        Era, KEM, MAX_HANDSHAKE_AGE, MlDsaPrivateKey, MlDsaPublicKey, NAMESPACE, Plan,
-        SYNCHRONY_BOUND,
+        Era, FalconPrivateKey, FalconPublicKey, KEM, MAX_HANDSHAKE_AGE, MlDsaPrivateKey,
+        MlDsaPublicKey, NAMESPACE, Plan, SYNCHRONY_BOUND,
     },
-    types::{Bls, MlDsa, Provider, PublicKey},
+    types::{Bls, Falcon, MlDsa, Provider, PublicKey, multi_scheme},
 };
-use commonware_consensus::simplex::scheme::either;
+use commonware_consensus::simplex::scheme::multi as simplex_multi;
 use commonware_cryptography::{
     ChaCha20Poly1305, Signer as _,
     bls12381::primitives::{
@@ -40,10 +40,11 @@ pub type Handshake = Cups<Multi<PublicKey>, ChaCha20Poly1305>;
 /// Private keys of one node.
 ///
 /// ```text
-///   key          names the node    handshake         certificates
-///   Ed25519      always            before upgrade    -
-///   BLS12-381    -                 -                 before upgrade
-///   ML-DSA       -                 after upgrade     after upgrade
+///   key          names the node    handshake       certificates
+///   Ed25519      always            Classical       -
+///   BLS12-381    -                 -               Classical
+///   ML-DSA-65    -                 MlDsa           MlDsa
+///   Falcon-512   -                 Falcon          Falcon
 /// ```
 #[derive(Clone)]
 pub struct Keys {
@@ -53,12 +54,15 @@ pub struct Keys {
     /// BLS12-381 key.
     pub bls: Private,
 
-    /// ML-DSA key.
+    /// ML-DSA-65 key.
     pub ml_dsa: MlDsaPrivateKey,
+
+    /// Falcon-512 key.
+    pub falcon: FalconPrivateKey,
 }
 
 impl Keys {
-    /// Derives the three keys of a node from `seed`.
+    /// Derives the four keys of a node from `seed`.
     ///
     /// # Warning
     ///
@@ -68,6 +72,7 @@ impl Keys {
             identity: ed25519::PrivateKey::from_seed(seed),
             bls: Private::random(StdRng::seed_from_u64(seed)),
             ml_dsa: MlDsaPrivateKey::from_seed(seed),
+            falcon: FalconPrivateKey::random(StdRng::seed_from_u64(seed)),
         }
     }
 
@@ -77,6 +82,7 @@ impl Keys {
             name: self.identity.public_key(),
             bls: compute_public::<MinSig>(&self.bls),
             ml_dsa: self.ml_dsa.public_key(),
+            falcon: self.falcon.public_key(),
         }
     }
 
@@ -89,7 +95,8 @@ impl Keys {
             MAX_HANDSHAKE_AGE,
         )
         .with(self.identity.clone(), sake::X25519, sake::Version::V0)
-        .with(self.ml_dsa.clone(), KEM, sake::Version::V2(0));
+        .with(self.ml_dsa.clone(), KEM, sake::Version::V2(0))
+        .with(self.falcon.clone(), KEM, sake::Version::V2(1));
         Cups::new(handshake, cups::Version::V1)
     }
 }
@@ -103,8 +110,11 @@ pub struct Identity {
     /// BLS12-381 key.
     pub bls: BlsPublicKey,
 
-    /// ML-DSA key.
+    /// ML-DSA-65 key.
     pub ml_dsa: MlDsaPublicKey,
+
+    /// Falcon-512 key.
+    pub falcon: FalconPublicKey,
 }
 
 impl Identity {
@@ -118,20 +128,15 @@ impl Identity {
                 ),
                 version: Some(cups::Version::V0),
             },
-            Era::PostQuantum => cups::Suite {
+            Era::MlDsa => cups::Suite {
                 handshake: multi::Suite::labeled(self.ml_dsa.clone(), &KEM, 0),
                 version: Some(cups::Version::V1),
             },
+            Era::Falcon => cups::Suite {
+                handshake: multi::Suite::labeled(self.falcon.clone(), &KEM, 1),
+                version: Some(cups::Version::V1),
+            },
         }
-    }
-}
-
-/// Returns the era `suite` belongs to. The record version tells the suites of [Identity::suite]
-/// apart.
-pub const fn era(suite: &Suite) -> Era {
-    match suite.version {
-        Some(cups::Version::V0) => Era::Classical,
-        _ => Era::PostQuantum,
     }
 }
 
@@ -151,14 +156,17 @@ pub struct Schemes {
     /// Scheme of [Era::Classical].
     pub classical: Bls,
 
-    /// Scheme of [Era::PostQuantum].
-    pub post_quantum: MlDsa,
+    /// Scheme of [Era::MlDsa].
+    pub ml_dsa: MlDsa,
+
+    /// Scheme of [Era::Falcon].
+    pub falcon: Falcon,
 }
 
 /// Everything the nodes of one network agree on.
 #[derive(Clone, Debug)]
 pub struct Network {
-    /// When the network changes its cryptography.
+    /// When and how the network changes its cryptography.
     pub plan: Plan,
 
     /// Nodes that vote, in every epoch.
@@ -205,11 +213,21 @@ impl Network {
             .collect()
     }
 
+    /// Returns the [Era] corresponding to `suite` for `peer`, if known.
+    pub fn era(&self, peer: &PublicKey, suite: &Suite) -> Option<Era> {
+        let peer = self
+            .peers()
+            .find(|candidate| candidate.identity.name == *peer)?;
+        Era::ALL
+            .into_iter()
+            .find(|&era| peer.identity.suite(era) == *suite)
+    }
+
     /// Returns the peer set of `era`: the address of every node and the suite to connect to
     /// it under.
     ///
     /// Every node is a primary peer, so every node dials every other. A validator therefore
-    /// reaches an observer that is behind the upgrade.
+    /// reaches an observer that is behind the network.
     pub fn peer_set(&self, era: Era) -> Map<PublicKey, (Address, Suite)> {
         let peers: Vec<_> = self
             .peers()
@@ -229,21 +247,25 @@ impl Network {
     pub fn schemes(&self, keys: &Keys) -> Schemes {
         let bls = self.bls_participants();
         let ml_dsa = self.ml_dsa_participants();
+        let falcon = self.falcon_participants();
         Schemes {
             classical: Bls::signer(NAMESPACE, bls.clone(), keys.bls.clone())
                 .unwrap_or_else(|| Bls::verifier(NAMESPACE, bls)),
-            post_quantum: MlDsa::signer(NAMESPACE, ml_dsa.clone(), keys.ml_dsa.clone())
+            ml_dsa: MlDsa::signer(NAMESPACE, ml_dsa.clone(), keys.ml_dsa.clone())
                 .unwrap_or_else(|| MlDsa::verifier(NAMESPACE, ml_dsa)),
+            falcon: Falcon::signer(NAMESPACE, falcon.clone(), keys.falcon.clone())
+                .unwrap_or_else(|| Falcon::verifier(NAMESPACE, falcon)),
         }
     }
 
     /// Returns the provider marshal verifies certificates with. `schedule` names the scheme of
     /// each epoch the node has entered.
-    pub fn provider(&self, schedule: either::Schedule) -> Provider {
-        either::Provider::new(
+    pub fn provider(&self, schedule: simplex_multi::Schedule<Era>) -> Provider {
+        multi_scheme::Provider::new(
             schedule,
             ConstantProvider::new(Bls::verifier(NAMESPACE, self.bls_participants())),
             ConstantProvider::new(MlDsa::verifier(NAMESPACE, self.ml_dsa_participants())),
+            ConstantProvider::new(Falcon::verifier(NAMESPACE, self.falcon_participants())),
         )
     }
 
@@ -261,13 +283,24 @@ impl Network {
         BiMap::try_from(participants).expect("validators must have distinct keys")
     }
 
-    /// Returns the ML-DSA key of each validator.
+    /// Returns the ML-DSA-65 key of each validator.
     fn ml_dsa_participants(&self) -> BiMap<PublicKey, MlDsaPublicKey> {
         let participants: Vec<_> = self
             .validators
             .iter()
             .cloned()
             .map(|peer| (peer.identity.name, peer.identity.ml_dsa))
+            .collect();
+        BiMap::try_from(participants).expect("validators must have distinct keys")
+    }
+
+    /// Returns the Falcon-512 key of each validator.
+    fn falcon_participants(&self) -> BiMap<PublicKey, FalconPublicKey> {
+        let participants: Vec<_> = self
+            .validators
+            .iter()
+            .cloned()
+            .map(|peer| (peer.identity.name, peer.identity.falcon))
             .collect();
         BiMap::try_from(participants).expect("validators must have distinct keys")
     }
@@ -283,42 +316,46 @@ mod tests {
 
     /// Returns a network of three validators and one observer, derived from seeds 0 to 3.
     fn network() -> Network {
-        let plan = Plan {
-            epoch_length: NZU64!(10),
-            upgrade_epoch: Epoch::new(2),
-        };
+        let plan = Plan::fixed(NZU64!(10), Epoch::new(2));
         Network::from_seeds(plan, 3, 1, |seed| {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000 + seed as u16)
         })
     }
 
-    /// Checks that a validator gets schemes that sign in both eras and an observer gets
+    /// Checks that a validator gets schemes that sign in all eras and an observer gets
     /// schemes that only verify.
     #[test]
     fn validators_sign_and_observers_verify() {
         let network = network();
         let validator = network.schemes(&Keys::from_seed(0));
         assert!(validator.classical.me().is_some());
-        assert!(validator.post_quantum.me().is_some());
+        assert!(validator.ml_dsa.me().is_some());
+        assert!(validator.falcon.me().is_some());
 
         let observer = network.schemes(&Keys::from_seed(3));
         assert!(observer.classical.me().is_none());
-        assert!(observer.post_quantum.me().is_none());
+        assert!(observer.ml_dsa.me().is_none());
+        assert!(observer.falcon.me().is_none());
     }
 
-    /// Checks that the two suites of a node differ, that each maps back to its era, and that a
+    /// Checks that the three suites of a node differ, that each maps back to its era, and that a
     /// peer set names every node.
     #[test]
     fn suites_follow_the_era() {
         let network = network();
         for peer in network.peers() {
             let classical = peer.identity.suite(Era::Classical);
-            let post_quantum = peer.identity.suite(Era::PostQuantum);
-            assert!(classical != post_quantum);
-            assert_eq!(era(&classical), Era::Classical);
-            assert_eq!(era(&post_quantum), Era::PostQuantum);
+            let ml_dsa = peer.identity.suite(Era::MlDsa);
+            let falcon = peer.identity.suite(Era::Falcon);
+            assert!(classical != ml_dsa);
+            assert!(classical != falcon);
+            assert!(ml_dsa != falcon);
+            assert_eq!(network.era(&peer.identity.name, &classical), Some(Era::Classical));
+            assert_eq!(network.era(&peer.identity.name, &ml_dsa), Some(Era::MlDsa));
+            assert_eq!(network.era(&peer.identity.name, &falcon), Some(Era::Falcon));
         }
-        assert_eq!(network.peer_set(Era::Classical).len(), 4);
-        assert_eq!(network.peer_set(Era::PostQuantum).len(), 4);
+        for era in Era::ALL {
+            assert_eq!(network.peer_set(era).len(), 4);
+        }
     }
 }

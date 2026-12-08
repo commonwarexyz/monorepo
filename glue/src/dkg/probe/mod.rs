@@ -282,7 +282,7 @@ mod tests {
             dkg::feldman_desmedt::deal,
             primitives::sharing::{Mode, Sharing},
         },
-        certificate::Verifier as _,
+        certificate::{StaticCodecConfig as _, Verifier as _},
         sha256::Sha256,
     };
     use commonware_macros::select;

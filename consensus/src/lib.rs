@@ -15,12 +15,18 @@ stability_scope!(ALPHA, cfg(all(not(target_arch = "wasm32"), any(test, feature =
     pub mod fuzz;
 });
 
+#[cfg(not(any(
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // BETA
+pub mod simplex;
+
 stability_scope!(BETA {
     use commonware_codec::{Encode, Read};
     use commonware_cryptography::{Digestible, Digested};
     use std::sync::Arc;
-
-    pub mod simplex;
 
     pub mod types;
     use types::{Epoch, Height, Round, View};

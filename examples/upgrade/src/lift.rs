@@ -1,4 +1,4 @@
-//! Report the certificates of one epoch's engine to a reporter that holds both schemes.
+//! Report the certificates of one epoch's engine to a reporter that holds every era's scheme.
 
 use crate::types::{Certificate, Digest, Scheme};
 use commonware_actor::Feedback;
@@ -9,14 +9,14 @@ use commonware_consensus::{
 use commonware_cryptography::certificate;
 
 /// Reporter of an engine on scheme `S`. It forwards the certificates marshal needs to a
-/// reporter on [Scheme], each wrapped as the side of the scheme its epoch uses.
+/// reporter on [Scheme], each wrapped as the variant of the scheme its epoch uses.
 ///
 /// ```text
 ///   engine on S                                        reporter on Scheme
-///   Notarization  { proposal, certificate }  --wrap-->  Notarization  { proposal, Left or Right }
-///   Certification { proposal, certificate }  --wrap-->  Certification { proposal, Left or Right }
-///   Nullification { round, certificate }     --wrap-->  Nullification { round, Left or Right }
-///   Finalization  { proposal, certificate }  --wrap-->  Finalization  { proposal, Left or Right }
+///   Notarization  { proposal, certificate }  --wrap-->  Notarization  { proposal, Era variant }
+///   Certification { proposal, certificate }  --wrap-->  Certification { proposal, Era variant }
+///   Nullification { round, certificate }     --wrap-->  Nullification { round, Era variant }
+///   Finalization  { proposal, certificate }  --wrap-->  Finalization  { proposal, Era variant }
 ///   votes and faults                         dropped
 /// ```
 ///
@@ -80,12 +80,12 @@ mod tests {
     use crate::{
         config::Plan,
         keys::{Keys, Network},
-        types::{Bls, MlDsa},
+        types::{Bls, Era, Falcon, MlDsa},
     };
     use commonware_consensus::{
         Epochable as _,
         simplex::{
-            scheme::{self, either},
+            scheme::{self, multi},
             types::{Finalize, Nullify, Proposal},
         },
         types::{Epoch, Round, View},
@@ -99,10 +99,7 @@ mod tests {
     };
 
     /// Plan of the test network: epochs of ten heights, upgraded at epoch 2.
-    const PLAN: Plan = Plan {
-        epoch_length: NZU64!(10),
-        upgrade_epoch: Epoch::new(2),
-    };
+    const PLAN: Plan = Plan::fixed(NZU64!(10), Epoch::new(2));
 
     /// Returns a network of four validators on [PLAN].
     fn network() -> Network {
@@ -165,7 +162,7 @@ mod tests {
 
         // Report a vote and then a nullification through the adapter.
         let recorder = Recorder::default();
-        let mut lift = Lift::<Bls, _>::new(recorder.clone(), either::Certificate::Left);
+        let mut lift = Lift::<Bls, _>::new(recorder.clone(), Certificate::Classical);
         let finalization = finalization(&classical, 1);
         let vote =
             Finalize::sign(&classical[0], finalization.proposal).expect("validator must sign");
@@ -173,7 +170,7 @@ mod tests {
         let nullification = nullification(&classical, 1);
         let _ = lift.report(Activity::Nullification(nullification.clone()));
 
-        // Only the nullification arrives, on its side and in its round.
+        // Only the nullification arrives, under its variant and in its round.
         let reported = recorder.0.lock();
         let [Activity::Nullification(lifted)] = reported.as_slice() else {
             panic!("only the nullification must be reported");
@@ -183,56 +180,66 @@ mod tests {
             "the nullification must keep its round"
         );
         assert!(
-            matches!(lifted.certificate, either::Certificate::Left(_)),
-            "the nullification must arrive on the side it was given"
+            matches!(lifted.certificate, Certificate::Classical(_)),
+            "the nullification must arrive under the variant it was given"
         );
     }
 
-    /// Checks that a finalization of each scheme reaches the reporter wrapped as the side it was
-    /// given and verifies under the provider marshal uses in its own epoch, and that a classical
-    /// finalization does not verify in a post-quantum epoch.
+    /// Checks that a finalization of each scheme reaches the reporter wrapped as its variant and
+    /// verifies under the provider marshal uses in its own epoch, and that a certificate does not
+    /// verify in another era's epoch.
     #[test]
     fn lifted_finalizations_verify_in_their_era() {
-        // Build the schemes of four validators that upgrade at epoch 2.
+        // Build the three schemes of four validators.
         let network = network();
         let schemes: Vec<_> = (0..4)
             .map(|seed| network.schemes(&Keys::from_seed(seed)))
             .collect();
         let classical: Vec<Bls> = schemes.iter().map(|s| s.classical.clone()).collect();
-        let post_quantum: Vec<MlDsa> = schemes.iter().map(|s| s.post_quantum.clone()).collect();
+        let ml_dsa: Vec<MlDsa> = schemes.iter().map(|s| s.ml_dsa.clone()).collect();
+        let falcon: Vec<Falcon> = schemes.iter().map(|s| s.falcon.clone()).collect();
 
         // Report one finalization of each scheme through its adapter.
         let recorder = Recorder::default();
-        let mut left = Lift::<Bls, _>::new(recorder.clone(), either::Certificate::Left);
-        let _ = left.report(Activity::Finalization(finalization(&classical, 1)));
-        let mut right = Lift::<MlDsa, _>::new(recorder.clone(), either::Certificate::Right);
-        let _ = right.report(Activity::Finalization(finalization(&post_quantum, 2)));
+        let mut lift_bls = Lift::<Bls, _>::new(recorder.clone(), Certificate::Classical);
+        let _ = lift_bls.report(Activity::Finalization(finalization(&classical, 1)));
+        let mut lift_mldsa = Lift::<MlDsa, _>::new(recorder.clone(), Certificate::MlDsa);
+        let _ = lift_mldsa.report(Activity::Finalization(finalization(&ml_dsa, 2)));
+        let mut lift_falcon = Lift::<Falcon, _>::new(recorder.clone(), Certificate::Falcon);
+        let _ = lift_falcon.report(Activity::Finalization(finalization(&falcon, 3)));
 
-        // Each arrives on its side and verifies under the scheme of its epoch.
+        // Each arrives under its variant and verifies under the scheme of its epoch.
         let reported = recorder.0.lock();
-        let [Activity::Finalization(left), Activity::Finalization(right)] = reported.as_slice()
+        let [
+            Activity::Finalization(bls_fin),
+            Activity::Finalization(mldsa_fin),
+            Activity::Finalization(falcon_fin),
+        ] = reported.as_slice()
         else {
-            panic!("both finalizations must be reported");
+            panic!("all three finalizations must be reported");
         };
-        assert!(matches!(left.certificate, either::Certificate::Left(_)));
-        assert!(matches!(right.certificate, either::Certificate::Right(_)));
-        let schedule = either::Schedule::new();
-        for epoch in (0..=2).map(Epoch::new) {
-            schedule.set(epoch, PLAN.era(epoch).side());
-        }
+        assert!(matches!(bls_fin.certificate, Certificate::Classical(_)));
+        assert!(matches!(mldsa_fin.certificate, Certificate::MlDsa(_)));
+        assert!(matches!(falcon_fin.certificate, Certificate::Falcon(_)));
+
+        let schedule = multi::Schedule::new();
+        schedule.set(Epoch::new(1), Era::Classical);
+        schedule.set(Epoch::new(2), Era::MlDsa);
+        schedule.set(Epoch::new(3), Era::Falcon);
         let provider = network.provider(schedule);
         let mut rng = test_rng();
-        for finalization in [left, right] {
+        for finalization in [bls_fin, mldsa_fin, falcon_fin] {
             let scheme = provider
                 .scheme(finalization.epoch())
                 .expect("schedule must name the epoch");
             assert!(finalization.verify(&mut rng, scheme.as_ref(), &Sequential));
         }
 
-        // A classical certificate does not verify in a post-quantum epoch.
+        // A certificate from one era does not verify under another era's epoch.
         let scheme = provider
             .scheme(Epoch::new(2))
             .expect("schedule must name the epoch");
-        assert!(!left.verify(&mut rng, scheme.as_ref(), &Sequential));
+        assert!(!bls_fin.verify(&mut rng, scheme.as_ref(), &Sequential));
+        assert!(!falcon_fin.verify(&mut rng, scheme.as_ref(), &Sequential));
     }
 }

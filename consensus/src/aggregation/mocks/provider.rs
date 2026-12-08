@@ -37,12 +37,21 @@ impl<S: Scheme> Provider<S> {
     }
 }
 
-impl<S: Scheme> CertificateProvider for Provider<S> {
+impl<S: Scheme + commonware_cryptography::certificate::StaticCodecConfig> CertificateProvider
+    for Provider<S>
+{
     type Scope = Epoch;
     type Scheme = S;
 
     fn scoped(&self, epoch: Epoch) -> Option<Scoped<S>> {
         let schemes = self.schemes.lock();
         schemes.get(&epoch).cloned().map(Scoped::scheme)
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Scheme as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+    {
+        S::certificate_codec_config_unbounded()
     }
 }

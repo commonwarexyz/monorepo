@@ -1,19 +1,19 @@
 //! Blocks and the scheme types every module shares.
 
-use crate::config::MlDsaScheme;
+use crate::config::{FalconScheme, MlDsaScheme};
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read, ReadExt as _, Write,
 };
 use commonware_consensus::{
     Block as ConsensusBlock, BoundedBlock, Heightable,
     marshal::{core::Mailbox, standard::Standard},
-    simplex::scheme::{bls12381_multisig, either},
+    simplex::scheme::bls12381_multisig,
     types::{Epoch, Height},
 };
 use commonware_cryptography::{
     Digest as _, Digestible, Hasher as _, Sha256,
     bls12381::primitives::variant::MinSig,
-    certificate::{ConstantProvider, Verifier},
+    certificate::ConstantProvider,
     ed25519, sha256,
 };
 use commonware_runtime::BufMut;
@@ -21,24 +21,69 @@ use commonware_runtime::BufMut;
 /// Digest of a block.
 pub type Digest = sha256::Digest;
 
-/// Name of a node. It stays the same across the upgrade, whatever key the node authenticates with.
+/// Name of a node. It stays the same across every era, whatever key the node authenticates with.
 pub type PublicKey = ed25519::PublicKey;
 
-/// Certificate scheme of the epochs before the upgrade.
+/// Classical certificate scheme (BLS12-381 multisig).
 pub type Bls = bls12381_multisig::Scheme<PublicKey, MinSig>;
 
-/// Certificate scheme of the epochs from the upgrade on.
+/// Post-quantum ML-DSA-65 certificate scheme.
 pub type MlDsa = MlDsaScheme<PublicKey>;
 
-/// Scheme marshal runs on. It verifies the certificates of both schemes and never signs.
-pub type Scheme = either::Scheme<Bls, MlDsa>;
+/// Post-quantum Falcon-512 certificate scheme.
+pub type Falcon = FalconScheme<PublicKey>;
 
-/// Certificate of either scheme, as marshal stores and serves it.
-pub type Certificate =
-    either::Certificate<<Bls as Verifier>::Certificate, <MlDsa as Verifier>::Certificate>;
+/// Flat static-dispatch multi-era verifier generated over all three schemes.
+pub mod multi_scheme {
+    use super::{Bls, Falcon, MlDsa};
+
+    commonware_consensus::impl_simplex_multi!(
+        Classical => Bls,
+        MlDsa => MlDsa,
+        Falcon => Falcon,
+    );
+}
+
+/// Active cryptographic era of an epoch.
+///
+/// ```text
+///                   Classical                     MlDsa                          Falcon
+///   handshake       SAKE V0, X25519, Ed25519      SAKE V2(0), ML-KEM-768, ML-DSA SAKE V2(1), ML-KEM-768, Falcon
+///   records         CUPS V0                       CUPS V1                        CUPS V1
+///   certificates    BLS12-381 multisig            ML-DSA-65                      Falcon-512
+/// ```
+pub use multi_scheme::{Certificate, Era, Scheme};
+
+impl Era {
+    /// All eras supported by this example.
+    pub const ALL: [Self; 3] = [Self::Classical, Self::MlDsa, Self::Falcon];
+
+    /// Encodes this era as a byte for durable storage.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Classical => 0,
+            Self::MlDsa => 1,
+            Self::Falcon => 2,
+        }
+    }
+
+    /// Decodes an era from its stored byte representation.
+    pub const fn from_u8(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Classical),
+            1 => Some(Self::MlDsa),
+            2 => Some(Self::Falcon),
+            _ => None,
+        }
+    }
+}
 
 /// Supplies marshal with the scheme of each epoch.
-pub type Provider = either::Provider<ConstantProvider<Bls, Epoch>, ConstantProvider<MlDsa, Epoch>>;
+pub type Provider = multi_scheme::Provider<
+    ConstantProvider<Bls, Epoch>,
+    ConstantProvider<MlDsa, Epoch>,
+    ConstantProvider<Falcon, Epoch>,
+>;
 
 /// Mailbox of the marshal that orders the blocks of every epoch.
 pub type Marshal = Mailbox<Scheme, Standard<Block>>;

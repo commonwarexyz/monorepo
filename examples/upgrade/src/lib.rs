@@ -50,15 +50,15 @@
 //!        | subchannel e                      |             |
 //!   +----v---------------------------+       |             |
 //!   | Simplex engine of epoch e      |       |             |
-//!   | on BLS12-381 or on ML-DSA-65   |       |             |
+//!   | BLS12-381 / ML-DSA-65 / Falcon |       |             |
 //!   +----+----------------------+----+       |             |
 //!        | certificates         | propose, verify          |
 //!   +----v-----+           +----v-----------------+        |
 //!   | Lift     |---------->| Inline (application) |        |
-//!   +----------+  Left or  +----+-----------------+        |
-//!                 Right         | blocks, certificates     |
+//!   +----------+  Era      +----+-----------------+        |
+//!                 variant       | blocks, certificates     |
 //!   +---------------------------v------------v-------------v-----+
-//!   | marshal on either::Scheme: one archive, both certificates  |
+//!   | marshal on impl_simplex_multi!: one archive, all 3 schemes |
 //!   +----+--------------------------------------------------+----+
 //!        | finalized blocks, in order                       |
 //!   +----v----------+                             +---------v----+

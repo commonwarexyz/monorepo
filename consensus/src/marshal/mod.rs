@@ -180,18 +180,19 @@
 //!
 //! ## Scheme Changes
 //!
-//! Marshal uses one certificate scheme type. With `simplex::scheme::either::Scheme<A, B>`, its
-//! provider selects A or B by epoch. The wrapper preserves each scheme's certificate encoding,
-//! so marshal can read certificates stored or served by peers running the original schemes.
+//! Marshal uses one certificate scheme type. With [`crate::impl_simplex_multi!`], an application
+//! generates a flat, zero-`dyn` multi-era verifier scheme whose provider selects the active era by
+//! epoch. The wrapper preserves each scheme's native certificate encoding with no tag byte, so
+//! marshal can read certificates stored or served by peers running the original schemes.
 //!
 //! ```text
 //!   epochs         0..5                5..9                9..
-//!   engine         on A                on B                on A
+//!   engine         on A                on B                on C
 //!                    |                   |                   |
-//!             Certificate::Left   Certificate::Right   Certificate::Left
+//!             Certificate::A      Certificate::B      Certificate::C
 //!                    +-------------------+-------------------+
 //!                                        v
-//!                         marshal on either::Scheme<A, B>
+//!                         marshal on multi::Scheme
 //! ```
 //!
 //! One provider configuration decodes stored certificates from every epoch. The application

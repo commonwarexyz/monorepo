@@ -53,6 +53,7 @@ where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
     S: Scheme,
+    <S::Certificate as Read>::Cfg: crate::simplex::scheme::EpochCfg,
 {
     /// Verified blocks stored by view
     verified_blocks: prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
@@ -85,6 +86,7 @@ where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
     S: Scheme,
+    <S::Certificate as Read>::Cfg: crate::simplex::scheme::EpochCfg,
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
@@ -121,6 +123,7 @@ where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
     S: Scheme,
+    <S::Certificate as Read>::Cfg: crate::simplex::scheme::EpochCfg,
 {
     /// Context
     context: R,
@@ -150,6 +153,7 @@ where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
     S: Scheme,
+    <S::Certificate as Read>::Cfg: crate::simplex::scheme::EpochCfg,
 {
     /// Initialize the cache manager and its metadata store.
     #[boxed]

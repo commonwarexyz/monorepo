@@ -42,9 +42,9 @@
 //! by binding randomness requests in finalized blocks **before** the reveal occurs (e.g.,
 //! `draw(view+100)`). See [`bls12381_threshold::vrf`] for details.
 
-use crate::simplex::types::Subject;
+use crate::{simplex::types::Subject, types::Epoch};
 use bytes::Bytes;
-use commonware_codec::Encode;
+use commonware_codec::{Encode, Error as CodecError, Read};
 use commonware_cryptography::{
     Digest,
     certificate::{
@@ -60,7 +60,35 @@ pub mod ed25519;
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
 commonware_macros::stability_mod!(ALPHA, pub mod falcon);
 commonware_macros::stability_mod!(ALPHA, pub mod ml_dsa);
-commonware_macros::stability_mod!(ALPHA, pub mod either);
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+pub mod multi;
+
+/// Derives a certificate codec configuration for a specific [`Epoch`].
+///
+/// Single-scheme configurations (`()` and `usize`) do not vary by epoch and return themselves.
+/// Multi-era configurations resolve `epoch` to the active era's configuration.
+pub trait EpochCfg: Clone + Send + Sync + 'static {
+    /// Returns the certificate codec configuration for `epoch`.
+    fn for_epoch(&self, epoch: Epoch) -> Result<Self, CodecError>;
+}
+
+impl EpochCfg for () {
+    fn for_epoch(&self, _epoch: Epoch) -> Result<Self, CodecError> {
+        Ok(())
+    }
+}
+
+impl EpochCfg for usize {
+    fn for_epoch(&self, _epoch: Epoch) -> Result<Self, CodecError> {
+        Ok(*self)
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reporter;
@@ -124,12 +152,16 @@ impl<'a, D: Digest> CertificateSubject for Subject<'a, D> {
 /// fault model used by the simplex protocol. It is automatically implemented
 /// for any compatible verifier.
 pub trait CertificateVerifier<D: Digest>:
-    for<'a> Verifier<Subject<'a, D> = Subject<'a, D>, Faults = N3f1>
+    for<'a> Verifier<Subject<'a, D> = Subject<'a, D>, Faults = N3f1, Certificate: Read<Cfg: EpochCfg>>
 {
 }
 
 impl<D: Digest, S> CertificateVerifier<D> for S where
-    S: for<'a> Verifier<Subject<'a, D> = Subject<'a, D>, Faults = N3f1>
+    S: for<'a> Verifier<
+            Subject<'a, D> = Subject<'a, D>,
+            Faults = N3f1,
+            Certificate: Read<Cfg: EpochCfg>,
+        >
 {
 }
 

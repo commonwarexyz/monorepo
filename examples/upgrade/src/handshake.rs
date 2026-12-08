@@ -1,15 +1,18 @@
 //! Observe which suite each connection of a node runs under.
 
 use crate::{
-    config::Era,
-    keys::{self, Handshake, Suite},
-    types::PublicKey,
+    keys::{Handshake, Network, Suite},
+    types::{Era, PublicKey},
 };
 use commonware_runtime::{Clock, Sink, Stream};
 use commonware_stream::Upgrader;
 use commonware_utils::{sync::Mutex, vec::NonEmptyVec};
 use rand_core::CryptoRng;
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    sync::Arc,
+};
 use tracing::info;
 
 /// The latest handshake between two nodes: the node that completed it, its peer, and the suite
@@ -26,8 +29,8 @@ struct Handshakes {
     /// Suite of the latest handshake of each node with each peer.
     latest: BTreeMap<(PublicKey, PublicKey), Suite>,
 
-    /// Number of handshakes completed under a classical suite.
-    classical: u64,
+    /// Number of handshakes completed under each era's suite.
+    counts: HashMap<Era, u64>,
 }
 
 impl Connections {
@@ -41,18 +44,22 @@ impl Connections {
             .collect()
     }
 
+    /// Returns the number of handshakes completed so far under `era`'s suite.
+    pub fn count(&self, era: Era) -> u64 {
+        self.0.lock().counts.get(&era).copied().unwrap_or(0)
+    }
+
     /// Returns the number of handshakes completed so far under a classical suite.
     pub fn classical(&self) -> u64 {
-        self.0.lock().classical
+        self.count(Era::Classical)
     }
 
     /// Records a completed handshake.
-    fn record(&self, local: PublicKey, peer: PublicKey, suite: Suite) {
-        let era = keys::era(&suite);
+    fn record(&self, local: PublicKey, peer: PublicKey, suite: Suite, era: Option<Era>) {
         info!(%peer, handshake = ?era, "connected");
         let mut handshakes = self.0.lock();
-        if era == Era::Classical {
-            handshakes.classical += 1;
+        if let Some(era) = era {
+            *handshakes.counts.entry(era).or_default() += 1;
         }
         handshakes.latest.insert((local, peer), suite);
     }
@@ -69,13 +76,18 @@ impl Connections {
 #[derive(Clone)]
 pub struct Observed {
     inner: Handshake,
+    network: Network,
     connections: Connections,
 }
 
 impl Observed {
     /// Returns an upgrader that runs `inner` and records its connections in `connections`.
-    pub const fn new(inner: Handshake, connections: Connections) -> Self {
-        Self { inner, connections }
+    pub const fn new(inner: Handshake, network: Network, connections: Connections) -> Self {
+        Self {
+            inner,
+            network,
+            connections,
+        }
     }
 }
 
@@ -107,7 +119,11 @@ impl Upgrader for Observed {
         I: Stream,
         O: Sink,
     {
-        let Self { inner, connections } = self;
+        let Self {
+            inner,
+            network,
+            connections,
+        } = self;
         let local = inner.name();
         let connection = inner
             .dial(
@@ -120,7 +136,8 @@ impl Upgrader for Observed {
                 sink,
             )
             .await?;
-        connections.record(local, peer, suite);
+        let era = network.era(&peer, &suite);
+        connections.record(local, peer, suite, era);
         Ok(connection)
     }
 
@@ -140,12 +157,17 @@ impl Upgrader for Observed {
         B: FnOnce(PublicKey) -> F + Send,
         F: Future<Output = Option<NonEmptyVec<Suite>>> + Send,
     {
-        let Self { inner, connections } = self;
+        let Self {
+            inner,
+            network,
+            connections,
+        } = self;
         let local = inner.name();
         let (peer, suite, sender, receiver) = inner
             .listen(context, namespace, max_message_size, bouncer, stream, sink)
             .await?;
-        connections.record(local, peer.clone(), suite.clone());
+        let era = network.era(&peer, &suite);
+        connections.record(local, peer.clone(), suite.clone(), era);
         Ok((peer, suite, sender, receiver))
     }
 }
