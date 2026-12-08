@@ -1376,10 +1376,9 @@ where
 {
     /// Capture an owned immutable [Snapshot] of the journal and its Merkle structure.
     ///
-    /// Capture writes to the journal's blobs and keeps them open, as
-    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
-    /// The snapshot shares the journal's sealed resident Merkle segments and copies each resident
-    /// level's unsealed tail, the current peaks and the boundary pins.
+    /// See [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) for
+    /// blob behavior. Capture copies a bounded amount of in-memory Merkle state and shares the
+    /// rest with the journal.
     ///
     /// # Errors
     ///
@@ -5053,6 +5052,7 @@ mod tests {
             .historical_proof(size, Location::new(5), NZU64!(5), 0)
             .await
             .unwrap();
+
         // A size between the journal's last flush and the capture.
         let earlier = Location::new(53);
         let (live_earlier, live_earlier_ops) = journal

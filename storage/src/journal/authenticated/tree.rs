@@ -502,8 +502,8 @@ struct TaskJournal<C> {
 
 /// The Merkle digests of an authenticated journal. Only `mem` is shared with batches.
 ///
-/// A clone shares `mem` and the sealed resident segments, so it is cheap, and it is frozen. Neither
-/// copy observes the other's later appends, flushes, or prunes.
+/// Cloning shares `mem` and the sealed resident segments. Mutating one copy does not affect the
+/// other.
 #[derive(Clone)]
 pub(crate) struct Tree<F: Family, D: Digest, S: Strategy> {
     /// Peaks of the current size and of earlier sizes until [Self::flush], plus the boundary pins.
@@ -942,11 +942,10 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         self.update_metrics();
     }
 
-    /// A frozen copy of this tree for a snapshot.
+    /// Return a snapshot copy of this tree with a compacted `mem`.
     ///
-    /// The copy shares the sealed resident segments and owns its `mem`, pinned at the peaks of
-    /// the current size and the boundary pins alone. This tree keeps its other pins, peaks of
-    /// earlier sizes, for applied batches until the next [Self::flush].
+    /// The snapshot's `mem` keeps only the current peaks and boundary pins. `self` keeps earlier
+    /// peaks for applied batches until [Self::flush].
     #[commonware_macros::stability(ALPHA)]
     pub(crate) fn snapshot(&self) -> Self {
         Self {
