@@ -1,6 +1,9 @@
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write};
-use commonware_consensus::{marshal::core::Variant, simplex::types::Finalization};
+use commonware_consensus::{
+    marshal::core::Variant,
+    simplex::{scheme::EpochCfg, types::Finalization},
+};
 use commonware_cryptography::certificate::Scheme;
 
 /// The first byte of a probe wire message.
@@ -97,7 +100,7 @@ where
 
 impl<S, V> Read for Message<S, V>
 where
-    S: Scheme,
+    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
     V: Variant,
 {
     type Cfg = <S::Certificate as Read>::Cfg;

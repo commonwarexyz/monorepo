@@ -546,6 +546,13 @@ impl CertificateProvider for DynamicProvider {
     fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
         self.schemes.lock().get(&scope).cloned()
     }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Scheme as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+{
+        <Scheme as commonware_cryptography::certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
+    }
 }
 
 #[derive(Clone)]
