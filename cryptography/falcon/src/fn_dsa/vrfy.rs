@@ -259,6 +259,145 @@ mod tests {
         ));
     }
 
+    /// Constructs a verifying key `h = (c - s1) / s2 mod (q, X^n + 1)` and encoded signature for
+    /// exact verifier boundary tests, using `HASH_ID_EXTMU` so `c = hash_to_point(salt, mu)` does
+    /// not depend on `h`.
+    fn forge_boundary(
+        logn: u32,
+        mu: &[u8; 64],
+        salt: &[u8; 40],
+        s1: &[i16],
+        s2_for_h: &[i16],
+        s2_encoded: &[i16],
+    ) -> (VerifyingKeyStandard, [u8; signature_size(10)], usize) {
+        let n = 1usize << logn;
+        let mut h = [0u16; 1024];
+        let mut s1_ntt = [0u16; 1024];
+        let mut s2_ntt = [0u16; 1024];
+
+        // Solve h = (c - s1) * s2^(-1) in NTT form
+        hash_to_point(salt, mu, &mut h[..n]);
+        mq::mqpoly_ext_to_int(logn, &mut h[..n]);
+        mq::mqpoly_int_to_NTT(logn, &mut h[..n]);
+
+        mq::mqpoly_signed_to_ext(logn, &s1[..n], &mut s1_ntt[..n]);
+        mq::mqpoly_ext_to_int(logn, &mut s1_ntt[..n]);
+        mq::mqpoly_int_to_NTT(logn, &mut s1_ntt[..n]);
+        mq::mqpoly_sub_int(logn, &mut h[..n], &s1_ntt[..n]);
+
+        mq::mqpoly_signed_to_ext(logn, &s2_for_h[..n], &mut s2_ntt[..n]);
+        mq::mqpoly_ext_to_int(logn, &mut s2_ntt[..n]);
+        mq::mqpoly_int_to_NTT(logn, &mut s2_ntt[..n]);
+        assert!(mq::mqpoly_div_ntt(logn, &mut h[..n], &s2_ntt[..n]));
+        mq::mqpoly_int_to_ext(logn, &mut h[..n]);
+
+        // Encode and decode the verifying key through the real decode path
+        let vk_len = vrfy_key_size(logn);
+        let mut vk_bytes = [0u8; vrfy_key_size(10)];
+        vk_bytes[0] = logn as u8;
+        assert_eq!(
+            codec::modq_encode(&h[..n], &mut vk_bytes[1..vk_len]),
+            vk_len - 1
+        );
+        let vk = VerifyingKeyStandard::decode(&vk_bytes[..vk_len]).unwrap();
+
+        // Encode the signature with the requested s2
+        let sig_len = signature_size(logn);
+        let mut sig = [0u8; signature_size(10)];
+        sig[0] = (0x30 + logn) as u8;
+        sig[1..41].copy_from_slice(salt);
+        assert!(codec::comp_encode(&s2_encoded[..n], &mut sig[41..sig_len]));
+
+        (vk, sig, sig_len)
+    }
+
+    #[test]
+    fn verify_linf_boundary() {
+        let mu = [0xA5u8; 64];
+        let salt = [0x5Au8; 40];
+        let b_inf = codec::B_INF as i16;
+
+        for logn in [9u32, 10] {
+            let n = 1usize << logn;
+            let mut s2 = [0i16; 1024];
+            s2[0] = 1;
+
+            // s1 boundary: +/-B_INF accepted, +/-(B_INF + 1) rejected across SIMD lanes
+            for idx in [0, 17, n - 1] {
+                for sign in [1i16, -1] {
+                    let mut s1 = [0i16; 1024];
+                    s1[idx] = sign * b_inf;
+                    let (vk, sig, sig_len) = forge_boundary(logn, &mu, &salt, &s1, &s2, &s2);
+                    assert!(vk.verify(&sig[..sig_len], &DOMAIN_NONE, &HASH_ID_EXTMU, &mu));
+
+                    s1[idx] = sign * (b_inf + 1);
+                    let (vk, sig, sig_len) = forge_boundary(logn, &mu, &salt, &s1, &s2, &s2);
+                    assert!(!vk.verify(&sig[..sig_len], &DOMAIN_NONE, &HASH_ID_EXTMU, &mu));
+                }
+            }
+
+            // s2 boundary: +/-B_INF accepted, +/-(B_INF + 1) rejected even with s1 = 0
+            let s1_zero = [0i16; 1024];
+            for sign in [1i16, -1] {
+                let mut s2_ok = [0i16; 1024];
+                s2_ok[0] = sign * b_inf;
+                let (vk, sig, sig_len) = forge_boundary(logn, &mu, &salt, &s1_zero, &s2_ok, &s2_ok);
+                assert!(vk.verify(&sig[..sig_len], &DOMAIN_NONE, &HASH_ID_EXTMU, &mu));
+
+                // 840 = (6 << 7) | 72 and 841 = (6 << 7) | 73, so toggling bit 1 of the first
+                // compressed byte changes +/-840 into +/-841 without altering the unary prefix.
+                let mut s2_over = [0i16; 1024];
+                s2_over[0] = sign * (b_inf + 1);
+                let (vk, mut sig, sig_len) =
+                    forge_boundary(logn, &mu, &salt, &s1_zero, &s2_over, &s2_ok);
+                sig[41] ^= 0x02;
+                assert!(!vk.verify(&sig[..sig_len], &DOMAIN_NONE, &HASH_ID_EXTMU, &mu));
+            }
+        }
+    }
+
+    #[test]
+    fn verify_l2_boundary() {
+        let mu = [0x3Cu8; 64];
+        let salt = [0xC3u8; 40];
+        let b_inf = codec::B_INF as u32;
+
+        for logn in [9u32, 10] {
+            let n = 1usize << logn;
+            let sqbeta = mq::SQBETA[logn as usize];
+
+            // Test both a minimal norm2 (1) and a substantial norm2 (500^2)
+            for s2_first in [1i16, 500] {
+                let mut s2 = [0i16; 1024];
+                s2[0] = s2_first;
+                let norm2 = (s2_first as i32 * s2_first as i32) as u32;
+                let mut rem = sqbeta - norm2;
+
+                // Greedily build s1 with mixed signs and |s1[i]| <= B_INF summing to sqbeta - norm2
+                let mut s1 = [0i16; 1024];
+                let mut idx = 0usize;
+                while rem > 0 {
+                    let c = rem.isqrt().min(b_inf);
+                    s1[idx] = if idx % 2 == 0 { c as i16 } else { -(c as i16) };
+                    rem -= c * c;
+                    idx += 1;
+                }
+                assert!(idx < n, "at least one zero slot must remain for +1");
+
+                // Exact SQBETA is accepted
+                let (vk, sig, sig_len) = forge_boundary(logn, &mu, &salt, &s1, &s2, &s2);
+                assert!(vk.verify(&sig[..sig_len], &DOMAIN_NONE, &HASH_ID_EXTMU, &mu));
+
+                // SQBETA + 1 is rejected with either sign in the remaining slot
+                for delta in [1i16, -1] {
+                    s1[n - 1] = delta;
+                    let (vk, sig, sig_len) = forge_boundary(logn, &mu, &salt, &s1, &s2, &s2);
+                    assert!(!vk.verify(&sig[..sig_len], &DOMAIN_NONE, &HASH_ID_EXTMU, &mu));
+                }
+            }
+        }
+    }
+
     const KAT_512_VK: [u8; 897] = [
         0x09, 0x02, 0x8A, 0xCA, 0x68, 0xB1, 0xCD, 0x2F, 0x7A, 0x99, 0x94, 0xD8, 0xFA, 0xE8, 0x02,
         0x49, 0xCE, 0xA2, 0x4A, 0xB6, 0xBA, 0x92, 0x80, 0xE7, 0x16, 0xD2, 0x82, 0xF9, 0x29, 0x9A,

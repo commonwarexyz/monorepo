@@ -587,8 +587,9 @@ mod tests {
         assert!(matches!(T::decode(long), Err(CodecError::ExtraData(1))));
     }
 
-    /// Returns the bit offset of the sign of the first zero coefficient in the compressed `s2`
-    /// of `signature`, if it has one.
+    /// Walks the compressed `s2` of `signature` and returns `(end_bit, first_zero_sign)`: the bit
+    /// offset immediately after the last coefficient's stop bit, and the sign-bit offset of the
+    /// first zero coefficient if one appears.
     ///
     /// A coefficient is a sign bit, the low 7 bits of its magnitude, and the high bits in unary
     /// (that many zeros, then a one), least significant bit of each byte first:
@@ -596,9 +597,10 @@ mod tests {
     /// ```text
     ///   sign | low 7 bits | 0 ... 0 1
     /// ```
-    fn zero_coefficient(signature: &[u8], degree: usize) -> Option<usize> {
+    fn scan_s2(signature: &[u8], degree: usize) -> (usize, Option<usize>) {
         let bit = |at: usize| (signature[at / 8] >> (at % 8)) & 1;
         let mut at = S2_OFFSET * 8;
+        let mut zero_sign = None;
         for _ in 0..degree {
             let sign = at;
             let low = (1..8).fold(0, |low, i| low | bit(at + i));
@@ -609,11 +611,11 @@ mod tests {
                 at += 1;
             }
             at += 1;
-            if low == 0 && high == 0 {
-                return Some(sign);
+            if zero_sign.is_none() && low == 0 && high == 0 {
+                zero_sign = Some(sign);
             }
         }
-        None
+        (at, zero_sign)
     }
 
     /// Checks that a signature verifies under the signer's key, namespace, and message, also with
@@ -691,7 +693,9 @@ mod tests {
             .find_map(|i| {
                 let message = i.to_be_bytes();
                 let signature = key.sign(NAMESPACE, &message);
-                zero_coefficient(&signature, V::DEGREE).map(|sign| (message, signature, sign))
+                scan_s2(&signature, V::DEGREE)
+                    .1
+                    .map(|sign| (message, signature, sign))
             })
             .unwrap();
         assert!(key.public_key().verify(NAMESPACE, &message, &signature));
@@ -701,6 +705,39 @@ mod tests {
         raw[sign / 8] |= 1 << (sign % 8);
         let negated = Signature::<V>::decode(raw).unwrap();
         assert!(!key.public_key().verify(NAMESPACE, &message, &negated));
+    }
+
+    /// Checks that the verifier rejects a non-zero padding bit immediately after the last
+    /// coefficient of `s2` (both inside the partial final byte and in the following zero byte).
+    #[rstest]
+    #[case::falcon_512(PhantomData::<Falcon512>)]
+    #[case::falcon_1024(PhantomData::<Falcon1024>)]
+    fn rejects_nonzero_padding_bit<V: Vectors>(#[case] _variant: PhantomData<V>) {
+        // Find a signature whose compressed s2 ends mid-byte so the first unused padding bit
+        // sits in the same byte as the final stop bit
+        let key = PrivateKey::<V>::from_seed(0);
+        let (message, signature, end_bit) = (0u64..)
+            .find_map(|i| {
+                let message = i.to_be_bytes();
+                let signature = key.sign(NAMESPACE, &message);
+                let (end_bit, _) = scan_s2(&signature, V::DEGREE);
+                (end_bit % 8 != 0 && end_bit / 8 + 1 < Signature::<V>::SIZE)
+                    .then_some((message, signature, end_bit))
+            })
+            .unwrap();
+        assert!(key.public_key().verify(NAMESPACE, &message, &signature));
+
+        // Set the first unused bit inside the partial final byte
+        let mut raw = signature.to_vec();
+        raw[end_bit / 8] |= 1 << (end_bit % 8);
+        let padded = Signature::<V>::decode(raw).unwrap();
+        assert!(!key.public_key().verify(NAMESPACE, &message, &padded));
+
+        // Set the first bit of the next trailing zero byte
+        let mut raw = signature.to_vec();
+        raw[end_bit / 8 + 1] |= 1;
+        let padded = Signature::<V>::decode(raw).unwrap();
+        assert!(!key.public_key().verify(NAMESPACE, &message, &padded));
     }
 
     /// Checks that a public key decodes only when it is well formed.
