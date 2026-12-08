@@ -43,7 +43,7 @@ use commonware_consensus_fuzz_core::{
     network_faults, print_fuzz_input, run_twins_with_backend_and_hook, scheduled_partition,
     setup_network, simplex,
     simplex_audit::{self, ActivityRecorder, RecordingReporter, summaries},
-    spawn_filtered_honest_validator, spawn_network_fault_scheduler,
+    slow, spawn_filtered_honest_validator, spawn_network_fault_scheduler,
     start_disrupter_with_epoch_and_relay, state_bounds, twins_prefix_views, types,
     utils::{Action, Partition, SetPartition, apply_partition, link_peers},
 };
@@ -176,6 +176,12 @@ pub(crate) fn quiet_run(input: &FuzzInput, trusted: bool) -> bool {
         && matches!(input.block_filter, BlockFilterChoice::None)
 }
 
+/// Whether a run is checked as a quiet one, with no nullification: a quiet run
+/// (see [`quiet_run`]) with no clog and no slow link.
+fn checked_as_quiet(input: &FuzzInput, trusted: bool) -> bool {
+    quiet_run(input, trusted) && !clog::clogged_run() && !slow::slowed_run()
+}
+
 /// Whether the two highest-index validators certify slowly: a quiet run
 /// (see [`quiet_run`]) whose `heterogeneous_optimism` bit is set.
 pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
@@ -193,9 +199,11 @@ fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
 /// runtime's stream over the same bytes.
 const GST_TAG: u8 = 0x5a;
 
-/// When the network of a cut run heals, counted from its network setup: 1 to
-/// [`FAULT_PHASE`] in whole seconds, drawn from `raw_bytes` (each byte XOR a
-/// tag) through a [`FuzzRng`] of its own, so the input decodes as before.
+/// When the network faults of a run end, counted from its network setup: the
+/// GST at which a cut run heals, and the time at which a connected run with
+/// slow links gets its underlying links back. 1 to [`FAULT_PHASE`] in whole
+/// seconds, drawn from `raw_bytes` (each byte XOR a tag) through a [`FuzzRng`]
+/// of its own, so the input decodes as before.
 fn gst_after(raw_bytes: &[u8]) -> Duration {
     let mut stream = FuzzRng::new(raw_bytes.iter().map(|byte| byte ^ GST_TAG).collect());
     Duration::from_secs(stream.random_range(1..=FAULT_PHASE.as_secs()))
@@ -249,12 +257,12 @@ struct Heal {
 }
 
 /// Waits until `at`, then ends the network faults of a cut run: stops the
-/// `scheduler`, sets `healed` (the block relay filter's partition part), restores
-/// the full mesh and releases every clog. Returns each reporter's finalized view
-/// at `at` and the progress target. The caller requires the target only when
-/// [`should_bound_standard_liveness`] holds, within [`post_gst_window`] (see
-/// [`join_finalizers`]); a run that withholds a block heals but checks only
-/// safety.
+/// `scheduler`, sets `healed` (the block relay filter's partition part), ends
+/// the slow links, restores the full mesh and releases every clog. Returns each
+/// reporter's finalized view at `at` and the progress target. The caller
+/// requires the target only when [`should_bound_standard_liveness`] holds,
+/// within [`post_gst_window`] (see [`join_finalizers`]); a run that withholds a
+/// block heals but checks only safety.
 async fn reach_gst<K, R>(
     context: &deterministic::Context,
     at: SystemTime,
@@ -281,6 +289,7 @@ where
     if let Some(healed) = healed {
         healed.store(true, Ordering::Relaxed);
     }
+    slow::gst();
     apply_partition(oracle, participants, None, &default_link()).await;
     clog::release_all().await;
     let target = views.iter().max().map_or(1, |baseline| baseline + 1);
@@ -756,6 +765,9 @@ fn run_standard_once_with<P: simplex::Simplex>(
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
         let gst = gst.map(|after| context.current() + after);
+        // A run with slow links but no cut ends them at the time a cut would heal.
+        let slow_gst = (gst.is_none() && slow::slowed_run())
+            .then(|| context.current() + gst_after(&input.raw_bytes));
         let healed = Arc::new(AtomicBool::new(false));
         let initial_partition = initial_network_partition(&input.partition);
         // A trusted continuation applies the base's network faults at its release.
@@ -806,7 +818,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 &relay,
             )
         });
-        let quiet = quiet_run(&input, runner.is_some()) && !clog::clogged_run();
+        let quiet = checked_as_quiet(&input, runner.is_some());
         if slow_pair(&input, runner.is_some()) {
             for slow in participants.iter().rev().take(SLOW_CERTIFIERS) {
                 relay.set_latency(
@@ -983,6 +995,12 @@ fn run_standard_once_with<P: simplex::Simplex>(
             initial_partition,
         )
         .await;
+
+        if let Some(at) = slow_gst {
+            context.sleep_until(at).await;
+            slow::gst();
+            apply_partition(&oracle, &participants, None, &default_link()).await;
+        }
 
         // A trusted continuation checks safety only and never waits for progress.
         let (target, heal) = match gst {
@@ -3971,6 +3989,156 @@ mod tests {
         assert!(run.end > FAULT_PHASE, "the run ends at {:?}", run.end);
         // The heal is the only step that replaces links after setup.
         assert!(HEALS.take().is_empty());
+    }
+
+    /// A plan with every class: `(sender + receiver) % 4` on each pair. On the
+    /// last node's edges it gives classes 0, 1 and 3.
+    fn every_class() -> slow::SlowPlan {
+        slow::SlowPlan::new(std::array::from_fn(|sender| {
+            std::array::from_fn(|receiver| {
+                if sender == receiver {
+                    0
+                } else {
+                    ((sender + receiver) % slow::CLASSES) as u8
+                }
+            })
+        }))
+    }
+
+    /// A connected degraded run with slow links: until GST each pair runs its
+    /// class over its own link, the degraded link with its success rate on the
+    /// last node's six edges; at the drawn GST every pair gets its link back, the
+    /// degraded ones included, and the run then passes its liveness check.
+    #[test]
+    fn slow_classes_compose_with_degraded_links_and_end_at_gst() {
+        let input = FuzzInput {
+            degraded_network: true,
+            ..test_input(SEED, 5, TermLength::ONE)
+        };
+        let plan = every_class();
+        let log = slow::Slowed {
+            inner: input,
+            plan: plan.clone(),
+        }
+        .run(|input| {
+            let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+                input, false, false, false, None, None,
+            );
+            slow::log()
+        });
+        let degraded = commonware_consensus_fuzz_core::degraded_link();
+        let last = slow::NODES - 1;
+        slow::check_log(&log, &plan, &slow::SIMPLEX_CLASSES, |sender, receiver| {
+            if sender == last || receiver == last {
+                degraded.clone()
+            } else {
+                default_link()
+            }
+        });
+        let lossy = log
+            .iter()
+            .filter(|call| call.success_rate == degraded.success_rate)
+            .count();
+        // Six edges slowed before GST (after their default link) and six restored.
+        assert_eq!(lossy, 12, "{log:?}");
+    }
+
+    /// A cut run with slow links keeps the classes on the links that stay and
+    /// restores the default link on every pair at its GST.
+    #[test]
+    fn slow_classes_survive_a_static_cut_and_end_at_its_gst() {
+        let input = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, 5, TermLength::ONE)
+        };
+        let plan = every_class();
+        HEALS.take();
+        let log = slow::Slowed {
+            inner: input,
+            plan: plan.clone(),
+        }
+        .run(|input| {
+            let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+                input, false, false, false, None, None,
+            );
+            slow::log()
+        });
+        assert_eq!(HEALS.take().len(), 1);
+        // {0,1} | {2,3}: only the four pairs within a side are linked before GST.
+        let linked: Vec<(usize, usize)> = log
+            .iter()
+            .filter(|call| !call.after_gst)
+            .map(|call| (call.sender, call.receiver))
+            .collect();
+        assert_eq!(linked, [(0, 1), (1, 0), (2, 3), (3, 2)]);
+        for call in log.iter().filter(|call| !call.after_gst) {
+            let class = usize::from(plan.class(call.sender, call.receiver));
+            let slowed = slow::SIMPLEX_CLASSES[class].apply(&default_link());
+            assert_eq!((call.latency, call.jitter), (slowed.latency, slowed.jitter));
+        }
+        let restored = log.iter().filter(|call| call.after_gst);
+        assert_eq!(restored.clone().count(), 12);
+        for call in restored {
+            assert_eq!(
+                (call.latency, call.jitter),
+                (default_link().latency, default_link().jitter)
+            );
+        }
+    }
+
+    /// A quiet input is not checked as quiet in a run with slow links.
+    #[test]
+    fn slow_links_turn_the_quiet_check_off() {
+        let quiet = quiet_slow_pair_input();
+        assert!(checked_as_quiet(&quiet, false));
+        slow::Slowed {
+            inner: (),
+            plan: every_class(),
+        }
+        .run(|()| {
+            slow::attach(&slow::SIMPLEX_CLASSES);
+            assert!(!checked_as_quiet(&quiet, false));
+        });
+        assert!(checked_as_quiet(&quiet, false));
+    }
+
+    /// An empty plan, and a plan with class 0 on every pair, run exactly as the
+    /// plain run does.
+    #[test]
+    fn slow_plan_of_class_zero_reproduces_the_plain_run() {
+        type P = simplex::SimplexCertificateMock;
+        for input in [
+            FuzzInput {
+                degraded_network: true,
+                ..test_input(SEED, 3, TermLength::ONE)
+            },
+            FuzzInput {
+                partition: Partition::Static(SetPartition::n4(5)),
+                ..test_input(SEED, 3, TermLength::ONE)
+            },
+            audit_input(),
+        ] {
+            let plain = run_standard_once::<P>(input.clone(), false, true, false, None, None)
+                .expect("a valid run is audited")
+                .auditor_state;
+            for plan in [
+                slow::SlowPlan::default(),
+                slow::SlowPlan::new([[0; slow::NODES]; slow::NODES]),
+            ] {
+                let slowed = slow::Slowed {
+                    inner: input.clone(),
+                    plan,
+                }
+                .run(|input| {
+                    let audit = run_standard_once::<P>(input, false, true, false, None, None);
+                    assert!(!slow::slowed_run());
+                    audit
+                })
+                .expect("a valid run is audited")
+                .auditor_state;
+                assert_eq!(slowed, plain, "{:?}", input.partition);
+            }
+        }
     }
 
     #[test]

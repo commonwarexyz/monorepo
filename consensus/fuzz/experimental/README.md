@@ -97,6 +97,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_simplex_cert_mock_hb_state_cov`
 - `exp_simplex_cert_mock_mallory`
 - `exp_simplex_cert_mock_shuffled_twins_mutator`
+- `exp_simplex_cert_mock_slow`
 - `exp_simplex_cert_mock_state_cov`
 - `exp_simplex_cert_mock_twins_campaign`
 - `exp_simplex_cert_mock_twins_campaign_clog`
@@ -127,12 +128,14 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring`
+- `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow`
 - `exp_marshal_e2e_standard_deferred_cert_mock_poison`
 - `exp_marshal_e2e_standard_deferred_cert_mock_scenarios`
 - `exp_marshal_e2e_standard_deferred_cert_mock_twins_split_header`
 - `exp_marshal_e2e_standard_inline_cert_mock_disrupter`
 - `exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash`
 - `exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring`
+- `exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow`
 - `exp_marshal_e2e_standard_inline_cert_mock_twins_split_header`
 - `exp_marshal_scenario_standard_deferred_cert_mock`
 - `exp_marshal_scenario_standard_inline_cert_mock`

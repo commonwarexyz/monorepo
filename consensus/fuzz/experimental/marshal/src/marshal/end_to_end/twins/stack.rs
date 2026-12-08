@@ -39,6 +39,7 @@ use commonware_consensus_fuzz_core::{
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
     simplex::Simplex,
+    slow,
 };
 use commonware_cryptography::{
     Digest, Digested, Hasher as _, PublicKey, Sha256,
@@ -465,20 +466,27 @@ pub async fn setup_network<P: Simplex>(
     if let Some(clogs) = &clogs {
         clog::attach(clogs, &participants);
     }
+    slow::attach(&slow::MARSHAL_CLASSES);
     oracle
 }
 
+/// Links every directed pair of `participants` with [`LINK`], through
+/// [`slow::link`].
 pub(crate) async fn setup_network_links<P: Simplex>(
     oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
     participants: &[PublicKeyOf<P>],
 ) {
-    for sender in participants {
-        for receiver in participants {
+    for (sender_idx, sender) in participants.iter().enumerate() {
+        for (receiver_idx, receiver) in participants.iter().enumerate() {
             if sender == receiver {
                 continue;
             }
             let _ = oracle
-                .add_link(sender.clone(), receiver.clone(), LINK.clone())
+                .add_link(
+                    sender.clone(),
+                    receiver.clone(),
+                    slow::link(sender_idx, receiver_idx, &LINK),
+                )
                 .await;
         }
     }

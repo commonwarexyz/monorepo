@@ -126,7 +126,7 @@ use commonware_consensus_fuzz_core::{
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     release_voter_journal,
     simplex::Simplex,
-    start_disrupter_with_epoch,
+    slow, start_disrupter_with_epoch,
     strategy::StrategyChoice,
     utils::{Partition, SetPartition, apply_partition},
 };
@@ -245,19 +245,25 @@ async fn apply_degraded_network<P: Simplex>(
     let Some(victim) = participants.last() else {
         return;
     };
+    let victim_idx = participants.len() - 1;
     let degraded = degraded_link();
-    for peer in participants
-        .iter()
-        .take(participants.len().saturating_sub(1))
-    {
+    for (peer_idx, peer) in participants.iter().enumerate().take(victim_idx) {
         oracle.remove_link(victim.clone(), peer.clone()).await.ok();
         oracle.remove_link(peer.clone(), victim.clone()).await.ok();
         oracle
-            .add_link(victim.clone(), peer.clone(), degraded.clone())
+            .add_link(
+                victim.clone(),
+                peer.clone(),
+                slow::link(victim_idx, peer_idx, &degraded),
+            )
             .await
             .unwrap();
         oracle
-            .add_link(peer.clone(), victim.clone(), degraded.clone())
+            .add_link(
+                peer.clone(),
+                victim.clone(),
+                slow::link(peer_idx, victim_idx, &degraded),
+            )
             .await
             .unwrap();
     }
@@ -304,9 +310,9 @@ async fn wait_for_targets<B: Block>(
 /// failure only under `Liveness::Checked`.
 ///
 /// Without `gst`, phase 1 lasts [`FAULT_PHASE`] from now and ends early once
-/// every honest node reached `required`. With `gst` (a run with a crash), it
-/// lasts until `gst` and never ends early, so the run always heals and checks
-/// progress after it.
+/// every honest node reached `required`. With `gst` (a run with a crash or with
+/// slow links), it lasts until `gst` and never ends early, so the run always
+/// heals and checks progress after it.
 #[allow(clippy::too_many_arguments)]
 async fn run_liveness_phases<BL, KEY>(
     context: &deterministic::Context,
@@ -363,8 +369,9 @@ async fn run_liveness_phases<BL, KEY>(
         #[cfg(test)]
         seams::raise_phase2_targets(&mut watch_targets);
 
-        // GST heals the network topology. The byzantine `Disrupter` stays
-        // active (its process faults are not gated by GST).
+        // GST heals the network topology and ends the slow links. The byzantine
+        // `Disrupter` stays active (its process faults are not gated by GST).
+        slow::gst();
         apply_partition(oracle, participants, None, &LINK).await;
         clog::release_all().await;
 
@@ -962,12 +969,14 @@ where
             honest_apps.push((idx, application));
         }
 
+        // A run with a crash or with slow links lasts until GST.
+        let gst = (crash.is_some() || slow::slowed_run()).then(|| context.current() + FAULT_PHASE);
+
         // The crash: after the lead-in, cut the network; then stop the node's whole
         // task tree, let its storage go, and restart it on the same storage and
         // sink behind the cut, before GST. Its new incarnation's first delivery is
         // recorded as a restart.
         let mut restarts = Vec::new();
-        let gst = crash.map(|_| context.current() + FAULT_PHASE);
         if let (Some(plan), Some((node, application, header_mismatch))) = (crash, crashed) {
             let idx = plan.victim;
             context.sleep(plan.start).await;
@@ -3265,6 +3274,88 @@ mod tests {
             }
         }
         assert!(any_scope > 0 && other > 0, "{any_scope} {other}");
+    }
+
+    /// Runs the disrupter on `input` with `plan` armed, over the inline wrapper
+    /// when `inline`, else the deferred one, and returns the run's end and the
+    /// links the slow layer gave.
+    fn slow_run(
+        inline: bool,
+        input: MarshalDisrupterInput,
+        plan: slow::SlowPlan,
+    ) -> (Duration, Vec<slow::LinkCall>) {
+        slow::Slowed { inner: input, plan }.run(|input| {
+            let (_, end, _) = if inline {
+                run_standard_disrupter_with::<SimplexCertificateMock, InlineMarshal>(
+                    MarshalChoice::Inline,
+                    input,
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None)
+            };
+            (end, slow::log())
+        })
+    }
+
+    /// A connected degraded run with slow links, on either wrapper: until GST
+    /// each pair runs its class over its own link, the degraded link with its
+    /// success rate on the last node's six edges. The run lasts until GST, which
+    /// gives every pair its link back, the degraded ones included, and every
+    /// honest node then progresses.
+    #[test]
+    fn slow_classes_compose_with_degraded_links_and_end_at_gst() {
+        // `(sender + receiver) % 4` on each pair: classes 0, 1 and 3 on the last
+        // node's edges.
+        let plan = slow::SlowPlan::new(std::array::from_fn(|sender| {
+            std::array::from_fn(|receiver| {
+                if sender == receiver {
+                    0
+                } else {
+                    ((sender + receiver) % slow::CLASSES) as u8
+                }
+            })
+        }));
+        let last = NUM_VALIDATORS as usize - 1;
+        for inline in [false, true] {
+            let input = MarshalDisrupterInput {
+                degraded_network: true,
+                ..smoke_input(vec![0], 2)
+            };
+            let (end, log) = slow_run(inline, input, plan.clone());
+            assert!(end > FAULT_PHASE, "inline={inline} ends at {end:?}");
+            slow::check_log(&log, &plan, &slow::MARSHAL_CLASSES, |sender, receiver| {
+                if sender == last || receiver == last {
+                    degraded_link()
+                } else {
+                    LINK.clone()
+                }
+            });
+        }
+    }
+
+    /// A plan with class 0 on every pair attaches nothing: the run ends as soon
+    /// as every honest node reaches its target, as without the plan.
+    #[test]
+    fn slow_plan_of_class_zero_keeps_the_early_exit() {
+        let plain = run_standard_disrupter::<SimplexCertificateMock>(
+            smoke_input(vec![0], 2),
+            None,
+            None,
+            None,
+        )
+        .1;
+        assert!(plain < FAULT_PHASE, "{plain:?}");
+        for plan in [
+            slow::SlowPlan::default(),
+            slow::SlowPlan::new([[0; slow::NODES]; slow::NODES]),
+        ] {
+            let (end, log) = slow_run(false, smoke_input(vec![0], 2), plan);
+            assert_eq!(end, plain);
+            assert!(log.is_empty());
+        }
     }
 }
 

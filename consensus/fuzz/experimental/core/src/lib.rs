@@ -10,6 +10,7 @@ pub mod network;
 pub mod reach;
 pub mod simplex;
 pub mod simplex_audit;
+pub mod slow;
 pub mod state_bounds;
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus::simplex::mocks::scheme as simplex_certificate_mock;
@@ -202,7 +203,7 @@ pub const N4F3C1: Configuration = Configuration::new(4, 3, 1);
 pub const N4F0C4: Configuration = Configuration::new(4, 0, 4);
 
 /// The link a degraded network gives every edge of its last participant.
-pub(crate) fn degraded_link() -> Link {
+pub fn degraded_link() -> Link {
     Link {
         latency: Duration::from_millis(50),
         jitter: Duration::from_millis(50),
@@ -226,11 +227,19 @@ async fn setup_degraded_network<P: CryptoPublicKey, E: Clock>(
         oracle.remove_link(victim.clone(), peer.clone()).await.ok();
         oracle.remove_link(peer.clone(), victim.clone()).await.ok();
         oracle
-            .add_link(victim.clone(), peer.clone(), degraded.clone())
+            .add_link(
+                victim.clone(),
+                peer.clone(),
+                slow::link(victim_idx, peer_idx, &degraded),
+            )
             .await
             .unwrap();
         oracle
-            .add_link(peer.clone(), victim.clone(), degraded.clone())
+            .add_link(
+                peer.clone(),
+                victim.clone(),
+                slow::link(peer_idx, victim_idx, &degraded),
+            )
             .await
             .unwrap();
     }
@@ -673,6 +682,7 @@ pub async fn setup_network<P: simplex::Simplex>(
     .await;
     network.start();
     clog::attach(context, &participants);
+    slow::attach(&slow::SIMPLEX_CLASSES);
 
     let registrations = register(&mut oracle, &participants).await;
 
