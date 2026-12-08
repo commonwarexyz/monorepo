@@ -2,6 +2,10 @@
 members = [
     "actor",
     "allocator",
+    "allocator/bcmalloc/bench",
+    "allocator/bcmalloc/bench-apps",
+    "allocator/bcmalloc/bench-data",
+    "allocator/bcmalloc/cabi",
     "bench",
     "broadcast",
     "clearing",
@@ -37,6 +41,7 @@ members = [
     "examples/log",
 
     # Fuzz builds
+    "allocator/fuzz",
     "broadcast/fuzz",
     "clearing/fuzz",
     "codec/fuzz",
@@ -132,6 +137,7 @@ clap = "4.6.1"
 colored = "3.1.1"
 commonware-actor = { version = "2026.11.0", path = "actor" }
 commonware-allocator = { version = "2026.11.0", path = "allocator", default-features = false }
+commonware-allocator-bcmalloc-bench-data = { version = "2026.11.0", path = "allocator/bcmalloc/bench-data" }
 commonware-bench = { version = "2026.11.0", path = "bench" }
 commonware-broadcast = { version = "2026.11.0", path = "broadcast" }
 commonware-clearing = { version = "2026.11.0", path = "clearing" }
@@ -177,6 +183,7 @@ ecdsa = { version = "0.17.0", default-features = false }
 ed25519-consensus = "2.1.0"
 either = "1.16.0"
 fixedbitset = { version = "0.5.7", default-features = false }
+fjall = "3.1.13"
 futures = "0.3.34"
 futures-timer = "3.0.4"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
@@ -184,6 +191,9 @@ glob = "0.3.3"
 governor = "0.10.4"
 gungraun = "0.19.4"
 hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
+http-body-util = "0.1.4"
+hyper = "1.10.1"
+hyper-util = "0.1.20"
 libc = "0.2.186"
 libfuzzer-sys = "0.4.13"
 loom = "0.7.2"
@@ -210,6 +220,8 @@ rand_chacha = { version = "0.10.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
 rand_distr = "0.6.0"
 ratatui = "0.30.2"
+rayon = "1.12.0"
+regex = "1.13.0"
 reqwest = "0.13.4"
 rstest = "0.26.1"
 ruint = { version = "1.20.0", default-features = false }
@@ -219,11 +231,15 @@ serde_yaml = "0.9.34"
 sha2 = { version = "0.11.0", default-features = false }
 sha3 = { version = "0.11.0", default-features = false }
 shlex = "2.0.1"
+snmalloc-rs = "0.7.6"
 stateright = "0.31.0"
 subtle = { version = "2.6.1", default-features = false }
 syn = "2.0.119"
+syn3 = { package = "syn", version = "3.0.5" }
 sysinfo = "0.39.6"
+tempfile = "3.27.0"
 thiserror = { version = "2.0.18", default-features = false }
+tikv-jemallocator = "0.7.0"
 tokio = "1.52.3"
 toml = "1.1.3"
 tracing = "0.1.44"
@@ -252,6 +268,21 @@ debug = "line-tables-only"
 # To guard against unexpected behavior in production, we enable overflow checks in
 # "release" although they incur some performance penalty.
 overflow-checks = true
+
+# The build behind bcmalloc's benchmarks.json, which its benchmark recipes and C
+# library use: one codegen unit, fat LTO and no overflow checks, as the
+# allocators it is compared with are built.
+[profile.bcmalloc]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+debug = "line-tables-only"
+overflow-checks = false
+
+# snmalloc-sys 0.7 builds snmalloc as a CMake Debug build at -O0 whenever its
+# build script sees debug info enabled.
+[profile.bcmalloc.package.snmalloc-sys]
+debug = false
 
 [profile.release-with-debug]
 inherits = "release"

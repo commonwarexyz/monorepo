@@ -60,9 +60,16 @@ const fn ssh_attach_code_ok(code: Option<i32>) -> bool {
 }
 
 /// Fetch the current machine's public IPv4 address
+///
+/// The request bypasses any HTTP proxy configured in the environment (`HTTPS_PROXY` and friends):
+/// security groups admit this address for SSH, which leaves the machine directly, so the lookup
+/// must see the machine's own address rather than the proxy's.
 pub async fn get_public_ip() -> Result<String, Error> {
+    let client = reqwest::Client::builder().no_proxy().build()?;
     // icanhazip.com is maintained by Cloudflare as of 6/6/2021 (https://major.io/p/a-new-future-for-icanhazip/)
-    let result = reqwest::get("https://ipv4.icanhazip.com")
+    let result = client
+        .get("https://ipv4.icanhazip.com")
+        .send()
         .await?
         .text()
         .await?
@@ -270,6 +277,7 @@ async fn download_file_once(url: &str, dest: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::{scp_target, ssh_attach_code_ok, ssh_target};
+    use crate::aws::Error;
 
     #[test]
     fn test_ssh_target_ipv4() {
@@ -296,5 +304,12 @@ mod tests {
         assert!(!ssh_attach_code_ok(Some(1)));
         assert!(!ssh_attach_code_ok(Some(255)));
         assert!(!ssh_attach_code_ok(None));
+    }
+
+    #[test]
+    fn ssh_failed_message_hints_aws_authorize() {
+        let message = Error::SshFailed.to_string();
+        assert!(message.contains("SSH failed"), "{message}");
+        assert!(message.contains("aws authorize"), "{message}");
     }
 }

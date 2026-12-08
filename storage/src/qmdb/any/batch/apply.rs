@@ -137,19 +137,20 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
                     })
                     .unwrap_or_else(|| entry.base_old_loc());
                 (key, entry, old)
-            });
+            })
+            .fuse();
 
             // Prior locations come from the diffs alone, so a chunk of merged entries is resolved
-            // and probed before any of it is applied, as the diff's chunks are above.
-            let mut chunk = Vec::with_capacity(PROBE_CHUNK);
+            // and probed before any of it is applied, as the diff's chunks are above. The last
+            // chunk ends at its first empty slot.
+            let mut chunk = [None; PROBE_CHUNK];
             loop {
-                chunk.clear();
-                chunk.extend(merge.by_ref().take(PROBE_CHUNK));
-                if chunk.is_empty() {
+                chunk.fill_with(|| merge.next());
+                if chunk[0].is_none() {
                     break;
                 }
-                probe_index(index, chunk.iter().map(|(key, _, _)| *key));
-                for &(key, entry, old) in &chunk {
+                probe_index(index, chunk.iter().flatten().map(|(key, _, _)| *key));
+                for &(key, entry, old) in chunk.iter().flatten() {
                     apply_diff(index, bitmap, key.as_ref(), entry, old);
                 }
             }

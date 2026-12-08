@@ -4,7 +4,7 @@
 //! family (MMR, MMB, etc.) reuses the shared verification and reconstruction logic in this module,
 //! while retaining any family-specific proof helpers in its submodule.
 
-use crate::merkle::{Bagging, Error, Family, Location, Position, hasher::Hasher};
+use crate::merkle::{Bagging, Error, Family, Location, MAX_PINNED_NODES, Position, hasher::Hasher};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
@@ -228,11 +228,13 @@ impl<F: Family, D: Digest> Proof<F, D> {
 
         // Compute the digest of each peak that holds selected elements, and take the other peaks'
         // digests from the proof. If a peak holds only some of the selected elements, its digest is
-        // also in the proof and must equal the computed one.
+        // also in the proof and must equal the computed one. A structure has at most
+        // `MAX_PINNED_NODES` peaks, so their digests are gathered on the stack.
         let Ok(size) = Position::try_from(self.leaves) else {
             return false;
         };
-        let mut peaks = Vec::new();
+        let mut peaks = [D::EMPTY; MAX_PINNED_NODES];
+        let mut peak_count = 0;
         let mut remaining = elements;
         let mut leaf_start = Location::new(0);
         for (pos, height) in F::peaks(size) {
@@ -256,10 +258,11 @@ impl<F: Family, D: Digest> Proof<F, D> {
             let Some(digest) = digest else {
                 return false;
             };
-            peaks.push(digest);
+            peaks[peak_count] = digest;
+            peak_count += 1;
         }
         hasher
-            .root(self.leaves, self.inactive_peaks, peaks.iter())
+            .root(self.leaves, self.inactive_peaks, &peaks[..peak_count])
             .is_ok_and(|reconstructed| reconstructed == *root)
     }
 
@@ -545,17 +548,24 @@ impl<F: Family, D: Digest> Proof<F, D> {
 
         let proof_digests = bp.split_proof_digests(&self.digests)?;
 
-        // Collect all peak digests to provide to hasher.root().
-        let mut peak_digests = Vec::new();
+        // Collect all peak digests to provide to hasher.root(). A structure has at most
+        // `MAX_PINNED_NODES` peaks and each accumulator stands in for at least one of them, so the
+        // digests are gathered on the stack.
+        let mut peak_digests = [D::EMPTY; MAX_PINNED_NODES];
+        let mut peak_count = 0;
+        let mut push_peak = |digest| {
+            peak_digests[peak_count] = digest;
+            peak_count += 1;
+        };
         if let Some(&digest) = proof_digests.fold_prefix {
-            peak_digests.push(digest);
+            push_peak(digest);
         }
         for (sub, &digest) in bp
             .prefix_active_peaks
             .iter()
             .zip(proof_digests.prefix_active_peaks)
         {
-            peak_digests.push(digest);
+            push_peak(digest);
             if let Some(ref mut cd) = collected {
                 cd.push((sub.pos, digest));
             }
@@ -574,17 +584,17 @@ impl<F: Family, D: Digest> Proof<F, D> {
             if let Some(ref mut cd) = collected {
                 cd.push((peak.pos, peak_digest));
             }
-            peak_digests.push(peak_digest);
+            push_peak(peak_digest);
         }
 
         for (&after_peak_pos, &digest) in bp.after_peaks.iter().zip(proof_digests.after_peaks) {
             if let Some(ref mut cd) = collected {
                 cd.push((after_peak_pos, digest));
             }
-            peak_digests.push(digest);
+            push_peak(digest);
         }
         if let Some(&digest) = proof_digests.suffix_acc {
-            peak_digests.push(digest);
+            push_peak(digest);
         }
 
         // Verify all elements were consumed.
@@ -602,7 +612,7 @@ impl<F: Family, D: Digest> Proof<F, D> {
                 self.leaves,
                 bp.inactive_peaks_after_prefix_fold(self.inactive_peaks),
                 self.inactive_peaks,
-                peak_digests.iter(),
+                &peak_digests[..peak_count],
             )
             .ok_or(ReconstructionError::InvalidProof)
     }
@@ -1147,6 +1157,13 @@ impl<F: Family> Blueprint<F> {
     #[cfg(feature = "std")]
     pub(crate) fn suffix_peaks(&self) -> Option<&[Position<F>]> {
         (!self.suffix_peaks.is_empty()).then_some(&self.suffix_peaks)
+    }
+
+    /// Consume the blueprint and return the active after-peaks that are collapsed into a
+    /// backward-folded suffix accumulator. The list is empty when there is no such accumulator.
+    #[cfg(feature = "std")]
+    pub(crate) fn into_suffix_peaks(self) -> Vec<Position<F>> {
+        self.suffix_peaks
     }
 
     /// Split a proof's digest vector according to this blueprint's range-proof layout, in the

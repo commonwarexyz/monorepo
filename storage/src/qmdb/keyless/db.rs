@@ -196,8 +196,7 @@ where
 
         // The first location is the smallest, so checking it against the floor is sufficient.
         batch::check_floor(locs[0], self.inactivity_floor_loc)?;
-        let positions: Vec<u64> = locs.iter().map(|loc| **loc).collect();
-        let ops = self.journal.read_many(&positions).await?;
+        let ops = self.journal.read_many(locs).await?;
         let result = ops.into_iter().map(|op| op.into_value()).collect();
         Ok(result)
     }
