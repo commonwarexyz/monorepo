@@ -353,6 +353,7 @@ pub mod probe;
 pub mod reshare;
 pub mod state_sync;
 pub mod types;
+pub mod vinaigrette;
 
 #[cfg(test)]
 mod tests;
