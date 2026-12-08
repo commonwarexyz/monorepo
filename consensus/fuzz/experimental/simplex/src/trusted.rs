@@ -226,7 +226,14 @@ pub(crate) async fn release_standard<P: simplex::Simplex>(
     if initial.is_some() {
         apply_partition(oracle, participants, initial.as_ref(), &default_link()).await;
     }
-    configure_block_filter::<P>(relay, participants, &input.partition, input.block_filter);
+    // A continuation has no GST, so its filter never heals.
+    configure_block_filter::<P>(
+        relay,
+        participants,
+        &input.partition,
+        input.block_filter,
+        Arc::default(),
+    );
     if let (Some(channels), Some(index)) = (channels, runner.byzantine()) {
         let ctx = context
             .child("validator")
@@ -856,7 +863,8 @@ mod tests {
         stage.handoff = Handoff::Stage(());
         let standard = [
             (connected, "be7a0558"),
-            (adaptive, "4e634062"),
+            // The adaptive cut heals at its GST and checks progress after it.
+            (adaptive, "ecfbc620"),
             (honest, "c3adbdf0"),
             (vote, "98c0e330"),
             (stage, "57e82ee5"),

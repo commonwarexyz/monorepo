@@ -20,7 +20,10 @@
 //! how long cluster 2 starts before cluster 1, and how many views early a held
 //! copy is released.
 
-use crate::{check_state_bounds, invariants, should_bound_standard_liveness, whole_run_engines};
+use crate::{
+    check_state_bounds, gst_of, invariants, reach_gst, should_bound_standard_liveness,
+    whole_run_engines,
+};
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::DecodeExt;
@@ -396,7 +399,7 @@ fn reached<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
     last + 1
 }
 
-type Recorder<P> = ActivityRecorder<
+pub(crate) type Recorder<P> = ActivityRecorder<
     deterministic::Context,
     <P as simplex::Simplex>::Scheme,
     <P as simplex::Simplex>::Elector,
@@ -420,6 +423,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         // Cluster 1: the cluster under test.
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
+        let gst = gst_of(&context, &input, false);
         let relay = Arc::new(block_relay::Relay::new());
         relay.set_certify_requires_block(false);
 
@@ -594,11 +598,22 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             });
         }
 
-        if should_bound_standard_liveness(&input) {
-            clog::settle().await;
+        let target = match gst {
+            Some(at) => {
+                let target =
+                    reach_gst(&context, at, &oracle, &participants, None, None, &mut reporters)
+                        .await;
+                should_bound_standard_liveness(&input).then_some(target)
+            }
+            None if should_bound_standard_liveness(&input) => {
+                clog::settle().await;
+                Some(input.required_containers)
+            }
+            None => None,
+        };
+        if let Some(target) = target {
             let mut finalizers = Vec::new();
             for (validator, reporter) in reporters.iter_mut() {
-                let required_containers = input.required_containers;
                 let (mut latest, mut monitor): (View, IndexSubscription<View>) =
                     reporter.subscribe().await;
                 finalizers.push(
@@ -606,7 +621,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
                         .child("finalizer")
                         .with_attribute("public_key", validator)
                         .spawn(move |_| async move {
-                            while latest.get() < required_containers {
+                            while latest.get() < target {
                                 latest = monitor.recv().await.expect("event missing");
                             }
                         }),
@@ -802,8 +817,10 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// highest certificate an honest reporter of cluster 1 holds.
 ///
 /// When the coerced input is connected, the run waits until every honest
-/// engine of cluster 1 finalized `required_containers`; otherwise it runs for
-/// [`MAX_SLEEP_DURATION`].
+/// engine of cluster 1 finalized `required_containers`. With a static partition
+/// the network of cluster 1 heals at the run's GST, 1 to 30 s after it starts,
+/// and every honest engine of cluster 1 must then finalize a view above the
+/// highest one any of them had finalized at GST.
 ///
 /// # Panics
 ///
@@ -815,8 +832,7 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// cluster 1:
 /// no invalid certificate, the recorded vote invariants with the ghost as the
 /// only Byzantine identity, the `N4F1C3` safety and agreement checks, and the
-/// state bounds. A connected run that does not finalize ends in the runtime
-/// timeout.
+/// state bounds. A run that does not finalize ends in the runtime timeout.
 pub fn run_observed<P: simplex::Simplex>(input: GhostInput) -> GhostEvidence {
     run_inner::<P>(input).0
 }
@@ -981,6 +997,21 @@ mod tests {
     fn silent_ghost_with_a_single_cancel_input_finalizes() {
         let evidence = run_observed::<P>(explicit(0x9f, &[0x0b, 0x60]));
         assert!(evidence.finalized_cluster1 >= GHOST_MIN_CONTAINERS);
+    }
+
+    #[test]
+    fn static_split_finalizes_after_gst() {
+        // A full plan with a 2-2 cut, {0,1} | {2,3}: no side of cluster 1 holds
+        // a quorum until GST.
+        let mut input = explicit(0, &[]);
+        input.base.partition =
+            Partition::Static(commonware_consensus_fuzz_core::utils::SetPartition::n4(5));
+        crate::tests::HEALS.take();
+        let evidence = run_observed::<P>(input);
+        // Nothing was finalized at GST, and the run ends only after every honest
+        // engine of cluster 1 finalized view 1.
+        assert_eq!(crate::tests::HEALS.take(), vec![1]);
+        assert!(evidence.finalized_cluster1 >= 1);
     }
 
     #[test]

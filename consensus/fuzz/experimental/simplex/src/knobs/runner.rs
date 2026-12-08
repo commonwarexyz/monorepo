@@ -648,7 +648,14 @@ where
             input.block_filter,
             BlockFilterChoice::DropRecipient { .. }
         ));
-        configure_block_filter::<P>(&relay, &participants, &input.partition, input.block_filter);
+        // A knob run has no GST, so its filter never heals.
+        configure_block_filter::<P>(
+            &relay,
+            &participants,
+            &input.partition,
+            input.block_filter,
+            Arc::default(),
+        );
         let config = input.configuration;
         let term_length = P::effective_term_length(input.term_length);
         if slow_pair(&input, false) {

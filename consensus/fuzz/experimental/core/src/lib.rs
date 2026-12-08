@@ -2090,6 +2090,9 @@ where
     Some((max_finalized_view, rx))
 }
 
+/// Spawns the round-indexed network fault scheduler of an adaptive partition and
+/// returns its task, or `None` when there is nothing to schedule. Aborting the
+/// task stops the schedule; the links it last applied stay.
 pub async fn spawn_network_fault_scheduler<P, R>(
     context: &deterministic::Context,
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
@@ -2098,24 +2101,20 @@ pub async fn spawn_network_fault_scheduler<P, R>(
     partition: Partition,
     required_containers: u64,
     initial_partition: Option<SetPartition>,
-) where
+) -> Option<Handle<()>>
+where
     P: simplex::Simplex,
     R: Monitor<Index = View>,
 {
-    let Some(schedule) = partition.schedule() else {
-        return;
-    };
+    let schedule = partition.schedule()?;
     if schedule.is_empty() || reporters.is_empty() {
-        return;
+        return None;
     }
-    let Some((mut finalized_view, mut view_rx)) = reporter_view_stream(context, reporters).await
-    else {
-        return;
-    };
+    let (mut finalized_view, mut view_rx) = reporter_view_stream(context, reporters).await?;
     let oracle = oracle.clone();
     let participants: Vec<_> = participants.to_vec();
     let schedule = schedule.to_vec();
-    context
+    let scheduler = context
         .child("network_fault_scheduler")
         .spawn(move |_| async move {
             let link = default_link();
@@ -2136,6 +2135,7 @@ pub async fn spawn_network_fault_scheduler<P, R>(
                 finalized_view = finalized_view.max(next);
             }
         });
+    Some(scheduler)
 }
 
 pub fn network_faults(

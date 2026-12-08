@@ -32,7 +32,7 @@ use commonware_consensus::{
 };
 pub use commonware_consensus_fuzz_core::FuzzInput;
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertCfgOf, CertifyChoice, Configuration, EPOCH, FUZZ_LOG_ENV,
+    BlockFilterChoice, CertCfgOf, CertifyChoice, Configuration, EPOCH, FAULT_PHASE, FUZZ_LOG_ENV,
     MAX_SLEEP_DURATION, Mode, N4F0C4, N4F1C3, NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE,
     PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS, TwinsBackend, TwinsCase, TwinsDisrupter,
     TwinsElector, TwinsReporter, TwinsSetup, TwinsTopology, block_relay,
@@ -52,7 +52,9 @@ pub use commonware_consensus_fuzz_core::{
     SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
     SimplexCertificateMockCustomRoundRobin,
 };
-use commonware_cryptography::{Sha256, certificate::Verifier, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{
+    PublicKey, Sha256, certificate::Verifier, sha256::Digest as Sha256Digest,
+};
 use commonware_p2p::simulated::{Link, Oracle, SplitTarget};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
@@ -66,6 +68,7 @@ use commonware_utils::{
     FuzzRng, NZDuration, NZUsize, SystemTimeExt as _, probability, sequence::U64, sync::Once,
 };
 use futures::future::join_all;
+use rand::RngExt as _;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
@@ -73,9 +76,9 @@ use std::{
     panic,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tracing::{Dispatch, Level, dispatcher};
 use tracing_subscriber::{Layer as _, filter::filter_fn, layer::SubscriberExt};
@@ -84,11 +87,14 @@ pub use trusted::{
     fuzz_with_prefix,
 };
 
+/// Drops mock blocks as `choice` and `partition` say. Once `healed` is set (at
+/// the run's GST) the partition part drops nothing; `choice` still applies.
 fn configure_block_filter<P: simplex::Simplex>(
     relay: &Arc<block_relay::Relay<PublicKeyOf<P>>>,
     participants: &[PublicKeyOf<P>],
     partition: &Partition,
     choice: BlockFilterChoice,
+    healed: Arc<AtomicBool>,
 ) {
     let drop_target = match choice {
         BlockFilterChoice::DropRecipient { view, target_idx } => participants
@@ -111,6 +117,9 @@ fn configure_block_filter<P: simplex::Simplex>(
             && recipient == target
         {
             return false;
+        }
+        if healed.load(Ordering::Relaxed) {
+            return true;
         }
 
         let active_partition = static_partition
@@ -167,10 +176,73 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
     quiet_run(input, trusted) && input.heterogeneous_optimism
 }
 
+/// Whether a run must make progress: a valid configuration and no withheld
+/// block. A connected run must finalize `required_containers`; a cut run must
+/// make progress after its GST (see [`reach_gst`]).
 fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
-    input.partition.is_connected()
-        && input.configuration.is_valid()
-        && matches!(input.block_filter, BlockFilterChoice::None)
+    input.configuration.is_valid() && matches!(input.block_filter, BlockFilterChoice::None)
+}
+
+/// Mixed into every byte of the GST stream, so that it differs from the
+/// runtime's stream over the same bytes.
+const GST_TAG: u8 = 0x5a;
+
+/// When the network of a cut run heals, counted from its network setup: 1 to
+/// [`FAULT_PHASE`] in whole seconds, drawn from `raw_bytes` (each byte XOR a
+/// tag) through a [`FuzzRng`] of its own, so the input decodes as before.
+fn gst_after(raw_bytes: &[u8]) -> Duration {
+    let mut stream = FuzzRng::new(raw_bytes.iter().map(|byte| byte ^ GST_TAG).collect());
+    Duration::from_secs(stream.random_range(1..=FAULT_PHASE.as_secs()))
+}
+
+/// The GST of a run that starts now: only a run whose network is cut (a static
+/// or adaptive partition) and that is not a trusted continuation has one.
+fn gst_of(
+    context: &deterministic::Context,
+    input: &FuzzInput,
+    trusted: bool,
+) -> Option<SystemTime> {
+    (!trusted && !input.partition.is_connected())
+        .then(|| context.current() + gst_after(&input.raw_bytes))
+}
+
+/// Waits until `at`, then ends the network faults of a cut run: stops the
+/// `scheduler`, sets `healed` (the block relay filter's partition part), restores
+/// the full mesh and releases every clog. Returns the progress target: one above
+/// the highest view any reporter had finalized at `at`. The caller requires it
+/// only when [`should_bound_standard_liveness`] holds; a run that withholds a
+/// block heals but checks only safety.
+async fn reach_gst<K, R>(
+    context: &deterministic::Context,
+    at: SystemTime,
+    oracle: &Oracle<K, deterministic::Context>,
+    participants: &[K],
+    scheduler: Option<Handle<()>>,
+    healed: Option<&AtomicBool>,
+    reporters: &mut [(K, R)],
+) -> u64
+where
+    K: PublicKey,
+    R: Monitor<Index = View>,
+{
+    context.sleep_until(at).await;
+    if let Some(scheduler) = scheduler {
+        scheduler.abort();
+        let _ = scheduler.await;
+    }
+    let mut baseline = 0;
+    for (_, reporter) in reporters.iter_mut() {
+        let (latest, _) = reporter.subscribe().await;
+        baseline = baseline.max(latest.get());
+    }
+    if let Some(healed) = healed {
+        healed.store(true, Ordering::Relaxed);
+    }
+    apply_partition(oracle, participants, None, &default_link()).await;
+    clog::release_all().await;
+    #[cfg(test)]
+    tests::HEALS.with_borrow_mut(|heals| heals.push(baseline + 1));
+    baseline + 1
 }
 
 /// Happens-before sink for a [`SniffingReceiver`].
@@ -590,6 +662,8 @@ fn run_standard_once_with<P: simplex::Simplex>(
 
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
+        let gst = gst_of(&context, &input, hook.is_some());
+        let healed = Arc::new(AtomicBool::new(false));
         let initial_partition = initial_network_partition(&input.partition);
         // A trusted continuation applies the base's network faults at its release.
         if initial_partition.is_some() && hook.is_none() {
@@ -616,6 +690,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 &participants,
                 &input.partition,
                 input.block_filter,
+                healed.clone(),
             );
         }
         let mut reporters = Vec::new();
@@ -799,7 +874,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
             }
             None => (0, initial_partition),
         };
-        spawn_network_fault_scheduler::<P, _>(
+        let scheduler = spawn_network_fault_scheduler::<P, _>(
             &context,
             &oracle,
             &participants,
@@ -811,11 +886,29 @@ fn run_standard_once_with<P: simplex::Simplex>(
         .await;
 
         // A trusted continuation checks safety only and never waits for progress.
-        if runner.is_none() && should_bound_standard_liveness(&input) {
-            clog::settle().await;
+        let target = match gst {
+            Some(at) => {
+                let target = reach_gst(
+                    &context,
+                    at,
+                    &oracle,
+                    &participants,
+                    scheduler,
+                    Some(&healed),
+                    &mut reporters,
+                )
+                .await;
+                should_bound_standard_liveness(&input).then_some(target)
+            }
+            None if runner.is_none() && should_bound_standard_liveness(&input) => {
+                clog::settle().await;
+                Some(input.required_containers)
+            }
+            None => None,
+        };
+        if let Some(target) = target {
             let mut finalizers = Vec::new();
             for (validator, reporter) in reporters.iter_mut() {
-                let required_containers = input.required_containers;
                 let (mut latest, mut monitor): (View, IndexSubscription<View>) =
                     reporter.subscribe().await;
                 finalizers.push(
@@ -823,7 +916,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                         .child("finalizer")
                         .with_attribute("public_key", validator)
                         .spawn(move |_| async move {
-                            while latest.get() < required_containers {
+                            while latest.get() < target {
                                 latest = monitor.recv().await.expect("event missing");
                             }
                         }),
@@ -1021,6 +1114,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
 
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
+        let gst = gst_of(&context, &input, hook.is_some());
+        let healed = Arc::new(AtomicBool::new(false));
         let initial_partition = initial_network_partition(&input.partition);
         // A trusted continuation applies the base's network faults at its release.
         if initial_partition.is_some() && hook.is_none() {
@@ -1047,6 +1142,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 &participants,
                 &input.partition,
                 input.block_filter,
+                healed.clone(),
             );
         }
         let mut reporters = Vec::new();
@@ -1216,7 +1312,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             }
             None => (0, initial_partition),
         };
-        spawn_network_fault_scheduler::<P, _>(
+        let scheduler = spawn_network_fault_scheduler::<P, _>(
             &context,
             &oracle,
             &participants,
@@ -1228,8 +1324,27 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         .await;
 
         // A trusted continuation checks safety only and never waits for progress.
-        if runner.is_none() && should_bound_standard_liveness(&input) {
-            clog::settle().await;
+        let target = match gst {
+            Some(at) => {
+                let target = reach_gst(
+                    &context,
+                    at,
+                    &oracle,
+                    &participants,
+                    scheduler,
+                    Some(&healed),
+                    &mut reporters,
+                )
+                .await;
+                should_bound_standard_liveness(&input).then_some(target)
+            }
+            None if runner.is_none() && should_bound_standard_liveness(&input) => {
+                clog::settle().await;
+                Some(input.required_containers)
+            }
+            None => None,
+        };
+        if let Some(target) = target {
             let mut finalizers = Vec::new();
             let omitted_validator = notarize_omission
                 .as_ref()
@@ -1238,7 +1353,6 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 if omitted_validator == Some(validator) {
                     continue;
                 }
-                let required_containers = input.required_containers;
                 let (mut latest, mut monitor): (View, IndexSubscription<View>) =
                     reporter.subscribe().await;
                 finalizers.push(
@@ -1246,7 +1360,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                         .child("finalizer")
                         .with_attribute("public_key", validator)
                         .spawn(move |_| async move {
-                            while latest.get() < required_containers {
+                            while latest.get() < target {
                                 latest = monitor.recv().await.expect("event missing");
                             }
                         }),
@@ -3050,6 +3164,12 @@ mod tests {
     use commonware_utils::{NZU32, non_empty};
 
     const TEST_CONTAINERS: u64 = 1000;
+
+    thread_local! {
+        /// The progress target of each GST reached on this thread, in order.
+        pub(super) static HEALS: std::cell::RefCell<Vec<u64>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     const PROPERTY_TEST_CONTAINERS: u64 = 30;
     const TERM_LENGTH_BOUNDARIES: [TermLength; 2] = [TermLength::ONE, TermLength::new(NZU32!(5))];
     const SEED: u64 = 0;
@@ -3240,6 +3360,159 @@ mod tests {
     #[test]
     fn audited_standard_progress_wait_accepts_normal_input() {
         assert!(run_audited_standard_once::<simplex::SimplexCertificateMock>(audit_input()).0);
+    }
+
+    #[test]
+    fn gst_draw_covers_every_second_of_the_fault_phase() {
+        let drawn: std::collections::BTreeSet<u64> = (0u64..2_000)
+            .map(|seed| gst_after(&seed.to_be_bytes()).as_secs())
+            .collect();
+        assert_eq!(drawn, (1..=FAULT_PHASE.as_secs()).collect());
+        assert_eq!(gst_after(b"same input"), gst_after(b"same input"));
+    }
+
+    #[test]
+    fn static_split_finalizes_after_gst() {
+        // A 2-2 cut, {0,1} | {2,3}, leaves no side with a quorum until GST.
+        let input = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, 5, TermLength::ONE)
+        };
+        let gst = gst_after(&input.raw_bytes);
+        HEALS.take();
+        let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+            input.clone(),
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        // Nothing was finalized at GST, and the run ends only after every honest
+        // node finalized view 1.
+        assert_eq!(HEALS.take(), vec![1]);
+        // The audited runner shows the end: the progress check, well before the
+        // sleep a run without the check takes after GST.
+        let run =
+            run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
+        assert_eq!(HEALS.take(), vec![1]);
+        assert!(
+            run.end > gst && run.end < gst + MAX_SLEEP_DURATION,
+            "GST at {gst:?}, the run ends at {:?}",
+            run.end
+        );
+    }
+
+    #[test]
+    fn cut_with_a_quorum_must_pass_its_views_at_gst() {
+        // {0} | {1,2,3}: the three honest nodes keep a quorum and finalize before GST.
+        let input = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(4)),
+            ..test_input(SEED, 5, TermLength::ONE)
+        };
+        HEALS.take();
+        let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+            input, false, false, false, None, None,
+        );
+        let heals = HEALS.take();
+        assert_eq!(heals.len(), 1);
+        assert!(heals[0] > 5, "target {}", heals[0]);
+    }
+
+    #[test]
+    fn reach_gst_stops_the_scheduler() {
+        type P = simplex::SimplexCertificateMock;
+        let input = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, 5, TermLength::ONE)
+        };
+        deterministic::Runner::default().start(|mut context| async move {
+            let (oracle, participants, _, _registrations) =
+                setup_network::<P>(&mut context, &input).await;
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let scheduler = context.child("scheduler").spawn({
+                let ticks = ticks.clone();
+                move |context| async move {
+                    loop {
+                        context.sleep(Duration::from_millis(100)).await;
+                        ticks.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+            let healed = AtomicBool::new(false);
+            let mut reporters: Vec<(PublicKeyOf<P>, crate::ghost::Recorder<P>)> = Vec::new();
+            let at = context.current() + Duration::from_secs(1);
+            let target = reach_gst(
+                &context,
+                at,
+                &oracle,
+                &participants,
+                Some(scheduler),
+                Some(&healed),
+                &mut reporters,
+            )
+            .await;
+            assert_eq!(target, 1);
+            assert!(healed.load(Ordering::Relaxed));
+            let stopped = ticks.load(Ordering::Relaxed);
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(ticks.load(Ordering::Relaxed), stopped);
+        });
+    }
+
+    #[test]
+    fn clog_held_at_gst_is_released_at_the_heal() {
+        // A 2-2 cut whose GST leaves room for a clog that outlasts it.
+        let input = (0u64..)
+            .map(|seed| FuzzInput {
+                partition: Partition::Static(SetPartition::n4(5)),
+                ..test_input(seed, 5, TermLength::ONE)
+            })
+            .find(|input| gst_after(&input.raw_bytes) < FAULT_PHASE)
+            .expect("a GST before the end of the fault phase");
+        let gst = gst_after(&input.raw_bytes);
+        let held = clog::Clog {
+            node: 2,
+            dir: clog::Dir::Both,
+            start: gst - Duration::from_secs(1),
+            length: Duration::from_secs(2),
+        };
+        HEALS.take();
+        clog::Clogged {
+            inner: input,
+            plan: clog::ClogPlan::new(vec![held]),
+        }
+        .run(|input| {
+            let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+                input, false, false, false, None, None,
+            );
+        });
+        assert_eq!(HEALS.take().len(), 1);
+        // The hold ends at the heal, which follows GST by the oracle calls that
+        // restore the links, and before the clog's own end.
+        let log = clog::log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log[0], (held.start, 2, true, true));
+        let (released, node, send, receive) = log[1];
+        assert_eq!((node, send, receive), (2, false, false));
+        assert!(
+            released >= gst && released < held.start + held.length,
+            "GST at {gst:?}, released at {released:?}"
+        );
+    }
+
+    #[test]
+    fn connected_degraded_run_keeps_its_links_past_the_fault_phase() {
+        let input = FuzzInput {
+            degraded_network: true,
+            ..test_input(SEED, 400, TermLength::ONE)
+        };
+        HEALS.take();
+        let run =
+            run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
+        assert!(run.end > FAULT_PHASE, "the run ends at {:?}", run.end);
+        // The heal is the only step that replaces links after setup.
+        assert!(HEALS.take().is_empty());
     }
 
     #[test]
