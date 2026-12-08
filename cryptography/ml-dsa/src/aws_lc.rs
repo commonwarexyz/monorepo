@@ -48,9 +48,10 @@ type SignInternal = unsafe extern "C" fn(
     *const u8,
 ) -> c_int;
 
-// aws-lc-sys builds bundled aws-lc with every symbol prefixed by the aws-lc-sys version, so these
-// three internal signing symbols resolve only against aws-lc-sys 0.47.0 built with its default
-// prefix. The workspace pins that version exactly.
+// aws-lc-sys builds bundled aws-lc with every symbol prefixed by the aws-lc-sys version, and
+// these internal functions carry no public C ABI stability guarantee. This crate pins aws-lc-sys
+// to "=0.47.0" so upgrades fail loudly at link time until audited, until upstream exposes
+// deterministic ML-DSA publicly (https://github.com/aws/aws-lc/issues/3903).
 unsafe extern "C" {
     /// [SignInternal] for ML-DSA-44. Reads a 2560 byte private key and writes 2420 bytes to `sig`.
     #[link_name = "aws_lc_0_47_0_ml_dsa_44_sign_internal"]

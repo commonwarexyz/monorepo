@@ -29,9 +29,10 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 # aws-lc-rs provides ML-DSA key expansion and SPKI verification on x86_64 and aarch64.
 # aws-lc-sys links the three internal deterministic ML-DSA signers whose symbols embed the
-# aws-lc-sys version, so the workspace pins aws-lc-sys exactly.
+# aws-lc-sys version and carry no public C ABI stability guarantee, so this crate pins
+# aws-lc-sys exactly until deterministic ML-DSA is exposed publicly (aws/aws-lc#3903).
 aws-lc-rs.workspace = true
-aws-lc-sys.workspace = true
+aws-lc-sys = { version = "=0.47.0", default-features = false }
 
 [target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
 # Pure-Rust FIPS 204 backend on targets without aws-lc. Its alloc feature keeps large values

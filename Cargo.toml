@@ -118,7 +118,7 @@ anyhow = { version = "1.0.103", default-features = false }
 arbitrary = "1.4.2"
 aws-config = "1.9.0"
 aws-lc-rs = "1.19.0" # Bump together with aws-lc-sys: this release requires aws-lc-sys 0.47.
-aws-lc-sys = { version = "=0.47.0", default-features = false } # Exact: commonware-cryptography-ml-dsa links internal ML-DSA signing symbols named after this version.
+aws-lc-sys = { version = "0.47.0", default-features = false } # Bump together with aws-lc-rs and the exact pin in cryptography/ml-dsa.
 aws-sdk-ec2 = { version = "1.240.0", default-features = false, features = [
 	"default-https-client",
 	"rt-tokio",
