@@ -67,6 +67,9 @@ pub use crate::bls12381::certificate::{
 pub use crate::ed25519::certificate as ed25519;
 #[commonware_macros::stability(ALPHA)]
 pub use crate::secp256r1::certificate as secp256r1;
+#[cfg(feature = "std")]
+#[commonware_macros::stability(ALPHA)]
+pub use crate::vinaigrette::certificate as vinaigrette;
 use crate::{Digest, PublicKey};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
@@ -394,8 +397,17 @@ pub trait Scheme: Verifier {
     /// Returns the ordered set of participant public identity keys managed by the scheme.
     fn participants(&self) -> &Set<Self::PublicKey>;
 
+    /// Returns whether this scheme is currently able to sign `subject`.
+    ///
+    /// Stateless schemes can sign whenever `self.me()` holds signing material. Two-phase
+    /// schemes (see `PresignedScheme`) may additionally require single-use presignature
+    /// material for `subject`'s slot to be available or an identical attestation already cached.
+    fn can_sign<D: Digest>(&self, _subject: &Self::Subject<'_, D>) -> bool {
+        self.me().and_then(|m| m.signer()).is_some()
+    }
+
     /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier or member
-    /// instance).
+    /// instance, or a two-phase scheme lacking presignature material for this slot).
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
     /// Verifies a single attestation against the participant material managed by the scheme.
@@ -491,6 +503,97 @@ pub trait Scheme: Verifier {
     /// Schemes where individual signatures can be safely reported as fault evidence should
     /// return `true`.
     fn is_attributable() -> bool;
+}
+
+/// Extension to [`Subject`] for subjects that map deterministically to a single-use
+/// presignature slot.
+///
+/// Two-phase threshold schemes (see [`PresignedScheme`]) use this slot to bind each
+/// protocol step to at most one presignature, preventing nonce reuse across distinct
+/// subjects while allowing idempotent re-signing of the exact same subject on replay.
+#[commonware_macros::stability(ALPHA)]
+pub trait SlottedSubject: Subject {
+    /// Deterministic, totally ordered slot identifier for this subject.
+    type Slot: Clone + Debug + Ord + Hash + Send + Sync + 'static;
+
+    /// Returns the deterministic presignature slot for this subject.
+    fn slot(&self) -> Self::Slot;
+}
+
+/// Extension to [`Scheme`] for two-phase (offline/online) threshold signing schemes
+/// that consume single-use presignatures keyed by deterministic protocol slots.
+///
+/// Callers provision upcoming slots asynchronously via [`Self::install_presignature`]
+/// and reclaim old state below finalized watermarks via [`Self::prune_slots`].
+#[commonware_macros::stability(ALPHA)]
+pub trait PresignedScheme: Scheme {
+    /// Deterministic slot identifier binding a single-use presignature to a protocol step.
+    type Slot: Clone + Debug + Ord + Hash + Send + Sync + 'static;
+
+    /// Single-use presignature material installed for a slot.
+    type Presignature: Clone + Debug + Send + Sync + 'static;
+
+    /// Derives the deterministic presignature slot for `subject`.
+    fn slot<D: Digest>(subject: &Self::Subject<'_, D>) -> Self::Slot;
+
+    /// Installs presignature material for `slot`.
+    ///
+    /// Returns `true` if installed, or `false` if `slot` was already populated,
+    /// consumed, or below the pruned watermark.
+    fn install_presignature(&self, slot: Self::Slot, presignature: Self::Presignature) -> bool;
+
+    /// Returns whether `slot` currently has presignature material available or a cached
+    /// signed attestation.
+    fn has_presignature(&self, slot: &Self::Slot) -> bool;
+
+    /// Returns the number of currently buffered (unconsumed, unpruned) presignature slots.
+    fn buffered_slots(&self) -> usize;
+
+    /// Prunes all presignature, cached signature, and verification state for slots strictly
+    /// less than `min_slot`, advancing the scheme's minimum accepted slot watermark.
+    ///
+    /// Returns the number of presignature entries pruned.
+    fn prune_slots(&self, min_slot: &Self::Slot) -> usize;
+
+    /// Registers an optional callback invoked when `can_sign` or `sign` finds that a slot
+    /// has no presignature installed yet (for example, to trigger on-demand presigning of a
+    /// `Nullify` slot in happy-path-only mode).
+    fn set_missing_slot_hook(&self, _hook: Arc<dyn Fn(Self::Slot) + Send + Sync>) {}
+}
+
+/// Extension to [`PresignedScheme`] for schemes using per-verifier symmetric MAC tags
+/// with column-sliced peer delivery and write-once verification maps.
+///
+/// Instead of embedding all `n` verifier tags into every broadcast attestation, a signer
+/// generates a row of `n` tags when signing `slot`, and the transport layer slices the
+/// row by column so each verifier receives only its own tag. Each verifier checks only
+/// its own tag and records the verdict in a write-once map per `(slot, signer)`,
+/// bounding any Byzantine signer to at most one guess per slot.
+#[commonware_macros::stability(ALPHA)]
+pub trait MacScheme: PresignedScheme {
+    /// Per-verifier MAC tag authenticating a single partial attestation.
+    type MacTag: Clone + Debug + Eq + Hash + Send + Sync + 'static;
+
+    /// Encoded byte length of each per-verifier MAC tag.
+    fn mac_tag_len(&self) -> usize;
+
+    /// Returns the cached row of `n` per-verifier MAC tags produced when this signer
+    /// signed `slot`, indexed by recipient participant index.
+    fn tag_row(&self, slot: &Self::Slot) -> Option<Vec<Self::MacTag>>;
+
+    /// Returns the single sliced MAC tag intended for `verifier` on `slot`.
+    fn tag_for(&self, slot: &Self::Slot, verifier: Participant) -> Option<Self::MacTag> {
+        let idx = usize::from(verifier);
+        self.tag_row(slot).and_then(|row| row.into_iter().nth(idx))
+    }
+
+    /// Installs the per-verifier MAC tag received from authenticated peer `signer` for
+    /// `slot`. Write-once: returns `false` if a tag for `(slot, signer)` is already
+    /// installed or if `slot` is below the pruned watermark.
+    fn install_mac_tag(&self, slot: Self::Slot, signer: Participant, tag: Self::MacTag) -> bool;
+
+    /// Returns the recorded write-once verification verdict for `(slot, signer)`, if any.
+    fn check_slot_status(&self, slot: &Self::Slot, signer: Participant) -> Option<bool>;
 }
 
 /// Verifies pending attestations before assembling them with verified attestations.
