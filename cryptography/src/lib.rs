@@ -45,6 +45,20 @@ pub mod certificate;
     commonware_stability_RESERVED
 )))] // BETA
 pub mod ed25519;
+#[cfg(all(
+    any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ),
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))] // ALPHA
+pub mod ml_dsa;
 #[cfg(not(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,
@@ -68,6 +82,9 @@ commonware_macros::stability_scope!(ALPHA {
 
     pub mod lthash;
     pub use crate::lthash::LtHash;
+
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mod aws_lc;
 
     pub mod sha512;
     pub use crate::sha512::{CoreSha512, Sha512};
@@ -898,6 +915,88 @@ mod tests {
     fn test_secp256r1_recoverable_len() {
         assert_eq!(secp256r1::recoverable::PublicKey::SIZE, 33);
         assert_eq!(secp256r1::recoverable::Signature::SIZE, 65);
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_validate() {
+        test_validate::<ml_dsa::PrivateKey<ml_dsa::MlDsa65>>();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_validate_invalid_public_key() {
+        test_validate_invalid_public_key::<ml_dsa::PrivateKey<ml_dsa::MlDsa65>>();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_sign_and_verify() {
+        test_sign_and_verify::<ml_dsa::PrivateKey<ml_dsa::MlDsa65>>();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_sign_and_verify_wrong_message() {
+        test_sign_and_verify_wrong_message::<ml_dsa::PrivateKey<ml_dsa::MlDsa65>>();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_sign_and_verify_wrong_namespace() {
+        test_sign_and_verify_wrong_namespace::<ml_dsa::PrivateKey<ml_dsa::MlDsa65>>();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_empty_namespace() {
+        test_empty_namespace::<ml_dsa::PrivateKey<ml_dsa::MlDsa65>>();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_signature_determinism() {
+        test_signature_determinism::<ml_dsa::PrivateKey<ml_dsa::MlDsa65>>();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_invalid_signature_publickey_pair() {
+        test_invalid_signature_publickey_pair::<ml_dsa::PrivateKey<ml_dsa::MlDsa65>>();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    fn test_ml_dsa_len() {
+        assert_eq!(ml_dsa::PublicKey::<ml_dsa::MlDsa65>::SIZE, 1952);
+        assert_eq!(ml_dsa::Signature::<ml_dsa::MlDsa65>::SIZE, 3309);
     }
 
     fn test_hasher_multiple_runs<H: Hasher>() {

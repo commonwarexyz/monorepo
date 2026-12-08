@@ -113,7 +113,8 @@ ahash = { version = "0.8.12", default-features = false }
 anyhow = { version = "1.0.103", default-features = false }
 arbitrary = "1.4.2"
 aws-config = "1.9.0"
-aws-lc-rs = "1.18.2"
+aws-lc-rs = "1.19.0" # Bump together with aws-lc-sys: this release requires aws-lc-sys 0.47.
+aws-lc-sys = { version = "=0.47.0", default-features = false } # Exact: commonware-cryptography links aws-lc symbols named after this version.
 aws-sdk-ec2 = { version = "1.240.0", default-features = false, features = [
 	"default-https-client",
 	"rt-tokio",
@@ -197,6 +198,7 @@ hyper-util = "0.1.20"
 libc = "0.2.186"
 libfuzzer-sys = "0.4.13"
 loom = "0.7.2"
+ml-dsa = { version = "0.1.2", default-features = false }
 num-bigint = { version = "0.4.8", default-features = false }
 num-integer = "0.1.46"
 num-rational = { version = "0.4.2", features = ["num-bigint"] }
@@ -335,6 +337,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.elliptic-curve]
+opt-level = 3
+
+[profile.test.package.ml-dsa]
+opt-level = 3
+
+[profile.test.package.module-lattice]
 opt-level = 3
 
 [profile.test.package.num-bigint]

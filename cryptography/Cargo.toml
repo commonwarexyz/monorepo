@@ -48,8 +48,11 @@ x25519-dalek = { workspace = true, features = ["static_secrets", "zeroize"] }
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-# aws-lc-rs provides optimized P-256 verification and ChaCha20-Poly1305 on x86_64 and aarch64.
+# aws-lc-rs provides optimized P-256 verification, ChaCha20-Poly1305, and ML-DSA on x86_64 and
+# aarch64. aws-lc-sys provides the ML-DSA signers and verifiers of the same library. Six of them are
+# declared by hand under names that embed the aws-lc-sys version, so the workspace pins it exactly.
 aws-lc-rs.workspace = true
+aws-lc-sys.workspace = true
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 cpufeatures.workspace = true
@@ -58,6 +61,13 @@ cpufeatures.workspace = true
 workspace = true
 default-features = false
 features = ["alloc"]
+
+[target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
+# ml-dsa provides ML-DSA on the targets where this crate does not use aws-lc. Its alloc feature
+# keeps its large values on the heap, which an unoptimized WebAssembly build needs to stay within
+# its stack.
+workspace = true
+features = ["alloc", "zeroize"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
 # Enable the JS backend for transitive dependencies that use getrandom on WASM.
@@ -82,6 +92,7 @@ commonware-parallel = { workspace = true, features = ["test-utils"] }
 crc.workspace = true
 criterion.workspace = true
 ecdsa = { workspace = true, features = ["alloc"] }
+ml-dsa = { workspace = true, features = ["alloc", "zeroize"] }
 rstest.workspace = true
 
 [lib]
