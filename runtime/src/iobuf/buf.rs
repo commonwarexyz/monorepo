@@ -882,8 +882,11 @@ impl IoBufMut {
 impl AsRef<[u8]> for IoBufMut {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: `len` may only grow over initialized bytes. Safe writes fill
-        // them first, and `set_len` and `advance_mut` require their callers to.
+        // SAFETY: every byte in `0..len` is initialized by the time this
+        // slice is formed. Safe writes fill bytes before growing `len`.
+        // `set_len` may grow `len` first, but its caller must write the
+        // bytes through a raw pointer before any slice over them is made, and
+        // `advance_mut` requires its caller to have written them.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -891,8 +894,10 @@ impl AsRef<[u8]> for IoBufMut {
 impl AsMut<[u8]> for IoBufMut {
     #[inline]
     fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `len` may only grow over initialized bytes. Safe writes fill
-        // them first, and `set_len` and `advance_mut` require their callers to.
+        // SAFETY: every byte in `0..len` is initialized by the time this
+        // slice is formed. `set_len` may grow `len` first, but its caller
+        // must write the bytes through a raw pointer before any slice over
+        // them is made. Other ways to grow `len` cover written bytes only.
         // `&mut self` proves unique access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }

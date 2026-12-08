@@ -1703,11 +1703,18 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// crash. Also tries to advance the recovery watermark to the previous proven durable
     /// size, bounding startup recovery. Only `sync()` guarantees a current watermark.
     ///
-    /// At most one data sync and one watermark sync are in flight at a time: this call waits for
-    /// the prior call's syncs before starting new ones. It does not wait for a pending rollover
-    /// fsync: the returned handle joins it, so an earlier call's handle may still be pending when
-    /// this call returns. Reads proceed while the returned handle is pending, and appends proceed
-    /// while they fit in the write buffer.
+    /// At most one data sync and one watermark sync are in flight at a time. This call waits for
+    /// the prior data sync before starting its own, and for the prior watermark sync only if it
+    /// starts a new one, so it can start and complete its data sync while an earlier call's
+    /// watermark sync is pending. It does not wait for a pending rollover fsync: the returned
+    /// handle joins it, so an earlier call's handle may still be pending when this call returns.
+    /// Reads proceed while the returned handle is pending, and appends proceed while they fit in
+    /// the write buffer.
+    ///
+    /// The handle covers this call's data sync and only a watermark sync this call starts. If an
+    /// earlier call already staged the watermark this call selects, this call starts no watermark
+    /// sync, and its handle can resolve before that watermark is durable. The data it covers is
+    /// still durable. Only the bound on startup recovery lags.
     ///
     /// Flush errors are returned directly. Dropping the handle does not cancel the sync or lose its
     /// failure: a later operation reports it, no later than the next [Self::sync].
