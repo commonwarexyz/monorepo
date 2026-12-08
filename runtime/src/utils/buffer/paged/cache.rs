@@ -645,7 +645,7 @@ struct Cache {
     retired: VecDeque<u64>,
 }
 
-/// Marks the end of a chain in a link's `prev` or `next`. Slot indices stay below it.
+/// Marks the end of a list in a link's `prev` or `next`. Slot indices stay below it.
 const NONE: u32 = u32::MAX;
 
 /// A cache slot's neighbors in its blob's doubly linked list. The slot's cache key names the blob.
@@ -682,8 +682,9 @@ const UNLINKED: Link = Link {
 ///
 /// Ordinary cache eviction can remove a slot from anywhere in a blob's list. Both links let
 /// [Self::unlink] repair its neighbors directly, without searching for the preceding slot.
-/// [Cache::reclaim] takes a blob from [Cache::retired] and removes its list head, so reclamation
-/// also avoids scanning the cache. The cache's existing policy still chooses ordinary evictions.
+/// [Cache::reclaim] removes the list head of the oldest blob in [Cache::retired], so
+/// reclamation also avoids scanning the cache. The cache's existing policy still chooses
+/// ordinary evictions.
 ///
 /// Every occupied slot belongs to exactly one blob's list, and every empty slot is unlinked.
 /// Filling a slot reports the key it held before, so a page that displaces another blob's page
@@ -706,8 +707,8 @@ impl Residency {
     }
 
     /// Record that `slot` holds a page of `blob_id`. `prior` is the blob whose page the slot held
-    /// before, if any. An empty slot joins the head of `blob_id`'s chain, and one that held another
-    /// blob's page moves there from that blob's chain. A slot that held a page of `blob_id` keeps
+    /// before, if any. An empty slot joins the head of `blob_id`'s list, and one that held another
+    /// blob's page moves there from that blob's list. A slot that held a page of `blob_id` keeps
     /// its place.
     fn link(&mut self, slot: usize, blob_id: u64, prior: Option<u64>) {
         match prior {
@@ -741,7 +742,7 @@ impl Residency {
         }
     }
 
-    /// The first slot of `blob_id`'s chain.
+    /// The first slot of `blob_id`'s list.
     fn head(&self, blob_id: u64) -> Option<usize> {
         self.heads.get(&blob_id).map(|&head| Widen::widen(head))
     }
@@ -1410,7 +1411,7 @@ impl Cache {
     pub fn new(page_size: NonZeroU16, capacity: NonZeroUsize) -> Self {
         assert!(
             capacity.get() <= Widen::widen(NONE),
-            "page cache capacity must keep slot indices below the chain marker"
+            "page cache capacity must keep slot indices below the end-of-list marker"
         );
         let slot_size: usize = page_size.widen();
         let mut cache = cache::Cache::new(capacity);
@@ -1462,8 +1463,8 @@ impl Cache {
         bytes_to_copy
     }
 
-    /// Put the given `page` into the page cache, record its slot hint, and chain its slot to the
-    /// blob's other pages. The insert first removes one page of a retired blob, if any remains.
+    /// Put the given `page` into the page cache, record its slot hint, and add its slot to the
+    /// blob's list. The insert first removes one page of a retired blob, if any remains.
     fn cache(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
         let page_size: usize = self.page_size.widen();
         assert_eq!(page.len(), page_size);
@@ -1497,7 +1498,7 @@ impl Cache {
             };
             assert!(
                 self.cache.remove_at(slot),
-                "a chained slot must hold a live page"
+                "a listed slot must hold a live page"
             );
             return;
         }
@@ -1505,7 +1506,7 @@ impl Cache {
 
     /// Like [Self::cache], for a page read ahead of its first request, which enters the cache as
     /// an expected entry (see [cache::Cache::get_or_insert_mut_expected_with_prior_key]). A page
-    /// evicted from another slot to make room leaves its blob's chain.
+    /// evicted from another slot to make room leaves its blob's list.
     fn cache_expected(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
         let page_size: usize = self.page_size.widen();
         assert_eq!(page.len(), page_size);
@@ -1527,7 +1528,7 @@ impl Cache {
 
     /// Mark the page expected if it is resident (see
     /// [cache::Cache::expect_returning_evicted]). A page evicted to make room leaves its blob's
-    /// chain. Returns whether the page is resident.
+    /// list. Returns whether the page is resident.
     fn expect(&mut self, blob_id: u64, page_num: u64) -> bool {
         let (resident, evicted) = self.cache.expect_returning_evicted(&(blob_id, page_num));
         if let Some((freed, (owner, _))) = evicted {
@@ -5205,18 +5206,18 @@ mod tests {
     }
 
     impl Cache {
-        /// Check that the residency chains mirror the cache. Each chain visits only live slots of
+        /// Check that the residency lists mirror the cache. Each list visits only live slots of
         /// its blob and links each slot back to its predecessor. Every live slot is in exactly one
-        /// chain, and every free slot is unlinked.
+        /// list, and every free slot is unlinked.
         fn check_residency(&self) {
             let links = &self.residency.links;
-            let mut chained = vec![false; links.len()];
+            let mut listed = vec![false; links.len()];
             for (&blob_id, &head) in &self.residency.heads {
                 let mut prev = NONE;
                 let mut cursor = Some(Widen::widen(head));
                 while let Some(slot) = cursor {
-                    assert!(!chained[slot], "slot {slot} must be chained once");
-                    chained[slot] = true;
+                    assert!(!listed[slot], "slot {slot} must be listed once");
+                    listed[slot] = true;
                     assert!(
                         matches!(self.cache.key_at(slot), Some(&(owner, _)) if owner == blob_id),
                         "slot {slot} must hold blob {blob_id}"
@@ -5228,7 +5229,7 @@ mod tests {
             }
             for (slot, &link) in links.iter().enumerate() {
                 if self.cache.key_at(slot).is_some() {
-                    assert!(chained[slot], "live slot {slot} must be in a chain");
+                    assert!(listed[slot], "live slot {slot} must be in a list");
                 } else {
                     assert_eq!(link, UNLINKED, "free slot {slot} must be unlinked");
                 }
@@ -5249,7 +5250,7 @@ mod tests {
         // Random fills, prefetch fills, expectations, hits, retirements, and clears drive Clock2Q+
         // through Ghost admission and eviction at several small capacities, so pages displace
         // each other within and across blobs. A retired blob is replaced by one with a fresh id,
-        // as a reopened blob is. The chains must mirror the cache after each operation, and a
+        // as a reopened blob is. The lists must mirror the cache after each operation, and a
         // retired blob's pages only leave.
         const BLOBS: usize = 3;
         const PAGES: u64 = 12;

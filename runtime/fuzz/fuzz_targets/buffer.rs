@@ -302,9 +302,9 @@ fn fuzz(input: FuzzInput) {
                 }
 
                 FuzzOperation::PageCache { data, offset } => {
-                    // Use a second blob to compete for space in the shared page cache.
-                    // Its pages can evict pages cached by the writer in `append_buffer`.
-                    // Dropping the second writer retires its pages for later reclamation.
+                    // Use a second blob to compete for space in the shared page cache. Its pages
+                    // can evict pages cached by the writer in `append_buffer`. Dropping the second
+                    // writer retires its pages for later reclamation.
                     if let Some(ref cache) = cache_ref {
                         let Ok((blob, size)) =
                             context.open("test_partition", b"page_cache_blob").await

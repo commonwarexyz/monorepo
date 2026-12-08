@@ -405,7 +405,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             Some(slot) => {
                 let evicted = self
                     .expect_resident(slot)
-                    .map(|slot| (slot, self.slots[slot].key.clone()));
+                    .map(|freed| (freed, self.slots[freed].key.clone()));
                 (slot, Some(key), evicted)
             }
             None => {
@@ -446,7 +446,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         };
         let evicted = self
             .expect_resident(slot)
-            .map(|slot| (slot, self.slots[slot].key.clone()));
+            .map(|freed| (freed, self.slots[freed].key.clone()));
         (true, evicted)
     }
 
@@ -766,7 +766,6 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             }
             Location::Free => unreachable!("resident slot cannot be free"),
         };
-        // Complete bookkeeping before callers can clone the evicted key.
         self.main.push(&mut self.topology, slot);
         victim
     }
