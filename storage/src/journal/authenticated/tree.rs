@@ -372,9 +372,15 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
 
         // The tree's peaks at the subtree's end that lie in it below `min_height`.
         let end = F::location_to_position(Location::new(self.chunk.end));
-        let low_peaks: Vec<_> = F::peaks(end)
-            .filter(|&(pos, h)| h < min_height && *F::leftmost_leaf(pos, h) >= start)
-            .collect();
+        let mut low_peaks = [(Position::<F>::default(), 0); merkle::MAX_PINNED_NODES];
+        let mut count = 0;
+        for peak in
+            F::peaks(end).filter(|&(pos, h)| h < min_height && *F::leftmost_leaf(pos, h) >= start)
+        {
+            low_peaks[count] = peak;
+            count += 1;
+        }
+        let low_peaks = &low_peaks[..count];
 
         // Hash each height in place from the one below, keeping the rows from `min_height` up and
         // the low peaks.
@@ -502,8 +508,8 @@ struct TaskJournal<C> {
 
 /// The Merkle digests of an authenticated journal. Only `mem` is shared with batches.
 ///
-/// A clone shares `mem` and the sealed resident segments, so it is cheap, and it is frozen: neither
-/// copy observes the other's later appends, flushes, or prunes.
+/// Cloning shares `mem` and the sealed resident segments. Mutating one copy does not affect the
+/// other.
 #[derive(Clone)]
 pub(crate) struct Tree<F: Family, D: Digest, S: Strategy> {
     /// Peaks of the current size and of earlier sizes until [Self::flush], plus the boundary pins.
@@ -846,15 +852,15 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
 
         // Move `mem` to the new end without its leaves. It needs only the peaks there, and those
         // born before `initial` are already in it.
-        let peaks = F::nodes_to_pin(leaves)
-            .filter(|&pos| pos >= initial)
-            .map(|pos| {
-                let h = F::pos_to_height(pos);
-                let leaf = *F::leftmost_leaf(pos, h);
-                Ok((pos, subtree.node(mem, hasher, &mut computed, leaf, h)?))
-            })
-            .collect::<Result<Vec<_>, merkle::Error<F>>>()?;
-        Arc::make_mut(mem).skip_to(leaves, peaks)?;
+        let mut peaks = [(Position::<F>::default(), D::EMPTY); merkle::MAX_PINNED_NODES];
+        let mut count = 0;
+        for pos in F::nodes_to_pin(leaves).filter(|&pos| pos >= initial) {
+            let h = F::pos_to_height(pos);
+            let leaf = *F::leftmost_leaf(pos, h);
+            peaks[count] = (pos, subtree.node(mem, hasher, &mut computed, leaf, h)?);
+            count += 1;
+        }
+        Arc::make_mut(mem).skip_to(leaves, peaks[..count].iter().copied())?;
 
         self.metrics.replayed_leaves.inc_by(width);
         self.flush();
@@ -920,9 +926,8 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
             self.resident.extend(end, node)?;
         }
 
-        // Pin the new tip's peaks alongside peaks from earlier published states. Batches retain
-        // the appended nodes needed to prove intermediate states. A tip has at most
-        // `MAX_PINNED_NODES` peaks.
+        // Pin the peaks at the new end alongside peaks from earlier published states. Batches
+        // retain the appended nodes needed to prove intermediate states.
         let leaves = Location::try_from(end)?;
         let mut peaks = [(Position::<F>::default(), D::EMPTY); merkle::MAX_PINNED_NODES];
         let mut count = 0;
@@ -938,25 +943,18 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
 
     /// Unpin peaks from sizes before the current one. Nothing is written.
     pub(crate) fn flush(&mut self) {
-        Arc::make_mut(&mut self.mem).compact(&self.pins);
+        self.mem = Arc::new(self.mem.compacted(&self.pins));
         self.update_metrics();
     }
 
-    /// A frozen copy of this tree for a snapshot.
+    /// Return a snapshot copy of this tree with a compacted `mem`.
     ///
-    /// The copy shares the sealed resident segments and owns its `mem`, pinned at the peaks of
-    /// the current size and the boundary pins alone. This tree keeps its other pins, peaks of
-    /// earlier sizes, for applied batches until the next [Self::flush].
+    /// The snapshot's `mem` keeps only the current peaks and boundary pins. `self` keeps earlier
+    /// peaks for applied batches until [Self::flush].
     #[commonware_macros::stability(ALPHA)]
     pub(crate) fn snapshot(&self) -> Self {
-        let mut pinned = self.mem.nodes_to_pin(self.leaves());
-        pinned.extend(&self.pins);
         Self {
-            mem: Arc::new(Mem::from_pruned_with_retained(
-                self.size(),
-                pinned,
-                Vec::new(),
-            )),
+            mem: Arc::new(self.mem.compacted(&self.pins)),
             ..self.clone()
         }
     }
@@ -1238,19 +1236,25 @@ mod tests {
             self.reads[(position - self.origin) as usize].fetch_add(1, Ordering::Relaxed);
             Ok(self.item(position))
         }
-        async fn read_many(&self, positions: &[u64]) -> Result<Vec<u64>, JournalError> {
+        async fn read_many(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<u64>, JournalError> {
             // Yield like real I/O, so concurrent requests overlap.
             reschedule().await;
             let mut result = Vec::new();
-            for &position in positions {
-                result.push(self.read(position).await?);
+            for position in positions {
+                result.push(self.read(*position.borrow()).await?);
             }
             Ok(result)
         }
         fn try_read_sync(&self, _: u64) -> Option<u64> {
             None
         }
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<u64>> {
+        fn try_read_many_sync(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Vec<Option<u64>> {
             vec![None; positions.len()]
         }
         async fn replay(

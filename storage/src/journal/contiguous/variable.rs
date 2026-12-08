@@ -39,6 +39,7 @@ use futures::{FutureExt as _, Stream, future::try_join};
 #[cfg(test)]
 use std::future::pending;
 use std::{
+    borrow::Borrow,
     collections::BTreeMap,
     iter::once,
     marker::PhantomData,
@@ -246,6 +247,10 @@ struct ReplayState<'a, B: RBlob, V: Codec> {
     pos: u64,
     /// Exclusive end position within this blob.
     end_pos: u64,
+    /// Items in the last batch this state yielded, used to size the next batch.
+    last_items: usize,
+    /// Encoded size in bytes of the last batch this state yielded, or zero before the first.
+    last_bytes: u64,
     /// Byte offset of the next frame in this blob.
     offset: u64,
     /// Codec configuration for decoded items.
@@ -265,7 +270,19 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
         }
 
         let start = self.pos;
-        let mut items = Vec::new();
+
+        // A blob's items are of similar sizes, so a batch starts with room for as many as the
+        // previous batch's items would number in a full budget, and a sixteenth more for batches
+        // that vary a little, rather than growing as it fills. The count rounds up because a
+        // batch ends with the frame that reaches the budget.
+        let left = usize::try_from(self.end_pos - self.pos).unwrap_or(usize::MAX);
+        let expected = if self.last_bytes == 0 {
+            0
+        } else {
+            let scaled = self.last_items as u128 * u128::from(self.budget);
+            usize::try_from(scaled.div_ceil(u128::from(self.last_bytes))).unwrap_or(usize::MAX)
+        };
+        let mut items = Vec::with_capacity(expected.saturating_add(expected / 16).min(left));
         let start_offset = self.offset;
         loop {
             if self.pos == self.end_pos {
@@ -372,6 +389,8 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
             }
         }
 
+        self.last_items = items.len();
+        self.last_bytes = self.offset - start_offset;
         Some((
             Decoded {
                 batch: Batch { start, items },
@@ -636,6 +655,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                     budget: buffer.get() as u64,
                     pos: first_pos,
                     end_pos,
+                    last_items: 0,
+                    last_bytes: 0,
                     offset,
                     codec_config: self.codec_config.clone(),
                     compressed: self.compressed,
@@ -649,16 +670,17 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
     /// Validate a batched-read request: non-empty `positions` must be strictly increasing and
     /// fall within `bounds`.
-    fn validate_read_many(&self, positions: &[u64]) -> Result<(), Error> {
-        if positions[0] < self.bounds.start {
-            return Err(Error::ItemPruned(positions[0]));
+    fn validate_read_many(&self, positions: &[impl Borrow<u64>]) -> Result<(), Error> {
+        let first_position = *positions[0].borrow();
+        if first_position < self.bounds.start {
+            return Err(Error::ItemPruned(first_position));
         }
-        let last_position = *positions.last().expect("positions is not empty");
+        let last_position = *positions.last().expect("positions is not empty").borrow();
         if last_position >= self.bounds.end {
             return Err(Error::ItemOutOfRange(last_position));
         }
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
         Ok(())
@@ -675,7 +697,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     /// Unknown ranges are skipped. Inconsistent ranges leave the batch for completion.
     fn cached_frame_extents(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64>],
         lookups: &[u64],
         offsets: &[Option<u64>],
     ) -> Vec<(usize, u64, usize)> {
@@ -685,7 +707,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         let mut blob = None;
         let items_per_blob = self.items_per_blob.get();
         let mut previous_end = 0;
-        for (idx, &position) in positions.iter().enumerate() {
+        for (idx, position) in positions.iter().enumerate() {
+            let position = *position.borrow();
             while lookups[lookup_idx] != position {
                 lookup_idx += 1;
             }
@@ -738,7 +761,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     /// by its same-blob successor if it has one.
     fn read_many_sync_pass(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64>],
         out: &mut [Option<V>],
     ) -> (Vec<u64>, Vec<Option<u64>>) {
         if positions.is_empty() {
@@ -751,7 +774,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // looks up every offset these extents need.
         let items_per_blob = self.items_per_blob.get();
         let mut lookups: Vec<u64> = Vec::with_capacity(positions.len() * 2);
-        for &position in positions {
+        for position in positions {
+            let position = *position.borrow();
             if lookups.last() != Some(&position) {
                 lookups.push(position);
             }
@@ -767,10 +791,12 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // Serve the resolved extents with one batched cache read per data blob.
         let mut group_start = 0;
         while group_start < extents.len() {
-            let blob_num = position_to_blob(positions[extents[group_start].0], items_per_blob);
+            let blob_num =
+                position_to_blob(*positions[extents[group_start].0].borrow(), items_per_blob);
             let mut group_end = group_start + 1;
             while group_end < extents.len()
-                && position_to_blob(positions[extents[group_end].0], items_per_blob) == blob_num
+                && position_to_blob(*positions[extents[group_end].0].borrow(), items_per_blob)
+                    == blob_num
             {
                 group_end += 1;
             }
@@ -819,7 +845,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
     /// Run the sync pass over strictly increasing `positions`, returning one item slot per
     /// position and the misses.
-    fn probe_parts(&self, positions: &[u64]) -> (Vec<Option<V>>, Vec<Miss>) {
+    fn probe_parts(&self, positions: &[impl Borrow<u64>]) -> (Vec<Option<V>>, Vec<Miss>) {
         let mut items: Vec<Option<V>> = (0..positions.len()).map(|_| None).collect();
         let (lookups, offsets) = self.read_many_sync_pass(positions, &mut items);
 
@@ -827,7 +853,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // only looks up the rest.
         let mut lookup_idx = 0;
         let mut misses = Vec::new();
-        for (idx, &position) in positions.iter().enumerate() {
+        for (idx, position) in positions.iter().enumerate() {
+            let position = *position.borrow();
             if items[idx].is_some() {
                 continue;
             }
@@ -1068,7 +1095,7 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         Ok(item)
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<V>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -1088,9 +1115,9 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         Some(item)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<V>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<V>> {
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
         let mut items: Vec<Option<V>> = (0..positions.len()).map(|_| None).collect();
@@ -2579,7 +2606,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         self.0.reader().read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<V>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
         self.0.reader().read_many(positions).await
     }
 
@@ -2587,7 +2614,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         self.0.reader().try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<V>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<V>> {
         self.0.reader().try_read_many_sync(positions)
     }
 
@@ -6500,6 +6527,8 @@ mod tests {
                         budget: 1024,
                         pos: blob * 10,
                         end_pos: (blob + 1) * 10,
+                        last_items: 0,
+                        last_bytes: 0,
                         offset: 0,
                         codec_config: (),
                         compressed: false,
@@ -6528,6 +6557,91 @@ mod tests {
                     Err(Error::Corruption(_))
                 ));
                 assert!(stream.next().await.is_none());
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_replay_batches_start_sized() {
+        // Every frame is a one-byte length and an eight-byte item. A batch ends with the frame
+        // that reaches the budget, so a budget of 33 frames yields batches of 33 and a budget of
+        // 80 bytes yields batches of 9. The first batch of a blob grows as it fills. Each later
+        // batch starts with room for a full batch and a sixteenth more, capped at the items the
+        // blob has left.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "replay-batches-start-sized".into(),
+                items_per_section: NZU64!(100),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(LARGE_PAGE_SIZE, NZUsize!(10)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(4096),
+            };
+            let mut journal = Journal::<_, u64>::init(context.child("journal"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..250u64 {
+                (journal, _) = journal.append(&i).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+            drop(journal);
+
+            let cache = CacheRef::new(LARGE_PAGE_SIZE, NZUsize!(10));
+            let mut writers = Vec::new();
+            for blob_index in 0..3u64 {
+                let (blob, size) = context
+                    .open(&cfg.data_partition(), &blob_index.to_be_bytes())
+                    .await
+                    .unwrap();
+                writers.push(
+                    Writer::new(blob, size, cfg.write_buffer.get(), cache.clone())
+                        .await
+                        .unwrap(),
+                );
+            }
+            for (budget, full) in [(33 * 9, 33usize), (80, 9)] {
+                let mut states = Vec::new();
+                for (blob_index, writer) in writers.iter().enumerate() {
+                    let blob = blob_index as u64;
+                    states.push(ReplayState::<_, u64> {
+                        blob,
+                        replay: Blob::Writer(writer)
+                            .replay_range(0..u64::MAX, NZUsize!(4096), ReadOptions::default())
+                            .unwrap(),
+                        budget,
+                        pos: blob * 100,
+                        end_pos: ((blob + 1) * 100).min(250),
+                        last_items: 0,
+                        last_bytes: 0,
+                        offset: 0,
+                        codec_config: (),
+                        compressed: false,
+                        _marker: PhantomData,
+                    });
+                }
+
+                let stream = crate::journal::contiguous::replay_stream_from_states(states);
+                futures::pin_mut!(stream);
+                let mut next = 0u64;
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.unwrap();
+                    assert_eq!(batch.start, next);
+                    let left = (((batch.start / 100 + 1) * 100).min(250) - batch.start) as usize;
+                    let (len, capacity) = (batch.items.len(), batch.items.capacity());
+                    assert_eq!(len, full.min(left));
+                    if batch.start % 100 == 0 {
+                        assert!(capacity > len);
+                    } else {
+                        assert_eq!(capacity, (full + full / 16).min(left));
+                    }
+                    for (position, item) in batch {
+                        assert_eq!(item, position);
+                        next = position + 1;
+                    }
+                }
+                assert_eq!(next, 250);
             }
         });
     }

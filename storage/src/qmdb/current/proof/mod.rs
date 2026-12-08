@@ -51,7 +51,6 @@ use crate::{
         },
     },
 };
-use ahash::AHashMap;
 use bytes::BufMut;
 use commonware_codec::{Buf, Encode, EncodeSize, Read, ReadExt as _, Write, varint::UInt};
 use commonware_cryptography::{Digest, Hasher};
@@ -273,11 +272,15 @@ impl<F: Graftable, D: Digest> RangeProof<F, D> {
         let plan = merkle::RangePlan::new(ops_leaves, range)?;
         let positions = plan.positions();
         let digests = storage.get_nodes(&positions).await?;
-        let fetched: AHashMap<_, _> = positions.into_iter().zip(digests).collect();
+
+        // `positions` ascends strictly, and slot `i` of `digests` holds the node at `positions[i]`.
         Self::build::<H, N>(
             status,
             plan,
-            |pos| fetched.get(&pos).copied(),
+            |pos| {
+                let index = positions.binary_search(&pos).ok()?;
+                digests.get(index).copied()
+            },
             inactivity_floor,
             ops_root,
         )

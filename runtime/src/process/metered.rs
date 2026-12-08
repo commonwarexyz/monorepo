@@ -29,7 +29,21 @@ pub struct Metrics {
             commonware_stability_RESERVED
         ))
     ))]
-    allocator: Option<super::allocator::mimalloc::Metrics>,
+    mimalloc: Option<super::allocator::mimalloc::Metrics>,
+    /// Allocator statistics, present when bcmalloc is the global allocator.
+    #[cfg(all(
+        feature = "bcmalloc",
+        commonware_stability_WIP,
+        not(any(
+            commonware_stability_ALPHA,
+            commonware_stability_BETA,
+            commonware_stability_GAMMA,
+            commonware_stability_DELTA,
+            commonware_stability_EPSILON,
+            commonware_stability_RESERVED
+        ))
+    ))]
+    bcmalloc: Option<super::allocator::bcmalloc::Metrics>,
 }
 
 impl Metrics {
@@ -59,7 +73,20 @@ impl Metrics {
                     commonware_stability_RESERVED
                 ))
             ))]
-            allocator: super::allocator::mimalloc::Metrics::init(registry),
+            mimalloc: super::allocator::mimalloc::Metrics::init(registry),
+            #[cfg(all(
+                feature = "bcmalloc",
+                commonware_stability_WIP,
+                not(any(
+                    commonware_stability_ALPHA,
+                    commonware_stability_BETA,
+                    commonware_stability_GAMMA,
+                    commonware_stability_DELTA,
+                    commonware_stability_EPSILON,
+                    commonware_stability_RESERVED
+                ))
+            ))]
+            bcmalloc: super::allocator::bcmalloc::Metrics::init(registry),
         }
     }
 
@@ -87,8 +114,23 @@ impl Metrics {
                 commonware_stability_RESERVED
             ))
         ))]
-        if let Some(allocator) = &mut self.allocator {
-            allocator.update();
+        if let Some(mimalloc) = &mut self.mimalloc {
+            mimalloc.update();
+        }
+        #[cfg(all(
+            feature = "bcmalloc",
+            commonware_stability_WIP,
+            not(any(
+                commonware_stability_ALPHA,
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            ))
+        ))]
+        if let Some(bcmalloc) = &mut self.bcmalloc {
+            bcmalloc.update();
         }
     }
 
@@ -157,7 +199,31 @@ mod tests {
     fn test_allocator_metrics_skipped_without_mimalloc() {
         let mut registry = crate::telemetry::metrics::Registry::default();
         let mut metrics = Metrics::init(&mut registry);
-        assert!(metrics.allocator.is_none());
+        assert!(metrics.mimalloc.is_none());
+        metrics.update();
+        assert!(!registry.encode().contains("allocator_committed_bytes"));
+    }
+
+    /// The crate's test binary does not install bcmalloc, so the allocator
+    /// family must not be registered. The `bcmalloc_metrics` integration test
+    /// covers the registered case.
+    #[cfg(all(
+        feature = "bcmalloc",
+        commonware_stability_WIP,
+        not(any(
+            commonware_stability_ALPHA,
+            commonware_stability_BETA,
+            commonware_stability_GAMMA,
+            commonware_stability_DELTA,
+            commonware_stability_EPSILON,
+            commonware_stability_RESERVED
+        ))
+    ))]
+    #[test]
+    fn test_allocator_metrics_skipped_without_bcmalloc() {
+        let mut registry = crate::telemetry::metrics::Registry::default();
+        let mut metrics = Metrics::init(&mut registry);
+        assert!(metrics.bcmalloc.is_none());
         metrics.update();
         assert!(!registry.encode().contains("allocator_committed_bytes"));
     }

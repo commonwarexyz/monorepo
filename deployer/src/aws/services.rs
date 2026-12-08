@@ -2,7 +2,9 @@
 
 use crate::aws::{
     Architecture,
-    s3::{DEPLOYMENTS_PREFIX, TOOLS_BINARIES_PREFIX, TOOLS_CONFIGS_PREFIX, WGET},
+    s3::{
+        Access, DEPLOYMENTS_PREFIX, TOOLS_BINARIES_PREFIX, TOOLS_CONFIGS_PREFIX, WAIT_FOR_DOWNLOADS,
+    },
 };
 
 // Binary artifacts and user SSH state live under this directory. NVMe-backed instances mount
@@ -631,25 +633,28 @@ pub struct MonitoringUrls {
 }
 
 /// Builds the concurrent download + verify block for the per-architecture image tarballs.
-fn image_download_block(images: &[(&'static str, String)]) -> String {
+///
+/// `download` is the [Access::download_command] of the enclosing script.
+fn image_download_block(images: &[(&'static str, String)], download: &str) -> String {
     if images.is_empty() {
         return String::new();
     }
     let mut cmd = String::from(
-        "\n# Download container image tarballs from S3 concurrently via pre-signed URLs\nmkdir -p /home/ubuntu/images\nrm -f /home/ubuntu/images/*.tar.gz\n",
+        "\n# Download container image tarballs from S3 concurrently\nmkdir -p /home/ubuntu/images\nrm -f /home/ubuntu/images/*.tar.gz\npids=\n",
     );
     let mut files = Vec::new();
     for (image, url) in images {
         let file = image_file_name(image);
-        cmd.push_str(WGET);
-        cmd.push_str(" -O /home/ubuntu/images/");
+        cmd.push_str(download);
+        cmd.push_str(" /home/ubuntu/images/");
         cmd.push_str(&file);
         cmd.push_str(" '");
         cmd.push_str(url);
-        cmd.push_str("' &\n");
+        cmd.push_str("' & pids=\"$pids $!\"\n");
         files.push(file);
     }
-    cmd.push_str("wait\n");
+    cmd.push_str(WAIT_FOR_DOWNLOADS);
+    cmd.push('\n');
     cmd.push_str("for f in");
     for file in &files {
         cmd.push(' ');
@@ -692,9 +697,11 @@ done
 }
 
 /// Phase 1: Download files from S3 on monitoring instance
-pub(crate) fn install_monitoring_download_cmd(urls: &MonitoringUrls) -> String {
+pub(crate) fn install_monitoring_download_cmd(urls: &MonitoringUrls, access: &Access) -> String {
+    let setup = access.download_setup();
+    let download = access.download_command();
     let mut cmd = format!(
-        r#"
+        r#"{setup}
 # Clean up any previous download artifacts (allows retries to re-download fresh copies)
 rm -f /home/ubuntu/prometheus.yml /home/ubuntu/datasources.yml /home/ubuntu/all.yml \
       /home/ubuntu/dashboard.json /home/ubuntu/node-exporter-full.json /home/ubuntu/loki.yml \
@@ -703,17 +710,18 @@ rm -f /home/ubuntu/prometheus.yml /home/ubuntu/datasources.yml /home/ubuntu/all.
 # Unmask services in case previous attempt left them masked
 sudo systemctl unmask docker prometheus loki pyroscope tempo node_exporter grafana tracer 2>/dev/null || true
 
-# Download all files from S3 concurrently via pre-signed URLs
-{WGET} -O /home/ubuntu/docker.tgz '{}' &
-{WGET} -O /home/ubuntu/prometheus.yml '{}' &
-{WGET} -O /home/ubuntu/datasources.yml '{}' &
-{WGET} -O /home/ubuntu/all.yml '{}' &
-{WGET} -O /home/ubuntu/dashboard.json '{}' &
-{WGET} -O /home/ubuntu/node-exporter-full.json '{}' &
-{WGET} -O /home/ubuntu/loki.yml '{}' &
-{WGET} -O /home/ubuntu/pyroscope.yml '{}' &
-{WGET} -O /home/ubuntu/tempo.yml '{}' &
-wait
+# Download all files from S3 concurrently
+pids=
+{download} /home/ubuntu/docker.tgz '{}' & pids="$pids $!"
+{download} /home/ubuntu/prometheus.yml '{}' & pids="$pids $!"
+{download} /home/ubuntu/datasources.yml '{}' & pids="$pids $!"
+{download} /home/ubuntu/all.yml '{}' & pids="$pids $!"
+{download} /home/ubuntu/dashboard.json '{}' & pids="$pids $!"
+{download} /home/ubuntu/node-exporter-full.json '{}' & pids="$pids $!"
+{download} /home/ubuntu/loki.yml '{}' & pids="$pids $!"
+{download} /home/ubuntu/pyroscope.yml '{}' & pids="$pids $!"
+{download} /home/ubuntu/tempo.yml '{}' & pids="$pids $!"
+{WAIT_FOR_DOWNLOADS}
 
 # Verify all downloads succeeded
 for f in prometheus.yml datasources.yml all.yml dashboard.json node-exporter-full.json \
@@ -734,7 +742,7 @@ done
         urls.pyroscope_yml,
         urls.tempo_yml,
     );
-    cmd.push_str(&image_download_block(&urls.images));
+    cmd.push_str(&image_download_block(&urls.images, &download));
     cmd
 }
 
@@ -913,9 +921,11 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {}
 }
 
 /// Phase 2: Download files from S3 on binary instances
-pub(crate) fn install_binary_download_cmd(urls: &InstanceUrls) -> String {
+pub(crate) fn install_binary_download_cmd(urls: &InstanceUrls, access: &Access) -> String {
+    let setup = access.download_setup();
+    let download = access.download_command();
     let mut cmd = format!(
-        r#"
+        r#"{setup}
 # Clean up any previous download artifacts (allows retries to re-download fresh copies)
 rm -f /home/ubuntu/binary /home/ubuntu/config.conf /home/ubuntu/hosts.yaml \
       /home/ubuntu/promtail.yml /home/ubuntu/binary.service \
@@ -926,18 +936,19 @@ rm -f /home/ubuntu/binary /home/ubuntu/config.conf /home/ubuntu/hosts.yaml \
 # Unmask services in case previous attempt left them masked
 sudo systemctl unmask docker promtail node_exporter binary 2>/dev/null || true
 
-# Download all files from S3 concurrently via pre-signed URLs
-{WGET} -O /home/ubuntu/binary '{}' &
-{WGET} -O /home/ubuntu/config.conf '{}' &
-{WGET} -O /home/ubuntu/hosts.yaml '{}' &
-{WGET} -O /home/ubuntu/promtail.yml '{}' &
-{WGET} -O /home/ubuntu/binary.service '{}' &
-{WGET} -O /home/ubuntu/pyroscope-agent.sh '{}' &
-{WGET} -O /home/ubuntu/pyroscope-agent.service '{}' &
-{WGET} -O /home/ubuntu/pyroscope-agent.timer '{}' &
-{WGET} -O /home/ubuntu/docker.tgz '{}' &
-{WGET} -O /home/ubuntu/logrotate.deb '{}' &
-wait
+# Download all files from S3 concurrently
+pids=
+{download} /home/ubuntu/binary '{}' & pids="$pids $!"
+{download} /home/ubuntu/config.conf '{}' & pids="$pids $!"
+{download} /home/ubuntu/hosts.yaml '{}' & pids="$pids $!"
+{download} /home/ubuntu/promtail.yml '{}' & pids="$pids $!"
+{download} /home/ubuntu/binary.service '{}' & pids="$pids $!"
+{download} /home/ubuntu/pyroscope-agent.sh '{}' & pids="$pids $!"
+{download} /home/ubuntu/pyroscope-agent.service '{}' & pids="$pids $!"
+{download} /home/ubuntu/pyroscope-agent.timer '{}' & pids="$pids $!"
+{download} /home/ubuntu/docker.tgz '{}' & pids="$pids $!"
+{download} /home/ubuntu/logrotate.deb '{}' & pids="$pids $!"
+{WAIT_FOR_DOWNLOADS}
 
 # Verify all downloads succeeded
 for f in binary config.conf hosts.yaml promtail.yml binary.service \
@@ -960,7 +971,7 @@ done
         urls.docker_tgz,
         urls.logrotate_deb,
     );
-    cmd.push_str(&image_download_block(&urls.images));
+    cmd.push_str(&image_download_block(&urls.images, &download));
     cmd
 }
 
@@ -1337,6 +1348,7 @@ WantedBy=timers.target
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aws::s3::{WGET, fake_downloads};
 
     fn monitoring_urls() -> MonitoringUrls {
         MonitoringUrls {
@@ -1511,7 +1523,7 @@ mod tests {
     #[test]
     fn test_monitoring_installs_node_exporter_dashboard() {
         let urls = monitoring_urls();
-        let download = install_monitoring_download_cmd(&urls);
+        let download = install_monitoring_download_cmd(&urls, &Access::Presigned);
         assert!(download.contains("-O /home/ubuntu/docker.tgz"));
         assert!(download.contains("-O /home/ubuntu/node-exporter-full.json"));
         assert!(download.contains("node-exporter-dashboard"));
@@ -1527,7 +1539,7 @@ mod tests {
     #[test]
     fn test_monitoring_installs_image_services() {
         let urls = monitoring_urls();
-        let download = install_monitoring_download_cmd(&urls);
+        let download = install_monitoring_download_cmd(&urls, &Access::Presigned);
         assert!(!download.contains("tracer.service"));
         assert!(!download.contains("prometheus.tar.gz"));
         assert!(!download.contains("grafana.deb"));
@@ -1615,7 +1627,7 @@ mod tests {
     #[test]
     fn test_binary_installs_image_helpers() {
         let urls = instance_urls();
-        let download = install_binary_download_cmd(&urls);
+        let download = install_binary_download_cmd(&urls, &Access::Presigned);
         assert!(download.contains("-O /home/ubuntu/promtail.yml"));
         assert!(download.contains("-O /home/ubuntu/docker.tgz"));
         assert!(download.contains("-O /home/ubuntu/logrotate.deb"));
@@ -1680,6 +1692,126 @@ mod tests {
 
         let promtail = promtail_config("10.0.0.1", "worker", "10.0.1.2", "us-east-1", "arm64");
         assert!(promtail.contains("filename: /var/lib/promtail/positions.yaml"));
+    }
+
+    fn instance_profile() -> Access {
+        Access::InstanceProfile("instance-profile".to_string())
+    }
+
+    /// Returns the download scripts for both instance kinds.
+    fn download_cmds(access: &Access) -> [String; 2] {
+        [
+            install_monitoring_download_cmd(&monitoring_urls(), access),
+            install_binary_download_cmd(&instance_urls(), access),
+        ]
+    }
+
+    /// Returns the lines of a script that download a file in the background.
+    fn download_lines(script: &str) -> Vec<&str> {
+        script
+            .lines()
+            .filter(|line| line.ends_with("' & pids=\"$pids $!\""))
+            .collect()
+    }
+
+    #[test]
+    fn test_presigned_downloads_use_wget() {
+        for script in download_cmds(&Access::Presigned) {
+            let lines = download_lines(&script);
+            assert!(!lines.is_empty());
+            for line in lines {
+                assert!(
+                    line.starts_with(&format!("{WGET} -O /home/ubuntu/")),
+                    "{line}"
+                );
+            }
+            assert!(!script.contains("s3_download"));
+        }
+        let script = install_binary_download_cmd(&instance_urls(), &Access::Presigned);
+        assert!(script.contains(&format!(
+            "{WGET} -O /home/ubuntu/binary 'binary' & pids=\"$pids $!\"\n"
+        )));
+    }
+
+    #[test]
+    fn test_instance_profile_downloads_use_role_credentials() {
+        for script in download_cmds(&instance_profile()) {
+            // The helper is defined once, before the first download.
+            assert_eq!(script.matches("s3_download() {").count(), 1);
+            let definition = script.find("s3_download() {").unwrap();
+            let lines = download_lines(&script);
+            assert!(!lines.is_empty());
+            for line in lines {
+                assert!(line.starts_with("s3_download /home/ubuntu/"), "{line}");
+                assert!(script.find(line).unwrap() > definition);
+            }
+            assert!(!script.contains("wget"));
+        }
+        let [monitoring, binary] = download_cmds(&instance_profile());
+        assert!(binary.contains("s3_download /home/ubuntu/binary 'binary' & pids=\"$pids $!\"\n"));
+        assert!(binary.contains(&format!(
+            "s3_download /home/ubuntu/images/{} 'image-url-{PROMTAIL_IMAGE}' & pids=\"$pids $!\"\n",
+            image_file_name(PROMTAIL_IMAGE)
+        )));
+        assert!(monitoring.contains(&format!(
+            "s3_download /home/ubuntu/images/{} 'image-url-{TRACER_IMAGE}' & pids=\"$pids $!\"\n",
+            image_file_name(TRACER_IMAGE)
+        )));
+    }
+
+    #[test]
+    fn test_download_scripts_fail_when_a_download_fails() {
+        for access in &[Access::Presigned, instance_profile()] {
+            let run = fake_downloads::run(
+                "install-ok",
+                &install_binary_download_cmd(&instance_urls(), access),
+            );
+            assert!(run.success, "{access:?}: {}", run.stderr);
+
+            // A file download and an image download, each leaving a file behind.
+            let mut urls = instance_urls();
+            urls.config = "fail-empty".to_string();
+            let run = fake_downloads::run(
+                "install-config",
+                &install_binary_download_cmd(&urls, access),
+            );
+            assert!(!run.success, "{access:?}");
+            assert!(
+                run.stderr
+                    .contains("ERROR: Failed to download files from S3")
+            );
+
+            let mut urls = instance_urls();
+            urls.images[0].1 = "fail-partial".to_string();
+            let run =
+                fake_downloads::run("install-image", &install_binary_download_cmd(&urls, access));
+            assert!(!run.success, "{access:?}");
+            assert!(
+                run.stderr
+                    .contains("ERROR: Failed to download files from S3")
+            );
+
+            let mut urls = monitoring_urls();
+            urls.images[0].1 = "fail-partial".to_string();
+            let run = fake_downloads::run(
+                "install-monitoring-image",
+                &install_monitoring_download_cmd(&urls, access),
+            );
+            assert!(!run.success, "{access:?}");
+        }
+    }
+
+    #[test]
+    fn test_download_scripts_are_valid_bash() {
+        for access in &[Access::Presigned, instance_profile()] {
+            for script in download_cmds(access) {
+                let status = std::process::Command::new("bash")
+                    .args(["-n", "-c", &script])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{script}");
+            }
+        }
     }
 
     #[test]
