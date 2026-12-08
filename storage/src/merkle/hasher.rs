@@ -1,9 +1,28 @@
 //! Shared hasher trait and standard implementation for Merkle-family data structures.
 
 use crate::merkle::{Bagging, Error, Family, Location, Position};
-use commonware_cryptography::{Digest, Hasher as CHasher};
+use commonware_cryptography::{Digest, Hasher as CHasher, StridedLayout};
 use commonware_parallel::Sequential;
 use core::marker::PhantomData;
+
+/// The width of the big-endian position that leaf and node messages start with. Each slot of
+/// [`Hasher::leaf_digests`] leaves this much room ahead of its element.
+pub(crate) const POSITION_LEN: usize = size_of::<u64>();
+
+/// Panic unless `count` slots of `stride` bytes, each holding a `len`-byte element at
+/// [POSITION_LEN], exactly fill a buffer of `buffer_len` bytes.
+fn check_leaf_slots(buffer_len: usize, stride: usize, len: usize, count: usize) {
+    assert!(
+        POSITION_LEN
+            .checked_add(len)
+            .is_some_and(|slot| slot <= stride),
+        "element length {len} does not fit a slot of {stride} bytes"
+    );
+    assert!(
+        count.checked_mul(stride) == Some(buffer_len),
+        "buffer of {buffer_len} bytes does not hold {count} slots of {stride} bytes"
+    );
+}
 
 /// A trait for computing the various digests of a Merkle-family structure.
 ///
@@ -44,6 +63,51 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
     /// Computes the digest for a leaf given its position and the element it represents.
     fn leaf_digest(&self, pos: Position<F>, element: &[u8]) -> Self::Digest {
         self.hash(&[&(*pos).to_be_bytes(), element])
+    }
+
+    /// How [`Self::leaf_digests`] hashes leaves with `len`-byte elements together, or `None` when
+    /// it hashes them one at a time with [`Self::leaf_digest`].
+    ///
+    /// The layout's stride is the smallest slot that takes the batch path, counting the 8 bytes
+    /// ahead of the element. It is at least `8 + len`, and `width * stride` is at most
+    /// `isize::MAX`.
+    fn leaf_layout(&self, _len: usize) -> Option<StridedLayout> {
+        None
+    }
+
+    /// Computes the digests of leaves whose `len`-byte elements the caller wrote in place, one per
+    /// slot of `buffer`.
+    ///
+    /// ```text
+    ///   slot i
+    ///  +---------+-----------+---------+
+    ///  | scratch | element i | scratch |
+    ///  +---------+-----------+---------+
+    ///  |<-- 8 -->|<-- len -->|
+    ///  |<----------- stride ---------->|
+    /// ```
+    ///
+    /// `buffer` holds `out.len()` slots of `stride` bytes, and `out[i]` is set to the
+    /// [`Self::leaf_digest`] of element `i` at `position(i)`. Elements are left unchanged.
+    /// The hasher may overwrite the scratch bytes, and their contents afterwards are unspecified.
+    /// The default implementation calls [`Self::leaf_digest`] once per leaf.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `stride < 8 + len` or `buffer.len() != out.len() * stride`.
+    fn leaf_digests(
+        &self,
+        buffer: &mut [u8],
+        stride: usize,
+        len: usize,
+        out: &mut [Self::Digest],
+        position: impl Fn(usize) -> Position<F>,
+    ) {
+        check_leaf_slots(buffer.len(), stride, len, out.len());
+        for (i, digest) in out.iter_mut().enumerate() {
+            let element = i * stride + POSITION_LEN;
+            *digest = self.leaf_digest(position(i), &buffer[element..element + len]);
+        }
     }
 
     /// Compute the digest of a byte slice.
@@ -225,6 +289,43 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             &Sequential,
         )
     }
+
+    fn leaf_layout(&self, len: usize) -> Option<StridedLayout> {
+        H::strided_layout(POSITION_LEN.checked_add(len)?)
+    }
+
+    /// The leaves hash together through [`CHasher::hash_strided`] when `H` has a layout for them
+    /// and the slots fit it. The position goes in the 8 bytes ahead of each element, so each slot
+    /// starts with the message [`Hasher::leaf_digest`] hashes. Otherwise each leaf takes
+    /// [`Hasher::leaf_digest`].
+    fn leaf_digests(
+        &self,
+        buffer: &mut [u8],
+        stride: usize,
+        len: usize,
+        out: &mut [Self::Digest],
+        position: impl Fn(usize) -> Position<F>,
+    ) {
+        check_leaf_slots(buffer.len(), stride, len, out.len());
+        let message = POSITION_LEN + len;
+        if let Some(layout) = H::strided_layout(message)
+            && stride >= layout.stride
+        {
+            for (i, slot) in buffer.chunks_exact_mut(stride).enumerate() {
+                slot[..POSITION_LEN].copy_from_slice(&(*position(i)).to_be_bytes());
+            }
+            H::hash_strided(buffer, stride, message, out);
+            return;
+        }
+        for (i, digest) in out.iter_mut().enumerate() {
+            let element = i * stride + POSITION_LEN;
+            *digest = <Self as Hasher<F>>::leaf_digest(
+                self,
+                position(i),
+                &buffer[element..element + len],
+            );
+        }
+    }
 }
 
 impl<F: Family, T: Hasher<F>> Hasher<F> for &T {
@@ -249,6 +350,21 @@ impl<F: Family, T: Hasher<F>> Hasher<F> for &T {
 
     fn leaf_digest(&self, pos: Position<F>, element: &[u8]) -> Self::Digest {
         (**self).leaf_digest(pos, element)
+    }
+
+    fn leaf_layout(&self, len: usize) -> Option<StridedLayout> {
+        (**self).leaf_layout(len)
+    }
+
+    fn leaf_digests(
+        &self,
+        buffer: &mut [u8],
+        stride: usize,
+        len: usize,
+        out: &mut [Self::Digest],
+        position: impl Fn(usize) -> Position<F>,
+    ) {
+        (**self).leaf_digests(buffer, stride, len, out, position)
     }
 
     fn digest(&self, data: &[u8]) -> Self::Digest {
@@ -299,15 +415,237 @@ impl<F: Family, T: Hasher<F>> Hasher<F> for &T {
     }
 }
 
+/// A hasher that forwards the required and single-digest methods to `H` and keeps every batch
+/// default, so it hashes leaves one at a time and nodes in pairs.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Unbatched<H>(pub(crate) H);
+
+#[cfg(test)]
+impl<F: Family, H: Hasher<F>> Hasher<F> for Unbatched<H> {
+    type Digest = H::Digest;
+
+    fn hash(&self, parts: &[&[u8]]) -> Self::Digest {
+        self.0.hash(parts)
+    }
+
+    fn root_bagging(&self) -> Bagging {
+        self.0.root_bagging()
+    }
+
+    fn node_digest(
+        &self,
+        pos: Position<F>,
+        left: &Self::Digest,
+        right: &Self::Digest,
+    ) -> Self::Digest {
+        self.0.node_digest(pos, left, right)
+    }
+
+    fn node_digest_pair(
+        &self,
+        nodes: [(Position<F>, &Self::Digest, &Self::Digest); 2],
+    ) -> (Self::Digest, Self::Digest) {
+        self.0.node_digest_pair(nodes)
+    }
+
+    fn leaf_digest(&self, pos: Position<F>, element: &[u8]) -> Self::Digest {
+        self.0.leaf_digest(pos, element)
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The slots this thread has passed to [`CHasher::hash_strided`] of a [Hinted] hasher.
+    pub(crate) static HINTED_SLOTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// A SHA-256 hasher that reports a layout of `WIDTH` slots of `STRIDE` bytes for every message
+/// of at most `LIMIT` bytes, and counts the slots passed to its [`CHasher::hash_strided`] in
+/// [HINTED_SLOTS]. `STRIDE` must be at least `LIMIT`.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Hinted<const WIDTH: usize, const STRIDE: usize, const LIMIT: usize>(
+    commonware_cryptography::Sha256,
+);
+
+#[cfg(test)]
+impl<const WIDTH: usize, const STRIDE: usize, const LIMIT: usize> CHasher
+    for Hinted<WIDTH, STRIDE, LIMIT>
+{
+    type Digest = commonware_cryptography::sha256::Digest;
+
+    fn hash(parts: &[&[u8]]) -> Self::Digest {
+        commonware_cryptography::Sha256::hash(parts)
+    }
+
+    fn hash_pair(
+        left: &[&[u8]],
+        right: &[&[u8]],
+        strategy: &impl commonware_parallel::Strategy,
+    ) -> (Self::Digest, Self::Digest) {
+        commonware_cryptography::Sha256::hash_pair(left, right, strategy)
+    }
+
+    fn strided_layout(len: usize) -> Option<StridedLayout> {
+        (len <= LIMIT).then(|| StridedLayout {
+            stride: STRIDE,
+            width: core::num::NonZeroUsize::new(WIDTH).expect("width is nonzero"),
+        })
+    }
+
+    fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
+        HINTED_SLOTS.with(|slots| slots.set(slots.get() + out.len()));
+        commonware_cryptography::Sha256::hash_strided(buffer, stride, len, out);
+    }
+
+    fn update(&mut self, bytes: &[u8]) -> &mut Self {
+        self.0.update(bytes);
+        self
+    }
+
+    fn finalize(self) -> (Self, Self::Digest) {
+        let (hasher, digest) = self.0.finalize();
+        (Self(hasher), digest)
+    }
+}
+
+/// Hints that fit every message of at most 128 bytes.
+#[cfg(test)]
+pub(crate) type Usable = Hinted<4, 256, 128>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::merkle::{
         Bagging::{BackwardFold, ForwardFold},
-        mmr::{Location, Position, StandardHasher as Standard},
+        mmb,
+        mmr::{self, Location, Position, StandardHasher as Standard},
     };
     use alloc::vec::Vec;
     use commonware_cryptography::{Hasher as CHasher, Sha256, sha256};
+
+    /// Check [Hasher::leaf_digests] of `hasher` on `count` slots of `stride` bytes against
+    /// [Hasher::leaf_digest] of each element, in `buffer` as left by an earlier call.
+    fn check_leaf_digests<F: Family>(
+        hasher: &impl Hasher<F, Digest = sha256::Digest>,
+        buffer: &mut Vec<u8>,
+        first: u64,
+        count: usize,
+        stride: usize,
+        len: usize,
+    ) {
+        // Refill only the elements, so the scratch holds whatever an earlier call wrote there.
+        buffer.resize(count * stride, 0xa5);
+        for i in 0..count {
+            let element = i * stride + POSITION_LEN;
+            for (j, byte) in buffer[element..element + len].iter_mut().enumerate() {
+                *byte = (i as u8).wrapping_mul(37) ^ (j as u8);
+            }
+        }
+        let elements: Vec<Vec<u8>> = (0..count)
+            .map(|i| buffer[i * stride + POSITION_LEN..][..len].to_vec())
+            .collect();
+
+        let position = |i: usize| super::Position::<F>::new(first + 3 * i as u64);
+        let mut out = vec![sha256::Digest::EMPTY; count];
+        hasher.leaf_digests(buffer, stride, len, &mut out, position);
+        for (i, element) in elements.iter().enumerate() {
+            let context = format!("count={count} stride={stride} len={len} leaf={i}");
+            assert_eq!(
+                out[i],
+                hasher.leaf_digest(position(i), element),
+                "{context}"
+            );
+            assert_eq!(
+                &buffer[i * stride + POSITION_LEN..][..len],
+                element,
+                "{context}"
+            );
+        }
+    }
+
+    /// Check [Hasher::leaf_digests] of `hasher` across the SHA-256 padding boundaries, partial
+    /// and whole groups, and strides with and without room for the padding or the layout.
+    fn check_leaf_digests_shapes<F: Family>(hasher: &impl Hasher<F, Digest = sha256::Digest>) {
+        let mut buffer = Vec::new();
+        for len in [0, 1, 47, 48, 55, 56, 97, 103, 104, 111, 112, 200] {
+            let slot = POSITION_LEN + len;
+            let padded = (slot + 9).div_ceil(64) * 64;
+            let layout = hasher.leaf_layout(len).map(|layout| layout.stride);
+            for stride in [slot, slot + 1, padded, padded + 5]
+                .into_iter()
+                .chain(layout)
+            {
+                for count in [0, 1, 15, 16, 17, 31, 33] {
+                    for first in [0, 5] {
+                        check_leaf_digests::<F>(hasher, &mut buffer, first, count, stride, len);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The standard leaf batch, the default one, and the standard one over a hinted layout all
+    /// match [Hasher::leaf_digest].
+    fn leaf_digests_match_leaf_digest<F: Family>() {
+        let standard: Standard<Sha256> = Standard::new(ForwardFold);
+        for len in [0, 47, 48, 103, 104, 200] {
+            if let Some(layout) = Hasher::<F>::leaf_layout(&standard, len) {
+                assert_eq!(layout.stride, (POSITION_LEN + len + 9).div_ceil(64) * 64);
+            }
+        }
+        check_leaf_digests_shapes::<F>(&standard);
+        check_leaf_digests_shapes::<F>(&Unbatched(standard));
+        check_leaf_digests_shapes::<F>(&Standard::<Usable>::new(ForwardFold));
+    }
+
+    #[test]
+    fn test_leaf_digests_match_leaf_digest_mmr() {
+        leaf_digests_match_leaf_digest::<mmr::Family>();
+    }
+
+    #[test]
+    fn test_leaf_digests_match_leaf_digest_mmb() {
+        leaf_digests_match_leaf_digest::<mmb::Family>();
+    }
+
+    /// [Standard] passes leaves to [`CHasher::hash_strided`] exactly when its hasher has a layout
+    /// for them and the slots are at least the layout's stride.
+    fn leaf_digests_follow_layout<F: Family>() {
+        let usable: Standard<Usable> = Standard::new(ForwardFold);
+        let mut buffer = Vec::new();
+
+        // Elements of 100 bytes make messages of 108, within the hints' 128, so their layout's
+        // stride is 256. Elements of 121 make messages past it.
+        for (len, stride, strided) in [(100, 255, 0), (100, 256, 5), (100, 300, 5), (121, 300, 0)] {
+            HINTED_SLOTS.with(|slots| slots.set(0));
+            check_leaf_digests::<F>(&usable, &mut buffer, 0, 5, stride, len);
+            let slots = HINTED_SLOTS.with(core::cell::Cell::get);
+            assert_eq!(slots, strided, "len={len} stride={stride}");
+        }
+    }
+
+    #[test]
+    fn test_leaf_digests_follow_layout_mmr() {
+        leaf_digests_follow_layout::<mmr::Family>();
+    }
+
+    #[test]
+    fn test_leaf_digests_follow_layout_mmb() {
+        leaf_digests_follow_layout::<mmb::Family>();
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit a slot")]
+    fn test_leaf_digests_rejects_short_stride() {
+        let standard: Standard<Sha256> = Standard::new(ForwardFold);
+        let mut buffer = [0u8; 2 * 40];
+        let mut out = [sha256::Digest::EMPTY; 2];
+        Hasher::<mmr::Family>::leaf_digests(&standard, &mut buffer, 40, 33, &mut out, |i| {
+            Position::new(i as u64)
+        });
+    }
 
     #[test]
     fn test_leaf_digest_sha256() {

@@ -515,12 +515,71 @@ commonware_macros::stability_scope!(BETA {
             })
         }
 
+        /// The grouping of `len`-byte messages that [`Hasher::hash_strided`] is efficient with, or
+        /// `None` when it gains nothing from hashing them together.
+        ///
+        /// A returned layout's stride is at least `len`, and `width * stride` is at most
+        /// `isize::MAX`, so callers may allocate a group's buffer from it without checking.
+        /// Callers with a faster way to hash single messages should keep it when this is `None`.
+        fn strided_layout(_len: usize) -> Option<StridedLayout> {
+            None
+        }
+
+        /// Hash equal-length messages that the caller wrote in place, one per slot of `buffer`.
+        ///
+        /// ```text
+        ///   slot 0                slot 1                    slot n - 1
+        ///  +-----------+---------+-----------+---------+   +-----------+---------+
+        ///  | message 0 | scratch | message 1 | scratch |...| message   | scratch |
+        ///  +-----------+---------+-----------+---------+   +-----------+---------+
+        ///  |<-- len -->|
+        ///  |<----- stride ------>|
+        /// ```
+        ///
+        /// `buffer` holds `out.len()` slots of `stride` bytes. The digest of message `i` is
+        /// written to `out[i]` and equals `Self::hash(&[message])`. Messages are left unchanged.
+        /// The hasher may overwrite the scratch bytes, and their contents afterwards are
+        /// unspecified. Slots laid out as [`Hasher::strided_layout`] describes for `len` are the
+        /// efficient case. The default implementation hashes every slot with [`Hasher::hash`].
+        ///
+        /// # Panics
+        ///
+        /// Panics if `len > stride` or `buffer.len() != out.len() * stride`.
+        fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
+            check_strided(buffer.len(), stride, len, out.len());
+            for (i, digest) in out.iter_mut().enumerate() {
+                let start = i * stride;
+                *digest = Self::hash(&[&buffer[start..start + len]]);
+            }
+        }
+
         /// Append `bytes` to the hasher's running state.
         fn update(&mut self, bytes: &[u8]) -> &mut Self;
 
         /// Consume the hasher, returning a freshly-reset hasher alongside the
         /// digest of everything written so far.
         fn finalize(self) -> (Self, Self::Digest);
+    }
+
+    /// A grouping of equal-length messages that [`Hasher::hash_strided`] is efficient with, as
+    /// [`Hasher::strided_layout`] reports it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StridedLayout {
+        /// The smallest slot size, in bytes, for the efficient case. It holds a message and the
+        /// scratch space the hasher uses after it.
+        pub stride: usize,
+        /// The number of messages per group. Callers do best passing whole groups.
+        pub width: NonZeroUsize,
+    }
+
+    /// Panic unless `count` slots of `stride` bytes, each starting with a `len`-byte message,
+    /// exactly fill a buffer of `buffer_len` bytes.
+    pub(crate) fn check_strided(buffer_len: usize, stride: usize, len: usize, count: usize) {
+        assert!(len <= stride, "message length {len} exceeds stride {stride}");
+        assert!(
+            count.checked_mul(stride) == Some(buffer_len),
+            "buffer of {buffer_len} bytes does not hold {count} slots of {stride} bytes"
+        );
     }
 
     /// Hash `messages` in strategy-supplied batches of whole units of `lanes` (at least one)
@@ -941,6 +1000,35 @@ mod tests {
     #[test]
     fn test_sha512_hasher_multiple_runs() {
         test_hasher_multiple_runs::<Sha512>();
+    }
+
+    /// A hasher without a strided kernel reports no layout and hashes every slot with
+    /// [Hasher::hash], whatever the scratch space holds.
+    fn test_hash_strided_default<H: Hasher>() {
+        for len in [0, 1, 55, 56, 64, 119, 120, 200] {
+            assert_eq!(H::strided_layout(len), None);
+            for stride in [len, len + 9] {
+                for count in [0, 1, 15, 16, 17, 33] {
+                    let mut buffer: Vec<u8> = (0..count * stride).map(|i| i as u8).collect();
+                    let expected: Vec<_> = (0..count)
+                        .map(|i| H::hash(&[&buffer[i * stride..i * stride + len]]))
+                        .collect();
+                    let mut out = vec![H::Digest::EMPTY; count];
+                    H::hash_strided(&mut buffer, stride, len, &mut out);
+                    assert_eq!(out, expected, "count={count} stride={stride} len={len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_blake3_hash_strided_default() {
+        test_hash_strided_default::<Blake3>();
+    }
+
+    #[test]
+    fn test_sha512_hash_strided_default() {
+        test_hash_strided_default::<Sha512>();
     }
 
     /// Shares cut the messages only between whole units of `lanes`, cover every message once,
