@@ -584,15 +584,11 @@ where
 
         // Journal writes and index inserts are independent until batch publication.
         let apply_index = async {
-            for (key, loc) in batch.diff.iter() {
-                self.index.insert(key.as_ref(), **loc);
-            }
-            for (i, ancestor_diff) in batch.ancestor_diffs.iter().enumerate() {
-                if batch.bounds.ancestors[i].size <= db_size {
-                    continue;
-                }
-                for (key, loc) in ancestor_diff.iter() {
-                    self.index.insert(key.as_ref(), **loc);
+            for (base, items) in batch.unapplied_chunks(db_size) {
+                for (loc, op) in (base..).zip(items) {
+                    if let Operation::Set(key, _) = op {
+                        self.index.insert(key.as_ref(), loc);
+                    }
                 }
             }
         };

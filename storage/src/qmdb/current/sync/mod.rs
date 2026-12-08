@@ -159,7 +159,7 @@ where
     // bitmap is derived from them.
     let (grafted_tree, graft_roots, ops_root_witness) = db::rebuild_grafted_tree::<F, H, S, N>(
         &any.bitmap,
-        &grafted_pinned_nodes,
+        grafted_pinned_nodes,
         &any.log,
         any.inactivity_floor_loc,
         &strategy,

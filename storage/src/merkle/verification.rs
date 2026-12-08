@@ -12,8 +12,11 @@
 //! past state of the structure rather than its current state.
 
 use crate::merkle::{
-    Bagging, Error, Family, Location, Position, Proof, RangePlan, hasher::Hasher,
-    multi_proof_positions, proof::Blueprint, storage::Storage,
+    Bagging, Error, Family, Location, Position, Proof, RangePlan,
+    hasher::Hasher,
+    multi_proof_positions,
+    proof::{Blueprint, LeafBytes},
+    storage::Storage,
 };
 use ahash::AHashMap;
 use commonware_cryptography::Digest;
@@ -60,6 +63,21 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
         H: Hasher<F, Digest = D>,
         E: AsRef<[u8]>,
     {
+        Self::new_leaves(hasher, proof, start_loc, elements, root)
+    }
+
+    /// Like [`Self::new`], accepting any [`LeafBytes`] elements.
+    pub(crate) fn new_leaves<H, E>(
+        hasher: &H,
+        proof: &Proof<F, D>,
+        start_loc: Location<F>,
+        elements: impl IntoIterator<Item = E, IntoIter: ExactSizeIterator>,
+        root: &D,
+    ) -> Result<Self, Error<F>>
+    where
+        H: Hasher<F, Digest = D>,
+        E: LeafBytes,
+    {
         let bagging = hasher.root_bagging();
         let (digests, elements_len) =
             proof.verify_range_inclusion_and_count(hasher, start_loc, elements, root)?;
@@ -83,9 +101,6 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
             .map_err(|_| Error::InvalidProof)?;
         let num_fold_peaks = bp.fold_prefix.len();
         let fold_acc = proof_digests.fold_prefix.copied();
-        let suffix_peaks = bp
-            .suffix_peaks()
-            .map_or_else(Vec::new, |peaks| peaks.to_vec());
         let suffix_acc = proof_digests.suffix_acc.copied();
 
         Ok(Self {
@@ -93,7 +108,7 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
             digests: map,
             fold_acc,
             num_fold_peaks,
-            suffix_peaks,
+            suffix_peaks: bp.into_suffix_peaks(),
             suffix_acc,
             inactive_peaks: proof.inactive_peaks,
             bagging,
@@ -221,13 +236,12 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
         let leaves = Location::try_from(self.size)?;
         let node_positions = multi_proof_positions(leaves, locations)?;
 
-        let peak_map: AHashMap<Position<F>, D> = peaks.iter().copied().collect();
-
         let mut digests = Vec::with_capacity(node_positions.len());
         for &pos in &node_positions {
             if let Some(d) = self.digests.get(&pos) {
                 digests.push(*d);
-            } else if let Some(d) = peak_map.get(&pos) {
+            } else if let Some((_, d)) = peaks.iter().rfind(|(p, _)| *p == pos) {
+                // A position supplied more than once takes its last digest.
                 digests.push(*d);
             } else if self.suffix_peaks.contains(&pos) {
                 // The digest exists in the source structure but was folded into the synthetic
@@ -301,8 +315,12 @@ pub async fn historical_range_proof<F: Family, H: Hasher<F>, S: Storage<F, Diges
     let positions = plan.positions();
     let blueprint = Blueprint::from_plan(plan, inactive_peaks, hasher.root_bagging())?;
     let digests = merkle.get_nodes(&positions).await?;
-    let fetched: AHashMap<_, _> = positions.into_iter().zip(digests).collect();
-    blueprint.build_proof(hasher, inactive_peaks, |pos| fetched.get(&pos).copied())
+
+    // `positions` ascends strictly, and slot `i` of `digests` holds the node at `positions[i]`.
+    blueprint.build_proof(hasher, inactive_peaks, |pos| {
+        let index = positions.binary_search(&pos).ok()?;
+        digests.get(index).copied()
+    })
 }
 
 /// Return an inclusion proof for the elements at the specified strictly ascending locations. This

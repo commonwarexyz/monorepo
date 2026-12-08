@@ -533,7 +533,7 @@ where
     // selected operation tree.
     let (grafted_tree, graft_roots, ops_root_witness) = db::rebuild_grafted_tree::<F, H, S, N>(
         &any.bitmap,
-        &pinned_nodes,
+        pinned_nodes,
         &any.log,
         any.inactivity_floor_loc,
         &strategy,
