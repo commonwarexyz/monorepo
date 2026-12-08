@@ -36,7 +36,7 @@ use commonware_consensus_fuzz_core::{
     MAX_SLEEP_DURATION, Mode, N4F0C4, N4F1C3, NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE,
     PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS, TwinsBackend, TwinsCase, TwinsDisrupter,
     TwinsElector, TwinsReporter, TwinsSetup, TwinsTopology, block_relay,
-    bounded_fuzz_runtime_config, continuation, default_link,
+    bounded_fuzz_runtime_config, clog, continuation, default_link,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -632,7 +632,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 &relay,
             )
         });
-        let quiet = quiet_run(&input, runner.is_some());
+        let quiet = quiet_run(&input, runner.is_some()) && !clog::clogged_run();
         if slow_pair(&input, runner.is_some()) {
             for slow in participants.iter().rev().take(SLOW_CERTIFIERS) {
                 relay.set_latency(
@@ -812,6 +812,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
 
         // A trusted continuation checks safety only and never waits for progress.
         if runner.is_none() && should_bound_standard_liveness(&input) {
+            clog::settle().await;
             let mut finalizers = Vec::new();
             for (validator, reporter) in reporters.iter_mut() {
                 let required_containers = input.required_containers;
@@ -1228,6 +1229,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
 
         // A trusted continuation checks safety only and never waits for progress.
         if runner.is_none() && should_bound_standard_liveness(&input) {
+            clog::settle().await;
             let mut finalizers = Vec::new();
             let omitted_validator = notarize_omission
                 .as_ref()
@@ -3001,8 +3003,10 @@ pub fn fuzz_audit_notarize_omission<P: simplex::Simplex>(mut input: FuzzInput) {
         run_audited_standard_once_with::<P>(input, Some(omission.clone()), None)
     }));
     match run_result {
+        // A clog can keep the victim from receiving either kind before the run
+        // ends, so a clogged run does not have to reach both.
         Ok(_) => assert!(
-            omission.incomplete().is_none(),
+            clog::clogged_run() || omission.incomplete().is_none(),
             "omission model did not omit both notarize votes and finalization certificates"
         ),
         Err(payload) => {

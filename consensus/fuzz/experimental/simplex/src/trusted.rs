@@ -282,6 +282,7 @@ mod tests {
         CertifyChoice, Configuration, DEFAULT_MAILBOX_SIZE, EPOCH, FAULT_PHASE, MAX_SLEEP_DURATION,
         N4F0C4, N4F1C3, ReporterWiring, SimplexCertificateMock, bounded_fuzz_runtime_config,
         bounds, byzantine,
+        clog::{self, Clog, ClogPlan, Clogged, Dir},
         continuation::{
             ActorCheck, ActorState, Budget, Channel, LOG_CAP, Latencies, MAX_PREFIX_BUDGET, Pins,
             PrefixContext, PrefixFuture, Release,
@@ -900,6 +901,96 @@ mod tests {
                 context.auditor().state()
             });
             assert_eq!(state, expected);
+        }
+    }
+
+    /// One honest node clogged in both directions from 1 s for 5 s: the run passes
+    /// with the hold and its release applied, and differs from the unclogged run. The
+    /// quiet input passes only because the quiet-run check is off in a clogged run.
+    #[test]
+    fn clogged_standard_runs_pass() {
+        let plan = ClogPlan::new(vec![Clog {
+            node: 1,
+            dir: Dir::Both,
+            start: Duration::from_secs(1),
+            length: Duration::from_secs(5),
+        }]);
+        let mut connected = input(7, 3, N4F1C3);
+        connected.raw_bytes = 7u64.to_be_bytes().to_vec();
+        let quiet = input(11, 2, N4F0C4);
+        for (input, unclogged) in [(connected, "be7a0558"), (quiet, "c3adbdf0")] {
+            let clogged = Clogged {
+                inner: input,
+                plan: plan.clone(),
+            };
+            clogged.run(|input| {
+                let audit = run_standard_once::<SimplexCertificateMock>(
+                    input, false, true, false, None, None,
+                )
+                .expect("a valid run is audited");
+                assert!(clog::clogged_run());
+                assert_ne!(audit.auditor_state, unclogged);
+            });
+            let log = clog::log();
+            let calls: Vec<_> = log.iter().map(|(_, node, e, i)| (*node, *e, *i)).collect();
+            assert_eq!(calls, vec![(1, true, true), (1, false, false)]);
+            assert!(clog::held_messages() > 0);
+            assert!(log[0].0 >= Duration::from_secs(1));
+            assert!(log[1].0 >= Duration::from_secs(6));
+        }
+    }
+
+    /// The Twins input of [`ordinary_runs_are_unchanged`] with one honest node clogged
+    /// in both directions from 1 s for 5 s, in both roles: the run passes with the hold
+    /// and its release applied, and differs from the unclogged run.
+    #[test]
+    fn clogged_twins_runs_pass() {
+        let plan = ClogPlan::new(vec![Clog {
+            node: 3,
+            dir: Dir::Both,
+            start: Duration::from_secs(1),
+            length: Duration::from_secs(5),
+        }]);
+        let mut twins = input(13, 3, N4F1C3);
+        twins.strategy = StrategyChoice::SmallScope {
+            fault_rounds: 2,
+            fault_rounds_bound: 3,
+        };
+        for (role, unclogged) in [
+            (TwinsRole::Campaign, "32d28146"),
+            (TwinsRole::Mutator, "8a55e196"),
+        ] {
+            let clogged = Clogged {
+                inner: twins.clone(),
+                plan: plan.clone(),
+            };
+            let state = clogged.run(|input| {
+                let cfg = bounded_fuzz_runtime_config(
+                    &input.raw_bytes,
+                    input.required_containers,
+                    twins_prefix_views(input.required_containers, input.term_length),
+                );
+                deterministic::Runner::new(cfg).start(|mut context| async move {
+                    let entropy = input.raw_bytes.clone();
+                    let mut backend = MockTwinsBackend::<SimplexCertificateMock>::new(
+                        input, role, false, false, None, None, None,
+                    );
+                    run_twins_with_backend::<SimplexCertificateMock, _>(
+                        &mut context,
+                        &mut backend,
+                        entropy,
+                    )
+                    .await;
+                    assert!(clog::clogged_run());
+                    context.auditor().state()
+                })
+            });
+            assert_ne!(state, unclogged);
+            let log = clog::log();
+            let calls: Vec<_> = log.iter().map(|(_, node, e, i)| (*node, *e, *i)).collect();
+            assert_eq!(calls, vec![(3, true, true), (3, false, false)]);
+            assert!(clog::held_messages() > 0);
+            assert!(log[1].0 >= Duration::from_secs(6));
         }
     }
 

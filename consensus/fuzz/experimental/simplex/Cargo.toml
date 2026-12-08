@@ -90,6 +90,14 @@ bench = false
 required-features = ["twins"]
 
 [[bin]]
+name = "exp_simplex_cert_mock_twins_campaign_clog"
+path = "fuzz_targets/exp_simplex_cert_mock_twins_campaign_clog.rs"
+test = false
+doc = false
+bench = false
+required-features = ["twins"]
+
+[[bin]]
 name = "exp_simplex_cert_mock_twin_config"
 path = "fuzz_targets/exp_simplex_cert_mock_twin_config.rs"
 test = false
@@ -156,6 +164,14 @@ required-features = ["twins"]
 [[bin]]
 name = "exp_simplex_cert_mock"
 path = "fuzz_targets/exp_simplex_cert_mock.rs"
+test = false
+doc = false
+bench = false
+required-features = ["base"]
+
+[[bin]]
+name = "exp_simplex_cert_mock_clog"
+path = "fuzz_targets/exp_simplex_cert_mock_clog.rs"
 test = false
 doc = false
 bench = false

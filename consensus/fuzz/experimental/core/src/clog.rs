@@ -1,0 +1,1669 @@
+//! Clogs: a node of the simulated network holds its messages for a while and
+//! then delivers them in arrival order.
+//!
+//! A clog holds messages in this layer, at the receivers; the simulated network
+//! itself is never changed, so its links, delays and losses stay as in a run
+//! without clogs. Each receiver that a network builder registers after
+//! [`attach`] goes through [`wrap`]. A wrapped receiver of node `me` holds a
+//! message while a clog holds the sending side of its origin, or the receiving
+//! side of `me`. It keeps what it holds in its own queue and delivers it, in
+//! arrival order, once nothing holds it any longer. A held message has already
+//! crossed its link, so it arrives at the release with no new link delay.
+//! Without an armed clog a wrapped receiver only forwards.
+//!
+//! A fuzz target opts in by wrapping its input in [`Clogged`] and calling
+//! [`Clogged::run`]. The plan reaches the network builders through a
+//! thread-local: the deterministic runtime executes every task inline on the
+//! thread that started it. Each builder calls [`attach`] once; it does nothing
+//! unless the run is wrapped and its plan has a clog. A target that checks
+//! liveness calls [`release_all`] at its heal point, or [`settle`] where its
+//! liveness wait starts with no heal point before it.
+
+use crate::{FAULT_PHASE, FUZZ_LOG_ENV};
+use arbitrary::{Arbitrary, Unstructured};
+use commonware_cryptography::PublicKey;
+use commonware_macros::select;
+use commonware_p2p::{
+    Message,
+    simulated::{self, Error, SplitRouter},
+};
+use commonware_runtime::{Clock, Handle, IoBuf, Spawner, Supervisor, deterministic, reschedule};
+use commonware_utils::{
+    FuzzRng,
+    channel::{fallible::OneshotExt as _, mpsc, oneshot},
+    sync::Mutex,
+};
+use rand::RngExt as _;
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+/// Every clog ends by this time after [`attach`].
+pub const CLOG_WINDOW: Duration = FAULT_PHASE;
+
+/// A plan holds at most this many clogs.
+pub const MAX_CLOGS: usize = 3;
+
+/// Clog starts and lengths are multiples of this step.
+pub const CLOG_STEP: Duration = Duration::from_millis(100);
+
+/// The longest clog.
+pub const MAX_CLOG_LENGTH: Duration = Duration::from_secs(10);
+
+/// [`ClogPlan::draw`] reads at most this many bytes, from the end of the input.
+pub const PLAN_TAIL_BYTES: usize = 16;
+
+/// Mixed into every byte of the plan stream, so that the stream differs from
+/// other streams drawn over the same bytes.
+const PLAN_TAG: u8 = 0x9e;
+
+/// The direction a clog holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    /// What the node sends is held, at every wrapped receiver.
+    Send,
+    /// What the node receives is held, at each of its wrapped receivers.
+    Receive,
+    /// Both directions are held.
+    Both,
+}
+
+impl Dir {
+    const fn send(self) -> bool {
+        matches!(self, Self::Send | Self::Both)
+    }
+
+    const fn receive(self) -> bool {
+        matches!(self, Self::Receive | Self::Both)
+    }
+}
+
+/// One clog: node `node` (modulo the number of participants at [`attach`])
+/// holds `dir` from `start` after [`attach`] for `length`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clog {
+    /// The clogged node, taken modulo the number of participants.
+    pub node: u8,
+    /// The held direction.
+    pub dir: Dir,
+    /// When the clog starts, counted from [`attach`].
+    pub start: Duration,
+    /// How long the clog lasts.
+    pub length: Duration,
+}
+
+impl Clog {
+    const fn end(&self) -> Duration {
+        self.start.saturating_add(self.length)
+    }
+}
+
+/// The clogs of one run: zero to [`MAX_CLOGS`], each with a positive length,
+/// each ending by [`CLOG_WINDOW`]. Clogs may overlap, also on one node.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClogPlan {
+    clogs: Vec<Clog>,
+}
+
+impl ClogPlan {
+    /// The plan of `clogs`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are more than [`MAX_CLOGS`] clogs, or if a clog has a
+    /// zero length or ends after [`CLOG_WINDOW`].
+    pub fn new(clogs: Vec<Clog>) -> Self {
+        assert!(clogs.len() <= MAX_CLOGS, "at most {MAX_CLOGS} clogs");
+        for clog in &clogs {
+            assert!(!clog.length.is_zero(), "a clog lasts: {clog:?}");
+            assert!(
+                clog.end() <= CLOG_WINDOW,
+                "a clog ends in the window: {clog:?}"
+            );
+        }
+        Self { clogs }
+    }
+
+    /// The plan of the fuzzer's input `data`. Pure: the same bytes give the same
+    /// plan.
+    ///
+    /// The plan is a [`FuzzRng`] stream over the last [`PLAN_TAIL_BYTES`] bytes
+    /// of `data`, each XOR a tag; it takes no byte from any decoder. The empty
+    /// input has the empty plan, so the empty-corpus baseline runs without
+    /// clogs. Of the other inputs, half have the empty plan, a quarter a plain
+    /// plan and a quarter a swizzle.
+    ///
+    /// A plain plan holds 1 to [`MAX_CLOGS`] independent clogs, each with a
+    /// uniform node byte, a direction with chance 1/3 each, a length of 1 to
+    /// `MAX_CLOG_LENGTH / CLOG_STEP` steps and a start step chosen uniformly so
+    /// that the clog ends by [`CLOG_WINDOW`].
+    ///
+    /// A swizzle clogs `k` nodes, 2 to [`MAX_CLOGS`], one after another, holds
+    /// them all together, then releases them one after another in an order
+    /// drawn uniformly from all `k!` orders (the reverse and the same order
+    /// among them). Its node bytes are `b, b + 1, ...`, with no wrap past
+    /// `u8::MAX`, so they are distinct modulo any number of participants of at
+    /// least `k`. All its clogs hold one direction, drawn as above. Clog `i`,
+    /// in node order, starts `i` steps of `g` after the first; the release of
+    /// rank `r` comes `r` steps of `g` after the shortest hold of `h`. So
+    /// every clog lasts at least `h` and at most `2 (k - 1) g + h`, which is at
+    /// most [`MAX_CLOG_LENGTH`], and the swizzle ends by [`CLOG_WINDOW`]. The
+    /// clogs are listed in node order.
+    pub fn draw(data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::default();
+        }
+        let tail = &data[data.len().saturating_sub(PLAN_TAIL_BYTES)..];
+        let mut stream = FuzzRng::new(tail.iter().map(|byte| byte ^ PLAN_TAG).collect());
+        if stream.random_bool(0.5) {
+            return Self::default();
+        }
+        if stream.random_bool(0.5) {
+            Self::new(plain(&mut stream))
+        } else {
+            Self::new(swizzle(&mut stream))
+        }
+    }
+
+    /// The clogs of the plan.
+    pub fn clogs(&self) -> &[Clog] {
+        &self.clogs
+    }
+
+    /// Whether the plan has no clog.
+    pub const fn is_empty(&self) -> bool {
+        self.clogs.is_empty()
+    }
+}
+
+/// A direction with chance 1/3 each.
+fn direction(stream: &mut FuzzRng) -> Dir {
+    match stream.random_range(0..3u8) {
+        0 => Dir::Send,
+        1 => Dir::Receive,
+        _ => Dir::Both,
+    }
+}
+
+/// The clogs of a plain plan (see [`ClogPlan::draw`]).
+fn plain(stream: &mut FuzzRng) -> Vec<Clog> {
+    let window = steps(CLOG_WINDOW);
+    (0..stream.random_range(1..=MAX_CLOGS))
+        .map(|_| {
+            let node = stream.random::<u8>();
+            let dir = direction(stream);
+            let length = stream.random_range(1..=steps(MAX_CLOG_LENGTH));
+            let start = stream.random_range(0..=window - length);
+            Clog {
+                node,
+                dir,
+                start: CLOG_STEP * start,
+                length: CLOG_STEP * length,
+            }
+        })
+        .collect()
+}
+
+/// The clogs of a swizzle (see [`ClogPlan::draw`]), in node order.
+fn swizzle(stream: &mut FuzzRng) -> Vec<Clog> {
+    let count = stream.random_range(2..=MAX_CLOGS);
+    let gaps = (count - 1) as u32;
+    let first = stream.random_range(0..=u8::MAX - gaps as u8);
+    let dir = direction(stream);
+    let longest = steps(MAX_CLOG_LENGTH);
+    let step = stream.random_range(1..=(longest - 1) / (2 * gaps));
+    let hold = stream.random_range(1..=longest - 2 * gaps * step);
+    let origin = stream.random_range(0..=steps(CLOG_WINDOW) - (2 * gaps * step + hold));
+    // A uniform order of release: `order[r]` is the clog released with rank `r`.
+    let mut order: Vec<usize> = (0..count).collect();
+    for last in (1..count).rev() {
+        order.swap(last, stream.random_range(0..=last));
+    }
+    let mut rank = vec![0u32; count];
+    for (r, clog) in order.into_iter().enumerate() {
+        rank[clog] = r as u32;
+    }
+    (0..count)
+        .map(|i| {
+            let start = origin + i as u32 * step;
+            let end = origin + gaps * step + hold + rank[i] * step;
+            Clog {
+                node: first + i as u8,
+                dir,
+                start: CLOG_STEP * start,
+                length: CLOG_STEP * (end - start),
+            }
+        })
+        .collect()
+}
+
+/// The number of [`CLOG_STEP`]s in `span`.
+fn steps(span: Duration) -> u32 {
+    (span.as_millis() / CLOG_STEP.as_millis()) as u32
+}
+
+/// A fuzz target's input `inner` with the clog plan of its run.
+///
+/// It decodes `inner` from all the bytes, as the typed entry of a target with
+/// input `I` does, and draws `plan` with [`ClogPlan::draw`] over the same
+/// bytes. So every input of `I` decodes to the same `inner` here.
+#[derive(Clone, Debug)]
+pub struct Clogged<I> {
+    /// The target's own input.
+    pub inner: I,
+    /// The clogs of the run.
+    pub plan: ClogPlan,
+}
+
+impl<'a, I: Arbitrary<'a>> Clogged<I> {
+    /// The plan of the fuzzer's input `data`: [`ClogPlan::draw`], except that an
+    /// input no longer than the minimum size of `I` (the shortest input the
+    /// typed entry accepts) has the empty plan. So the empty and the minimal
+    /// inputs keep their baseline scenario without clogs.
+    pub fn plan_of(data: &[u8]) -> ClogPlan {
+        if data.len() <= I::size_hint(0).0 {
+            return ClogPlan::default();
+        }
+        ClogPlan::draw(data)
+    }
+}
+
+impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for Clogged<I> {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let plan = Self::plan_of(u.peek_bytes(u.len()).unwrap_or_default());
+        Ok(Self {
+            inner: I::arbitrary(u)?,
+            plan,
+        })
+    }
+
+    fn arbitrary_take_rest(u: Unstructured<'a>) -> arbitrary::Result<Self> {
+        let plan = Self::plan_of(u.peek_bytes(u.len()).unwrap_or_default());
+        Ok(Self {
+            inner: I::arbitrary_take_rest(u)?,
+            plan,
+        })
+    }
+
+    /// The lower bound of `I`. There is no upper bound: the plan reads bytes
+    /// beyond those `I` needs, so an input longer than `I`'s upper bound can
+    /// still give a different value.
+    fn size_hint(depth: usize) -> (usize, Option<usize>) {
+        (I::size_hint(depth).0, None)
+    }
+
+    fn try_size_hint(
+        depth: usize,
+    ) -> Result<(usize, Option<usize>), arbitrary::MaxRecursionReached> {
+        Ok((I::try_size_hint(depth)?.0, None))
+    }
+}
+
+impl<I> Clogged<I> {
+    /// Runs `f` on the inner input with the plan armed on this thread: every
+    /// [`attach`] that `f` reaches gets the plan. The plan is disarmed when `f`
+    /// returns or unwinds. [`log`] and [`held_messages`] are cleared at the
+    /// start.
+    pub fn run<R>(self, f: impl FnOnce(I) -> R) -> R {
+        LOG.with_borrow_mut(Vec::clear);
+        HELD.set(0);
+        let _armed = Armed::new(self.plan);
+        f(self.inner)
+    }
+}
+
+/// One change of a node's hold: the time since [`attach`], the node, and
+/// whether its sends and its receives are held from then on.
+pub type HoldCall = (Duration, usize, bool, bool);
+
+/// The clogger task and the hold of the current run, as [`release_all`],
+/// [`settle`] and [`wrap`] need them.
+struct Active {
+    stop: oneshot::Sender<()>,
+    handle: Handle<()>,
+    /// An `Arc<Hold<P>>` for the key type `P` of the run's network.
+    hold: Arc<dyn Any + Send + Sync>,
+}
+
+/// What the clogs of a run hold right now, shared by the clogger and every
+/// receiver wrapped in the run.
+struct Hold<P> {
+    state: Mutex<HoldState<P>>,
+}
+
+struct HoldState<P> {
+    /// The nodes whose sends are held.
+    send: BTreeSet<P>,
+    /// The nodes whose receives are held.
+    receive: BTreeSet<P>,
+    /// One wake channel per wrapped receiver.
+    wakers: Vec<mpsc::UnboundedSender<()>>,
+}
+
+impl<P: PublicKey> Hold<P> {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(HoldState {
+                send: BTreeSet::new(),
+                receive: BTreeSet::new(),
+                wakers: Vec::new(),
+            }),
+        }
+    }
+
+    /// A new wake channel, woken after each change of the hold.
+    fn waker(&self) -> mpsc::UnboundedReceiver<()> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.state.lock().wakers.push(sender);
+        receiver
+    }
+
+    fn set(&self, node: &P, send: bool, receive: bool) {
+        let state = &mut *self.state.lock();
+        for (set, on) in [(&mut state.send, send), (&mut state.receive, receive)] {
+            if on {
+                set.insert(node.clone());
+            } else {
+                set.remove(node);
+            }
+        }
+    }
+
+    fn wake_all(&self) {
+        for waker in &self.state.lock().wakers {
+            // A dropped receiver has nothing left to deliver.
+            let _ = waker.send(());
+        }
+    }
+}
+
+thread_local! {
+    static ARMED: RefCell<Option<ClogPlan>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+    static CLOGGED: Cell<bool> = const { Cell::new(false) };
+    static LOG: RefCell<Vec<HoldCall>> = const { RefCell::new(Vec::new()) };
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Arms a plan for the life of the guard.
+struct Armed;
+
+impl Armed {
+    fn new(plan: ClogPlan) -> Self {
+        ARMED.set(Some(plan));
+        ACTIVE.set(None);
+        CLOGGED.set(false);
+        Self
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        ARMED.set(None);
+        ACTIVE.set(None);
+        CLOGGED.set(false);
+    }
+}
+
+/// Starts the armed plan on a network that has started.
+///
+/// With no armed plan, or an empty one, it returns at once: it creates no child
+/// context, spawns no task, draws nothing from the runtime and creates no hold,
+/// so the run is the same as without the call, and [`wrap`] gives plain
+/// receivers. Otherwise it creates the hold of the run, which every later
+/// [`wrap`] on this thread joins, and spawns one task (`clogger`) that applies
+/// the plan from now on. The task changes the hold each time a node's held
+/// directions change, with both directions from the clogs then active on the
+/// node, wakes every wrapped receiver after each change, and ends after the
+/// last clog ends, with nothing held. A later [`attach`] in the same run
+/// replaces the task and the hold as the ones that [`release_all`], [`settle`]
+/// and [`wrap`] reach.
+pub fn attach<P: PublicKey>(context: &deterministic::Context, participants: &[P]) {
+    let Some(plan) = ARMED.with_borrow(|armed| armed.clone()) else {
+        return;
+    };
+    if plan.is_empty() || participants.is_empty() {
+        return;
+    }
+    CLOGGED.set(true);
+    let (stop, stopped) = oneshot::channel();
+    let hold = Arc::new(Hold::<P>::new());
+    let participants = participants.to_vec();
+    let origin = context.current();
+    let handle = context.child("clogger").spawn({
+        let hold = hold.clone();
+        move |context| clogger(context, hold, participants, plan, origin, stopped)
+    });
+    ACTIVE.set(Some(Active { stop, handle, hold }));
+}
+
+/// Stops the clogs of this run at once and releases everything held; a clog
+/// that has not started never starts. Use it at a heal point, after the heal
+/// call. Later registrations get plain receivers.
+///
+/// With no clogger it returns at once, with no await point.
+pub async fn release_all() {
+    let Some(Active { stop, handle, .. }) = ACTIVE.take() else {
+        return;
+    };
+    stop.send_lossy(());
+    let _ = handle.await;
+}
+
+/// Waits until the clogger of this run has applied its last event and released
+/// everything held: at most [`CLOG_WINDOW`] after [`attach`]. Use it where a
+/// liveness wait starts with no heal point before it. Later registrations get
+/// plain receivers.
+///
+/// With no clogger it returns at once, with no await point.
+pub async fn settle() {
+    let Some(Active { stop, handle, .. }) = ACTIVE.take() else {
+        return;
+    };
+    let _ = handle.await;
+    drop(stop);
+}
+
+/// Whether a plan with at least one clog is armed on this thread, so that
+/// [`attach`] would start it. A network builder whose network takes its own
+/// context by value checks it before it creates the context for [`attach`], so an
+/// unarmed run creates no context.
+pub fn armed() -> bool {
+    ARMED.with_borrow(|armed| armed.as_ref().is_some_and(|plan| !plan.is_empty()))
+}
+
+/// Whether this run attached a plan with at least one clog. Checks that assume
+/// no network fault read it. False outside [`Clogged::run`].
+pub fn clogged_run() -> bool {
+    CLOGGED.get()
+}
+
+/// The hold changes of the last clogged run on this thread, in order. Cleared
+/// when [`Clogged::run`] starts.
+pub fn log() -> Vec<HoldCall> {
+    LOG.with_borrow(Clone::clone)
+}
+
+/// The number of messages that wrapped receivers queued because a clog held
+/// them, in the last clogged run on this thread. Cleared when [`Clogged::run`]
+/// starts.
+pub fn held_messages() -> usize {
+    HELD.get()
+}
+
+/// What each node holds, sends and receives, when the clogs in `active` hold.
+fn holds(plan: &ClogPlan, active: &[bool], nodes: usize) -> Vec<(bool, bool)> {
+    let mut holds = vec![(false, false); nodes];
+    for (clog, _) in plan.clogs().iter().zip(active).filter(|(_, on)| **on) {
+        let hold = &mut holds[clog.node as usize % nodes];
+        hold.0 |= clog.dir.send();
+        hold.1 |= clog.dir.receive();
+    }
+    holds
+}
+
+async fn clogger<P: PublicKey>(
+    context: deterministic::Context,
+    hold: Arc<Hold<P>>,
+    participants: Vec<P>,
+    plan: ClogPlan,
+    origin: SystemTime,
+    mut stopped: oneshot::Receiver<()>,
+) {
+    let nodes = participants.len();
+    let mut events: Vec<(Duration, usize, bool)> = plan
+        .clogs()
+        .iter()
+        .enumerate()
+        .flat_map(|(index, clog)| [(clog.start, index, true), (clog.end(), index, false)])
+        .collect();
+    events.sort();
+
+    let mut active = vec![false; plan.clogs().len()];
+    let mut current = vec![(false, false); nodes];
+    let mut next = 0;
+    while next < events.len() {
+        let at = events[next].0;
+        let stop = select! {
+            _ = &mut stopped => true,
+            _ = context.sleep_until(origin + at) => false,
+        };
+        if stop {
+            break;
+        }
+        while next < events.len() && events[next].0 == at {
+            let (_, index, on) = events[next];
+            active[index] = on;
+            next += 1;
+        }
+        let wanted = holds(&plan, &active, nodes);
+        apply(
+            &context,
+            &hold,
+            &participants,
+            origin,
+            &mut current,
+            &wanted,
+        );
+    }
+    let lifted = vec![(false, false); nodes];
+    apply(
+        &context,
+        &hold,
+        &participants,
+        origin,
+        &mut current,
+        &lifted,
+    );
+}
+
+/// Changes the hold of each node whose held directions differ between `current`
+/// and `wanted`, records it in [`log`] (and on stderr when `CONSENSUS_FUZZ_LOG`
+/// is set), and then wakes every wrapped receiver.
+fn apply<P: PublicKey>(
+    context: &deterministic::Context,
+    hold: &Hold<P>,
+    participants: &[P],
+    origin: SystemTime,
+    current: &mut [(bool, bool)],
+    wanted: &[(bool, bool)],
+) {
+    for (node, (now, want)) in current.iter_mut().zip(wanted).enumerate() {
+        if now == want {
+            continue;
+        }
+        let (send, receive) = *want;
+        let elapsed = context.current().duration_since(origin).unwrap_or_default();
+        hold.set(&participants[node], send, receive);
+        LOG.with_borrow_mut(|log| log.push((elapsed, node, send, receive)));
+        if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+            eprintln!("clog: at={elapsed:?} node={node} send={send} receive={receive}");
+        }
+        *now = *want;
+    }
+    hold.wake_all();
+}
+
+/// Wraps `receiver`, the receiver of node `key` on one channel, in the hold of
+/// this run: the hold of the last [`attach`] on this thread, while no
+/// [`release_all`] or [`settle`] has taken it. With no such hold, or one for
+/// another key type, the receiver is plain: it only forwards, with no timing
+/// effect.
+pub fn wrap<P: PublicKey>(key: &P, receiver: simulated::Receiver<P>) -> Receiver<P> {
+    let hold = ACTIVE.with_borrow(|active| active.as_ref().map(|active| active.hold.clone()));
+    match hold.and_then(|hold| hold.downcast::<Hold<P>>().ok()) {
+        Some(hold) => Receiver::held(receiver, key.clone(), hold),
+        None => Receiver::plain(receiver),
+    }
+}
+
+/// A receiver of the simulated network behind the hold of a clogged run (see
+/// [`wrap`]).
+///
+/// A held receiver of node `me` queues each message it reads from the network
+/// while its origin's sends or `me`'s receives are held. [`recv`] returns the
+/// earliest-read message that is not held, so each origin's messages leave in
+/// the order they arrived, and all of them in arrival order once nothing is
+/// held. A queued message leaves only as the return value of `recv`, and
+/// dropping a `recv` future loses nothing. A plain receiver only forwards.
+///
+/// [`recv`]: commonware_p2p::Receiver::recv
+pub struct Receiver<P: PublicKey> {
+    inner: simulated::Receiver<P>,
+    held: Option<Queue<P>>,
+}
+
+/// The queue of a held [`Receiver`].
+struct Queue<P: PublicKey> {
+    me: P,
+    hold: Arc<Hold<P>>,
+    wake: mpsc::UnboundedReceiver<()>,
+    /// Queued messages by origin, each with its arrival number.
+    queue: BTreeMap<P, VecDeque<(u64, IoBuf)>>,
+    arrivals: u64,
+    len: usize,
+}
+
+impl<P: PublicKey> Queue<P> {
+    fn new(me: P, hold: Arc<Hold<P>>) -> Self {
+        Self {
+            wake: hold.waker(),
+            me,
+            hold,
+            queue: BTreeMap::new(),
+            arrivals: 0,
+            len: 0,
+        }
+    }
+
+    /// The origin of the earliest-read queued message whose origin is not
+    /// held.
+    fn ready(&self) -> Option<P> {
+        if self.len == 0 {
+            return None;
+        }
+        let state = self.hold.state.lock();
+        if state.receive.contains(&self.me) {
+            return None;
+        }
+        self.queue
+            .iter()
+            .filter(|(origin, _)| !state.send.contains(*origin))
+            .filter_map(|(origin, queue)| queue.front().map(|(at, _)| (*at, origin)))
+            .min()
+            .map(|(_, origin)| origin.clone())
+    }
+
+    /// The earliest-read queued message whose origin is not held.
+    fn pop(&mut self) -> Option<Message<P>> {
+        let origin = self.ready()?;
+        let queue = self.queue.get_mut(&origin)?;
+        let (_, payload) = queue.pop_front()?;
+        if queue.is_empty() {
+            self.queue.remove(&origin);
+        }
+        self.len -= 1;
+        Some((origin, payload))
+    }
+
+    /// Queues `message`, or gives it back when nothing is queued and it is not
+    /// held.
+    fn push(&mut self, (origin, payload): Message<P>) -> Option<Message<P>> {
+        let held = {
+            let state = self.hold.state.lock();
+            state.receive.contains(&self.me) || state.send.contains(&origin)
+        };
+        if !held && self.len == 0 {
+            return Some((origin, payload));
+        }
+        if held {
+            HELD.set(HELD.get() + 1);
+        }
+        self.queue
+            .entry(origin)
+            .or_default()
+            .push_back((self.arrivals, payload));
+        self.arrivals += 1;
+        self.len += 1;
+        None
+    }
+}
+
+impl<P: PublicKey> Receiver<P> {
+    /// A receiver that only forwards `inner`.
+    pub const fn plain(inner: simulated::Receiver<P>) -> Self {
+        Self { inner, held: None }
+    }
+
+    fn held(inner: simulated::Receiver<P>, me: P, hold: Arc<Hold<P>>) -> Self {
+        Self {
+            inner,
+            held: Some(Queue::new(me, hold)),
+        }
+    }
+
+    /// Splits the receiver as [`simulated::Receiver::split_with`] does, with
+    /// the same context and router, and puts both halves behind the same hold
+    /// with the same node key. A plain receiver gives plain halves.
+    ///
+    /// Split before the first `recv`: a held receiver must have an empty queue.
+    pub fn split_with<E: Spawner, R: SplitRouter<P>>(self, context: E, router: R) -> (Self, Self) {
+        let Self { inner, held } = self;
+        let (primary, secondary) = inner.split_with(context, router);
+        match held {
+            None => (Self::plain(primary), Self::plain(secondary)),
+            Some(held) => {
+                debug_assert_eq!(
+                    held.len, 0,
+                    "a held receiver is split before its first recv"
+                );
+                (
+                    Self::held(primary, held.me.clone(), held.hold.clone()),
+                    Self::held(secondary, held.me, held.hold),
+                )
+            }
+        }
+    }
+}
+
+impl<P: PublicKey> commonware_p2p::Receiver for Receiver<P> {
+    type Error = Error;
+    type PublicKey = P;
+
+    async fn recv(&mut self) -> Result<Message<P>, Error> {
+        let Self { inner, held } = self;
+        let Some(held) = held.as_mut() else {
+            return inner.recv().await;
+        };
+        loop {
+            if held.ready().is_some() {
+                // A release frees the whole backlog at once. Yield before each
+                // queued message so the consumer's downstream tasks run between
+                // them, as they do between network deliveries; a bounded
+                // mailbox behind this receiver would otherwise overflow.
+                // Nothing is taken before the await, so a dropped future loses
+                // nothing.
+                reschedule().await;
+                if let Some(message) = held.pop() {
+                    return Ok(message);
+                }
+                continue;
+            }
+            // The message is queued in the poll that reads it, so a dropped
+            // future loses nothing.
+            select! {
+                message = inner.recv() => {
+                    if let Some(message) = held.push(message?) {
+                        return Ok(message);
+                    }
+                },
+                _ = held.wake.recv() => {},
+            }
+        }
+    }
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.inner.capacity()
+    }
+}
+
+impl<P: PublicKey> fmt::Debug for Receiver<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Receiver")
+            .field("inner", &self.inner)
+            .field("node", &self.held.as_ref().map(|held| &held.me))
+            .field("queued", &self.held.as_ref().map_or(0, |held| held.len))
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CertifyChoice, FuzzInput, N4F1C3, ReporterWiring, block_relay, setup_network,
+        simplex::{Simplex as _, SimplexCertificateMock},
+        spawn_filtered_honest_validator,
+        utils::{Action, Partition, link_peers},
+    };
+    use commonware_consensus::Monitor as _;
+    use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_p2p::{
+        Manager as _, Provider as _, Receiver as _, Recipients, Sender as _,
+        simulated::{Config, Link, Network, Sender, SplitTarget},
+    };
+    use commonware_runtime::{Quota, Runner as _};
+    use commonware_utils::{NZU32, NZUsize, ordered::Set, probability};
+    use rand::Rng as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PEERS: usize = 4;
+    const CHANNEL: u64 = 0;
+    const MAX_MESSAGE: u32 = 1024;
+    const QUOTA: Quota = Quota::per_second(NZU32!(1_024));
+    const IDLE: Duration = Duration::from_secs(1);
+    const SECOND: Duration = Duration::from_secs(1);
+    const LINK: Link = Link {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(1),
+        success_rate: probability!(1.0),
+    };
+
+    type Key = ed25519::PublicKey;
+
+    fn keys(count: usize) -> Vec<Key> {
+        (0..count as u64)
+            .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+            .collect()
+    }
+
+    struct World {
+        context: deterministic::Context,
+        peers: Vec<Key>,
+        senders: Vec<Sender<Key, deterministic::Context>>,
+        receivers: Vec<Receiver<Key>>,
+        origin: SystemTime,
+    }
+
+    impl World {
+        /// Four peers linked by `link`, with one channel each. It attaches the
+        /// armed plan, then registers every receiver through [`wrap`];
+        /// [`Self::now`] counts from the attach.
+        async fn new(context: deterministic::Context, link: Link) -> Self {
+            let peers = keys(PEERS);
+            let (network, mut oracle) = Network::new_with_peers(
+                context.child("network"),
+                Config {
+                    max_size: MAX_MESSAGE,
+                    max_peers_per_set: NZUsize!(PEERS),
+                    disconnect_on_block: false,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+                peers.clone(),
+            )
+            .await;
+            network.start();
+            let origin = context.current();
+            attach(&context, &peers);
+            let mut senders = Vec::new();
+            let mut receivers = Vec::new();
+            for peer in &peers {
+                let (sender, receiver) = oracle
+                    .control(peer.clone())
+                    .register(CHANNEL, QUOTA)
+                    .await
+                    .unwrap();
+                senders.push(sender);
+                receivers.push(wrap(peer, receiver));
+            }
+            link_peers(&mut oracle, &peers, Action::Link(link), None).await;
+            Self {
+                origin,
+                context,
+                peers,
+                senders,
+                receivers,
+            }
+        }
+
+        fn send(&mut self, from: usize, to: usize, message: &[u8]) {
+            let sent = self.senders[from].send(
+                Recipients::One(self.peers[to].clone()),
+                message.to_vec(),
+                false,
+            );
+            assert_eq!(sent, vec![self.peers[to].clone()]);
+        }
+
+        async fn sleep_to(&self, at: Duration) {
+            self.context.sleep_until(self.origin + at).await;
+        }
+
+        fn now(&self) -> Duration {
+            self.context.current().duration_since(self.origin).unwrap()
+        }
+
+        /// The next message at `to` before `deadline`, as sender index and bytes.
+        async fn recv_until(&mut self, to: usize, deadline: Duration) -> Option<(usize, Vec<u8>)> {
+            let Self {
+                context,
+                peers,
+                receivers,
+                origin,
+                ..
+            } = self;
+            recv_on(context, peers, &mut receivers[to], *origin + deadline).await
+        }
+
+        async fn recv(&mut self, to: usize) -> Option<(usize, Vec<u8>)> {
+            let deadline = self.now() + IDLE;
+            self.recv_until(to, deadline).await
+        }
+    }
+
+    /// The next message of `receiver` before `deadline`, as sender index and
+    /// bytes.
+    async fn recv_on(
+        context: &deterministic::Context,
+        peers: &[Key],
+        receiver: &mut Receiver<Key>,
+        deadline: SystemTime,
+    ) -> Option<(usize, Vec<u8>)> {
+        select! {
+            message = receiver.recv() => {
+                let (from, message) = message.unwrap();
+                let from = peers.iter().position(|peer| *peer == from).unwrap();
+                Some((from, message.as_ref().to_vec()))
+            },
+            _ = context.sleep_until(deadline) => None,
+        }
+    }
+
+    /// Runtime steps between a scheduled time and the change made at it.
+    const SLACK: Duration = Duration::from_millis(20);
+
+    /// How long before a release a test stops waiting for a held message: held
+    /// messages arrive at the release itself, with no link delay.
+    const EARLY: Duration = Duration::from_millis(10);
+
+    fn near(actual: Duration, expected: Duration) -> bool {
+        actual >= expected && actual <= expected + SLACK
+    }
+
+    /// Asserts that [`log`] holds `expected`, each change made at most [`SLACK`]
+    /// after its time.
+    fn assert_log(expected: &[HoldCall]) {
+        let log = log();
+        assert_eq!(log.len(), expected.len(), "{log:?}");
+        for (call, want) in log.iter().zip(expected) {
+            assert!(near(call.0, want.0), "{log:?}");
+            assert_eq!(
+                (call.1, call.2, call.3),
+                (want.1, want.2, want.3),
+                "{log:?}"
+            );
+        }
+    }
+
+    fn clog(node: u8, dir: Dir, start: u64, length: u64) -> Clog {
+        Clog {
+            node,
+            dir,
+            start: SECOND * start as u32,
+            length: SECOND * length as u32,
+        }
+    }
+
+    /// Runs `f` on a fresh world with links `link` and `plan` armed.
+    fn armed_on<F, Fut>(plan: ClogPlan, link: Link, f: F)
+    where
+        F: FnOnce(World) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Clogged { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(1).start(|context| async move {
+                f(World::new(context, link).await).await;
+            });
+        });
+    }
+
+    /// Runs `f` on a fresh world with `plan` armed.
+    fn armed<F, Fut>(plan: ClogPlan, f: F)
+    where
+        F: FnOnce(World) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        armed_on(plan, LINK, f);
+    }
+
+    #[test]
+    fn held_messages_arrive_after_release_in_order() {
+        let plan = ClogPlan::new(vec![clog(3, Dir::Both, 1, 2)]);
+        armed(plan, |mut world| async move {
+            assert!(clogged_run());
+            world.sleep_to(Duration::from_millis(1_500)).await;
+            world.send(0, 3, b"a");
+            world.sleep_to(Duration::from_millis(1_600)).await;
+            world.send(0, 3, b"b");
+            world.sleep_to(Duration::from_millis(1_700)).await;
+            world.send(0, 3, b"c");
+            world.send(3, 0, b"d");
+
+            let release = SECOND * 3;
+            assert_eq!(world.recv_until(3, release - EARLY).await, None);
+            assert_eq!(world.recv_until(0, release - EARLY).await, None);
+            for message in [b"a", b"b", b"c"] {
+                assert_eq!(world.recv(3).await, Some((0, message.to_vec())));
+                assert!(world.now() >= release);
+            }
+            assert_eq!(world.recv(0).await, Some((3, b"d".to_vec())));
+            assert_eq!(world.recv(3).await, None);
+            assert_log(&[(SECOND, 3, true, true), (SECOND * 3, 3, false, false)]);
+            assert_eq!(held_messages(), 4);
+        });
+    }
+
+    #[test]
+    fn release_all_cuts_short() {
+        let plan = ClogPlan::new(vec![clog(3, Dir::Both, 1, 2), clog(3, Dir::Both, 5, 2)]);
+        armed(plan, |mut world| async move {
+            world.sleep_to(Duration::from_millis(1_500)).await;
+            world.send(0, 3, b"held");
+            world.sleep_to(SECOND * 2).await;
+            release_all().await;
+            assert!(near(world.now(), SECOND * 2));
+            assert_eq!(world.recv(3).await, Some((0, b"held".to_vec())));
+            assert!(near(world.now(), SECOND * 2));
+
+            world.sleep_to(SECOND * 6).await;
+            world.send(0, 3, b"late");
+            assert_eq!(world.recv(3).await, Some((0, b"late".to_vec())));
+            assert!(world.now() < SECOND * 6 + Duration::from_millis(20));
+            assert_log(&[(SECOND, 3, true, true), (SECOND * 2, 3, false, false)]);
+            assert!(clogged_run());
+        });
+    }
+
+    #[test]
+    fn settle_waits_for_the_last_clog() {
+        let plan = ClogPlan::new(vec![clog(1, Dir::Send, 0, 2), clog(1, Dir::Receive, 1, 3)]);
+        armed(plan, |world| async move {
+            settle().await;
+            let settled = world.now();
+            assert!(near(settled, SECOND * 4));
+            assert_log(&[
+                (Duration::ZERO, 1, true, false),
+                (SECOND, 1, true, true),
+                (SECOND * 2, 1, false, true),
+                (SECOND * 4, 1, false, false),
+            ]);
+            // The clogger is gone: neither call waits.
+            release_all().await;
+            settle().await;
+            assert_eq!(world.now(), settled);
+        });
+    }
+
+    #[test]
+    fn clogs_on_other_nodes_and_directions_hold_only_their_part() {
+        // Node 5 is node 1 of four; only what node 1 sends is held.
+        let plan = ClogPlan::new(vec![clog(5, Dir::Send, 0, 2)]);
+        armed(plan, |mut world| async move {
+            world.sleep_to(Duration::from_millis(100)).await;
+            world.send(1, 2, b"out");
+            world.send(2, 1, b"in");
+            world.send(0, 2, b"other");
+            assert_eq!(world.recv(1).await, Some((2, b"in".to_vec())));
+            assert_eq!(world.recv(2).await, Some((0, b"other".to_vec())));
+            assert_eq!(world.recv_until(2, SECOND * 2 - EARLY).await, None);
+            assert_eq!(world.recv(2).await, Some((1, b"out".to_vec())));
+        });
+    }
+
+    #[test]
+    fn empty_message_is_held() {
+        let plan = ClogPlan::new(vec![clog(3, Dir::Both, 1, 2)]);
+        armed(plan, |mut world| async move {
+            world.sleep_to(Duration::from_millis(1_500)).await;
+            world.send(3, 1, b"");
+            assert_eq!(world.recv_until(1, SECOND * 3 - EARLY).await, None);
+            assert_eq!(world.recv(1).await, Some((3, Vec::new())));
+            assert!(world.now() >= SECOND * 3);
+        });
+    }
+
+    #[test]
+    fn split_halves_hold_alike() {
+        let plan = ClogPlan::new(vec![clog(3, Dir::Receive, 1, 2)]);
+        armed(plan, |mut world| async move {
+            let receiver = world.receivers.pop().unwrap();
+            let (mut even, mut odd) = receiver.split_with(
+                world.context.child("split"),
+                |(_, message): &Message<Key>| {
+                    if message.as_ref()[0] % 2 == 0 {
+                        SplitTarget::Primary
+                    } else {
+                        SplitTarget::Secondary
+                    }
+                },
+            );
+            world.sleep_to(Duration::from_millis(1_500)).await;
+            for byte in 0..6u8 {
+                world.send(0, 3, &[byte]);
+            }
+            let release = world.origin + SECOND * 3;
+            for half in [&mut even, &mut odd] {
+                let early = release - EARLY;
+                assert_eq!(
+                    recv_on(&world.context, &world.peers, half, early).await,
+                    None
+                );
+            }
+            let idle = release + IDLE;
+            for (half, bytes) in [(&mut even, [0, 2, 4]), (&mut odd, [1, 3, 5])] {
+                for byte in bytes {
+                    let message = recv_on(&world.context, &world.peers, half, idle).await;
+                    assert_eq!(message, Some((0, vec![byte])));
+                    assert!(world.now() >= SECOND * 3);
+                }
+            }
+            assert_eq!(held_messages(), 6);
+        });
+    }
+
+    #[test]
+    fn dropped_recv_loses_nothing() {
+        let plan = ClogPlan::new(vec![clog(3, Dir::Receive, 1, 2)]);
+        armed(plan, |mut world| async move {
+            world.sleep_to(Duration::from_millis(1_100)).await;
+            for byte in 0..40u8 {
+                world.send(0, 3, &[byte]);
+                // The message arrives within the window, and the sleep wins.
+                let deadline = world.now() + Duration::from_millis(15);
+                assert_eq!(world.recv_until(3, deadline).await, None);
+            }
+            assert!(world.now() < SECOND * 3);
+            for byte in 0..40u8 {
+                let message = world.recv_until(3, SECOND * 3 + IDLE).await;
+                assert_eq!(message, Some((0, vec![byte])));
+                assert!(world.now() >= SECOND * 3);
+            }
+            assert_eq!(held_messages(), 40);
+        });
+    }
+
+    /// A release frees the whole backlog of a receiver that was read during
+    /// the hold. Other tasks run between the released messages, so a consumer
+    /// that forwards them to a bounded mailbox, as the p2p codec wrapper does,
+    /// keeps pace: a task that counts its steps from the release advances
+    /// with the reads. The runtime orders ready tasks at random, so a step
+    /// falls on either side of a read; in one poll it would not advance at all.
+    #[test]
+    fn release_yields_between_released_messages() {
+        const BACKLOG: usize = 64;
+        let plan = ClogPlan::new(vec![clog(1, Dir::Receive, 0, 1)]);
+        armed(plan, |mut world| async move {
+            world.sleep_to(SECOND / 10).await;
+            for index in 0..BACKLOG {
+                world.send(0, 1, &(index as u32).to_be_bytes());
+            }
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counter = steps.clone();
+            let release = world.origin + SECOND;
+            let _counting = world
+                .context
+                .child("counter")
+                .spawn(move |context| async move {
+                    context.sleep_until(release).await;
+                    for _ in 0..BACKLOG * 4 {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        reschedule().await;
+                    }
+                });
+            // The reader waits through the hold, so the backlog is queued by
+            // the wrapper when the clog lifts.
+            let mut seen = Vec::new();
+            for index in 0..BACKLOG {
+                let message = world.recv_until(1, SECOND * 2).await;
+                assert_eq!(message, Some((0, (index as u32).to_be_bytes().to_vec())));
+                assert!(world.now() >= SECOND);
+                seen.push(steps.load(Ordering::Relaxed));
+            }
+            assert!(
+                seen[BACKLOG - 1] - seen[0] >= BACKLOG / 2,
+                "released messages left in one poll: {seen:?}"
+            );
+            assert_eq!(held_messages(), BACKLOG);
+        });
+    }
+
+    /// The delays of messages from node 0 to node 1, one every 100 ms for 120 s,
+    /// on a link with a 500 ms latency and a 500 ms jitter.
+    async fn pair_delays(mut world: World) -> Vec<Duration> {
+        const MESSAGES: u32 = 1_200;
+        let gap = Duration::from_millis(100);
+        let mut sent = Vec::new();
+        let mut delays = Vec::new();
+        for index in 0..=MESSAGES {
+            let deadline = if index == MESSAGES {
+                gap * MESSAGES + SECOND * 30
+            } else {
+                gap * index
+            };
+            while let Some((from, message)) = world.recv_until(1, deadline).await {
+                assert_eq!(from, 0);
+                let at: Duration = sent[u32::from_be_bytes(message.try_into().unwrap()) as usize];
+                delays.push(world.now() - at);
+            }
+            if index < MESSAGES {
+                world.send(0, 1, &index.to_be_bytes());
+                sent.push(world.now());
+            }
+        }
+        assert_eq!(delays.len(), MESSAGES as usize);
+        delays
+    }
+
+    const SLOW_LINK: Link = Link {
+        latency: Duration::from_millis(500),
+        jitter: Duration::from_millis(500),
+        success_rate: probability!(1.0),
+    };
+
+    #[test]
+    fn release_keeps_the_link_delay() {
+        let bound = SECOND * 5;
+        let unarmed = deterministic::Runner::seeded(1).start(|context| async move {
+            pair_delays(World::new(context, SLOW_LINK).await).await
+        });
+        assert!(unarmed.iter().all(|delay| *delay < bound));
+
+        let plan = ClogPlan::new(vec![clog(2, Dir::Both, 0, 1)]);
+        armed_on(plan, SLOW_LINK, move |world| async move {
+            let delays = pair_delays(world).await;
+            let worst = delays.iter().max().unwrap();
+            assert!(*worst < bound, "worst delay {worst:?}");
+            assert_log(&[(Duration::ZERO, 2, true, true), (SECOND, 2, false, false)]);
+        });
+    }
+
+    const AGENTS: usize = 10;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Raw,
+        Wrapped,
+        RawSplit,
+        WrappedSplit,
+    }
+
+    async fn drain<R: commonware_p2p::Receiver>(
+        mut receiver: R,
+        index: usize,
+        done: mpsc::UnboundedSender<usize>,
+    ) {
+        for _ in 0..AGENTS {
+            receiver.recv().await.unwrap();
+        }
+        done.send(index).unwrap();
+    }
+
+    /// The auditor state and the finish order of a random exchange among
+    /// [`AGENTS`] agents on lossy, jittered links. The wrapped modes call
+    /// [`attach`] and receive through [`wrap`]; the split modes split each
+    /// receiver first.
+    fn exchange(seed: u64, mode: Mode) -> (String, Vec<usize>) {
+        deterministic::Runner::seeded(seed).start(|context| async move {
+            let (network, oracle) = Network::new(
+                context.child("network"),
+                Config {
+                    max_size: 1024 * 1024,
+                    max_peers_per_set: NZUsize!(AGENTS),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            network.start();
+            let keys = keys(AGENTS);
+            let wrapped = matches!(mode, Mode::Wrapped | Mode::WrappedSplit);
+            if wrapped {
+                attach(&context, &keys);
+            }
+            let (done, mut finished) = mpsc::unbounded_channel();
+            let mut senders = Vec::new();
+            for (index, key) in keys.iter().enumerate() {
+                let (sender, receiver) = oracle
+                    .control(key.clone())
+                    .register(CHANNEL, Quota::per_second(NZU32!(u32::MAX)))
+                    .await
+                    .unwrap();
+                senders.push(sender);
+                let done = done.clone();
+                let task = context.child("agent_receiver");
+                let split = context.child("split");
+                let primary = |_: &Message<Key>| SplitTarget::Primary;
+                match mode {
+                    Mode::Raw => drop(task.spawn(move |_| drain(receiver, index, done))),
+                    Mode::Wrapped => {
+                        let receiver = wrap(key, receiver);
+                        drop(task.spawn(move |_| drain(receiver, index, done)));
+                    }
+                    Mode::RawSplit => {
+                        let (receiver, _) = receiver.split_with(split, primary);
+                        drop(task.spawn(move |_| drain(receiver, index, done)));
+                    }
+                    Mode::WrappedSplit => {
+                        let (receiver, _) = wrap(key, receiver).split_with(split, primary);
+                        drop(task.spawn(move |_| drain(receiver, index, done)));
+                    }
+                }
+            }
+            let mut manager = oracle.manager();
+            manager.track(0, Set::from_iter_dedup(keys.iter().cloned()));
+            assert!(manager.peer_set(0).await.is_some());
+            for from in &keys {
+                for to in keys.iter().filter(|to| *to != from) {
+                    let link = Link {
+                        latency: Duration::from_millis(5),
+                        jitter: Duration::from_millis(2),
+                        success_rate: probability!(0.75),
+                    };
+                    oracle
+                        .add_link(from.clone(), to.clone(), link)
+                        .await
+                        .unwrap();
+                }
+            }
+            context
+                .child("agent_sender")
+                .spawn(|mut context| async move {
+                    loop {
+                        let index = context.random_range(0..AGENTS);
+                        let message = format!("hello from {index}").into_bytes();
+                        senders[index].send(Recipients::All, message, false);
+                        reschedule().await;
+                    }
+                });
+            let mut order = Vec::new();
+            for _ in 0..AGENTS {
+                order.push(finished.recv().await.unwrap());
+            }
+            (context.auditor().state(), order)
+        })
+    }
+
+    #[test]
+    fn unarmed_wrapper_is_invisible() {
+        let empty = || Clogged {
+            inner: (),
+            plan: ClogPlan::default(),
+        };
+        for seed in 0..8 {
+            let raw = exchange(seed, Mode::Raw);
+            assert_eq!(exchange(seed, Mode::Wrapped), raw, "seed {seed}");
+            assert_eq!(
+                empty().run(|()| (exchange(seed, Mode::Wrapped), clogged_run())),
+                (raw.clone(), false),
+                "seed {seed}"
+            );
+            let raw_split = exchange(seed, Mode::RawSplit);
+            assert_eq!(exchange(seed, Mode::WrappedSplit), raw_split, "seed {seed}");
+            assert_eq!(
+                empty().run(|()| exchange(seed, Mode::WrappedSplit)),
+                raw_split,
+                "seed {seed}"
+            );
+
+            // The check sees a hold: one short clog changes the run.
+            let plan = ClogPlan::new(vec![Clog {
+                node: 0,
+                dir: Dir::Receive,
+                start: Duration::ZERO,
+                length: CLOG_STEP,
+            }]);
+            let clogged = Clogged { inner: (), plan }.run(|()| exchange(seed, Mode::Wrapped));
+            assert_ne!(clogged.0, raw.0, "seed {seed}");
+        }
+        assert!(empty().run(|()| log()).is_empty());
+    }
+
+    #[test]
+    fn size_hint_has_no_upper_bound() {
+        assert_eq!(<[u8; 4] as Arbitrary>::size_hint(0), (4, Some(4)));
+        assert_eq!(<Clogged<[u8; 4]> as Arbitrary>::size_hint(0), (4, None));
+        assert_eq!(
+            <Clogged<[u8; 4]> as Arbitrary>::try_size_hint(0).unwrap(),
+            (4, None)
+        );
+    }
+
+    #[test]
+    fn clogged_decodes_inner_unchanged() {
+        assert_eq!(
+            <Clogged<FuzzInput> as Arbitrary>::size_hint(0),
+            <FuzzInput as Arbitrary>::size_hint(0)
+        );
+        let mut rng = commonware_utils::test_rng();
+        for case in 0..2_000 {
+            let mut data = vec![0u8; rng.random_range(0..=600)];
+            rng.fill_bytes(&mut data);
+            let plain = FuzzInput::arbitrary_take_rest(Unstructured::new(&data));
+            let clogged = Clogged::<FuzzInput>::arbitrary_take_rest(Unstructured::new(&data));
+            assert_eq!(
+                format!("{:?}", plain.as_ref().ok()),
+                format!("{:?}", clogged.as_ref().ok().map(|c| &c.inner)),
+                "case {case}"
+            );
+            if let Ok(clogged) = clogged {
+                assert_eq!(clogged.plan, ClogPlan::draw(&data));
+            }
+        }
+    }
+
+    /// The order in which the clogs of a plan are released, as indices into
+    /// the plan, earliest end first.
+    fn release_order(clogs: &[Clog]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..clogs.len()).collect();
+        order.sort_by_key(|&i| clogs[i].end());
+        order
+    }
+
+    /// Whether `clogs` has the shape of a swizzle: 2 or more clogs on node
+    /// bytes `b, b + 1, ...`, one direction, starts one step `g` apart in clog
+    /// order, all held together after the last start, and releases one step
+    /// `g` apart.
+    fn is_swizzle(clogs: &[Clog]) -> bool {
+        if clogs.len() < 2 {
+            return false;
+        }
+        let step = clogs[1].start.saturating_sub(clogs[0].start);
+        let mut ends: Vec<Duration> = clogs.iter().map(Clog::end).collect();
+        ends.sort();
+        !step.is_zero()
+            && clogs.iter().enumerate().all(|(i, clog)| {
+                usize::from(clog.node) == usize::from(clogs[0].node) + i
+                    && clog.dir == clogs[0].dir
+                    && clog.start == clogs[0].start + step * i as u32
+            })
+            && clogs[clogs.len() - 1].start < ends[0]
+            && ends.windows(2).all(|pair| pair[1] - pair[0] == step)
+    }
+
+    #[test]
+    fn swizzle_holds_distinct_nodes_and_releases_in_every_order() {
+        let mut rng = commonware_utils::test_rng();
+        let mut orders: BTreeMap<usize, BTreeSet<Vec<usize>>> = BTreeMap::new();
+        for _ in 0..4_000 {
+            let mut bytes = vec![0u8; PLAN_TAIL_BYTES];
+            rng.fill_bytes(&mut bytes);
+            let clogs = swizzle(&mut FuzzRng::new(bytes.clone()));
+            assert_eq!(clogs, swizzle(&mut FuzzRng::new(bytes)));
+            let count = clogs.len();
+            assert!((2..=MAX_CLOGS).contains(&count), "{clogs:?}");
+            assert!(is_swizzle(&clogs), "{clogs:?}");
+            for clog in &clogs {
+                assert!(!clog.length.is_zero(), "{clogs:?}");
+                assert!(clog.length <= MAX_CLOG_LENGTH, "{clogs:?}");
+                assert!(clog.end() <= CLOG_WINDOW, "{clogs:?}");
+                assert!(clog.start.as_millis() % CLOG_STEP.as_millis() == 0);
+                assert!(clog.length.as_millis() % CLOG_STEP.as_millis() == 0);
+            }
+            for participants in count..=21 {
+                let nodes: BTreeSet<usize> = clogs
+                    .iter()
+                    .map(|clog| usize::from(clog.node) % participants)
+                    .collect();
+                assert_eq!(nodes.len(), count, "{participants}: {clogs:?}");
+            }
+            orders
+                .entry(count)
+                .or_default()
+                .insert(release_order(&clogs));
+        }
+        // Every order of release comes up, the same and the reverse among them.
+        assert_eq!(orders[&2].len(), 2, "{orders:?}");
+        assert_eq!(orders[&3].len(), 6, "{orders:?}");
+        assert!(orders[&3].contains(&vec![0, 1, 2]));
+        assert!(orders[&3].contains(&vec![2, 1, 0]));
+    }
+
+    #[test]
+    fn draw_gives_plain_and_swizzle_plans() {
+        let mut rng = commonware_utils::test_rng();
+        let (mut empty, mut swizzles, mut plain) = (0, 0, 0);
+        for _ in 0..4_000 {
+            let mut data = vec![0u8; rng.random_range(1..=64)];
+            rng.fill_bytes(&mut data);
+            let plan = ClogPlan::draw(&data);
+            assert_eq!(ClogPlan::draw(&data), plan);
+            if plan.is_empty() {
+                empty += 1;
+            } else if is_swizzle(plan.clogs()) {
+                swizzles += 1;
+            } else {
+                plain += 1;
+            }
+        }
+        // Half empty, a quarter each; a plain plan of 2 or 3 clogs has the
+        // shape of a swizzle only by chance.
+        assert!((1_800..2_200).contains(&empty), "{empty} empty");
+        assert!((850..1_150).contains(&swizzles), "{swizzles} swizzles");
+        assert!((850..1_150).contains(&plain), "{plain} plain");
+    }
+
+    /// The input of [`simplex_stalls_under_a_swizzle_until_the_last_release`].
+    const SWIZZLE_INPUT: [u8; 2] = [2, 210];
+
+    /// An all-honest Simplex network of four (f = 1) under the swizzle that
+    /// [`SWIZZLE_INPUT`] draws: nodes 1, 2 and 3 clogged in both directions one
+    /// after another, then released in the order 2, 1, 3. While more than f
+    /// nodes are clogged no node finalizes; after the last release all do.
+    #[test]
+    fn simplex_stalls_under_a_swizzle_until_the_last_release() {
+        let ms = Duration::from_millis;
+        let plan = ClogPlan::draw(&SWIZZLE_INPUT);
+        let clog = |node, start, length| Clog {
+            node,
+            dir: Dir::Both,
+            start: ms(start),
+            length: ms(length),
+        };
+        assert_eq!(
+            plan.clogs(),
+            [
+                clog(45, 10_100, 7_400),
+                clog(46, 11_600, 4_400),
+                clog(47, 13_100, 5_900)
+            ]
+        );
+        assert_eq!(release_order(plan.clogs()), vec![1, 0, 2]);
+        // Two or more nodes are clogged from the second start to the second
+        // release; the last release ends the swizzle.
+        let (stalled, released, last) = (ms(11_600), ms(17_500), ms(19_000));
+        Clogged { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                type P = SimplexCertificateMock;
+                let mut input = FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+                input.configuration = N4F1C3;
+                input.partition = Partition::Connected;
+                input.degraded_network = false;
+                // The attach comes at or after `origin`, so each check below
+                // falls inside its window.
+                let origin = context.current();
+                let (oracle, participants, schemes, mut registrations) =
+                    setup_network::<P>(&mut context, &input).await;
+                let relay = Arc::new(block_relay::Relay::new());
+                let mut reporters = Vec::new();
+                for (i, validator) in participants.iter().enumerate() {
+                    let (pending, recovered, resolver) = registrations.remove(validator).unwrap();
+                    reporters.push(spawn_filtered_honest_validator::<P, _, _, _, _, _, _, _>(
+                        context.child("validator").with_attribute("index", i),
+                        &oracle,
+                        &participants,
+                        schemes[i].clone(),
+                        validator.clone(),
+                        P::elector(input.term_length, input.optimistic_views),
+                        relay.clone(),
+                        SECOND,
+                        SECOND * 2,
+                        input.mailbox_size,
+                        input.forwarding,
+                        pending,
+                        recovered,
+                        resolver,
+                        CertifyChoice::Always,
+                        input.handoff,
+                        ReporterWiring::Solo,
+                    ));
+                }
+                let mut finalized = Vec::new();
+                for at in [stalled + SECOND, released - EARLY, last + SECOND * 10] {
+                    context.sleep_until(origin + at).await;
+                    let mut views = Vec::new();
+                    for reporter in &mut reporters {
+                        views.push(reporter.subscribe().await.0.get());
+                    }
+                    finalized.push(views);
+                }
+                let (before, during, after) = (&finalized[0], &finalized[1], &finalized[2]);
+                assert!(before.iter().all(|view| *view > 0), "{finalized:?}");
+                assert_eq!(before, during, "{finalized:?}");
+                assert!(
+                    after
+                        .iter()
+                        .all(|view| *view > before.iter().max().unwrap() + 1),
+                    "{finalized:?}"
+                );
+            });
+        });
+        let calls: Vec<_> = log()
+            .iter()
+            .map(|(_, node, send, receive)| (*node, *send, *receive))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                (1, true, true),
+                (2, true, true),
+                (3, true, true),
+                (2, false, false),
+                (1, false, false),
+                (3, false, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_reads_only_the_tail() {
+        let mut rng = commonware_utils::test_rng();
+        let mut empty = 0;
+        for _ in 0..2_000 {
+            let mut data = vec![0u8; rng.random_range(PLAN_TAIL_BYTES + 1..=200)];
+            rng.fill_bytes(&mut data);
+            let plan = ClogPlan::draw(&data);
+            empty += usize::from(plan.is_empty());
+            for clog in plan.clogs() {
+                assert!(clog.length <= MAX_CLOG_LENGTH);
+                assert!(clog.start.as_millis() % CLOG_STEP.as_millis() == 0);
+                assert!(clog.length.as_millis() % CLOG_STEP.as_millis() == 0);
+            }
+            data[0] ^= 0xff;
+            assert_eq!(ClogPlan::draw(&data), plan);
+            let last = data.len() - 1;
+            let other = data
+                .iter()
+                .enumerate()
+                .map(|(i, byte)| if i == last { byte ^ 0xff } else { *byte })
+                .collect::<Vec<_>>();
+            let _ = ClogPlan::draw(&other);
+        }
+        assert!((800..1_200).contains(&empty), "{empty} empty plans");
+    }
+
+    #[test]
+    fn empty_and_minimal_inputs_have_no_plan() {
+        assert!(ClogPlan::draw(&[]).is_empty());
+        assert_eq!(<FuzzInput as Arbitrary>::size_hint(0).0, 0);
+        let empty = Clogged::<FuzzInput>::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+        assert!(empty.plan.is_empty());
+
+        // An input type with a minimum size: every input of that size has the
+        // empty plan, and some longer ones do not.
+        assert_eq!(<[u8; 4] as Arbitrary>::size_hint(0).0, 4);
+        let mut rng = commonware_utils::test_rng();
+        let mut longer = 0;
+        for _ in 0..200 {
+            let mut data = [0u8; 5];
+            rng.fill_bytes(&mut data);
+            let minimal = Clogged::<[u8; 4]>::arbitrary_take_rest(Unstructured::new(&data[..4]));
+            assert!(minimal.unwrap().plan.is_empty());
+            longer += usize::from(!Clogged::<[u8; 4]>::plan_of(&data).is_empty());
+        }
+        assert!(longer > 0);
+    }
+
+    #[test]
+    fn a_panicking_run_leaves_nothing_armed() {
+        let plan = ClogPlan::new(vec![clog(3, Dir::Both, 1, 2)]);
+        let panicked = std::panic::catch_unwind(|| {
+            Clogged { inner: (), plan }.run(|()| {
+                deterministic::Runner::seeded(1).start(|context| async move {
+                    let _world = World::new(context, LINK).await;
+                    assert!(super::armed() && clogged_run());
+                    panic!("the run fails");
+                })
+            })
+        });
+        assert!(panicked.is_err());
+        assert!(!super::armed());
+        assert!(!clogged_run());
+        // A later unwrapped run on this thread attaches nothing.
+        assert_eq!(exchange(0, Mode::Wrapped), exchange(0, Mode::Raw));
+    }
+}

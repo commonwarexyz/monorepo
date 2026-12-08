@@ -1,3 +1,4 @@
+use crate::clog;
 use commonware_consensus::types::View;
 use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::{Link, Oracle, Receiver, Sender};
@@ -181,15 +182,51 @@ pub async fn apply_partition<P: PublicKey, E: Clock>(
     }
 }
 
+/// Registers channels 0, 1 and 2 of each validator. Each receiver goes through
+/// [`clog::wrap`], so it joins the hold of a clogged run.
 pub async fn register<P: PublicKey, E: Clock>(
     oracle: &mut Oracle<P, E>,
     validators: &[P],
 ) -> HashMap<
     P,
     (
-        (Sender<P, E>, Receiver<P>),
-        (Sender<P, E>, Receiver<P>),
-        (Sender<P, E>, Receiver<P>),
+        (Sender<P, E>, clog::Receiver<P>),
+        (Sender<P, E>, clog::Receiver<P>),
+        (Sender<P, E>, clog::Receiver<P>),
+    ),
+> {
+    register_with(oracle, validators, clog::wrap).await
+}
+
+/// Registers channels 0, 1 and 2 of each validator, as [`register`] does, with
+/// plain receivers that no clog holds.
+pub async fn register_plain<P: PublicKey, E: Clock>(
+    oracle: &mut Oracle<P, E>,
+    validators: &[P],
+) -> HashMap<
+    P,
+    (
+        (Sender<P, E>, clog::Receiver<P>),
+        (Sender<P, E>, clog::Receiver<P>),
+        (Sender<P, E>, clog::Receiver<P>),
+    ),
+> {
+    register_with(oracle, validators, |_, receiver| {
+        clog::Receiver::plain(receiver)
+    })
+    .await
+}
+
+async fn register_with<P: PublicKey, E: Clock>(
+    oracle: &mut Oracle<P, E>,
+    validators: &[P],
+    wrap: impl Fn(&P, Receiver<P>) -> clog::Receiver<P>,
+) -> HashMap<
+    P,
+    (
+        (Sender<P, E>, clog::Receiver<P>),
+        (Sender<P, E>, clog::Receiver<P>),
+        (Sender<P, E>, clog::Receiver<P>),
     ),
 > {
     let mut registrations = HashMap::new();
@@ -198,7 +235,11 @@ pub async fn register<P: PublicKey, E: Clock>(
         let pending = control.register(0, TEST_QUOTA).await.unwrap();
         let recovered = control.register(1, TEST_QUOTA).await.unwrap();
         let resolver = control.register(2, TEST_QUOTA).await.unwrap();
-        registrations.insert(validator.clone(), (pending, recovered, resolver));
+        let wrapped = |(sender, receiver)| (sender, wrap(validator, receiver));
+        registrations.insert(
+            validator.clone(),
+            (wrapped(pending), wrapped(recovered), wrapped(resolver)),
+        );
     }
     registrations
 }

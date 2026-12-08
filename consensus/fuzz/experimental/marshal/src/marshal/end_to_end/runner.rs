@@ -95,7 +95,7 @@ use commonware_consensus::{
     types::{Epoch, Height, Participant, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, PINNED_OPTIMISTIC_VIEWS,
+    BYZANTINE_IDX, FAULT_PHASE, PINNED_OPTIMISTIC_VIEWS, clog,
     continuation::{
         Channel, Hook, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized, tap_reporter,
     },
@@ -294,6 +294,9 @@ async fn run_liveness_phases<BL, KEY>(
         .collect();
     let phase1_early_complete =
         wait_for_targets(context, honest_apps, &phase1_targets, FAULT_PHASE).await;
+    if phase1_early_complete {
+        clog::release_all().await;
+    }
 
     if !phase1_early_complete {
         // Highest height deliverable in this single-epoch harness (the
@@ -321,6 +324,7 @@ async fn run_liveness_phases<BL, KEY>(
         // GST heals the network topology. The byzantine `Disrupter` stays
         // active (its process faults are not gated by GST).
         apply_partition(oracle, participants, None, &LINK).await;
+        clog::release_all().await;
 
         // Phase 2: each honest marshal must reach its target within the
         // post-GST window.
@@ -1378,10 +1382,11 @@ where
                 let control = oracle.control(validator.clone());
                 let rng = disrupter_rng.take().expect("one byzantine node");
                 if poison {
-                    let backfill = control
+                    let (backfill_sender, backfill_receiver) = control
                         .register(1, TEST_QUOTA)
                         .await
                         .expect("byzantine backfill channel registration failed");
+                    let backfill = (backfill_sender, clog::wrap(validator, backfill_receiver));
                     drop(coding_disrupter::start_backfill_poison::<P>(
                         validator_ctx.child("poisoner"),
                         schemes.clone(),
@@ -1392,10 +1397,11 @@ where
                     ));
                     continue;
                 }
-                let shards = control
+                let (shard_sender, shard_receiver) = control
                     .register(2, TEST_QUOTA)
                     .await
                     .expect("byzantine shard channel registration failed");
+                let shards = (shard_sender, clog::wrap(validator, shard_receiver));
                 let (vote, certificate, resolver) =
                     register_engine_networks::<P>(&oracle, validator.clone()).await;
                 let faults = CodingFaults {

@@ -45,6 +45,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX,
     byzantine::{self, Counting},
+    clog,
     continuation::{MarkedReceiver, Marker},
     simplex::Simplex,
 };
@@ -52,7 +53,7 @@ use commonware_cryptography::{Digestible as _, Sha256, sha256::Digest as Sha256D
 use commonware_macros::select;
 use commonware_p2p::{
     Receiver as _, Recipients, Sender as _,
-    simulated::{Oracle, Receiver, Sender},
+    simulated::{Oracle, Sender},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Handle, Spawner as _, Supervisor as _, deterministic};
@@ -160,7 +161,7 @@ pub(crate) enum Attack<P: Simplex> {
 /// next such view is tried), and goes out at once; there is no attack once its height
 /// would leave epoch 0, or once `votes` closes. `attacked` is set when the attack goes out.
 pub(crate) struct Live<P: Simplex> {
-    pub(crate) votes: Receiver<PublicKeyOf<P>>,
+    pub(crate) votes: clog::Receiver<PublicKeyOf<P>>,
     pub(crate) after: View,
     pub(crate) term_length: TermLength,
     pub(crate) led: Box<dyn Fn(View) -> bool + Send>,
@@ -266,11 +267,12 @@ pub(crate) async fn start<P: Simplex>(
     pressure: PressureSlot<P>,
     stamps: Option<BlockStamps>,
 ) {
-    let broadcast = oracle
+    let (broadcast_sender, broadcast_receiver) = oracle
         .control(byzantine.clone())
         .register(2, TEST_QUOTA)
         .await
         .expect("byzantine block-gossip channel registration failed");
+    let broadcast = (broadcast_sender, clog::wrap(&byzantine, broadcast_receiver));
     // The gossip engine detaches: it stops once the dissemination is done.
     drop(start_with::<P>(
         context,
@@ -313,7 +315,7 @@ pub(crate) fn start_with<P: Simplex>(
     vote_sender: Sender<PublicKeyOf<P>, deterministic::Context>,
     (broadcast_sender, broadcast_receiver): (
         Sender<PublicKeyOf<P>, deterministic::Context>,
-        Receiver<PublicKeyOf<P>>,
+        clog::Receiver<PublicKeyOf<P>>,
     ),
     marker: Option<Marker>,
     attack: Attack<P>,

@@ -90,6 +90,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_simplex_cert_mock_byzzfuzz`
 - `exp_simplex_cert_mock_chaos`
 - `exp_simplex_cert_mock_chaos_twins`
+- `exp_simplex_cert_mock_clog`
 - `exp_simplex_cert_mock_faulty_net`
 - `exp_simplex_cert_mock_flood`
 - `exp_simplex_cert_mock_hb`
@@ -98,6 +99,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_simplex_cert_mock_shuffled_twins_mutator`
 - `exp_simplex_cert_mock_state_cov`
 - `exp_simplex_cert_mock_twins_campaign`
+- `exp_simplex_cert_mock_twins_campaign_clog`
 - `exp_simplex_cert_mock_twins_campaign_audit`
 - `exp_simplex_cert_mock_twins_campaign_hb`
 - `exp_simplex_cert_mock_twins_campaign_state_cov`
@@ -113,12 +115,15 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_marshal_e2e_coding_app_cert_mock_twins`
 - `exp_marshal_e2e_coding_app_cert_mock_twins_ring`
 - `exp_marshal_e2e_coding_cert_mock_disrupter`
+- `exp_marshal_e2e_coding_cert_mock_disrupter_clog`
 - `exp_marshal_e2e_coding_cert_mock_poison`
 - `exp_marshal_e2e_standard_app_cert_mock_twins`
+- `exp_marshal_e2e_standard_app_cert_mock_twins_clog`
 - `exp_marshal_e2e_standard_app_cert_mock_twins_ring`
 - `exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination`
 - `exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter`
+- `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring`
 - `exp_marshal_e2e_standard_deferred_cert_mock_poison`
 - `exp_marshal_e2e_standard_deferred_cert_mock_scenarios`

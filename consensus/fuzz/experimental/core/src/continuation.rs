@@ -364,11 +364,11 @@ pub struct MarshalInbound {
 pub type MarshalChannels<K> = (
     (
         commonware_p2p::simulated::Sender<K, deterministic::Context>,
-        commonware_p2p::simulated::Receiver<K>,
+        crate::clog::Receiver<K>,
     ),
     (
         commonware_p2p::simulated::Sender<K, deterministic::Context>,
-        commonware_p2p::simulated::Receiver<K>,
+        crate::clog::Receiver<K>,
     ),
 );
 
@@ -1925,9 +1925,9 @@ type Senders<K> = (
     commonware_p2p::simulated::Sender<K, deterministic::Context>,
 );
 type Receivers<K> = (
-    commonware_p2p::simulated::Receiver<K>,
-    commonware_p2p::simulated::Receiver<K>,
-    commonware_p2p::simulated::Receiver<K>,
+    crate::clog::Receiver<K>,
+    crate::clog::Receiver<K>,
+    crate::clog::Receiver<K>,
 );
 
 /// The compromised identity's marshal channels while the prefix acts as it.
@@ -1935,10 +1935,7 @@ type MarshalSenders<K> = (
     commonware_p2p::simulated::Sender<K, deterministic::Context>,
     commonware_p2p::simulated::Sender<K, deterministic::Context>,
 );
-type MarshalReceivers<K> = (
-    commonware_p2p::simulated::Receiver<K>,
-    commonware_p2p::simulated::Receiver<K>,
-);
+type MarshalReceivers<K> = (crate::clog::Receiver<K>, crate::clog::Receiver<K>);
 
 /// The runner's state, which the [PrefixContext] reaches only while it is valid.
 struct Shared<P: Simplex> {
@@ -3772,9 +3769,15 @@ mod tests {
             let mut marshal = std::collections::HashMap::new();
             for key in &participants {
                 let control = oracle.control(key.clone());
-                let backfill = control.register(3, QUOTA).await.unwrap();
-                let broadcast = control.register(4, QUOTA).await.unwrap();
-                marshal.insert(key.clone(), (backfill, broadcast));
+                let (backfill, backfill_receiver) = control.register(3, QUOTA).await.unwrap();
+                let (broadcast, broadcast_receiver) = control.register(4, QUOTA).await.unwrap();
+                marshal.insert(
+                    key.clone(),
+                    (
+                        (backfill, crate::clog::Receiver::plain(backfill_receiver)),
+                        (broadcast, crate::clog::Receiver::plain(broadcast_receiver)),
+                    ),
+                );
             }
             Self {
                 oracle,
@@ -4158,8 +4161,11 @@ mod tests {
             );
             let byzantine = &net.participants[0];
             let control = net.oracle.control(byzantine.clone());
-            net.engine.get_mut(byzantine).unwrap().0 = control.register(0, quota).await.unwrap();
-            net.marshal.get_mut(byzantine).unwrap().0 = control.register(3, quota).await.unwrap();
+            let plain = |(sender, receiver)| (sender, crate::clog::Receiver::plain(receiver));
+            net.engine.get_mut(byzantine).unwrap().0 =
+                plain(control.register(0, quota).await.unwrap());
+            net.marshal.get_mut(byzantine).unwrap().0 =
+                plain(control.register(3, quota).await.unwrap());
             let watch = Watch::default();
             let accepted = Arc::new(AtomicU64::new(0));
             let counted = accepted.clone();

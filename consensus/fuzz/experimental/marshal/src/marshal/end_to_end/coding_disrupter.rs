@@ -96,7 +96,7 @@ type ShardOf<P> = Shard<CodingB<P>, CodingSchemeOf, Sha256>;
 /// A marshal channel registered for the Byzantine identity.
 pub(crate) type MarshalNetwork<P> = (
     simulated::Sender<PublicKeyOf<P>, deterministic::Context>,
-    simulated::Receiver<PublicKeyOf<P>>,
+    commonware_consensus_fuzz_core::clog::Receiver<PublicKeyOf<P>>,
 );
 
 /// Whether the Byzantine identity leads a view.
@@ -466,7 +466,7 @@ fn unknown_commitment<P: Simplex>(commitment: &CommitmentOf<P>) -> CommitmentOf<
 async fn disrupt_shards<P: Simplex>(
     scheme: SchemeOf<P>,
     mut sender: impl Sender<PublicKey = PublicKeyOf<P>>,
-    mut receiver: simulated::Receiver<PublicKeyOf<P>>,
+    mut receiver: commonware_consensus_fuzz_core::clog::Receiver<PublicKeyOf<P>>,
     mut rng: FuzzRng,
     stale: Option<Arc<Mutex<Option<Bytes>>>>,
 ) where

@@ -44,7 +44,7 @@ use commonware_consensus::{
     types::{TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, N4F0C4, ReporterWiring, build_validator_with_reporter,
+    BlockFilterChoice, CertifyChoice, N4F0C4, ReporterWiring, build_validator_with_reporter, clog,
     setup_network,
     simplex::{Simplex, SimplexCertificateMock},
     state_bounds,
@@ -736,6 +736,7 @@ fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Obse
                 links.relink(&mut recorder, &context).await;
             }
         }
+        clog::release_all().await;
 
         // `T`. A planted silence replaces the validator's monitor with one whose
         // sender is held and never used.
