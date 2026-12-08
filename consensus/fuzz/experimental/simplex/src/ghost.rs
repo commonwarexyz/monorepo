@@ -21,8 +21,8 @@
 //! copy is released.
 
 use crate::{
-    check_state_bounds, gst_of, invariants, reach_gst, should_bound_standard_liveness,
-    whole_run_engines,
+    check_state_bounds, gst_of, invariants, join_finalizers, post_gst_window, reach_gst,
+    runtime_config, should_bound_standard_liveness, whole_run_engines,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::{Feedback, Unreliable};
@@ -37,8 +37,8 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES,
-    MAX_SLEEP_DURATION, N4F0C4, N4F1C3, PublicKeyOf, block_relay, bounded_fuzz_runtime_config,
-    clog, continuation, default_link, setup_network, simplex,
+    MAX_SLEEP_DURATION, N4F0C4, N4F1C3, PublicKeyOf, block_relay, clog, continuation, default_link,
+    setup_network, simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter_in,
     utils::{Action, Partition, link_peers, register_plain},
@@ -50,7 +50,6 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Clock, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZUsize, sync::Mutex};
-use futures::future::join_all;
 use rand::Rng as _;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -413,7 +412,8 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
     let ghost = plan.ghost;
     let tape = input.tape.clone();
     let input = effective(&input);
-    let cfg = bounded_fuzz_runtime_config(&tape, input.required_containers, 0);
+    let gst = gst_of(&input, false);
+    let cfg = runtime_config(&tape, &input, gst);
     deterministic::Runner::new(cfg).start(move |mut context| async move {
         let config = input.configuration;
         let n = config.n as usize;
@@ -423,7 +423,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         // Cluster 1: the cluster under test.
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
-        let gst = gst_of(&context, &input, false);
+        let gst = gst.map(|after| context.current() + after);
         let relay = Arc::new(block_relay::Relay::new());
         relay.set_certify_requires_block(false);
 
@@ -598,18 +598,21 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             });
         }
 
-        let target = match gst {
+        let (target, heal) = match gst {
             Some(at) => {
-                let target =
+                let heal =
                     reach_gst(&context, at, &oracle, &participants, None, None, &mut reporters)
                         .await;
-                should_bound_standard_liveness(&input).then_some(target)
+                (
+                    should_bound_standard_liveness(&input).then_some(heal.target),
+                    Some(heal),
+                )
             }
             None if should_bound_standard_liveness(&input) => {
                 clog::settle().await;
-                Some(input.required_containers)
+                (Some(input.required_containers), None)
             }
-            None => None,
+            None => (None, None),
         };
         if let Some(target) = target {
             let mut finalizers = Vec::new();
@@ -627,7 +630,15 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
                         }),
                 );
             }
-            join_all(finalizers).await;
+            let window = post_gst_window(input.required_containers);
+            join_finalizers(
+                &context,
+                finalizers,
+                heal.as_ref().map(|heal| (heal, window)),
+                &participants,
+                &mut reporters,
+            )
+            .await;
         } else {
             context.sleep(MAX_SLEEP_DURATION).await;
         }
@@ -1012,6 +1023,24 @@ mod tests {
         // engine of cluster 1 finalized view 1.
         assert_eq!(crate::tests::HEALS.take(), vec![1]);
         assert!(evidence.finalized_cluster1 >= 1);
+    }
+
+    #[test]
+    fn static_split_without_progress_after_gst_names_its_failure() {
+        let mut input = explicit(0, &[]);
+        input.base.partition =
+            Partition::Static(commonware_consensus_fuzz_core::utils::SetPartition::n4(5));
+        input.base.required_containers = commonware_consensus_fuzz_core::MAX_REQUIRED_CONTAINERS;
+        let message = crate::tests::panic_without_progress_after_gst(|| {
+            run_observed::<P>(input);
+        });
+        assert!(
+            message.starts_with(
+                "simplex: no progress after GST within 420s: target=18446744073709551615;"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("now=0}"), "{message}");
     }
 
     #[test]

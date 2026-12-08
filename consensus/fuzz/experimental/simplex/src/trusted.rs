@@ -863,8 +863,9 @@ mod tests {
         stage.handoff = Handoff::Stage(());
         let standard = [
             (connected, "be7a0558"),
-            // The adaptive cut heals at its GST and checks progress after it.
-            (adaptive, "ecfbc620"),
+            // The adaptive cut heals at its GST and checks progress after it; the
+            // alarm of its post-GST window changes the schedule of the runtime.
+            (adaptive, "3f4f3005"),
             (honest, "c3adbdf0"),
             (vote, "98c0e330"),
             (stage, "57e82ee5"),

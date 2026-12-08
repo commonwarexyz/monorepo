@@ -99,7 +99,7 @@ pub const FUZZ_RUNTIME_TIMEOUT_FLOOR: Duration = Duration::from_secs(360);
 /// facing an equivocating twin, where a nullify inside a term withholds
 /// finalize votes for the rest of that term (see `Same-Term Vote Safety` in
 /// [commonware_consensus::simplex]), so a finalization costs several views.
-const FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER: Duration = Duration::from_secs(14);
+pub const FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER: Duration = Duration::from_secs(14);
 /// Budget per view of a twins run's scripted adversarial prefix, sized for a
 /// term that stalls rather than one that certifies promptly.
 const FUZZ_RUNTIME_TIMEOUT_PER_PREFIX_VIEW: Duration = Duration::from_secs(3);

@@ -33,9 +33,9 @@ use commonware_consensus::{
 pub use commonware_consensus_fuzz_core::FuzzInput;
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertCfgOf, CertifyChoice, Configuration, EPOCH, FAULT_PHASE, FUZZ_LOG_ENV,
-    MAX_SLEEP_DURATION, Mode, N4F0C4, N4F1C3, NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE,
-    PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS, TwinsBackend, TwinsCase, TwinsDisrupter,
-    TwinsElector, TwinsReporter, TwinsSetup, TwinsTopology, block_relay,
+    FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, Mode, N4F0C4, N4F1C3, NetworkChannels,
+    PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS, TwinsBackend,
+    TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup, TwinsTopology, block_relay,
     bounded_fuzz_runtime_config, clog, continuation, default_link,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
@@ -55,6 +55,7 @@ pub use commonware_consensus_fuzz_core::{
 use commonware_cryptography::{
     PublicKey, Sha256, certificate::Verifier, sha256::Digest as Sha256Digest,
 };
+use commonware_macros::select;
 use commonware_p2p::simulated::{Link, Oracle, SplitTarget};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
@@ -71,7 +72,7 @@ use futures::future::join_all;
 use rand::RngExt as _;
 use std::{
     collections::{BTreeMap, HashSet},
-    fmt,
+    fmt::{self, Write as _},
     num::NonZeroUsize,
     panic,
     sync::{
@@ -195,23 +196,60 @@ fn gst_after(raw_bytes: &[u8]) -> Duration {
     Duration::from_secs(stream.random_range(1..=FAULT_PHASE.as_secs()))
 }
 
-/// The GST of a run that starts now: only a run whose network is cut (a static
-/// or adaptive partition) and that is not a trusted continuation has one.
-fn gst_of(
-    context: &deterministic::Context,
-    input: &FuzzInput,
-    trusted: bool,
-) -> Option<SystemTime> {
-    (!trusted && !input.partition.is_connected())
-        .then(|| context.current() + gst_after(&input.raw_bytes))
+/// When the network of a run heals, counted from its network setup (see
+/// [`gst_after`]): only a run whose network is cut (a static or adaptive
+/// partition) and that is not a trusted continuation has a GST.
+fn gst_of(input: &FuzzInput, trusted: bool) -> Option<Duration> {
+    (!trusted && !input.partition.is_connected()).then(|| gst_after(&input.raw_bytes))
+}
+
+/// The shortest post-GST window (see [`post_gst_window`]).
+const POST_GST_WINDOW_FLOOR: Duration = Duration::from_secs(300);
+
+/// How much later than the end of its post-GST window the runtime of a cut run
+/// times out, so that the named failure of [`join_finalizers`] comes first.
+const POST_GST_DEADLINE_MARGIN: Duration = Duration::from_secs(60);
+
+/// How long after its GST a cut run has to reach its progress target:
+/// `max(300 s, 14 s x required_containers)`.
+fn post_gst_window(required_containers: u64) -> Duration {
+    FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER
+        .saturating_mul(u32::try_from(required_containers).unwrap_or(u32::MAX))
+        .max(POST_GST_WINDOW_FLOOR)
+}
+
+/// The runtime of a standard or Ghost run of `input` on the tape `tape`:
+/// [`bounded_fuzz_runtime_config`], except that a run with a `gst` (see
+/// [`gst_of`]) times out at `gst` plus [`post_gst_window`] plus
+/// [`POST_GST_DEADLINE_MARGIN`].
+fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> deterministic::Config {
+    let cfg = bounded_fuzz_runtime_config(tape, input.required_containers, 0);
+    match gst {
+        Some(gst) => cfg.with_timeout(Some(
+            gst + post_gst_window(input.required_containers) + POST_GST_DEADLINE_MARGIN,
+        )),
+        None => cfg,
+    }
+}
+
+/// A cut run at its GST, as [`reach_gst`] found it.
+struct Heal {
+    /// The GST.
+    at: SystemTime,
+    /// The progress target: one above the highest view any reporter had
+    /// finalized at GST.
+    target: u64,
+    /// The view each reporter had finalized at GST, in reporter order.
+    views: Vec<u64>,
 }
 
 /// Waits until `at`, then ends the network faults of a cut run: stops the
 /// `scheduler`, sets `healed` (the block relay filter's partition part), restores
-/// the full mesh and releases every clog. Returns the progress target: one above
-/// the highest view any reporter had finalized at `at`. The caller requires it
-/// only when [`should_bound_standard_liveness`] holds; a run that withholds a
-/// block heals but checks only safety.
+/// the full mesh and releases every clog. Returns each reporter's finalized view
+/// at `at` and the progress target. The caller requires the target only when
+/// [`should_bound_standard_liveness`] holds, within [`post_gst_window`] (see
+/// [`join_finalizers`]); a run that withholds a block heals but checks only
+/// safety.
 async fn reach_gst<K, R>(
     context: &deterministic::Context,
     at: SystemTime,
@@ -220,7 +258,7 @@ async fn reach_gst<K, R>(
     scheduler: Option<Handle<()>>,
     healed: Option<&AtomicBool>,
     reporters: &mut [(K, R)],
-) -> u64
+) -> Heal
 where
     K: PublicKey,
     R: Monitor<Index = View>,
@@ -230,19 +268,64 @@ where
         scheduler.abort();
         let _ = scheduler.await;
     }
-    let mut baseline = 0;
+    let mut views = Vec::with_capacity(reporters.len());
     for (_, reporter) in reporters.iter_mut() {
         let (latest, _) = reporter.subscribe().await;
-        baseline = baseline.max(latest.get());
+        views.push(latest.get());
     }
     if let Some(healed) = healed {
         healed.store(true, Ordering::Relaxed);
     }
     apply_partition(oracle, participants, None, &default_link()).await;
     clog::release_all().await;
+    let target = views.iter().max().map_or(1, |baseline| baseline + 1);
     #[cfg(test)]
-    tests::HEALS.with_borrow_mut(|heals| heals.push(baseline + 1));
-    baseline + 1
+    tests::HEALS.with_borrow_mut(|heals| heals.push(target));
+    #[cfg(test)]
+    let target = if tests::UNREACHABLE.get() {
+        u64::MAX
+    } else {
+        target
+    };
+    Heal { at, target, views }
+}
+
+/// Waits until every task of `finalizers` has ended. After a GST (`after_gst`
+/// gives the heal and its window), a run whose finalizers have not all ended
+/// when the window closes fails with a named panic: it gives the window, the
+/// target and, for each reporter (`node` is its index in `participants`), its
+/// finalized view at GST and now.
+async fn join_finalizers<K, R>(
+    context: &deterministic::Context,
+    finalizers: Vec<Handle<()>>,
+    after_gst: Option<(&Heal, Duration)>,
+    participants: &[K],
+    reporters: &mut [(K, R)],
+) where
+    K: PublicKey,
+    R: Monitor<Index = View>,
+{
+    let Some((heal, window)) = after_gst else {
+        join_all(finalizers).await;
+        return;
+    };
+    select! {
+        _ = join_all(finalizers) => return,
+        _ = context.sleep_until(heal.at + window) => {},
+    }
+    let mut nodes = String::new();
+    for ((validator, reporter), at_gst) in reporters.iter_mut().zip(&heal.views) {
+        let (now, _) = reporter.subscribe().await;
+        let node = participants
+            .iter()
+            .position(|key| key == validator)
+            .expect("every reporter is a participant");
+        let _ = write!(nodes, " node{node}={{at_gst={at_gst} now={}}}", now.get());
+    }
+    panic!(
+        "simplex: no progress after GST within {window:?}: target={};{nodes}",
+        heal.target
+    );
 }
 
 /// Happens-before sink for a [`SniffingReceiver`].
@@ -647,8 +730,8 @@ fn run_standard_once_with<P: simplex::Simplex>(
     hook: Option<continuation::Hook<P>>,
     engines: Option<knobs::OldTargetEngines<P>>,
 ) -> Option<RunAudit> {
-    let cfg = bounded_fuzz_runtime_config(&input.raw_bytes, input.required_containers, 0);
-    let executor = deterministic::Runner::new(cfg);
+    let gst = gst_of(&input, hook.is_some());
+    let executor = deterministic::Runner::new(runtime_config(&input.raw_bytes, &input, gst));
     let hb_log = happens_before.then(happens_before::capture::EventLog::new);
 
     executor.start(move |mut context| async move {
@@ -662,7 +745,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
 
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
-        let gst = gst_of(&context, &input, hook.is_some());
+        let gst = gst.map(|after| context.current() + after);
         let healed = Arc::new(AtomicBool::new(false));
         let initial_partition = initial_network_partition(&input.partition);
         // A trusted continuation applies the base's network faults at its release.
@@ -886,9 +969,9 @@ fn run_standard_once_with<P: simplex::Simplex>(
         .await;
 
         // A trusted continuation checks safety only and never waits for progress.
-        let target = match gst {
+        let (target, heal) = match gst {
             Some(at) => {
-                let target = reach_gst(
+                let heal = reach_gst(
                     &context,
                     at,
                     &oracle,
@@ -898,13 +981,16 @@ fn run_standard_once_with<P: simplex::Simplex>(
                     &mut reporters,
                 )
                 .await;
-                should_bound_standard_liveness(&input).then_some(target)
+                (
+                    should_bound_standard_liveness(&input).then_some(heal.target),
+                    Some(heal),
+                )
             }
             None if runner.is_none() && should_bound_standard_liveness(&input) => {
                 clog::settle().await;
-                Some(input.required_containers)
+                (Some(input.required_containers), None)
             }
-            None => None,
+            None => (None, None),
         };
         if let Some(target) = target {
             let mut finalizers = Vec::new();
@@ -922,7 +1008,15 @@ fn run_standard_once_with<P: simplex::Simplex>(
                         }),
                 );
             }
-            join_all(finalizers).await;
+            let window = post_gst_window(input.required_containers);
+            join_finalizers(
+                &context,
+                finalizers,
+                heal.as_ref().map(|heal| (heal, window)),
+                &participants,
+                &mut reporters,
+            )
+            .await;
         } else {
             context.sleep(MAX_SLEEP_DURATION).await;
         }
@@ -1100,8 +1194,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     notarize_omission: Option<NotarizeOmission>,
     hook: Option<continuation::Hook<P>>,
 ) -> AuditRun {
-    let cfg = bounded_fuzz_runtime_config(&input.raw_bytes, input.required_containers, 0);
-    let executor = deterministic::Runner::new(cfg);
+    let gst = gst_of(&input, hook.is_some());
+    let executor = deterministic::Runner::new(runtime_config(&input.raw_bytes, &input, gst));
 
     executor.start(move |mut context| async move {
         if matches!(input.partition, Partition::Adaptive(_)) {
@@ -1114,7 +1208,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
 
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
-        let gst = gst_of(&context, &input, hook.is_some());
+        let gst = gst.map(|after| context.current() + after);
         let healed = Arc::new(AtomicBool::new(false));
         let initial_partition = initial_network_partition(&input.partition);
         // A trusted continuation applies the base's network faults at its release.
@@ -1324,9 +1418,9 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         .await;
 
         // A trusted continuation checks safety only and never waits for progress.
-        let target = match gst {
+        let (target, heal) = match gst {
             Some(at) => {
-                let target = reach_gst(
+                let heal = reach_gst(
                     &context,
                     at,
                     &oracle,
@@ -1336,13 +1430,16 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     &mut reporters,
                 )
                 .await;
-                should_bound_standard_liveness(&input).then_some(target)
+                (
+                    should_bound_standard_liveness(&input).then_some(heal.target),
+                    Some(heal),
+                )
             }
             None if runner.is_none() && should_bound_standard_liveness(&input) => {
                 clog::settle().await;
-                Some(input.required_containers)
+                (Some(input.required_containers), None)
             }
-            None => None,
+            None => (None, None),
         };
         if let Some(target) = target {
             let mut finalizers = Vec::new();
@@ -1366,7 +1463,15 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                         }),
                 );
             }
-            join_all(finalizers).await;
+            let window = post_gst_window(input.required_containers);
+            join_finalizers(
+                &context,
+                finalizers,
+                heal.as_ref().map(|heal| (heal, window)),
+                &participants,
+                &mut reporters,
+            )
+            .await;
         } else {
             context.sleep(MAX_SLEEP_DURATION).await;
         }
@@ -3169,6 +3274,10 @@ mod tests {
         /// The progress target of each GST reached on this thread, in order.
         pub(super) static HEALS: std::cell::RefCell<Vec<u64>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// Makes the progress target of each later GST on this thread
+        /// unreachable, as a run that cannot progress after its GST.
+        pub(super) static UNREACHABLE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
     }
     const PROPERTY_TEST_CONTAINERS: u64 = 30;
     const TERM_LENGTH_BOUNDARIES: [TermLength; 2] = [TermLength::ONE, TermLength::new(NZU32!(5))];
@@ -3404,6 +3513,76 @@ mod tests {
     }
 
     #[test]
+    fn post_gst_window_scales_with_the_required_containers() {
+        assert_eq!(
+            post_gst_window(MIN_REQUIRED_CONTAINERS),
+            Duration::from_secs(300)
+        );
+        assert_eq!(post_gst_window(21), Duration::from_secs(300));
+        assert_eq!(post_gst_window(22), Duration::from_secs(308));
+        assert_eq!(
+            post_gst_window(MAX_REQUIRED_CONTAINERS),
+            Duration::from_secs(420)
+        );
+    }
+
+    /// Runs `run` with every GST's progress target unreachable and returns its
+    /// panic message.
+    pub(crate) fn panic_without_progress_after_gst(run: impl FnOnce()) -> String {
+        UNREACHABLE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
+        UNREACHABLE.set(false);
+        let payload = result.expect_err("a run without progress after GST must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn cut_run_without_progress_after_gst_names_its_failure() {
+        // A 2-2 cut with the most containers: its window (420 s) is as long as the
+        // deadline of a connected run, so the named failure comes first only
+        // because a cut run's deadline is GST + window + margin.
+        let input = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE)
+        };
+        let standard = panic_without_progress_after_gst(|| {
+            let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+                input.clone(),
+                false,
+                false,
+                false,
+                None,
+                None,
+            );
+        });
+        let audited = panic_without_progress_after_gst(|| {
+            let _ = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
+                input, None, None,
+            );
+        });
+        for message in [standard, audited] {
+            assert!(
+                message.starts_with(
+                    "simplex: no progress after GST within 420s: target=18446744073709551615;"
+                ),
+                "{message}"
+            );
+            // Nothing was finalized at GST, and every honest node finalized after it.
+            for node in 1..=3 {
+                assert!(
+                    message.contains(&format!(" node{node}={{at_gst=0 now=")),
+                    "{message}"
+                );
+            }
+            assert!(!message.contains("now=0}"), "{message}");
+        }
+    }
+
+    #[test]
     fn cut_with_a_quorum_must_pass_its_views_at_gst() {
         // {0} | {1,2,3}: the three honest nodes keep a quorum and finalize before GST.
         let input = FuzzInput {
@@ -3442,7 +3621,7 @@ mod tests {
             let healed = AtomicBool::new(false);
             let mut reporters: Vec<(PublicKeyOf<P>, crate::ghost::Recorder<P>)> = Vec::new();
             let at = context.current() + Duration::from_secs(1);
-            let target = reach_gst(
+            let heal = reach_gst(
                 &context,
                 at,
                 &oracle,
@@ -3452,7 +3631,7 @@ mod tests {
                 &mut reporters,
             )
             .await;
-            assert_eq!(target, 1);
+            assert_eq!(heal.target, 1);
             assert!(healed.load(Ordering::Relaxed));
             let stopped = ticks.load(Ordering::Relaxed);
             context.sleep(Duration::from_secs(1)).await;
