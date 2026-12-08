@@ -11,10 +11,8 @@ use commonware_consensus::{
     simplex::scheme::{self, either::Side},
     types::{Epoch, FixedEpocher},
 };
-use commonware_cryptography::{
-    ml_dsa::{self, MlDsa65},
-    ml_kem::MlKem768,
-};
+use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
+use commonware_cryptography_ml_kem::MlKem768;
 use commonware_runtime::Quota;
 use commonware_utils::{NZU16, NZU32, NZU64, NZUsize};
 use std::{

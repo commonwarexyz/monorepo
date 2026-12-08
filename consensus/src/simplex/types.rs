@@ -2378,10 +2378,10 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::mocks::Fixture,
-        ml_dsa::MlDsa65,
         sha256::Digest as Sha256,
     };
     use commonware_cryptography_falcon::Falcon512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_parallel::Sequential;
     use commonware_utils::{Faults, N3f1, TestRng, test_rng};
 

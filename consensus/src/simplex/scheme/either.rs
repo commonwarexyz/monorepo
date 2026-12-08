@@ -45,9 +45,9 @@ use commonware_cryptography::{
     Digest, PublicKey,
     bls12381::primitives::variant::Variant as BlsVariant,
     certificate::{self, AssemblyError, Attestation, Membership, Scoped, Verification, Verifier},
-    ml_dsa::Variant as MlDsaVariant,
 };
 use commonware_cryptography_falcon::Variant as FalconVariant;
+use commonware_cryptography_ml_dsa::Variant as MlDsaVariant;
 use commonware_parallel::Strategy;
 use commonware_utils::{N3f1, iter::NonEmpty, ordered::Set, sync::RwLock};
 use rand_core::CryptoRng;

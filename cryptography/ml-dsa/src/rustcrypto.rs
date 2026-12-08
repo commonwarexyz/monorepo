@@ -1,6 +1,6 @@
 //! Pure Rust implementation of FIPS 204 from the [ml-dsa](https://crates.io/crates/ml-dsa) crate.
 
-use super::{
+use crate::{
     MlDsa44, MlDsa65, MlDsa87,
     scheme::{SEED_LENGTH, private::Backend},
 };

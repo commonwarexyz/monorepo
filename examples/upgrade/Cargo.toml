@@ -20,6 +20,8 @@ commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
 commonware-macros.workspace = true
 commonware-math.workspace = true
 commonware-p2p.workspace = true

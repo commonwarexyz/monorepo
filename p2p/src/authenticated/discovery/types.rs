@@ -891,9 +891,10 @@ mod tests {
     };
     use commonware_codec::{Decode, DecodeExt};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, ed25519, ml_dsa,
+        ChaCha20Poly1305, Signer, ed25519,
         secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
+    use commonware_cryptography_ml_dsa as ml_dsa;
     use commonware_math::algebra::Random;
     use commonware_runtime::{Clock, IoBuf, IoBufs, Runner, deterministic};
     use commonware_stream::{

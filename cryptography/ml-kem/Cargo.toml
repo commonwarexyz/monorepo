@@ -1,0 +1,55 @@
+[package]
+name = "commonware-cryptography-ml-kem"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "ML-KEM (FIPS 203) key encapsulation mechanism backed by aws-lc."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/ml-kem"
+documentation = "https://docs.rs/commonware-cryptography-ml-kem"
+
+[lints]
+workspace = true
+
+[dependencies]
+arbitrary = { workspace = true, optional = true }
+commonware-codec.workspace = true
+commonware-cryptography.workspace = true
+commonware-macros.workspace = true
+commonware-utils.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+# aws-lc-sys's pregenerated `all-bindings` expose EVP_PKEY_keygen_deterministic and
+# EVP_PKEY_encapsulate_deterministic directly with no custom #[link_name] declarations.
+aws-lc-sys = { workspace = true, features = ["all-bindings"] }
+
+[dev-dependencies]
+commonware-conformance.workspace = true
+commonware-formatting.workspace = true
+commonware-utils = { workspace = true, features = ["std"] }
+rstest.workspace = true
+
+[lib]
+bench = false
+
+[features]
+default = ["std"]
+arbitrary = [
+	"commonware-codec/arbitrary",
+	"commonware-cryptography/arbitrary",
+	"commonware-utils/arbitrary",
+	"dep:arbitrary",
+	"std",
+]
+std = [
+	"commonware-codec/std",
+	"commonware-cryptography/std",
+	"commonware-macros/std",
+	"commonware-utils/std",
+	"zeroize/std",
+]

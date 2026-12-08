@@ -549,7 +549,7 @@
 //!
 //! ### [scheme::ml_dsa]
 //!
-//! [commonware_cryptography::ml_dsa] signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
+//! [commonware_cryptography_ml_dsa] signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
 //! a post-quantum scheme with three parameter sets. ML-DSA-65 has 1952 byte public keys and 3309 byte signatures.
 //! Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
 //! For 34 ML-DSA-65 signers, a certificate is about 112 KB. It runs on aws-lc on x86_64 and aarch64 and on a pure Rust
@@ -977,10 +977,10 @@ mod tests {
         bls12381::primitives::variant::{MinPk, MinSig, Variant},
         certificate::mocks::Fixture,
         ed25519::{PrivateKey, PublicKey},
-        ml_dsa::MlDsa65,
         sha256::{Digest as Sha256Digest, Digest as D},
     };
     use commonware_cryptography_falcon::Falcon512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,

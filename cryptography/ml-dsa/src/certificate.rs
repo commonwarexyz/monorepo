@@ -3,7 +3,11 @@
 //! This module instantiates the [`individual`] certificate scheme with ML-DSA keys and provides a
 //! macro to generate protocol-specific wrappers.
 
-use crate::{certificate::individual, ml_dsa::Signature};
+use crate::Signature;
+use commonware_cryptography::certificate::individual;
+// `impl_certificate_ml_dsa!` reaches the macro it wraps through `$crate`.
+#[doc(hidden)]
+pub use commonware_cryptography::impl_certificate_individual;
 
 /// An [`individual::Certificate`] of ML-DSA signatures.
 pub type Certificate<V> = individual::Certificate<Signature<V>>;
@@ -11,8 +15,8 @@ pub type Certificate<V> = individual::Certificate<Signature<V>>;
 /// Generates an ML-DSA signing scheme wrapper for a specific protocol.
 ///
 /// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
-/// enabled.
+/// implementation, and a `fixture` function for testing when the `mocks` feature of
+/// `commonware-cryptography` is enabled.
 ///
 /// # Parameters
 ///
@@ -42,35 +46,35 @@ pub type Certificate<V> = individual::Certificate<Signature<V>>;
 /// );
 /// ```
 ///
-/// [`Namespace`]: crate::certificate::Namespace
+/// [`Namespace`]: commonware_cryptography::certificate::Namespace
 #[macro_export]
 macro_rules! impl_certificate_ml_dsa {
     ($subject:ty, $namespace:ty, $faults:ty) => {
-        $crate::impl_certificate_individual!(
+        $crate::certificate::impl_certificate_individual!(
             "ML-DSA",
             $subject,
             $namespace,
             $faults,
-            $crate::ml_dsa::PrivateKey<V>,
-            V: $crate::ml_dsa::Variant
+            $crate::PrivateKey<V>,
+            V: $crate::Variant
         );
     };
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::ml_dsa::MlDsa65;
+    use crate::MlDsa65;
 
     // The tests sign with ML-DSA-65.
-    crate::certificate::individual::certificate_tests!(
+    commonware_cryptography::certificate::individual::certificate_tests!(
         impl_certificate_ml_dsa,
-        crate::ml_dsa::PrivateKey<MlDsa65>,
+        crate::PrivateKey<MlDsa65>,
         MlDsa65
     );
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
-        use crate::ml_dsa::{MlDsa44, MlDsa65, MlDsa87, certificate::Certificate};
+        use crate::{MlDsa44, MlDsa65, MlDsa87, certificate::Certificate};
         use commonware_codec::conformance::CodecConformance;
 
         commonware_conformance::conformance_tests! {

@@ -1,5 +1,5 @@
 use super::Selected;
-use crate::Secret;
+use commonware_cryptography::Secret;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
 use bytes::BufMut;
@@ -144,9 +144,9 @@ impl<V: Variant> PrivateKey<V> {
     }
 }
 
-impl<V: Variant> crate::PrivateKey for PrivateKey<V> {}
+impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
 
-impl<V: Variant> crate::Signer for PrivateKey<V> {
+impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
     type Signature = Signature<V>;
     type PublicKey = PublicKey<V>;
 
@@ -233,9 +233,9 @@ impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
     }
 }
 
-impl<V: Variant> crate::PublicKey for PublicKey<V> {}
+impl<V: Variant> commonware_cryptography::PublicKey for PublicKey<V> {}
 
-impl<V: Variant> crate::Verifier for PublicKey<V> {
+impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
     type Signature = Signature<V>;
 
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
@@ -311,7 +311,7 @@ pub struct Signature<V: Variant> {
     raw: V::Signature,
 }
 
-impl<V: Variant> crate::Signature for Signature<V> {}
+impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
 
 impl<V: Variant> Write for Signature<V> {
     fn write(&self, buf: &mut impl BufMut) {
@@ -371,7 +371,7 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
             .take(len)
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(crate::Signer::sign(&private_key, &[], &message))
+        Ok(commonware_cryptography::Signer::sign(&private_key, &[], &message))
     }
 }
 
@@ -426,8 +426,9 @@ impl_fixed_array!(
 mod tests {
     use super::*;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    use crate::ml_dsa::aws_lc;
-    use crate::{Signer as _, Verifier as _, ml_dsa::rustcrypto};
+    use crate::aws_lc;
+    use crate::rustcrypto;
+    use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_codec::{DecodeExt, Encode};
     use commonware_formatting::{from_hex, hex};
     use commonware_utils::TestRng;

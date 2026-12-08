@@ -12,11 +12,9 @@ use commonware_consensus::{
     simplex::scheme::either,
     types::{Epoch, Epocher as _, Height},
 };
-use commonware_cryptography::{
-    Signer as _, ed25519,
-    ml_dsa::{self, MlDsa65},
-    ml_kem::MlKem768,
-};
+use commonware_cryptography::{Signer as _, ed25519};
+use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
+use commonware_cryptography_ml_kem::MlKem768;
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
 use commonware_stream::{
     cups,

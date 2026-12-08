@@ -759,10 +759,10 @@ mod tests {
     use commonware_cryptography::{
         ChaCha20Poly1305, ed25519,
         handshake::sake::Error as HandshakeError,
-        ml_dsa,
-        ml_kem::MlKem768,
         secp256r1::{recoverable, standard as secp256r1},
     };
+    use commonware_cryptography_ml_dsa as ml_dsa;
+    use commonware_cryptography_ml_kem::MlKem768;
     use commonware_runtime::{Runner as _, deterministic, mocks};
     use commonware_utils::{non_empty_vec, sequence::U64};
     use rstest::rstest;

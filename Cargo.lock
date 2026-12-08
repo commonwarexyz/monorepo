@@ -2012,6 +2012,7 @@ dependencies = [
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-cryptography-falcon",
+ "commonware-cryptography-ml-dsa",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2056,7 +2057,6 @@ dependencies = [
  "anyhow",
  "arbitrary",
  "aws-lc-rs",
- "aws-lc-sys",
  "blake3",
  "blst",
  "bytes",
@@ -2083,7 +2083,6 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hashbrown 0.17.1",
- "ml-dsa",
  "num-rational",
  "num-traits",
  "once_cell",
@@ -2175,6 +2174,46 @@ dependencies = [
  "rand 0.10.2",
  "rand_core 0.10.1",
  "sha2 0.11.0",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-ml-dsa"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "aws-lc-rs",
+ "aws-lc-sys",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-utils",
+ "ml-dsa",
+ "rand_core 0.10.1",
+ "rstest",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-ml-kem"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "aws-lc-sys",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "rstest",
  "zeroize",
 ]
 
@@ -2399,6 +2438,8 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-ml-kem",
  "commonware-macros",
  "commonware-math",
  "commonware-parallel",
@@ -2653,6 +2694,8 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-ml-kem",
  "commonware-formatting",
  "commonware-macros",
  "commonware-math",
@@ -2689,6 +2732,8 @@ dependencies = [
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-ml-kem",
  "commonware-macros",
  "commonware-math",
  "commonware-p2p",

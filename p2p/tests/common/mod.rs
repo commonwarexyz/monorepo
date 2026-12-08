@@ -1,11 +1,9 @@
 //! Helpers shared by the integration tests of authenticated networks: the handshake suites of a
 //! staged rollout, the upgraders that run them, and an upgrader that records every connection.
 
-use commonware_cryptography::{
-    ChaCha20Poly1305, Signer, ed25519,
-    ml_dsa::{self, MlDsa65},
-    ml_kem::MlKem768,
-};
+use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
+use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
+use commonware_cryptography_ml_kem::MlKem768;
 use commonware_runtime::{Clock, IoBufs, Sink, Stream, deterministic};
 use commonware_stream::{
     SakeCups, Sender as StreamSender, Upgrader,
