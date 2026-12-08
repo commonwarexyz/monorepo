@@ -746,11 +746,13 @@ stability_scope!(BETA {
     /// Blob names are non-empty byte strings. Passing `None` to [Storage::remove] removes the
     /// entire partition.
     ///
-    /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. An open,
-    /// remove, or scan given an empty blob name or a name beyond these limits returns
-    /// [Error::Io] with [std::io::ErrorKind::InvalidInput] before changing the namespace.
+    /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. Partition
+    /// syntax is checked first, returning [Error::PartitionNameInvalid]. An open, remove, or scan
+    /// given an empty blob name or a name beyond these limits returns [Error::Io] with
+    /// [std::io::ErrorKind::InvalidInput] before changing the namespace.
     ///
-    /// An open that fails while creating a blob can leave an empty partition behind.
+    /// An open that fails while creating a blob can leave an empty partition or a blob file
+    /// visible to [Storage::scan] behind.
     pub trait Storage: Send + Sync + 'static {
         /// The readable/writeable storage buffer that can be opened by this Storage.
         type Blob: Blob;
@@ -854,7 +856,9 @@ stability_scope!(BETA {
         ///
         /// Returns [`Error::PartitionMissing`] if `name` is `None` and the partition does not
         /// exist. Returns [`Error::BlobMissing`] if `name` is `Some` and no such blob is stored,
-        /// whether or not its partition exists.
+        /// whether or not its partition exists. Returns [`Error::Io`] with the operating system's
+        /// error if removing the entry fails for another reason, or [`Error::BlobOpenFailed`] /
+        /// [`Error::BlobSyncFailed`] if making the removal durable fails.
         fn remove(
             &self,
             partition: &str,
@@ -867,8 +871,12 @@ stability_scope!(BETA {
         ///
         /// # Errors
         ///
-        /// Returns [`Error::PartitionMissing`] if the partition does not exist, and
-        /// [`Error::Io`] with the operating system's error if listing the partition fails.
+        /// Returns [`Error::PartitionMissing`] if the partition does not exist,
+        /// [`Error::PartitionCorrupt`] if the partition contains a non-file entry or a
+        /// non-canonical UTF-8 filename (regular entries with undecodable non-UTF-8 names are
+        /// ignored), [`Error::Io`] with the operating system's error if listing the partition
+        /// fails, or [`Error::BlobOpenFailed`] / [`Error::BlobSyncFailed`] if synchronizing the
+        /// partition directory fails.
         fn scan(&self, partition: &str)
         -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send;
 
@@ -1058,10 +1066,11 @@ stability_scope!(BETA {
     ///
     /// # Durability
     ///
-    /// A successful write with [`WriteOptions::SYNC`] makes its submitted bytes durable. A
-    /// successful [`Blob::sync`], or a successful result from a [`Blob::start_sync`] handle,
-    /// makes every write and resize that completed before the sync was requested durable.
-    /// Concurrent or later mutations can still overwrite or truncate those bytes.
+    /// On a stored blob (see [`Storage::remove`]), a successful write with
+    /// [`WriteOptions::SYNC`] makes its submitted bytes durable, and a successful [`Blob::sync`]
+    /// or a successful result from a [`Blob::start_sync`] handle makes every write and resize
+    /// that completed before the sync was requested durable. Concurrent or later mutations can
+    /// still overwrite or truncate those bytes.
     ///
     /// After a crash, a write without either guarantee may be torn: any subset of its bytes
     /// may be durable. Bytes outside the written range remain unchanged, except that a gap the
@@ -1069,9 +1078,13 @@ stability_scope!(BETA {
     ///
     /// # Failures
     ///
-    /// A read or write that the operating system fails returns [`Error::Io`] with its error. A
-    /// write with [`WriteOptions::SYNC`] whose sync fails may return [`Error::BlobSyncFailed`]
-    /// instead.
+    /// A read, write, or open-time header/metadata operation that the operating system fails
+    /// returns [`Error::Io`] with its error, except that header creation may return
+    /// [`Error::BlobResizeFailed`] or [`Error::BlobSyncFailed`]. A resize returns
+    /// [`Error::BlobResizeFailed`] with the operating system's error. A [`Blob::sync`] or
+    /// [`Blob::start_sync`] that the operating system fails returns [`Error::BlobSyncFailed`],
+    /// and a write with [`WriteOptions::SYNC`] whose sync fails returns [`Error::BlobSyncFailed`]
+    /// or [`Error::Io`].
     ///
     /// A write or resize that fails with an error other than [`Error::OffsetOverflow`] may have
     /// changed the blob. A failed [`Blob::sync`], [`Blob::start_sync`] or write with
@@ -1105,9 +1118,10 @@ stability_scope!(BETA {
         ///
         /// # Errors
         ///
-        /// Returns [`Error::OffsetOverflow`] if `len` is not zero and the range's end is not an
-        /// offset a blob can have, even if the range also ends past the end of the blob. A
-        /// zero-length read only requires `offset` plus the header size to fit in `u64`.
+        /// Returns [`Error::OffsetOverflow`] if `len` exceeds what a buffer can hold, or if `len`
+        /// is not zero and the range's end is not an offset a blob can have, even if the range
+        /// also ends past the end of the blob. A zero-length read only requires `offset` plus the
+        /// header size to fit in `u64`.
         ///
         /// Otherwise returns [`Error::BlobInsufficientLength`] if `len` is not zero and the range
         /// ends past the end of the blob.

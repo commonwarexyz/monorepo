@@ -2871,15 +2871,23 @@ mod tests {
                 failure_rate: probability!(1.0),
                 partial_rate: probability!(1.0),
             }));
-        let (result, checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
+        let header = crate::DEFAULT_BLOB_LAYOUT.data_offset();
+        let last = i64::MAX as u64 - header;
+        let (results, checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
             let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
-            blob.resize(i64::MAX as u64 + 1).await
+            [
+                blob.resize(last + 1).await,
+                blob.resize(i64::MAX as u64).await,
+                blob.resize(i64::MAX as u64 + 1).await,
+            ]
         });
         Runner::from(checkpoint).start(|context| async move {
             let (_, size) = context.open("fault_extent", b"blob").await.unwrap();
             assert_eq!(size, 0, "an invalid resize must leave no crash outcome");
         });
-        assert!(matches!(result, Err(Error::OffsetOverflow)));
+        for result in results {
+            assert!(matches!(result, Err(Error::OffsetOverflow)), "{result:?}");
+        }
     }
 
     #[rstest::rstest]
@@ -2902,11 +2910,20 @@ mod tests {
                 }
             };
 
-            // A read ending at the largest file offset draws a fault. One ending past it fails
-            // as the backend rejects it.
-            let last = i64::MAX as u64;
+            // A read ending at the blob's largest file offset draws a fault. One ending past it
+            // fails with OffsetOverflow, including inside the header window below i64::MAX.
+            let header = crate::DEFAULT_BLOB_LAYOUT.data_offset();
+            let last = i64::MAX as u64 - header;
             assert!(matches!(read(last - 1).await, Err(Error::Io(_))));
             assert!(matches!(read(last).await, Err(Error::OffsetOverflow)));
+            assert!(matches!(
+                read(i64::MAX as u64 - 1).await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert!(matches!(
+                read(i64::MAX as u64).await,
+                Err(Error::OffsetOverflow)
+            ));
             if !buffered {
                 assert!(matches!(
                     blob.read_at(0, usize::MAX, ReadOptions::default()).await,

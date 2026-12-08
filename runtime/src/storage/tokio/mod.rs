@@ -224,7 +224,7 @@ impl crate::Storage for Storage {
                     .truncate(false)
                     .open(&path)
                     .map_err(|e| Error::BlobOpenFailed(partition.clone(), hex(&name), e.into()))?;
-                let raw_len = file.metadata().map_err(|_| Error::ReadFailed)?.len();
+                let raw_len = file.metadata()?.len();
 
                 // Handle the header. Existing blobs have their header read. New blobs and blobs
                 // left torn by an interrupted creation get a fresh header written.
@@ -263,8 +263,7 @@ impl crate::Storage for Storage {
                 // With no predecessor work or debt, the captured file's length is final. Otherwise,
                 // it is read below once outstanding work settles and any debt is flushed.
                 if !owed {
-                    logical_size =
-                        file.metadata().map_err(|_| Error::ReadFailed)?.len() - data_offset;
+                    logical_size = file.metadata()?.len() - data_offset;
                 }
 
                 // Construct the blob while still holding the filesystem lock.
@@ -302,8 +301,8 @@ impl crate::Storage for Storage {
             // Make the removal durable in its containing directory. Only a
             // surviving partition regains its cache entry after a successful sync.
             if let Some(name) = &name {
-                let blob_path = path.join(hex(name));
                 // Distinguish a missing blob from other filesystem failures.
+                let blob_path = path.join(hex(name));
                 fs::remove_file(blob_path).map_err(|error| match error.kind() {
                     ErrorKind::NotFound => Error::BlobMissing(partition.clone(), hex(name)),
                     _ => Error::Io(error.into()),

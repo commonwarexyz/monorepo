@@ -3967,29 +3967,33 @@ mod tests {
         assert!(needs_canonicalize);
         assert_eq!(small_mut[2].as_ref(), b"d");
 
+        let empty_zeroed = |cap| {
+            let mut buf = IoBufMut::zeroed(cap);
+            buf.clear();
+            buf
+        };
+
         // `advance_mut_in_chunks` returns whether the request fully fit in writable chunks.
-        let mut writable = [IoBufMut::with_capacity(2), IoBufMut::with_capacity(1)];
+        let mut writable = [empty_zeroed(2), empty_zeroed(1)];
         let mut remaining = 3usize;
-        // SAFETY: We do not read from advanced bytes in this test.
+        // SAFETY: Every chunk's spare capacity was zero-initialized before `clear`.
         let all_advanced = unsafe { advance_mut_in_chunks(&mut writable, &mut remaining) };
         assert!(all_advanced);
         assert_eq!(remaining, 0);
 
         // `advance_mut_in_chunks` should skip non-writable chunks.
-        let mut full = IoBufMut::with_capacity(1);
-        // SAFETY: We only mark initialized capacity and never read bytes.
-        unsafe { full.set_len(full.capacity()) };
-        let mut writable_after_full = [full, IoBufMut::with_capacity(2)];
+        let full = IoBufMut::zeroed(1);
+        let mut writable_after_full = [full, empty_zeroed(2)];
         let mut remaining = 2usize;
-        // SAFETY: We do not read from advanced bytes in this test.
+        // SAFETY: Every chunk's spare capacity was zero-initialized before `clear`.
         let all_advanced =
             unsafe { advance_mut_in_chunks(&mut writable_after_full, &mut remaining) };
         assert!(all_advanced);
         assert_eq!(remaining, 0);
 
-        let mut writable_short = [IoBufMut::with_capacity(1), IoBufMut::with_capacity(1)];
+        let mut writable_short = [empty_zeroed(1), empty_zeroed(1)];
         let mut remaining = 3usize;
-        // SAFETY: We do not read from advanced bytes in this test.
+        // SAFETY: Every chunk's spare capacity was zero-initialized before `clear`.
         let all_advanced = unsafe { advance_mut_in_chunks(&mut writable_short, &mut remaining) };
         assert!(!all_advanced);
         assert_eq!(remaining, 1);
@@ -3997,35 +4001,37 @@ mod tests {
 
     #[test]
     fn test_iobufsmut_advance_mut_success_paths() {
+        let empty_zeroed = |cap| {
+            let mut buf = IoBufMut::zeroed(cap);
+            buf.clear();
+            buf
+        };
+
         // Pair path.
         let mut pair = IoBufsMut {
-            inner: IoBufsMutInner::Pair([IoBufMut::with_capacity(2), IoBufMut::with_capacity(2)]),
+            inner: IoBufsMutInner::Pair([empty_zeroed(2), empty_zeroed(2)]),
         };
-        // SAFETY: We only verify cursor movement (`remaining`) and do not read bytes.
+        // SAFETY: Every chunk's spare capacity was zero-initialized before `clear`.
         unsafe { pair.advance_mut(3) };
         assert_eq!(pair.remaining(), 3);
 
         // Triple path.
         let mut triple = IoBufsMut {
-            inner: IoBufsMutInner::Triple([
-                IoBufMut::with_capacity(1),
-                IoBufMut::with_capacity(1),
-                IoBufMut::with_capacity(1),
-            ]),
+            inner: IoBufsMutInner::Triple([empty_zeroed(1), empty_zeroed(1), empty_zeroed(1)]),
         };
-        // SAFETY: We only verify cursor movement (`remaining`) and do not read bytes.
+        // SAFETY: Every chunk's spare capacity was zero-initialized before `clear`.
         unsafe { triple.advance_mut(2) };
         assert_eq!(triple.remaining(), 2);
 
         // Chunked wrapped-VecDeque path.
         let mut wrapped = VecDeque::with_capacity(5);
-        wrapped.push_back(IoBufMut::with_capacity(1));
-        wrapped.push_back(IoBufMut::with_capacity(1));
-        wrapped.push_back(IoBufMut::with_capacity(1));
-        wrapped.push_back(IoBufMut::with_capacity(1));
-        wrapped.push_back(IoBufMut::with_capacity(1));
+        wrapped.push_back(empty_zeroed(1));
+        wrapped.push_back(empty_zeroed(1));
+        wrapped.push_back(empty_zeroed(1));
+        wrapped.push_back(empty_zeroed(1));
+        wrapped.push_back(empty_zeroed(1));
         let _ = wrapped.pop_front();
-        wrapped.push_back(IoBufMut::with_capacity(1));
+        wrapped.push_back(empty_zeroed(1));
         let (first, second) = wrapped.as_slices();
         assert!(!first.is_empty());
         assert!(!second.is_empty());
@@ -4036,7 +4042,7 @@ mod tests {
             inner: IoBufsMutInner::Chunked(wrapped),
         };
         let before = chunked.remaining_mut();
-        // SAFETY: We only verify cursor movement (`remaining`) and do not read bytes.
+        // SAFETY: Every chunk's spare capacity was zero-initialized before `clear`.
         unsafe { chunked.advance_mut(to_advance) };
         assert_eq!(chunked.remaining(), to_advance);
         assert_eq!(chunked.remaining_mut(), before - to_advance);
@@ -4086,39 +4092,50 @@ mod tests {
     #[test]
     #[should_panic(expected = "cannot advance past end of buffer")]
     fn test_iobufsmut_advance_mut_past_end_pair() {
-        let mut pair = IoBufsMut {
-            inner: IoBufsMutInner::Pair([IoBufMut::with_capacity(1), IoBufMut::with_capacity(1)]),
+        let init_empty = || {
+            let mut b = IoBufMut::zeroed(1);
+            b.clear();
+            b
         };
-        // SAFETY: Intentional panic path coverage.
+        let mut pair = IoBufsMut {
+            inner: IoBufsMutInner::Pair([init_empty(), init_empty()]),
+        };
+        // SAFETY: Available capacity is zero-initialized. Intentional panic past end.
         unsafe { pair.advance_mut(3) };
     }
 
     #[test]
     #[should_panic(expected = "cannot advance past end of buffer")]
     fn test_iobufsmut_advance_mut_past_end_triple() {
-        let mut triple = IoBufsMut {
-            inner: IoBufsMutInner::Triple([
-                IoBufMut::with_capacity(1),
-                IoBufMut::with_capacity(1),
-                IoBufMut::with_capacity(1),
-            ]),
+        let init_empty = || {
+            let mut b = IoBufMut::zeroed(1);
+            b.clear();
+            b
         };
-        // SAFETY: Intentional panic path coverage.
+        let mut triple = IoBufsMut {
+            inner: IoBufsMutInner::Triple([init_empty(), init_empty(), init_empty()]),
+        };
+        // SAFETY: Available capacity is zero-initialized. Intentional panic past end.
         unsafe { triple.advance_mut(4) };
     }
 
     #[test]
     #[should_panic(expected = "cannot advance past end of buffer")]
     fn test_iobufsmut_advance_mut_past_end_chunked() {
+        let init_empty = || {
+            let mut b = IoBufMut::zeroed(1);
+            b.clear();
+            b
+        };
         let mut chunked = IoBufsMut {
             inner: IoBufsMutInner::Chunked(VecDeque::from([
-                IoBufMut::with_capacity(1),
-                IoBufMut::with_capacity(1),
-                IoBufMut::with_capacity(1),
-                IoBufMut::with_capacity(1),
+                init_empty(),
+                init_empty(),
+                init_empty(),
+                init_empty(),
             ])),
         };
-        // SAFETY: Intentional panic path coverage.
+        // SAFETY: Available capacity is zero-initialized. Intentional panic past end.
         unsafe { chunked.advance_mut(5) };
     }
 

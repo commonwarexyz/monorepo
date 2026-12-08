@@ -279,10 +279,7 @@ impl Blob {
                 shared.pending.clear(&shared.key, &identity, &result);
                 result?;
             }
-            shared
-                .metadata()
-                .map(|metadata| metadata.len() - offset)
-                .map_err(|_| Error::ReadFailed)
+            Ok(shared.metadata()?.len() - offset)
         })
         .await
         .map_err(|_| Error::ReadFailed)?
@@ -346,6 +343,10 @@ impl Blob {
         }
 
         while buf.len() != 0 {
+            // On 32-bit Linux glibc, preadv2 takes a 32-bit off_t while pread64 takes 64-bit.
+            let Ok(position) = libc::off_t::try_from(offset) else {
+                return Self::read_exact_cached(file, buf, offset);
+            };
             let iovec = libc::iovec {
                 iov_base: buf.as_mut_ptr().cast(),
                 iov_len: buf.len(),
@@ -353,13 +354,7 @@ impl Blob {
             // SAFETY: `file` owns a valid fd for this call. `iovec` describes the exclusive
             // writable destination borrowed for the duration of the syscall.
             let ret = unsafe {
-                libc::preadv2(
-                    file.as_raw_fd(),
-                    &iovec,
-                    1,
-                    offset.try_into().map_err(|_| Error::OffsetOverflow)?,
-                    libc::RWF_DONTCACHE,
-                )
+                libc::preadv2(file.as_raw_fd(), &iovec, 1, position, libc::RWF_DONTCACHE)
             };
             if ret < 0 {
                 let err = std::io::Error::last_os_error();
@@ -439,8 +434,11 @@ impl Blob {
     }
 
     fn write_single_at(file: &File, offset: u64, buf: &[u8]) -> Result<(), Error> {
-        file.write_all_at(buf, offset)?;
-        Ok(())
+        file.write_all_at(buf, offset)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::WriteZero => Error::WriteFailed,
+                _ => err.into(),
+            })
     }
 
     /// Write `bufs` at `offset`, batching up to [IOVEC_BATCH_SIZE] iovecs per submission.
@@ -470,6 +468,26 @@ impl Blob {
                 "chunks_vectored should produce at least one slice when bufs has remaining"
             );
 
+            // On targets with a 32-bit off_t (such as 32-bit Linux glibc and 32-bit Android),
+            // pwritev/pwritev2 cannot address offsets >= 2 GiB. Fall back to large-file
+            // positioned writes when no per-write durability flag is set.
+            let Ok(position) = libc::off_t::try_from(offset) else {
+                assert!(
+                    flags.is_none(),
+                    "durability flags require offsets representable by pwritev2"
+                );
+                while bufs.has_remaining() {
+                    let chunk = bufs.chunk();
+                    let chunk_len = chunk.len();
+                    Self::write_single_at(file, offset, chunk)?;
+                    bufs.advance(chunk_len);
+                    offset = offset
+                        .checked_add(Widen::widen(chunk_len))
+                        .ok_or(Error::OffsetOverflow)?;
+                }
+                return Ok(());
+            };
+
             cfg_if! {
                 if #[cfg(target_os = "linux")] {
                     let attempted_dont_cache = cache.is_disabled(&file.dont_cache_supported);
@@ -480,7 +498,7 @@ impl Blob {
                             file.as_raw_fd(),
                             io_slices.as_ptr().cast::<libc::iovec>(),
                             io_slices_len as i32,
-                            offset.try_into().map_err(|_| Error::OffsetOverflow)?,
+                            position,
                             flags.unwrap_or(0)
                                 | if attempted_dont_cache { libc::RWF_DONTCACHE } else { 0 },
                         )
@@ -497,7 +515,7 @@ impl Blob {
                             file.as_raw_fd(),
                             io_slices.as_ptr().cast::<libc::iovec>(),
                             io_slices_len as i32,
-                            offset.try_into().map_err(|_| Error::OffsetOverflow)?,
+                            position,
                         )
                     };
                 }
@@ -538,26 +556,27 @@ impl crate::Blob for Blob {
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
         // Reject a range no buffer or file can hold before allocating.
-        read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
+        let physical = read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
 
         // An uncached read first tries a direct read of the range's aligned superset and hands out
         // the aligned allocation narrowed to the range without copying it.
         #[cfg(target_os = "linux")]
         if options.contains(ReadOptions::DONT_CACHE) && len > 0 {
-            let offset = read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
             let file = self.shared.clone();
             return task::spawn_blocking(move || {
-                if let Some(buf) = aio::read_direct(&file, offset, len) {
+                if let Some(buf) = aio::read_direct(&file, physical, len) {
                     return Ok(buf.into());
                 }
 
                 // Otherwise read the range through the page cache into a new buffer, with the
                 // RWF_DONTCACHE hint until the kernel or filesystem rejects it.
-                Ok(Self::read_owned_at(Cache::Disabled, &file, offset, len)?.into())
+                Ok(Self::read_owned_at(Cache::Disabled, &file, physical, len)?.into())
             })
             .await
             .map_err(|_| Error::ReadFailed)?;
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = physical;
 
         self.read_at_buf(offset, len, IoBufMut::with_capacity(len), options)
             .await
@@ -700,7 +719,7 @@ impl crate::Blob for Blob {
 
         // Validate the signed file extent before recording debt or entering the blocking pool.
         // Each submission after partial progress then has a representable offset.
-        offset
+        let end = offset
             .checked_add(Widen::widen(bufs.len()))
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
@@ -723,9 +742,12 @@ impl crate::Blob for Blob {
         // Other SYNC writes finish with a full-file flush.
         cfg_if! {
             if #[cfg(target_os = "linux")] {
-                let flags = (sync && bufs.chunk_count() <= IOVEC_BATCH_SIZE)
+                let flags = (sync
+                    && bufs.chunk_count() <= IOVEC_BATCH_SIZE
+                    && libc::off_t::try_from(end).is_ok())
                     .then_some(libc::RWF_DSYNC);
             } else {
+                let _ = end;
                 let flags = None;
             }
         }
@@ -2201,8 +2223,11 @@ mod tests {
             )
         };
         let path = directory.join("file");
-        crate::storage::shared::check_kernel_errors(&path, open, |blob| {
-            blob.shared.tracker.failure()
+        crate::storage::shared::check_kernel_errors(&path, IOVEC_BATCH_SIZE, open, |blob| {
+            (
+                blob.shared.tracker.is_dirty(),
+                blob.shared.tracker.failure(),
+            )
         })
         .await;
         drop(storage);

@@ -66,6 +66,9 @@ where
     pub start: Start<P::Scheme, C, B>,
 
     /// The prefix to use for all partitions.
+    ///
+    /// Derived cache partition names append up to 56 bytes, so this prefix must be at most
+    /// 199 bytes to stay within `Storage`'s 255-byte partition name limit.
     pub partition_prefix: String,
 
     /// Size of backfill request/response mailbox.
