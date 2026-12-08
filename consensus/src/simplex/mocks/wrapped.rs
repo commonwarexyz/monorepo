@@ -7,8 +7,8 @@ use commonware_codec::{Encode, Read, types::lazy::Lazy};
 use commonware_cryptography::{
     Digest, Hasher as _,
     certificate::{
-        self, AssemblyError, Attestation, Membership, Scheme as CertificateScheme, Verification,
-        Verifier,
+        self, AssemblyError, Attestation, Membership, Scheme as CertificateScheme,
+        StaticCodecConfig, Verification, Verifier,
     },
     sha256::Sha256,
 };
@@ -184,9 +184,9 @@ where
     }
 }
 
-impl<S> commonware_cryptography::certificate::StaticCodecConfig for Scheme<S>
+impl<S> StaticCodecConfig for Scheme<S>
 where
-    S: CertificateScheme + commonware_cryptography::certificate::StaticCodecConfig,
+    S: CertificateScheme + StaticCodecConfig,
 {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
         S::certificate_codec_config_unbounded()
@@ -339,6 +339,7 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::variant::MinPk,
         certificate::{ConstantProvider, Provider as _},
+        ed25519::PublicKey as Ed25519PublicKey,
         sha256::Digest as Sha256Digest,
     };
 
@@ -347,7 +348,7 @@ mod tests {
 
         crate::impl_simplex_multi!(
             Ed25519 => ed25519::Scheme,
-            Multisig => bls12381_multisig::Scheme<commonware_cryptography::ed25519::PublicKey, MinPk>,
+            Multisig => bls12381_multisig::Scheme<Ed25519PublicKey, MinPk>,
         );
     }
 

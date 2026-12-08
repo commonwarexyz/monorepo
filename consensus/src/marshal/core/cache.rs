@@ -1,6 +1,9 @@
 use crate::{
     marshal::core::Variant,
-    simplex::types::{Finalization, Notarization},
+    simplex::{
+        scheme::EpochCfg,
+        types::{Finalization, Notarization},
+    },
     types::{Epoch, Height, Round, View},
 };
 use commonware_codec::{CodecShared, Read};
@@ -52,8 +55,7 @@ struct Cache<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme,
-    <S::Certificate as Read>::Cfg: crate::simplex::scheme::EpochCfg,
+    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
 {
     /// Verified blocks stored by view
     verified_blocks: prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
@@ -85,8 +87,7 @@ impl<R, V, S> Cache<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme,
-    <S::Certificate as Read>::Cfg: crate::simplex::scheme::EpochCfg,
+    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
@@ -122,8 +123,7 @@ pub(crate) struct Manager<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme,
-    <S::Certificate as Read>::Cfg: crate::simplex::scheme::EpochCfg,
+    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
 {
     /// Context
     context: R,
@@ -152,8 +152,7 @@ impl<R, V, S> Manager<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme,
-    <S::Certificate as Read>::Cfg: crate::simplex::scheme::EpochCfg,
+    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
 {
     /// Initialize the cache manager and its metadata store.
     #[boxed]

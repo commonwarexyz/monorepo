@@ -52,14 +52,15 @@ use commonware_cryptography::{
         Subject as CertificateSubject, Verifier,
     },
 };
+use commonware_macros::stability_mod;
 use commonware_utils::{N3f1, union};
 
 pub mod bls12381_multisig;
 pub mod bls12381_threshold;
 pub mod ed25519;
-commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
-commonware_macros::stability_mod!(ALPHA, pub mod falcon);
-commonware_macros::stability_mod!(ALPHA, pub mod ml_dsa);
+stability_mod!(ALPHA, pub mod secp256r1);
+stability_mod!(ALPHA, pub mod falcon);
+stability_mod!(ALPHA, pub mod ml_dsa);
 #[cfg(not(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,

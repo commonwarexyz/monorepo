@@ -36,8 +36,9 @@ pub type Falcon = FalconScheme<PublicKey>;
 /// Flat static-dispatch multi-era verifier generated over all three schemes.
 pub mod multi_scheme {
     use super::{Bls, Falcon, MlDsa};
+    use commonware_consensus::impl_simplex_multi;
 
-    commonware_consensus::impl_simplex_multi!(
+    impl_simplex_multi!(
         Classical => Bls,
         MlDsa => MlDsa,
         Falcon => Falcon,

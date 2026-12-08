@@ -162,7 +162,7 @@ impl<P: PublicKey> Tracker<P> {
     }
 
     /// Returns the primary and secondary peers tracked at `id`.
-    fn peer_set(&self, id: u64) -> Option<TrackedPeers<P>> {
+    fn peer_set(&self, id: u64) -> Option<TrackedPeers<Set<P>>> {
         self.sets
             .get(&id)
             .map(|e| TrackedPeers::new(e.primary.clone(), e.secondary.clone()))
@@ -177,7 +177,7 @@ impl<P: PublicKey> Tracker<P> {
 
     /// Track `peers` at an accepted `id`, evicting the oldest sets beyond `limit`, and send the
     /// update to every subscriber.
-    fn track(&mut self, id: u64, peers: TrackedPeers<P>, limit: NonZeroUsize) {
+    fn track(&mut self, id: u64, peers: TrackedPeers<Set<P>>, limit: NonZeroUsize) {
         let TrackedPeers { primary, secondary } = peers;
 
         // Track primary peers.
@@ -251,7 +251,7 @@ impl<P: PublicKey> Tracker<P> {
     ///
     /// Primary wins over secondary for the same public key: `secondary` includes only peers whose
     /// only role across tracked sets is secondary (same as [`crate::Provider::subscribe`] for [`PeerSetUpdate::all`]).
-    fn aggregate_peer_membership(&self) -> TrackedPeers<P> {
+    fn aggregate_peer_membership(&self) -> TrackedPeers<Set<P>> {
         let primary = self
             .counts
             .iter()
@@ -473,7 +473,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
         &mut self,
         owner: Option<&P>,
         id: u64,
-        peers: TrackedPeers<P>,
+        peers: TrackedPeers<Set<P>>,
     ) -> bool {
         // Reject an id that is not newer than every set already tracked.
         if !self.tracker_mut(owner).await.accepts(id) {
@@ -529,7 +529,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
 
     /// Enforces the configured maximum over one peer set, counting `owner` when the set omits it,
     /// as an authenticated network counts its local identity.
-    fn assert_peer_set_size(&self, owner: Option<&P>, peers: &TrackedPeers<P>) {
+    fn assert_peer_set_size(&self, owner: Option<&P>, peers: &TrackedPeers<Set<P>>) {
         let peer_count = peer_set_size(peers.primary.iter(), peers.secondary.iter(), owner);
         assert!(
             peer_count <= self.max_peers_per_set,

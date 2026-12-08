@@ -1,6 +1,6 @@
 use super::{Metadata, Reservation, bit_set::BitSet, metrics::Metrics, record::Record};
 use crate::{
-    AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
+    Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
         Suite,
         dialing::{
@@ -18,7 +18,10 @@ use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     Clock, IoBuf, Metrics as RuntimeMetrics, Spawner, telemetry::metrics::GaugeExt,
 };
-use commonware_utils::{PrioritySet, SystemTimeExt, ordered::Set as OrderedSet};
+use commonware_utils::{
+    PrioritySet, SystemTimeExt,
+    ordered::{Map as OrderedMap, Set as OrderedSet},
+};
 use rand::{Rng, seq::IteratorRandom};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -316,7 +319,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
     pub fn track(
         &mut self,
         index: u64,
-        peers: AddressableTrackedPeers<C, S>,
+        peers: TrackedPeers<OrderedMap<C, S>>,
     ) -> Option<OrderedSet<C>> {
         // Check if peer set already exists
         if self.peer_sets.contains_key(&index) {
@@ -443,7 +446,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
     }
 
     /// Gets the peer set (primary and secondary) at the given index.
-    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<C>> {
+    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<OrderedSet<C>>> {
         let entry = self.peer_sets.get(&index)?;
         Some(TrackedPeers::new(
             entry.primary.deref().clone(),
@@ -554,7 +557,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
     /// Same overlap rule as each stored set and as [`crate::Provider::subscribe`] documents for
     /// [`PeerSetUpdate::all`]: a peer with any primary membership is listed only under `primary`,
     /// even if they also appear as secondary in another tracked set.
-    pub fn all(&self) -> TrackedPeers<C> {
+    pub fn all(&self) -> TrackedPeers<OrderedSet<C>> {
         let mut primary = Vec::new();
         let mut secondary = Vec::new();
         for (k, record) in &self.peers {
@@ -981,8 +984,8 @@ mod tests {
                     .track(
                         0,
                         TrackedPeers::new(
-                            [primary_0].try_into().unwrap(),
-                            [secondary_0.clone()].try_into().unwrap(),
+                            OrderedSet::try_from([primary_0]).unwrap(),
+                            OrderedSet::try_from([secondary_0.clone()]).unwrap(),
                         )
                         .into(),
                     )
@@ -995,8 +998,8 @@ mod tests {
                     .track(
                         1,
                         TrackedPeers::new(
-                            [primary_1].try_into().unwrap(),
-                            [secondary_1.clone()].try_into().unwrap(),
+                            OrderedSet::try_from([primary_1]).unwrap(),
+                            OrderedSet::try_from([secondary_1.clone()]).unwrap(),
                         )
                         .into(),
                     )
@@ -1046,8 +1049,8 @@ mod tests {
                     .track(
                         0,
                         TrackedPeers::new(
-                            [pk_a.clone(), pk_b.clone()].try_into().unwrap(),
-                            [pk_b.clone(), pk_c.clone()].try_into().unwrap(),
+                            OrderedSet::try_from([pk_a.clone(), pk_b.clone()]).unwrap(),
+                            OrderedSet::try_from([pk_b.clone(), pk_c.clone()]).unwrap(),
                         )
                         .into(),
                     )
@@ -1207,8 +1210,8 @@ mod tests {
                     .track(
                         1,
                         TrackedPeers::new(
-                            [pk_b.clone()].try_into().unwrap(),
-                            [pk_overlap.clone(), pk_sec.clone()].try_into().unwrap(),
+                            OrderedSet::try_from([pk_b.clone()]).unwrap(),
+                            OrderedSet::try_from([pk_overlap.clone(), pk_sec.clone()]).unwrap(),
                         )
                         .into(),
                     )
@@ -2564,8 +2567,8 @@ mod tests {
                 .track(
                     1,
                     TrackedPeers::new(
-                        [other_pk].try_into().unwrap(),
-                        [peer_pk.clone()].try_into().unwrap(),
+                        OrderedSet::try_from([other_pk]).unwrap(),
+                        OrderedSet::try_from([peer_pk.clone()]).unwrap(),
                     )
                     .into(),
                 )
@@ -2690,7 +2693,7 @@ mod tests {
     }
 
     /// Returns a peer set that registers each of `peers` under `suite`.
-    fn suited_set(peers: &[&PublicKey], suite: u8) -> AddressableTrackedPeers<PublicKey, u8> {
+    fn suited_set(peers: &[&PublicKey], suite: u8) -> TrackedPeers<Map<PublicKey, u8>> {
         Map::from_iter_dedup(peers.iter().map(|peer| ((*peer).clone(), suite))).into()
     }
 
@@ -3080,9 +3083,9 @@ mod tests {
             let named = Map::try_from([(keyed.clone(), 4), (label.clone(), 1)]).unwrap();
             let me = Map::try_from([(local.clone(), 2)]).unwrap();
             let set = if secondary {
-                AddressableTrackedPeers::new(me, named)
+                TrackedPeers::new(me, named)
             } else {
-                AddressableTrackedPeers::new(named, me)
+                TrackedPeers::new(named, me)
             };
             directory.track(0, set).unwrap();
             assert_eq!(directory.acceptable(&keyed), [4]);

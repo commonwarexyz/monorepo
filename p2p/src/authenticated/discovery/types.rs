@@ -1,4 +1,4 @@
-use super::Upgrader;
+use super::{Records, Upgrader};
 use crate::{Ingress, authenticated::data::Data};
 use commonware_codec::{
     Buf, Decode, DecodeExt, Encode, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize,
@@ -6,6 +6,10 @@ use commonware_codec::{
     config::RangeCfg,
     varint::{MAX_U32_VARINT_SIZE, MAX_U64_VARINT_SIZE, UInt},
 };
+#[cfg(test)]
+use commonware_codec::Copying;
+#[cfg(test)]
+use commonware_cryptography::Signer;
 use commonware_cryptography::{PublicKey, Verifier};
 use commonware_runtime::{BufMut, Clock, IoBuf};
 use commonware_utils::{SystemTimeExt, ordered::Map};
@@ -532,11 +536,11 @@ pub trait Keys<C, S, G>: Send + Sync + 'static {
     /// gives the peer named `name`.
     fn verify(&self, name: &C, suite: &S, namespace: &[u8], message: &[u8], signature: &G) -> bool;
 
-    /// Returns whether a signature made under `suite` can be read ([Upgrader::signature_cfg]).
+    /// Returns whether a signature made under `suite` can be read ([Records::signature_cfg]).
     fn supports(&self, suite: &S) -> bool;
 
     /// Returns whether the key `suite` gives the peer named `name` is `name` itself
-    /// ([Upgrader::keyed]).
+    /// ([Records::keyed]).
     fn keyed(&self, name: &C, suite: &S) -> bool;
 
     /// Reads a signature made under `suite` from its encoding, or returns `None` if `signature`
@@ -546,7 +550,7 @@ pub trait Keys<C, S, G>: Send + Sync + 'static {
 
 impl<U: Upgrader> Keys<U::Name, U::Suite, U::Signature> for U {
     fn sign(&self, suite: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<U::Signature> {
-        Upgrader::sign(self, suite, namespace, message)
+        Records::sign(self, suite, namespace, message)
     }
 
     fn verify(
@@ -557,19 +561,19 @@ impl<U: Upgrader> Keys<U::Name, U::Suite, U::Signature> for U {
         message: &[u8],
         signature: &U::Signature,
     ) -> bool {
-        Upgrader::verify(self, name, suite, namespace, message, signature)
+        Records::verify(self, name, suite, namespace, message, signature)
     }
 
     fn supports(&self, suite: &U::Suite) -> bool {
-        Upgrader::signature_cfg(self, suite).is_some()
+        Records::signature_cfg(self, suite).is_some()
     }
 
     fn keyed(&self, name: &U::Name, suite: &U::Suite) -> bool {
-        Upgrader::keyed(self, name, suite)
+        Records::keyed(self, name, suite)
     }
 
     fn read(&self, suite: &U::Suite, signature: &IoBuf) -> Option<U::Signature> {
-        let cfg = Upgrader::signature_cfg(self, suite)?;
+        let cfg = Records::signature_cfg(self, suite)?;
         U::Signature::decode_cfg(signature.clone(), &cfg).ok()
     }
 }
@@ -615,7 +619,7 @@ impl<C: PublicKey, S: 'static, G: 'static> Myself<C, S, G> {
 
     /// Returns the address of the holder of `signer`, named by its key, attested at `timestamp`.
     #[cfg(test)]
-    pub(crate) fn keyed<P: commonware_cryptography::Signer<PublicKey = C, Signature = G>>(
+    pub(crate) fn keyed<P: Signer<PublicKey = C, Signature = G>>(
         signer: P,
         namespace: &[u8],
         ingress: impl Into<Ingress>,
@@ -658,7 +662,7 @@ impl<C: PublicKey, S, G> fmt::Debug for Myself<C, S, G> {
 pub(crate) struct Keyed<P>(pub P);
 
 #[cfg(test)]
-impl<P: commonware_cryptography::Signer, S> Keys<P::PublicKey, S, P::Signature> for Keyed<P> {
+impl<P: Signer, S> Keys<P::PublicKey, S, P::Signature> for Keyed<P> {
     fn sign(&self, _: &S, namespace: &[u8], message: &[u8]) -> Option<P::Signature> {
         Some(self.0.sign(namespace, message))
     }
@@ -693,7 +697,7 @@ impl<P: commonware_cryptography::Signer, S> Keys<P::PublicKey, S, P::Signature> 
 pub(crate) struct Parity<P>(pub Keyed<P>);
 
 #[cfg(test)]
-impl<P: commonware_cryptography::Signer> Keys<P::PublicKey, u8, P::Signature> for Parity<P> {
+impl<P: Signer> Keys<P::PublicKey, u8, P::Signature> for Parity<P> {
     fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<P::Signature> {
         self.0.sign(suite, namespace, message)
     }
@@ -1087,7 +1091,7 @@ mod tests {
         // Type byte 5 is invalid (Data=0, Greeting=1, BitVec=2, Peers=3, PeersAt=4)
         let invalid_payload = [5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         let result =
-            Payload::<PublicKey>::decode_cfg(commonware_codec::Copying(&invalid_payload), &cfg);
+            Payload::<PublicKey>::decode_cfg(Copying(&invalid_payload), &cfg);
         assert!(result.is_err());
     }
 
@@ -1632,7 +1636,7 @@ mod tests {
         ] {
             let truncated = &encoded.as_ref()[..encoded.len() - 1];
             assert!(
-                Payload::<PublicKey>::decode_cfg(commonware_codec::Copying(truncated), &cfg)
+                Payload::<PublicKey>::decode_cfg(Copying(truncated), &cfg)
                     .is_err()
             );
         }
@@ -1641,7 +1645,7 @@ mod tests {
         // any of them.
         for empty in [&[PEERS_PREFIX, 10][..], &[PEERS_AT_PREFIX, 7, 10]] {
             let (result, calls) = allocation_calls_during(|| {
-                Payload::<PublicKey>::decode_cfg(commonware_codec::Copying(empty), &cfg)
+                Payload::<PublicKey>::decode_cfg(Copying(empty), &cfg)
             });
             assert!(matches!(result, Err(CodecError::EndOfBuffer)));
             assert_eq!(calls, 0);

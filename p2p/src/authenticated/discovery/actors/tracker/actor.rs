@@ -67,7 +67,7 @@ where
     G: Clone + Encode + Send + Sync + 'static,
 {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
-    pub fn new(context: E, cfg: Config<C, S, G>) -> (Self, Mailbox<C, S, G>, Oracle<C, S, G>) {
+    pub fn new(context: E, cfg: Config<C, S, G>) -> (Self, Mailbox<C, S, G>, Oracle<C, S>) {
         let public_key = cfg.myself.public_key.clone();
 
         // General initialization

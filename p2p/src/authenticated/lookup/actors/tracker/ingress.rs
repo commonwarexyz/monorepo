@@ -1,6 +1,6 @@
 use super::Reservation;
 use crate::{
-    AddressableTrackedPeers, BlockedSubscription, Ingress, PeerSetSubscription, TrackedPeers,
+    BlockedSubscription, Ingress, PeerSetSubscription, TrackedPeers,
     authenticated::{
         Named, Suite,
         dialing::Dialable,
@@ -27,7 +27,7 @@ pub enum Message<C: Array, S> {
     /// Register a peer set at a given index.
     Register {
         index: u64,
-        peers: AddressableTrackedPeers<C, (Address, S)>,
+        peers: TrackedPeers<Map<C, (Address, S)>>,
     },
 
     /// Update addresses for multiple peers without creating a new peer set.
@@ -38,7 +38,7 @@ pub enum Message<C: Array, S> {
         /// The index of the peer set to fetch.
         index: u64,
         /// One-shot channel to send the tracked peers.
-        responder: oneshot::Sender<Option<TrackedPeers<C>>>,
+        responder: oneshot::Sender<Option<TrackedPeers<Set<C>>>>,
     },
     /// Subscribe to notifications when new peer sets are added.
     Subscribe {
@@ -296,7 +296,7 @@ impl<C: Array, S: Suite> Oracle<C, S> {
 
     /// The bounded channel capacities are derived from `max_peers_per_set`, so enforce the bound
     /// before enqueueing an update that would violate that sizing invariant.
-    fn assert_peer_set_size(&self, peers: &AddressableTrackedPeers<C, (Address, S)>) {
+    fn assert_peer_set_size(&self, peers: &TrackedPeers<Map<C, (Address, S)>>) {
         let peer_count = peer_set_size(
             peers.primary.keys().iter(),
             peers.secondary.keys().iter(),
@@ -335,7 +335,7 @@ impl<C: Array, S: Suite> Oracle<C, S> {
     /// Panics if the peer set exceeds the configured maximum number of peers per set.
     pub fn track_suites<R>(&mut self, index: u64, peers: R) -> Feedback
     where
-        R: Into<AddressableTrackedPeers<C, (Address, S)>> + Send,
+        R: Into<TrackedPeers<Map<C, (Address, S)>>> + Send,
     {
         let peers = peers.into();
         self.assert_peer_set_size(&peers);
@@ -353,7 +353,7 @@ impl<C: Array, S: Suite> Oracle<C, S> {
 impl<C: Array, S: Suite> crate::Provider for Oracle<C, S> {
     type PublicKey = C;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
         let (responder, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::PeerSet {
             index: id,
@@ -375,7 +375,7 @@ impl<C: Array, S: Suite> crate::Provider for Oracle<C, S> {
 impl<C: Array, S: Named<C>> crate::AddressableManager for Oracle<C, S> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
-        R: Into<AddressableTrackedPeers<Self::PublicKey>> + Send,
+        R: Into<TrackedPeers<Map<Self::PublicKey, Address>>> + Send,
     {
         let peers = peers.into().map(|peer, address| (address, S::named(peer)));
         self.track_suites(index, peers)
@@ -422,7 +422,7 @@ mod tests {
         let peer_2 = PrivateKey::from_seed(2).public_key();
         let addr_1 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1001);
         let addr_2 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1002);
-        let peers = AddressableTrackedPeers::new(
+        let peers = TrackedPeers::new(
             Map::try_from([(peer_1, addr_1.into())]).unwrap(),
             Map::try_from([(peer_2, addr_2.into())]).unwrap(),
         );

@@ -22,7 +22,7 @@ use commonware_cryptography::{
             variant::{MinSig, Variant},
         },
     },
-    certificate::{Provider as CertificateProvider, Scoped},
+    certificate::{Provider as CertificateProvider, Scoped, StaticCodecConfig as _, Verifier},
     ed25519, sha256,
     transcript::Summary,
 };
@@ -289,9 +289,8 @@ impl CertificateProvider for DynamicProvider {
 
     fn certificate_codec_config_unbounded(
         &self,
-    ) -> <<Self::Scheme as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
-    {
-        <Scheme as commonware_cryptography::certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
+    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        Scheme::certificate_codec_config_unbounded()
     }
 }
 

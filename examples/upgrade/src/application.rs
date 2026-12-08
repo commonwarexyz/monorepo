@@ -3,7 +3,7 @@
 use crate::types::{Block, Digest, PublicKey, Scheme};
 use commonware_actor::Feedback;
 use commonware_consensus::{
-    Heightable as _, Reporter,
+    Application as ConsensusApplication, Heightable as _, Reporter,
     marshal::{Update, ancestry::Ancestry},
     simplex::types::Context,
     types::Height,
@@ -64,7 +64,7 @@ impl Application {
     }
 }
 
-impl<E: Clock> commonware_consensus::Application<E> for Application {
+impl<E: Clock> ConsensusApplication<E> for Application {
     type SigningScheme = Scheme;
     type Context = Context<Digest, PublicKey>;
     type Block = Block;
@@ -143,7 +143,6 @@ impl Reporter for Application {
 mod tests {
     use super::*;
     use commonware_consensus::{
-        Application as _,
         marshal::ancestry,
         types::{Epoch, Round, View},
     };

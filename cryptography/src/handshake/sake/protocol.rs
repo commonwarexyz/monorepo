@@ -3,7 +3,9 @@ use crate::{
     Kem, PublicKey, Signature, Signer, Verifier,
     transcript::{self, Summary, Transcript},
 };
-use commonware_codec::{Buf, Encode, FixedSize, Mode, Read, ReadExt, Write, mode, modes};
+use commonware_codec::{
+    Buf, Encode, Error as CodecError, FixedSize, Mode, Read, ReadExt, Write, mode, modes,
+};
 use core::{marker::PhantomData, ops::Range};
 use rand_core::CryptoRng;
 
@@ -139,7 +141,7 @@ impl<S: Signature, K: Kem> Write for Syn<S, K> {
 impl<S: Signature, K: Kem> Read for Syn<S, K> {
     type Cfg = S::Cfg;
 
-    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, commonware_codec::Error> {
+    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         Ok(Self {
             time_ms: ReadExt::read(buf)?,
             ek: ReadExt::read(buf)?,
@@ -189,7 +191,7 @@ impl<S: Signature, K: Kem> Write for SynAck<S, K> {
 impl<S: Signature, K: Kem> Read for SynAck<S, K> {
     type Cfg = S::Cfg;
 
-    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, commonware_codec::Error> {
+    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         Ok(Self {
             time_ms: ReadExt::read(buf)?,
             ct: ReadExt::read(buf)?,
@@ -236,7 +238,7 @@ impl Write for Ack {
 impl Read for Ack {
     type Cfg = ();
 
-    fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, commonware_codec::Error> {
+    fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, CodecError> {
         Ok(Self {
             confirmation: ReadExt::read(buf)?,
         })
@@ -533,10 +535,10 @@ mod test {
     impl<const N: usize> Read for Suffixed<N> {
         type Cfg = ();
 
-        fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+        fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
             let key = EphemeralPublicKey::read(buf)?;
             if <[u8; N]>::read(buf)? != [Self::TAG; N] {
-                return Err(commonware_codec::Error::Invalid("Suffixed", "invalid tag"));
+                return Err(CodecError::Invalid("Suffixed", "invalid tag"));
             }
             Ok(Self(key))
         }

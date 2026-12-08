@@ -64,7 +64,7 @@ where
     /// messages share each connection with application payloads, so the network sizes its frames
     /// for the larger of this value and the peer discovery message bound. That bound depends on
     /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the maximum signature
-    /// size of the upgrader ([`super::Upgrader::max_signature_size`]). This value alone bounds
+    /// size of the upgrader ([`super::Records::max_signature_size`]). This value alone bounds
     /// application payloads.
     ///
     /// [`crate::max_message_size`] computes this value from the largest payload of each component

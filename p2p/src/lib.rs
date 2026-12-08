@@ -244,9 +244,9 @@ stability_scope!(BETA {
         /// The index of the peer set that changed.
         pub index: u64,
         /// The primary and secondary peers in the new set.
-        pub latest: TrackedPeers<P>,
+        pub latest: TrackedPeers<Set<P>>,
         /// Union of primary and secondary peers across all tracked peer sets.
-        pub all: TrackedPeers<P>,
+        pub all: TrackedPeers<Set<P>>,
     }
 
     /// Alias for the subscription type returned by [`Provider::subscribe`].
@@ -257,97 +257,80 @@ stability_scope!(BETA {
     /// Each value is the full set of peers this node currently blocks.
     pub type BlockedSubscription<P> = ring::Receiver<Set<P>>;
 
-    /// Primary and secondary peers provided together to [`Manager::track`].
+    /// Primary and secondary peers registered for a peer set.
     ///
-    /// The same peer may appear in both `primary` and `secondary`. [`Manager::track`]
-    /// deduplicates overlapping peers, storing them as primary only.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct TrackedPeers<P: Array> {
+    /// `T` is the per-tier collection, such as [`Set<P>`] for peer names alone or [`Map<P, V>`]
+    /// when each peer carries an [Address], a handshake suite, or both.
+    ///
+    /// The same peer may appear in both `primary` and `secondary`. Trackers deduplicate
+    /// overlapping peers, storing them as primary only.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct TrackedPeers<T> {
         /// Peers eligible for primary-only policies.
-        pub primary: Set<P>,
+        pub primary: T,
         /// Peers eligible for secondary-only policies.
-        pub secondary: Set<P>,
+        pub secondary: T,
     }
 
-    impl<P: Array> TrackedPeers<P> {
-        pub const fn new(primary: Set<P>, secondary: Set<P>) -> Self {
+    impl<T> TrackedPeers<T> {
+        pub const fn new(primary: T, secondary: T) -> Self {
             Self { primary, secondary }
         }
 
-        pub fn primary(primary: Set<P>) -> Self {
-            Self::new(primary, Set::default())
+        pub fn primary(primary: T) -> Self
+        where
+            T: Default,
+        {
+            Self::new(primary, T::default())
         }
+    }
 
+    impl<P: Array> TrackedPeers<Set<P>> {
         /// Returns the deduplicated union of primary and secondary peers.
         pub fn union(self) -> Set<P> {
             Set::from_iter_dedup(self.primary.into_iter().chain(self.secondary))
         }
-    }
 
-    impl<P: Array> From<Set<P>> for TrackedPeers<P> {
-        fn from(primary: Set<P>) -> Self {
-            Self::primary(primary)
+        /// Associates each peer with the value returned by `f`.
+        pub(crate) fn map_peers<V>(self, mut f: impl FnMut(&P) -> V) -> TrackedPeers<Map<P, V>> {
+            let to_map = |peers: Set<P>, f: &mut dyn FnMut(&P) -> V| {
+                let values = peers.iter().map(f).collect();
+                Map::from_parts(peers, values).expect("peer count must match value count")
+            };
+            TrackedPeers::new(to_map(self.primary, &mut f), to_map(self.secondary, &mut f))
         }
     }
 
-    impl<P: Array> Default for TrackedPeers<P> {
-        fn default() -> Self {
-            Self::new(Set::default(), Set::default())
-        }
-    }
-
-    /// Primary and secondary peers provided together to [`AddressableManager::track`].
-    ///
-    /// The same peer may appear in both maps. [`AddressableManager::track`] deduplicates
-    /// overlapping peers, storing them as primary only.
-    ///
-    /// `A` is the per-peer value registered with each peer, such as an [Address], a handshake
-    /// suite, or both.
-    #[derive(Clone, Debug)]
-    pub struct AddressableTrackedPeers<P: Array, A = Address> {
-        /// Entries for peers eligible for primary-only policies.
-        pub primary: Map<P, A>,
-        /// Entries for peers eligible for secondary-only policies.
-        pub secondary: Map<P, A>,
-    }
-
-    impl<P: Array, A> AddressableTrackedPeers<P, A> {
-        pub const fn new(primary: Map<P, A>, secondary: Map<P, A>) -> Self {
-            Self { primary, secondary }
-        }
-
-        pub fn primary(primary: Map<P, A>) -> Self {
-            Self::new(primary, Map::default())
-        }
-
+    impl<P: Array, V> TrackedPeers<Map<P, V>> {
         /// Replaces what is registered for each peer with the result of `f`.
-        pub(crate) fn map<B>(
-            self,
-            mut f: impl FnMut(&P, A) -> B,
-        ) -> AddressableTrackedPeers<P, B> {
-            AddressableTrackedPeers::new(
+        pub(crate) fn map<W>(self, mut f: impl FnMut(&P, V) -> W) -> TrackedPeers<Map<P, W>> {
+            TrackedPeers::new(
                 self.primary.map_values_into(&mut f),
                 self.secondary.map_values_into(&mut f),
             )
         }
     }
 
-    impl<P: Array, A> From<Map<P, A>> for AddressableTrackedPeers<P, A> {
-        fn from(primary: Map<P, A>) -> Self {
+    impl<P: Array> From<Set<P>> for TrackedPeers<Set<P>> {
+        fn from(primary: Set<P>) -> Self {
             Self::primary(primary)
         }
     }
 
-    impl<P: Array> From<TrackedPeers<P>> for AddressableTrackedPeers<P, ()> {
-        /// Registers nothing for each peer.
-        fn from(peers: TrackedPeers<P>) -> Self {
-            let unit = |peers: Set<P>| {
-                let values = vec![(); peers.len()];
-                Map::from_parts(peers, values).expect("peer count must match value count")
-            };
-            Self::new(unit(peers.primary), unit(peers.secondary))
+    impl<P: Array, V> From<Map<P, V>> for TrackedPeers<Map<P, V>> {
+        fn from(primary: Map<P, V>) -> Self {
+            Self::primary(primary)
         }
     }
+
+    impl<P: Array> From<TrackedPeers<Set<P>>> for TrackedPeers<Map<P, ()>> {
+        /// Registers nothing for each peer.
+        fn from(peers: TrackedPeers<Set<P>>) -> Self {
+            peers.map_peers(|_| ())
+        }
+    }
+
+
 
     /// Interface for reading peer set information.
     pub trait Provider: Debug + Clone + Send + 'static {
@@ -358,7 +341,7 @@ stability_scope!(BETA {
         fn peer_set(
             &mut self,
             id: u64,
-        ) -> impl Future<Output = Option<TrackedPeers<Self::PublicKey>>> + Send;
+        ) -> impl Future<Output = Option<TrackedPeers<Set<Self::PublicKey>>>> + Send;
 
         /// Subscribe to notifications when new peer sets are added.
         ///
@@ -399,7 +382,7 @@ stability_scope!(BETA {
         /// often both gossiping data to them and answering requests from them).
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Self::PublicKey>> + Send;
+            R: Into<TrackedPeers<Set<Self::PublicKey>>> + Send;
     }
 
     /// Interface for managing peer set membership (where peer addresses are known).
@@ -412,10 +395,10 @@ stability_scope!(BETA {
         ///
         /// For good connectivity, all peers must track the same peer sets at the same ID.
         ///
-        /// Callers may pass either a list of primary peers or a [`AddressableTrackedPeers`] value containing
+        /// Callers may pass either a list of primary peers or a [`TrackedPeers`] value containing
         /// both primary and secondary peers.
         ///
-        /// The same key may appear in both maps; see [`AddressableTrackedPeers`].
+        /// The same key may appear in both maps; see [`TrackedPeers`].
         ///
         /// ## Active Peers
         ///
@@ -431,7 +414,7 @@ stability_scope!(BETA {
         /// often both gossiping data to them and answering requests from them).
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<AddressableTrackedPeers<Self::PublicKey>> + Send;
+            R: Into<TrackedPeers<Map<Self::PublicKey, Address>>> + Send;
 
         /// Update addresses for multiple peers without creating a new peer set.
         ///

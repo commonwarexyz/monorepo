@@ -40,7 +40,7 @@ use commonware_cryptography::bls12381::dkg::feldman_desmedt::Output;
 use commonware_cryptography::{
     Digest,
     bls12381::primitives::{sharing::ModeVersion, variant::Variant},
-    certificate::Verifier,
+    certificate::{StaticCodecConfig, Verifier},
 };
 use commonware_storage::{
     Context,
@@ -623,7 +623,7 @@ where
         provided: Option<Material<S, MV>>,
     ) -> Self
     where
-        S: commonware_cryptography::certificate::StaticCodecConfig,
+        S: StaticCodecConfig,
     {
         let codec_config = (config.max_participants, config.max_supported_mode);
         if let Some(provided) = &provided {
@@ -865,7 +865,7 @@ fn assert_provided<S, D, V, Dir>(
     state_sync: &StateSync<S, D, V, Dir>,
     codec_config: EpochInfoCodecConfig,
 ) where
-    S: Scheme<D> + commonware_cryptography::certificate::StaticCodecConfig,
+    S: Scheme<D> + StaticCodecConfig,
     D: Digest,
     V: Variant,
     Dir: Directory<S::PublicKey>,

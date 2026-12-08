@@ -389,7 +389,7 @@ mod tests {
         telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
-        SakeCups, SakeCupsSuite, Upgrader as _,
+        SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -1223,8 +1223,8 @@ mod tests {
 
     /// Halves of a connection of [TestUpgrader] over mock channels.
     type Connection = (
-        <TestUpgrader as commonware_stream::Upgrader>::Sender<mocks::Stream, mocks::Sink>,
-        <TestUpgrader as commonware_stream::Upgrader>::Receiver<mocks::Stream, mocks::Sink>,
+        <TestUpgrader as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>,
+        <TestUpgrader as StreamUpgrader>::Receiver<mocks::Stream, mocks::Sink>,
     );
 
     /// A running peer actor: its control mailbox and data relay, the tracker's end of its

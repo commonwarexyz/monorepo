@@ -605,21 +605,6 @@ macro_rules! impl_simplex_multi {
             }
         }
 
-        #[doc(hidden)]
-        #[allow(non_camel_case_types)]
-        pub struct __MultiSchemes;
-
-        #[doc(hidden)]
-        pub trait __MultiEraSchemes {
-            type $first_variant;
-            $(type $variant;)*
-        }
-
-        impl __MultiEraSchemes for __MultiSchemes {
-            type $first_variant = $first_scheme;
-            $(type $variant = $scheme;)*
-        }
-
         /// Supplies each epoch's [`Scheme`] by delegating to the era provider selected for that
         /// epoch.
         #[derive(Clone, Debug)]
@@ -641,60 +626,73 @@ macro_rules! impl_simplex_multi {
             }
         }
 
-        impl<$first_variant $(, $variant)*>
-            $crate::simplex::scheme::multi::__private::certificate::Provider
-            for Provider<$first_variant $(, $variant)*>
-        where
-            $first_variant: $crate::simplex::scheme::multi::__private::certificate::Provider<
-                Scope = $crate::types::Epoch,
-                Scheme = <__MultiSchemes as __MultiEraSchemes>::$first_variant,
-            >,
-            $($variant: $crate::simplex::scheme::multi::__private::certificate::Provider<
-                Scope = $crate::types::Epoch,
-                Scheme = <__MultiSchemes as __MultiEraSchemes>::$variant,
-            >,)*
-        {
-            type Scope = $crate::types::Epoch;
-            type Scheme = Scheme;
-
-            fn scoped(
-                &self,
-                epoch: $crate::types::Epoch,
-            ) -> ::core::option::Option<$crate::simplex::scheme::multi::__private::Scoped<Scheme>> {
-                #[allow(non_snake_case)]
-                let Self(selector, $first_variant $(, $variant)*) = self;
-                ::core::option::Option::Some(match selector.select(epoch)? {
-                    Era::$first_variant => $first_variant.scoped(epoch)?.map(Scheme::$first_variant),
-                    $(Era::$variant => $variant.scoped(epoch)?.map(Scheme::$variant),)*
-                })
+        const _: () = {
+            struct Schemes;
+            trait EraSchemes {
+                type $first_variant;
+                $(type $variant;)*
             }
 
-            fn scheme(
-                &self,
-                epoch: $crate::types::Epoch,
-            ) -> ::core::option::Option<$crate::simplex::scheme::multi::__private::Arc<Scheme>> {
-                #[allow(non_snake_case)]
-                let Self(selector, $first_variant $(, $variant)*) = self;
-                ::core::option::Option::Some(
-                    $crate::simplex::scheme::multi::__private::Arc::new(
-                        match selector.select(epoch)? {
-                            Era::$first_variant => Scheme::$first_variant($first_variant.scheme(epoch)?),
-                            $(Era::$variant => Scheme::$variant($variant.scheme(epoch)?),)*
-                        },
-                    ),
-                )
+            impl EraSchemes for Schemes {
+                type $first_variant = $first_scheme;
+                $(type $variant = $scheme;)*
             }
 
-            fn certificate_codec_config_unbounded(&self) -> Config {
-                #[allow(non_snake_case)]
-                let Self(selector, $first_variant $(, $variant)*) = self;
-                Config::Select(
-                    selector.clone(),
-                    $first_variant.certificate_codec_config_unbounded(),
-                    $($variant.certificate_codec_config_unbounded(),)*
-                )
+            impl<$first_variant $(, $variant)*>
+                $crate::simplex::scheme::multi::__private::certificate::Provider
+                for Provider<$first_variant $(, $variant)*>
+            where
+                $first_variant: $crate::simplex::scheme::multi::__private::certificate::Provider<
+                    Scope = $crate::types::Epoch,
+                    Scheme = <Schemes as EraSchemes>::$first_variant,
+                >,
+                $($variant: $crate::simplex::scheme::multi::__private::certificate::Provider<
+                    Scope = $crate::types::Epoch,
+                    Scheme = <Schemes as EraSchemes>::$variant,
+                >,)*
+            {
+                type Scope = $crate::types::Epoch;
+                type Scheme = Scheme;
+
+                fn scoped(
+                    &self,
+                    epoch: $crate::types::Epoch,
+                ) -> ::core::option::Option<$crate::simplex::scheme::multi::__private::Scoped<Scheme>> {
+                    #[allow(non_snake_case)]
+                    let Self(selector, $first_variant $(, $variant)*) = self;
+                    ::core::option::Option::Some(match selector.select(epoch)? {
+                        Era::$first_variant => $first_variant.scoped(epoch)?.map(Scheme::$first_variant),
+                        $(Era::$variant => $variant.scoped(epoch)?.map(Scheme::$variant),)*
+                    })
+                }
+
+                fn scheme(
+                    &self,
+                    epoch: $crate::types::Epoch,
+                ) -> ::core::option::Option<$crate::simplex::scheme::multi::__private::Arc<Scheme>> {
+                    #[allow(non_snake_case)]
+                    let Self(selector, $first_variant $(, $variant)*) = self;
+                    ::core::option::Option::Some(
+                        $crate::simplex::scheme::multi::__private::Arc::new(
+                            match selector.select(epoch)? {
+                                Era::$first_variant => Scheme::$first_variant($first_variant.scheme(epoch)?),
+                                $(Era::$variant => Scheme::$variant($variant.scheme(epoch)?),)*
+                            },
+                        ),
+                    )
+                }
+
+                fn certificate_codec_config_unbounded(&self) -> Config {
+                    #[allow(non_snake_case)]
+                    let Self(selector, $first_variant $(, $variant)*) = self;
+                    Config::Select(
+                        selector.clone(),
+                        $first_variant.certificate_codec_config_unbounded(),
+                        $($variant.certificate_codec_config_unbounded(),)*
+                    )
+                }
             }
-        }
+        };
     };
 }
 

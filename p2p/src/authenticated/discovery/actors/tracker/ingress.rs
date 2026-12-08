@@ -1,6 +1,6 @@
 use super::Reservation;
 use crate::{
-    AddressableTrackedPeers, BlockedSubscription, PeerSetSubscription, TrackedPeers,
+    BlockedSubscription, PeerSetSubscription, TrackedPeers,
     authenticated::{
         Named, Suite,
         dialing::Dialable,
@@ -20,7 +20,7 @@ use commonware_stream::SakeCupsSuite;
 use commonware_utils::{
     NZUsize,
     channel::{mpsc, oneshot, ring},
-    ordered::Set,
+    ordered::{Map, Set},
 };
 use std::{
     collections::VecDeque,
@@ -36,7 +36,7 @@ pub enum Message<C: PublicKey, S, G = <C as Verifier>::Signature> {
     /// Register a peer set at a given index.
     Register {
         index: u64,
-        peers: AddressableTrackedPeers<C, S>,
+        peers: TrackedPeers<Map<C, S>>,
     },
 
     /// Fetch primary and secondary peers for a given ID.
@@ -44,7 +44,7 @@ pub enum Message<C: PublicKey, S, G = <C as Verifier>::Signature> {
         /// The index of the peer set to fetch.
         index: u64,
         /// One-shot channel to send the tracked peers.
-        responder: oneshot::Sender<Option<TrackedPeers<C>>>,
+        responder: oneshot::Sender<Option<TrackedPeers<Set<C>>>>,
     },
     /// Subscribe to notifications when new peer sets are added.
     Subscribe {
@@ -348,6 +348,28 @@ impl<C: PublicKey> Releaser<C> {
     }
 }
 
+/// Control messages sent by an [`Oracle`] to the tracker actor with the gossip signature type
+/// erased.
+enum OracleMessage<C: PublicKey, S> {
+    Register {
+        index: u64,
+        peers: TrackedPeers<Map<C, S>>,
+    },
+    PeerSet {
+        index: u64,
+        responder: oneshot::Sender<Option<TrackedPeers<Set<C>>>>,
+    },
+    Subscribe {
+        responder: oneshot::Sender<PeerSetSubscription<C>>,
+    },
+    Block {
+        public_key: C,
+    },
+    SubscribeBlocked {
+        sender: ring::Sender<Set<C>>,
+    },
+}
+
 /// Mechanism to register authorized peers.
 ///
 /// Peers that are not explicitly authorized
@@ -357,26 +379,54 @@ impl<C: PublicKey> Releaser<C> {
 /// [`Manager::track`](crate::Manager::track) registers every peer under the suite that follows
 /// from its name ([`Named`]), and [`Self::track_suites`] names the suite of each peer.
 ///
-/// `G` is the signature of an address record, the handshake's
-/// [Signature](crate::authenticated::discovery::Upgrader::Signature).
-///
-/// `S` and `G` default to the suite and signature of a [SakeCups](commonware_stream::SakeCups)
-/// network whose peers are named by their keys.
-#[derive(Debug, Clone)]
-pub struct Oracle<C: PublicKey, S = SakeCupsSuite<C>, G = <C as Verifier>::Signature> {
-    sender: mailbox::Sender<Message<C, S, G>>,
+/// `S` defaults to the suite of a [SakeCups](commonware_stream::SakeCups) network whose peers are
+/// named by their keys.
+pub struct Oracle<C: PublicKey, S = SakeCupsSuite<C>> {
+    send: Arc<dyn Fn(OracleMessage<C, S>) -> Feedback + Send + Sync>,
     local: C,
     max_peers_per_set: usize,
 }
 
-impl<C: PublicKey, S: Suite, G> Oracle<C, S, G> {
-    pub(super) const fn new(
+impl<C: PublicKey, S> Clone for Oracle<C, S> {
+    fn clone(&self) -> Self {
+        Self {
+            send: self.send.clone(),
+            local: self.local.clone(),
+            max_peers_per_set: self.max_peers_per_set,
+        }
+    }
+}
+
+impl<C: PublicKey, S> fmt::Debug for Oracle<C, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Oracle")
+            .field("local", &self.local)
+            .field("max_peers_per_set", &self.max_peers_per_set)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: PublicKey, S: Suite> Oracle<C, S> {
+    pub(super) fn new<G: Send + 'static>(
         sender: mailbox::Sender<Message<C, S, G>>,
         local: C,
         max_peers_per_set: usize,
     ) -> Self {
         Self {
-            sender,
+            send: Arc::new(move |msg| {
+                let message = match msg {
+                    OracleMessage::Register { index, peers } => Message::Register { index, peers },
+                    OracleMessage::PeerSet { index, responder } => {
+                        Message::PeerSet { index, responder }
+                    }
+                    OracleMessage::Subscribe { responder } => Message::Subscribe { responder },
+                    OracleMessage::Block { public_key } => Message::Block { public_key },
+                    OracleMessage::SubscribeBlocked { sender } => {
+                        Message::SubscribeBlocked { sender }
+                    }
+                };
+                sender.enqueue(message)
+            }),
             local,
             max_peers_per_set,
         }
@@ -384,7 +434,7 @@ impl<C: PublicKey, S: Suite, G> Oracle<C, S, G> {
 
     /// The bounded channel capacities are derived from `max_peers_per_set`, so enforce the bound
     /// before enqueueing an update that would violate that sizing invariant.
-    fn assert_peer_set_size(&self, peers: &AddressableTrackedPeers<C, S>) {
+    fn assert_peer_set_size(&self, peers: &TrackedPeers<Map<C, S>>) {
         let peer_count = peer_set_size(
             peers.primary.keys().iter(),
             peers.secondary.keys().iter(),
@@ -413,7 +463,7 @@ impl<C: PublicKey, S: Suite, G> Oracle<C, S, G> {
     /// ```
     ///
     /// A bootstrapper that no tracked peer set names is reached under the suite the handshake gives
-    /// its name ([Upgrader::named](crate::authenticated::discovery::Upgrader::named)), and not at
+    /// its name ([Records::named](crate::authenticated::discovery::Records::named)), and not at
     /// all if it gives none. A peer set that registers another suite for a bootstrapper ends that
     /// for good, unless both suites give the bootstrapper the key its name is.
     ///
@@ -428,22 +478,20 @@ impl<C: PublicKey, S: Suite, G> Oracle<C, S, G> {
     /// Panics if the peer set exceeds the configured maximum number of peers per set.
     pub fn track_suites<R>(&mut self, index: u64, peers: R) -> Feedback
     where
-        R: Into<AddressableTrackedPeers<C, S>> + Send,
+        R: Into<TrackedPeers<Map<C, S>>> + Send,
     {
         let peers = peers.into();
         self.assert_peer_set_size(&peers);
-        self.sender.enqueue(Message::Register { index, peers })
+        (self.send)(OracleMessage::Register { index, peers })
     }
 }
 
-impl<C: PublicKey, S: Suite, G: Clone + Debug + Send + 'static> crate::Provider
-    for Oracle<C, S, G>
-{
+impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
     type PublicKey = C;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
         let (responder, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::PeerSet {
+        let _ = (self.send)(OracleMessage::PeerSet {
             index: id,
             responder,
         });
@@ -452,7 +500,7 @@ impl<C: PublicKey, S: Suite, G: Clone + Debug + Send + 'static> crate::Provider
 
     async fn subscribe(&mut self) -> PeerSetSubscription<Self::PublicKey> {
         let (responder, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Subscribe { responder });
+        let _ = (self.send)(OracleMessage::Subscribe { responder });
         receiver.await.unwrap_or_else(|_| {
             let (_, rx) = mpsc::unbounded_channel();
             rx
@@ -460,29 +508,26 @@ impl<C: PublicKey, S: Suite, G: Clone + Debug + Send + 'static> crate::Provider
     }
 }
 
-impl<C: PublicKey, S: Named<C>, G: Clone + Debug + Send + 'static> crate::Manager
-    for Oracle<C, S, G>
-{
+impl<C: PublicKey, S: Named<C>> crate::Manager for Oracle<C, S> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Self::PublicKey>> + Send,
+        R: Into<TrackedPeers<Set<Self::PublicKey>>> + Send,
     {
-        let peers: TrackedPeers<C> = peers.into();
-        let peers = AddressableTrackedPeers::from(peers).map(|peer, ()| S::named(peer));
+        let peers = peers.into().map_peers(S::named);
         self.track_suites(index, peers)
     }
 }
 
-impl<C: PublicKey, S: Suite, G: Clone + Debug + Send + 'static> crate::Blocker for Oracle<C, S, G> {
+impl<C: PublicKey, S: Suite> crate::Blocker for Oracle<C, S> {
     type PublicKey = C;
 
     fn block(&mut self, public_key: Self::PublicKey) -> Feedback {
-        self.sender.enqueue(Message::Block { public_key })
+        (self.send)(OracleMessage::Block { public_key })
     }
 
     fn blocked(&mut self) -> BlockedSubscription<Self::PublicKey> {
         let (sender, receiver) = ring::channel(NZUsize!(1));
-        let _ = self.sender.enqueue(Message::SubscribeBlocked { sender });
+        let _ = (self.send)(OracleMessage::SubscribeBlocked { sender });
         receiver
     }
 }

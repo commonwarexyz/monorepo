@@ -423,10 +423,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Certificate<S, D>
-where
-    <S::Certificate as Read>::Cfg: EpochCfg,
-{
+impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Certificate<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -567,10 +564,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Artifact<S, D>
-where
-    <S::Certificate as Read>::Cfg: EpochCfg,
-{
+impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Artifact<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -1053,10 +1047,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Notarization<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Notarization<S, D>
-where
-    <S::Certificate as Read>::Cfg: EpochCfg,
-{
+impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Notarization<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -1323,10 +1314,7 @@ impl<S: Scheme> EncodeSize for Nullification<S> {
     }
 }
 
-impl<S: Scheme> Read for Nullification<S>
-where
-    <S::Certificate as Read>::Cfg: EpochCfg,
-{
+impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>> Read for Nullification<S> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -1610,10 +1598,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Finalization<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Finalization<S, D>
-where
-    <S::Certificate as Read>::Cfg: EpochCfg,
-{
+impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Finalization<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -1870,10 +1855,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Activity<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Activity<S, D>
-where
-    <S::Certificate as Read>::Cfg: EpochCfg,
-{
+impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Activity<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {

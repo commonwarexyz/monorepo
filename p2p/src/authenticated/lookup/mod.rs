@@ -61,8 +61,8 @@
 //!
 //! - [`AddressableManager::track`](crate::AddressableManager::track): Track a new peer set at a
 //!   monotonically increasing index. Use this when the peer set composition changes (peers added/removed).
-//!   This accepts either a list of primary peers or an
-//!   [`AddressableTrackedPeers`](crate::AddressableTrackedPeers) value containing both primary and
+//!   This accepts either a list of primary peers or a
+//!   [`TrackedPeers`](crate::TrackedPeers) value containing both primary and
 //!   secondary peers.
 //! - [`AddressableManager::overwrite`](crate::AddressableManager::overwrite): Update multiple
 //!   peers' addresses in-place without creating a new peer set. Use this when only peer IPs change but
@@ -359,7 +359,7 @@ pub use network::Network;
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, AddressableTrackedPeers, CheckedSender as _, Ingress,
+        Address, AddressableManager, CheckedSender as _, Ingress, TrackedPeers,
         LimitedSender as _, Provider, Receiver, Recipients, Sender,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
@@ -2752,7 +2752,7 @@ mod tests {
 
         listener_oracle.track(
             0,
-            AddressableTrackedPeers::new(
+            TrackedPeers::new(
                 Map::<_, Address>::try_from([(listener_key.clone(), listener_address.into())])
                     .unwrap(),
                 Map::<_, Address>::try_from([(dialer_key.clone(), dialer_address.into())]).unwrap(),
@@ -2928,7 +2928,7 @@ mod tests {
         local: (ed25519::PublicKey, SocketAddr),
         peers: impl IntoIterator<Item = (ed25519::PublicKey, SocketAddr)>,
         dial_peers: bool,
-    ) -> AddressableTrackedPeers<ed25519::PublicKey> {
+    ) -> TrackedPeers<Map<ed25519::PublicKey, Address>> {
         let peers = peers
             .into_iter()
             .map(|(key, address)| (key, address.into()))
@@ -2940,7 +2940,7 @@ mod tests {
         } else {
             peers
         };
-        AddressableTrackedPeers::new(
+        TrackedPeers::new(
             Map::try_from(primary).unwrap(),
             Map::try_from(secondary).unwrap(),
         )

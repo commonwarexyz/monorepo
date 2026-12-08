@@ -5,7 +5,10 @@
 //! and retrieving them later.
 
 use crate::types::Epoch;
-use commonware_cryptography::certificate::{Provider as CertificateProvider, Scheme, Scoped};
+use commonware_codec::Read;
+use commonware_cryptography::certificate::{
+    Provider as CertificateProvider, Scheme, Scoped, StaticCodecConfig, Verifier,
+};
 use commonware_utils::sync::Mutex;
 use std::{collections::HashMap, sync::Arc};
 
@@ -37,9 +40,7 @@ impl<S: Scheme> Provider<S> {
     }
 }
 
-impl<S: Scheme + commonware_cryptography::certificate::StaticCodecConfig> CertificateProvider
-    for Provider<S>
-{
+impl<S: Scheme + StaticCodecConfig> CertificateProvider for Provider<S> {
     type Scope = Epoch;
     type Scheme = S;
 
@@ -50,8 +51,7 @@ impl<S: Scheme + commonware_cryptography::certificate::StaticCodecConfig> Certif
 
     fn certificate_codec_config_unbounded(
         &self,
-    ) -> <<Self::Scheme as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
-    {
+    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
         S::certificate_codec_config_unbounded()
     }
 }

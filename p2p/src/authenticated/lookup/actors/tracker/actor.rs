@@ -315,7 +315,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Actor<E, C, 
 mod tests {
     use super::*;
     use crate::{
-        AddressableManager, AddressableTrackedPeers, Ingress, Provider,
+        AddressableManager, Ingress, Provider, TrackedPeers,
         authenticated::lookup::actors::{peer, tracker::Reservation},
     };
     use commonware_cryptography::{
@@ -811,7 +811,7 @@ mod tests {
 
             oracle.track(
                 0,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, crate::Address>::try_from([(primary_pk.clone(), primary_addr.into())])
                         .unwrap(),
                     Map::<_, crate::Address>::try_from([(
@@ -868,7 +868,7 @@ mod tests {
             let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9001);
             oracle.track(
                 0,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, crate::Address>::try_from([(pk.clone(), addr.into())]).unwrap(),
                     Map::<_, crate::Address>::try_from([(pk.clone(), addr.into())]).unwrap(),
                 ),

@@ -349,7 +349,7 @@ mod tests {
         fn certificate_codec_config_unbounded(
             &self,
         ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
-            <S as commonware_cryptography::certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
+            S::certificate_codec_config_unbounded()
         }
     }
 
@@ -392,7 +392,7 @@ mod tests {
         fn certificate_codec_config_unbounded(
             &self,
         ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
-            <S as commonware_cryptography::certificate::StaticCodecConfig>::certificate_codec_config_unbounded()
+            S::certificate_codec_config_unbounded()
         }
     }
 

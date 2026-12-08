@@ -41,7 +41,7 @@ impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
 /// `track_suites`.
 ///
 /// For the suite of a bootstrapper that no tracked peer set names, see
-/// [discovery::Upgrader::named].
+/// [discovery::Records::named].
 ///
 /// `track` derives the suite from the name in every peer set. A peer whose suite does not follow
 /// from its name must never be registered with `track`, or the node expects the wrong suite from

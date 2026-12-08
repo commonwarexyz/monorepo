@@ -48,7 +48,7 @@ impl<P: Array> StaticProvider<P> {
 impl<P: Array> Provider for StaticProvider<P> {
     type PublicKey = P;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<P>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<P>>> {
         assert_eq!(id, self.id);
         Some(TrackedPeers::primary(self.peers.clone()))
     }

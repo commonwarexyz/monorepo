@@ -59,11 +59,13 @@
 //! runs the one each peer's suite selects, so a network can move its peers from one signature
 //! scheme or KEM to another while they stay connected.
 
+use commonware_macros::stability_scope;
+
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
 pub use protocol::{Error, Sake, Suite};
 
-commonware_macros::stability_scope!(ALPHA {
+stability_scope!(ALPHA {
     pub mod multi;
     pub use multi::Multi;
 });

@@ -1,6 +1,6 @@
 use super::{Metadata, Reservation, metrics::Metrics, record::Record};
 use crate::{
-    AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
+    Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
         Suite,
         dialing::{
@@ -12,7 +12,10 @@ use crate::{
     utils::PeerSetsAtIndex as PeerSetsAtIndexBase,
 };
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner, telemetry::metrics::GaugeExt};
-use commonware_utils::{Array, IpAddrExt, PrioritySet, SystemTimeExt, ordered::Set};
+use commonware_utils::{
+    Array, IpAddrExt, PrioritySet, SystemTimeExt,
+    ordered::{Map, Set},
+};
 use rand_core::Rng;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
@@ -182,7 +185,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
     pub fn track(
         &mut self,
         index: u64,
-        peers: AddressableTrackedPeers<C, (Address, S)>,
+        peers: TrackedPeers<Map<C, (Address, S)>>,
     ) -> Option<Set<C>> {
         // Check if peer set already exists
         if self.peer_sets.contains_key(&index) {
@@ -300,7 +303,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
     }
 
     /// Gets the peer set (primary and secondary) at the given index.
-    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<C>> {
+    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<Set<C>>> {
         let entry = self.peer_sets.get(&index)?;
         Some(TrackedPeers::new(
             entry.primary.clone(),
@@ -402,7 +405,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
     /// Same overlap rule as each stored set and as [`crate::Provider::subscribe`] documents for
     /// [`PeerSetUpdate::all`]: a peer with any primary membership is listed only under `primary`,
     /// even if they also appear as secondary in another tracked set.
-    pub fn all(&self) -> TrackedPeers<C> {
+    pub fn all(&self) -> TrackedPeers<Set<C>> {
         let mut primary = Vec::new();
         let mut secondary = Vec::new();
         for (k, record) in &self.peers {
@@ -598,7 +601,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
 #[cfg(test)]
 mod tests {
     use crate::{
-        AddressableTrackedPeers, Ingress,
+        Ingress, TrackedPeers,
         authenticated::lookup::actors::tracker::{directory::Directory, ingress::Message},
         types::Address,
     };
@@ -620,16 +623,16 @@ mod tests {
 
     fn primary(
         map: Map<ed25519::PublicKey, Address>,
-    ) -> AddressableTrackedPeers<ed25519::PublicKey, (Address, ())> {
-        AddressableTrackedPeers::from(map).map(|_, address| (address, ()))
+    ) -> TrackedPeers<Map<ed25519::PublicKey, (Address, ())>> {
+        TrackedPeers::from(map).map(|_, address| (address, ()))
     }
 
     /// Returns peer sets that register every address under the unit suite.
     fn tracked(
         primary: Map<ed25519::PublicKey, Address>,
         secondary: Map<ed25519::PublicKey, Address>,
-    ) -> AddressableTrackedPeers<ed25519::PublicKey, (Address, ())> {
-        AddressableTrackedPeers::new(primary, secondary).map(|_, address| (address, ()))
+    ) -> TrackedPeers<Map<ed25519::PublicKey, (Address, ())>> {
+        TrackedPeers::new(primary, secondary).map(|_, address| (address, ()))
     }
 
     fn metric_value(metrics: &str, name: &str, peer: &str) -> Option<i64> {

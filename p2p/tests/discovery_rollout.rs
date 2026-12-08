@@ -50,6 +50,7 @@ use common::{
     Closed, Recorded, Stock, Suite, Used, current_suite, legacy_suite, port, post_quantum_suite,
     replaced, rollout, stock, wait_for,
 };
+use commonware_codec::Read;
 use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
 use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_macros::test_traced;
@@ -182,16 +183,13 @@ where
 }
 
 /// Signs and verifies address records as the recorded upgrader does.
-impl<U: discovery::Upgrader> discovery::Upgrader for Observed<U>
+impl<U: discovery::Upgrader> discovery::Records<U::Name, U::Suite> for Observed<U>
 where
     U::Suite: Clone + Send + Sync + 'static,
 {
     type Signature = U::Signature;
 
-    fn signature_cfg(
-        &self,
-        suite: &U::Suite,
-    ) -> Option<<U::Signature as commonware_codec::Read>::Cfg> {
+    fn signature_cfg(&self, suite: &U::Suite) -> Option<<U::Signature as Read>::Cfg> {
         self.recorded.inner.signature_cfg(suite)
     }
 
@@ -232,8 +230,7 @@ where
 }
 
 /// Handle that registers peer sets with a network on upgrader `U`.
-type OracleOf<U> =
-    Oracle<<U as Upgrader>::Name, <U as Upgrader>::Suite, <U as discovery::Upgrader>::Signature>;
+type OracleOf<U> = Oracle<<U as Upgrader>::Name, <U as Upgrader>::Suite>;
 
 /// Upgrader a peer runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

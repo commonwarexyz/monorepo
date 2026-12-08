@@ -67,11 +67,7 @@ where
     ///
     /// Panics if the configured payload limit or the peer discovery message bound exceeds the
     /// stream limit, or if capacity arithmetic overflows.
-    #[allow(clippy::type_complexity)]
-    pub fn new(
-        context: E,
-        cfg: Config<U>,
-    ) -> (Self, tracker::Oracle<U::Name, U::Suite, U::Signature>) {
+    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(

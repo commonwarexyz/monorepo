@@ -17,8 +17,8 @@
 //!
 //! [`Config`] and [`Network`] are generic over [`commonware_stream::Upgrader`], which
 //! authenticates peers and supplies their message streams. [`Network`] also requires this
-//! module's [`Upgrader`], which signs and verifies discovery address records under the keys the
-//! handshake authenticates peers with.
+//! module's [`Upgrader`], which adds [`Records`] to sign and verify discovery address records
+//! under the keys the handshake authenticates peers with.
 //!
 //! An upgrader with more than one way to connect names a
 //! [`Suite`](commonware_stream::Upgrader::Suite) for each peer. [`Oracle::track_suites`]
@@ -29,7 +29,7 @@
 //!
 //! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
 //! follows from each peer's name ([`Named`]). A bootstrapper that no tracked set names is reached
-//! under the suite the handshake gives its name ([`Upgrader::named`]). On a
+//! under the suite the handshake gives its name ([`Records::named`]). On a
 //! [`SakeCups`](commonware_stream::SakeCups) network whose peers are named by their keys (the name
 //! type is the key type), both give the suite that says the peer holds the key it is named by. A
 //! handshake whose names select no suite, such as `sake::Multi`, reaches a bootstrapper only while
@@ -58,7 +58,7 @@
 //! signature must verify under the key that suite gives the peer, as the handshake would
 //! authenticate it. A node signs its own record with its key of the configuration a suite
 //! selects. A record made under a suite that gives the peer the key its name is
-//! ([`Upgrader::keyed`]) also verifies under the name alone, as every record does on a network of
+//! ([`Records::keyed`]) also verifies under the name alone, as every record does on a network of
 //! peers named by their keys. Such a network must keep the type of its names while nodes on older
 //! software remain, as that type is what reads and verifies their records. The signature covers
 //! the address and the time but not the name, so two names must never be registered with the same
@@ -189,7 +189,7 @@
 //! It then waits for responses, learning about other peers through the `Payload::Peers` and
 //! `Payload::PeersAt` messages received. Bootstrapper information is persisted, and connections
 //! to them are maintained even if they aren't part of any tracked peer sets, as long as the
-//! handshake gives their names a suite ([`Upgrader::named`]) that no peer set has refuted. A
+//! handshake gives their names a suite ([`Records::named`]) that no peer set has refuted. A
 //! bootstrapper without such a suite is dialed and accepted only while a tracked set names it,
 //! under that set's suite, at its configured address until a record of it is held. Different peers
 //! can have different bootstrapper lists.
@@ -371,7 +371,9 @@
 
 use commonware_codec::{Encode, EncodeSize, FixedSize, Read, Write};
 use commonware_cryptography::{Cipher, Kem, PublicKey, Signer, Verifier};
+use commonware_macros::stability;
 use commonware_stream::{
+    Handshake as StreamHandshake, Upgrader as StreamUpgrader,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -392,28 +394,22 @@ pub use actors::tracker::Oracle;
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
-/// A handshake that signs and verifies discovery address records under the key a suite gives a
-/// peer, as it authenticates connections.
-pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
+/// Signs and verifies discovery address records under the key a suite `S` gives a peer `N`.
+pub trait Records<N: PublicKey, S>: Clone + Send + Sync + 'static {
     /// Signature over an address record.
     type Signature: Clone + Debug + PartialEq + Send + Sync + 'static + Write + EncodeSize + Read;
 
     /// Returns the configuration to read a [Self::Signature] made under `suite`, or `None` if
-    /// the handshake has no configuration for the suite.
-    fn signature_cfg(&self, suite: &Self::Suite) -> Option<<Self::Signature as Read>::Cfg>;
+    /// there is no configuration for the suite.
+    fn signature_cfg(&self, suite: &S) -> Option<<Self::Signature as Read>::Cfg>;
 
     /// Returns an upper bound on the encoded size of a [Self::Signature] under any suite.
     fn max_signature_size(&self) -> usize;
 
     /// Signs `message` in `namespace` with the local key of the configuration `suite` selects.
     ///
-    /// Returns `None` if the handshake holds no key for it.
-    fn sign(
-        &self,
-        suite: &Self::Suite,
-        namespace: &[u8],
-        message: &[u8],
-    ) -> Option<Self::Signature>;
+    /// Returns `None` if no key is held for it.
+    fn sign(&self, suite: &S, namespace: &[u8], message: &[u8]) -> Option<Self::Signature>;
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `suite`
     /// gives the peer named `name`.
@@ -421,8 +417,8 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     /// Returns `false` if the suite gives no key for that name.
     fn verify(
         &self,
-        name: &Self::Name,
-        suite: &Self::Suite,
+        name: &N,
+        suite: &S,
         namespace: &[u8],
         message: &[u8],
         signature: &Self::Signature,
@@ -433,7 +429,7 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
     /// not at all while there is none. It stops for good once a peer set registers another suite
     /// for the bootstrapper, unless both suites give it the key its name is.
-    fn named(&self, name: &Self::Name) -> Option<Self::Suite>;
+    fn named(&self, name: &N) -> Option<S>;
 
     /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of
     /// the name's own type.
@@ -442,13 +438,19 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     /// encodes as one and verifies under the name alone. An address record made under the suite
     /// is then the record a network of peers named by their keys exchanges.
     ///
-    /// Returns `false` if the handshake has no configuration for the suite.
-    fn keyed(&self, name: &Self::Name, suite: &Self::Suite) -> bool;
+    /// Returns `false` if there is no configuration for the suite.
+    fn keyed(&self, name: &N, suite: &S) -> bool;
 }
+
+/// An upgrader that authenticates connections and signs and verifies discovery address records
+/// under the same suites.
+pub trait Upgrader: StreamUpgrader<Name: PublicKey> + Records<Self::Name, Self::Suite> {}
+
+impl<U> Upgrader for U where U: StreamUpgrader<Name: PublicKey> + Records<U::Name, U::Suite> {}
 
 /// Signs with the one signer whatever the suite, and verifies under the key [sake::Suite::key]
 /// gives the name.
-impl<S: Signer, K: Kem, N: PublicKey> Handshake for Sake<S, K, N> {
+impl<S: Signer, K: Kem, N: PublicKey> Records<N, sake::Suite<S::PublicKey>> for Sake<S, K, N> {
     type Signature = S::Signature;
 
     fn signature_cfg(&self, _: &sake::Suite<S::PublicKey>) -> Option<()> {
@@ -502,8 +504,8 @@ impl<S: Signer, K: Kem, N: PublicKey> Handshake for Sake<S, K, N> {
 /// Signs with the signer of the configuration a suite selects, and verifies under that
 /// configuration alone. A signature reads at the width of that configuration, so a record reads
 /// the same as one a [Sake] with that signer makes.
-#[commonware_macros::stability(ALPHA)]
-impl<N: PublicKey> Handshake for sake::Multi<N> {
+#[stability(ALPHA)]
+impl<N: PublicKey> Records<N, sake::multi::Suite> for sake::Multi<N> {
     type Signature = sake::multi::Signature;
 
     fn signature_cfg(&self, suite: &sake::multi::Suite) -> Option<usize> {
@@ -544,64 +546,10 @@ impl<N: PublicKey> Handshake for sake::Multi<N> {
     }
 }
 
-/// An upgrader that signs and verifies discovery address records under the key a suite gives a
-/// peer, as it authenticates connections.
-pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
-    /// Signature over an address record.
-    type Signature: Clone + Debug + PartialEq + Send + Sync + 'static + Write + EncodeSize + Read;
-
-    /// Returns the configuration to read a [Self::Signature] made under `suite`, or `None` if
-    /// the upgrader has no configuration for the suite.
-    fn signature_cfg(&self, suite: &Self::Suite) -> Option<<Self::Signature as Read>::Cfg>;
-
-    /// Returns an upper bound on the encoded size of a [Self::Signature] under any suite.
-    fn max_signature_size(&self) -> usize;
-
-    /// Signs `message` in `namespace` with the local key of the configuration `suite` selects.
-    ///
-    /// Returns `None` if the upgrader holds no key for it.
-    fn sign(
-        &self,
-        suite: &Self::Suite,
-        namespace: &[u8],
-        message: &[u8],
-    ) -> Option<Self::Signature>;
-
-    /// Returns whether `signature` verifies `message` in `namespace` under the key `suite`
-    /// gives the peer named `name`.
-    ///
-    /// Returns `false` if the suite gives no key for that name.
-    fn verify(
-        &self,
-        name: &Self::Name,
-        suite: &Self::Suite,
-        namespace: &[u8],
-        message: &[u8],
-        signature: &Self::Signature,
-    ) -> bool;
-
-    /// Returns the suite that follows from the name of a peer, if one does.
-    ///
-    /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
-    /// not at all while there is none. It stops for good once a peer set registers another suite
-    /// for the bootstrapper, unless both suites give it the key its name is.
-    fn named(&self, name: &Self::Name) -> Option<Self::Suite>;
-
-    /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of
-    /// the name's own type.
-    ///
-    /// What the peer signs under such a suite must be a signature of the name's own type: it
-    /// encodes as one and verifies under the name alone. An address record made under the suite
-    /// is then the record a network of peers named by their keys exchanges.
-    ///
-    /// Returns `false` if the upgrader has no configuration for the suite.
-    fn keyed(&self, name: &Self::Name, suite: &Self::Suite) -> bool;
-}
-
 /// Signs and verifies with the handshake, under the handshake's part of each suite.
-impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
+impl<H, C: Cipher> Records<H::Name, cups::Suite<H::Suite>> for Cups<H, C>
 where
-    H::Suite: Send,
+    H: StreamHandshake<Name: PublicKey> + Records<H::Name, H::Suite>,
 {
     type Signature = H::Signature;
 
@@ -3113,8 +3061,7 @@ mod tests {
         assert!(!verify(&label, &other));
 
         // A secp256r1 name is not the encoding of an Ed25519 key.
-        let name =
-            commonware_cryptography::secp256r1::standard::PrivateKey::from_seed(0).public_key();
+        let name = standard::PrivateKey::from_seed(0).public_key();
         let handshake = sake(name.clone(), signer);
         let signature = handshake
             .sign(&labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
@@ -3138,18 +3085,17 @@ mod tests {
         for seed in 0..4 {
             let name = ed25519::PrivateKey::from_seed(seed).public_key();
             assert_eq!(
-                Upgrader::named(&stock, &name),
+                Records::named(&stock, &name),
                 Some(<SakeCupsSuite<_> as Named<_>>::named(&name))
             );
             assert_eq!(
-                Handshake::named(&stock.handshake, &name),
+                Records::named(&stock.handshake, &name),
                 Some(sake::Suite::Keyed { version: None })
             );
         }
 
         // A secp256r1 name is not the encoding of an Ed25519 key, so it gives no suite.
-        let name =
-            commonware_cryptography::secp256r1::standard::PrivateKey::from_seed(0).public_key();
+        let name = standard::PrivateKey::from_seed(0).public_key();
         let labeled = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 name: name.clone(),
@@ -3161,8 +3107,8 @@ mod tests {
             },
             cups::Version::V1,
         );
-        assert_eq!(Handshake::named(&labeled.handshake, &name), None);
-        assert_eq!(Upgrader::named(&labeled, &name), None);
+        assert_eq!(Records::named(&labeled.handshake, &name), None);
+        assert_eq!(Records::named(&labeled, &name), None);
 
         // A name alone selects no configuration of Multi.
         let multi = Cups::<_, ChaCha20Poly1305>::new(
@@ -3174,9 +3120,9 @@ mod tests {
             .with(signer.clone(), sake::X25519, sake::Version::V1),
             cups::Version::V1,
         );
-        assert_eq!(Upgrader::named(&multi, &signer.public_key()), None);
+        assert_eq!(Records::named(&multi, &signer.public_key()), None);
         assert_eq!(
-            Handshake::named(&multi.handshake, &signer.public_key()),
+            Records::named(&multi.handshake, &signer.public_key()),
             None
         );
     }
@@ -3199,17 +3145,17 @@ mod tests {
         let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
         for version in [None, Some(sake::Version::V0), Some(sake::Version::V1)] {
             let keyed = sake::Suite::Keyed { version };
-            assert!(Handshake::keyed(&stock.handshake, &name, &keyed));
+            assert!(Records::keyed(&stock.handshake, &name, &keyed));
         }
-        assert!(Handshake::keyed(&stock.handshake, &name, &labeled(&name)));
-        assert!(!Handshake::keyed(&stock.handshake, &name, &labeled(&other)));
+        assert!(Records::keyed(&stock.handshake, &name, &labeled(&name)));
+        assert!(!Records::keyed(&stock.handshake, &name, &labeled(&other)));
         let suite = |handshake| cups::Suite {
             handshake,
             version: Some(cups::Version::V0),
         };
         let keyed = sake::Suite::Keyed { version: None };
-        assert!(Upgrader::keyed(&stock, &name, &suite(keyed)));
-        assert!(!Upgrader::keyed(&stock, &name, &suite(labeled(&other))));
+        assert!(Records::keyed(&stock, &name, &suite(keyed)));
+        assert!(!Records::keyed(&stock, &name, &suite(labeled(&other))));
 
         // Names are of another type than the signer's keys. The name gives a suite, but the key
         // that suite gives is not the name.
@@ -3224,8 +3170,8 @@ mod tests {
             version: sake::Version::V1,
         };
         let keyed = sake::Suite::Keyed { version: None };
-        assert_eq!(Handshake::named(&typed, &wide), Some(keyed.clone()));
-        assert!(!Handshake::keyed(&typed, &wide, &keyed));
+        assert_eq!(Records::named(&typed, &wide), Some(keyed.clone()));
+        assert!(!Records::keyed(&typed, &wide, &keyed));
 
         // A handshake of several configurations, under Cups.
         let multi = Cups::<_, ChaCha20Poly1305>::new(
@@ -3243,8 +3189,8 @@ mod tests {
         };
         let keyed = sake::multi::Suite::keyed::<ed25519::PublicKey, _>(&sake::X25519, None);
         let label = sake::multi::Suite::labeled(other, &sake::X25519, 0);
-        assert!(Upgrader::keyed(&multi, &name, &suite(keyed)));
-        assert!(!Upgrader::keyed(&multi, &name, &suite(label)));
+        assert!(Records::keyed(&multi, &name, &suite(keyed)));
+        assert!(!Records::keyed(&multi, &name, &suite(label)));
     }
 
     /// Applies the timing of [Config::test] to `config`.
@@ -3357,7 +3303,7 @@ mod tests {
         });
     }
 
-    type Secp256r1 = commonware_cryptography::secp256r1::standard::PrivateKey;
+    type Secp256r1 = standard::PrivateKey;
 
     /// Suite of a peer on [sake::Multi] over CUPS.
     type MultiSuite = cups::Suite<sake::multi::Suite>;
@@ -3448,7 +3394,7 @@ mod tests {
             tracked: NonZeroUsize,
             stage: Arc<AtomicU8>,
         ) -> (
-            Oracle<ed25519::PublicKey, MultiSuite, sake::multi::Signature>,
+            Oracle<ed25519::PublicKey, MultiSuite>,
             channels::Receiver<ed25519::PublicKey>,
         ) {
             self.start_with(
@@ -3472,7 +3418,7 @@ mod tests {
             tracked: NonZeroUsize,
             stage: Arc<AtomicU8>,
         ) -> (
-            Oracle<ed25519::PublicKey, MultiSuite, sake::multi::Signature>,
+            Oracle<ed25519::PublicKey, MultiSuite>,
             channels::Receiver<ed25519::PublicKey>,
         ) {
             let names = self.names();
