@@ -133,8 +133,8 @@ commonware_macros::stability_scope!(BETA {
         /// layer can't accidentally spend funds on the execution layer). See
         /// [commonware_utils::union_unique] for details.
         ///
-        /// Signing should be deterministic. Repeated calls with the same key, namespace, and
-        /// message should return the same [Signature] bytes.
+        /// Signing must be deterministic. Repeated calls with the same key, namespace, and
+        /// message must return the same [Signature] bytes.
         fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature;
 
         /// Create a [Signer] from a seed.
