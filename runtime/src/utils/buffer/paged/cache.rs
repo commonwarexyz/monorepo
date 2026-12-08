@@ -601,12 +601,14 @@ struct Cache {
     /// Maps each (blob id, page number) to its logical page buffer.
     cache: cache::Cache<(u64, u64), IoBufMut>,
 
-    /// Direct-mapped [cache::Cache] slot hints, indexed by [Self::hint_index]. Initialized
-    /// out-of-range so untouched entries read as misses. The length is a power of two so
-    /// [Self::hint_index] can wrap with a mask instead of a division, and at least twice the
-    /// cache capacity: a full cache has one live page per `capacity`, so sizing at capacity
-    /// makes hint collisions (and their slower fallback lookups) common.
-    hints: Vec<usize>,
+    /// Direct-mapped [cache::Cache] slot hints, indexed by [Self::hint_index]. Initialized to
+    /// [u32::MAX], which is out of range for any cache up to `u32::MAX` pages (and key-checked by
+    /// [cache::Cache::get_at] above that). The length is a power of two so [Self::hint_index] can
+    /// wrap with a mask instead of a division, and at least four times `capacity`: a full cache
+    /// holds `capacity` live pages, so a denser array makes hint collisions (and their slower
+    /// fallback lookups) common. Entries are `u32` to keep the array compact, so a slot above
+    /// `u32::MAX` is not hinted.
+    hints: Vec<u32>,
 
     /// Logical size of each page in bytes (the payload stored per page, excluding the CRC
     /// record appended on disk).
@@ -1070,10 +1072,10 @@ impl Cache {
         let slot_size: usize = page_size.widen();
         let mut cache = cache::Cache::new(capacity);
         cache.prefill(|| IoBufMut::zeroed(slot_size));
-        let hints = capacity.get().saturating_mul(2).next_power_of_two();
+        let hints = capacity.get().saturating_mul(4).next_power_of_two();
         Self {
             cache,
-            hints: vec![usize::MAX; hints],
+            hints: vec![u32::MAX; hints],
             page_size,
             page_fetches: AHashMap::new(),
             batches: BatchRegistry::default(),
@@ -1124,7 +1126,7 @@ impl Cache {
             .get_or_insert_mut((blob_id, page_num), || IoBufMut::zeroed(page_size));
         buf.as_mut().copy_from_slice(page);
         let hint = self.hint_index(blob_id, page_num);
-        self.hints[hint] = slot;
+        self.hints[hint] = u32::try_from(slot).unwrap_or(u32::MAX);
     }
 
     /// The hint slot for `(blob_id, page_num)`: the page number offset by a per-blob salt,
@@ -1132,20 +1134,23 @@ impl Cache {
     ///
     /// Adding (rather than hashing in) the page number keeps consecutive pages in consecutive
     /// hint entries, so the sorted batches issued by [CacheRef::read_cached_many] walk the
-    /// array sequentially instead of taking a cache miss per lookup. The salt spreads blobs'
-    /// ranges apart; two blobs whose ranges still overlap only evict each other's hints, which
-    /// [Self::get_page] repairs through the fallback lookup.
+    /// array sequentially instead of taking a cache miss per lookup. Shifting down the top bits
+    /// of the golden-ratio product spaces sequential blob IDs across the array. Two blobs whose
+    /// ranges still overlap only evict each other's hints, which [Self::get_page] resolves
+    /// through the fallback lookup.
     #[inline]
     const fn hint_index(&self, blob_id: u64, page_num: u64) -> usize {
-        let salted = page_num.wrapping_add(blob_id.wrapping_mul(commonware_utils::GOLDEN_RATIO));
-        (salted & (self.hints.len() as u64 - 1)) as usize
+        let len = self.hints.len();
+        let salt = blob_id.wrapping_mul(commonware_utils::GOLDEN_RATIO)
+            >> (u64::BITS - len.trailing_zeros());
+        (page_num.wrapping_add(salt) & (len as u64 - 1)) as usize
     }
 
     /// Look up a page, preferring its direct-mapped slot hint over the [cache::Cache]'s own lookup.
     #[inline]
     fn get_page(&self, blob_id: u64, page_num: u64) -> Option<&IoBufMut> {
         let key = (blob_id, page_num);
-        let slot = self.hints[self.hint_index(blob_id, page_num)];
+        let slot = Widen::widen(self.hints[self.hint_index(blob_id, page_num)]);
         if let Some(page) = self.cache.get_at(slot, &key) {
             return Some(page);
         }
@@ -3968,11 +3973,11 @@ mod tests {
             let mut cache = cache_ref.cache.write();
 
             // Solve hint_index(blob_b, page_b) == hint_index(blob_a, page_a) for page_b.
-            let mask = cache.hints.len() as u64 - 1;
-            let page_b = page_a
-                .wrapping_add(blob_a.wrapping_mul(commonware_utils::GOLDEN_RATIO))
-                .wrapping_sub(blob_b.wrapping_mul(commonware_utils::GOLDEN_RATIO))
-                & mask;
+            let mask = cache.hints.len() - 1;
+            let page_b = (cache
+                .hint_index(blob_a, page_a)
+                .wrapping_sub(cache.hint_index(blob_b, 0))
+                & mask) as u64;
             assert_eq!(
                 cache.hint_index(blob_a, page_a),
                 cache.hint_index(blob_b, page_b)
@@ -4016,6 +4021,45 @@ mod tests {
         assert!(ranges.is_empty());
         drop(ranges);
         assert_eq!(buf, vec![0x5A; page_size]);
+    }
+
+    #[test_traced]
+    fn test_read_cached_many_serves_unhinted_page() {
+        // A slot that does not fit in a hint sets its entry to `u32::MAX`, so the cached page is
+        // served through the cache's own lookup.
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(2));
+        let blob_id = cache_ref.next_id();
+        let page_size = PAGE_SIZE.get() as usize;
+        {
+            let mut cache = cache_ref.cache.write();
+            cache.cache(blob_id, &vec![0x5A; page_size], 3);
+            let hint = cache.hint_index(blob_id, 3);
+            let slot = Widen::widen(cache.hints[hint]);
+            assert!(cache.cache.get_at(slot, &(blob_id, 3)).is_some());
+            cache.hints[hint] = u32::MAX;
+        }
+
+        let mut buf = vec![0u8; page_size];
+        let mut ranges: Vec<(&mut [u8], u64)> = vec![(&mut buf, 3 * PAGE_SIZE_U64)];
+        cache_ref.read_cached_many(blob_id, &mut ranges);
+        assert!(ranges.is_empty());
+        drop(ranges);
+        assert_eq!(buf, vec![0x5A; page_size]);
+    }
+
+    #[test_traced]
+    fn test_hint_index_spaces_sequential_blobs() {
+        // Sequential blob IDs take the top bits of the golden-ratio product, so moderate runs
+        // across consecutive blobs stay disjoint.
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+        let cache = &*cache_ref.cache.read();
+        let indices: AHashSet<usize> = (0..8)
+            .flat_map(|_| {
+                let blob_id = cache_ref.next_id();
+                (0..32).map(move |page_num| cache.hint_index(blob_id, page_num))
+            })
+            .collect();
+        assert_eq!(indices.len(), 8 * 32);
     }
 
     #[test_traced]

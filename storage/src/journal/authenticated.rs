@@ -60,6 +60,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{Handle, ReadOptions, Spawner};
 use commonware_utils::{NZU64, channel::mpsc};
 use core::{
+    borrow::Borrow,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
 };
@@ -504,9 +505,9 @@ where
     /// assembles its own hits while they are still cache-hot on the probing worker, so bulk
     /// callers that can consume partitioned results (e.g. the floor raise, which classifies
     /// candidates in chunks) skip the serial reassembly a flat result would require.
-    pub(crate) async fn read_many_sharded(
+    pub(crate) async fn read_many_sharded<P: Borrow<u64> + Sync>(
         &self,
-        positions: &[u64],
+        positions: &[P],
     ) -> Result<Vec<Vec<C::Item>>, JournalError> {
         if positions.is_empty() {
             return Ok(Vec::new());
@@ -519,18 +520,19 @@ where
         // violations deterministic: past it, a non-increasing batch would only trip per-shard
         // validation when an inversion lands inside a single shard.
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
-        if positions[0] < self.bounds().start {
-            return Err(JournalError::ItemPruned(positions[0]));
+        let first = *positions[0].borrow();
+        if first < self.bounds().start {
+            return Err(JournalError::ItemPruned(first));
         }
         let strategy = self.strategy();
         let journal = &self.journal;
 
         // Each shard yields its hits densely plus the shard-local indices it declined. Collecting
         // the hits out of the probe's own vector lets them reuse its buffer.
-        let probe = |positions: &[u64]| -> (Vec<C::Item>, Vec<usize>) {
+        let probe = |positions: &[P]| -> (Vec<C::Item>, Vec<usize>) {
             let probed = journal.try_read_many_sync(positions);
             let mut missed =
                 Vec::with_capacity(probed.iter().filter(|item| item.is_none()).count());
@@ -558,7 +560,7 @@ where
         let mut misses: Vec<u64> = Vec::with_capacity(miss_count);
         let mut offset = 0;
         for (hits, missed) in &shards {
-            misses.extend(missed.iter().map(|idx| positions[offset + idx]));
+            misses.extend(missed.iter().map(|idx| *positions[offset + idx].borrow()));
             offset += hits.len() + missed.len();
         }
         if misses.is_empty() {
@@ -1218,7 +1220,10 @@ where
         self.journal.read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<C::Item>, JournalError> {
+    async fn read_many(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<C::Item>, JournalError> {
         let mut shards = self.read_many_sharded(positions).await?;
         if shards.len() == 1 {
             return Ok(shards.pop().expect("length checked"));
@@ -1237,11 +1242,11 @@ where
         self.journal.try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<C::Item>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<C::Item>> {
         let mut items = self.journal.try_read_many_sync(positions);
         let start = self.bounds().start;
         for (position, item) in positions.iter().zip(&mut items) {
-            if *position >= start {
+            if *position.borrow() >= start {
                 break;
             }
             *item = None;
@@ -1376,10 +1381,9 @@ where
 {
     /// Capture an owned immutable [Snapshot] of the journal and its Merkle structure.
     ///
-    /// Capture writes to the journal's blobs and keeps them open, as
-    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
-    /// The snapshot shares most of the in-memory Merkle state with the journal rather than
-    /// copying it.
+    /// See [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) for
+    /// blob behavior. Capture copies a bounded amount of in-memory Merkle state and shares the
+    /// rest with the journal.
     ///
     /// # Errors
     ///
@@ -1389,7 +1393,7 @@ where
         (self.journal, reader) = self.journal.snapshot().await?;
         debug_assert_eq!(reader.bounds().end, *self.merkle.leaves());
         let snapshot = Snapshot {
-            merkle: self.merkle.clone(),
+            merkle: self.merkle.snapshot(),
             journal: reader,
             hasher: self.hasher.clone(),
         };
@@ -1503,11 +1507,15 @@ where
         self.journal.read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<R::Item>, JournalError> {
-        if let Some(&position) = positions.first()
-            && position < self.bounds().start
-        {
-            return Err(JournalError::ItemPruned(position));
+    async fn read_many(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<R::Item>, JournalError> {
+        if let Some(position) = positions.first() {
+            let position = *position.borrow();
+            if position < self.bounds().start {
+                return Err(JournalError::ItemPruned(position));
+            }
         }
         self.journal.read_many(positions).await
     }
@@ -1519,11 +1527,11 @@ where
         self.journal.try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<R::Item>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<R::Item>> {
         let mut items = self.journal.try_read_many_sync(positions);
         let start = self.bounds().start;
         for (position, item) in positions.iter().zip(&mut items) {
-            if *position >= start {
+            if *position.borrow() >= start {
                 break;
             }
             *item = None;
@@ -1838,8 +1846,11 @@ mod tests {
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, probability};
     use futures::{FutureExt as _, StreamExt as _};
+    use rstest::rstest;
     use std::{
+        collections::BTreeMap,
         future::Future,
+        marker::PhantomData,
         num::{NonZeroU16, NonZeroU64, NonZeroUsize},
         time::Duration,
     };
@@ -2001,7 +2012,7 @@ mod tests {
 
             // An empty batch is a no-op, even with a multi-threaded strategy.
             assert!(
-                Contiguous::read_many(&journal, &[])
+                Contiguous::read_many(&journal, &[] as &[u64])
                     .await
                     .unwrap()
                     .is_empty()
@@ -5051,6 +5062,13 @@ mod tests {
             .await
             .unwrap();
 
+        // A size between the journal's last flush and the capture.
+        let earlier = Location::new(53);
+        let (live_earlier, live_earlier_ops) = journal
+            .historical_proof(earlier, Location::new(5), NZU64!(5), 0)
+            .await
+            .unwrap();
+
         let live_pins = journal.pinned_nodes_at(Location::new(5)).await.unwrap();
         let live_tip_pins = journal.pinned_nodes_at(size).await.unwrap();
 
@@ -5133,6 +5151,21 @@ mod tests {
             .iter()
             .map(Encode::encode)
             .collect::<Vec<_>>();
+        let borrowed_positions: Vec<&u64> = positions.iter().collect();
+        assert_eq!(
+            snapshot
+                .read_many(&borrowed_positions)
+                .await
+                .unwrap()
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            snapshot.try_read_many_sync(&borrowed_positions),
+            snapshot.try_read_many_sync(&positions)
+        );
         let replayed = replay_items(&snapshot, 0..*size, NZUsize!(7), ReadOptions::default())
             .await
             .unwrap()
@@ -5165,6 +5198,21 @@ mod tests {
                 .map(Encode::encode)
                 .collect::<Vec<_>>(),
             live_historical_ops
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>()
+        );
+        let (historical, historical_ops) = snapshot
+            .historical_proof(earlier, Location::new(5), NZU64!(5), 0)
+            .await
+            .unwrap();
+        assert_eq!(historical.encode(), live_earlier.encode());
+        assert_eq!(
+            historical_ops
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>(),
+            live_earlier_ops
                 .iter()
                 .map(Encode::encode)
                 .collect::<Vec<_>>()
@@ -5257,6 +5305,151 @@ mod tests {
     fn test_snapshot_after_bounded_initialization_mmb() {
         deterministic::Runner::default()
             .start(test_snapshot_after_bounded_initialization_inner::<mmb::Family>);
+    }
+
+    /// A snapshot pins exactly the peaks of its size and the boundary pins, however many appends
+    /// the journal has applied since its last flush. A capture leaves the journal's own pins as
+    /// they were, and the snapshot still proves its size and earlier sizes.
+    #[rstest]
+    #[case::mmr(PhantomData::<mmr::Family>)]
+    #[case::mmb(PhantomData::<mmb::Family>)]
+    #[test_traced]
+    fn test_snapshot_pins_own_peaks_and_boundary<F: Family + PartialEq>(
+        #[case] _family: PhantomData<F>,
+    ) {
+        const ROUNDS: usize = 64;
+        deterministic::Runner::default().start(|context| async move {
+            // Prune to a boundary inside the journal, so the boundary pins are not empty.
+            let mut journal = create_journal_with_ops::<F>(context, "snapshot-pins", 50).await;
+            let boundary;
+            (journal, boundary) = journal.prune(Location::new(20)).await.unwrap();
+            let base = journal.size();
+            assert!(*boundary > 0 && boundary < base);
+            let boundary_pins: Vec<_> = F::nodes_to_pin(boundary).collect();
+            assert!(!boundary_pins.is_empty());
+
+            // Each round appends one item and captures a snapshot, with no flush in between.
+            // Entry `i` of `roots` is the root at size `base + i`.
+            let mut roots = vec![journal_root(&journal)];
+            let mut snapshots = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                (journal, _) = journal
+                    .append(&create_operation::<F>(100 + round as u8))
+                    .await
+                    .unwrap();
+                roots.push(journal_root(&journal));
+
+                // A capture leaves the journal's pins unchanged.
+                let held = journal.merkle.mem().pinned_nodes();
+                let snapshot;
+                (journal, snapshot) = journal.snapshot().await.unwrap();
+                assert_eq!(journal.merkle.mem().pinned_nodes(), held, "round {round}");
+
+                // The journal's map is not shared, so its next append copies nothing.
+                assert!(!Arc::ptr_eq(
+                    &journal.merkle.view(),
+                    &snapshot.merkle.view()
+                ));
+
+                // The journal's digests at capture for the positions the snapshot must pin.
+                let expected: BTreeMap<_, _> = F::nodes_to_pin(snapshot.size())
+                    .chain(boundary_pins.iter().copied())
+                    .map(|pos| (pos, held[&pos]))
+                    .collect();
+                snapshots.push((snapshot, expected));
+            }
+
+            // Every snapshot pins those positions and no others, with the digests held at capture.
+            for (snapshot, expected) in &snapshots {
+                assert_eq!(
+                    snapshot.merkle.mem().pinned_nodes(),
+                    *expected,
+                    "size {}",
+                    snapshot.size()
+                );
+            }
+
+            // The first, middle and last snapshots prove their own size and an earlier size from
+            // the boundary on, against the roots the journal reported at those sizes.
+            for index in [0, ROUNDS / 2, ROUNDS - 1] {
+                let (snapshot, _) = &snapshots[index];
+                let (proof, ops) = snapshot.proof(boundary, NZU64!(1000), 0).await.unwrap();
+                assert_eq!(ops.len() as u64, *snapshot.size() - *boundary);
+                assert!(verify_proof(
+                    &proof,
+                    &journal.hasher,
+                    boundary,
+                    &ops,
+                    &roots[index + 1]
+                ));
+
+                let earlier = base + (index / 2) as u64;
+                let (proof, ops) = snapshot
+                    .historical_proof(earlier, boundary, NZU64!(1000), 0)
+                    .await
+                    .unwrap();
+                assert_eq!(ops.len() as u64, *earlier - *boundary);
+                assert!(verify_proof(
+                    &proof,
+                    &journal.hasher,
+                    boundary,
+                    &ops,
+                    &roots[index / 2]
+                ));
+
+                // The journal still holds the pins of the earlier size, and the snapshot
+                // rebuilds them.
+                assert_eq!(
+                    snapshot.pinned_nodes_at(earlier).await.unwrap(),
+                    journal.pinned_nodes_at(earlier).await.unwrap()
+                );
+            }
+        });
+    }
+
+    /// A capture leaves the journal's pins of earlier sizes in place, so an applied batch keeps
+    /// serving its speculative proof and pinned nodes after it.
+    #[rstest]
+    #[case::mmr(PhantomData::<mmr::Family>)]
+    #[case::mmb(PhantomData::<mmb::Family>)]
+    #[test_traced]
+    fn test_snapshot_keeps_speculative_reads<F: Family + PartialEq>(
+        #[case] _family: PhantomData<F>,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // Apply a batch whose proof and pinned nodes read peaks of the size before it.
+            let mut journal =
+                create_journal_with_ops::<F>(context, "snapshot-speculative", 10).await;
+            let ops: Vec<_> = (100..103).map(create_operation::<F>).collect();
+            let batch = journal
+                .new_batch()
+                .add_many(ops.clone())
+                .merkleize(journal.merkle.mem());
+            journal = journal.apply_batch(&batch).await.unwrap();
+
+            // The current size has merged a peak of the earlier size, so only the pins of the
+            // earlier size still hold it.
+            let merged = F::nodes_to_pin(Location::new(10))
+                .any(|pos| F::nodes_to_pin(Location::new(13)).all(|tip| tip != pos));
+            assert!(merged);
+
+            // Record what the journal serves for the batch before the capture.
+            let proof = journal.speculative_proof(&batch, 0).unwrap();
+            let pins = journal.speculative_pinned_nodes(&batch).unwrap();
+            assert!(verify_proof(
+                &proof,
+                &journal.hasher,
+                Location::new(10),
+                &ops,
+                &batch_root(&journal, &batch)
+            ));
+
+            // A capture changes neither read.
+            let _snapshot;
+            (journal, _snapshot) = journal.snapshot().await.unwrap();
+            assert_eq!(journal.speculative_proof(&batch, 0).unwrap(), proof);
+            assert_eq!(journal.speculative_pinned_nodes(&batch).unwrap(), pins);
+        });
     }
 
     /// Merkleization retains a speculative suffix after its committed prefix is released.
