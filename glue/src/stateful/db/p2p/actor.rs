@@ -404,6 +404,7 @@ mod tests {
     use commonware_utils::{
         NZDuration, NZU16, NZU32, NZU64, NZUsize,
         channel::{mpsc, oneshot},
+        ordered::Set,
         probability,
         sequence::FixedBytes,
         sync::Mutex,
@@ -417,7 +418,7 @@ mod tests {
     impl Provider for DummyProvider {
         type PublicKey = ed25519::PublicKey;
 
-        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
             None
         }
 

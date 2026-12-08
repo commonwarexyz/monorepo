@@ -223,7 +223,7 @@ enum TestManager {
 impl Provider for TestManager {
     type PublicKey = PublicKey;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
         match self {
             Self::Discovery(manager) => manager.peer_set(id).await,
             Self::Lookup(manager) => manager.peer_set(id).await,
@@ -245,7 +245,7 @@ impl DkgManager for TestManager {
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::PublicKey>,
+        peers: TrackedPeers<Set<Self::PublicKey>>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         match (self, &directory.0) {

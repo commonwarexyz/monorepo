@@ -7,8 +7,8 @@ use commonware_actor::{
     Feedback, Unreliable,
     mailbox::{self, UnreliablePolicy},
 };
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, IoBufs, Metrics, Quota};
+use commonware_utils::Array;
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Debug,
@@ -25,9 +25,9 @@ pub enum Error {
     NetworkClosed,
 }
 
-pub(crate) struct Inbound<P: PublicKey>(pub(crate) NetworkMessage<P>);
+pub(crate) struct Inbound<P: Array>(pub(crate) NetworkMessage<P>);
 
-impl<P: PublicKey> UnreliablePolicy for Inbound<P> {
+impl<P: Array> UnreliablePolicy for Inbound<P> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -39,13 +39,13 @@ impl<P: PublicKey> UnreliablePolicy for Inbound<P> {
 /// supports sending arbitrary bytes to a set of recipients over
 /// a pre-defined [`Channel`].
 #[derive(Debug, Clone)]
-pub struct UnlimitedSender<P: PublicKey> {
+pub struct UnlimitedSender<P: Array> {
     channel: Channel,
     max_size: u32,
     messenger: Messenger<P>,
 }
 
-impl<P: PublicKey> crate::UnlimitedSender for UnlimitedSender<P> {
+impl<P: Array> crate::UnlimitedSender for UnlimitedSender<P> {
     type PublicKey = P;
 
     fn send(
@@ -72,11 +72,11 @@ impl<P: PublicKey> crate::UnlimitedSender for UnlimitedSender<P> {
 /// The channel's quota is shared across clones and enforced independently for each recipient.
 /// All registered channels share one outbound router mailbox. Each channel contributes one quota
 /// burst for every configured peer, but does not reserve that capacity exclusively.
-pub struct Sender<P: PublicKey, C: Clock> {
+pub struct Sender<P: Array, C: Clock> {
     limited_sender: LimitedSender<C, UnlimitedSender<P>, Messenger<P>>,
 }
 
-impl<P: PublicKey, C: Clock> Clone for Sender<P, C> {
+impl<P: Array, C: Clock> Clone for Sender<P, C> {
     fn clone(&self) -> Self {
         Self {
             limited_sender: self.limited_sender.clone(),
@@ -84,7 +84,7 @@ impl<P: PublicKey, C: Clock> Clone for Sender<P, C> {
     }
 }
 
-impl<P: PublicKey, C: Clock> Sender<P, C> {
+impl<P: Array, C: Clock> Sender<P, C> {
     pub(super) fn new(
         channel: Channel,
         max_size: u32,
@@ -104,7 +104,7 @@ impl<P: PublicKey, C: Clock> Sender<P, C> {
 
 impl<P, C> crate::LimitedSender for Sender<P, C>
 where
-    P: PublicKey,
+    P: Array,
     C: Clock,
 {
     type PublicKey = P;
@@ -126,18 +126,18 @@ where
 /// Every peer connection feeds the same bounded inbound mailbox after independent per-peer rate
 /// limiting. If the mailbox is full, the arriving message is dropped and queued messages remain.
 /// Its capacity holds one quota burst from every peer allowed by the network configuration.
-pub struct Receiver<P: PublicKey> {
+pub struct Receiver<P: Array> {
     receiver: mailbox::UnreliableReceiver<Inbound<P>>,
     capacity: NonZeroUsize,
 }
 
-impl<P: PublicKey> Debug for Receiver<P> {
+impl<P: Array> Debug for Receiver<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Receiver").finish_non_exhaustive()
     }
 }
 
-impl<P: PublicKey> Receiver<P> {
+impl<P: Array> Receiver<P> {
     pub(super) const fn new(
         receiver: mailbox::UnreliableReceiver<Inbound<P>>,
         capacity: NonZeroUsize,
@@ -146,7 +146,7 @@ impl<P: PublicKey> Receiver<P> {
     }
 }
 
-impl<P: PublicKey> crate::Receiver for Receiver<P> {
+impl<P: Array> crate::Receiver for Receiver<P> {
     type Error = Error;
     type PublicKey = P;
 
@@ -168,7 +168,7 @@ impl<P: PublicKey> crate::Receiver for Receiver<P> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Channels<P: PublicKey> {
+pub struct Channels<P: Array> {
     messenger: Arc<OwnedMessenger<P>>,
     max_size: u32,
     max_peers: NonZeroUsize,
@@ -176,7 +176,7 @@ pub struct Channels<P: PublicKey> {
     receivers: BTreeMap<Channel, (Quota, mailbox::UnreliableSender<Inbound<P>>)>,
 }
 
-impl<P: PublicKey> Channels<P> {
+impl<P: Array> Channels<P> {
     pub const fn new(
         messenger: Arc<OwnedMessenger<P>>,
         max_size: u32,

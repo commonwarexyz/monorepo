@@ -1,8 +1,5 @@
 use super::{Error, Receiver, Sender};
-use crate::{
-    Address, AddressableTrackedPeers, BlockedSubscription, Channel, PeerSetSubscription,
-    Recipients, TrackedPeers,
-};
+use crate::{Address, BlockedSubscription, Channel, PeerSetSubscription, Recipients, TrackedPeers};
 use commonware_actor::Feedback;
 use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, IoBuf, Quota};
@@ -32,7 +29,7 @@ pub enum Message<P: PublicKey, E: Clock> {
     Track {
         owner: Option<P>,
         id: u64,
-        peers: TrackedPeers<P>,
+        peers: TrackedPeers<Set<P>>,
     },
     ResetPeerSets {
         owner: P,
@@ -40,7 +37,7 @@ pub enum Message<P: PublicKey, E: Clock> {
     PeerSet {
         owner: Option<P>,
         id: u64,
-        response: oneshot::Sender<Option<TrackedPeers<P>>>,
+        response: oneshot::Sender<Option<TrackedPeers<Set<P>>>>,
     },
     Subscribe {
         owner: Option<P>,
@@ -317,12 +314,12 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
     }
 
     /// Set the peers for a given id.
-    fn track(&self, owner: Option<P>, id: u64, peers: TrackedPeers<P>) -> Feedback {
+    fn track(&self, owner: Option<P>, id: u64, peers: TrackedPeers<Set<P>>) -> Feedback {
         enqueue(&self.sender, Message::Track { owner, id, peers })
     }
 
     /// Get the primary and secondary peers for a given ID.
-    async fn peer_set(&self, owner: Option<P>, id: u64) -> Option<TrackedPeers<P>> {
+    async fn peer_set(&self, owner: Option<P>, id: u64) -> Option<TrackedPeers<Set<P>>> {
         request(&self.sender, move |response| Message::PeerSet {
             owner,
             id,
@@ -377,7 +374,7 @@ impl<P: PublicKey, E: Clock> Clone for Manager<P, E> {
 impl<P: PublicKey, E: Clock> crate::Provider for Manager<P, E> {
     type PublicKey = P;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
         self.oracle.peer_set(self.owner.clone(), id).await
     }
 
@@ -389,7 +386,7 @@ impl<P: PublicKey, E: Clock> crate::Provider for Manager<P, E> {
 impl<P: PublicKey, E: Clock> crate::Manager for Manager<P, E> {
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Self::PublicKey>> + Send,
+        R: Into<TrackedPeers<Set<Self::PublicKey>>> + Send,
     {
         self.oracle.track(self.owner.clone(), id, peers.into())
     }
@@ -432,7 +429,7 @@ impl<P: PublicKey, E: Clock> Clone for SocketManager<P, E> {
 impl<P: PublicKey, E: Clock> crate::Provider for SocketManager<P, E> {
     type PublicKey = P;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
         self.oracle.peer_set(self.owner.clone(), id).await
     }
 
@@ -444,7 +441,7 @@ impl<P: PublicKey, E: Clock> crate::Provider for SocketManager<P, E> {
 impl<P: PublicKey, E: Clock> crate::AddressableManager for SocketManager<P, E> {
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
     where
-        R: Into<AddressableTrackedPeers<Self::PublicKey>> + Send,
+        R: Into<TrackedPeers<Map<Self::PublicKey, Address>>> + Send,
     {
         // Ignore all addresses (simulated network doesn't use them)
         let peers = peers.into();
