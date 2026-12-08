@@ -8,10 +8,10 @@ use std::{cmp, fmt, sync::Arc, time::SystemTime};
 
 /// Provides peer snapshots for resolving [`Recipients::All`].
 pub trait Connected: Clone + Send + Sync + 'static {
-    type PublicKey: Array;
+    type Name: Array;
 
     /// Return the current peer snapshot.
-    fn peers(&self) -> Vec<Self::PublicKey> {
+    fn peers(&self) -> Vec<Self::Name> {
         Vec::new()
     }
 
@@ -20,7 +20,7 @@ pub trait Connected: Clone + Send + Sync + 'static {
     /// The receiver yields the current set of known peers whenever it changes.
     /// New subscriptions should publish the current set promptly so callers do
     /// not have to wait for the next membership change.
-    fn subscribe(&self) -> ring::Receiver<Vec<Self::PublicKey>>;
+    fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>>;
 }
 
 /// A wrapper around a [`UnlimitedSender`] that provides rate limiting with retry-time feedback.
@@ -28,27 +28,27 @@ pub struct LimitedSender<E, S, P>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<PublicKey = S::PublicKey>,
+    P: Connected<Name = S::Name>,
 {
     sender: S,
-    state: Arc<Mutex<State<S::PublicKey, E>>>,
+    state: Arc<Mutex<State<S::Name, E>>>,
     peers: P,
 }
 
-struct State<P: Array, E: Clock> {
+struct State<N: Array, E: Clock> {
     // Per-peer rate limiter shared by all clones
-    rate_limit: KeyedRateLimiter<P, E>,
+    rate_limit: KeyedRateLimiter<N, E>,
     // Latest peer updates from the source used for Recipients::All
-    peer_subscription: ring::Receiver<Vec<P>>,
+    peer_subscription: ring::Receiver<Vec<N>>,
     // Snapshot used until the subscription yields a newer peer list
-    known_peers: Vec<P>,
+    known_peers: Vec<N>,
 }
 
 impl<E, S, P> Clone for LimitedSender<E, S, P>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<PublicKey = S::PublicKey>,
+    P: Connected<Name = S::Name>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -63,7 +63,7 @@ impl<E, S, P> fmt::Debug for LimitedSender<E, S, P>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<PublicKey = S::PublicKey>,
+    P: Connected<Name = S::Name>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let known_peers = self.state.lock().known_peers.len();
@@ -77,7 +77,7 @@ impl<E, S, P> LimitedSender<E, S, P>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<PublicKey = S::PublicKey>,
+    P: Connected<Name = S::Name>,
 {
     /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and peer source.
     pub fn new(sender: S, quota: Quota, clock: E, peers: P) -> Self {
@@ -100,7 +100,7 @@ where
     /// the earliest instant at which all recipients will be available.
     pub fn check(
         &mut self,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     ) -> Result<CheckedSender<'_, S>, SystemTime> {
         let mut state = self.state.lock();
         if matches!(&recipients, Recipients::All)
@@ -181,7 +181,7 @@ where
 #[derive(Debug)]
 pub struct CheckedSender<'a, S: UnlimitedSender> {
     sender: &'a mut S,
-    recipients: Recipients<S::PublicKey>,
+    recipients: Recipients<S::Name>,
 }
 
 impl<'a, S: UnlimitedSender> CheckedSender<'a, S> {
@@ -198,9 +198,9 @@ impl<'a, S: UnlimitedSender> CheckedSender<'a, S> {
 }
 
 impl<'a, S: UnlimitedSender> crate::CheckedSender for CheckedSender<'a, S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         match &self.recipients {
             Recipients::All => Vec::new(),
             Recipients::Some(peers) => peers.clone(),
@@ -251,11 +251,11 @@ mod tests {
     }
 
     impl UnlimitedSender for MockSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn send(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
             message: impl Into<IoBufs> + Send,
             priority: bool,
         ) -> Unreliable<Feedback> {
@@ -287,26 +287,26 @@ mod tests {
     }
 
     impl Connected for MockPeers {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        fn peers(&self) -> Vec<Self::PublicKey> {
+        fn peers(&self) -> Vec<Self::Name> {
             self.peers.clone()
         }
 
-        fn subscribe(&self) -> ring::Receiver<Vec<Self::PublicKey>> {
+        fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
             let (_sender, receiver) = ring::channel(NZUsize!(16));
             receiver
         }
     }
 
     impl Connected for UpdatingPeers {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        fn peers(&self) -> Vec<Self::PublicKey> {
+        fn peers(&self) -> Vec<Self::Name> {
             self.peers.clone()
         }
 
-        fn subscribe(&self) -> ring::Receiver<Vec<Self::PublicKey>> {
+        fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
             self.receiver
                 .lock()
                 .take()

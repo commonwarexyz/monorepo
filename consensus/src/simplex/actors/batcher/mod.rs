@@ -366,14 +366,14 @@ mod tests {
     struct RecordingBlocker(Arc<Mutex<Vec<PublicKey>>>);
 
     impl commonware_p2p::Blocker for RecordingBlocker {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+        fn block(&mut self, peer: Self::Name) -> Feedback {
             self.0.lock().push(peer);
             Feedback::Ok
         }
 
-        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
             let (_, receiver) =
                 commonware_utils::channel::ring::channel(commonware_utils::NZUsize!(1));
             receiver

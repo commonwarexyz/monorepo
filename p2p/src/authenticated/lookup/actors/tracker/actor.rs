@@ -26,39 +26,39 @@ use std::collections::HashMap;
 use tracing::debug;
 
 /// The tracker actor that manages peer discovery and connection reservations.
-pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S> {
+pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S> {
     context: ContextCell<E>,
 
     /// The mailbox for the actor.
     ///
     /// We use this to support sending a [`Message::Release`] message to the actor
     /// during [`Drop`].
-    receiver: mailbox::Receiver<Message<C, S>>,
+    receiver: mailbox::Receiver<Message<N, S>>,
 
     /// The mailbox for the listener.
     listener: listener::Mailbox,
 
     /// Tracks peer sets and peer connectivity information.
-    directory: Directory<E, C, S>,
+    directory: Directory<E, N, S>,
 
     /// Maps a peer's public key to its mailbox.
     /// Set when a peer connects and cleared when it is killed or released.
-    mailboxes: HashMap<C, peer::Mailbox>,
+    mailboxes: HashMap<N, peer::Mailbox>,
 
     /// Maps a peer's public key to the mailbox of a connection that replaces its current one.
     /// Moved to `mailboxes` when the current connection is released.
-    replacements: HashMap<C, peer::Mailbox>,
+    replacements: HashMap<N, peer::Mailbox>,
 
     /// Subscribers to peer set updates.
-    subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<C>>>,
+    subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<N>>>,
 
     /// Subscribers to the set of blocked peers.
-    blocked_subscribers: Vec<ring::Sender<Set<C>>>,
+    blocked_subscribers: Vec<ring::Sender<Set<N>>>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Actor<E, C, S> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Actor<E, N, S> {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
-    pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C, S>, Oracle<C, S>) {
+    pub fn new(context: E, cfg: Config<N>) -> (Self, Mailbox<N, S>, Oracle<N, S>) {
         // General initialization
         let directory_cfg = directory::Config {
             max_sets: cfg.tracked_peer_sets,
@@ -129,7 +129,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Actor<E, C, 
     }
 
     /// Handle a [`Message`].
-    fn handle_msg(&mut self, msg: Message<C, S>) {
+    fn handle_msg(&mut self, msg: Message<N, S>) {
         match msg {
             Message::Register { index, peers } => {
                 // Identify peers whose connection state should be torn down.
@@ -287,7 +287,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Actor<E, C, 
     }
 
     /// Closes the connections of a peer that the directory no longer allows.
-    fn teardown(&mut self, public_key: &C) {
+    fn teardown(&mut self, public_key: &N) {
         let teardown = self.directory.teardown(public_key);
         if teardown.session
             && let Some(peer) = self.mailboxes.remove(public_key)
@@ -302,7 +302,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Actor<E, C, 
     }
 
     /// Closes every connection of a peer.
-    fn kill_peer(&mut self, public_key: &C) {
+    fn kill_peer(&mut self, public_key: &N) {
         for mailboxes in [&mut self.mailboxes, &mut self.replacements] {
             if let Some(peer) = mailboxes.remove(public_key) {
                 peer.kill();

@@ -207,8 +207,8 @@ where
         resolver: (S, R),
     ) -> Handle<()>
     where
-        S: Sender<PublicKey = PublicKey>,
-        R: Receiver<PublicKey = PublicKey>,
+        S: Sender<Name = PublicKey>,
+        R: Receiver<Name = PublicKey>,
     {
         spawn_cell!(self.context, self.run(votes, certificates, resolver))
     }
@@ -217,8 +217,8 @@ where
     /// delivers the last block of the current one.
     async fn run<S, R>(mut self, votes: (S, R), certificates: (S, R), resolver: (S, R))
     where
-        S: Sender<PublicKey = PublicKey>,
-        R: Receiver<PublicKey = PublicKey>,
+        S: Sender<Name = PublicKey>,
+        R: Receiver<Name = PublicKey>,
     {
         let mut channels = self.channels(votes, certificates, resolver);
         let epocher = self.network.plan.epocher();
@@ -281,8 +281,8 @@ where
         (resolver_sender, resolver_receiver): (S, R),
     ) -> Channels<S>
     where
-        S: Sender<PublicKey = PublicKey>,
-        R: Receiver<PublicKey = PublicKey>,
+        S: Sender<Name = PublicKey>,
+        R: Receiver<Name = PublicKey>,
     {
         let (muxer, vote, vote_backup) =
             Muxer::builder(self.context.child("vote_mux"), vote_sender, vote_receiver)
@@ -344,7 +344,7 @@ where
         channels: &mut Channels<S>,
     ) -> bool
     where
-        S: Sender<PublicKey = PublicKey>,
+        S: Sender<Name = PublicKey>,
     {
         let last = epocher
             .last(active.epoch)
@@ -379,7 +379,7 @@ where
         channels: &mut Channels<S>,
     ) -> Option<Active>
     where
-        S: Sender<PublicKey = PublicKey>,
+        S: Sender<Name = PublicKey>,
     {
         // An epoch builds on the last block of the epoch before it, or on genesis.
         let parent = epoch
@@ -447,7 +447,7 @@ where
     ) -> Result<Handle<()>, mux::Error>
     where
         C: simplex::scheme::Scheme<Digest, PublicKey = PublicKey>,
-        S: Sender<PublicKey = PublicKey>,
+        S: Sender<Name = PublicKey>,
     {
         // Open the subchannels of the epoch.
         let vote = channels.vote.register(epoch.get()).await?;

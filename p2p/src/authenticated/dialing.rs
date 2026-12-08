@@ -352,15 +352,15 @@ impl<S: Clone + PartialEq> Sessions<S> {
 
 /// Dialable peers and the next time it is worth querying again.
 #[derive(Clone, Debug)]
-pub struct Dialable<C: Array> {
+pub struct Dialable<N: Array> {
     /// Peers that can be dialed immediately.
-    pub peers: Vec<C>,
+    pub peers: Vec<N>,
 
     /// Earliest known time at which another peer may become dialable.
     pub next_query_at: Option<SystemTime>,
 }
 
-impl<C: Array> Default for Dialable<C> {
+impl<N: Array> Default for Dialable<N> {
     fn default() -> Self {
         Self {
             peers: Vec::new(),

@@ -6,9 +6,9 @@ use commonware_utils::Array;
 /// holds one connection, and one more while that connection is replaced, and that the reservation
 /// is released when the peer connection fails or is closed.
 #[derive(Debug)]
-pub struct Reservation<P: Array> {
+pub struct Reservation<N: Array> {
     /// Metadata about the reservation.
-    metadata: Metadata<P>,
+    metadata: Metadata<N>,
 
     /// Identifies the reservation among all those the tracker has granted.
     id: u64,
@@ -16,12 +16,12 @@ pub struct Reservation<P: Array> {
     /// Used to automatically notify the completion of the reservation when it is dropped.
     ///
     /// Stored as an `Option` to avoid unnecessary cloning by `take`ing the value.
-    releaser: Option<Releaser<P>>,
+    releaser: Option<Releaser<N>>,
 }
 
-impl<P: Array> Reservation<P> {
+impl<N: Array> Reservation<N> {
     /// Create a new reservation for a peer.
-    pub const fn new(metadata: Metadata<P>, id: u64, releaser: Releaser<P>) -> Self {
+    pub const fn new(metadata: Metadata<N>, id: u64, releaser: Releaser<N>) -> Self {
         Self {
             metadata,
             id,
@@ -30,7 +30,7 @@ impl<P: Array> Reservation<P> {
     }
 
     /// Returns the metadata associated with this reservation.
-    pub const fn metadata(&self) -> &Metadata<P> {
+    pub const fn metadata(&self) -> &Metadata<N> {
         &self.metadata
     }
 
@@ -40,7 +40,7 @@ impl<P: Array> Reservation<P> {
     }
 }
 
-impl<P: Array> Drop for Reservation<P> {
+impl<N: Array> Drop for Reservation<N> {
     fn drop(&mut self) {
         let mut releaser = self
             .releaser

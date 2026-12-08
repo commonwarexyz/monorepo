@@ -332,7 +332,7 @@ mod tests {
     /// Starts an engine for `signer` on `connection` and returns its mailbox.
     fn setup_and_spawn_engine(
         context: &deterministic::Context,
-        blocker: impl Blocker<PublicKey = PublicKey>,
+        blocker: impl Blocker<Name = PublicKey>,
         signer: impl Signer<PublicKey = PublicKey>,
         connection: Channel,
         monitor: impl Monitor<Name = PublicKey, Response = Response>,

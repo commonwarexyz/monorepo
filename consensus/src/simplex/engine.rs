@@ -21,7 +21,7 @@ pub struct Engine<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
     R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
@@ -44,7 +44,7 @@ impl<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
     R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
@@ -190,16 +190,16 @@ impl<
     pub fn start(
         mut self,
         vote_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
+            impl Sender<Name = S::PublicKey>,
+            impl Receiver<Name = S::PublicKey>,
         ),
         certificate_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
+            impl Sender<Name = S::PublicKey>,
+            impl Receiver<Name = S::PublicKey>,
         ),
         resolver_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
+            impl Sender<Name = S::PublicKey>,
+            impl Receiver<Name = S::PublicKey>,
         ),
     ) -> Handle<()> {
         spawn_cell!(
@@ -211,16 +211,16 @@ impl<
     async fn run(
         self,
         vote_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
+            impl Sender<Name = S::PublicKey>,
+            impl Receiver<Name = S::PublicKey>,
         ),
         certificate_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
+            impl Sender<Name = S::PublicKey>,
+            impl Receiver<Name = S::PublicKey>,
         ),
         resolver_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
+            impl Sender<Name = S::PublicKey>,
+            impl Receiver<Name = S::PublicKey>,
         ),
     ) {
         // Start the batcher (receives votes via vote_network, certificates via certificate_network)

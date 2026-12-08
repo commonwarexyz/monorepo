@@ -40,8 +40,8 @@ where
     B: ReshareBlock<Variant = V, PublicKey = C::PublicKey> + Codec,
     V: BlsVariant,
     C: Signer,
-    M: Manager<PublicKey = C::PublicKey, Directory = B::Directory>,
-    X: Blocker<PublicKey = C::PublicKey>,
+    M: Manager<Name = C::PublicKey, Directory = B::Directory>,
+    X: Blocker<Name = C::PublicKey>,
     P: ParticipantsProvider<PublicKey = C::PublicKey, Directory = B::Directory>,
     SS: SecretStore,
     T: Strategy,
@@ -72,8 +72,8 @@ where
         (mut sender, mut receiver): (SE, RE),
     ) -> ControlFlow<(), ArtifactRequests<B, V, C>>
     where
-        SE: Sender<PublicKey = C::PublicKey>,
-        RE: Receiver<PublicKey = C::PublicKey>,
+        SE: Sender<Name = C::PublicKey>,
+        RE: Receiver<Name = C::PublicKey>,
     {
         self.metrics.set_phase(Phase::Dealing);
 
@@ -190,7 +190,7 @@ where
         sender: &mut SE,
         (from, bytes): NetworkMessage<C::PublicKey>,
     ) where
-        SE: Sender<PublicKey = C::PublicKey>,
+        SE: Sender<Name = C::PublicKey>,
     {
         let message = match Message::<V, C::PublicKey>::decode_cfg(bytes, &self.max_participants) {
             Ok(message) => message,
@@ -298,7 +298,7 @@ where
         mut player: Option<&mut Player<V, C>>,
         sender: &mut SE,
     ) where
-        SE: Sender<PublicKey = C::PublicKey>,
+        SE: Sender<Name = C::PublicKey>,
     {
         for (recipient, public, private) in dealer.shares_to_distribute().collect::<Vec<_>>() {
             if recipient == *public_key {
@@ -381,9 +381,9 @@ mod tests {
 
     impl Receiver for QueuedReceiver {
         type Error = Infallible;
-        type PublicKey = mocks::TestPublicKey;
+        type Name = mocks::TestPublicKey;
 
-        async fn recv(&mut self) -> Result<NetworkMessage<Self::PublicKey>, Self::Error> {
+        async fn recv(&mut self) -> Result<NetworkMessage<Self::Name>, Self::Error> {
             let Some(message) = self.messages.pop_front() else {
                 futures::future::pending().await
             };

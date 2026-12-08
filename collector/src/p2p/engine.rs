@@ -25,7 +25,7 @@ pub struct Engine<E, B, Rq, Rs, N, M, H>
 where
     E: Clock + Spawner + Metrics,
     N: Array,
-    B: Blocker<PublicKey = N>,
+    B: Blocker<Name = N>,
     Rq: Committable + Codec,
     Rs: Committable<Commitment = Rq::Commitment> + Codec,
     M: Monitor<Response = Rs, Name = N>,
@@ -68,7 +68,7 @@ impl<E, B, Rq, Rs, N, M, H> Engine<E, B, Rq, Rs, N, M, H>
 where
     E: Clock + Spawner + Metrics,
     N: Array,
-    B: Blocker<PublicKey = N>,
+    B: Blocker<Name = N>,
     Rq: Committable + Codec,
     Rs: Committable<Commitment = Rq::Commitment> + Codec,
     M: Monitor<Response = Rs, Name = N>,
@@ -121,12 +121,12 @@ where
     /// been handled. A peer that only serves requests must therefore keep its [Mailbox].
     pub fn start(
         mut self,
-        network: (impl Sender<PublicKey = N>, impl Receiver<PublicKey = N>),
+        network: (impl Sender<Name = N>, impl Receiver<Name = N>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
     }
 
-    async fn run(mut self, network: (impl Sender<PublicKey = N>, impl Receiver<PublicKey = N>)) {
+    async fn run(mut self, network: (impl Sender<Name = N>, impl Receiver<Name = N>)) {
         // Wrap channel
         let (mut sender, mut receiver) = wrap::<_, _, wire::Message<Rq, Rs>>(
             (self.request_codec_config, self.response_codec_config),

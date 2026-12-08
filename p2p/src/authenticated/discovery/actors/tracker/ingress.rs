@@ -487,9 +487,9 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
 }
 
 impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
-    type PublicKey = C;
+    type Name = C;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         let (responder, receiver) = oneshot::channel();
         let _ = (self.send)(OracleMessage::PeerSet {
             index: id,
@@ -498,7 +498,7 @@ impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
         receiver.await.ok().flatten()
     }
 
-    async fn subscribe(&mut self) -> PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> PeerSetSubscription<Self::Name> {
         let (responder, receiver) = oneshot::channel();
         let _ = (self.send)(OracleMessage::Subscribe { responder });
         receiver.await.unwrap_or_else(|_| {
@@ -511,7 +511,7 @@ impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
 impl<C: PublicKey, S: Named<C>> crate::Manager for Oracle<C, S> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Set<Self::PublicKey>>> + Send,
+        R: Into<TrackedPeers<Set<Self::Name>>> + Send,
     {
         let peers = peers.into().map_peers(S::named);
         self.track_suites(index, peers)
@@ -519,13 +519,13 @@ impl<C: PublicKey, S: Named<C>> crate::Manager for Oracle<C, S> {
 }
 
 impl<C: PublicKey, S: Suite> crate::Blocker for Oracle<C, S> {
-    type PublicKey = C;
+    type Name = C;
 
-    fn block(&mut self, public_key: Self::PublicKey) -> Feedback {
+    fn block(&mut self, public_key: Self::Name) -> Feedback {
         (self.send)(OracleMessage::Block { public_key })
     }
 
-    fn blocked(&mut self) -> BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> BlockedSubscription<Self::Name> {
         let (sender, receiver) = ring::channel(NZUsize!(1));
         let _ = (self.send)(OracleMessage::SubscribeBlocked { sender });
         receiver

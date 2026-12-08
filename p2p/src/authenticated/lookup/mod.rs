@@ -56,7 +56,7 @@
 //! names (`Array`) to addresses (`Address`).
 //!
 //! On startup, the application supplies the initial set of peers. When the suite follows from a
-//! peer's name (`S: Named<C>`), the [`Oracle`] implements
+//! peer's name (`S: Named<N>`), the [`Oracle`] implements
 //! [`AddressableManager`](crate::AddressableManager) which provides two ways to update peer addresses:
 //!
 //! - [`AddressableManager::track`](crate::AddressableManager::track): Track a new peer set at a

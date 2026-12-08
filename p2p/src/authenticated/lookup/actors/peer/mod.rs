@@ -13,14 +13,14 @@ pub use actor::Actor;
 mod ingress;
 pub use ingress::{Mailbox, Message};
 
-pub struct Config<C: Array> {
+pub struct Config<N: Array> {
     pub mailbox_size: NonZeroUsize,
     pub send_batch_size: NonZeroUsize,
     pub ping_frequency: std::time::Duration,
     pub max_message_size: u32,
-    pub sent_messages: CounterFamily<metrics::Message<C>>,
-    pub received_messages: CounterFamily<metrics::Message<C>>,
-    pub rate_limited: CounterFamily<metrics::Message<C>>,
+    pub sent_messages: CounterFamily<metrics::Message<N>>,
+    pub received_messages: CounterFamily<metrics::Message<N>>,
+    pub rate_limited: CounterFamily<metrics::Message<N>>,
 }
 
 #[derive(Error, Debug)]

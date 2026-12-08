@@ -75,7 +75,7 @@ pub struct Engine<
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Scheme, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
     T: Strategy,
 > {
     context: ContextCell<E>,
@@ -153,7 +153,7 @@ impl<
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Scheme, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
     T: Strategy,
 > Engine<E, P, D, A, Z, M, B, T>
 {
@@ -211,8 +211,8 @@ impl<
     pub fn start(
         mut self,
         network: (
-            impl Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
-            impl Receiver<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+            impl Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
         ),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
@@ -222,8 +222,8 @@ impl<
     async fn run(
         mut self,
         network: (
-            impl Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
-            impl Receiver<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+            impl Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
         ),
     ) {
         let (mut sender, mut receiver) = wrap((), network.0, network.1);
@@ -422,7 +422,7 @@ impl<
         height: Height,
         digest: D,
         sender: &mut WrappedSender<
-            impl Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
             TipAck<P::Scheme, D>,
         >,
     ) -> Self {
@@ -578,7 +578,7 @@ impl<
         mut self,
         height: Height,
         sender: &mut WrappedSender<
-            impl Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
             TipAck<P::Scheme, D>,
         >,
     ) -> Self {
@@ -755,7 +755,7 @@ impl<
         &self,
         ack: Ack<P::Scheme, D>,
         sender: &mut WrappedSender<
-            impl Sender<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
             TipAck<P::Scheme, D>,
         >,
     ) {

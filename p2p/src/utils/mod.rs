@@ -19,7 +19,7 @@ pub mod mux;
 /// Primary and secondary peer memberships at one peer set index.
 ///
 /// Import as `PeerSetsAtIndexBase` (or similar) and define a local
-/// `type PeerSetsAtIndex<P> = PeerSetsAtIndexBase<...>` with the primary/secondary types you use.
+/// `type PeerSetsAtIndex<N> = PeerSetsAtIndexBase<...>` with the primary/secondary types you use.
 #[derive(Clone)]
 pub(crate) struct PeerSetsAtIndex<Primary, Secondary> {
     pub(crate) primary: Primary,
@@ -28,15 +28,15 @@ pub(crate) struct PeerSetsAtIndex<Primary, Secondary> {
 
 /// A [Provider] over a static set of peers.
 #[derive(Debug, Clone)]
-pub struct StaticProvider<P: Array> {
+pub struct StaticProvider<N: Array> {
     id: u64,
-    peers: Set<P>,
-    senders: Vec<UnboundedSender<PeerSetUpdate<P>>>,
+    peers: Set<N>,
+    senders: Vec<UnboundedSender<PeerSetUpdate<N>>>,
 }
 
-impl<P: Array> StaticProvider<P> {
+impl<N: Array> StaticProvider<N> {
     /// Create a new [StaticProvider] with the given ID and peers.
-    pub const fn new(id: u64, peers: Set<P>) -> Self {
+    pub const fn new(id: u64, peers: Set<N>) -> Self {
         Self {
             id,
             peers,
@@ -45,15 +45,15 @@ impl<P: Array> StaticProvider<P> {
     }
 }
 
-impl<P: Array> Provider for StaticProvider<P> {
-    type PublicKey = P;
+impl<N: Array> Provider for StaticProvider<N> {
+    type Name = N;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<P>>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<N>>> {
         assert_eq!(id, self.id);
         Some(TrackedPeers::primary(self.peers.clone()))
     }
 
-    async fn subscribe(&mut self) -> UnboundedReceiver<PeerSetUpdate<P>> {
+    async fn subscribe(&mut self) -> UnboundedReceiver<PeerSetUpdate<N>> {
         let (sender, receiver) = mpsc::unbounded_channel();
         sender.send_lossy(PeerSetUpdate {
             index: self.id,

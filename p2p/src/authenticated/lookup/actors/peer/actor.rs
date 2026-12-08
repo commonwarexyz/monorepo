@@ -38,7 +38,7 @@ impl connection::Control for ring::Receiver<Message> {
     }
 }
 
-pub struct Actor<E: Spawner + Clock + Metrics, C: Array> {
+pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
     context: E,
 
     ping_frequency: Duration,
@@ -48,13 +48,13 @@ pub struct Actor<E: Spawner + Clock + Metrics, C: Array> {
     control: ring::Receiver<Message>,
     receivers: Receivers<EncodedData>,
 
-    sent_messages: CounterFamily<metrics::Message<C>>,
-    received_messages: CounterFamily<metrics::Message<C>>,
-    rate_limited: CounterFamily<metrics::Message<C>>,
+    sent_messages: CounterFamily<metrics::Message<N>>,
+    received_messages: CounterFamily<metrics::Message<N>>,
+    rate_limited: CounterFamily<metrics::Message<N>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, C: Array> Actor<E, C> {
-    pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox, Relay<EncodedData>) {
+impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
+    pub fn new(context: E, cfg: Config<N>) -> (Self, Mailbox, Relay<EncodedData>) {
         let (control_sender, control_receiver) = Mailbox::new(cfg.mailbox_size);
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
         (
@@ -76,9 +76,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: Array> Actor<E, C> {
 
     pub async fn run<S: Sender, R: Receiver>(
         self,
-        peer: C,
+        peer: N,
         (mut conn_sender, mut conn_receiver): (S, R),
-        channels: Channels<C>,
+        channels: Channels<N>,
     ) -> Result<(), Error<S::Error, R::Error>> {
         // Create per-connection counters and rate limiters
         let sent_messages = &self.sent_messages;

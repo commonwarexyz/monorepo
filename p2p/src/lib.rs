@@ -37,20 +37,20 @@ stability_scope!(BETA {
     /// Tuple representing a message received from a given peer.
     ///
     /// This message is authenticated and adheres to the channel's configuration.
-    pub type Message<P> = (P, IoBuf);
+    pub type Message<N> = (N, IoBuf);
 
     /// Alias for identifying communication channels.
     pub type Channel = u64;
 
     /// Enum indicating the set of recipients to send a message to.
     #[derive(Clone, Debug)]
-    pub enum Recipients<P: Array> {
+    pub enum Recipients<N: Array> {
         All,
-        Some(Vec<P>),
-        One(P),
+        Some(Vec<N>),
+        One(N),
     }
 
-    impl<P: Array> Recipients<P> {
+    impl<N: Array> Recipients<N> {
         /// Adds the recipients in `other` to `self`.
         ///
         /// [`Recipients::All`] absorbs any other set. Two equal [`Recipients::One`] remain
@@ -84,7 +84,7 @@ stability_scope!(BETA {
     /// Interface for sending messages to a set of recipients without rate-limiting restrictions.
     pub trait UnlimitedSender: Clone + Send + Sync + 'static {
         /// Type that names each recipient.
-        type PublicKey: Array;
+        type Name: Array;
 
         /// Sends a message to a set of recipients.
         ///
@@ -105,7 +105,7 @@ stability_scope!(BETA {
         /// [`Feedback::accepted`] does not guarantee that the recipient will receive the message.
         fn send(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
             message: impl Into<IoBufs> + Send,
             priority: bool,
         ) -> Unreliable<Feedback>;
@@ -115,10 +115,10 @@ stability_scope!(BETA {
     /// filtering out any that are currently rate-limited.
     pub trait LimitedSender: Clone + Send + Sync + 'static {
         /// Type that names each recipient.
-        type PublicKey: Array;
+        type Name: Array;
 
         /// The type of [`CheckedSender`] returned after checking recipients.
-        type Checked<'a>: CheckedSender<PublicKey = Self::PublicKey>
+        type Checked<'a>: CheckedSender<Name = Self::Name>
         where
             Self: 'a;
 
@@ -137,17 +137,17 @@ stability_scope!(BETA {
         /// all recipients will be available if all are rate-limited.
         fn check(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime>;
     }
 
     /// Interface for sending messages to [`Recipients`] that are not currently rate-limited.
     pub trait CheckedSender: Send {
         /// Type that names each peer in [`Recipients`].
-        type PublicKey: Array;
+        type Name: Array;
 
         /// Returns the recipients retained by the check.
-        fn recipients(&self) -> Vec<Self::PublicKey>;
+        fn recipients(&self) -> Vec<Self::Name>;
 
         /// Sends a message to the pre-checked recipients.
         ///
@@ -195,10 +195,10 @@ stability_scope!(BETA {
         /// not accepted.
         fn send(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
             message: impl Into<IoBufs> + Send,
             priority: bool,
-        ) -> Vec<Self::PublicKey> {
+        ) -> Vec<Self::Name> {
             self.check(recipients).map_or_else(
                 |_| Vec::new(),
                 |checked_sender| {
@@ -223,12 +223,12 @@ stability_scope!(BETA {
         type Error: StdError + Send + Sync;
 
         /// Type that names each recipient.
-        type PublicKey: Array;
+        type Name: Array;
 
         /// Receive a message from an arbitrary recipient.
         fn recv(
             &mut self,
-        ) -> impl Future<Output = Result<Message<Self::PublicKey>, Self::Error>> + Send;
+        ) -> impl Future<Output = Result<Message<Self::Name>, Self::Error>> + Send;
 
         /// Returns how many messages this receiver holds before it may drop arrivals.
         ///
@@ -240,26 +240,26 @@ stability_scope!(BETA {
 
     /// Notification sent to subscribers when a peer set changes.
     #[derive(Clone, Debug)]
-    pub struct PeerSetUpdate<P: Array> {
+    pub struct PeerSetUpdate<N: Array> {
         /// The index of the peer set that changed.
         pub index: u64,
         /// The primary and secondary peers in the new set.
-        pub latest: TrackedPeers<Set<P>>,
+        pub latest: TrackedPeers<Set<N>>,
         /// Union of primary and secondary peers across all tracked peer sets.
-        pub all: TrackedPeers<Set<P>>,
+        pub all: TrackedPeers<Set<N>>,
     }
 
     /// Alias for the subscription type returned by [`Provider::subscribe`].
-    pub type PeerSetSubscription<P> = mpsc::UnboundedReceiver<PeerSetUpdate<P>>;
+    pub type PeerSetSubscription<N> = mpsc::UnboundedReceiver<PeerSetUpdate<N>>;
 
     /// Alias for the subscription type returned by [`Blocker::blocked`].
     ///
     /// Each value is the full set of peers this node currently blocks.
-    pub type BlockedSubscription<P> = ring::Receiver<Set<P>>;
+    pub type BlockedSubscription<N> = ring::Receiver<Set<N>>;
 
     /// Primary and secondary peers registered for a peer set.
     ///
-    /// `T` is the per-tier collection, such as [`Set<P>`] for peer names alone or [`Map<P, V>`]
+    /// `T` is the per-tier collection, such as [`Set<N>`] for peer names alone or [`Map<N, V>`]
     /// when each peer carries an [Address], a handshake suite, or both.
     ///
     /// The same peer may appear in both `primary` and `secondary`. Trackers deduplicate
@@ -285,15 +285,15 @@ stability_scope!(BETA {
         }
     }
 
-    impl<P: Array> TrackedPeers<Set<P>> {
+    impl<N: Array> TrackedPeers<Set<N>> {
         /// Returns the deduplicated union of primary and secondary peers.
-        pub fn union(self) -> Set<P> {
+        pub fn union(self) -> Set<N> {
             Set::from_iter_dedup(self.primary.into_iter().chain(self.secondary))
         }
 
         /// Associates each peer with the value returned by `f`.
-        pub(crate) fn map_peers<V>(self, mut f: impl FnMut(&P) -> V) -> TrackedPeers<Map<P, V>> {
-            let to_map = |peers: Set<P>, f: &mut dyn FnMut(&P) -> V| {
+        pub(crate) fn map_peers<V>(self, mut f: impl FnMut(&N) -> V) -> TrackedPeers<Map<N, V>> {
+            let to_map = |peers: Set<N>, f: &mut dyn FnMut(&N) -> V| {
                 let values = peers.iter().map(f).collect();
                 Map::from_parts(peers, values).expect("peer count must match value count")
             };
@@ -301,9 +301,9 @@ stability_scope!(BETA {
         }
     }
 
-    impl<P: Array, V> TrackedPeers<Map<P, V>> {
+    impl<N: Array, V> TrackedPeers<Map<N, V>> {
         /// Replaces what is registered for each peer with the result of `f`.
-        pub(crate) fn map<W>(self, mut f: impl FnMut(&P, V) -> W) -> TrackedPeers<Map<P, W>> {
+        pub(crate) fn map<W>(self, mut f: impl FnMut(&N, V) -> W) -> TrackedPeers<Map<N, W>> {
             TrackedPeers::new(
                 self.primary.map_values_into(&mut f),
                 self.secondary.map_values_into(&mut f),
@@ -311,21 +311,21 @@ stability_scope!(BETA {
         }
     }
 
-    impl<P: Array> From<Set<P>> for TrackedPeers<Set<P>> {
-        fn from(primary: Set<P>) -> Self {
+    impl<N: Array> From<Set<N>> for TrackedPeers<Set<N>> {
+        fn from(primary: Set<N>) -> Self {
             Self::primary(primary)
         }
     }
 
-    impl<P: Array, V> From<Map<P, V>> for TrackedPeers<Map<P, V>> {
-        fn from(primary: Map<P, V>) -> Self {
+    impl<N: Array, V> From<Map<N, V>> for TrackedPeers<Map<N, V>> {
+        fn from(primary: Map<N, V>) -> Self {
             Self::primary(primary)
         }
     }
 
-    impl<P: Array> From<TrackedPeers<Set<P>>> for TrackedPeers<Map<P, ()>> {
+    impl<N: Array> From<TrackedPeers<Set<N>>> for TrackedPeers<Map<N, ()>> {
         /// Registers nothing for each peer.
-        fn from(peers: TrackedPeers<Set<P>>) -> Self {
+        fn from(peers: TrackedPeers<Set<N>>) -> Self {
             peers.map_peers(|_| ())
         }
     }
@@ -335,13 +335,13 @@ stability_scope!(BETA {
     /// Interface for reading peer set information.
     pub trait Provider: Debug + Clone + Send + 'static {
         /// Type that names each peer.
-        type PublicKey: Array;
+        type Name: Array;
 
         /// Fetch the primary and secondary peers tracked at the given ID.
         fn peer_set(
             &mut self,
             id: u64,
-        ) -> impl Future<Output = Option<TrackedPeers<Set<Self::PublicKey>>>> + Send;
+        ) -> impl Future<Output = Option<TrackedPeers<Set<Self::Name>>>> + Send;
 
         /// Subscribe to notifications when new peer sets are added.
         ///
@@ -351,7 +351,7 @@ stability_scope!(BETA {
         /// across tracked sets with the same rule (secondary excludes keys present as primary).
         fn subscribe(
             &mut self,
-        ) -> impl Future<Output = PeerSetSubscription<Self::PublicKey>> + Send;
+        ) -> impl Future<Output = PeerSetSubscription<Self::Name>> + Send;
     }
 
     /// Interface for managing peer set membership (where peer addresses are not known).
@@ -382,7 +382,7 @@ stability_scope!(BETA {
         /// often both gossiping data to them and answering requests from them).
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Set<Self::PublicKey>>> + Send;
+            R: Into<TrackedPeers<Set<Self::Name>>> + Send;
     }
 
     /// Interface for managing peer set membership (where peer addresses are known).
@@ -414,7 +414,7 @@ stability_scope!(BETA {
         /// often both gossiping data to them and answering requests from them).
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Map<Self::PublicKey, Address>>> + Send;
+            R: Into<TrackedPeers<Map<Self::Name, Address>>> + Send;
 
         /// Update addresses for multiple peers without creating a new peer set.
         ///
@@ -422,23 +422,23 @@ stability_scope!(BETA {
         /// - Any existing connection to the peer is severed (it was on the old IP)
         /// - The listener's allowed IPs are updated to reflect the new egress IP
         /// - Future connections will use the new address
-        fn overwrite(&mut self, peers: Map<Self::PublicKey, Address>) -> Feedback;
+        fn overwrite(&mut self, peers: Map<Self::Name, Address>) -> Feedback;
     }
 
     /// Interface for blocking other peers.
     pub trait Blocker: Clone + Send + 'static {
         /// Type that names each peer.
-        type PublicKey: Array;
+        type Name: Array;
 
         /// Block a peer, disconnecting them if currently connected and preventing future connections.
-        fn block(&mut self, peer: Self::PublicKey) -> Feedback;
+        fn block(&mut self, peer: Self::Name) -> Feedback;
 
         /// Subscribe to the set of peers this node currently blocks.
         ///
         /// The subscription yields the current set once the request is processed,
         /// then a new set whenever a peer is blocked or unblocked. An unread set is
         /// replaced by the next one, so a reader always sees the latest state.
-        fn blocked(&mut self) -> BlockedSubscription<Self::PublicKey>;
+        fn blocked(&mut self) -> BlockedSubscription<Self::Name>;
     }
 });
 
@@ -477,7 +477,7 @@ macro_rules! block {
     reason = "test helper that bypasses the block! macro"
 )]
 #[cfg(test)]
-pub fn block_peer<B: Blocker>(blocker: &mut B, peer: B::PublicKey) -> Feedback {
+pub fn block_peer<B: Blocker>(blocker: &mut B, peer: B::Name) -> Feedback {
     blocker.block(peer)
 }
 

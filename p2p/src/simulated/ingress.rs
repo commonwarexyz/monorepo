@@ -372,13 +372,13 @@ impl<P: PublicKey, E: Clock> Clone for Manager<P, E> {
 }
 
 impl<P: PublicKey, E: Clock> crate::Provider for Manager<P, E> {
-    type PublicKey = P;
+    type Name = P;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         self.oracle.peer_set(self.owner.clone(), id).await
     }
 
-    async fn subscribe(&mut self) -> PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> PeerSetSubscription<Self::Name> {
         self.oracle.subscribe(self.owner.clone()).await
     }
 }
@@ -386,7 +386,7 @@ impl<P: PublicKey, E: Clock> crate::Provider for Manager<P, E> {
 impl<P: PublicKey, E: Clock> crate::Manager for Manager<P, E> {
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Set<Self::PublicKey>>> + Send,
+        R: Into<TrackedPeers<Set<Self::Name>>> + Send,
     {
         self.oracle.track(self.owner.clone(), id, peers.into())
     }
@@ -427,9 +427,9 @@ impl<P: PublicKey, E: Clock> Clone for SocketManager<P, E> {
 }
 
 impl<P: PublicKey, E: Clock> crate::Provider for SocketManager<P, E> {
-    type PublicKey = P;
+    type Name = P;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         self.oracle.peer_set(self.owner.clone(), id).await
     }
 
@@ -441,7 +441,7 @@ impl<P: PublicKey, E: Clock> crate::Provider for SocketManager<P, E> {
 impl<P: PublicKey, E: Clock> crate::AddressableManager for SocketManager<P, E> {
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Map<Self::PublicKey, Address>>> + Send,
+        R: Into<TrackedPeers<Map<Self::Name, Address>>> + Send,
     {
         // Ignore all addresses (simulated network doesn't use them)
         let peers = peers.into();
@@ -452,7 +452,7 @@ impl<P: PublicKey, E: Clock> crate::AddressableManager for SocketManager<P, E> {
         )
     }
 
-    fn overwrite(&mut self, _peers: Map<Self::PublicKey, Address>) -> Feedback {
+    fn overwrite(&mut self, _peers: Map<Self::Name, Address>) -> Feedback {
         // We consider all addresses to be valid, so this is a no-op
         Feedback::Ok
     }
@@ -548,7 +548,7 @@ impl<P: PublicKey, E: Clock> Control<P, E> {
 }
 
 impl<P: PublicKey, E: Clock> crate::Blocker for Control<P, E> {
-    type PublicKey = P;
+    type Name = P;
 
     fn block(&mut self, public_key: P) -> Feedback {
         enqueue(

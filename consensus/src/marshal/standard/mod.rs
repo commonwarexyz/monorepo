@@ -13045,7 +13045,7 @@ mod tests {
 
     /// Receives the next vote from `victim`.
     async fn next_vote(
-        receiver: &mut impl Receiver<PublicKey = PublicKey>,
+        receiver: &mut impl Receiver<Name = PublicKey>,
         victim: &PublicKey,
     ) -> Vote<S, D> {
         let (sender, message) = receiver.recv().await.unwrap();

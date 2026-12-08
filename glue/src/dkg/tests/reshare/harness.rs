@@ -221,16 +221,16 @@ enum TestManager {
 }
 
 impl Provider for TestManager {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::PublicKey>>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         match self {
             Self::Discovery(manager) => manager.peer_set(id).await,
             Self::Lookup(manager) => manager.peer_set(id).await,
         }
     }
 
-    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::Name> {
         match self {
             Self::Discovery(manager) => manager.subscribe().await,
             Self::Lookup(manager) => manager.subscribe().await,
@@ -245,7 +245,7 @@ impl DkgManager for TestManager {
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Set<Self::PublicKey>>,
+        peers: TrackedPeers<Set<Self::Name>>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         match (self, &directory.0) {
@@ -266,14 +266,14 @@ impl DkgManager for TestManager {
 struct Swap<R: Receiver> {
     inner: R,
     reply: Option<IoBuf>,
-    swapped: HashSet<R::PublicKey>,
+    swapped: HashSet<R::Name>,
 }
 
 impl<R: Receiver> Receiver for Swap<R> {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
-    async fn recv(&mut self) -> Result<P2pMessage<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<P2pMessage<Self::Name>, Self::Error> {
         let (peer, message) = self.inner.recv().await?;
         let Some(reply) = &self.reply else {
             return Ok((peer, message));

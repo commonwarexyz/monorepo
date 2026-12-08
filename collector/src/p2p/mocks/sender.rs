@@ -24,7 +24,7 @@ impl<P: PublicKey> Failing<P> {
 }
 
 impl<P: PublicKey> LimitedSender for Failing<P> {
-    type PublicKey = P;
+    type Name = P;
     type Checked<'a> = CheckedFailing<P>;
 
     fn check(&mut self, _recipients: Recipients<P>) -> Result<Self::Checked<'_>, SystemTime> {
@@ -40,9 +40,9 @@ pub struct CheckedFailing<P: PublicKey> {
 }
 
 impl<P: PublicKey> CheckedSender for CheckedFailing<P> {
-    type PublicKey = P;
+    type Name = P;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         Vec::new()
     }
 
@@ -70,7 +70,7 @@ impl<P: PublicKey> Recording<P> {
 }
 
 impl<P: PublicKey> LimitedSender for Recording<P> {
-    type PublicKey = P;
+    type Name = P;
     type Checked<'a> = CheckedRecording<P>;
 
     fn check(&mut self, recipients: Recipients<P>) -> Result<Self::Checked<'_>, SystemTime> {
@@ -88,9 +88,9 @@ pub struct CheckedRecording<P: PublicKey> {
 }
 
 impl<P: PublicKey> CheckedSender for CheckedRecording<P> {
-    type PublicKey = P;
+    type Name = P;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         match &self.recipients {
             Recipients::All => Vec::new(),
             Recipients::Some(peers) => peers.clone(),

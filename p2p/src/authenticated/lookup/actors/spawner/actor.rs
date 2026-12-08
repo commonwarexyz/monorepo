@@ -19,7 +19,7 @@ use rand_core::CryptoRng;
 use std::num::NonZeroUsize;
 use tracing::debug;
 
-pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Array> {
+pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array> {
     context: ContextCell<E>,
 
     mailbox_size: NonZeroUsize,
@@ -27,15 +27,15 @@ pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receive
     ping_frequency: std::time::Duration,
     max_message_size: u32,
 
-    receiver: mailbox::UnreliableReceiver<Message<S, R, C>>,
+    receiver: mailbox::UnreliableReceiver<Message<S, R, N>>,
 
-    sent_messages: CounterFamily<metrics::Message<C>>,
-    received_messages: CounterFamily<metrics::Message<C>>,
-    rate_limited: CounterFamily<metrics::Message<C>>,
+    sent_messages: CounterFamily<metrics::Message<N>>,
+    received_messages: CounterFamily<metrics::Message<N>>,
+    rate_limited: CounterFamily<metrics::Message<N>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Array> Actor<E, S, R, C> {
-    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<Message<S, R, C>>) {
+impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array> Actor<E, S, R, N> {
+    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<Message<S, R, N>>) {
         let sent_messages = context.family("messages_sent", "messages sent");
         let received_messages = context.family("messages_received", "messages received");
         let rate_limited = context.family("messages_rate_limited", "messages rate limited");
@@ -59,13 +59,13 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Array>
 
     pub fn start<T: Suite>(
         mut self,
-        tracker: tracker::Mailbox<C, T>,
-        router: router::Mailbox<C>,
+        tracker: tracker::Mailbox<N, T>,
+        router: router::Mailbox<N>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, router))
     }
 
-    async fn run<T: Suite>(mut self, tracker: tracker::Mailbox<C, T>, router: router::Mailbox<C>) {
+    async fn run<T: Suite>(mut self, tracker: tracker::Mailbox<N, T>, router: router::Mailbox<N>) {
         select_loop! {
             self.context,
             on_stopped => {

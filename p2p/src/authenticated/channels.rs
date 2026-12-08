@@ -25,9 +25,9 @@ pub enum Error {
     NetworkClosed,
 }
 
-pub(crate) struct Inbound<P: Array>(pub(crate) NetworkMessage<P>);
+pub(crate) struct Inbound<N: Array>(pub(crate) NetworkMessage<N>);
 
-impl<P: Array> UnreliablePolicy for Inbound<P> {
+impl<N: Array> UnreliablePolicy for Inbound<N> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -39,18 +39,18 @@ impl<P: Array> UnreliablePolicy for Inbound<P> {
 /// supports sending arbitrary bytes to a set of recipients over
 /// a pre-defined [`Channel`].
 #[derive(Debug, Clone)]
-pub struct UnlimitedSender<P: Array> {
+pub struct UnlimitedSender<N: Array> {
     channel: Channel,
     max_size: u32,
-    messenger: Messenger<P>,
+    messenger: Messenger<N>,
 }
 
-impl<P: Array> crate::UnlimitedSender for UnlimitedSender<P> {
-    type PublicKey = P;
+impl<N: Array> crate::UnlimitedSender for UnlimitedSender<N> {
+    type Name = N;
 
     fn send(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Unreliable<Feedback> {
@@ -72,11 +72,11 @@ impl<P: Array> crate::UnlimitedSender for UnlimitedSender<P> {
 /// The channel's quota is shared across clones and enforced independently for each recipient.
 /// All registered channels share one outbound router mailbox. Each channel contributes one quota
 /// burst for every configured peer, but does not reserve that capacity exclusively.
-pub struct Sender<P: Array, C: Clock> {
-    limited_sender: LimitedSender<C, UnlimitedSender<P>, Messenger<P>>,
+pub struct Sender<N: Array, C: Clock> {
+    limited_sender: LimitedSender<C, UnlimitedSender<N>, Messenger<N>>,
 }
 
-impl<P: Array, C: Clock> Clone for Sender<P, C> {
+impl<N: Array, C: Clock> Clone for Sender<N, C> {
     fn clone(&self) -> Self {
         Self {
             limited_sender: self.limited_sender.clone(),
@@ -84,11 +84,11 @@ impl<P: Array, C: Clock> Clone for Sender<P, C> {
     }
 }
 
-impl<P: Array, C: Clock> Sender<P, C> {
+impl<N: Array, C: Clock> Sender<N, C> {
     pub(super) fn new(
         channel: Channel,
         max_size: u32,
-        messenger: Messenger<P>,
+        messenger: Messenger<N>,
         clock: C,
         quota: Quota,
     ) -> Self {
@@ -102,20 +102,20 @@ impl<P: Array, C: Clock> Sender<P, C> {
     }
 }
 
-impl<P, C> crate::LimitedSender for Sender<P, C>
+impl<N, C> crate::LimitedSender for Sender<N, C>
 where
-    P: Array,
+    N: Array,
     C: Clock,
 {
-    type PublicKey = P;
+    type Name = N;
     type Checked<'a>
-        = CheckedSender<'a, UnlimitedSender<P>>
+        = CheckedSender<'a, UnlimitedSender<N>>
     where
         Self: 'a;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.limited_sender.check(recipients)
     }
@@ -126,35 +126,35 @@ where
 /// Every peer connection feeds the same bounded inbound mailbox after independent per-peer rate
 /// limiting. If the mailbox is full, the arriving message is dropped and queued messages remain.
 /// Its capacity holds one quota burst from every peer allowed by the network configuration.
-pub struct Receiver<P: Array> {
-    receiver: mailbox::UnreliableReceiver<Inbound<P>>,
+pub struct Receiver<N: Array> {
+    receiver: mailbox::UnreliableReceiver<Inbound<N>>,
     capacity: NonZeroUsize,
 }
 
-impl<P: Array> Debug for Receiver<P> {
+impl<N: Array> Debug for Receiver<N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Receiver").finish_non_exhaustive()
     }
 }
 
-impl<P: Array> Receiver<P> {
+impl<N: Array> Receiver<N> {
     pub(super) const fn new(
-        receiver: mailbox::UnreliableReceiver<Inbound<P>>,
+        receiver: mailbox::UnreliableReceiver<Inbound<N>>,
         capacity: NonZeroUsize,
     ) -> Self {
         Self { receiver, capacity }
     }
 }
 
-impl<P: Array> crate::Receiver for Receiver<P> {
+impl<N: Array> crate::Receiver for Receiver<N> {
     type Error = Error;
-    type PublicKey = P;
+    type Name = N;
 
     /// Receives a message from the channel.
     ///
     /// This method will block until a message is received or the underlying
     /// network shuts down.
-    async fn recv(&mut self) -> Result<NetworkMessage<Self::PublicKey>, Error> {
+    async fn recv(&mut self) -> Result<NetworkMessage<Self::Name>, Error> {
         let Inbound((sender, message)) = self.receiver.recv().await.ok_or(Error::NetworkClosed)?;
 
         // We don't check that the message is too large here because we already enforce
@@ -168,17 +168,17 @@ impl<P: Array> crate::Receiver for Receiver<P> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Channels<P: Array> {
-    messenger: Arc<OwnedMessenger<P>>,
+pub struct Channels<N: Array> {
+    messenger: Arc<OwnedMessenger<N>>,
     max_size: u32,
     max_peers: NonZeroUsize,
     outbound_capacity: usize,
-    receivers: BTreeMap<Channel, (Quota, mailbox::UnreliableSender<Inbound<P>>)>,
+    receivers: BTreeMap<Channel, (Quota, mailbox::UnreliableSender<Inbound<N>>)>,
 }
 
-impl<P: Array> Channels<P> {
+impl<N: Array> Channels<N> {
     pub const fn new(
-        messenger: Arc<OwnedMessenger<P>>,
+        messenger: Arc<OwnedMessenger<N>>,
         max_size: u32,
         max_peers: NonZeroUsize,
     ) -> Self {
@@ -200,7 +200,7 @@ impl<P: Array> Channels<P> {
     }
 
     /// Connects every registered channel sender to the router mailbox.
-    pub(super) fn bind(&self, mailbox: super::router::Mailbox<P>) {
+    pub(super) fn bind(&self, mailbox: super::router::Mailbox<N>) {
         self.messenger.bind(mailbox);
     }
 
@@ -209,7 +209,7 @@ impl<P: Array> Channels<P> {
         channel: Channel,
         rate: Quota,
         context: C,
-    ) -> (Sender<P, C>, Receiver<P>) {
+    ) -> (Sender<N, C>, Receiver<N>) {
         if self.receivers.contains_key(&channel) {
             panic!("duplicate channel registration: {channel}");
         }
@@ -237,7 +237,7 @@ impl<P: Array> Channels<P> {
         )
     }
 
-    pub fn collect(self) -> BTreeMap<u64, (Quota, mailbox::UnreliableSender<Inbound<P>>)> {
+    pub fn collect(self) -> BTreeMap<u64, (Quota, mailbox::UnreliableSender<Inbound<N>>)> {
         self.receivers
     }
 }

@@ -463,8 +463,8 @@ mod tests {
 
     fn setup_and_spawn_actor<C, R>(
         context: &deterministic::Context,
-        provider: impl Provider<PublicKey = PublicKey>,
-        blocker: impl Blocker<PublicKey = PublicKey>,
+        provider: impl Provider<Name = PublicKey>,
+        blocker: impl Blocker<Name = PublicKey>,
         signer: impl Signer<PublicKey = PublicKey>,
         connection: (
             Sender<PublicKey, deterministic::Context>,
@@ -484,8 +484,8 @@ mod tests {
 
     fn setup_and_spawn_actor_with_producer<C, R, Pro>(
         context: &deterministic::Context,
-        provider: impl Provider<PublicKey = PublicKey>,
-        blocker: impl Blocker<PublicKey = PublicKey>,
+        provider: impl Provider<Name = PublicKey>,
+        blocker: impl Blocker<Name = PublicKey>,
         signer: impl Signer<PublicKey = PublicKey>,
         connection: (
             Sender<PublicKey, deterministic::Context>,

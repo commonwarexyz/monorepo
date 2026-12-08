@@ -26,15 +26,12 @@ mod service;
 pub struct Config<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
+    M: Manager<Name = S::PublicKey, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
     S: Scheme<V::Commitment>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
 {
     /// Runtime context.
     pub context: E,
@@ -76,15 +73,12 @@ where
 pub struct Actor<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
+    M: Manager<Name = S::PublicKey, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
     S: Scheme<V::Commitment>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
 {
     context: ContextCell<E>,
     mailbox: ActorReceiver<Message<S, V>>,
@@ -107,15 +101,12 @@ where
 impl<E, M, S, V, T, B> Actor<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
+    M: Manager<Name = S::PublicKey, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
     S: Scheme<V::Commitment>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::PublicKey>,
 {
     /// Creates a probe actor and its mailbox.
     pub fn new(config: Config<E, M, S, V, T, B>) -> (Self, Mailbox<S, V>) {
@@ -147,16 +138,16 @@ where
     /// this node's discovery and its service to other joining peers.
     pub fn start<BSE, BRE>(mut self, boundaries: (BSE, BRE)) -> Handle<()>
     where
-        BSE: Sender<PublicKey = S::PublicKey>,
-        BRE: Receiver<PublicKey = S::PublicKey>,
+        BSE: Sender<Name = S::PublicKey>,
+        BRE: Receiver<Name = S::PublicKey>,
     {
         spawn_cell!(self.context, self.run(boundaries,))
     }
 
     async fn run<BSE, BRE>(self, (boundary_sender, boundary_receiver): (BSE, BRE))
     where
-        BSE: Sender<PublicKey = S::PublicKey>,
-        BRE: Receiver<PublicKey = S::PublicKey>,
+        BSE: Sender<Name = S::PublicKey>,
+        BRE: Receiver<Name = S::PublicKey>,
     {
         // Ignore replies below the bootstrap epoch or the persisted floor's epoch.
         let minimum = self

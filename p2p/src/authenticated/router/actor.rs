@@ -19,26 +19,26 @@ use tracing::debug;
 /// the greater ID, the replacement, and falls back to the other if that one is released first:
 ///
 /// ```text
-///   Ready(P, 1)      P: [1]       send on 1
-///   Ready(P, 2)      P: [1, 2]    send on 2
-///   Release(P, 1)    P: [2]       send on 2
+///   Ready(N, 1)      N: [1]       send on 1
+///   Ready(N, 2)      N: [1, 2]    send on 2
+///   Release(N, 1)    N: [2]       send on 2
 /// ```
-pub struct Actor<E: Spawner + Metrics, P: Array> {
+pub struct Actor<E: Spawner + Metrics, N: Array> {
     context: ContextCell<E>,
 
-    control: mailbox::UnreliableReceiver<Message<P>>,
+    control: mailbox::UnreliableReceiver<Message<N>>,
 
     /// Connections ready for each peer with their identifiers, lowest first. Never empty.
-    connections: BTreeMap<P, Vec<(u64, Relay<EncodedData>)>>,
-    open_subscriptions: Vec<ring::Sender<Vec<P>>>,
+    connections: BTreeMap<N, Vec<(u64, Relay<EncodedData>)>>,
+    open_subscriptions: Vec<ring::Sender<Vec<N>>>,
 }
 
-impl<E: Spawner + Metrics, P: Array> Actor<E, P> {
+impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
     /// Returns a new [Actor] and [Mailbox] for sending router messages.
-    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<P>) {
+    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<N>) {
         // Create mailbox
         let (control_sender, control_receiver) =
-            mailbox::new_unreliable::<Message<P>>(context.child("mailbox"), cfg.mailbox_size);
+            mailbox::new_unreliable::<Message<N>>(context.child("mailbox"), cfg.mailbox_size);
 
         // Create actor
         (
@@ -53,7 +53,7 @@ impl<E: Spawner + Metrics, P: Array> Actor<E, P> {
     }
 
     /// Sends pre-encoded data to the given `recipient`.
-    fn send(&mut self, recipient: &P, encoded: EncodedData, priority: bool) {
+    fn send(&mut self, recipient: &N, encoded: EncodedData, priority: bool) {
         if let Some((_, relay)) = self
             .connections
             .get_mut(recipient)
@@ -64,7 +64,7 @@ impl<E: Spawner + Metrics, P: Array> Actor<E, P> {
     }
 
     /// Routes content to the configured recipients.
-    fn route(&mut self, recipients: Recipients<P>, encoded: EncodedData, priority: bool) {
+    fn route(&mut self, recipients: Recipients<N>, encoded: EncodedData, priority: bool) {
         match recipients {
             Recipients::One(recipient) => {
                 self.send(&recipient, encoded, priority);
@@ -90,13 +90,13 @@ impl<E: Spawner + Metrics, P: Array> Actor<E, P> {
     /// Starts a new task that runs the router [Actor].
     /// Returns a [Handle] that can be used to await the completion of the task,
     /// which will run until its `control` receiver is closed or shutdown is signaled.
-    pub fn start(mut self, routing: Channels<P>) -> Handle<()> {
+    pub fn start(mut self, routing: Channels<N>) -> Handle<()> {
         spawn_cell!(self.context, self.run(routing))
     }
 
     /// Runs the [Actor] event loop, processing incoming control and content messages.
     /// Returns when the `control` channel is closed or shutdown is signaled.
-    async fn run(mut self, routing: Channels<P>) {
+    async fn run(mut self, routing: Channels<N>) {
         select_loop! {
             self.context,
             on_stopped => {
@@ -147,7 +147,7 @@ impl<E: Spawner + Metrics, P: Array> Actor<E, P> {
         }
     }
 
-    fn subscribe_peers(&mut self, sender: ring::Sender<Vec<P>>) {
+    fn subscribe_peers(&mut self, sender: ring::Sender<Vec<N>>) {
         let peers = self.connections.keys().cloned().collect();
         if sender.send_lossy(peers) {
             self.open_subscriptions.push(sender);
@@ -156,7 +156,7 @@ impl<E: Spawner + Metrics, P: Array> Actor<E, P> {
 
     /// Notifies all open peer subscriptions with the current list of connected peers.
     fn notify_subscribers(&mut self) {
-        let peers: Vec<P> = self.connections.keys().cloned().collect();
+        let peers: Vec<N> = self.connections.keys().cloned().collect();
         self.open_subscriptions
             .retain(|subscriber| subscriber.send_lossy(peers.clone()));
     }
