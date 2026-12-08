@@ -630,19 +630,22 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok((self, reader))
     }
 
-    /// Capture an owned reader of the current value extent of `section` without I/O.
+    /// Start syncing `section`, as [Oversized::start_sync] does, and capture an owned reader of
+    /// its values appended so far.
     ///
-    /// Call after a flush of `section` (such as [Oversized::start_sync]) and before any further
-    /// append to it: the reader reads the value blob directly, so buffered values count toward its
-    /// extent but are unreadable. The reader is usable before the sync completes; if the sync
-    /// handle fails, discard the reader along with the journal. See [Reader] for the reader's
-    /// bounds and lifetime.
+    /// The reader is usable before the sync completes. If the returned handle fails, discard the
+    /// reader along with the journal. See [Reader] for the reader's bounds and lifetime.
     ///
     /// Returns [Error::AlreadyPrunedToSection] for a pruned section and
     /// [Error::SectionOutOfRange] for a section without values.
     #[commonware_macros::stability(ALPHA)]
-    pub fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
-        self.values.capture(section)
+    pub async fn start_snapshot(
+        self,
+        section: u64,
+    ) -> Result<(Self, Handle<()>, Reader<E::Blob, V>), Error> {
+        let (journal, handle) = self.start_sync(section).await?;
+        let reader = journal.values.capture(section)?;
+        Ok((journal, handle, reader))
     }
 
     /// Start a joint data sync and publish only previously completed tracked boundaries.
@@ -1290,9 +1293,10 @@ mod tests {
         });
     }
 
-    /// An appended entry and its value read back from a fresh journal.
+    /// A snapshot reads its values before its sync completes and starts no sync beyond the joint
+    /// one.
     #[test_traced]
-    fn test_capture_after_start_sync() {
+    fn test_start_snapshot_reads_before_the_sync_completes() {
         deterministic::Runner::default().start(|context| async move {
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
@@ -1310,28 +1314,29 @@ mod tests {
                 .expect("failed to append");
 
             let starts = pending.starts();
-            let (journal, handle) = journal.start_sync(1).await.expect("failed to start sync");
-            let reader = journal.capture(1).expect("failed to capture reader");
+            let (journal, handle, reader) = journal
+                .start_snapshot(1)
+                .await
+                .expect("failed to start snapshot");
             assert_eq!(
                 pending.starts() - starts,
                 2,
-                "capture must not start syncs beyond the joint cut"
+                "a snapshot must not start syncs beyond the joint cut"
             );
             assert_eq!(pending.completions(), 0);
             assert_eq!(reader.get(offset, size).await.unwrap(), [1; 16]);
-            assert!(matches!(
-                journal.capture(2),
-                Err(Error::SectionOutOfRange(2))
-            ));
 
             pending.unblock();
             handle.await.expect("joint sync failed");
-            journal.destroy().await.expect("failed to destroy");
+            assert!(matches!(
+                journal.start_snapshot(2).await,
+                Err(Error::SectionOutOfRange(2))
+            ));
         });
     }
 
     #[test_traced]
-    fn test_capture_keeps_value_sync_failure() {
+    fn test_start_snapshot_keeps_value_sync_failure() {
         deterministic::Runner::default().start(|context| async move {
             let cfg = test_cfg();
             let faulty = SyncFaultContext {
@@ -1347,8 +1352,10 @@ mod tests {
                 .await
                 .expect("failed to append");
 
-            let (journal, handle) = journal.start_sync(1).await.expect("failed to start sync");
-            let _reader = journal.capture(1).expect("failed to capture reader");
+            let (_journal, handle, _reader) = journal
+                .start_snapshot(1)
+                .await
+                .expect("failed to start snapshot");
             assert!(
                 matches!(handle.await, Err(RError::Io(_))),
                 "value sync failure must reach caller"
@@ -1419,6 +1426,7 @@ mod tests {
         });
     }
 
+    /// An appended entry and its value read back from a fresh journal.
     #[test_traced]
     fn test_oversized_append_and_get() {
         let executor = deterministic::Runner::default();

@@ -128,7 +128,8 @@ fn coalesced_runs(
 /// An owned read-only view of one Glob section with a fixed byte extent.
 ///
 /// Appends do not extend this reader's bounds. Dropping the glob or removing its section does
-/// not invalidate the reader. Truncating into its extent makes reads of the affected bytes
+/// not invalidate the reader, so a removed or pruned section's blob stays open, holding its file
+/// descriptor and disk space, until every clone of the reader drops. Truncating into its extent makes reads of the affected bytes
 /// unspecified; callers must finish those reads before reusing their locations. While a reader
 /// is alive, reopening its section (for example through [Recovery::init]) fails with
 /// [RError::BlobAlreadyOpen] unless the section was removed first. Clone a reader to share it.
@@ -524,7 +525,8 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
 
     /// Capture an owned reader of the current extent of `section` without I/O.
     ///
-    /// See [super::oversized::Oversized::capture] for the preconditions.
+    /// Call after a flush of `section` and before any further append to it: the reader reads the
+    /// blob directly, so buffered values count toward its extent but are unreadable.
     #[commonware_macros::stability(ALPHA)]
     pub(super) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         self.0.capture(section)
