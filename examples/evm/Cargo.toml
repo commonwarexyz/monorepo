@@ -1,0 +1,92 @@
+[package]
+name = "commonware-evm"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+version.workspace = true
+license.workspace = true
+description = "Parallel EVM execution over QMDB, erasure-coded Falcon-512 Simplex, and Exoware indexing."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/evm"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+llvm-jit = [ "evm2-jit/llvm" ]
+
+[dependencies]
+ahash.workspace = true
+alloy-consensus = "2.6.1"
+alloy-eips = "2.6.1"
+alloy-json-rpc = "2.6.1"
+alloy-primitives = { version = "1.7.3", features = ["asm-keccak", "rlp", "serde"] }
+alloy-rpc-types-eth = "2.6.1"
+alloy-sol-types = "1.7.3"
+anyhow = { workspace = true, features = ["std"] }
+axum.workspace = true
+bytes = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive"] }
+commonware-actor.workspace = true
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-codec.workspace = true
+commonware-coding.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-curve25519 = { workspace = true, features = ["std"] }
+commonware-deployer.workspace = true
+commonware-formatting.workspace = true
+commonware-glue.workspace = true
+commonware-macros.workspace = true
+commonware-p2p.workspace = true
+commonware-parallel = { workspace = true, features = ["std"] }
+commonware-runtime.workspace = true
+commonware-storage = { workspace = true, features = ["std"] }
+commonware-stream.workspace = true
+commonware-utils.workspace = true
+evm2 = { version = "1.0.0", default-features = false, features = ["blst", "map-foldhash", "p256-aws-lc-rs", "parse", "portable", "std"] }
+evm2-jit = { version = "1.0.0", default-features = false }
+exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "9c547e8e83e52fa094a36d2b8c1a5ecd5153eb6f" }
+exoware-simulator = { git = "https://github.com/exowarexyz/monorepo", rev = "9c547e8e83e52fa094a36d2b8c1a5ecd5153eb6f" }
+futures.workspace = true
+prometheus-client.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[build-dependencies]
+evm2-jit-build = "1.0.0"
+
+[dev-dependencies]
+commonware-glue = { workspace = true, features = ["test-utils"] }
+commonware-p2p = { workspace = true, features = ["mocks"] }
+criterion.workspace = true
+tempfile = "3.10.1"
+
+[[bin]]
+name = "commonware-evm"
+path = "src/bin/node.rs"
+bench = false
+
+[[bin]]
+name = "commonware-evm-deploy"
+path = "src/bin/deploy.rs"
+bench = false
+
+[[bin]]
+name = "commonware-evm-loadgen"
+path = "src/bin/loadgen.rs"
+bench = false
+
+[[bench]]
+name = "execution"
+harness = false
