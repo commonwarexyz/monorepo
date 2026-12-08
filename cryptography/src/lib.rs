@@ -132,6 +132,9 @@ commonware_macros::stability_scope!(BETA {
         /// one context cannot be used unexpectedly in another (i.e. signing a message on the network
         /// layer can't accidentally spend funds on the execution layer). See
         /// [commonware_utils::union_unique] for details.
+        ///
+        /// Signing should be deterministic. Repeated calls with the same key, namespace, and
+        /// message should return the same [Signature] bytes.
         fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature;
 
         /// Create a [Signer] from a seed.
