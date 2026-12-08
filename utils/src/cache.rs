@@ -372,7 +372,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let hash = self.hasher.hash_one(&key);
         let slot = match self.find_slot_hashed(&key, hash) {
             Some(slot) => {
-                self.expect_resident(slot, |_, _| ());
+                self.expect_resident(slot);
                 slot
             }
             None => {
@@ -403,7 +403,9 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let hash = self.hasher.hash_one(&key);
         let (slot, prior, evicted) = match self.find_slot_hashed(&key, hash) {
             Some(slot) => {
-                let evicted = self.expect_resident(slot, |slot, key| (slot, key.clone()));
+                let evicted = self
+                    .expect_resident(slot)
+                    .map(|slot| (slot, self.slots[slot].key.clone()));
                 (slot, Some(key), evicted)
             }
             None => {
@@ -426,7 +428,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let Some(slot) = self.find_slot(key) else {
             return false;
         };
-        self.expect_resident(slot, |_, _| ());
+        self.expect_resident(slot);
         true
     }
 
@@ -442,7 +444,9 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         let Some(slot) = self.find_slot(key) else {
             return (false, None);
         };
-        let evicted = self.expect_resident(slot, |slot, key| (slot, key.clone()));
+        let evicted = self
+            .expect_resident(slot)
+            .map(|slot| (slot, self.slots[slot].key.clone()));
         (true, evicted)
     }
 
@@ -738,12 +742,9 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     }
 
     /// Moves the resident at `slot` immediately before the Main hand (see [Self::expect]).
-    /// Returns `evicted` applied to the slot and key of the Main resident evicted to make room,
-    /// if any.
-    fn expect_resident<E, R>(&mut self, slot: Slot, evicted: E) -> Option<R>
-    where
-        E: FnOnce(Slot, &K) -> R,
-    {
+    /// Returns the slot of the Main resident evicted to make room, if any. The freed slot keeps
+    /// its key.
+    fn expect_resident(&mut self, slot: Slot) -> Option<Slot> {
         let victim = match self.topology[slot].location() {
             Location::Main => {
                 self.main.unlink(&mut self.topology, slot);
@@ -765,10 +766,9 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             }
             Location::Free => unreachable!("resident slot cannot be free"),
         };
+        // Complete bookkeeping before callers can clone the evicted key.
         self.main.push(&mut self.topology, slot);
-
-        // Bookkeeping is complete before `evicted` can run. The freed slot keeps the evicted key.
-        victim.map(|victim| evicted(victim, &self.slots[victim].key))
+        victim
     }
 
     /// Removes the resident at `slot` from the index, returning its key's hash. The slot keeps

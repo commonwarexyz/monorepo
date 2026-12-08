@@ -635,7 +635,8 @@ struct Cache {
     /// The batches in flight, so readers that miss one of their unpublished pages join them.
     batches: BatchRegistry,
 
-    /// Which slots hold each blob's pages, so eviction visits only resident pages.
+    /// Lists of each blob's resident slots, so reclamation can find its pages without scanning
+    /// the cache.
     residency: Residency,
 
     /// The blobs whose last handle dropped while they had resident pages, oldest first. No handle
@@ -647,11 +648,12 @@ struct Cache {
 /// Marks the end of a chain in a link's `prev` or `next`. Slot indices stay below it.
 const NONE: u32 = u32::MAX;
 
-/// A cache slot's place in the chain of the blob whose page it holds. The slot's cache key names
-/// the blob.
+/// A cache slot's neighbors in its blob's doubly linked list. The slot's cache key names the blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Link {
+    /// Previous slot in the same blob's list, or [NONE] at the head.
     prev: u32,
+    /// Next slot in the same blob's list, or [NONE] at the tail.
     next: u32,
 }
 
@@ -664,16 +666,32 @@ const UNLINKED: Link = Link {
     next: NONE,
 };
 
-/// The resident pages of each blob, chained through the cache's slots.
+/// One doubly linked list of resident cache slots per blob, stored in a shared array.
 ///
-/// A slot that holds a page is in the chain of that page's blob, and a slot that holds none is
-/// unlinked. Filling a slot reports the key it held before, so a page that displaces another blob's
-/// page moves the slot to its own blob's chain. Each removal unlinks the slot from the chain of the
-/// blob whose page it removes.
+/// `links[slot]` holds the indices of the previous and next slots in the same blob's list, and
+/// `heads[blob_id]` names its first slot. [NONE] marks either end. Two `u32` indices cost 8 bytes
+/// per cache slot, with no separate allocation for each list node. The slot's cache key supplies
+/// the blob id.
+///
+/// ```text
+/// heads[A] -> slot 3 <-> slot 8 <-> slot 1
+/// heads[B] -> slot 5 <-> slot 2
+///
+/// links[8] = Link { prev: 3, next: 1 }
+/// ```
+///
+/// Ordinary cache eviction can remove a slot from anywhere in a blob's list. Both links let
+/// [Self::unlink] repair its neighbors directly, without searching for the preceding slot.
+/// [Cache::reclaim] takes a blob from [Cache::retired] and removes its list head, so reclamation
+/// also avoids scanning the cache. The cache's existing policy still chooses ordinary evictions.
+///
+/// Every occupied slot belongs to exactly one blob's list, and every empty slot is unlinked.
+/// Filling a slot reports the key it held before, so a page that displaces another blob's page
+/// moves the slot to its own blob's list. Each removal unlinks the slot from its blob's list.
 struct Residency {
-    /// Each cache slot's link.
+    /// One link per cache slot, indexed by slot number.
     links: Vec<Link>,
-    /// The first slot of each blob's chain.
+    /// First slot of each blob with at least one resident page.
     heads: AHashMap<u64, u32>,
 }
 

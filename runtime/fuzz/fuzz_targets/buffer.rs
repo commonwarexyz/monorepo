@@ -302,9 +302,9 @@ fn fuzz(input: FuzzInput) {
                 }
 
                 FuzzOperation::PageCache { data, offset } => {
-                    // Fill the shared page cache through a second blob's writer and read part of it
-                    // back. Its pages can displace the append blob's, and dropping the writer
-                    // retires the blob.
+                    // Use a second blob to compete for space in the shared page cache.
+                    // Its pages can evict pages cached by the writer in `append_buffer`.
+                    // Dropping the second writer retires its pages for later reclamation.
                     if let Some(ref cache) = cache_ref {
                         let Ok((blob, size)) =
                             context.open("test_partition", b"page_cache_blob").await
@@ -316,15 +316,19 @@ fn fuzz(input: FuzzInput) {
                         else {
                             return;
                         };
-                        let Ok((writer, _)) = writer.append(&data).await else {
+                        let Ok((writer, start)) = writer.append(&data).await else {
                             return;
                         };
                         let Ok(writer) = writer.sync().await else {
                             return;
                         };
-                        let offset = u64::from(offset).min(writer.size());
-                        let len = (writer.size() - offset).min(Widen::widen(MAX_SIZE)) as usize;
-                        let _ = writer.read_at(offset, len).await;
+                        let offset = usize::from(offset) % data.len().max(1);
+                        let len = (data.len() - offset).min(MAX_SIZE);
+                        let read = writer
+                            .read_at(start + Widen::widen(offset), len)
+                            .await
+                            .unwrap();
+                        assert_eq!(read.coalesce().as_ref(), &data[offset..offset + len]);
                     }
                 }
 
