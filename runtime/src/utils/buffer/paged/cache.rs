@@ -745,6 +745,23 @@ impl Residency {
     fn head(&self, blob_id: u64) -> Option<usize> {
         self.heads.get(&blob_id).map(|&head| Widen::widen(head))
     }
+
+    /// Remove and return the first slot of `blob_id`'s list with one head-map lookup. The caller
+    /// must also remove the slot's cache entry.
+    fn pop_head(&mut self, blob_id: u64) -> Option<usize> {
+        let Entry::Occupied(mut head) = self.heads.entry(blob_id) else {
+            return None;
+        };
+        let slot = Widen::widen(*head.get());
+        let Link { next, .. } = mem::replace(&mut self.links[slot], UNLINKED);
+        if next == NONE {
+            head.remove();
+        } else {
+            head.insert(next);
+            self.links[Widen::widen(next)].prev = NONE;
+        }
+        Some(slot)
+    }
 }
 
 /// A reference to a page cache that can be shared across threads via cloning, along with the page
@@ -1474,7 +1491,7 @@ impl Cache {
     /// such step to a later insert.
     fn reclaim(&mut self) {
         while let Some(&blob_id) = self.retired.front() {
-            let Some(slot) = self.residency.head(blob_id) else {
+            let Some(slot) = self.residency.pop_head(blob_id) else {
                 self.retired.pop_front();
                 continue;
             };
@@ -1482,7 +1499,6 @@ impl Cache {
                 self.cache.remove_at(slot),
                 "a chained slot must hold a live page"
             );
-            self.residency.unlink(slot, blob_id);
             return;
         }
     }
