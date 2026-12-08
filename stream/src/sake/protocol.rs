@@ -3,8 +3,8 @@ use commonware_codec::{DecodeExt, Encode, Error as CodecError, FixedSize};
 use commonware_cryptography::{
     Kem, Signer,
     handshake::sake::{
-        Ack, Context, Error as HandshakeError, Syn, SynAck, Version, X25519, dial_end, dial_start,
-        listen_end, listen_start,
+        Ack, Context, Error as HandshakeError, Names, Syn, SynAck, Version, X25519, dial_end,
+        dial_start, listen_end, listen_start,
     },
     transcript::Transcript,
 };
@@ -150,8 +150,11 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         // binds it into its SAKE context.
         send_handshake_frame(sink, self.signer.public_key()).await?;
 
+        // Each peer goes by the encoding of its key, which SAKE V2 commits as its name.
+        let (dialer, listener) = (self.signer.public_key().encode(), peer.encode());
+        let names = Names::new(&dialer, &listener);
         let sake = self.context(&context, namespace, peer);
-        let (state, syn) = dial_start(context, sake);
+        let (state, syn) = dial_start(context, sake, names);
         send_handshake_frame(sink, syn).await?;
 
         let syn_ack = recv_handshake_frame::<SynAck<S::Signature, K>, _>(stream).await?;
@@ -185,10 +188,14 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
 
         let msg1 = recv_handshake_frame::<Syn<S::Signature, K>, _>(stream).await?;
 
+        // Each peer goes by the encoding of its key, which SAKE V2 commits as its name.
+        let (dialer, listener) = (peer.encode(), self.signer.public_key().encode());
+        let names = Names::new(&listener, &dialer);
+
         // Read the clock only after the Syn arrives, so the acceptance window and the SynAck
         // timestamp reflect when the Syn is checked.
         let sake = self.context(&context, namespace, peer.clone());
-        let (state, syn_ack) = listen_start(context, sake, msg1)?;
+        let (state, syn_ack) = listen_start(context, sake, names, msg1)?;
         send_handshake_frame(sink, syn_ack).await?;
 
         let ack = recv_handshake_frame::<Ack, _>(stream).await?;
@@ -871,6 +878,8 @@ mod test {
             let listener_public_key = listener_signer.public_key();
             let listener_handshake =
                 upgrader(listener_signer, sake::Version::V1, cups::Version::V1);
+            let dialer_name = dialer_handshake.name().encode();
+            let listener_name = listener_public_key.encode();
             let dialer_context = dialer_handshake.handshake.clone().context(
                 &context,
                 NAMESPACE,
@@ -881,9 +890,18 @@ mod test {
                 NAMESPACE,
                 dialer_handshake.name(),
             );
-            let (_, syn) = dial_start(context.child("dialer"), dialer_context);
-            let (_, syn_ack) = listen_start(context.child("listener"), listener_context, syn)
-                .expect("mock handshake should produce a valid syn_ack");
+            let (_, syn) = dial_start(
+                context.child("dialer"),
+                dialer_context,
+                Names::new(&dialer_name, &listener_name),
+            );
+            let (_, syn_ack) = listen_start(
+                context.child("listener"),
+                listener_context,
+                Names::new(&listener_name, &dialer_name),
+                syn,
+            )
+            .expect("mock handshake should produce a valid syn_ack");
 
             // Send only a length prefix that claims a frame one byte larger than
             // the fixed SynAck encoding.
