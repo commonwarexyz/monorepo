@@ -126,10 +126,10 @@ where
 }
 
 impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
-    type PublicKey = S::PublicKey;
+    type Name = S::PublicKey;
     type Error = Error;
 
-    fn public_key(&self) -> Self::PublicKey {
+    fn name(&self) -> Self::Name {
         self.signer.public_key()
     }
 
@@ -879,7 +879,7 @@ mod test {
             let listener_context = listener_handshake.handshake.clone().context(
                 &context,
                 NAMESPACE,
-                dialer_handshake.public_key(),
+                dialer_handshake.name(),
             );
             let (_, syn) = dial_start(context.child("dialer"), dialer_context);
             let (_, syn_ack) = listen_start(context.child("listener"), listener_context, syn)

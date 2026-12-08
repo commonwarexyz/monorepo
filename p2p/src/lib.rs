@@ -15,9 +15,9 @@ stability_mod!(ALPHA, pub mod simulated);
 
 stability_scope!(BETA {
     use commonware_actor::{Feedback, Unreliable};
-    use commonware_cryptography::PublicKey;
     use commonware_runtime::{IoBuf, IoBufs};
     use commonware_utils::{
+        Array,
         channel::{mpsc, ring},
         ordered::{Map, Set},
     };
@@ -34,7 +34,7 @@ stability_scope!(BETA {
     pub use sizing::max_message_size;
     pub use types::{Address, Ingress};
 
-    /// Tuple representing a message received from a given public key.
+    /// Tuple representing a message received from a given peer.
     ///
     /// This message is authenticated and adheres to the channel's configuration.
     pub type Message<P> = (P, IoBuf);
@@ -44,13 +44,13 @@ stability_scope!(BETA {
 
     /// Enum indicating the set of recipients to send a message to.
     #[derive(Clone, Debug)]
-    pub enum Recipients<P: PublicKey> {
+    pub enum Recipients<P: Array> {
         All,
         Some(Vec<P>),
         One(P),
     }
 
-    impl<P: PublicKey> Recipients<P> {
+    impl<P: Array> Recipients<P> {
         /// Adds the recipients in `other` to `self`.
         ///
         /// [`Recipients::All`] absorbs any other set. Two equal [`Recipients::One`] remain
@@ -83,8 +83,8 @@ stability_scope!(BETA {
 
     /// Interface for sending messages to a set of recipients without rate-limiting restrictions.
     pub trait UnlimitedSender: Clone + Send + Sync + 'static {
-        /// Public key type used to identify recipients.
-        type PublicKey: PublicKey;
+        /// Type that names each recipient.
+        type PublicKey: Array;
 
         /// Sends a message to a set of recipients.
         ///
@@ -114,8 +114,8 @@ stability_scope!(BETA {
     /// Interface for constructing a [`CheckedSender`] from a set of [`Recipients`],
     /// filtering out any that are currently rate-limited.
     pub trait LimitedSender: Clone + Send + Sync + 'static {
-        /// Public key type used to identify recipients.
-        type PublicKey: PublicKey;
+        /// Type that names each recipient.
+        type PublicKey: Array;
 
         /// The type of [`CheckedSender`] returned after checking recipients.
         type Checked<'a>: CheckedSender<PublicKey = Self::PublicKey>
@@ -143,8 +143,8 @@ stability_scope!(BETA {
 
     /// Interface for sending messages to [`Recipients`] that are not currently rate-limited.
     pub trait CheckedSender: Send {
-        /// Public key type used to identify [`Recipients`].
-        type PublicKey: PublicKey;
+        /// Type that names each peer in [`Recipients`].
+        type PublicKey: Array;
 
         /// Returns the recipients retained by the check.
         fn recipients(&self) -> Vec<Self::PublicKey>;
@@ -222,8 +222,8 @@ stability_scope!(BETA {
         /// Error that can occur when receiving a message.
         type Error: StdError + Send + Sync;
 
-        /// Public key type used to identify recipients.
-        type PublicKey: PublicKey;
+        /// Type that names each recipient.
+        type PublicKey: Array;
 
         /// Receive a message from an arbitrary recipient.
         fn recv(
@@ -240,7 +240,7 @@ stability_scope!(BETA {
 
     /// Notification sent to subscribers when a peer set changes.
     #[derive(Clone, Debug)]
-    pub struct PeerSetUpdate<P: PublicKey> {
+    pub struct PeerSetUpdate<P: Array> {
         /// The index of the peer set that changed.
         pub index: u64,
         /// The primary and secondary peers in the new set.
@@ -259,17 +259,17 @@ stability_scope!(BETA {
 
     /// Primary and secondary peers provided together to [`Manager::track`].
     ///
-    /// The same public key may appear in both `primary` and `secondary`. [`Manager::track`]
-    /// deduplicates overlapping keys, storing them as primary only.
+    /// The same peer may appear in both `primary` and `secondary`. [`Manager::track`]
+    /// deduplicates overlapping peers, storing them as primary only.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct TrackedPeers<P: PublicKey> {
+    pub struct TrackedPeers<P: Array> {
         /// Peers eligible for primary-only policies.
         pub primary: Set<P>,
         /// Peers eligible for secondary-only policies.
         pub secondary: Set<P>,
     }
 
-    impl<P: PublicKey> TrackedPeers<P> {
+    impl<P: Array> TrackedPeers<P> {
         pub const fn new(primary: Set<P>, secondary: Set<P>) -> Self {
             Self { primary, secondary }
         }
@@ -284,13 +284,13 @@ stability_scope!(BETA {
         }
     }
 
-    impl<P: PublicKey> From<Set<P>> for TrackedPeers<P> {
+    impl<P: Array> From<Set<P>> for TrackedPeers<P> {
         fn from(primary: Set<P>) -> Self {
             Self::primary(primary)
         }
     }
 
-    impl<P: PublicKey> Default for TrackedPeers<P> {
+    impl<P: Array> Default for TrackedPeers<P> {
         fn default() -> Self {
             Self::new(Set::default(), Set::default())
         }
@@ -301,14 +301,14 @@ stability_scope!(BETA {
     /// The same public key may appear in both maps. [`AddressableManager::track`]
     /// deduplicates overlapping keys, storing them as primary only.
     #[derive(Clone, Debug)]
-    pub struct AddressableTrackedPeers<P: PublicKey> {
+    pub struct AddressableTrackedPeers<P: Array> {
         /// Addresses for peers eligible for primary-only policies.
         pub primary: Map<P, Address>,
         /// Addresses for peers eligible for secondary-only policies.
         pub secondary: Map<P, Address>,
     }
 
-    impl<P: PublicKey> AddressableTrackedPeers<P> {
+    impl<P: Array> AddressableTrackedPeers<P> {
         pub const fn new(primary: Map<P, Address>, secondary: Map<P, Address>) -> Self {
             Self { primary, secondary }
         }
@@ -318,7 +318,7 @@ stability_scope!(BETA {
         }
     }
 
-    impl<P: PublicKey> From<Map<P, Address>> for AddressableTrackedPeers<P> {
+    impl<P: Array> From<Map<P, Address>> for AddressableTrackedPeers<P> {
         fn from(primary: Map<P, Address>) -> Self {
             Self::primary(primary)
         }
@@ -326,8 +326,8 @@ stability_scope!(BETA {
 
     /// Interface for reading peer set information.
     pub trait Provider: Debug + Clone + Send + 'static {
-        /// Public key type used to identify peers.
-        type PublicKey: PublicKey;
+        /// Type that names each peer.
+        type PublicKey: Array;
 
         /// Fetch the primary and secondary peers tracked at the given ID.
         fn peer_set(
@@ -419,8 +419,8 @@ stability_scope!(BETA {
 
     /// Interface for blocking other peers.
     pub trait Blocker: Clone + Send + 'static {
-        /// Public key type used to identify peers.
-        type PublicKey: PublicKey;
+        /// Type that names each peer.
+        type PublicKey: Array;
 
         /// Block a peer, disconnecting them if currently connected and preventing future connections.
         fn block(&mut self, peer: Self::PublicKey) -> Feedback;

@@ -31,21 +31,21 @@ const STREAM_SUFFIX: &[u8] = b"_STREAM";
 /// Implementation of an `authenticated` network.
 pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Metrics, U: Upgrader>
 where
-    U::PublicKey: PublicKey,
+    U::Name: PublicKey,
 {
     context: ContextCell<E>,
     cfg: Config<U>,
     max_frame_size: u32,
 
-    channels: Channels<U::PublicKey>,
-    tracker: tracker::Actor<E, U::PublicKey>,
-    tracker_mailbox: tracker::Mailbox<U::PublicKey>,
+    channels: Channels<U::Name>,
+    tracker: tracker::Actor<E, U::Name>,
+    tracker_mailbox: tracker::Mailbox<U::Name>,
     listener: listener::Updates,
 }
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
-    U::PublicKey: PublicKey,
+    U::Name: PublicKey,
 {
     /// Create a new instance of an `authenticated` network.
     ///
@@ -61,7 +61,7 @@ where
     /// # Panics
     ///
     /// Panics if the configured frame size exceeds the stream limit or capacity arithmetic overflows.
-    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey>) {
+    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(
@@ -80,7 +80,7 @@ where
         let (tracker, tracker_mailbox, oracle) = tracker::Actor::new(
             context.child("tracker"),
             tracker::Config {
-                public_key: cfg.handshake.public_key(),
+                public_key: cfg.handshake.name(),
                 mailbox_size: cfg.mailbox_size,
                 max_peers_per_set: cfg.max_peers_per_set.get(),
                 tracked_peer_sets: cfg.tracked_peer_sets,
@@ -156,10 +156,7 @@ where
         &mut self,
         channel: Channel,
         rate: Quota,
-    ) -> (
-        channels::Sender<U::PublicKey, E>,
-        channels::Receiver<U::PublicKey>,
-    ) {
+    ) -> (channels::Sender<U::Name, E>, channels::Receiver<U::Name>) {
         let context = self
             .context
             .child("channel")
@@ -190,8 +187,8 @@ where
 
     async fn run(
         self,
-        router: router::Actor<E, U::PublicKey>,
-        router_mailbox: router::Mailbox<U::PublicKey>,
+        router: router::Actor<E, U::Name>,
+        router_mailbox: router::Mailbox<U::Name>,
     ) {
         // Start tracker
         let mut tracker_task = self.tracker.start();

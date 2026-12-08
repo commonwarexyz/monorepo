@@ -43,8 +43,9 @@ commonware_macros::stability_scope!(BETA {
         /// Largest plaintext message supported by the established streams, in bytes.
         const MAX_SIZE: u32;
 
-        /// Public key identifying an authenticated peer.
-        type PublicKey;
+        /// Name identifying a peer. An implementation may use the public key a peer authenticates
+        /// with, or a label that it maps to one.
+        type Name;
 
         /// Error returned when authentication or stream setup fails.
         type Error: Error + Send + Sync + 'static;
@@ -55,10 +56,10 @@ commonware_macros::stability_scope!(BETA {
         /// Receiver returned for a connection using raw stream `I` and sink `O`.
         type Receiver<I: Stream, O: Sink>: Receiver;
 
-        /// Returns the local authenticated identity.
+        /// Returns the name of the local peer.
         ///
-        /// The identity must remain stable across attempts and clones of this upgrader.
-        fn public_key(&self) -> Self::PublicKey;
+        /// The name must remain stable across attempts and clones of this upgrader.
+        fn name(&self) -> Self::Name;
 
         /// Authenticates an outbound connection to `peer`.
         ///
@@ -71,7 +72,7 @@ commonware_macros::stability_scope!(BETA {
             context: C,
             namespace: &[u8],
             max_message_size: u32,
-            peer: Self::PublicKey,
+            peer: Self::Name,
             stream: I,
             sink: O,
         ) -> impl Future<Output = Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>> + Send
@@ -100,7 +101,7 @@ commonware_macros::stability_scope!(BETA {
             sink: O,
         ) -> impl Future<
             Output = Result<
-                (Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>),
+                (Self::Name, Self::Sender<I, O>, Self::Receiver<I, O>),
                 Self::Error,
             >,
         > + Send
@@ -108,7 +109,7 @@ commonware_macros::stability_scope!(BETA {
             C: Clock + CryptoRng,
             I: Stream,
             O: Sink,
-            B: FnOnce(Self::PublicKey) -> F + Send,
+            B: FnOnce(Self::Name) -> F + Send,
             F: Future<Output = bool> + Send;
     }
 
@@ -172,23 +173,24 @@ commonware_macros::stability_scope!(BETA {
     /// Implementations must not read from `stream` beyond the final handshake message. Callers
     /// must enforce a deadline. Dropping the returned future cancels the attempt.
     pub trait Handshake: Clone + Send + Sync + 'static {
-        /// Public key identifying an authenticated peer.
-        type PublicKey: Send;
+        /// Name identifying a peer. An implementation may use the public key a peer authenticates
+        /// with, or a label that it maps to one.
+        type Name: Send;
 
         /// Error returned when authentication fails.
         type Error: Error + Send + Sync + 'static;
 
-        /// Returns the local authenticated identity.
+        /// Returns the name of the local peer.
         ///
-        /// The identity must remain stable across attempts and clones of this handshake.
-        fn public_key(&self) -> Self::PublicKey;
+        /// The name must remain stable across attempts and clones of this handshake.
+        fn name(&self) -> Self::Name;
 
         /// Authenticates an outbound connection to `peer` and returns its secret transcript.
         fn dial<E, I, O>(
             self,
             context: E,
             namespace: &[u8],
-            peer: Self::PublicKey,
+            peer: Self::Name,
             stream: &mut I,
             sink: &mut O,
         ) -> impl Future<Output = Result<Transcript, Self::Error>> + Send
@@ -210,12 +212,12 @@ commonware_macros::stability_scope!(BETA {
             bouncer: B,
             stream: &mut I,
             sink: &mut O,
-        ) -> impl Future<Output = Result<(Self::PublicKey, Transcript), Self::Error>> + Send
+        ) -> impl Future<Output = Result<(Self::Name, Transcript), Self::Error>> + Send
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
-            B: FnOnce(Self::PublicKey) -> F + Send,
+            B: FnOnce(Self::Name) -> F + Send,
             F: Future<Output = bool> + Send;
     }
 
@@ -326,12 +328,12 @@ commonware_macros::stability_scope!(BETA {
         impl Upgrader for OpaqueHandshake {
             const MAX_SIZE: u32 = u32::MAX;
 
-            type PublicKey = OpaqueIdentity;
+            type Name = OpaqueIdentity;
             type Error = Rejected;
             type Sender<I: Stream, O: Sink> = SharedHalf<I, O>;
             type Receiver<I: Stream, O: Sink> = SharedHalf<I, O>;
 
-            fn public_key(&self) -> Self::PublicKey {
+            fn name(&self) -> Self::Name {
                 OpaqueIdentity(PhantomData)
             }
 
@@ -340,7 +342,7 @@ commonware_macros::stability_scope!(BETA {
                 _context: C,
                 namespace: &[u8],
                 max_message_size: u32,
-                _peer: Self::PublicKey,
+                _peer: Self::Name,
                 stream: I,
                 sink: O,
             ) -> impl Future<Output = Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>> + Send
@@ -366,7 +368,7 @@ commonware_macros::stability_scope!(BETA {
                 sink: O,
             ) -> impl Future<
                 Output = Result<
-                    (Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>),
+                    (Self::Name, Self::Sender<I, O>, Self::Receiver<I, O>),
                     Self::Error,
                 >,
             > + Send
@@ -374,14 +376,14 @@ commonware_macros::stability_scope!(BETA {
                 C: Clock + CryptoRng,
                 I: Stream,
                 O: Sink,
-                B: FnOnce(Self::PublicKey) -> F + Send,
+                B: FnOnce(Self::Name) -> F + Send,
                 F: Future<Output = bool> + Send,
             {
                 self.received.lock().push(HandshakeParameters {
                     namespace: namespace.to_vec(),
                     max_message_size,
                 });
-                let accepted = bouncer(self.public_key());
+                let accepted = bouncer(self.name());
                 async move {
                     if !accepted.await {
                         return Err(Rejected);
@@ -407,7 +409,7 @@ commonware_macros::stability_scope!(BETA {
                     let handshake = OpaqueHandshake::new(Outcome::Success);
                     let received = handshake.received.clone();
                     let handshake = Timeout::new(handshake, Duration::from_secs(1));
-                    let _: OpaqueIdentity = handshake.public_key();
+                    let _: OpaqueIdentity = handshake.name();
 
                     // Reuse one handshake for multiple connections in each direction.
                     for _ in 0..2 {

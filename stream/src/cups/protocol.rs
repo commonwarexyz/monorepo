@@ -225,13 +225,13 @@ impl<H, C: Cipher> Cups<H, C> {
 impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
     const MAX_SIZE: u32 = max_size::<C>();
 
-    type PublicKey = H::PublicKey;
+    type Name = H::Name;
     type Error = H::Error;
     type Sender<I: Stream, O: Sink> = Sender<C, O>;
     type Receiver<I: Stream, O: Sink> = Receiver<C, I>;
 
-    fn public_key(&self) -> Self::PublicKey {
-        self.handshake.public_key()
+    fn name(&self) -> Self::Name {
+        self.handshake.name()
     }
 
     async fn dial<E, I, O>(
@@ -239,7 +239,7 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
         context: E,
         namespace: &[u8],
         max_message_size: u32,
-        peer: Self::PublicKey,
+        peer: Self::Name,
         mut stream: I,
         mut sink: O,
     ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
@@ -276,12 +276,12 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
         bouncer: B,
         mut stream: I,
         mut sink: O,
-    ) -> Result<(Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+    ) -> Result<(Self::Name, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
-        B: FnOnce(Self::PublicKey) -> F + Send,
+        B: FnOnce(Self::Name) -> F + Send,
         F: Future<Output = bool> + Send,
     {
         assert!(
@@ -582,10 +582,10 @@ mod test {
     }
 
     impl Handshake for TestHandshake {
-        type PublicKey = ();
+        type Name = ();
         type Error = std::io::Error;
 
-        fn public_key(&self) -> Self::PublicKey {}
+        fn name(&self) -> Self::Name {}
 
         async fn dial<E, I, O>(
             self,
@@ -611,12 +611,12 @@ mod test {
             bouncer: B,
             _stream: &mut I,
             _sink: &mut O,
-        ) -> Result<(Self::PublicKey, Transcript), Self::Error>
+        ) -> Result<(Self::Name, Transcript), Self::Error>
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
-            B: FnOnce(Self::PublicKey) -> F + Send,
+            B: FnOnce(Self::Name) -> F + Send,
             F: Future<Output = bool> + Send,
         {
             assert_eq!(namespace, b"application");
