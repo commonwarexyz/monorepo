@@ -46,7 +46,7 @@ use commonware_runtime::WriteOptions;
     commonware_macros::stability(ALPHA)
 )]
 use commonware_runtime::{Blob, ReadOptions, Storage};
-use commonware_runtime::{BufMut, Error as RError, Handle};
+use commonware_runtime::{BufMut, Error as RError, Handle, buffer::Snapshot};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 #[commonware_macros::stability(ALPHA)]
 use std::{iter, ops::Range, sync::Arc};
@@ -129,14 +129,14 @@ fn coalesced_runs(
 ///
 /// Appends do not extend this reader's bounds. Dropping the glob or removing its section does
 /// not invalidate the reader, so a removed or pruned section's blob stays open, holding its file
-/// descriptor and disk space, until every clone of the reader drops. Truncating into its extent makes reads of the affected bytes
-/// unspecified; callers must finish those reads before reusing their locations. While a reader
+/// descriptor and disk space, until every clone of the reader drops. Truncating into its extent
+/// makes reads of the affected bytes unspecified; callers must finish those reads before reusing
+/// their locations. While a reader
 /// is alive, reopening its section (for example through [Recovery::init]) fails with
 /// [RError::BlobAlreadyOpen] unless the section was removed first. Clone a reader to share it.
 #[commonware_macros::stability(ALPHA)]
 pub struct Reader<B: Blob, V: Codec> {
-    blob: Arc<B>,
-    size: u64,
+    snapshot: Snapshot<B>,
     compressed: bool,
     codec_config: V::Cfg,
 }
@@ -145,8 +145,7 @@ pub struct Reader<B: Blob, V: Codec> {
 impl<B: Blob, V: Codec> Clone for Reader<B, V> {
     fn clone(&self) -> Self {
         Self {
-            blob: self.blob.clone(),
-            size: self.size,
+            snapshot: self.snapshot.clone(),
             compressed: self.compressed,
             codec_config: self.codec_config.clone(),
         }
@@ -176,8 +175,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
         }
         let (blob, size) = context.open(&cfg.partition, &name).await?;
         Ok(Self {
-            blob: Arc::new(blob),
-            size,
+            snapshot: Snapshot::new(Arc::new(blob), size),
             compressed: cfg.compression.is_some(),
             codec_config: cfg.codec_config,
         })
@@ -185,14 +183,14 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
 
     /// Returns the captured size of the section in bytes.
     pub const fn size(&self) -> u64 {
-        self.size
+        self.snapshot.size()
     }
 
     fn check_range(&self, offset: u64, size: u32) -> Result<(), Error> {
         let end = offset
             .checked_add(u64::from(size))
             .ok_or(Error::OffsetOverflow)?;
-        if end > self.size || (size as usize) < CHECKSUM_SIZE {
+        if end > self.snapshot.size() || (size as usize) < CHECKSUM_SIZE {
             return Err(Error::Runtime(RError::BlobInsufficientLength));
         }
         Ok(())
@@ -205,7 +203,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
     pub async fn get(&self, offset: u64, size: u32) -> Result<V, Error> {
         self.check_range(offset, size)?;
         let buf = self
-            .blob
+            .snapshot
             .read_at(offset, size as usize, ReadOptions::default())
             .await?
             .freeze()
@@ -243,7 +241,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
             let len = usize::try_from(last_offset + u64::from(last_size) - offset)
                 .map_err(|_| Error::SizeOverflow)?;
             let buf = self
-                .blob
+                .snapshot
                 .read_at(offset, len, ReadOptions::default())
                 .await?
                 .freeze()
@@ -375,8 +373,9 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             .get(section)?
             .ok_or(Error::SectionOutOfRange(section))?;
         Ok(Reader {
-            blob: writer.blob().clone(),
-            size: writer.size(),
+            snapshot: writer
+                .try_snapshot()
+                .ok_or(Error::SectionNotFlushed(section))?,
             compressed: self.compression.is_some(),
             codec_config: self.codec_config.clone(),
         })
@@ -525,8 +524,8 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
 
     /// Capture an owned reader of the current extent of `section` without I/O.
     ///
-    /// Call after a flush of `section` and before any further append to it: the reader reads the
-    /// blob directly, so buffered values count toward its extent but are unreadable.
+    /// The reader reads the blob directly, so it needs every value of `section` flushed: returns
+    /// [Error::SectionNotFlushed] while any is buffered.
     #[commonware_macros::stability(ALPHA)]
     pub(super) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         self.0.capture(section)
@@ -868,6 +867,21 @@ mod tests {
             fail_pending_syncs(&pending);
             assert!(matches!(handle.await, Err(RError::Io(_))));
             drop(glob);
+        });
+    }
+
+    #[test_traced]
+    fn test_capture_requires_a_flush() {
+        deterministic::Runner::default().start(|context| async move {
+            let glob = init_glob::<_, u32>(context, test_cfg()).await.unwrap();
+            let (glob, offset, size) = glob.append(0, &42).await.unwrap();
+            assert!(matches!(glob.capture(0), Err(Error::SectionNotFlushed(0))));
+            let (glob, handle) = glob.start_sync(0).await.unwrap();
+            let reader = glob.capture(0).unwrap();
+            handle.await.unwrap();
+            assert_eq!(reader.get(offset, size).await.unwrap(), 42);
+            let (glob, _, _) = glob.append(0, &7).await.unwrap();
+            assert!(matches!(glob.capture(0), Err(Error::SectionNotFlushed(0))));
         });
     }
 
