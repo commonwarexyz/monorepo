@@ -67,6 +67,18 @@ pub enum Message<C: Array, S> {
         responder: oneshot::Sender<()>,
     },
 
+    /// Notify the tracker that this end's router has installed connection `id` with a peer.
+    ///
+    /// If reservation `id` holds the peer's replacement and the tracker still holds that
+    /// replacement, the tracker closes the connection it replaces.
+    Routed {
+        /// The public key of the peer.
+        public_key: C,
+
+        /// The reservation of the connection.
+        id: u64,
+    },
+
     /// Request a list of dialable peers.
     Dialable {
         /// One-shot channel to send the dialable peers and next query deadline.
@@ -76,8 +88,8 @@ pub enum Message<C: Array, S> {
     /// Request a reservation for a particular peer to dial.
     ///
     /// The tracker will respond with an [`Option<(Reservation<C>, Ingress, S)>`], which will be
-    /// `None` if the reservation cannot be granted (e.g., if the peer is already connected,
-    /// blocked or already has an active reservation).
+    /// `None` if the reservation cannot be granted (e.g., if the peer is already connected under
+    /// its latest suite, blocked or already has an active reservation).
     Dial {
         /// The public key of the peer to reserve.
         public_key: C,
@@ -102,8 +114,9 @@ pub enum Message<C: Array, S> {
     /// Request a reservation for a particular peer.
     ///
     /// The tracker will respond with an [`Option<Reservation<C>>`], which will be `None` if  the
-    /// reservation cannot be granted (e.g., if the peer is already connected, blocked or already
-    /// has an active reservation).
+    /// reservation cannot be granted (e.g., if the peer is already connected and the suite is not
+    /// preferred over the one it is connected under, blocked or already has an active
+    /// reservation).
     Listen {
         /// The public key of the peer to reserve.
         public_key: C,
@@ -122,6 +135,9 @@ pub enum Message<C: Array, S> {
     Release {
         /// The metadata of the reservation to release.
         metadata: Metadata<C>,
+
+        /// The identifier of the reservation to release.
+        id: u64,
     },
 }
 
@@ -154,6 +170,11 @@ impl<C: Array, S: Suite> Mailbox<C, S> {
             responder,
         });
         receiver.await.is_ok()
+    }
+
+    /// Send a `Routed` message to the tracker.
+    pub(crate) fn routed(&self, public_key: C, id: u64) -> Feedback {
+        self.0.enqueue(Message::Routed { public_key, id })
     }
 
     /// Request dialable peers from the tracker.
@@ -216,7 +237,7 @@ impl<C: Array, S: Suite> Mailbox<C, S> {
 /// The tracker's suite type is erased so a reservation names only its peer.
 #[derive(Clone)]
 pub struct Releaser<C: Array> {
-    release: Arc<dyn Fn(Metadata<C>) -> Feedback + Send + Sync>,
+    release: Arc<dyn Fn(Metadata<C>, u64) -> Feedback + Send + Sync>,
 }
 
 impl<C: Array> fmt::Debug for Releaser<C> {
@@ -229,13 +250,15 @@ impl<C: Array> Releaser<C> {
     /// Create a new releaser.
     pub(crate) fn new<S: Suite>(sender: mailbox::Sender<Message<C, S>>) -> Self {
         Self {
-            release: Arc::new(move |metadata| sender.enqueue(Message::Release { metadata })),
+            release: Arc::new(move |metadata, id| {
+                sender.enqueue(Message::Release { metadata, id })
+            }),
         }
     }
 
     /// Release a reservation.
-    pub fn release(&mut self, metadata: Metadata<C>) -> Feedback {
-        (self.release)(metadata)
+    pub fn release(&mut self, metadata: Metadata<C>, id: u64) -> Feedback {
+        (self.release)(metadata, id)
     }
 }
 
@@ -305,7 +328,7 @@ impl<C: Array, S: Suite> Oracle<C, S> {
     /// A tracker compares suite values, so register a peer whose suite does not change with the
     /// same value as before. [SakeCupsSuite::keyed](commonware_stream::SakeCupsSuite::keyed) names
     /// no version. A suite that names the version the configuration already defaults to is a
-    /// different value.
+    /// different value, and registering it makes the peer's connection eligible for replacement.
     ///
     /// # Panics
     ///

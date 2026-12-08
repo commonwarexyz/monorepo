@@ -15,6 +15,9 @@ use tracing::debug;
 
 /// Router actor that manages peer connections and routing messages.
 ///
+/// A peer holds two connections while one replaces the other. The router sends on the one with
+/// the greater ID, the replacement, and falls back to the other if that one is released first:
+///
 /// ```text
 ///   Ready(P, 1)      P: [1]       send on 1
 ///   Ready(P, 2)      P: [1, 2]    send on 2
