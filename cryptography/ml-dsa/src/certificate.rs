@@ -63,14 +63,37 @@ macro_rules! impl_certificate_ml_dsa {
 
 #[cfg(test)]
 mod tests {
-    use crate::MlDsa65;
+    use super::Certificate;
 
-    // The tests sign with ML-DSA-65.
-    commonware_cryptography::certificate::individual::certificate_tests!(
-        impl_certificate_ml_dsa,
-        crate::PrivateKey<MlDsa65>,
-        MlDsa65
-    );
+    mod ml_dsa_44 {
+        use crate::MlDsa44;
+
+        commonware_cryptography::certificate::individual::certificate_tests!(
+            impl_certificate_ml_dsa,
+            crate::PrivateKey<MlDsa44>,
+            MlDsa44
+        );
+    }
+
+    mod ml_dsa_65 {
+        use crate::MlDsa65;
+
+        commonware_cryptography::certificate::individual::certificate_tests!(
+            impl_certificate_ml_dsa,
+            crate::PrivateKey<MlDsa65>,
+            MlDsa65
+        );
+    }
+
+    mod ml_dsa_87 {
+        use crate::MlDsa87;
+
+        commonware_cryptography::certificate::individual::certificate_tests!(
+            impl_certificate_ml_dsa,
+            crate::PrivateKey<MlDsa87>,
+            MlDsa87
+        );
+    }
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
