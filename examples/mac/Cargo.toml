@@ -14,12 +14,13 @@ repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/mac"
 workspace = true
 
 [dependencies]
+ahash = { workspace = true, features = ["std", "runtime-rng"] }
 blake3 = { workspace = true, features = ["zeroize"] }
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
 commonware-actor.workspace = true
-commonware-broadcast.workspace = true
 commonware-codec.workspace = true
+commonware-coding.workspace = true
 commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
 commonware-glue.workspace = true
@@ -41,9 +42,12 @@ tracing.workspace = true
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [dev-dependencies]
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
 commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-math.workspace = true
 commonware-runtime = { workspace = true, features = ["test-utils"] }
+criterion.workspace = true
 rand = { workspace = true, features = ["alloc", "std_rng"] }
 
 [lib]
@@ -52,3 +56,8 @@ bench = false
 [[bin]]
 name = "commonware-mac"
 bench = false
+
+[[bench]]
+name = "hotpath"
+harness = false
+path = "src/benches/bench.rs"

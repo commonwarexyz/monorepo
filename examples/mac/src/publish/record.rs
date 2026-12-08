@@ -69,7 +69,8 @@ impl PublishedBlock {
     ///
     /// # Panics
     ///
-    /// Panics if `current` is height 0, if `parent.height + 1 != current.height`, or if
+    /// Panics if `current` is height 0, if `parent.height + 1 != current.height`, if either
+    /// block is compact (omits transfer lists), or if
     /// `parent.pending.len() != current.settled.len()`.
     pub fn from_executed(parent: &Executed, current: &Digested<Executed>) -> Self {
         let cur = current.inner();
@@ -79,14 +80,20 @@ impl PublishedBlock {
             cur.height,
             "parent height must precede current height"
         );
+        let parent_pending = parent
+            .pending()
+            .expect("parent executed block must retain transfer lists for publishing");
+        let cur_settled = cur
+            .settled()
+            .expect("current executed block must retain transfer lists for publishing");
         assert_eq!(
-            parent.pending.len(),
-            cur.settled.len(),
+            parent_pending.len(),
+            cur_settled.len(),
             "parent pending and current settled length mismatch"
         );
 
         let mut transactions = Vec::new();
-        for (tx, &(_, _, outcome)) in parent.pending.iter().zip(cur.settled.iter()) {
+        for (tx, &(_, _, outcome)) in parent_pending.iter().zip(cur_settled.iter()) {
             match outcome {
                 Outcome::Applied => transactions.push((*tx, true)),
                 Outcome::Dropped => transactions.push((*tx, false)),
@@ -207,7 +214,7 @@ mod tests {
     use super::*;
     use crate::{
         CONSENSUS_NAMESPACE,
-        types::{Account, StateTarget},
+        types::{Account, ExecutedTransfers, StateTarget},
     };
     use commonware_codec::{Copying, Decode as _};
     use commonware_consensus::types::Epoch;
@@ -354,8 +361,10 @@ mod tests {
             input: Some(Sha256Digest::from([1u8; 32])),
             leader: Some(Participant::new(0)),
             state: sample_target(1),
-            settled: Vec::new(),
-            pending: vec![tx_a, tx_b, tx_a],
+            transfers: Some(ExecutedTransfers {
+                settled: Vec::new(),
+                pending: vec![tx_a, tx_b, tx_a],
+            }),
         };
         let current = digested(Executed {
             height: Height::new(2),
@@ -363,12 +372,14 @@ mod tests {
             input: Some(Sha256Digest::from([2u8; 32])),
             leader: Some(Participant::new(1)),
             state: sample_target(2),
-            settled: vec![
-                (tx_a.account, tx_a.digest(), Outcome::Applied),
-                (tx_b.account, tx_b.digest(), Outcome::Rejected),
-                (tx_a.account, tx_a.digest(), Outcome::Dropped),
-            ],
-            pending: Vec::new(),
+            transfers: Some(ExecutedTransfers {
+                settled: vec![
+                    (tx_a.account, tx_a.digest(), Outcome::Applied),
+                    (tx_b.account, tx_b.digest(), Outcome::Rejected),
+                    (tx_a.account, tx_a.digest(), Outcome::Dropped),
+                ],
+                pending: Vec::new(),
+            }),
         });
 
         let published = PublishedBlock::from_executed(&parent, &current);
@@ -383,8 +394,7 @@ mod tests {
             input: Some(Sha256Digest::from([3u8; 32])),
             leader: Some(Participant::new(2)),
             state: sample_target(3),
-            settled: Vec::new(),
-            pending: Vec::new(),
+            transfers: Some(ExecutedTransfers::empty()),
         });
         let published_empty = PublishedBlock::from_executed(current.inner(), &empty_next);
         assert_eq!(published_empty.height, Height::new(3));
@@ -400,8 +410,10 @@ mod tests {
             input: None,
             leader: None,
             state: sample_target(1),
-            settled: Vec::new(),
-            pending: vec![sample_tx(0)],
+            transfers: Some(ExecutedTransfers {
+                settled: Vec::new(),
+                pending: vec![sample_tx(0)],
+            }),
         };
         let current = digested(Executed {
             height: Height::new(1),
@@ -409,8 +421,44 @@ mod tests {
             input: None,
             leader: None,
             state: sample_target(2),
-            settled: Vec::new(),
-            pending: Vec::new(),
+            transfers: Some(ExecutedTransfers::empty()),
+        });
+        let _ = PublishedBlock::from_executed(&parent, &current);
+    }
+
+    #[test]
+    #[should_panic(expected = "parent executed block must retain transfer lists")]
+    fn from_executed_panics_on_compact_parent() {
+        let parent = Executed {
+            height: Height::new(1),
+            parent: Sha256Digest::EMPTY,
+            input: Some(Sha256Digest::from([1u8; 32])),
+            leader: Some(Participant::new(0)),
+            state: sample_target(1),
+            transfers: None,
+        };
+        let current = digested(Executed {
+            height: Height::new(2),
+            parent: parent.digest(),
+            input: Some(Sha256Digest::from([2u8; 32])),
+            leader: Some(Participant::new(1)),
+            state: sample_target(2),
+            transfers: Some(ExecutedTransfers::empty()),
+        });
+        let _ = PublishedBlock::from_executed(&parent, &current);
+    }
+
+    #[test]
+    #[should_panic(expected = "current executed block must retain transfer lists")]
+    fn from_executed_panics_on_compact_current() {
+        let parent = Executed::genesis(sample_target(1));
+        let current = digested(Executed {
+            height: Height::new(1),
+            parent: parent.digest(),
+            input: Some(Sha256Digest::from([1u8; 32])),
+            leader: Some(Participant::new(0)),
+            state: sample_target(2),
+            transfers: None,
         });
         let _ = PublishedBlock::from_executed(&parent, &current);
     }
@@ -426,7 +474,7 @@ mod tests {
             transactions: vec![(sample_tx(0), true); over_limit],
         };
         let encoded = block.encode();
-        // Even with a caller config above Report::MAX_ENTRIES, 8,193 entries must be rejected.
+        // Even with a caller config above Report::MAX_ENTRIES, MAX_ENTRIES + 1 must be rejected.
         assert!(PublishedBlock::decode_cfg(encoded, &(over_limit + 10)).is_err());
 
         let signed = SignedBlock::sign(block, &signer);

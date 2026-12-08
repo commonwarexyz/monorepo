@@ -6,7 +6,6 @@
 use crate::{
     application::TagChecker,
     checker::{CheckEntry, Stopped},
-    ledger::read_account,
     pool::InsertResult,
     publish::{
         BlockStream, SignedBlock, Store as _, StreamConfig, decode_key, encode_key,
@@ -19,8 +18,8 @@ use crate::{
     tag::{Binding, LOG2_TRANSACTIONS, SECURITY_BITS, Tag, Tags, tag_bits},
     types::{Account, AccountState, Executed, Outcome, Submission, Transaction, ValidatorKey},
     validator::{
-        Channels, Config as ValidatorConfig, RECOMMENDED_STACK_SIZE, Validator,
-        max_p2p_message_size, start as start_validator, start_with_checker,
+        Channels, Config as ValidatorConfig, DEFAULT_MAX_PENDING_ACKS, RECOMMENDED_STACK_SIZE,
+        Validator, max_p2p_message_size, start as start_validator, start_with_checker,
     },
 };
 use bytes::Bytes;
@@ -175,7 +174,7 @@ async fn spawn_node(
         marshal_broadcast: control.register(4, quota).await.unwrap(),
         columns: control.register(5, quota).await.unwrap(),
     };
-    let cfg = ValidatorConfig::default_with(
+    let mut cfg = ValidatorConfig::default_with(
         keys.signers[idx].clone(),
         keys.participants.clone(),
         format!("{prefix}-v{idx}"),
@@ -186,6 +185,9 @@ async fn spawn_node(
         key_epoch_length,
         genesis_balances.to_vec(),
     );
+    if prefix == "e2e1" && idx == 0 {
+        cfg.parallel_threads = Some(NZUsize!(2));
+    }
     let cfg = cfg.with_store(store);
     let vctx = context
         .child("validator")
@@ -249,8 +251,12 @@ async fn wait_block_tx_outcome(
     let mut h = start_height.max(1);
     loop {
         if let Some(blk) = chain.block_at(Height::new(h)).await {
-            if let Some(&(_, _, outcome)) =
-                blk.inner().settled.iter().find(|&&(_, d, _)| d == digest)
+            if let Some(&(_, _, outcome)) = blk
+                .inner()
+                .settled()
+                .expect("store-enabled executed block retains settled")
+                .iter()
+                .find(|&&(_, d, _)| d == digest)
             {
                 return (h, outcome);
             }
@@ -435,7 +441,11 @@ async fn assert_honest_convergence(
                 "executed block diverged at height {h}"
             );
         }
-        for &(account, digest, outcome) in &base.inner().settled {
+        for &(account, digest, outcome) in base
+            .inner()
+            .settled()
+            .expect("store-enabled executed block retains settled")
+        {
             if outcome != Outcome::Rejected
                 && let Some(allowed) = allowed_honest.get(&account)
             {
@@ -448,7 +458,7 @@ async fn assert_honest_convergence(
     }
     for node in nodes {
         for &(account, expected) in expected_accounts {
-            let got = read_account(&node.databases, &account).await;
+            let got = node.databases.read_account(account).await;
             assert_eq!(
                 got, expected,
                 "account state mismatch across honest validators"
@@ -474,6 +484,13 @@ fn e2e_honest_4f1_and_transfers() {
         let genesis = vec![(alice, 1000), (bob, 100)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
             let mut nodes = Vec::new();
@@ -708,7 +725,12 @@ fn e2e_honest_4f1_and_transfers() {
                 |dig: Sha256Digest, blocks: &[crate::types::Executed]| -> u64 {
                     blocks
                         .iter()
-                        .find(|b| b.pending.iter().any(|tx| tx.digest() == dig))
+                        .find(|b| {
+                            b.pending()
+                                .expect("store-enabled executed block retains pending")
+                                .iter()
+                                .any(|tx| tx.digest() == dig)
+                        })
                         .map(|b| b.height.get())
                         .expect("transaction must appear in some block's pending list")
                 };
@@ -734,7 +756,10 @@ fn e2e_honest_4f1_and_transfers() {
                 let next_blk = &chain_blocks[ord_h as usize]; // height ord_h + 1 is index ord_h
                 assert_eq!(next_blk.height, Height::new(ord_h + 1));
                 assert!(
-                    next_blk.settled.contains(&(acct, dig, Outcome::Applied)),
+                    next_blk
+                        .settled()
+                        .expect("store-enabled executed block retains settled")
+                        .contains(&(acct, dig, Outcome::Applied)),
                     "tx ordered at height {ord_h} must settle Applied at height {}",
                     ord_h + 1,
                 );
@@ -813,6 +838,13 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
         let bob_sk1 = bob_sk;
         let genesis1 = genesis.clone();
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) =
                 setup_p2p(&context, &keys_no.participants, Some(2), TAG_BITS).await;
@@ -1012,6 +1044,13 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
 
         // v5 lies all-yes. The forged tx is still Rejected and the honest one still Applied.
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) = setup_p2p(&context, &keys_yes.participants, None, TAG_BITS).await;
             let mut nodes = Vec::new();
@@ -1087,7 +1126,8 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                     let blk = honest[0].chain.block_at(Height::new(hh)).await.unwrap();
                     if blk
                         .inner()
-                        .settled
+                        .settled()
+                        .expect("store-enabled executed block retains settled")
                         .contains(&(alice, forged_d, Outcome::Rejected))
                     {
                         saw_forged_rejected = true;
@@ -1252,8 +1292,14 @@ fn e2e_restart_one_and_restart_all() {
                     .await
                     .unwrap();
                 assert_stream_confirmed(&alice_c, &tx0);
+                // Wait until node 0's block carrying forged settles as Rejected at v5 before
+                // stopping v5 so the post-restart assertion below observes the durable rejection
+                // regardless of scheduling order.
+                let (forged_h, forged_out) =
+                    wait_block_tx_outcome(&context, &nodes[5].chain, 1, forged.digest()).await;
+                assert_eq!(forged_out, Outcome::Rejected);
                 let refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
-                let h0 = highest_common_height(&refs).await + 1;
+                let h0 = highest_common_height(&refs).await.max(forged_h) + 1;
                 wait_executed_height(&context, &refs, h0).await;
 
                 // Stop v5, let v0..v4 advance 3 heights, then restart v5 on a fresh session port.
@@ -1824,7 +1870,8 @@ fn e2e_short_key_epochs_and_bounded_state() {
                     .await
                     .unwrap()
                     .inner()
-                    .settled
+                    .settled()
+                    .expect("store-enabled executed block retains settled")
                     .contains(&(alice, final_forged_d, Outcome::Rejected))
                 {
                     saw_final_forged = true;
@@ -1836,7 +1883,13 @@ fn e2e_short_key_epochs_and_bounded_state() {
             let mut ordered_in_ep1 = false;
             for h in 8..16u64 {
                 let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
-                if blk.inner().pending.iter().any(|tx| tx.digest() == prev_d) {
+                if blk
+                    .inner()
+                    .pending()
+                    .expect("store-enabled executed block retains pending")
+                    .iter()
+                    .any(|tx| tx.digest() == prev_d)
+                {
                     ordered_in_ep1 = true;
                     break;
                 }
@@ -1848,7 +1901,12 @@ fn e2e_short_key_epochs_and_bounded_state() {
             for h in 1..=h_end {
                 let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
                 for &fd in &forged_digests {
-                    if blk.inner().settled.contains(&(alice, fd, Outcome::Rejected)) {
+                    if blk
+                        .inner()
+                        .settled()
+                        .expect("store-enabled executed block retains settled")
+                        .contains(&(alice, fd, Outcome::Rejected))
+                    {
                         forged_rejected_count += 1;
                     }
                 }
@@ -1860,7 +1918,12 @@ fn e2e_short_key_epochs_and_bounded_state() {
             for h in (stale_inserted_h + 1)..=h_end {
                 let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
                 assert!(
-                    !blk.inner().pending.iter().any(|tx| tx.digest() == stale_d),
+                    !blk
+                        .inner()
+                        .pending()
+                        .expect("store-enabled executed block retains pending")
+                        .iter()
+                        .any(|tx| tx.digest() == stale_d),
                     "honest leader proposed stale transaction 2 epochs back at height {h}"
                 );
             }
@@ -1927,6 +1990,13 @@ fn e2e_lookup_network_six_validators_and_user() {
         let genesis = vec![(alice, 500)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let peers = Map::try_from(
                 keys.participants
@@ -2053,6 +2123,13 @@ fn e2e_store_down_confirms_by_nonce_then_catches_up_store() {
         let genesis = vec![(alice, 1000), (bob, 0)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
 
             let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
@@ -2290,7 +2367,13 @@ fn e2e_unbound_fanout_faults_dedup_and_view_latency() {
                     let mut h = 1u64;
                     loop {
                         if let Some(blk) = nodes[0].chain.block_at(Height::new(h)).await {
-                            if blk.inner().pending.iter().any(|t| t.digest() == tx_lat.digest()) {
+                            if blk
+                                .inner()
+                                .pending()
+                                .expect("store-enabled executed block retains pending")
+                                .iter()
+                                .any(|t| t.digest() == tx_lat.digest())
+                            {
                                 let consensus_blk = nodes[0]
                                     .marshal
                                     .get_block(Height::new(h))
@@ -2298,7 +2381,7 @@ fn e2e_unbound_fanout_faults_dedup_and_view_latency() {
                                     .expect("finalized consensus block archived");
                                 break (
                                     blk.inner().leader.expect("ordering block has a leader"),
-                                    consensus_blk.inner().context.round.view(),
+                                    consensus_blk.inner().consensus_context().round.view(),
                                 );
                             }
                             h += 1;
@@ -2349,7 +2432,8 @@ fn e2e_unbound_fanout_faults_dedup_and_view_latency() {
                 let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
                 dedup3_inclusions += blk
                     .inner()
-                    .pending
+                    .pending()
+                    .expect("store-enabled executed block retains pending")
                     .iter()
                     .filter(|t| t.digest() == tx_dedup3.digest())
                     .count();
@@ -2396,7 +2480,8 @@ fn e2e_unbound_fanout_faults_dedup_and_view_latency() {
                 let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
                 gap_inclusions += blk
                     .inner()
-                    .pending
+                    .pending()
+                    .expect("store-enabled executed block retains pending")
                     .iter()
                     .filter(|t| t.digest() == tx_gap.digest())
                     .count();
@@ -2653,7 +2738,11 @@ fn e2e_duplicate_inclusion_produces_applied_and_dropped_and_client_confirms() {
             let mut dropped_count = 0usize;
             for h in 1..=h_final {
                 let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
-                for &(_, d, out) in &blk.inner().settled {
+                for &(_, d, out) in blk
+                    .inner()
+                    .settled()
+                    .expect("store-enabled executed block retains settled")
+                {
                     if d == tx0.digest() {
                         match out {
                             Outcome::Applied => applied_count += 1,
@@ -2886,4 +2975,1131 @@ fn e2e_windowed_nonce_out_of_order_beyond_window_and_replay() {
             assert!(alice_c.is_applied(&tx4));
         });
     });
+}
+
+// End-to-end test: submitting a batch of consecutive-nonce transfers from one account in a single
+// Request::SubmitBatch frame admits all transfers and settles every one Applied across all
+// validators.
+#[test]
+fn e2e_submit_batch_consecutive_nonces_all_apply() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let keys = CommitteeKeys::generate(6, &mut rng);
+        let alice_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let bob_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let alice = Account::from_public_key(&alice_sk.public_key());
+        let bob = Account::from_public_key(&bob_sk.public_key());
+        let genesis = vec![(alice, 1000), (bob, 0)];
+
+        let runner = deterministic::Runner::new(
+            deterministic::Config::new()
+                .with_seed(141)
+                .with_timeout(Some(Duration::from_secs(90))),
+        );
+        runner.start(move |context| async move {
+            let store = MemoryStore::new();
+            let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
+            let mut nodes = Vec::new();
+            for i in 0..6usize {
+                nodes.push(
+                    spawn_node(
+                        &context,
+                        &oracle,
+                        &keys,
+                        i,
+                        "e2e_batch",
+                        "r1",
+                        27_000 + i as u16,
+                        Binding::None,
+                        TAG_BITS,
+                        NZU64!(100),
+                        &genesis,
+                        None,
+                        Some(store.clone()),
+                    )
+                    .await,
+                );
+            }
+            let vals = client_validators(&keys, &nodes, &HashMap::new());
+            let (alice_c, _ah) = spawn_client(
+                &context,
+                "alice",
+                alice_sk,
+                vals,
+                Binding::None,
+                TAG_BITS,
+                Some(store.clone()),
+            );
+            while alice_c.connected_count() < 6 || alice_c.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            let txs: Vec<Transaction> = (0u64..4)
+                .map(|nonce| Transaction {
+                    account: alice,
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to: bob,
+                    amount: (nonce + 1) * 10,
+                })
+                .collect();
+            let subs: Vec<Submission> = txs
+                .iter()
+                .map(|&tx| alice_c.build_submission(tx, Participant::new(0)).unwrap())
+                .collect();
+            let target = Participant::new(0);
+            let res = alice_c.submit_batch(target, subs).await.unwrap();
+            assert_eq!(res, vec![Ok(()), Ok(()), Ok(()), Ok(())]);
+
+            let mut max_h = 1u64;
+            for tx in &txs {
+                let (h, out) =
+                    wait_block_tx_outcome(&context, &nodes[0].chain, 1, tx.digest()).await;
+                assert_eq!(
+                    out,
+                    Outcome::Applied,
+                    "batched transfer nonce {} must settle Applied",
+                    tx.nonce
+                );
+                max_h = max_h.max(h);
+            }
+
+            let refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            let h_final = highest_common_height(&refs).await.max(max_h) + 1;
+            wait_executed_height(&context, &refs, h_final).await;
+            let mut allowed: HashMap<Account, HashSet<Sha256Digest>> =
+                HashMap::from([(alice, HashSet::new()), (bob, HashSet::new())]);
+            for tx in &txs {
+                allowed.entry(alice).or_default().insert(tx.digest());
+            }
+            assert_honest_convergence(
+                &refs,
+                h_final,
+                &[
+                    (
+                        alice,
+                        AccountState {
+                            balance: 900,
+                            nonce: 4,
+                            bitmap: 0,
+                        },
+                    ),
+                    (
+                        bob,
+                        AccountState {
+                            balance: 100,
+                            nonce: 0,
+                            bitmap: 0,
+                        },
+                    ),
+                ],
+                &allowed,
+            )
+            .await;
+            assert_eq!(alice_c.query_account().await, Some(4));
+            for tx in &txs {
+                assert!(alice_c.is_applied(tx));
+            }
+        });
+    });
+}
+
+/// Asserts that mixed store-enabled (full) and store-less (compact) validators agree on every
+/// executed state target, input digest, leader, and account state across heights 1..=up_to,
+/// while preserving each group's storage form.
+async fn assert_mixed_convergence(
+    full_nodes: &[&Validator<deterministic::Context>],
+    compact_nodes: &[&Validator<deterministic::Context>],
+    up_to: u64,
+    expected_accounts: &[(Account, AccountState)],
+) {
+    for h in 1..=up_to {
+        let hh = Height::new(h);
+        let full_base = full_nodes[0]
+            .chain
+            .block_at(hh)
+            .await
+            .expect("base full validator has executed block");
+        assert!(
+            full_base.inner().transfers.is_some(),
+            "full validator must retain transfer lists at height {h}"
+        );
+        for node in &full_nodes[1..] {
+            let got = node
+                .chain
+                .block_at(hh)
+                .await
+                .expect("peer full validator has executed block");
+            assert_eq!(
+                got.digest(),
+                full_base.digest(),
+                "full digest diverged at height {h}"
+            );
+            assert_eq!(
+                got.inner(),
+                full_base.inner(),
+                "full block diverged at height {h}"
+            );
+        }
+
+        let compact_base = compact_nodes[0]
+            .chain
+            .block_at(hh)
+            .await
+            .expect("base compact validator has executed block");
+        assert!(
+            compact_base.inner().transfers.is_none(),
+            "compact validator must omit transfer lists at height {h}"
+        );
+        assert_eq!(
+            compact_base.inner().height,
+            full_base.inner().height,
+            "height diverged at height {h}"
+        );
+        assert_eq!(
+            compact_base.inner().input,
+            full_base.inner().input,
+            "input digest diverged at height {h}"
+        );
+        assert_eq!(
+            compact_base.inner().leader,
+            full_base.inner().leader,
+            "leader diverged at height {h}"
+        );
+        assert_eq!(
+            compact_base.inner().state,
+            full_base.inner().state,
+            "state target diverged between full and compact validators at height {h}"
+        );
+        assert_ne!(
+            compact_base.digest(),
+            full_base.digest(),
+            "compact and full encoded blocks must remain distinguishable at height {h}"
+        );
+        for node in &compact_nodes[1..] {
+            let got = node
+                .chain
+                .block_at(hh)
+                .await
+                .expect("peer compact validator has executed block");
+            assert_eq!(
+                got.digest(),
+                compact_base.digest(),
+                "compact digest diverged at height {h}"
+            );
+            assert_eq!(
+                got.inner(),
+                compact_base.inner(),
+                "compact block diverged at height {h}"
+            );
+        }
+    }
+
+    for node in full_nodes.iter().chain(compact_nodes.iter()) {
+        for &(account, expected) in expected_accounts {
+            let got = node.databases.read_account(account).await;
+            assert_eq!(
+                got, expected,
+                "account state diverged across full and compact validators"
+            );
+        }
+    }
+}
+
+/// Waits until the specified store-enabled validator indices have published through up_to,
+/// verifies every signed block they stored, and confirms compact validators wrote nothing.
+async fn wait_and_verify_partial_store_range(
+    context: &deterministic::Context,
+    store: &MemoryStore,
+    keys: &CommitteeKeys,
+    full_indices: &[usize],
+    compact_indices: &[usize],
+    up_to: u64,
+) {
+    loop {
+        let mut all_ready = true;
+        for &i in full_indices {
+            let p = Participant::new(i as u32);
+            let start = Bytes::copy_from_slice(&encode_key(p, Height::new(1)));
+            let end = Bytes::copy_from_slice(&encode_key(p, Height::new(u64::MAX)));
+            let top = store.last(start, end).await.unwrap();
+            let expected_key = encode_key(p, Height::new(up_to));
+            if top.is_none_or(|(k, _)| k.as_ref() < expected_key.as_slice()) {
+                all_ready = false;
+                break;
+            }
+        }
+        if all_ready {
+            break;
+        }
+        context.sleep(Duration::from_millis(25)).await;
+    }
+
+    for &i in full_indices {
+        let p = Participant::new(i as u32);
+        for h in 1..=up_to {
+            let raw_key = encode_key(p, Height::new(h));
+            let val = store
+                .get(&raw_key)
+                .unwrap_or_else(|| panic!("validator {i} missing stored record at height {h}"));
+            let signed = SignedBlock::decode_cfg(val, &MAX_TXS).unwrap_or_else(|err| {
+                panic!("validator {i} height {h} failed SignedBlock decode: {err}")
+            });
+            assert_eq!(signed.block.height, Height::new(h));
+            assert!(signed.verify(&keys.participants[i]));
+        }
+    }
+
+    for &i in compact_indices {
+        let p = Participant::new(i as u32);
+        let start = Bytes::copy_from_slice(&encode_key(p, Height::new(1)));
+        let end = Bytes::copy_from_slice(&encode_key(p, Height::new(u64::MAX)));
+        assert!(
+            store.last(start, end).await.unwrap().is_none(),
+            "compact validator {i} must not publish to store"
+        );
+    }
+}
+
+// Mixed committee: half the validators run with a store (full executed blocks + publisher) and
+// half without a store (compact executed blocks). All validators stay in agreement on consensus,
+// state targets, and account states while store-enabled validators still publish full blocks.
+#[test]
+fn e2e_mixed_store_and_compact_validators_agree_and_publish() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let keys = CommitteeKeys::generate(6, &mut rng);
+        let alice_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let bob_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let carol_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let alice = Account::from_public_key(&alice_sk.public_key());
+        let bob = Account::from_public_key(&bob_sk.public_key());
+        let carol = Account::from_public_key(&carol_sk.public_key());
+        let genesis = vec![(alice, 1000), (bob, 100)];
+
+        let runner = deterministic::Runner::new(
+            deterministic::Config::new()
+                .with_seed(163)
+                .with_timeout(Some(Duration::from_secs(120))),
+        );
+        runner.start(move |context| async move {
+            let store = MemoryStore::new();
+            let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
+            let mut nodes = Vec::new();
+            for i in 0..6usize {
+                let node_store = (i < 3).then(|| store.clone());
+                nodes.push(
+                    spawn_node(
+                        &context,
+                        &oracle,
+                        &keys,
+                        i,
+                        "e2e_mix",
+                        "r1",
+                        28_700 + i as u16,
+                        Binding::None,
+                        TAG_BITS,
+                        NZU64!(100),
+                        &genesis,
+                        None,
+                        node_store,
+                    )
+                    .await,
+                );
+            }
+            let vals = client_validators(&keys, &nodes, &HashMap::new());
+            let (alice_c, _ah) = spawn_client(
+                &context,
+                "alice_mix",
+                alice_sk,
+                vals.clone(),
+                Binding::None,
+                TAG_BITS,
+                Some(store.clone()),
+            );
+            let (carol_c, _ch) = spawn_client(
+                &context,
+                "carol_mix",
+                carol_sk,
+                vals,
+                Binding::None,
+                TAG_BITS,
+                Some(store.clone()),
+            );
+            while alice_c.connected_count() < 6
+                || alice_c.choose_epoch() != Some(Epoch::zero())
+                || carol_c.connected_count() < 6
+                || carol_c.choose_epoch() != Some(Epoch::zero())
+            {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // Applied transfer, overdraw (Dropped), forged tag (Rejected), and chained spend.
+            let tx_a0 = alice_c
+                .submit_until_applied(
+                    bob,
+                    0,
+                    120,
+                    Duration::from_secs(12),
+                    Duration::from_secs(15),
+                )
+                .await
+                .unwrap();
+            assert_stream_confirmed(&alice_c, &tx_a0);
+
+            let tx_over = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to: bob,
+                amount: 5000,
+            };
+            let sub_over = alice_c
+                .build_submission(tx_over, Participant::new(3))
+                .unwrap();
+            assert_eq!(
+                alice_c.submit(Participant::new(3), sub_over).await.unwrap(),
+                Ok(())
+            );
+            let (_, out_over) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, 1, tx_over.digest()).await;
+            assert_eq!(out_over, Outcome::Dropped);
+
+            let tx_forged = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 9,
+                to: bob,
+                amount: 5,
+            };
+            let mut zero_tags = Tags::new(TAG_BITS);
+            for _ in 0..6 {
+                zero_tags.push(&Tag::zero());
+            }
+            assert_eq!(
+                nodes[4].pool.insert(Submission {
+                    transaction: tx_forged,
+                    tags: zero_tags,
+                }),
+                InsertResult::Inserted
+            );
+            let (_, out_forged) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, 1, tx_forged.digest()).await;
+            assert_eq!(out_forged, Outcome::Rejected);
+
+            let tx_a1 = alice_c
+                .submit_until_applied(
+                    carol,
+                    1,
+                    80,
+                    Duration::from_secs(12),
+                    Duration::from_secs(15),
+                )
+                .await
+                .unwrap();
+            assert_stream_confirmed(&alice_c, &tx_a1);
+
+            let tx_c0 = carol_c
+                .submit_until_applied(bob, 0, 30, Duration::from_secs(12), Duration::from_secs(15))
+                .await
+                .unwrap();
+            assert_stream_confirmed(&carol_c, &tx_c0);
+
+            let refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            let h_final = highest_common_height(&refs).await + 1;
+            wait_executed_height(&context, &refs, h_final).await;
+
+            let full_refs: Vec<&Validator<deterministic::Context>> = nodes[..3].iter().collect();
+            let compact_refs: Vec<&Validator<deterministic::Context>> = nodes[3..].iter().collect();
+            assert_mixed_convergence(
+                &full_refs,
+                &compact_refs,
+                h_final,
+                &[
+                    (
+                        alice,
+                        AccountState {
+                            balance: 800,
+                            nonce: 2,
+                            bitmap: 0,
+                        },
+                    ),
+                    (
+                        bob,
+                        AccountState {
+                            balance: 250,
+                            nonce: 0,
+                            bitmap: 0,
+                        },
+                    ),
+                    (
+                        carol,
+                        AccountState {
+                            balance: 50,
+                            nonce: 1,
+                            bitmap: 0,
+                        },
+                    ),
+                ],
+            )
+            .await;
+
+            // Verify store-enabled validators published full records and compact ones wrote none.
+            wait_and_verify_partial_store_range(
+                &context,
+                &store,
+                &keys,
+                &[0, 1, 2],
+                &[3, 4, 5],
+                h_final,
+            )
+            .await;
+
+            let mut stream = BlockStream::new(
+                store.clone(),
+                context.child("verify_stream"),
+                keys.participants.clone(),
+                MAX_TXS,
+                Some(1),
+                StreamConfig::default(),
+            );
+            let mut seen = HashMap::new();
+            for h in 1..=h_final {
+                let blk = stream.next().await.expect("block stream stays open");
+                assert_eq!(blk.height, Height::new(h));
+                for (tx, applied) in blk.transactions {
+                    seen.insert(tx.digest(), applied);
+                }
+            }
+            assert_eq!(seen.get(&tx_a0.digest()), Some(&true));
+            assert_eq!(seen.get(&tx_a1.digest()), Some(&true));
+            assert_eq!(seen.get(&tx_c0.digest()), Some(&true));
+            assert_eq!(seen.get(&tx_over.digest()), Some(&false));
+            assert!(!seen.contains_key(&tx_forged.digest()));
+        });
+    });
+}
+
+// Deterministic unclean recovery for store-less (compact) validators: exercises height 1 after
+// genesis, mid-load single-validator restarts with empty RAM cache recovering non-empty parent
+// blocks from marshal against never-restarted peers, and full-committee unclean crash cuts via
+// start_and_recover.
+#[test]
+fn e2e_compact_validator_unclean_recovery_matches_peers() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let keys = CommitteeKeys::generate(6, &mut rng);
+        let alice_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let bob_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let alice = Account::from_public_key(&alice_sk.public_key());
+        let bob = Account::from_public_key(&bob_sk.public_key());
+        let genesis = vec![(alice, 10_000), (bob, 5_000)];
+        let store = MemoryStore::new();
+
+        // Phase 1: run mixed committee (v0..v2 full, v3..v5 compact), verify height 1 after
+        // genesis, stop and restart v5 and v4 mid-load while never-restarted peers keep advancing,
+        // then crash the whole committee uncleanly mid-load via start_and_recover.
+        let runner = deterministic::Runner::new(
+            deterministic::Config::new()
+                .with_seed(173)
+                .with_timeout(Some(Duration::from_secs(180))),
+        );
+        let ((h_after_w2, wave3_start, wave3_end, wave2_bob_end), checkpoint1) = {
+            let signers = keys.signers.clone();
+            let participants = keys.participants.clone();
+            let alice_sk1 = alice_sk.clone();
+            let bob_sk1 = bob_sk;
+            let genesis1 = genesis.clone();
+            let store1 = store.clone();
+            runner.start_and_recover(move |context| async move {
+                let k = CommitteeKeys {
+                    signers,
+                    participants,
+                };
+                let (_net, oracle) = setup_p2p(&context, &k.participants, None, TAG_BITS).await;
+                let mut nodes = Vec::new();
+                for i in 0..6usize {
+                    let node_store = (i < 3).then(|| store1.clone());
+                    nodes.push(
+                        spawn_node(
+                            &context,
+                            &oracle,
+                            &k,
+                            i,
+                            "e2e_cmp_re",
+                            "r1",
+                            28_800 + i as u16,
+                            Binding::None,
+                            TAG_BITS,
+                            NZU64!(100),
+                            &genesis1,
+                            None,
+                            node_store,
+                        )
+                        .await,
+                    );
+                }
+
+                // Confirm height 1 (first block after genesis) executes identically on full and
+                // compact validators before any restart.
+                let init_refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+                wait_executed_height(&context, &init_refs, 1).await;
+                let h1_full = nodes[0].chain.block_at(Height::new(1)).await.unwrap();
+                for node in &nodes[3..] {
+                    let h1_cmp = node.chain.block_at(Height::new(1)).await.unwrap();
+                    assert!(h1_cmp.inner().transfers.is_none());
+                    assert_eq!(h1_cmp.inner().state, h1_full.inner().state);
+                }
+
+                let vals = client_validators(&k, &nodes, &HashMap::new());
+                let (alice_c, _ah) = spawn_client(
+                    &context,
+                    "alice_p1",
+                    alice_sk1,
+                    vals.clone(),
+                    Binding::None,
+                    TAG_BITS,
+                    Some(store1.clone()),
+                );
+                let (bob_c, _bh) = spawn_client(
+                    &context,
+                    "bob_p1",
+                    bob_sk1,
+                    vals,
+                    Binding::None,
+                    TAG_BITS,
+                    Some(store1.clone()),
+                );
+                while alice_c.connected_count() < 6
+                    || alice_c.choose_epoch() != Some(Epoch::zero())
+                    || bob_c.connected_count() < 6
+                    || bob_c.choose_epoch() != Some(Epoch::zero())
+                {
+                    context.sleep(Duration::from_millis(10)).await;
+                }
+
+                let mut next_alice_nonce = 0u64;
+                let mut next_bob_nonce = 0u64;
+
+                // Wave 1: place one transfer in every validator's pool so consecutive blocks carry
+                // pending transfers, wait until v5 executes two consecutive non-empty blocks (so
+                // both the durable previous height and the current tip are non-empty), and stop v5.
+                let wave1_start = next_alice_nonce;
+                for target in 0..6u32 {
+                    let tx = Transaction {
+                        account: alice,
+                        epoch: Epoch::zero(),
+                        nonce: next_alice_nonce,
+                        to: bob,
+                        amount: 10,
+                    };
+                    next_alice_nonce += 1;
+                    let sub = alice_c
+                        .build_submission(tx, Participant::new(target))
+                        .unwrap();
+                    assert_eq!(
+                        alice_c
+                            .submit(Participant::new(target), sub)
+                            .await
+                            .unwrap(),
+                        Ok(())
+                    );
+                }
+
+                let mut scan_h = nodes[5].pool.processed_height().get().max(1);
+                let mut streak = 0u32;
+                loop {
+                    if nodes[5].chain.block_at(Height::new(scan_h)).await.is_some() {
+                        let mblk = nodes[5]
+                            .marshal
+                            .get_block(Height::new(scan_h))
+                            .await
+                            .expect("executed height must exist in marshal");
+                        if !mblk.inner().transactions().is_empty() {
+                            streak += 1;
+                            if streak >= 2 {
+                                break;
+                            }
+                        } else {
+                            streak = 0;
+                        }
+                        scan_h += 1;
+                    } else {
+                        context.sleep(Duration::from_millis(1)).await;
+                    }
+                }
+
+                let v5 = nodes.pop().unwrap();
+                v5.stop().await;
+
+                // Let never-restarted peers v0..v4 advance while v5 is down.
+                let five: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+                let target_while_down = highest_common_height(&five).await + 4;
+                wait_executed_height(&context, &five, target_while_down).await;
+
+                // Restart v5 with an empty RAM cache and assert its persisted tip block is
+                // non-empty so executing resumed_h + 1 must recover pending transfers from marshal.
+                let v5_re = spawn_node(
+                    &context,
+                    &oracle,
+                    &k,
+                    5,
+                    "e2e_cmp_re",
+                    "r2",
+                    28_855,
+                    Binding::None,
+                    TAG_BITS,
+                    NZU64!(100),
+                    &genesis1,
+                    None,
+                    None,
+                )
+                .await;
+                let v5_resumed = v5_re.pool.processed_height();
+                assert!(v5_resumed >= Height::new(scan_h - 1));
+                let v5_tip = v5_re
+                    .chain
+                    .block_at(v5_resumed)
+                    .await
+                    .expect("restarted v5 must have persisted tip");
+                assert!(v5_tip.inner().transfers.is_none());
+                let v5_parent = v5_re
+                    .marshal
+                    .get_block(v5_resumed)
+                    .await
+                    .expect("restarted v5 marshal must retain tip input block");
+                assert!(
+                    !v5_parent.inner().transactions().is_empty(),
+                    "v5 resumed at height {v5_resumed} with empty parent; expected non-empty marshal recovery"
+                );
+                nodes.push(v5_re);
+                alice_c.set_validator_address(Participant::new(5), nodes[5].session_addr);
+                bob_c.set_validator_address(Participant::new(5), nodes[5].session_addr);
+                while alice_c.connected_count() < 6 || bob_c.connected_count() < 6 {
+                    context.sleep(Duration::from_millis(10)).await;
+                }
+
+                // Wait for v5 to catch up and ensure every Wave 1 nonce (including any dropped from
+                // v5's in-memory pool on stop) settles Applied, then verify convergence.
+                let all_refs_w1: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+                let h_w1_catchup = highest_common_height(&all_refs_w1).await + 2;
+                wait_executed_height(&context, &all_refs_w1, h_w1_catchup).await;
+                let _ = alice_c.query_account().await;
+                for nonce in wave1_start..next_alice_nonce {
+                    if !alice_c.is_nonce_consumed(nonce) {
+                        let _ = alice_c
+                            .submit_until_applied(
+                                bob,
+                                nonce,
+                                10,
+                                Duration::from_secs(10),
+                                Duration::from_secs(20),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+                let all_refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+                let h1 = highest_common_height(&all_refs).await + 1;
+                wait_executed_height(&context, &all_refs, h1).await;
+                let full_refs: Vec<&Validator<deterministic::Context>> = nodes[..3].iter().collect();
+                let compact_refs: Vec<&Validator<deterministic::Context>> =
+                    nodes[3..].iter().collect();
+                assert_mixed_convergence(
+                    &full_refs,
+                    &compact_refs,
+                    h1,
+                    &[
+                        (
+                            alice,
+                            AccountState {
+                                balance: 10_000 - next_alice_nonce * 10,
+                                nonce: next_alice_nonce,
+                                bitmap: 0,
+                            },
+                        ),
+                        (
+                            bob,
+                            AccountState {
+                                balance: 5_000 + next_alice_nonce * 10,
+                                nonce: 0,
+                                bitmap: 0,
+                            },
+                        ),
+                    ],
+                )
+                .await;
+
+                // Wave 2: submit one Bob transfer to every validator, wait for two consecutive
+                // non-empty blocks on v4, stop v4, advance peers, restart v4, and verify.
+                let wave2_start = next_bob_nonce;
+                for target in 0..6u32 {
+                    let tx_b = Transaction {
+                        account: bob,
+                        epoch: Epoch::zero(),
+                        nonce: next_bob_nonce,
+                        to: alice,
+                        amount: 5,
+                    };
+                    next_bob_nonce += 1;
+                    let sub_b = bob_c
+                        .build_submission(tx_b, Participant::new(target))
+                        .unwrap();
+                    assert_eq!(
+                        bob_c.submit(Participant::new(target), sub_b).await.unwrap(),
+                        Ok(())
+                    );
+                }
+                let mut scan_h4 = nodes[4].pool.processed_height().get().max(h1);
+                let mut streak4 = 0u32;
+                loop {
+                    if nodes[4].chain.block_at(Height::new(scan_h4)).await.is_some() {
+                        let mblk = nodes[4]
+                            .marshal
+                            .get_block(Height::new(scan_h4))
+                            .await
+                            .expect("executed height must exist in marshal");
+                        if !mblk.inner().transactions().is_empty() {
+                            streak4 += 1;
+                            if streak4 >= 2 {
+                                break;
+                            }
+                        } else {
+                            streak4 = 0;
+                        }
+                        scan_h4 += 1;
+                    } else {
+                        context.sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                let v4 = nodes.remove(4);
+                v4.stop().await;
+                let other_five: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+                let target_v4_down = highest_common_height(&other_five).await + 3;
+                wait_executed_height(&context, &other_five, target_v4_down).await;
+
+                let v4_re = spawn_node(
+                    &context,
+                    &oracle,
+                    &k,
+                    4,
+                    "e2e_cmp_re",
+                    "r2",
+                    28_854,
+                    Binding::None,
+                    TAG_BITS,
+                    NZU64!(100),
+                    &genesis1,
+                    None,
+                    None,
+                )
+                .await;
+                let v4_resumed = v4_re.pool.processed_height();
+                assert!(v4_resumed >= Height::new(scan_h4 - 1));
+                let v4_parent = v4_re
+                    .marshal
+                    .get_block(v4_resumed)
+                    .await
+                    .expect("restarted v4 marshal must retain tip input block");
+                assert!(
+                    !v4_parent.inner().transactions().is_empty(),
+                    "v4 resumed at height {v4_resumed} with empty parent; expected non-empty marshal recovery"
+                );
+                nodes.insert(4, v4_re);
+                alice_c.set_validator_address(Participant::new(4), nodes[4].session_addr);
+                bob_c.set_validator_address(Participant::new(4), nodes[4].session_addr);
+                while alice_c.connected_count() < 6 || bob_c.connected_count() < 6 {
+                    context.sleep(Duration::from_millis(10)).await;
+                }
+
+                let all_refs_w2: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+                let h_w2_catchup = highest_common_height(&all_refs_w2).await + 2;
+                wait_executed_height(&context, &all_refs_w2, h_w2_catchup).await;
+                let _ = bob_c.query_account().await;
+                for nonce in wave2_start..next_bob_nonce {
+                    if !bob_c.is_nonce_consumed(nonce) {
+                        let _ = bob_c
+                            .submit_until_applied(
+                                alice,
+                                nonce,
+                                5,
+                                Duration::from_secs(10),
+                                Duration::from_secs(20),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+                let all_refs2: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+                let h2 = highest_common_height(&all_refs2).await + 1;
+                wait_executed_height(&context, &all_refs2, h2).await;
+
+                // Wave 3: submit one transfer per validator and crash the entire committee
+                // uncleanly once v3 executes two consecutive non-empty blocks so its persisted
+                // tip (whether at scan_crash or rolled back to scan_crash - 1) is non-empty.
+                let wave3_start = next_alice_nonce;
+                for target in 0..6u32 {
+                    let tx = Transaction {
+                        account: alice,
+                        epoch: Epoch::zero(),
+                        nonce: next_alice_nonce,
+                        to: bob,
+                        amount: 10,
+                    };
+                    next_alice_nonce += 1;
+                    let sub = alice_c
+                        .build_submission(tx, Participant::new(target))
+                        .unwrap();
+                    assert_eq!(
+                        alice_c
+                            .submit(Participant::new(target), sub)
+                            .await
+                            .unwrap(),
+                        Ok(())
+                    );
+                }
+                let mut scan_crash = nodes[3].pool.processed_height().get().max(h2);
+                let mut streak_crash = 0u32;
+                loop {
+                    if nodes[3]
+                        .chain
+                        .block_at(Height::new(scan_crash))
+                        .await
+                        .is_some()
+                    {
+                        let mblk = nodes[3]
+                            .marshal
+                            .get_block(Height::new(scan_crash))
+                            .await
+                            .expect("executed height must exist in marshal");
+                        if !mblk.inner().transactions().is_empty() {
+                            streak_crash += 1;
+                            if streak_crash >= 2 {
+                                break;
+                            }
+                        } else {
+                            streak_crash = 0;
+                        }
+                        scan_crash += 1;
+                    } else {
+                        context.sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                // Unclean crash: return from start_and_recover without stopping validators.
+                (h2, wave3_start, next_alice_nonce, next_bob_nonce)
+            })
+        };
+
+        // Phase 2: recover the full committee after the unclean crash, verify at least one compact
+        // validator recovered on a non-empty parent, finish Wave 3 plus one post-recovery
+        // transfer, and verify all 6 validators converge identically.
+        deterministic::Runner::from(checkpoint1).start(move |context| async move {
+            let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
+            let mut nodes = Vec::new();
+            let mut compact_recovered_non_empty = false;
+            for i in 0..6usize {
+                let node_store = (i < 3).then(|| store.clone());
+                let node = spawn_node(
+                    &context,
+                    &oracle,
+                    &keys,
+                    i,
+                    "e2e_cmp_re",
+                    "all2",
+                    28_900 + i as u16,
+                    Binding::None,
+                    TAG_BITS,
+                    NZU64!(100),
+                    &genesis,
+                    None,
+                    node_store,
+                )
+                .await;
+                let resumed = node.pool.processed_height();
+                assert!(
+                    resumed >= Height::new(h_after_w2),
+                    "restarted validator {i} fell behind synced height {h_after_w2} (got {resumed})"
+                );
+                if i >= 3 {
+                    let tip = node.chain.block_at(resumed).await.unwrap();
+                    assert!(tip.inner().transfers.is_none());
+                    let mblk = node
+                        .marshal
+                        .get_block(resumed)
+                        .await
+                        .expect("restarted compact validator marshal must retain resumed tip");
+                    if !mblk.inner().transactions().is_empty() {
+                        compact_recovered_non_empty = true;
+                    }
+                }
+                nodes.push(node);
+            }
+            assert!(
+                compact_recovered_non_empty,
+                "expected at least one compact validator to recover from a non-empty parent block after unclean crash"
+            );
+
+            // Advance two heights so any pre-crash pending Wave 3 block settles before we query.
+            let all_refs_pre: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            let h_settled = highest_common_height(&all_refs_pre).await + 2;
+            wait_executed_height(&context, &all_refs_pre, h_settled).await;
+
+            let vals = client_validators(&keys, &nodes, &HashMap::new());
+            let (alice_c, _ah) = spawn_client(
+                &context,
+                "alice_p2",
+                alice_sk,
+                vals,
+                Binding::None,
+                TAG_BITS,
+                Some(store.clone()),
+            );
+            while alice_c.connected_count() < 6 || alice_c.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            let _ = alice_c.query_account().await;
+
+            // Re-submit any Wave 3 nonces that were still only in crashed pools, then submit one
+            // fresh transfer after recovery so post-recovery blocks settle new state.
+            let final_alice_nonces = wave3_end + 1;
+            for nonce in wave3_start..final_alice_nonces {
+                if !alice_c.is_nonce_consumed(nonce) {
+                    let _ = alice_c
+                        .submit_until_applied(
+                            bob,
+                            nonce,
+                            10,
+                            Duration::from_secs(10),
+                            Duration::from_secs(20),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let all_refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            let h_final = highest_common_height(&all_refs).await + 2;
+            wait_executed_height(&context, &all_refs, h_final).await;
+
+            let full_refs: Vec<&Validator<deterministic::Context>> = nodes[..3].iter().collect();
+            let compact_refs: Vec<&Validator<deterministic::Context>> = nodes[3..].iter().collect();
+            let alice_balance = 10_000 - final_alice_nonces * 10 + wave2_bob_end * 5;
+            let bob_balance = 5_000 + final_alice_nonces * 10 - wave2_bob_end * 5;
+            assert_mixed_convergence(
+                &full_refs,
+                &compact_refs,
+                h_final,
+                &[
+                    (
+                        alice,
+                        AccountState {
+                            balance: alice_balance,
+                            nonce: final_alice_nonces,
+                            bitmap: 0,
+                        },
+                    ),
+                    (
+                        bob,
+                        AccountState {
+                            balance: bob_balance,
+                            nonce: wave2_bob_end,
+                            bitmap: 0,
+                        },
+                    ),
+                ],
+            )
+            .await;
+
+            wait_and_verify_partial_store_range(
+                &context,
+                &store,
+                &keys,
+                &[0, 1, 2],
+                &[3, 4, 5],
+                h_final,
+            )
+            .await;
+        });
+    });
+}
+
+/// Runs a 6-validator committee until the applied cursor is guaranteed above genesis with
+/// `initial_store`, stops validator 5, and reopens validator 5's partition with the opposite
+/// store setting.
+fn run_store_switch_case(prefix: &'static str, base_port: u16, initial_store: bool) {
+    run_with_stack(move || {
+        let mut rng = test_rng();
+        let keys = CommitteeKeys::generate(6, &mut rng);
+        let alice = Account::from_bytes([1u8; 32]);
+        let genesis = vec![(alice, 100)];
+        let store = MemoryStore::new();
+
+        let runner = deterministic::Runner::new(
+            deterministic::Config::new()
+                .with_seed(181)
+                .with_timeout(Some(Duration::from_secs(60))),
+        );
+        runner.start(move |context| async move {
+            let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
+            let mut nodes = Vec::new();
+            for i in 0..6usize {
+                let node_store = initial_store.then(|| store.clone());
+                nodes.push(
+                    spawn_node(
+                        &context,
+                        &oracle,
+                        &keys,
+                        i,
+                        prefix,
+                        "r1",
+                        base_port + i as u16,
+                        Binding::None,
+                        TAG_BITS,
+                        NZU64!(100),
+                        &genesis,
+                        None,
+                        node_store,
+                    )
+                    .await,
+                );
+            }
+            let refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            // Execution can run at most DEFAULT_MAX_PENDING_ACKS ahead of the applied cursor, so
+            // waiting for DEFAULT_MAX_PENDING_ACKS + 2 guarantees a durable non-genesis cursor.
+            wait_executed_height(&context, &refs, DEFAULT_MAX_PENDING_ACKS as u64 + 2).await;
+
+            let v5 = nodes.pop().unwrap();
+            v5.stop().await;
+
+            let flipped_store = (!initial_store).then(|| store.clone());
+            let _ = spawn_node(
+                &context,
+                &oracle,
+                &keys,
+                5,
+                prefix,
+                "r2",
+                base_port + 50,
+                Binding::None,
+                TAG_BITS,
+                NZU64!(100),
+                &genesis,
+                None,
+                flipped_store,
+            )
+            .await;
+        });
+    });
+}
+
+#[test]
+#[should_panic(expected = "store presence changed on existing storage")]
+fn e2e_restart_rejects_store_removal() {
+    run_store_switch_case("e2e_sw_rm", 29_100, true);
+}
+
+#[test]
+#[should_panic(expected = "store presence changed on existing storage")]
+fn e2e_restart_rejects_store_addition() {
+    run_store_switch_case("e2e_sw_add", 29_200, false);
 }

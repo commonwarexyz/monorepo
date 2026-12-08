@@ -27,7 +27,26 @@ enum Form {
 
 impl Report {
     /// Maximum number of transactions in one block that a report can cover.
-    pub const MAX_ENTRIES: usize = 8192;
+    ///
+    /// Chosen so each consensus round amortizes fixed per-view latency at high throughput while
+    /// keeping single-block p2p messages, per-validator columns, shard rings, and retention
+    /// windows within bounded validator memory at `n = 50`.
+    ///
+    /// This single cap bounds report, block, column, and p2p message sizes (binary MiB = 2^20 B):
+    /// - Worst-case [`Report`]: `3 + 262_144 / 8 = 32,771` bytes (32.00 KiB).
+    /// - At `n = 50` and the cap: worst-case transaction payload is `24.75 MiB` (25,952,256 B),
+    ///   each notarization is `1.72 MiB` (1,804,150 B), the largest compact [`crate::types::Block`]
+    ///   is `26.47 MiB` (27,758,509 B), and the largest p2p message is a marshal backfill response
+    ///   carrying a block plus two notarizations at `28.19 MiB` (29,562,677 B).
+    /// - Typical compact block with 4,000 active senders: ~10 MiB (~40 B/tx).
+    /// - In-memory footprint per in-flight block: `22.00 MiB` (23,068,672 B) for the transaction
+    ///   vector. The coded path also retains 16 commitment records and 16 buffered shards per peer
+    ///   (`1.56 MiB` max shard data at `k = 17`, `24.92 MiB` per peer, `1.19 GiB` across 49 peers)
+    ///   in `shards::Engine`, 8 proposed blocks of pre-encoded columns in
+    ///   [`crate::application::BuiltColumns`] (`287.52 MiB` at 23-bit tags, `312.52 MiB` at 25-bit
+    ///   tags), and 16 blocks of transaction digests in [`crate::application::BlockDigests`]
+    ///   (`8.00 MiB` per block, `128.00 MiB` total).
+    pub const MAX_ENTRIES: usize = 262_144;
 
     /// Clamps a configured per-block transaction limit to [`Self::MAX_ENTRIES`].
     pub const fn clamp_entries(max_transactions: usize) -> usize {
@@ -147,10 +166,20 @@ impl EncodeSize for Report {
     }
 }
 
+const fn varint_u64_len(mut v: u64) -> usize {
+    let mut len = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
+}
+
 impl MaxEncodeSize for Report {
-    // Largest bitmap encoding: 3-byte varint header for (MAX_ENTRIES << 1) | 1 = 16385,
-    // plus MAX_ENTRIES / 8 = 1024 bitmap bytes.
-    const MAX_ENCODE_SIZE: usize = 3 + Self::MAX_ENTRIES.div_ceil(8);
+    // Largest bitmap encoding: varint header for (MAX_ENTRIES << 1) | 1 plus
+    // MAX_ENTRIES.div_ceil(8) bitmap bytes.
+    const MAX_ENCODE_SIZE: usize =
+        varint_u64_len(((Self::MAX_ENTRIES as u64) << 1) | 1) + Self::MAX_ENTRIES.div_ceil(8);
 }
 
 impl Read for Report {
@@ -206,6 +235,69 @@ impl Read for Report {
     }
 }
 
+enum StatusAccum {
+    AllYes,
+    Uniform(bool),
+    PerEntry {
+        base_yes: i128,
+        threshold: i128,
+        adjustments: Vec<i64>,
+    },
+}
+
+fn accumulate_status<'a>(
+    reports: impl IntoIterator<Item = &'a Report>,
+    n: u32,
+    entries: usize,
+) -> StatusAccum {
+    let threshold = 2 * u64::from(N5f1::max_faults(n)) + 1;
+    let mut base_yes = 0u64;
+    let mut empty_yes = 0u64;
+    let mut adjustments: Option<Vec<i64>> = None;
+
+    for report in reports {
+        match &report.0 {
+            Form::Rejected(rejected) if rejected.is_empty() => {
+                base_yes += 1;
+                empty_yes += 1;
+                if empty_yes >= threshold {
+                    return StatusAccum::AllYes;
+                }
+            }
+            Form::Rejected(rejected) => {
+                if rejected
+                    .last()
+                    .is_some_and(|last| *last as usize >= entries)
+                {
+                    continue;
+                }
+                base_yes += 1;
+                let adj = adjustments.get_or_insert_with(|| vec![0i64; entries]);
+                for &position in rejected {
+                    adj[position as usize] -= 1;
+                }
+            }
+            Form::Bitmap { len, bits } => {
+                if *len != entries {
+                    continue;
+                }
+                let adj = adjustments.get_or_insert_with(|| vec![0i64; entries]);
+                for (position, slot) in adj.iter_mut().enumerate() {
+                    *slot += i64::from(bits[position / 8] & (0x80 >> (position % 8)) != 0);
+                }
+            }
+        }
+    }
+
+    adjustments.map_or(StatusAccum::Uniform(base_yes >= threshold), |adjustments| {
+        StatusAccum::PerEntry {
+            base_yes: i128::from(base_yes),
+            threshold: i128::from(threshold),
+            adjustments,
+        }
+    })
+}
+
 /// Computes the settlement status of each entry from a block's notarization reports.
 ///
 /// Entry `j` is `true` iff at least `2f + 1` reports say yes, where `f = N5f1::max_faults(n)`.
@@ -219,20 +311,40 @@ pub fn status<'a>(
     n: u32,
     entries: usize,
 ) -> Vec<bool> {
-    let threshold = 2 * N5f1::max_faults(n) + 1;
-    let mut approvals = vec![0u32; entries];
-    for report in reports {
-        let Some(verdicts) = report.verdicts(entries) else {
-            continue;
-        };
-        for (count, approved) in approvals.iter_mut().zip(verdicts) {
-            *count += u32::from(approved);
-        }
+    match accumulate_status(reports, n, entries) {
+        StatusAccum::AllYes => vec![true; entries],
+        StatusAccum::Uniform(ok) => vec![ok; entries],
+        StatusAccum::PerEntry {
+            base_yes,
+            threshold,
+            adjustments,
+        } => adjustments
+            .into_iter()
+            .map(|delta| base_yes + i128::from(delta) >= threshold)
+            .collect(),
     }
-    approvals
-        .into_iter()
-        .map(|count| count >= threshold)
-        .collect()
+}
+
+/// Returns `true` iff every entry in `0..entries` reaches `2f + 1` yes under [`status`].
+pub(crate) fn all_yes<'a>(
+    reports: impl IntoIterator<Item = &'a Report>,
+    n: u32,
+    entries: usize,
+) -> bool {
+    if entries == 0 {
+        return true;
+    }
+    match accumulate_status(reports, n, entries) {
+        StatusAccum::AllYes => true,
+        StatusAccum::Uniform(ok) => ok,
+        StatusAccum::PerEntry {
+            base_yes,
+            threshold,
+            adjustments,
+        } => adjustments
+            .into_iter()
+            .all(|delta| base_yes + i128::from(delta) >= threshold),
+    }
 }
 
 /// Computes the fast-path decision from reports of distinct signers for a block.
@@ -353,26 +465,29 @@ mod tests {
         oversized.resize(oversized.len() + count, 0u8);
         assert!(Report::decode(Copying(&oversized)).is_err());
 
-        // Rejected-positions encoding whose count and final position are in range
-        // (last position 4327 < 8192), but multi-byte gaps push total size to 1028 > MAX_ENCODE_SIZE.
+        // Rejected-positions encoding whose count and final position are in range,
+        // but multi-byte gaps push total size to MAX_ENCODE_SIZE + 1.
+        let n_gaps = Report::MAX_ENCODE_SIZE - 200;
         let mut wide_over = Vec::new();
-        UInt(1000u64 << 1).write(&mut wide_over);
-        for _ in 0..974 {
+        UInt((n_gaps as u64) << 1).write(&mut wide_over);
+        let two_byte_over = Report::MAX_ENCODE_SIZE + 1 - wide_over.len() - n_gaps;
+        let one_byte_over = n_gaps - two_byte_over;
+        for _ in 0..one_byte_over {
             UInt(0u32).write(&mut wide_over);
         }
-        for _ in 0..26 {
+        for _ in 0..two_byte_over {
             UInt(128u32).write(&mut wide_over);
         }
         assert_eq!(wide_over.len(), Report::MAX_ENCODE_SIZE + 1);
         assert!(Report::decode(Copying(&wide_over)).is_err());
 
-        // One fewer 2-byte gap lands at exactly MAX_ENCODE_SIZE (1027 bytes) and round trips.
+        // One fewer 2-byte gap lands at exactly MAX_ENCODE_SIZE and round trips.
         let mut wide_exact = Vec::new();
-        UInt(1000u64 << 1).write(&mut wide_exact);
-        for _ in 0..975 {
+        UInt((n_gaps as u64) << 1).write(&mut wide_exact);
+        for _ in 0..(one_byte_over + 1) {
             UInt(0u32).write(&mut wide_exact);
         }
-        for _ in 0..25 {
+        for _ in 0..(two_byte_over - 1) {
             UInt(128u32).write(&mut wide_exact);
         }
         assert_eq!(wide_exact.len(), Report::MAX_ENCODE_SIZE);
@@ -586,5 +701,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn status_fast_path_matches_verdicts_expansion_on_random_inputs() {
+        fn reference_status<'a>(
+            reports: impl IntoIterator<Item = &'a Report>,
+            n: u32,
+            entries: usize,
+        ) -> Vec<bool> {
+            let threshold = 2 * N5f1::max_faults(n) + 1;
+            let mut approvals = vec![0u32; entries];
+            for report in reports {
+                let Some(verdicts) = report.verdicts(entries) else {
+                    continue;
+                };
+                for (count, approved) in approvals.iter_mut().zip(verdicts) {
+                    *count += u32::from(approved);
+                }
+            }
+            approvals
+                .into_iter()
+                .map(|count| count >= threshold)
+                .collect()
+        }
+
+        let mut rng = test_rng();
+        for n in [6u32, 11, 50] {
+            for entries in [0usize, 1, 7, 64, 257] {
+                for _ in 0..25 {
+                    let count = rng.random_range(0..=n as usize);
+                    let mut reps = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let kind = rng.random_range(0..5u8);
+                        let rep = match kind {
+                            0 | 1 => Report::empty(),
+                            2 => {
+                                let v: Vec<bool> = (0..entries)
+                                    .map(|_| rng.random_range(0..10u8) != 0)
+                                    .collect();
+                                Report::new(&v)
+                            }
+                            3 => {
+                                let v: Vec<bool> = (0..entries).map(|_| rng.random()).collect();
+                                Report::new(&v)
+                            }
+                            _ => {
+                                // Mismatched length / out-of-range report.
+                                let wrong_len = entries + rng.random_range(1..=4);
+                                let mut v = vec![true; wrong_len];
+                                v[wrong_len - 1] = false;
+                                Report::new(&v)
+                            }
+                        };
+                        reps.push(rep);
+                    }
+                    let expected = reference_status(reps.iter(), n, entries);
+                    assert_eq!(
+                        status(reps.iter(), n, entries),
+                        expected,
+                        "status mismatch for n={n}, entries={entries}"
+                    );
+                    assert_eq!(
+                        all_yes(reps.iter(), n, entries),
+                        expected.iter().all(|&ok| ok),
+                        "all_yes mismatch for n={n}, entries={entries}"
+                    );
+                }
+            }
+        }
+
+        // Large committee sizes near u32::MAX compute thresholds without u32 or i32 overflow.
+        let empty = Report::empty();
+        assert_eq!(status([&empty], u32::MAX, 4), vec![false; 4]);
+        assert!(!all_yes([&empty], u32::MAX, 4));
+        assert!(all_yes([&empty], u32::MAX, 0));
     }
 }

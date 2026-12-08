@@ -15,21 +15,22 @@ over a QMDB.
 
 ```text
  users --TCP, SAKE(ML-KEM-768, ML-DSA-65)+CUPS--> session server --> pool        checker
-   ^                                                   ^  epoch notices      (seeds, floor,
+   ^     (Submit / SubmitBatch up to 16)               ^  epoch notices      (seeds, floor,
    |  BlockStream (f + 1 signed records)               |                       rejections)
    |  Exoware Store <--- Publisher <---+               |                         ^   ^
  validators --p2p lookup, SAKE+CUPS----+---------------+-------------------------+   |
-        | votes, certs, resolver       | blocks        | columns                 |   |
+        | votes, certs, resolver       | RS shards     | columns                 |   |
  +------v------------------------------v---------------v-------+                 |   |
  | simplex engine (Scheme = reports + ML-DSA-65, N5f1)         |                 |   |
  +------+---------------------------------------------+--------+                 |   |
         | automaton, relay, reporter                  | activity                 |   |
- +------v---------+                                   |                          |   |
- | Gated          |<--- notarizations (R cache) ------+                          |   |
- +------+---------+     columns out on broadcast                                 |   |
- +------v--------------------------+                                             |   |
- | marshal standard Inline         |  propose (R + submissions from the pool)    |   |
- |   application.rs                |  verify (context, R, column, tags) ---------+   |
+ +------v--------------------+                        |                          |   |
+ | Gated + MacVoteGate       |<--- notarizations (R) -+                          |   |
+ |   shards + columns out    |  gate_verify: block + R + column + Checker -------+   |
+ +------+--------------------+                                                       |
+ +------v--------------------------+                                                 |
+ | marshal coding Marshaled        |  propose: R + pool + parallel tags/columns      |
+ |   shards::Engine (Reed-Solomon) |  verify (certify): public block + R only        |
  +------+--------------------------+                                                 |
         | finalized blocks, in order (the log)                                       |
  +------v--------------------------+                                                 |
@@ -39,6 +40,40 @@ over a QMDB.
  | stateful ordered mode           |  ledger.rs (glue::transfers against QMDB)       |
  |   finalized hook ---------------+--> pool prune, checker raise, epoch, wake ------+
  +---------------------------------+
+```
+
+### Erasure-coded dissemination and vote gating
+
+Blocks disseminate through `commonware-consensus`'s erasure-coded marshal (`Marshaled` and
+`shards::Engine`) using Reed-Solomon coding (`coding_config_for_participants`). Each block uses
+canonical compact encoding with a first-appearance unique-sender table and varint transaction
+fields. Consensus votes carry the coding `Commitment` (block digest, shard Merkle root, context
+digest, and coding config) plus the validator's MAC `Report`.
+
+```text
+Leader prepare (after own vote for parent, or on parent notarization):
+  pool.select_excluding_slices_snapshot -> Checker + body + column transpose -> PreparedPrefix
+  -> send EarlyColumn (low priority) -> Handoff::Wait (ready at max(certification, vote + build))
+
+Leader propose (once prepare answered Wait and parent is certified):
+  reuse PreparedPrefix (dropped if (round, parent) differs or a step-bounded walk saw a removal)
+  -> top up up to (cap - prefix.len) from post-prefix inserts and foreign-parent R rejections
+  -> Checker + incremental body append + ColumnFinal (or cold Full) -> Block digest
+  -> stage Report in LeaderReports -> Marshaled RS-encodes block -> Commitment
+  -> MacVoteGate promotes Report under (round, Commitment)
+  -> Gated::broadcast requests shard broadcast (high) -> Simplex syncs and publishes vote
+  -> Gated::report(own Activity::Notarize) sends ColumnFinal or Full (normally after vote)
+
+Follower verify (before signing Notarize):
+  shards arrive --> Marshaled::verify checks assigned shard Merkle proof
+                --> shards::Engine reconstructs full Block (k shards)
+  parent + block reconstructed --> verify_public_block (context, height, R)
+  leader column arrives        --> check_column_and_record_report (Checker -> Reports)
+  all pass                     --> MacVoteGate answers true -> Simplex signs Notarize
+
+Certify (after notarization):
+  Marshaled::certify runs Application::verify (public block + R only, no column wait)
+  so a withheld private column never blocks certification.
 ```
 
 A user opens one long-lived ML-KEM-768 / ML-DSA-65 session to each validator to obtain per-epoch
@@ -75,7 +110,15 @@ of one full window (65 pending submissions).
 
 The running example confirms transactions by the executed record produced in the next block (way 2
 in the paper). Way 1 (`report::fast_path`) is implemented and unit tested in the library but is
-not wired into the running node. After each block executes, every validator's `Publisher` signs a
+not wired into the running node. When a validator configures a store, each archived `Executed`
+block retains its `settled` and `pending` transfer lists (tagged `0x01`) for `Publisher`. When
+no store is configured, archived `Executed` blocks omit both transfer lists (tagged `0x00`) and
+the next height reads the parent's pending transfers from a 1-block memory cache or, after a
+restart, from marshal's finalized block archive. Whether a store is configured is fixed for a
+validator's data directory and is checked at startup against any non-genesis executed tip (if the
+store setting changes after a crash with executed blocks archived above a genesis cursor, the
+executor's `execution is not deterministic` panic can also fire on replay). After
+each block executes with a store configured, the validator's `Publisher` signs a
 `PublishedBlock` containing the settled transactions (applied or dropped, with rejected entries
 omitted) and writes it to an Exoware store. Clients and standalone readers run `BlockStream` to
 accept each height once `f + 1` distinct validators sign the identical record. Clients also confirm
@@ -134,8 +177,8 @@ All validators must pass the same chain parameters: `--validators`, `--p2p-base-
 `--genesis-balance`. The `validator`, `user`, and `stream` subcommands all accept `--exoware-url`
 and `--exoware-api-key`, and must agree on `--validators`. The `user` subcommand must also match
 `--session-base-port` and `--tag-binding`, and accepts `--index`, `--to`, `--amount`, `--count`,
-`--start-nonce`, `--fanout`, `--proposer`, `--resubmit-timeout-ms`, `--deadline-ms`, and
-`--interval-ms`. Running `user` a second time
+`--start-nonce`, `--fanout`, `--proposer`,
+`--resubmit-timeout-ms`, `--deadline-ms`, and `--interval-ms`. Running `user` a second time
 on the same network requires `--start-nonce` set to the next unused nonce (for example
 `--start-nonce 3` after a first run with `--count 3`). Validators and `user` also run if the
 simulator is offline, confirming transfers through `Request::Account` nonces and publishing the
@@ -154,7 +197,9 @@ process.
   derived tag length, and key epoch length, followed by `executed block` with the executed
   height, executed block digest, QMDB state target, settled count, and pending count as blocks
   finalize. A transfer appears as `pending=1` in the block that orders it and `settled=1` in
-  the next block once `R` arrives.
+  the next block once `R` arrives. The logged executed block digest differs between validators
+  with a store (full form) and without a store (compact form) at the same height, so compare
+  `state` (the QMDB state target) across mixed validators.
 - The user logs `user online` once it holds keys for an open epoch from at least `4f + 1`
   validators, logs `accepted block` for each block accepted by its live `BlockStream`,
   and logs `transfer applied` once an accepted block marks the transfer applied or `f + 1`
@@ -170,13 +215,40 @@ process.
 
 - Committee size is at least 6 validators (`N5f1`, `f = (n - 1) / 5`).
 - Block size is capped at 64 transactions per block in the demo binary, while the library ceiling
-  is `Report::MAX_ENTRIES` (8,192). Every remote decode (p2p, blocks, columns, reports, session
-  frames, and published records) is bounded by configuration. One Exoware stream frame is bounded
-  only by the Exoware SDK.
-- Validator memory and disk retention windows bound age rather than per-epoch count (4 column
-  rounds per sender, 256 report rounds, notarizations at or above the last finalized view, and
-  durable rejections for at most 3 key epochs `[T - 1, T + 1]`). Active traffic is bounded by
-  pool caps and session connection and rate limits. The in-memory QMDB account index uses seeded
+  is `Report::MAX_ENTRIES` (262,144). At `n = 50` and the cap, worst-case sizes are 32,771 B
+  (32.00 KiB) per `Report`, 24.75 MiB (25,952,256 B) of transfers, 1.72 MiB (1,804,150 B) per
+  notarization, 26.47 MiB (27,758,509 B) per compact `Block`, 28.19 MiB (29,562,677 B) per p2p
+  backfill message (block plus two notarizations), and 22.00 MiB (23,068,672 B) for the in-memory
+  transaction vector. Session batch frames carry 1..=16 submissions (`MAX_SUBMIT_BATCH`), with
+  the server charging the full batch quota before decoding any submission. Every remote decode
+  (p2p, blocks, shards, columns, reports, session frames, and published records) is bounded by
+  configuration. One Exoware stream frame is bounded only by the Exoware SDK.
+- Validator memory and disk retention windows at `n = 50` and the 262,144-transfer cap (binary
+  MiB = 2^20 B, default 25-bit unbound tags unless noted):
+  - `shards::Engine`: 16 buffered shards per peer (1.56 MiB max shard data at `k = 17`, 24.92 MiB
+    per peer, 1.19 GiB across 49 peers) and 16 commitment records (775.56 MiB for 16 cached full
+    blocks, plus 77.86 MiB per locally proposed block whose 50 shards remain cached).
+  - `BuiltColumns`: 8 proposed blocks of 50 pre-encoded columns (312.52 MiB at 25-bit tags,
+    287.52 MiB at 23-bit tags).
+  - `Columns`: per authenticated sender, 4 completed columns by arrival order (156.26 MiB at
+    25-bit tags, 143.76 MiB at 23-bit tags), 2 early prefixes keyed by 128-bit sender id
+    (78.13 MiB at 25-bit, 71.88 MiB at 23-bit), and 1 pending finalizer (39.06 MiB at 25-bit,
+    35.94 MiB at 23-bit), totaling 273.45 MiB at 25-bit tags across 50 senders.
+  - `BlockDigests`: 16 blocks of transaction digests (8.00 MiB per block, 128.00 MiB total).
+  - `Application` prepared prefix: 1 slot (102.81 MiB own data at 25-bit tags, 99.69 MiB at
+    23-bit tags, plus up to 88.00 MiB if all 11 ancestor digest slices miss `BlockDigests`).
+  - Compact ledger cache (when no store is configured): 1 parent input block (48.47 MiB) plus 8
+    in-flight execution summaries (16.00 MiB each, 128.00 MiB total).
+  - `Reports`: 256 report rounds (8.00 MiB for one local report per round).
+  - `NotarizationCache`: notarizations at or above the last finalized view (1.72 MiB each).
+  - `SharedPool`: defaults to 65 entries per account (one nonce window) and
+    `max(256, 4 * max_transactions)` total (1,048,576 entries at the cap, 285.00 MiB payload at
+    25-bit tags before map and slab overhead).
+- Together, these bounded windows sum to 2.93 GiB (2,997.67 MiB, or 3.21 GiB including the
+  default 4-block pool payload) at worst-case block density, before pool index overhead, active
+  notarizations, and cached shards on locally proposed blocks. Durable rejections are bounded in
+  age to 3 key epochs `[T - 1, T + 1]` rather than by per-epoch count. Session connection and
+  rate limits bound active traffic. The in-memory QMDB account index uses seeded
   `Hashed<EightCap>` (64-bit bucket keys, keeping lookups constant-time beyond hundreds of
   thousands of accounts). Executed blocks, marshal archives, and QMDB history are not pruned in
   this example.

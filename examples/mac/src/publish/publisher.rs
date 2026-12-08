@@ -333,7 +333,7 @@ mod tests {
     use super::*;
     use crate::{
         publish::memory::MemoryStore,
-        types::{Account, Outcome, StateTarget, Transaction},
+        types::{Account, ExecutedTransfers, Outcome, StateTarget, Transaction},
     };
     use commonware_consensus::types::Epoch;
     use commonware_cryptography::{Digest as _, Digestible as _, sha256::Digest as Sha256Digest};
@@ -388,7 +388,8 @@ mod tests {
             let parent = chain.last().unwrap();
             let settled = parent
                 .inner()
-                .pending
+                .pending()
+                .unwrap()
                 .iter()
                 .map(|tx| (tx.account, tx.digest(), Outcome::Applied))
                 .collect();
@@ -401,8 +402,10 @@ mod tests {
                     root: Sha256Digest::from([tag.wrapping_add(h as u8); 32]),
                     range: non_empty_range!(Location::new(0), Location::new(h + 1)),
                 },
-                settled,
-                pending: vec![make_tx(h, tag)],
+                transfers: Some(ExecutedTransfers {
+                    settled,
+                    pending: vec![make_tx(h, tag)],
+                }),
             };
             chain.push(block_on(Digested::compute(next, &Sequential)));
         }
@@ -705,8 +708,7 @@ mod tests {
                     input: None,
                     leader: None,
                     state: sample_state_target(1),
-                    settled: Vec::new(),
-                    pending: Vec::new(),
+                    transfers: Some(ExecutedTransfers::empty()),
                 },
                 &Sequential,
             ));
@@ -717,8 +719,7 @@ mod tests {
                     input: None,
                     leader: None,
                     state: sample_state_target(2),
-                    settled: Vec::new(),
-                    pending: Vec::new(),
+                    transfers: Some(ExecutedTransfers::empty()),
                 },
                 &Sequential,
             ));
@@ -1120,10 +1121,10 @@ mod tests {
             let store = MemoryStore::new();
             let source = TestSource::default();
 
-            // Each block holds Report::MAX_ENTRIES (8,192) settled txs (~732 KiB signed), so
+            // Each block holds 8,192 settled txs (~732 KiB signed), so
             // 6 heights (~4.4 MiB) must split at MAX_BATCH_BYTES (4 MiB) before MAX_BATCH_HEIGHTS.
             let tx_template = make_tx(0, 9);
-            let pending_full = vec![tx_template; Report::MAX_ENTRIES];
+            let pending_full = vec![tx_template; 8_192];
             let settled_full: Vec<_> = pending_full
                 .iter()
                 .map(|tx| (tx.account, tx.digest(), Outcome::Applied))
@@ -1136,8 +1137,10 @@ mod tests {
                 input: None,
                 leader: None,
                 state: sample_state_target(1),
-                settled: Vec::new(),
-                pending: pending_full.clone(),
+                transfers: Some(ExecutedTransfers {
+                    settled: Vec::new(),
+                    pending: pending_full.clone(),
+                }),
             };
             chain.push(block_on(Digested::compute(genesis, &Sequential)));
             for h in 1..=6u64 {
@@ -1148,8 +1151,10 @@ mod tests {
                     input: Some(Sha256Digest::from([h as u8; 32])),
                     leader: Some(Participant::new(0)),
                     state: sample_state_target(h + 1),
-                    settled: settled_full.clone(),
-                    pending: pending_full.clone(),
+                    transfers: Some(ExecutedTransfers {
+                        settled: settled_full.clone(),
+                        pending: pending_full.clone(),
+                    }),
                 };
                 chain.push(block_on(Digested::compute(next, &Sequential)));
             }

@@ -17,21 +17,22 @@
 //!
 //! ```text
 //!  users --TCP, SAKE(ML-KEM-768, ML-DSA-65)+CUPS--> session server --> pool        checker
-//!    ^                                                   ^  epoch notices      (seeds, floor,
+//!    ^     (Submit / SubmitBatch up to 16)               ^  epoch notices      (seeds, floor,
 //!    |  BlockStream (f + 1 signed records)               |                       rejections)
 //!    |  Exoware Store <--- Publisher <---+               |                         ^   ^
 //!  validators --p2p lookup, SAKE+CUPS----+---------------+-------------------------+   |
-//!         | votes, certs, resolver       | blocks        | columns                 |   |
+//!         | votes, certs, resolver       | RS shards     | columns                 |   |
 //!  +------v------------------------------v---------------v-------+                 |   |
 //!  | simplex engine (Scheme = reports + ML-DSA-65, N5f1)         |                 |   |
 //!  +------+---------------------------------------------+--------+                 |   |
 //!         | automaton, relay, reporter                  | activity                 |   |
-//!  +------v---------+                                   |                          |   |
-//!  | Gated          |<--- notarizations (R cache) ------+                          |   |
-//!  +------+---------+     columns out on broadcast                                 |   |
-//!  +------v--------------------------+                                             |   |
-//!  | marshal standard Inline         |  propose (R + submissions from the pool)    |   |
-//!  |   application.rs                |  verify (context, R, column, tags) ---------+   |
+//!  +------v--------------------+                        |                          |   |
+//!  | Gated + MacVoteGate       |<--- notarizations (R) -+                          |   |
+//!  |   shards + columns out    |  gate_verify: block + R + column + Checker -------+   |
+//!  +------+--------------------+                                                       |
+//!  +------v--------------------------+                                                 |
+//!  | marshal coding Marshaled        |  propose: R + pool + parallel tags/columns      |
+//!  |   shards::Engine (Reed-Solomon) |  verify (certify): public block + R only        |
 //!  +------+--------------------------+                                                 |
 //!         | finalized blocks, in order (the log)                                       |
 //!  +------v--------------------------+                                                 |
@@ -41,6 +42,39 @@
 //!  | stateful ordered mode           |  ledger.rs (glue::transfers against QMDB)       |
 //!  |   finalized hook ---------------+--> pool prune, checker raise, epoch, wake ------+
 //!  +---------------------------------+
+//! ```
+//!
+//! # Erasure-coded dissemination and vote gating
+//!
+//! Blocks disseminate via `commonware_consensus::marshal::coding` (`Marshaled` and
+//! `shards::Engine`) with Reed-Solomon shards (`coding_config_for_participants`). Consensus
+//! proposals carry a [`types::BlockCommitment`], and each `Notarize` vote attaches the
+//! validator's MAC [`report::Report`] keyed by `(round, commitment)`.
+//!
+//! ```text
+//! Leader prepare (after own vote for parent, or on parent notarization):
+//!   pool.select_excluding_slices_snapshot -> Checker + body + column transpose -> PreparedPrefix
+//!   -> send EarlyColumn (low prio) -> Handoff::Wait (ready at max(certification, vote + build))
+//!
+//! Leader propose (once prepare answered Wait and parent is certified):
+//!   reuse PreparedPrefix (dropped if (round, parent) differs or a step-bounded walk saw a removal)
+//!   -> top up up to (cap - prefix.len) from post-prefix inserts and foreign-parent R rejections
+//!   -> Checker + incremental body append + ColumnFinal (or cold Full) -> Block digest
+//!   -> stage Report in LeaderReports -> Marshaled RS-encodes block -> Commitment
+//!   -> MacVoteGate promotes Report under (round, Commitment)
+//!   -> Gated::broadcast requests shard broadcast (high) -> Simplex syncs and publishes vote
+//!   -> Gated::report(own Activity::Notarize) sends ColumnFinal or Full (normally after vote)
+//!
+//! Follower verify (before signing Notarize):
+//!   assigned shard passes Merkle check (Marshaled::verify)
+//!   + k shards reconstruct full Block (shards::Engine)
+//!   + parent + block pass verify_public_block (context, height, R)
+//!   + leader column passes Checker (durable rejections) -> Reports.insert
+//!   => MacVoteGate resolves true -> Simplex signs Notarize
+//!
+//! Certify (after notarization):
+//!   Marshaled::certify calls Application::verify (public block + R only, no column wait)
+//!   so a withheld private column never stalls certification.
 //! ```
 //!
 //! # Paper to code
@@ -64,25 +98,61 @@
 //!
 //! # Limits
 //!
-//! Every remote decode is bounded by configuration. P2p uses one shared limit equal to the
-//! maximum of Simplex payload, marshal payload with `BoundedBlock`, and column size
-//! ([`validator::max_p2p_message_size`]). Retention windows bound the age of per-validator
-//! ephemeral and rejection state (4 column rounds per sender, 256 report rounds, notarizations at
-//! or above the last finalized view, and durable rejections for at most 3 key epochs
-//! `[T - 1, T + 1]`), while pool caps and session connection/rate limits bound active traffic.
-//! Age bounds do not cap the number of rejections recorded within an active key epoch. Executed
-//! blocks, marshal archives, and QMDB history are not pruned in this example.
+//! Every remote decode is bounded by configuration. [`report::Report::MAX_ENTRIES`] (262,144) is
+//! the single per-block transaction ceiling. At `n = 50` and the cap, worst-case sizes are
+//! 32,771 B (32.00 KiB) per report, 1.72 MiB (1,804,150 B) per notarization, 24.75 MiB
+//! (25,952,256 B) of transfers, 26.47 MiB (27,758,509 B) per compact block, 28.19 MiB
+//! (29,562,677 B) per p2p backfill message ([`validator::max_p2p_message_size`]), and 22.00 MiB
+//! (23,068,672 B) for the in-memory transaction vector. Session batches carry 1..=16 submissions
+//! ([`session::wire::MAX_SUBMIT_BATCH`]) and charge the full batch quota before decoding any
+//! submission.
+//!
+//! Retention windows bound ephemeral and coded-path memory at `n = 50` and the cap (binary MiB =
+//! 2^20 B, 25-bit default unbound tags unless noted):
+//! - `shards::Engine`: 16 buffered shards per peer (`1.56 MiB` max shard data at `k = 17`,
+//!   `24.92 MiB` per peer, `1.19 GiB` across 49 peers) plus 16 commitment records (`775.56 MiB`
+//!   for 16 cached full blocks, plus `77.86 MiB` per locally proposed block whose 50 shards remain
+//!   cached).
+//! - [`application::BuiltColumns`]: 8 proposed blocks of 50 pre-encoded columns (`312.52 MiB` at
+//!   25-bit tags, `287.52 MiB` at 23-bit tags).
+//! - [`column::Columns`]: per authenticated sender, 4 completed columns by arrival order
+//!   (`156.26 MiB` at 25-bit tags, `143.76 MiB` at 23-bit tags), 2 early prefixes keyed by
+//!   128-bit sender id (`78.13 MiB` at 25-bit, `71.88 MiB` at 23-bit), and 1 pending finalizer
+//!   (`39.06 MiB` at 25-bit, `35.94 MiB` at 23-bit), totaling `273.45 MiB` at 25-bit tags
+//!   across 50 senders.
+//! - [`application::BlockDigests`]: 16 blocks of transaction digests (`8.00 MiB` per block,
+//!   `128.00 MiB` total).
+//! - [`application::Application`] prepared prefix: 1 slot (`102.81 MiB` own data at 25-bit tags,
+//!   `99.69 MiB` at 23-bit tags, plus up to `88.00 MiB` if all 11 ancestor digest slices miss
+//!   [`application::BlockDigests`]).
+//! - Compact ledger cache (when no store is configured): 1 parent input block (`48.47 MiB`) plus
+//!   8 in-flight execution summaries (`16.00 MiB` each, `128.00 MiB` total).
+//! - [`scheme::Reports`]: 256 report rounds (`8.00 MiB` for one local report per round).
+//! - [`application::NotarizationCache`]: notarizations at or above the last finalized view
+//!   (`1.72 MiB` each).
+//! - [`pool::SharedPool`]: defaults to 65 entries per account (one nonce window) and
+//!   `max(256, 4 * max_transactions)` total (`1,048,576` entries at the cap, `285.00 MiB` payload
+//!   at 25-bit tags before map and slab overhead).
+//!
+//! Together, these bounded windows sum to `2.93 GiB` (`2,997.67 MiB`, or `3.21 GiB` including
+//! the default 4-block pool payload) at worst-case block density, before pool index overhead,
+//! active notarizations, and cached shards on locally proposed blocks. Durable rejections are
+//! bounded in age to 3 key epochs `[T - 1, T + 1]` rather than by per-epoch count. Session
+//! connection and rate limits bound active traffic. Executed blocks, marshal archives, and QMDB
+//! history are not pruned in this example.
 //!
 //! # Differences from the paper
 //!
 //! 1. **Commonware Simplex** uses nullify votes, certification, on-demand certificate fetches,
 //!    leader timeouts, inactive-leader skipping (`SkipPolicy::Enabled`), and silent-voter
 //!    forwarding (`ForwardPolicy::SilentVoters`). It runs with round-robin leaders, one view per
-//!    term, `prepare` left at `Handoff::Wait`, and `Floor::Genesis`.
+//!    term, `Application::prepare` pre-building a local prefix while returning `Handoff::Wait`,
+//!    and `Floor::Genesis`.
 //! 2. **No column fetch** means a validator missing a column abstains and lets the view time out.
-//!    When advancing views, `Plan::Forward` forwards already-notarized proposals and, when it
-//!    proposed the block, their columns to peers whose votes were not observed locally so lagging
-//!    peers can catch up.
+//!    When advancing views, `Plan::Forward` resends this validator's columns for blocks it
+//!    proposed to peers whose votes were not observed locally. The coded marshal sends nothing on
+//!    a forward, and a validator that missed shards reconstructs from relayed shards or fetches
+//!    the block during certification.
 //! 3. **Rejections only** means `Checker` persists only rejections durably while valid tags are
 //!    recomputed.
 //! 4. **Derived keys over ML-KEM sessions** derive per-epoch keys from a per-epoch seed at each
@@ -104,8 +174,8 @@
 //!    `Dropped`. Each account tracks its lowest unconsumed nonce (`base`) plus a 64-bit run-ahead
 //!    bitmap covering `base + 1 ..= base + 64`: in-window unconsumed nonces apply in any order,
 //!    while replays, `u64::MAX`, and nonces beyond `base + 64` settle `Dropped` without changing
-//!    account state. Each validator publishes signed executed block records to an Exoware store
-//!    via [`publish::Publisher`], and clients read verified records through
+//!    account state. Validators configured with an Exoware store publish signed executed block
+//!    records via [`publish::Publisher`], and clients read verified records through
 //!    [`publish::BlockStream`]. `Applied` is the only outcome the client concludes. A transfer is
 //!    applied once an accepted block (`f + 1` matching validator signatures) marks it applied, or
 //!    `f + 1` distinct validators report an account state with `consumed(nonce)` (below `base` or
@@ -133,7 +203,12 @@
 //! The [`publish`] module writes each validator's execution records signed under
 //! [`PUBLISH_NAMESPACE`] to an Exoware store and reads them back through [`publish::BlockStream`].
 //! A reader accepts a height once `f + 1` distinct validators sign the identical record for that
-//! height.
+//! height. When a validator configures a store, each archived [`types::Executed`] block retains
+//! its `settled` and `pending` transfer lists for [`publish::Publisher`]. When no store is
+//! configured, archived [`types::Executed`] blocks omit both transfer lists, and execution reads
+//! the parent block's pending transfers from a 1-block memory cache of the parent input block or,
+//! after a restart, from marshal's finalized block archive. Whether a store is configured is fixed
+//! for a validator's data directory and checked at startup against any non-genesis executed tip.
 
 /// Namespace for validator-to-validator p2p handshakes.
 pub const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_MAC_P2P";

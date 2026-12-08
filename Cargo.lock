@@ -2609,12 +2609,15 @@ dependencies = [
 name = "commonware-mac"
 version = "2026.11.0"
 dependencies = [
+ "ahash",
  "blake3",
  "bytes",
  "clap",
  "commonware-actor",
- "commonware-broadcast",
+ "commonware-allocator",
+ "commonware-bench",
  "commonware-codec 2026.11.0",
+ "commonware-coding",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-glue",
@@ -2626,6 +2629,7 @@ dependencies = [
  "commonware-storage",
  "commonware-stream",
  "commonware-utils",
+ "criterion",
  "exoware-sdk",
  "exoware-simulator",
  "futures",
