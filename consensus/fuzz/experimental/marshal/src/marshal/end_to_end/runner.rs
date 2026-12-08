@@ -371,7 +371,7 @@ async fn run_liveness_phases<BL, KEY>(
 
         // GST heals the network topology and ends the slow links. The byzantine
         // `Disrupter` stays active (its process faults are not gated by GST).
-        slow::gst();
+        slow::gst().await;
         apply_partition(oracle, participants, None, &LINK).await;
         clog::release_all().await;
 
@@ -680,6 +680,11 @@ where
             && crash.is_none()
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
+        }
+        // Spells swap links that nothing else changes before GST: not in a
+        // continuation or a crash run, which cut the network later.
+        if runner.is_none() && crash.is_none() {
+            slow::spells(&context, &oracle, &participants);
         }
 
         // Consensus genesis commitment must equal the marshal genesis block's
@@ -3336,8 +3341,98 @@ mod tests {
         }
     }
 
-    /// A plan with class 0 on every pair attaches nothing: the run ends as soon
-    /// as every honest node reaches its target, as without the plan.
+    /// A spell on a slowed degraded edge, on either wrapper: the edge runs its
+    /// class link `C`, then `C` with the spell's extra latency, then `C` again,
+    /// and from GST its degraded link `U`, all at the degraded success rate.
+    #[test]
+    fn a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_u() {
+        let ms = Duration::from_millis;
+        let mut classes = [[0u8; slow::NODES]; slow::NODES];
+        classes[3][2] = 1;
+        let spell = slow::Spell {
+            sender: 3,
+            receiver: 2,
+            start: ms(2_000),
+            length: ms(50),
+            extra: ms(1_000),
+        };
+        let plan = slow::SlowPlan::new(classes).with_spells(vec![spell]);
+        let delta = slow::MARSHAL_CLASSES[1];
+        let (degraded, class) = (degraded_link(), delta.apply(&degraded_link()));
+        for inline in [false, true] {
+            let input = MarshalDisrupterInput {
+                degraded_network: true,
+                ..smoke_input(vec![0], 2)
+            };
+            let (end, log) = slow_run(inline, input, plan.clone());
+            assert!(end > FAULT_PHASE, "inline={inline} ends at {end:?}");
+            let edge: Vec<_> = log
+                .iter()
+                .filter(|call| (call.sender, call.receiver) == (3, 2))
+                .map(|call| {
+                    (
+                        call.latency,
+                        call.jitter,
+                        call.success_rate,
+                        call.spell.is_some(),
+                        call.after_gst,
+                    )
+                })
+                .collect();
+            let (first, rate) = (delta.apply(&LINK), degraded.success_rate);
+            assert_eq!(
+                edge,
+                [
+                    (
+                        first.latency,
+                        first.jitter,
+                        first.success_rate,
+                        false,
+                        false
+                    ),
+                    (class.latency, class.jitter, rate, false, false),
+                    (class.latency + spell.extra, class.jitter, rate, true, false),
+                    (class.latency, class.jitter, rate, true, false),
+                    (degraded.latency, degraded.jitter, rate, false, true),
+                ],
+                "inline={inline}"
+            );
+        }
+    }
+
+    /// Under a static cut a spell runs only on a pair the cut leaves linked: a
+    /// spell on a cut pair leaves the pair cut.
+    #[test]
+    fn a_spell_on_a_cut_pair_does_nothing() {
+        let ms = Duration::from_millis;
+        let spell = |receiver| slow::Spell {
+            sender: 0,
+            receiver,
+            start: ms(2_000),
+            length: ms(50),
+            extra: ms(500),
+        };
+        // {0,1} | {2,3}: 0->2 is cut, 0->1 is linked.
+        let plan = slow::SlowPlan::default().with_spells(vec![spell(1), spell(2)]);
+        let input = MarshalDisrupterInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..smoke_input(vec![0], 2)
+        };
+        let (end, log) = slow_run(false, input, plan);
+        assert!(end > FAULT_PHASE, "ends at {end:?}");
+        let spelled: Vec<_> = log
+            .iter()
+            .filter(|call| call.spell.is_some())
+            .map(|call| (call.sender, call.receiver, call.latency))
+            .collect();
+        assert_eq!(
+            spelled,
+            [(0, 1, LINK.latency + ms(500)), (0, 1, LINK.latency)]
+        );
+    }
+
+    /// A plan with class 0 on every pair and no spell attaches nothing: the run
+    /// ends as soon as every honest node reaches its target, as without the plan.
     #[test]
     fn slow_plan_of_class_zero_keeps_the_early_exit() {
         let plain = run_standard_disrupter::<SimplexCertificateMock>(

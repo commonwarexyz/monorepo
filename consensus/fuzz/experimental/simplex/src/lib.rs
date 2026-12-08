@@ -289,7 +289,7 @@ where
     if let Some(healed) = healed {
         healed.store(true, Ordering::Relaxed);
     }
-    slow::gst();
+    slow::gst().await;
     apply_partition(oracle, participants, None, &default_link()).await;
     clog::release_all().await;
     let target = views.iter().max().map_or(1, |baseline| baseline + 1);
@@ -786,6 +786,12 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 });
             }
         }
+        // Spells swap links that nothing else changes before GST: not under an
+        // adaptive cut, whose scheduler changes them by view, nor in a
+        // continuation, which cuts at its release.
+        if input.partition.schedule().is_none() && hook.is_none() {
+            slow::spells(&context, &oracle, &participants);
+        }
 
         let relay = Arc::new(block_relay::Relay::new());
         // A withheld block should hold certification pending only for the
@@ -998,7 +1004,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
 
         if let Some(at) = slow_gst {
             context.sleep_until(at).await;
-            slow::gst();
+            slow::gst().await;
             apply_partition(&oracle, &participants, None, &default_link()).await;
         }
 
@@ -4086,6 +4092,8 @@ mod tests {
         }
     }
 
+    mod slow_spells;
+
     /// A quiet input is not checked as quiet in a run with slow links.
     #[test]
     fn slow_links_turn_the_quiet_check_off() {
@@ -4102,8 +4110,8 @@ mod tests {
         assert!(checked_as_quiet(&quiet, false));
     }
 
-    /// An empty plan, and a plan with class 0 on every pair, run exactly as the
-    /// plain run does.
+    /// An empty plan, and a plan with class 0 on every pair and no spell, run
+    /// exactly as the plain run does.
     #[test]
     fn slow_plan_of_class_zero_reproduces_the_plain_run() {
         type P = simplex::SimplexCertificateMock;
