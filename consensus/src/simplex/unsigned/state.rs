@@ -110,7 +110,7 @@ pub enum Output<P: PublicKey, D: Digest, F: Finalizer = Unsigned> {
         /// Candidate payload digest.
         payload: D,
     },
-    /// Request application certification of a payload that reached `Q1` or `notarized`.
+    /// Request application certification of a payload that reached `Q1`, `fast`, or `notarized`.
     Certify {
         /// Round of the candidate.
         round: Round,
@@ -156,6 +156,7 @@ struct CandidateState<D: Digest, F: Finalizer> {
     echo: BTreeSet<Participant>,
     notarized_votes: BTreeSet<Participant>,
     finalize: BTreeMap<Participant, F::Signature>,
+    is_fast: bool,
     is_notarized: bool,
     notarized_signers: Option<Certificate<Never>>,
     certification_reported: bool,
@@ -180,6 +181,7 @@ impl<D: Digest, F: Finalizer> CandidateState<D, F> {
             echo: BTreeSet::new(),
             notarized_votes: BTreeSet::new(),
             finalize: BTreeMap::new(),
+            is_fast: false,
             is_notarized: false,
             notarized_signers: None,
             certification_reported: false,
@@ -251,15 +253,18 @@ impl<D: Digest, F: Finalizer> CandidateState<D, F> {
         set
     }
 
-    fn remove_sender(&mut self, sender: Participant) {
-        self.notarize.remove(&sender);
+    fn remove_sender_volatile(&mut self, sender: Participant, keep_notarize: bool) {
+        if !keep_notarize {
+            self.notarize.remove(&sender);
+        }
         self.echo.remove(&sender);
         self.notarized_votes.remove(&sender);
         self.finalize.remove(&sender);
     }
 
     fn is_empty_volatile(&self) -> bool {
-        !self.is_notarized
+        !self.is_fast
+            && !self.is_notarized
             && !self.is_finalized
             && self.notarize.is_empty()
             && self.echo.is_empty()
@@ -275,6 +280,9 @@ impl<D: Digest, F: Finalizer> CandidateState<D, F> {
 #[derive(Clone, Debug, Default)]
 struct SenderViewState {
     notarize: Option<Id>,
+    /// True when `notarize` was restored at replay from `Record::Echo` or `Record::Fast` and
+    /// must survive future-view slot eviction.
+    notarize_durable: bool,
     finalize: Option<Id>,
     nullify: bool,
     nullified: bool,
@@ -398,26 +406,84 @@ impl<D: Digest, F: Finalizer> ViewState<D, F> {
             .any(|status| matches!(status, CertifyStatus::Certified(false)))
     }
 
+    /// Returns whether this view holds a total-fact parent candidate: finalized, or notarized
+    /// and certified.
+    fn has_total_parent(&self) -> bool {
+        self.candidates
+            .values()
+            .any(|cs| cs.is_finalized || (cs.is_notarized && self.certified(&cs.candidate.payload)))
+    }
+
+    /// Returns whether this view holds a total exit (nullified, finalized, or notarized and
+    /// certified).
+    fn has_total_exit(&self) -> bool {
+        self.is_nullified || self.has_total_parent()
+    }
+
+    /// Returns whether this view satisfies `exit(v)`.
+    ///
+    /// `is_fast` is only ever set for the current view or restored from `Record::Fast`, so a
+    /// certified fast candidate is always a valid exit of its view.
     fn exit(&self) -> bool {
         self.is_nullified
             || self.candidates.values().any(|cs| {
-                cs.is_finalized || (cs.is_notarized && self.certified(&cs.candidate.payload))
+                cs.is_finalized
+                    || ((cs.is_notarized || cs.is_fast) && self.certified(&cs.candidate.payload))
             })
     }
 
-    /// Returns the first eligible parent candidate in this view, if any.
+    /// Returns the preferred R1 parent candidate in a view strictly above the floor: notarized
+    /// and certified, then fast-only while no total exit of this view excludes it.
     fn eligible_parent(&self) -> Option<&Candidate<D>> {
-        self.candidates.values().find_map(|cs| {
-            (cs.is_finalized || (cs.is_notarized && self.certified(&cs.candidate.payload)))
-                .then_some(&cs.candidate)
-        })
+        if let Some(cs) = self
+            .candidates
+            .values()
+            .find(|cs| cs.is_notarized && self.certified(&cs.candidate.payload))
+        {
+            return Some(&cs.candidate);
+        }
+        if self.is_nullified {
+            return None;
+        }
+        self.candidates
+            .values()
+            .find(|cs| cs.is_fast && self.certified(&cs.candidate.payload))
+            .map(|cs| &cs.candidate)
     }
 
-    /// Checks whether `id` names an eligible parent candidate in this view.
+    /// Returns whether this view strictly above the floor has an R1-eligible parent candidate.
+    fn has_r1_eligible_parent(&self) -> bool {
+        self.eligible_parent().is_some()
+    }
+
+    /// Checks whether `id` is still eligible as an R1 parent in a view strictly above the floor.
+    fn is_r1_parent_eligible(&self, id: &Id) -> bool {
+        let Some(cs) = self.candidates.get(id) else {
+            return false;
+        };
+        if cs.is_notarized && self.certified(&cs.candidate.payload) {
+            return true;
+        }
+        cs.is_fast && self.certified(&cs.candidate.payload) && !self.has_total_exit()
+    }
+
+    /// Checks whether `id` names an eligible R2 parent candidate in this view (finalized, or
+    /// strong and certified). R2 is unaffected by private-parent exclusion.
     fn parent_if_eligible(&self, id: &Id) -> Option<&Candidate<D>> {
         let cs = self.candidates.get(id)?;
-        (cs.is_finalized || (cs.is_notarized && self.certified(&cs.candidate.payload)))
+        let strong = cs.is_fast || cs.is_notarized;
+        (cs.is_finalized || (strong && self.certified(&cs.candidate.payload)))
             .then_some(&cs.candidate)
+    }
+
+    /// Returns whether this view is open on a fast exit (caller checks `view == cv - 1 > floor`):
+    /// some candidate is fast and certified while no total exit holds.
+    fn is_open_fast(&self) -> bool {
+        !self.has_total_exit()
+            && self
+                .candidates
+                .values()
+                .any(|cs| cs.is_fast && self.certified(&cs.candidate.payload))
     }
 
     fn has_durable_or_own(&self) -> bool {
@@ -427,7 +493,7 @@ impl<D: Digest, F: Finalizer> ViewState<D, F> {
             || self
                 .candidates
                 .values()
-                .any(|cs| cs.is_notarized || cs.is_finalized)
+                .any(|cs| cs.is_fast || cs.is_notarized || cs.is_finalized)
     }
 
     /// Compacts a view that is now below `cv`: drops `Notarize`, `Echo`, and `Nullify` sets,
@@ -437,6 +503,7 @@ impl<D: Digest, F: Finalizer> ViewState<D, F> {
         self.leader_proposal = None;
         for sv in self.senders.values_mut() {
             sv.notarize = None;
+            sv.notarize_durable = false;
             sv.echo.clear();
         }
         let mut removed = Vec::new();
@@ -569,8 +636,10 @@ where
     views: BTreeMap<View, ViewState<D, F>>,
     /// Disjoint maximal contiguous runs `start -> end` of nullified views above `highest_finalized`.
     nullified_runs: BTreeMap<View, View>,
-    /// Tracked views strictly above `highest_finalized` that hold at least one eligible parent.
-    eligible_parent_views: BTreeSet<View>,
+    /// Tracked views strictly above `highest_finalized` with a total parent (summary anchor `w*`).
+    total_parent_views: BTreeSet<View>,
+    /// Tracked views strictly above `highest_finalized` with an R1-eligible parent.
+    r1_eligible_parent_views: BTreeSet<View>,
     /// Each peer's up to `max(FUTURE_VIEW_BUDGET, n)` highest tracked views strictly above `cv`.
     future_views: BTreeMap<Participant, BTreeSet<View>>,
     /// Each peer's up to `FINALIZED_STATEMENTS_PER_SENDER` highest `Finalized` statements.
@@ -733,7 +802,8 @@ where
             highest_finalized: floor,
             views: BTreeMap::new(),
             nullified_runs: BTreeMap::new(),
-            eligible_parent_views: BTreeSet::new(),
+            total_parent_views: BTreeSet::new(),
+            r1_eligible_parent_views: BTreeSet::new(),
             future_views: BTreeMap::new(),
             sender_finalized: BTreeMap::new(),
             finalized_stmt_index: BTreeMap::new(),
@@ -827,6 +897,14 @@ where
             return Vec::new();
         };
         vs.own.all_votes(Round::new(self.epoch, view))
+    }
+
+    /// Returns whether `fast(c)` holds for `id` in `view`.
+    pub fn is_fast(&self, view: View, id: &Id) -> bool {
+        self.views
+            .get(&view)
+            .and_then(|vs| vs.candidates.get(id))
+            .is_some_and(|cs| cs.is_fast)
     }
 
     /// Returns whether `notarized(c)` holds for `id` in `view`.
@@ -949,6 +1027,9 @@ where
             _ => {}
         }
         if view.is_zero() || !self.tracks(view) {
+            return Ok(());
+        }
+        if matches!(record, Record::Fast { .. }) && view <= self.highest_finalized.view() {
             return Ok(());
         }
         self.replayed_any = true;
@@ -1074,7 +1155,8 @@ where
                     .or_insert_with(|| CandidateState::new(candidate.clone()))
                     .echo
                     .insert(me);
-                // Restore triggering Notarize senders so the 3-Echo per-view bound holds across restarts.
+                // Restore triggering Notarize senders so the 3-Echo per-view bound holds across
+                // restarts, even if an earlier record in this section already set sv.notarize.
                 for sender in triggers.signers().iter() {
                     if self.scheme.participants().key(sender).is_none() {
                         continue;
@@ -1082,6 +1164,9 @@ where
                     let sv = vs.senders.entry(sender).or_default();
                     if sv.notarize.is_none() {
                         sv.notarize = Some(id);
+                    }
+                    if sv.notarize == Some(id) {
+                        sv.notarize_durable = true;
                         vs.candidates
                             .entry(id)
                             .or_insert_with(|| CandidateState::new(candidate.clone()))
@@ -1098,7 +1183,6 @@ where
             }
             Record::Notarized { candidate, signers } => {
                 let id = candidate.id();
-                let payload = candidate.payload;
                 let vs = self.views.entry(view).or_default();
                 let new_tuple = !vs.candidates.contains_key(&id);
                 let cs = vs
@@ -1107,19 +1191,17 @@ where
                     .or_insert_with(|| CandidateState::new(candidate.clone()));
                 cs.is_notarized = true;
                 cs.notarized_signers = Some(signers);
-                let is_cert = vs.certified(&payload);
                 if new_tuple {
                     self.register_held_child(&candidate);
                 }
-                if is_cert {
-                    self.mark_eligible_parent(view);
-                }
+                self.refresh_parent_views(view);
             }
             Record::Nullified { signers, .. } => {
                 let vs = self.views.entry(view).or_default();
                 vs.is_nullified = true;
                 vs.nullified_signers = Some(signers);
                 self.mark_nullified_run(view);
+                self.refresh_parent_views(view);
             }
             Record::Finalized { candidate, signers } => {
                 let id = candidate.id();
@@ -1159,15 +1241,9 @@ where
                 let vs = self.views.entry(view).or_default();
                 vs.certify
                     .insert(payload, CertifyStatus::Certified(success));
-                let became_eligible = success
-                    && vs
-                        .candidates
-                        .values()
-                        .any(|cs| cs.is_notarized && cs.candidate.payload == payload);
-                if became_eligible {
-                    self.mark_eligible_parent(view);
-                }
-                if !success {
+                if success {
+                    self.refresh_parent_views(view);
+                } else {
                     self.refresh_own_value_view(view);
                 }
             }
@@ -1188,6 +1264,43 @@ where
                     self.floor_has_cert = false;
                     self.prune_below(view);
                 }
+            }
+            Record::Fast { candidate, signers } => {
+                let id = candidate.id();
+                let leader = self.leader(view);
+                let vs = self.views.entry(view).or_default();
+                let new_tuple = !vs.candidates.contains_key(&id);
+                let cs = vs
+                    .candidates
+                    .entry(id)
+                    .or_insert_with(|| CandidateState::new(candidate.clone()));
+                cs.is_fast = true;
+                // Restore Q1 Notarize senders for the one-vote-per-sender rule, even if an earlier
+                // record in this section already set sv.notarize.
+                for sender in signers.signers().iter() {
+                    if self.scheme.participants().key(sender).is_none() {
+                        continue;
+                    }
+                    let sv = vs.senders.entry(sender).or_default();
+                    if sv.notarize.is_none() {
+                        sv.notarize = Some(id);
+                    }
+                    if sv.notarize == Some(id) {
+                        sv.notarize_durable = true;
+                        vs.candidates
+                            .entry(id)
+                            .or_insert_with(|| CandidateState::new(candidate.clone()))
+                            .notarize
+                            .insert(sender);
+                        if sender == leader && vs.leader_proposal.is_none() {
+                            vs.leader_proposal = Some((id, candidate.clone()));
+                        }
+                    }
+                }
+                if new_tuple {
+                    self.register_held_child(&candidate);
+                }
+                self.refresh_parent_views(view);
             }
         }
 
@@ -1318,13 +1431,13 @@ where
             leader,
         });
 
-        // Re-request certify for restored notarized candidates lacking a Certified record.
+        // Re-request certify for restored fast or notarized candidates lacking a Certified record.
         let floor_view = self.highest_finalized.view();
         if let Some(after_floor) = floor_view.get().checked_add(1).map(View::new) {
             for (&view, vs) in self.views.range_mut(after_floor..) {
                 let mut to_certify = Vec::new();
                 for cs in vs.candidates.values() {
-                    if (cs.is_notarized || cs.q1(self.quorum))
+                    if (cs.is_notarized || cs.is_fast || cs.q1(self.quorum))
                         && !cs.is_finalized
                         && !vs.certify.contains_key(&cs.candidate.payload)
                     {
@@ -1428,11 +1541,12 @@ where
         self.statement(sender, Statement::from(vote))
     }
 
-    /// Returns `w*`: the highest view strictly below `cv` in which this node holds an
-    /// R1-eligible parent candidate (finalized, notarized and certified, or the floor).
+    /// Returns `w*`: the highest view strictly below `cv` in which this node holds a total
+    /// parent candidate (finalized, notarized and certified, or the floor). Fast-only views do not
+    /// move `w*`.
     fn summary_priority_view(&self) -> View {
         let floor_view = self.highest_finalized.view();
-        self.eligible_parent_views
+        self.total_parent_views
             .range(..self.cv)
             .next_back()
             .copied()
@@ -1617,12 +1731,13 @@ where
         let newest_bm = nullified_bms.pop();
         let older_bms = nullified_bms;
 
-        // Fixed priority prefix (always fits within one batch, at most 33 statements):
+        // Fixed priority prefix (always fits within one batch, at most 37 statements):
         // 1. Finalized(c*) for highest finalized candidate (when above genesis).
         // 2. Newest NullifiedBitmap chunk.
         // 3. Own Notarized and Finalize votes of w*.
         // 4. Own votes of cv if stuck (t_l or t_a passed, or restarted into cv).
-        // 5. Own Notarized and Finalize votes of cv - 1.
+        // 5. Own votes of cv - 1: Notarize, Echo, Notarized, and Finalize while open on a fast exit, otherwise
+        //    own Notarized and Finalize votes when cv - 1 != w*.
         let mut fixed_priority: Vec<Statement<D, F::Signature>> = Vec::new();
         if !floor_view.is_zero() {
             fixed_priority.push(Statement::Finalized(self.highest_finalized.clone()));
@@ -1659,10 +1774,35 @@ where
                 fixed_priority.push(Statement::Finalize(c.clone(), sig.clone()));
             }
         }
-        if let Some(prev) = prev_cv
-            && prev != w_star
-        {
-            self.view_value_stmts(prev, skip_recent, tick_seq, &mut fixed_priority);
+        if let Some(prev) = prev_cv {
+            let prev_open =
+                prev > floor_view && self.views.get(&prev).is_some_and(ViewState::is_open_fast);
+            if prev_open {
+                if let Some(vs) = self.views.get(&prev) {
+                    if let Some((_, c, t)) = &vs.own.notarize
+                        && include(*t)
+                    {
+                        fixed_priority.push(Statement::Notarize(c.clone()));
+                    }
+                    for (c, t) in vs.own.echo.values() {
+                        if include(*t) {
+                            fixed_priority.push(Statement::Echo(c.clone()));
+                        }
+                    }
+                    for (c, t) in vs.own.notarized.values() {
+                        if !vs.certify_failed(&c.payload) && include(*t) {
+                            fixed_priority.push(Statement::Notarized(c.clone()));
+                        }
+                    }
+                    if let Some((_, c, sig, t)) = &vs.own.finalize
+                        && include(*t)
+                    {
+                        fixed_priority.push(Statement::Finalize(c.clone(), sig.clone()));
+                    }
+                }
+            } else if prev != w_star {
+                self.view_value_stmts(prev, skip_recent, tick_seq, &mut fixed_priority);
+            }
         }
 
         // Pull rotating statements incrementally in O(what is sent) using self.summary_cursor:
@@ -2148,14 +2288,29 @@ where
         {
             return outputs;
         }
-
-        // If highest_finalized moved to or past parent while Propose was pending, discard and
-        // re-evaluate R1 against the updated floor.
-        let floor_view = self.highest_finalized.view();
-        if parent.view() < floor_view
-            || (parent.view() == floor_view && parent.id() != self.highest_finalized.id())
+        if self
+            .views
+            .get(&view)
+            .is_some_and(|vs| vs.own.finalize.is_some())
         {
-            self.evaluate_current_view(&mut outputs);
+            return outputs;
+        }
+
+        // If the captured parent is no longer eligible for R1 (the floor moved past it or to a
+        // different candidate in the same view, or the private-parent rule excluded it), spend
+        // this proposal opportunity as a failed build without calling propose a second time.
+        let floor_view = self.highest_finalized.view();
+        let parent_valid = if parent.view() < floor_view {
+            false
+        } else if parent.view() == floor_view {
+            parent.id() == self.highest_finalized.id()
+        } else {
+            self.views
+                .get(&parent.view())
+                .is_some_and(|vs| vs.is_r1_parent_eligible(&parent.id()))
+        };
+        if !parent_valid {
+            self.trigger_timeout_nullify(view, &mut outputs);
             return outputs;
         }
 
@@ -2279,24 +2434,20 @@ where
         }));
 
         if success {
-            let mut became_eligible = false;
             for cs in vs.candidates.values_mut() {
-                if cs.candidate.payload == payload && cs.is_notarized {
-                    became_eligible = true;
-                    if !cs.certification_reported
-                        && let Some(signers) = cs.notarized_signers.clone()
-                    {
-                        cs.certification_reported = true;
-                        outputs.push(Output::Report(Activity::Certification(Notarization {
-                            proposal: cs.candidate.proposal(),
-                            certificate: signers.into_certificate(),
-                        })));
-                    }
+                if cs.candidate.payload == payload
+                    && cs.is_notarized
+                    && !cs.certification_reported
+                    && let Some(signers) = cs.notarized_signers.clone()
+                {
+                    cs.certification_reported = true;
+                    outputs.push(Output::Report(Activity::Certification(Notarization {
+                        proposal: cs.candidate.proposal(),
+                        certificate: signers.into_certificate(),
+                    })));
                 }
             }
-            if became_eligible {
-                self.mark_eligible_parent(view);
-            }
+            self.refresh_parent_views(view);
             self.after_view_updated(view, &mut outputs);
         } else {
             self.refresh_own_value_view(view);
@@ -3106,20 +3257,43 @@ where
     }
 
     /// Removes all volatile votes cast by `sender` in an evicted future view `view > self.cv`.
+    ///
+    /// Journal-backed `Notarize` reservations restored from `Record::Echo` or `Record::Fast`
+    /// (along with their `cs.notarize` membership and derived `leader_proposal`) are preserved.
     fn evict_sender_from_future_view(&mut self, sender: Participant, view: View) {
         let leader = self.leader(view);
         let mut remove_view = false;
         let mut removed = Vec::new();
         if let Some(vs) = self.views.get_mut(&view) {
-            vs.senders.remove(&sender);
+            let durable_notarize = if let Some(sv) = vs.senders.get_mut(&sender) {
+                if sv.notarize_durable {
+                    sv.finalize = None;
+                    sv.nullify = false;
+                    sv.nullified = false;
+                    sv.echo.clear();
+                    sv.notarized.clear();
+                    sv.notarize
+                } else {
+                    vs.senders.remove(&sender);
+                    None
+                }
+            } else {
+                None
+            };
             vs.nullify.remove(&sender);
             vs.nullified_votes.remove(&sender);
-            if sender == leader {
+            if sender == leader
+                && durable_notarize.is_none_or(|did| {
+                    vs.leader_proposal
+                        .as_ref()
+                        .is_none_or(|(lid, _)| *lid != did)
+                })
+            {
                 vs.leader_proposal = None;
                 vs.leader_static_failed = false;
             }
             vs.candidates.retain(|&id, cs| {
-                cs.remove_sender(sender);
+                cs.remove_sender_volatile(sender, durable_notarize == Some(id));
                 if cs.is_empty_volatile() {
                     removed.push((
                         (view, id),
@@ -3526,8 +3700,48 @@ where
                 continue;
             }
 
+            // FAST [current view only]: latch fast(c) once Q1(c) holds, after R3/R4 fixpoint
+            // and before R7.
+            if is_cv {
+                let newly_fast: Vec<(Id, Candidate<D>, Certificate<Never>)> = {
+                    let vs = self.views.get(&view).expect("view exists");
+                    vs.candidates
+                        .iter()
+                        .filter_map(|(&id, cs)| {
+                            if !cs.is_fast && cs.q1(self.quorum) {
+                                let signers = self
+                                    .scheme
+                                    .receipt_never(cs.notarize.iter().copied())
+                                    .expect("quorum of distinct in-range senders");
+                                Some((id, cs.candidate.clone(), signers))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                if !newly_fast.is_empty() {
+                    let mut any_certified = false;
+                    {
+                        let vs = self.views.get_mut(&view).expect("view exists");
+                        for (id, candidate, signers) in newly_fast {
+                            let cs = vs.candidates.get_mut(&id).expect("candidate exists");
+                            cs.is_fast = true;
+                            if vs.certified(&candidate.payload) {
+                                any_certified = true;
+                            }
+                            outputs.push(Output::Record(Record::Fast { candidate, signers }));
+                        }
+                    }
+                    if any_certified {
+                        self.refresh_parent_views(view);
+                    }
+                    continue;
+                }
+            }
+
             // R7 FINALIZE [any tracked view at or below cv].
-            // Trigger: (Q1(c) OR notarized(c)) AND certified(c), with my_notarize in {none, c}.
+            // Trigger: strong(c) AND certified(c), with my_notarize in {none, c}.
             if self.me.is_some() && view <= self.cv {
                 let vs = self.views.get(&view).expect("view exists");
                 let finalize_candidate = if vs.own.finalize.is_none()
@@ -3535,8 +3749,8 @@ where
                     && vs.own.nullified.is_none()
                 {
                     vs.candidates.iter().find_map(|(id, cs)| {
-                        let triggered = (cs.q1(self.quorum) || cs.is_notarized)
-                            && vs.certified(&cs.candidate.payload);
+                        let triggered =
+                            (cs.is_fast || cs.is_notarized) && vs.certified(&cs.candidate.payload);
                         let notarize_allows =
                             vs.own.notarize.as_ref().is_none_or(|(nid, _, _)| nid == id);
                         let echo_clean = vs.own.echo.keys().all(|eid| eid == id);
@@ -3603,7 +3817,7 @@ where
                             certificate: report_cert,
                         })));
                     }
-                    self.mark_eligible_parent(view);
+                    self.refresh_parent_views(view);
                 }
                 progress = true;
             }
@@ -3626,6 +3840,7 @@ where
                 vs.is_nullified = true;
                 vs.nullified_signers = Some(signers.clone());
                 self.mark_nullified_run(view);
+                self.refresh_parent_views(view);
                 outputs.push(Output::Record(Record::Nullified {
                     round,
                     signers: signers.clone(),
@@ -3684,13 +3899,13 @@ where
                 break;
             }
 
-            // Step 3: CERTIFY once per (round, payload) when Q1 or notarized first holds.
+            // Step 3: CERTIFY once per (round, payload) when Q1, fast, or notarized first holds.
             let to_certify: Vec<D> = {
                 let vs = self.views.get(&view).expect("view exists");
                 vs.candidates
                     .values()
                     .filter_map(|cs| {
-                        if (cs.q1(self.quorum) || cs.is_notarized)
+                        if (cs.q1(self.quorum) || cs.is_fast || cs.is_notarized)
                             && !cs.is_finalized
                             && !vs.certify.contains_key(&cs.candidate.payload)
                         {
@@ -3808,6 +4023,13 @@ where
         {
             return;
         }
+        if self
+            .views
+            .get(&view)
+            .is_some_and(|vs| vs.own.finalize.is_some())
+        {
+            return;
+        }
 
         let Some(parent) = self.find_r1_parent(view) else {
             return;
@@ -3834,7 +4056,7 @@ where
             return None;
         }
         let target_w = self
-            .eligible_parent_views
+            .r1_eligible_parent_views
             .range(..view)
             .next_back()
             .copied()
@@ -3872,6 +4094,17 @@ where
             .get(&view)
             .and_then(|vs| vs.own.finalize.as_ref())
             .is_some_and(|(fid, _, _, _)| *fid != cand_id)
+        {
+            return;
+        }
+        // Once certification has been requested in this process or restored from a journaled
+        // Certified record for this view, do not request verify for the view (returning before
+        // static proposal checks, so an invalid proposal falls back to t_a). The node participates
+        // through Echo, Notarized, and Finalize instead.
+        if self
+            .views
+            .get(&view)
+            .is_some_and(|vs| !vs.certify.is_empty())
         {
             return;
         }
@@ -3941,10 +4174,25 @@ where
         });
     }
 
-    /// Marks `view` in `eligible_parent_views` when strictly above `highest_finalized`.
-    fn mark_eligible_parent(&mut self, view: View) {
-        if view > self.highest_finalized.view() {
-            self.eligible_parent_views.insert(view);
+    /// Recomputes `total_parent_views` (summary anchor) and `r1_eligible_parent_views` for `view`.
+    fn refresh_parent_views(&mut self, view: View) {
+        if view <= self.highest_finalized.view() {
+            self.total_parent_views.remove(&view);
+            self.r1_eligible_parent_views.remove(&view);
+            return;
+        }
+        let (has_total, has_r1) = self.views.get(&view).map_or((false, false), |vs| {
+            (vs.has_total_parent(), vs.has_r1_eligible_parent())
+        });
+        if has_total {
+            self.total_parent_views.insert(view);
+        } else {
+            self.total_parent_views.remove(&view);
+        }
+        if has_r1 {
+            self.r1_eligible_parent_views.insert(view);
+        } else {
+            self.r1_eligible_parent_views.remove(&view);
         }
     }
 
@@ -4007,7 +4255,8 @@ where
             .unwrap_or(0);
         self.own_value_views
             .retain(|v| *v >= floor_view && !v.is_zero());
-        self.eligible_parent_views.retain(|v| *v > floor_view);
+        self.total_parent_views.retain(|v| *v > floor_view);
+        self.r1_eligible_parent_views.retain(|v| *v > floor_view);
         while let Some((&start, &end)) = self.nullified_runs.first_key_value() {
             if start > floor_view {
                 break;
@@ -4277,9 +4526,19 @@ mod tests {
             }
         ));
         assert!(record_precedes_broadcast(&out, &finalize_vote));
+        let entered = out
+            .iter()
+            .position(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(2)))
+            .expect("fast exit enters view 2 upon certification");
+        let rec_cert = out
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Certified { .. })))
+            .unwrap();
+        assert!(rec_cert < entered);
+        assert_eq!(states[l_idx].current_view(), View::new(2));
 
         let _ = states[l_idx].vote(Participant::from_usize(f_idx), finalize_vote.clone());
-        let out = states[l_idx].vote(Participant::from_usize(f2_idx), finalize_vote);
+        let out = states[l_idx].vote(Participant::from_usize(f2_idx), finalize_vote.clone());
         let rec_fin = out
             .iter()
             .position(|o| matches!(o, Output::Record(Record::Finalized { .. })))
@@ -4292,13 +4551,33 @@ mod tests {
             .iter()
             .position(|o| matches!(o, Output::Pruned(v) if *v == View::new(1)))
             .unwrap();
-        let entered = out
+        assert!(rec_fin < rep_fin && rec_fin < pruned);
+        assert_eq!(states[l_idx].current_view(), View::new(2));
+        assert_eq!(states[l_idx].highest_finalized(), &cand);
+
+        // Finality-driven view entry at a lagging peer still records Finalized before Entered.
+        let f3_idx = (l_idx + 3) % 4;
+        assert_eq!(states[f3_idx].current_view(), View::new(1));
+        let _ = states[f3_idx].vote(leader1, finalize_vote.clone());
+        let _ = states[f3_idx].vote(Participant::from_usize(f_idx), finalize_vote.clone());
+        let fin_enter = states[f3_idx].vote(Participant::from_usize(f2_idx), finalize_vote);
+        let f_rec = fin_enter
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Finalized { .. })))
+            .unwrap();
+        let f_rep = fin_enter
+            .iter()
+            .position(|o| matches!(o, Output::Report(Activity::Finalization(_))))
+            .unwrap();
+        let f_pruned = fin_enter
+            .iter()
+            .position(|o| matches!(o, Output::Pruned(v) if *v == View::new(1)))
+            .unwrap();
+        let f_entered = fin_enter
             .iter()
             .position(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(2)))
             .unwrap();
-        assert!(rec_fin < rep_fin && rec_fin < pruned && rec_fin < entered);
-        assert_eq!(states[l_idx].current_view(), View::new(2));
-        assert_eq!(states[l_idx].highest_finalized(), &cand);
+        assert!(f_rec < f_rep && f_rec < f_pruned && f_rec < f_entered);
     }
 
     #[test]
@@ -5084,6 +5363,1588 @@ mod tests {
     }
 
     #[test]
+    fn test_fast_exit_floor_r7_notarized_order_and_no_duplicate() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let round3 = Round::new(epoch, View::new(3));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(91));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(92));
+        let c3 = Candidate::new(round3, View::new(2), c2.id(), digest(93));
+
+        // Case A: Node 0 latches fast(c1) in cv = 1 (casting own Notarized(c1) before Fast),
+        // then adopts statement floor c1 before certify(1) answers. When certify(1, c1, true)
+        // arrives at the floor, R7 casts only Finalize(c1) and does not duplicate Notarized(c1).
+        let mut journal_a = Vec::new();
+        for peer in [1u32, 2, 3] {
+            for o in states[0].vote(Participant::new(peer), Vote::Notarize(c1.clone())) {
+                if let Output::Record(r) = o {
+                    journal_a.push(r);
+                }
+            }
+        }
+        assert!(states[0].is_fast(View::new(1), &c1.id()));
+        assert!(
+            states[0]
+                .own_votes(View::new(1))
+                .contains(&Vote::Notarized(c1.clone()))
+        );
+        assert_eq!(states[0].current_view(), View::new(1));
+
+        for peer in [1u32, 2] {
+            for o in states[0].statement(Participant::new(peer), Statement::Finalized(c1.clone())) {
+                if let Output::Record(r) = o {
+                    journal_a.push(r);
+                }
+            }
+        }
+        assert_eq!(states[0].highest_finalized(), &c1);
+        assert_eq!(states[0].current_view(), View::new(2));
+
+        let late_cert = states[0].certified(round1, c1.payload, true);
+        assert!(
+            !has_broadcast(&late_cert, &Vote::Notarized(c1.clone())),
+            "floor R7 must not duplicate already-cast Notarized(c1): {late_cert:?}"
+        );
+        assert!(record_precedes_broadcast(
+            &late_cert,
+            &Vote::Finalize(c1.clone(), Signature)
+        ));
+        for o in late_cert {
+            if let Output::Record(r) = o {
+                journal_a.push(r);
+            }
+        }
+        let mut re_a = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis,
+        );
+        for rec in journal_a {
+            re_a.replay(rec).unwrap();
+        }
+        let end_a = re_a.end_replay();
+        assert!(!has_broadcast(&end_a, &Vote::Notarized(c1.clone())));
+        assert!(!has_broadcast(
+            &end_a,
+            &Vote::Finalize(c1.clone(), Signature)
+        ));
+
+        // Case B: Node 0 leaves view 1 via fast(c1) + certify(c1) into cv = 2 (with c1 not
+        // finalized), buffers future Q1(c3) in view 3, and adopts statement floor c3. Both
+        // certify-before-adoption and certify-after-adoption must journal and broadcast own
+        // Notarized(c3) strictly before Finalize(c3), and replay must send neither again.
+        let expected_not3 = Vote::Notarized(c3.clone());
+        let expected_fin3 = Vote::Finalize(c3.clone(), Signature);
+        for cert_before_adopt in [true, false] {
+            let (mut s, g) = make_started_cluster(4, epoch);
+            let mut j = Vec::new();
+            for peer in [1u32, 2, 3] {
+                for o in s[0].vote(Participant::new(peer), Vote::Notarize(c1.clone())) {
+                    if let Output::Record(r) = o {
+                        j.push(r);
+                    }
+                }
+            }
+            for o in s[0].certified(round1, c1.payload, true) {
+                if let Output::Record(r) = o {
+                    j.push(r);
+                }
+            }
+            assert_eq!(s[0].current_view(), View::new(2));
+            assert_eq!(s[0].highest_finalized(), &g);
+
+            for peer in [1u32, 2, 3] {
+                for o in s[0].vote(Participant::new(peer), Vote::Notarize(c3.clone())) {
+                    if let Output::Record(r) = o {
+                        j.push(r);
+                    }
+                }
+            }
+            assert_eq!(s[0].current_view(), View::new(2));
+            assert!(s[0].own_votes(View::new(3)).is_empty());
+
+            let out = if cert_before_adopt {
+                for o in s[0].certified(round3, c3.payload, true) {
+                    if let Output::Record(r) = o {
+                        j.push(r);
+                    }
+                }
+                for o in s[0].statement(Participant::new(1), Statement::Finalized(c3.clone())) {
+                    if let Output::Record(r) = o {
+                        j.push(r);
+                    }
+                }
+                s[0].statement(Participant::new(2), Statement::Finalized(c3.clone()))
+            } else {
+                for peer in [1u32, 2] {
+                    for o in
+                        s[0].statement(Participant::new(peer), Statement::Finalized(c3.clone()))
+                    {
+                        if let Output::Record(r) = o {
+                            j.push(r);
+                        }
+                    }
+                }
+                s[0].certified(round3, c3.payload, true)
+            };
+            assert_eq!(s[0].highest_finalized(), &c3);
+            let rec_not = out
+                .iter()
+                .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_not3))
+                .expect("fast-exit floor R7 must journal Notarized(c3) before Finalize(c3)");
+            let bcast_not = out
+                .iter()
+                .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_not3))
+                .expect("fast-exit floor R7 must broadcast Notarized(c3)");
+            let rec_fin = out
+                .iter()
+                .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_fin3))
+                .expect("fast-exit floor R7 must journal Finalize(c3)");
+            let bcast_fin = out
+                .iter()
+                .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_fin3))
+                .expect("fast-exit floor R7 must broadcast Finalize(c3)");
+            assert!(rec_not < bcast_not);
+            assert!(rec_fin < bcast_fin);
+            assert!(rec_not < rec_fin);
+            assert!(bcast_not < bcast_fin);
+            for o in out {
+                if let Output::Record(r) = o {
+                    j.push(r);
+                }
+            }
+            let mut re = State::new(epoch, s[0].scheme.clone(), s[0].elector.clone(), g);
+            for rec in j {
+                re.replay(rec).unwrap();
+            }
+            let re_out = re.end_replay();
+            assert!(!has_broadcast(&re_out, &expected_not3));
+            assert!(!has_broadcast(&re_out, &expected_fin3));
+        }
+    }
+
+    #[test]
+    fn test_fast_latch_order_and_future_view_entry() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(11));
+
+        // Case A: node 0 did not send Notarize(c1), pre-certified c1, then receives Q Notarize(c1)
+        // in cv = 1: Fast latches before Finalize and Entered, with no Activity::Notarization/Certification.
+        let _ = states[0].certified(round1, c1.payload, true);
+        let _ = states[0].vote(Participant::new(1), Vote::Notarize(c1.clone()));
+        let _ = states[0].vote(Participant::new(2), Vote::Notarize(c1.clone()));
+        assert!(!states[0].is_fast(View::new(1), &c1.id()));
+        assert_eq!(states[0].current_view(), View::new(1));
+        let out_q = states[0].vote(Participant::new(3), Vote::Notarize(c1.clone()));
+        let fast_pos = out_q
+            .iter()
+            .position(
+                |o| matches!(o, Output::Record(Record::Fast { candidate, .. }) if *candidate == c1),
+            )
+            .expect("Q Notarize(c1) in cv must emit Record::Fast");
+        let fin_rec = out_q
+            .iter()
+            .position(
+                |o| matches!(o, Output::Record(Record::Vote(Vote::Finalize(c, _))) if *c == c1),
+            )
+            .expect("R7 must cast Finalize(c1) after Fast");
+        let fin_bcast = out_q
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(Vote::Finalize(c, _)) if *c == c1))
+            .expect("R7 must broadcast Finalize(c1)");
+        let entered = out_q
+            .iter()
+            .position(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(2)))
+            .expect("fast exit must enter view 2");
+        assert!(fast_pos < fin_rec && fin_rec < fin_bcast && fin_bcast < entered);
+        assert!(!out_q.iter().any(|o| matches!(o, Output::Report(_))));
+
+        // Case B: node already voted Notarize(c1) (no Echo) and certified c1, then the Q-th
+        // Notarize(c1) triggers Notarized -> Fast -> Finalize -> Entered in order.
+        let (mut states_b, _) = make_started_cluster(4, epoch);
+        let l_idx = states_b[0].leader(View::new(1)).get() as usize;
+        let peers_b: Vec<Participant> = (0..4u32)
+            .map(Participant::new)
+            .filter(|p| p.get() as usize != l_idx)
+            .collect();
+        let _ = states_b[l_idx].proposed(View::new(1), Some(c1.payload));
+        let _ = states_b[l_idx].certified(round1, c1.payload, true);
+        let _ = states_b[l_idx].vote(peers_b[0], Vote::Notarize(c1.clone()));
+        let out_b = states_b[l_idx].vote(peers_b[1], Vote::Notarize(c1.clone()));
+        assert!(!has_broadcast(&out_b, &Vote::Echo(c1.clone())));
+        let not_rec = out_b
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Vote(Vote::Notarized(c))) if *c == c1))
+            .expect("R4 must record Notarized(c1)");
+        let not_bcast = out_b
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(Vote::Notarized(c)) if *c == c1))
+            .expect("R4 must broadcast Notarized(c1)");
+        let fast_rec = out_b
+            .iter()
+            .position(
+                |o| matches!(o, Output::Record(Record::Fast { candidate, .. }) if *candidate == c1),
+            )
+            .expect("fast latch must record Fast(c1)");
+        let fin_rec = out_b
+            .iter()
+            .position(
+                |o| matches!(o, Output::Record(Record::Vote(Vote::Finalize(c, _))) if *c == c1),
+            )
+            .expect("R7 must record Finalize(c1)");
+        let fin_bcast = out_b
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(Vote::Finalize(c, _)) if *c == c1))
+            .expect("R7 must broadcast Finalize(c1)");
+        let entered = out_b
+            .iter()
+            .position(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(2)))
+            .expect("fast exit must enter view 2");
+        assert!(
+            not_rec < not_bcast
+                && not_bcast < fast_rec
+                && fast_rec < fin_rec
+                && fin_rec < fin_bcast
+                && fin_bcast < entered,
+            "fast turn order violated: {out_b:?}"
+        );
+        assert!(!out_b.iter().any(|o| matches!(o, Output::Report(_))));
+
+        // Case C: Q Notarize for a FUTURE view latches nothing and does not exit. Entering that
+        // view later latches Fast in exact Echo -> Notarized -> Fast -> Finalize -> Entered order.
+        let (mut states_c, _) = make_started_cluster(4, epoch);
+        let round2 = Round::new(epoch, View::new(2));
+        let c2 = Candidate::new(round2, View::zero(), genesis.id(), digest(22));
+        for p in [1u32, 2, 3] {
+            let out = states_c[0].vote(Participant::new(p), Vote::Notarize(c2.clone()));
+            assert!(
+                !out.iter()
+                    .any(|o| matches!(o, Output::Record(Record::Fast { .. }))),
+                "Q Notarize for future view 2 must not latch Fast"
+            );
+        }
+        let cert_out = states_c[0].certified(round2, c2.payload, true);
+        assert!(!states_c[0].is_fast(View::new(2), &c2.id()));
+        assert_eq!(states_c[0].current_view(), View::new(1));
+        assert!(
+            !cert_out
+                .iter()
+                .any(|o| matches!(o, Output::Record(Record::Fast { .. })))
+        );
+        assert!(
+            !cert_out
+                .iter()
+                .any(|o| matches!(o, Output::Broadcast(Vote::Finalize(_, _))))
+        );
+
+        let _ = states_c[0].vote(Participant::new(1), Vote::Nullified(round1));
+        let enter_out = states_c[0].vote(Participant::new(2), Vote::Nullified(round1));
+        assert_eq!(states_c[0].current_view(), View::new(3));
+        assert!(states_c[0].is_fast(View::new(2), &c2.id()));
+        let echo_rec = enter_out
+            .iter()
+            .position(
+                |o| matches!(o, Output::Record(Record::Echo { candidate, .. }) if *candidate == c2),
+            )
+            .expect("R3 Echo must run on entry");
+        let echo_bcast = enter_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(Vote::Echo(c)) if *c == c2))
+            .unwrap();
+        let not_rec = enter_out
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Vote(Vote::Notarized(c))) if *c == c2))
+            .expect("R4 Notarized must run on entry");
+        let not_bcast = enter_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(Vote::Notarized(c)) if *c == c2))
+            .unwrap();
+        let fast_rec = enter_out
+            .iter()
+            .position(
+                |o| matches!(o, Output::Record(Record::Fast { candidate, .. }) if *candidate == c2),
+            )
+            .expect("fast latch must record Fast(c2) on entry");
+        let fin_rec = enter_out
+            .iter()
+            .position(
+                |o| matches!(o, Output::Record(Record::Vote(Vote::Finalize(c, _))) if *c == c2),
+            )
+            .expect("R7 Finalize must run after Fast");
+        let fin_bcast = enter_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(Vote::Finalize(c, _)) if *c == c2))
+            .unwrap();
+        let entered3 = enter_out
+            .iter()
+            .position(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(3)))
+            .expect("fast exit must advance to view 3");
+        assert!(
+            echo_rec < echo_bcast
+                && echo_bcast < not_rec
+                && not_rec < not_bcast
+                && not_bcast < fast_rec
+                && fast_rec < fin_rec
+                && fin_rec < fin_bcast
+                && fin_bcast < entered3,
+            "entry fast turn order violated: {enter_out:?}"
+        );
+    }
+
+    #[test]
+    fn test_fast_crash_cuts_section_cuts_and_stale_replay() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let l_idx = states[0].leader(View::new(1)).get() as usize;
+        let peers: Vec<Participant> = (0..4u32)
+            .map(Participant::new)
+            .filter(|p| p.get() as usize != l_idx)
+            .collect();
+        let payload = digest(21);
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), payload);
+
+        let mut records = Vec::new();
+        let collect_recs = |out: Vec<Output<PublicKey, Sha256Digest>>,
+                            recs: &mut Vec<Record<Sha256Digest>>| {
+            for o in out {
+                if let Output::Record(r) = o {
+                    recs.push(r);
+                }
+            }
+        };
+
+        collect_recs(
+            states[l_idx].proposed(View::new(1), Some(payload)),
+            &mut records,
+        );
+        collect_recs(states[l_idx].certified(round1, payload, true), &mut records);
+        collect_recs(
+            states[l_idx].vote(peers[0], Vote::Notarize(c1.clone())),
+            &mut records,
+        );
+        collect_recs(
+            states[l_idx].vote(peers[1], Vote::Notarize(c1.clone())),
+            &mut records,
+        );
+
+        let fast_idx = records
+            .iter()
+            .position(|r| matches!(r, Record::Fast { candidate, .. } if *candidate == c1))
+            .expect("Fast record present");
+        let fin_idx = records
+            .iter()
+            .position(|r| matches!(r, Record::Vote(Vote::Finalize(c, _)) if *c == c1))
+            .expect("Finalize record present");
+        assert!(fast_idx < fin_idx);
+
+        let replay_subset =
+            |subset: &[Record<Sha256Digest>]| -> (TestState, Vec<Output<PublicKey, Sha256Digest>>) {
+                let mut fresh = State::new(
+                    epoch,
+                    states[l_idx].scheme.clone(),
+                    states[l_idx].elector.clone(),
+                    genesis.clone(),
+                );
+                for r in subset {
+                    fresh.replay(r.clone()).unwrap();
+                }
+                let end_out = fresh.end_replay();
+                (fresh, end_out)
+            };
+
+        // (a) Prefix ending before Fast: restarts in v = 1, unlocked, can still Nullify.
+        let (mut s_a, _) = replay_subset(&records[..fast_idx]);
+        assert_eq!(s_a.current_view(), View::new(1));
+        assert!(!s_a.is_fast(View::new(1), &c1.id()));
+        assert!(
+            !s_a.own_votes(View::new(1))
+                .iter()
+                .any(|v| matches!(v, Vote::Finalize(_, _)))
+        );
+        let null_out = s_a.timeout(View::new(1), TimeoutReason::Advance);
+        assert!(has_broadcast(&null_out, &Vote::Nullify(round1)));
+
+        // (b) Prefix ending with Fast (Finalize lost, Certified durable): restarts in v + 1 = 2,
+        // retains own Notarized(c1), and R7 fires again for c1 below cv.
+        let (s_b, end_b) = replay_subset(&records[..=fast_idx]);
+        assert_eq!(s_b.current_view(), View::new(2));
+        assert!(
+            s_b.own_votes(View::new(1))
+                .contains(&Vote::Notarized(c1.clone()))
+        );
+        assert!(
+            has_broadcast(&end_b, &Vote::Finalize(c1.clone(), Signature)),
+            "end_replay must fire R7 for restored Fast + Certified below cv: {end_b:?}"
+        );
+
+        // (c) Certified not durable, Fast durable: restarts in v = 1, re-requests certify, leaves
+        // when certify answers true.
+        let without_cert: Vec<_> = records[..=fast_idx]
+            .iter()
+            .filter(|r| !matches!(r, Record::Certified { .. }))
+            .cloned()
+            .collect();
+        let (mut s_c, end_c) = replay_subset(&without_cert);
+        assert_eq!(s_c.current_view(), View::new(1));
+        assert!(s_c.is_fast(View::new(1), &c1.id()));
+        assert!(
+            end_c.iter().any(|o| matches!(o, Output::Certify { round, payload: p } if *round == round1 && *p == payload)),
+            "end_replay must re-request certify for restored Fast without Certified: {end_c:?}"
+        );
+        let cert_out = s_c.certified(round1, payload, true);
+        assert_eq!(s_c.current_view(), View::new(2));
+        assert!(has_broadcast(
+            &cert_out,
+            &Vote::Finalize(c1.clone(), Signature)
+        ));
+        assert!(
+            cert_out
+                .iter()
+                .any(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(2)))
+        );
+
+        // (d) Multi-section cut: section 1 keeps Vote(Notarize) + Vote(Notarized) + Fast(c1)
+        // without Certified, while section 2 keeps Vote(Notarize(c2)). Replay restores all Fast
+        // signers (including self even after Vote(Notarize)) and does not double-propose in v2.
+        let round2 = Round::new(epoch, View::new(2));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(22));
+        let mut multi_sec = without_cert;
+        multi_sec.push(Record::Vote(Vote::Notarize(c2.clone())));
+        let (mut s_d, _) = replay_subset(&multi_sec);
+        assert_eq!(s_d.current_view(), View::new(1));
+        assert!(
+            s_d.views[&View::new(1)].candidates[&c1.id()]
+                .notarize
+                .contains(&Participant::from_usize(l_idx)),
+            "Fast replay must restore own signer into cs.notarize even after Vote(Notarize)"
+        );
+        let c1_alt = Candidate::new(round1, View::zero(), genesis.id(), digest(99));
+        let conflict = s_d.vote(peers[0], Vote::Notarize(c1_alt));
+        assert!(conflict.iter().any(|o| matches!(
+            o,
+            Output::Block { sender, reason: BlockReason::ConflictingNotarize } if *sender == peers[0]
+        )));
+        let leave_out = s_d.certified(round1, payload, true);
+        assert_eq!(s_d.current_view(), View::new(2));
+        assert!(!leave_out.iter().any(|o| matches!(o, Output::Propose(_))));
+        assert!(
+            s_d.own_votes(View::new(2))
+                .contains(&Vote::Notarize(c2.clone()))
+        );
+
+        // (e) Multi-section cut keeping Fast(c2) in section 2 while section 1 lost Certified(1).
+        // When Certified(2, true) arrives while cv == 1, exit() sees restored Fast(c2) and
+        // advances cv past view 2 in the same turn without getting stuck.
+        let signers2 = states[l_idx]
+            .scheme
+            .receipt_never([
+                Participant::new(0),
+                Participant::new(1),
+                Participant::new(2),
+            ])
+            .unwrap();
+        let mut cut_e = records[..=fast_idx]
+            .iter()
+            .filter(|r| !matches!(r, Record::Certified { .. }))
+            .cloned()
+            .collect::<Vec<_>>();
+        cut_e.push(Record::Vote(Vote::Notarized(c2.clone())));
+        cut_e.push(Record::Fast {
+            candidate: c2.clone(),
+            signers: signers2.clone(),
+        });
+        let (mut s_e, end_e) = replay_subset(&cut_e);
+        assert_eq!(s_e.current_view(), View::new(1));
+        assert!(end_e.iter().any(|o| matches!(
+            o,
+            Output::Certify { round, payload: p } if *round == round1 && *p == payload
+        )));
+        assert!(end_e.iter().any(|o| matches!(
+            o,
+            Output::Certify { round, payload: p } if *round == round2 && *p == c2.payload
+        )));
+        let cert2_out = s_e.certified(round2, c2.payload, true);
+        assert_eq!(
+            s_e.current_view(),
+            View::new(3),
+            "restored Fast(c2) above cv must exit past view 2 once Certified(2, true) arrives"
+        );
+        assert!(has_broadcast(
+            &cert2_out,
+            &Vote::Finalize(c2.clone(), Signature)
+        ));
+        let cert1_out = s_e.certified(round1, payload, true);
+        assert!(has_broadcast(
+            &cert1_out,
+            &Vote::Finalize(c1.clone(), Signature)
+        ));
+
+        // Also check the case where Certified(2, true) was already durable in section 2 while
+        // section 1 lost Certified(1): end_replay advances past view 2 and re-requests Certify(1),
+        // and Certify(1, true) arriving later casts Finalize(c1) cleanly.
+        let mut cut_e2 = cut_e;
+        cut_e2.push(Record::Certified {
+            round: round2,
+            payload: c2.payload,
+            success: true,
+        });
+        let (mut s_e2, end_e2) = replay_subset(&cut_e2);
+        assert_eq!(s_e2.current_view(), View::new(3));
+        assert!(has_broadcast(
+            &end_e2,
+            &Vote::Finalize(c2.clone(), Signature)
+        ));
+        assert!(end_e2.iter().any(|o| matches!(
+            o,
+            Output::Certify { round, payload: p } if *round == round1 && *p == payload
+        )));
+        let cert1_late = s_e2.certified(round1, payload, true);
+        assert!(has_broadcast(
+            &cert1_late,
+            &Vote::Finalize(c1.clone(), Signature)
+        ));
+
+        // (f) Multi-section cut losing the left view's tail (Fast and Finalize in section 1 lost)
+        // while section 2 kept Vote(Notarized) + Fast(c2) + Certified(2, true). Restart lands at
+        // cv = 3, view 1 has no Fast fact, and raw Q1(c1) + certified(c1) waits for notarized(c1).
+        let mut cut_f = records[..fast_idx]
+            .iter()
+            .filter(|r| !matches!(r, Record::Certified { .. }))
+            .cloned()
+            .collect::<Vec<_>>();
+        cut_f.push(Record::Vote(Vote::Notarized(c2.clone())));
+        cut_f.push(Record::Fast {
+            candidate: c2.clone(),
+            signers: signers2.clone(),
+        });
+        cut_f.push(Record::Certified {
+            round: round2,
+            payload: c2.payload,
+            success: true,
+        });
+        let (mut s_f, end_f) = replay_subset(&cut_f);
+        assert_eq!(s_f.current_view(), View::new(3));
+        assert!(!s_f.is_fast(View::new(1), &c1.id()));
+        assert!(has_broadcast(&end_f, &Vote::Finalize(c2, Signature)));
+        let _ = s_f.vote(peers[0], Vote::Notarize(c1.clone()));
+        let _ = s_f.vote(peers[1], Vote::Notarize(c1.clone()));
+        let c1_cert = s_f.certified(round1, payload, true);
+        assert!(
+            !has_broadcast(&c1_cert, &Vote::Finalize(c1.clone(), Signature)),
+            "lost Fast(c1) below cv must not fire R7 until notarized(c1) holds"
+        );
+        let _ = s_f.vote(peers[0], Vote::Notarized(c1.clone()));
+        let c1_not = s_f.vote(peers[1], Vote::Notarized(c1.clone()));
+        assert!(has_broadcast(&c1_not, &Vote::Finalize(c1, Signature)));
+
+        // (g) Stale Record::Fast at or below the floor is ignored on replay with no side effects.
+        let round3 = Round::new(epoch, View::new(3));
+        let round5 = Round::new(epoch, View::new(5));
+        let c3 = Candidate::new(round3, View::zero(), genesis.id(), digest(23));
+        let c5 = Candidate::new(round5, View::zero(), genesis.id(), digest(25));
+        let stale_records = vec![
+            Record::Finalized {
+                candidate: c5.clone(),
+                signers: signers2.clone(),
+            },
+            Record::Fast {
+                candidate: c5.clone(),
+                signers: signers2.clone(),
+            },
+            Record::Fast {
+                candidate: c3.clone(),
+                signers: signers2,
+            },
+        ];
+        let (s_g, end_g) = replay_subset(&stale_records);
+        assert_eq!(s_g.current_view(), View::new(6));
+        assert!(!s_g.views.contains_key(&View::new(3)));
+        assert!(!s_g.is_fast(View::new(5), &c5.id()));
+        assert!(!s_g.is_fast(View::new(3), &c3.id()));
+        assert!(
+            !end_g.iter().any(|o| matches!(o, Output::Certify { .. })),
+            "stale Fast records at or below the floor must not request Certify: {end_g:?}"
+        );
+    }
+
+    #[test]
+    fn test_fast_parent_eligibility_and_finalization_soundness_n4() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let l2 = states[0].leader(View::new(2));
+        let l2_idx = l2.get() as usize;
+        let f2_idx = (l2_idx + 1) % 4;
+        let p = Candidate::new(round1, View::zero(), genesis.id(), digest(31));
+
+        // Give leader(2) and follower f2 fast(p) && certified(p) without notarized(p).
+        for idx in [l2_idx, f2_idx] {
+            let peers: Vec<Participant> = (0..4u32)
+                .map(Participant::new)
+                .filter(|q| q.get() as usize != idx)
+                .collect();
+            for q in peers {
+                let _ = states[idx].vote(q, Vote::Notarize(p.clone()));
+            }
+            assert!(states[idx].is_fast(View::new(1), &p.id()));
+            assert!(!states[idx].is_notarized(View::new(1), &p.id()));
+        }
+
+        // Leader(2) certifies p, exits view 1 fast, and R1 requests Propose with parent p.
+        let out_l2 = states[l2_idx].certified(round1, p.payload, true);
+        assert_eq!(states[l2_idx].current_view(), View::new(2));
+        assert!(
+            out_l2.iter().any(
+                |o| matches!(o, Output::Propose(ctx) if ctx.parent == (View::new(1), p.payload))
+            ),
+            "R1 must propose on fast && certified parent p: {out_l2:?}"
+        );
+        let d2_payload = digest(32);
+        let prop_out = states[l2_idx].proposed(View::new(2), Some(d2_payload));
+        let c2 = Candidate::new(round2, View::new(1), p.id(), d2_payload);
+        assert!(has_broadcast(&prop_out, &Vote::Notarize(c2.clone())));
+
+        // Follower f2 certifies p, enters view 2, and R2 verifies and votes c2 on fast(p).
+        let _ = states[f2_idx].certified(round1, p.payload, true);
+        assert_eq!(states[f2_idx].current_view(), View::new(2));
+        let r2_out = states[f2_idx].vote(l2, Vote::Notarize(c2.clone()));
+        assert!(
+            r2_out.iter().any(
+                |o| matches!(o, Output::Verify { candidate_id, .. } if *candidate_id == c2.id())
+            ),
+            "R2 must accept fast && certified parent p: {r2_out:?}"
+        );
+        let ver_out = states[f2_idx].verified(View::new(2), c2.id(), true);
+        assert!(has_broadcast(&ver_out, &Vote::Notarize(c2.clone())));
+
+        // Negative: fast(p) without certified(p) is NOT eligible for R1 or R2.
+        let (mut states_neg, _) = make_started_cluster(4, epoch);
+        for idx in [l2_idx, f2_idx] {
+            let peers: Vec<Participant> = (0..4u32)
+                .map(Participant::new)
+                .filter(|q| q.get() as usize != idx)
+                .collect();
+            for &q in &peers {
+                let _ = states_neg[idx].vote(q, Vote::Notarize(p.clone()));
+            }
+            assert!(states_neg[idx].is_fast(View::new(1), &p.id()));
+            let _ = states_neg[idx].vote(peers[0], Vote::Nullified(round1));
+            let _ = states_neg[idx].vote(peers[1], Vote::Nullified(round1));
+            assert_eq!(states_neg[idx].current_view(), View::new(2));
+        }
+        assert_eq!(
+            states_neg[l2_idx].find_r1_parent(View::new(2)),
+            Some(genesis.clone())
+        );
+        let neg_r2 = states_neg[f2_idx].vote(l2, Vote::Notarize(c2));
+        assert!(!neg_r2.iter().any(|o| matches!(o, Output::Verify { .. })));
+
+        // Soundness (n = 4, f = 1, Q = 3): Q Notarize(c_alt) cannot coexist with Q Finalize(c_fin)
+        // for c_alt != c_fin because R7 and R2 guards prevent any honest node from casting both
+        // while still in view 1.
+        let (mut states_r7, _) = make_started_cluster(4, epoch);
+        let l1 = states_r7[0].leader(View::new(1));
+        let l1_idx = l1.get() as usize;
+        let c_fin = Candidate::new(round1, View::zero(), genesis.id(), digest(33));
+        let c_alt = Candidate::new(round1, View::zero(), genesis.id(), digest(34));
+        // Direction 1 (R7 own-Notarize guard): two honest nodes cast Notarize(c_alt) in view 1.
+        // Even if notarized(c_fin) + certified(c_fin) arrives while they are in view 1, R7 blocks
+        // Finalize(c_fin) so at most 1 honest + 1 faulty = 2 < Q Finalize(c_fin) votes can exist.
+        let mut alt_voters = vec![l1_idx % 3];
+        alt_voters.push((l1_idx % 3 + 1) % 3);
+        for &idx in &alt_voters {
+            if idx == l1_idx {
+                let _ = states_r7[idx].proposed(View::new(1), Some(c_alt.payload));
+            } else {
+                let _ = states_r7[idx].vote(l1, Vote::Notarize(c_alt.clone()));
+                let _ = states_r7[idx].verified(View::new(1), c_alt.id(), true);
+            }
+            assert_eq!(states_r7[idx].current_view(), View::new(1));
+            assert!(
+                states_r7[idx]
+                    .own_votes(View::new(1))
+                    .contains(&Vote::Notarize(c_alt.clone()))
+            );
+        }
+        let mut honest_finalize_fin = 0usize;
+        for (idx, state) in states_r7.iter_mut().enumerate().take(3) {
+            assert_eq!(state.current_view(), View::new(1));
+            let others: Vec<Participant> = (0..4u32)
+                .map(Participant::new)
+                .filter(|q| q.get() as usize != idx)
+                .collect();
+            let _ = state.vote(others[0], Vote::Notarized(c_fin.clone()));
+            let _ = state.vote(others[1], Vote::Notarized(c_fin.clone()));
+            let _ = state.vote(others[2], Vote::Notarized(c_fin.clone()));
+            let _ = state.certified(round1, c_fin.payload, true);
+            if state
+                .own_votes(View::new(1))
+                .contains(&Vote::Finalize(c_fin.clone(), Signature))
+            {
+                honest_finalize_fin += 1;
+            }
+        }
+        assert_eq!(
+            honest_finalize_fin, 1,
+            "R7 guard must prevent honest Notarize(c_alt) voters from casting Finalize(c_fin)"
+        );
+
+        // Direction 2 (R2 lock guard while still in view 1): honest nodes holding own Finalize(c_fin)
+        // in view 1 must refuse Verify and Notarize(c_alt) for c_alt != c_fin.
+        let (base_cluster, _) = make_cluster(4, epoch);
+        let mut honest_notarize_alt = 0usize;
+        for (idx, base_state) in base_cluster.iter().enumerate().take(3) {
+            let mut locked = State::new(
+                epoch,
+                base_state.scheme.clone(),
+                base_state.elector.clone(),
+                genesis.clone(),
+            );
+            if idx == l1_idx {
+                locked
+                    .replay(Record::Vote(Vote::Notarize(c_fin.clone())))
+                    .unwrap();
+            }
+            locked
+                .replay(Record::Vote(Vote::Finalize(c_fin.clone(), Signature)))
+                .unwrap();
+            let _ = locked.end_replay();
+            assert_eq!(locked.current_view(), View::new(1));
+            if idx != l1_idx {
+                let out = locked.vote(l1, Vote::Notarize(c_alt.clone()));
+                if out.iter().any(|o| {
+                    matches!(
+                        o,
+                        Output::Verify { .. } | Output::Broadcast(Vote::Notarize(_))
+                    )
+                }) {
+                    honest_notarize_alt += 1;
+                }
+            }
+        }
+        assert_eq!(
+            honest_notarize_alt, 0,
+            "R2 lock guard must prevent locked nodes in view 1 from voting Notarize(c_alt)"
+        );
+    }
+
+    #[test]
+    fn test_open_fast_view_summary_recent_replay_and_close() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(41));
+
+        let collect_tick_stmts =
+            |outs: &[Output<PublicKey, Sha256Digest>]| -> Vec<Statement<Sha256Digest>> {
+                outs.iter()
+                    .filter_map(|o| match o {
+                        Output::BroadcastBatch(b) => Some(b.statements()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .cloned()
+                    .collect()
+            };
+
+        // Node A (leader of view 1): votes Notarize(c1), leaves fast to cv = 2.
+        let l_idx = states[0].leader(View::new(1)).get() as usize;
+        let l_peers: Vec<Participant> = (0..4u32)
+            .map(Participant::new)
+            .filter(|q| q.get() as usize != l_idx)
+            .collect();
+        let mut recs_l = Vec::new();
+        for o in states[l_idx].proposed(View::new(1), Some(c1.payload)) {
+            if let Output::Record(r) = o {
+                recs_l.push(r);
+            }
+        }
+        for &q in &l_peers[..2] {
+            for o in states[l_idx].vote(q, Vote::Notarize(c1.clone())) {
+                if let Output::Record(r) = o {
+                    recs_l.push(r);
+                }
+            }
+        }
+        for o in states[l_idx].certified(round1, c1.payload, true) {
+            if let Output::Record(r) = o {
+                recs_l.push(r);
+            }
+        }
+        assert_eq!(states[l_idx].current_view(), View::new(2));
+
+        // Node B (follower): casts Echo(c1), Notarized(c1), Finalize(c1), and leaves fast to cv = 2.
+        let b_idx = (l_idx + 1) % 4;
+        let b_peers: Vec<Participant> = (0..4u32)
+            .map(Participant::new)
+            .filter(|q| q.get() as usize != b_idx)
+            .collect();
+        let mut recs_b = Vec::new();
+        for &q in &b_peers {
+            for o in states[b_idx].vote(q, Vote::Notarize(c1.clone())) {
+                if let Output::Record(r) = o {
+                    recs_b.push(r);
+                }
+            }
+        }
+        for o in states[b_idx].certified(round1, c1.payload, true) {
+            if let Output::Record(r) = o {
+                recs_b.push(r);
+            }
+        }
+        assert_eq!(states[b_idx].current_view(), View::new(2));
+
+        // Recent-vote omission: the first tick after casting view 1's votes omits them.
+        let first_l = collect_tick_stmts(&states[l_idx].summary_tick());
+        assert!(
+            !first_l.contains(&Statement::Notarize(c1.clone()))
+                && !first_l.contains(&Statement::Notarized(c1.clone()))
+                && !first_l.contains(&Statement::Finalize(c1.clone(), Signature)),
+            "first summary tick must omit newly cast open-view votes: {first_l:?}"
+        );
+        let stmts_l = collect_tick_stmts(&states[l_idx].summary_tick());
+        assert!(
+            stmts_l.contains(&Statement::Notarize(c1.clone())),
+            "open-view summary must emit Notarize(c1): {stmts_l:?}"
+        );
+        assert!(stmts_l.contains(&Statement::Notarized(c1.clone())));
+        assert!(stmts_l.contains(&Statement::Finalize(c1.clone(), Signature)));
+        assert!(!stmts_l.iter().any(|s| matches!(s, Statement::Nullify(_))));
+
+        let first_b = collect_tick_stmts(&states[b_idx].summary_tick());
+        assert!(
+            !first_b.contains(&Statement::Echo(c1.clone()))
+                && !first_b.contains(&Statement::Notarized(c1.clone()))
+                && !first_b.contains(&Statement::Finalize(c1.clone(), Signature)),
+            "first summary tick must omit newly cast open-view Echo/Notarized/Finalize: {first_b:?}"
+        );
+        let stmts_b = collect_tick_stmts(&states[b_idx].summary_tick());
+        assert!(
+            stmts_b.contains(&Statement::Echo(c1.clone())),
+            "open-view summary must emit Echo(c1): {stmts_b:?}"
+        );
+        assert!(stmts_b.contains(&Statement::Notarized(c1.clone())));
+        assert!(stmts_b.contains(&Statement::Finalize(c1.clone(), Signature)));
+
+        // After replay, the open-view summary applies from the very first summary_tick.
+        for (idx, recs, expect_notarize) in [(l_idx, recs_l, true), (b_idx, recs_b, false)] {
+            let mut restarted = State::new(
+                epoch,
+                states[idx].scheme.clone(),
+                states[idx].elector.clone(),
+                genesis.clone(),
+            );
+            for r in recs {
+                restarted.replay(r).unwrap();
+            }
+            let _ = restarted.end_replay();
+            assert_eq!(restarted.current_view(), View::new(2));
+            let first_after_replay = collect_tick_stmts(&restarted.summary_tick());
+            if expect_notarize {
+                assert!(
+                    first_after_replay.contains(&Statement::Notarize(c1.clone())),
+                    "first summary after replay must emit open-view Notarize: {first_after_replay:?}"
+                );
+            } else {
+                assert!(
+                    first_after_replay.contains(&Statement::Echo(c1.clone())),
+                    "first summary after replay must emit open-view Echo: {first_after_replay:?}"
+                );
+            }
+            assert!(first_after_replay.contains(&Statement::Notarized(c1.clone())));
+            assert!(first_after_replay.contains(&Statement::Finalize(c1.clone(), Signature)));
+        }
+
+        // Certify-false omission in open cv - 1: own Notarized for a certify-false sibling is omitted.
+        let mut s_bad = states[l_idx].clone();
+        let c_bad = Candidate::new(round1, View::zero(), genesis.id(), digest(42));
+        let _ = s_bad.vote(l_peers[0], Vote::Notarized(c_bad.clone()));
+        let _ = s_bad.vote(l_peers[1], Vote::Notarized(c_bad.clone()));
+        assert!(
+            s_bad
+                .own_votes(View::new(1))
+                .contains(&Vote::Notarized(c_bad.clone()))
+        );
+        let _ = s_bad.certified(round1, c_bad.payload, false);
+        let _ = s_bad.summary_tick();
+        let bad_stmts = collect_tick_stmts(&s_bad.summary_tick());
+        assert!(bad_stmts.contains(&Statement::Notarize(c1.clone())));
+        assert!(
+            !bad_stmts.contains(&Statement::Notarized(c_bad)),
+            "open-view summary must omit own Notarized for a certify-false candidate"
+        );
+
+        let has_grade12_v1 = |s: &mut TestState| -> bool {
+            s.build_summary()
+                .iter()
+                .flat_map(|b| b.statements())
+                .any(|st| matches!(st, Statement::Notarize(c) | Statement::Echo(c) if c.view() == View::new(1)))
+        };
+
+        // Uncertified sibling notarized(c_sib) keeps view 1 open until certified(c_sib) = true.
+        let mut s_sib = states[l_idx].clone();
+        let c_sib = Candidate::new(round1, View::zero(), genesis.id(), digest(43));
+        let _ = s_sib.vote(l_peers[0], Vote::Notarized(c_sib.clone()));
+        let _ = s_sib.vote(l_peers[1], Vote::Notarized(c_sib.clone()));
+        assert!(s_sib.is_notarized(View::new(1), &c_sib.id()));
+        assert!(
+            has_grade12_v1(&mut s_sib),
+            "uncertified sibling notarized(c_sib) must not close open view 1"
+        );
+        let _ = s_sib.certified(round1, c_sib.payload, true);
+        assert!(
+            !has_grade12_v1(&mut s_sib),
+            "certified sibling notarized(c_sib) must close open view 1"
+        );
+
+        // Close condition 1: Q Notarized(c1) closes view 1.
+        let mut s1 = states[l_idx].clone();
+        let _ = s1.vote(l_peers[0], Vote::Notarized(c1.clone()));
+        let _ = s1.vote(l_peers[1], Vote::Notarized(c1.clone()));
+        assert!(s1.is_notarized(View::new(1), &c1.id()));
+        assert!(
+            !has_grade12_v1(&mut s1),
+            "notarized(cv - 1) must close open view"
+        );
+
+        // Close condition 2: nullified(cv - 1) closes view 1.
+        let mut s2 = states[l_idx].clone();
+        let _ = s2.vote(l_peers[0], Vote::Nullified(round1));
+        let _ = s2.vote(l_peers[1], Vote::Nullified(round1));
+        assert!(s2.is_nullified(View::new(1)));
+        assert!(
+            !has_grade12_v1(&mut s2),
+            "nullified(cv - 1) must close open view"
+        );
+
+        // Close condition 3: finality at or above view 1 closes view 1.
+        let mut s3 = states[l_idx].clone();
+        let _ = s3.vote(l_peers[0], Vote::Finalize(c1.clone(), Signature));
+        let _ = s3.vote(l_peers[1], Vote::Finalize(c1.clone(), Signature));
+        assert_eq!(s3.highest_finalized(), &c1);
+        assert!(
+            !has_grade12_v1(&mut s3),
+            "finalized(cv - 1) must close open view"
+        );
+
+        // Not for cv - 2: entering view 3 while view 1 stays fast-only stops open-view summary for view 1.
+        let mut s4 = states[l_idx].clone();
+        let round2 = Round::new(epoch, View::new(2));
+        let _ = s4.vote(l_peers[0], Vote::Nullified(round2));
+        let _ = s4.vote(l_peers[1], Vote::Nullified(round2));
+        assert_eq!(s4.current_view(), View::new(3));
+        assert!(
+            !has_grade12_v1(&mut s4),
+            "open-view summary must not apply to cv - 2"
+        );
+    }
+
+    #[test]
+    fn test_jumped_view_raw_q1_blocks_r7_and_restart_fast_fires_r7() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round2 = Round::new(epoch, View::new(2));
+        let round3 = Round::new(epoch, View::new(3));
+        let c2 = Candidate::new(round2, View::zero(), genesis.id(), digest(52));
+
+        // Node 0 at cv = 1 buffers Q = 3 Notarize(c2) for future view 2 and certifies c2 = true.
+        for p in [1u32, 2, 3] {
+            let _ = states[0].vote(Participant::new(p), Vote::Notarize(c2.clone()));
+        }
+        let cert_out = states[0].certified(round2, c2.payload, true);
+        assert!(!has_broadcast(
+            &cert_out,
+            &Vote::Finalize(c2.clone(), Signature)
+        ));
+        assert_eq!(states[0].current_view(), View::new(1));
+
+        // Jump over view 2 directly to cv = 4 via nullified(3).
+        let _ = states[0].vote(Participant::new(1), Vote::Nullified(round3));
+        let jump_out = states[0].vote(Participant::new(2), Vote::Nullified(round3));
+        assert_eq!(states[0].current_view(), View::new(4));
+        assert!(!states[0].is_fast(View::new(2), &c2.id()));
+        assert!(
+            !has_broadcast(&jump_out, &Vote::Finalize(c2.clone(), Signature)),
+            "raw Q1 in a jumped-over view must not trigger R7 Finalize"
+        );
+        assert!(states[0].own_votes(View::new(2)).is_empty());
+
+        // Once notarized(c2) holds for view 2, R7 fires after own Notarized(c2).
+        let _ = states[0].vote(Participant::new(1), Vote::Notarized(c2.clone()));
+        let not_out = states[0].vote(Participant::new(2), Vote::Notarized(c2.clone()));
+        let not_pos = not_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(Vote::Notarized(c)) if *c == c2))
+            .expect("R4 Notarized must broadcast");
+        let fin_pos = not_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(Vote::Finalize(c, _)) if *c == c2))
+            .expect("notarized(c2) && certified(c2) must fire R7");
+        assert!(not_pos < fin_pos);
+
+        // After a restart with Fast + Certified (without Finalize), R7 fires on end_replay.
+        let round1 = Round::new(epoch, View::new(1));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(51));
+        let signers = states[0]
+            .scheme
+            .receipt_never([
+                Participant::new(0),
+                Participant::new(1),
+                Participant::new(2),
+            ])
+            .unwrap();
+        let mut restarted = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis,
+        );
+        restarted
+            .replay(Record::Vote(Vote::Notarized(c1.clone())))
+            .unwrap();
+        restarted
+            .replay(Record::Fast {
+                candidate: c1.clone(),
+                signers,
+            })
+            .unwrap();
+        restarted
+            .replay(Record::Certified {
+                round: round1,
+                payload: c1.payload,
+                success: true,
+            })
+            .unwrap();
+        let end_out = restarted.end_replay();
+        assert_eq!(restarted.current_view(), View::new(2));
+        assert!(has_broadcast(&end_out, &Vote::Finalize(c1, Signature)));
+    }
+
+    #[test]
+    fn test_private_fast_parent_exclusion_tiebreak_reentry_and_spent_propose() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let round3 = Round::new(epoch, View::new(3));
+        let l3_idx = states[0].leader(View::new(3)).get() as usize;
+        let peers: Vec<Participant> = (0..4u32)
+            .map(Participant::new)
+            .filter(|q| q.get() as usize != l3_idx)
+            .collect();
+
+        // View 1: public total parent c1 (notarized && certified).
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(61));
+        let _ = states[l3_idx].vote(peers[0], Vote::Notarized(c1.clone()));
+        let _ = states[l3_idx].vote(peers[1], Vote::Notarized(c1.clone()));
+        let _ = states[l3_idx].certified(round1, c1.payload, true);
+        assert_eq!(states[l3_idx].current_view(), View::new(2));
+
+        let cand_a = Candidate::new(round2, View::new(1), c1.id(), digest(62));
+        let cand_b = Candidate::new(round2, View::new(1), c1.id(), digest(63));
+        let (cand_lo, cand_hi) = if cand_a.id() < cand_b.id() {
+            (cand_a, cand_b)
+        } else {
+            (cand_b, cand_a)
+        };
+        assert!(cand_lo.id() < cand_hi.id());
+
+        // Helper that enters view 3 on fast-only `fast_p` in view 2 from a fresh view-2 state.
+        let make_fast_v3 = |base: &TestState,
+                            fast_p: &Candidate<Sha256Digest>|
+         -> (TestState, Vec<Output<PublicKey, Sha256Digest>>) {
+            let mut s = base.clone();
+            for &q in &peers {
+                let _ = s.vote(q, Vote::Notarize(fast_p.clone()));
+            }
+            let out = s.certified(round2, fast_p.payload, true);
+            assert_eq!(s.current_view(), View::new(3));
+            (s, out)
+        };
+
+        // View 2: fast-only parent p (fast && certified, not notarized) enters view 3.
+        let (state_hi, enter3_out) = make_fast_v3(&states[l3_idx], &cand_hi);
+        assert!(
+            enter3_out
+                .iter()
+                .any(|o| matches!(o, Output::Propose(ctx) if ctx.parent == (View::new(2), cand_hi.payload))),
+            "R1 initially selects fast-only parent before view 2 closes another way"
+        );
+
+        // (a) Nullified(2) excludes fast-only parent so R1 falls back to lower public c1.
+        let mut s_null = state_hi.clone();
+        let _ = s_null.vote(peers[0], Vote::Nullified(round2));
+        s_null.pending_propose = None;
+        let out_n = s_null.vote(peers[1], Vote::Nullified(round2));
+        assert!(s_null.is_nullified(View::new(2)));
+        assert_eq!(s_null.find_r1_parent(View::new(3)), Some(c1.clone()));
+        assert!(
+            out_n.iter().any(
+                |o| matches!(o, Output::Propose(ctx) if ctx.parent == (View::new(1), c1.payload))
+            ),
+            "R1 must fall back to public parent c1 when nullified(2) excludes fast-only parent"
+        );
+
+        // (b) Re-entry: once notarized(cand_hi) later holds, cand_hi becomes eligible again over c1.
+        s_null.pending_propose = None;
+        let _ = s_null.vote(peers[0], Vote::Notarized(cand_hi.clone()));
+        let _ = s_null.vote(peers[1], Vote::Notarized(cand_hi.clone()));
+        assert!(s_null.is_notarized(View::new(2), &cand_hi.id()));
+        assert_eq!(s_null.find_r1_parent(View::new(3)), Some(cand_hi.clone()));
+
+        // (c) Tie-break independent of Candidate::id() order: a notarized && certified sibling
+        // beats a fast-only candidate whether its id sorts before or after the fast-only id.
+        for (fast_p, pub_sib) in [(&cand_hi, &cand_lo), (&cand_lo, &cand_hi)] {
+            let (mut s_other, _) = make_fast_v3(&states[l3_idx], fast_p);
+            s_other.pending_propose = None;
+            let _ = s_other.vote(peers[0], Vote::Notarized(pub_sib.clone()));
+            let _ = s_other.vote(peers[1], Vote::Notarized(pub_sib.clone()));
+            let _ = s_other.certified(round2, pub_sib.payload, true);
+            assert_eq!(
+                s_other.find_r1_parent(View::new(3)),
+                Some(pub_sib.clone()),
+                "notarized+certified sibling must beat fast-only parent regardless of id order"
+            );
+        }
+
+        let assert_spent_build = |res: &[Output<PublicKey, Sha256Digest>], label: &str| {
+            assert!(
+                !res.iter().any(|o| matches!(o, Output::Relay { .. })),
+                "{label}: no Relay"
+            );
+            assert!(
+                !res.iter()
+                    .any(|o| matches!(o, Output::Broadcast(Vote::Notarize(_)))),
+                "{label}: no Notarize"
+            );
+            assert!(
+                !res.iter().any(|o| matches!(o, Output::Propose(_))),
+                "{label}: propose must not be called a second time in the same view: {res:?}"
+            );
+            assert!(
+                has_broadcast(res, &Vote::Nullify(round3)),
+                "{label}: spent proposal must trigger failed-build Nullify: {res:?}"
+            );
+        };
+
+        // (d1) Nullified(2) excludes captured fast-only parent while Propose is pending.
+        let mut s_pend_null = state_hi.clone();
+        assert!(s_pend_null.pending_propose.is_some());
+        let _ = s_pend_null.vote(peers[0], Vote::Nullified(round2));
+        let _ = s_pend_null.vote(peers[1], Vote::Nullified(round2));
+        let res_null = s_pend_null.proposed(View::new(3), Some(digest(64)));
+        assert_spent_build(&res_null, "nullified view");
+
+        // (d2) Sibling notarized + certified excludes captured fast-only parent while Propose is pending.
+        let mut s_pend_sib = state_hi.clone();
+        assert!(s_pend_sib.pending_propose.is_some());
+        let _ = s_pend_sib.vote(peers[0], Vote::Notarized(cand_lo.clone()));
+        let _ = s_pend_sib.vote(peers[1], Vote::Notarized(cand_lo.clone()));
+        let _ = s_pend_sib.certified(round2, cand_lo.payload, true);
+        let res_sib = s_pend_sib.proposed(View::new(3), Some(digest(65)));
+        assert_spent_build(&res_sib, "sibling notarized+certified");
+
+        // (d3) Floor moves to a sibling at parent.view() while Propose is pending: spent build, no retry.
+        let mut s_pend_floor_eq = state_hi;
+        assert!(s_pend_floor_eq.pending_propose.is_some());
+        let _ = s_pend_floor_eq.statement(peers[0], Statement::Finalized(cand_lo.clone()));
+        let _ = s_pend_floor_eq.statement(peers[1], Statement::Finalized(cand_lo.clone()));
+        assert_eq!(s_pend_floor_eq.highest_finalized(), &cand_lo);
+        let res_floor_eq = s_pend_floor_eq.proposed(View::new(3), Some(digest(66)));
+        assert_spent_build(&res_floor_eq, "floor moved to sibling at parent.view()");
+
+        // (d4) Floor moves strictly past parent.view() while Propose is pending: spent build, no retry.
+        let mut s_pend_floor_past = states[l3_idx].clone();
+        let _ = s_pend_floor_past.vote(peers[0], Vote::Nullified(round2));
+        let enter_v3_on_c1 = s_pend_floor_past.vote(peers[1], Vote::Nullified(round2));
+        assert!(enter_v3_on_c1.iter().any(
+            |o| matches!(o, Output::Propose(ctx) if ctx.parent == (View::new(1), c1.payload))
+        ));
+        let _ = s_pend_floor_past.statement(peers[0], Statement::Finalized(cand_lo.clone()));
+        let _ = s_pend_floor_past.statement(peers[1], Statement::Finalized(cand_lo.clone()));
+        assert_eq!(s_pend_floor_past.highest_finalized(), &cand_lo);
+        assert_eq!(s_pend_floor_past.current_view(), View::new(3));
+        let res_floor_past = s_pend_floor_past.proposed(View::new(3), Some(digest(67)));
+        assert_spent_build(&res_floor_past, "floor moved strictly past parent.view()");
+    }
+
+    #[test]
+    fn test_summary_anchor_ignores_fast_only_and_keeps_public_parent() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+
+        // View 1: public total parent c1 (notarized && certified, own Notarized(c1)).
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(71));
+        let _ = states[0].vote(Participant::new(1), Vote::Notarized(c1.clone()));
+        let _ = states[0].vote(Participant::new(2), Vote::Notarized(c1.clone()));
+        let _ = states[0].certified(round1, c1.payload, true);
+        assert_eq!(states[0].current_view(), View::new(2));
+        assert_eq!(states[0].summary_priority_view(), View::new(1));
+
+        // View 2: fast-only c2 (fast && certified, not notarized) leaves to cv = 3.
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(72));
+        for p in [1u32, 2, 3] {
+            let _ = states[0].vote(Participant::new(p), Vote::Notarize(c2.clone()));
+        }
+        let _ = states[0].certified(round2, c2.payload, true);
+        assert_eq!(states[0].current_view(), View::new(3));
+        assert!(states[0].is_fast(View::new(2), &c2.id()));
+        assert!(!states[0].is_notarized(View::new(2), &c2.id()));
+
+        // Summary anchor w* stays at view 1 (ignores fast-only view 2).
+        assert_eq!(states[0].summary_priority_view(), View::new(1));
+        let summary = states[0].build_summary();
+        assert!(
+            summary[0].statements().contains(&Statement::Notarized(c1)),
+            "priority part must still carry grade-3 vote for public parent w* = 1"
+        );
+
+        // Once notarized(c2) holds, w* moves to view 2.
+        let _ = states[0].vote(Participant::new(1), Vote::Notarized(c2.clone()));
+        let _ = states[0].vote(Participant::new(2), Vote::Notarized(c2));
+        assert_eq!(states[0].summary_priority_view(), View::new(2));
+    }
+
+    #[test]
+    fn test_observer_compaction_keeps_fast_and_pruning_eviction() {
+        let mut rng = test_rng();
+        let fx = fixture(&mut rng, 4);
+        let epoch = Epoch::new(1);
+        let genesis = Candidate::genesis(epoch, digest(0));
+        let elector = RoundRobin::<commonware_cryptography::Sha256>::default()
+            .build(fx.verifier.participants());
+        let mut obs = State::new(epoch, fx.verifier, elector, genesis.clone());
+        let _ = obs.end_replay();
+        assert!(obs.me().is_none());
+
+        // Observer latches Fast(c1) in cv = 1 with zero own votes, then exits to cv = 2 (compacting v1).
+        let round1 = Round::new(epoch, View::new(1));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(81));
+        for p in [0u32, 1, 2] {
+            let _ = obs.vote(Participant::new(p), Vote::Notarize(c1.clone()));
+        }
+        assert!(obs.is_fast(View::new(1), &c1.id()));
+        assert!(obs.own_votes(View::new(1)).is_empty());
+        let _ = obs.certified(round1, c1.payload, true);
+        assert_eq!(obs.current_view(), View::new(2));
+        assert!(
+            obs.is_fast(View::new(1), &c1.id()),
+            "compaction below cv must retain fast candidate even at an observer with no own votes"
+        );
+
+        // Future-view eviction is unchanged: pushing K + 1 views evicts the oldest future slot.
+        let peer = Participant::new(1);
+        let first_future = View::new(10);
+        let budget = obs.future_view_budget() as u64;
+        let _ = obs.vote(peer, Vote::Nullified(Round::new(epoch, first_future)));
+        for offset in 1..=budget {
+            let v = View::new(first_future.get() + offset);
+            let _ = obs.vote(peer, Vote::Nullified(Round::new(epoch, v)));
+        }
+        assert!(!obs.views.contains_key(&first_future));
+
+        // Pruning is unchanged: finalizing view 2 prunes view 1 and emits Pruned(2).
+        let round2 = Round::new(epoch, View::new(2));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(82));
+        let _ = obs.vote(Participant::new(0), Vote::Finalize(c2.clone(), Signature));
+        let _ = obs.vote(Participant::new(1), Vote::Finalize(c2.clone(), Signature));
+        let fin_out = obs.vote(Participant::new(2), Vote::Finalize(c2, Signature));
+        assert!(
+            fin_out
+                .iter()
+                .any(|o| matches!(o, Output::Pruned(v) if *v == View::new(2)))
+        );
+        assert!(!obs.views.contains_key(&View::new(1)));
+    }
+
+    #[test]
+    fn test_journal_backed_notarize_reservations_survive_future_eviction() {
+        let epoch = Epoch::new(1);
+        let (states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(91));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(92));
+        let c2_alt = Candidate::new(round2, View::new(1), c1.id(), digest(93));
+        let c2_vol = Candidate::new(round2, View::new(1), c1.id(), digest(94));
+
+        // Pick a follower of view 2 as the restarting subject node.
+        let l2 = states[0].leader(View::new(2));
+        let subject_idx = ((l2.get() as usize) + 1) % 4;
+        let p_other1 = Participant::from_usize(((l2.get() as usize) + 2) % 4);
+        let p_vol = Participant::from_usize(((l2.get() as usize) + 3) % 4);
+
+        // Exercise both Record::Fast and Record::Echo journal-backed reservations across a crash
+        // cut that restarts the subject in cv = 1 (below view 2).
+        for use_fast in [true, false] {
+            let mut node = State::new(
+                epoch,
+                states[subject_idx].scheme.clone(),
+                states[subject_idx].elector.clone(),
+                genesis.clone(),
+            );
+            // View 1 has Fast(c1) without Certified(1), so end_replay stays in cv = 1.
+            let s1 = node.scheme.receipt_never([l2, p_other1, p_vol]).unwrap();
+            node.replay(Record::Fast {
+                candidate: c1.clone(),
+                signers: s1,
+            })
+            .unwrap();
+            if use_fast {
+                let s2 = node
+                    .scheme
+                    .receipt_never([l2, p_other1, Participant::from_usize(subject_idx)])
+                    .unwrap();
+                node.replay(Record::Fast {
+                    candidate: c2.clone(),
+                    signers: s2,
+                })
+                .unwrap();
+            } else {
+                let trig = Certificate::new(4, [l2, p_other1]).unwrap();
+                node.replay(Record::Echo {
+                    candidate: c2.clone(),
+                    triggers: trig,
+                })
+                .unwrap();
+            }
+            let _ = node.end_replay();
+            assert_eq!(node.current_view(), View::new(1));
+
+            // Add an ordinary volatile Notarize from p_vol in view 2 to confirm volatile slots
+            // still evict normally.
+            let _ = node.vote(p_vol, Vote::Notarize(c2_vol.clone()));
+
+            // Evict view 2 from future_views for l2, p_other1, and p_vol by sending one vote in
+            // view 2 (admitting view 2 into their empty future_views) plus K higher views
+            // 3..=(2 + K).
+            let budget = node.future_view_budget() as u64;
+            for peer in [l2, p_other1, p_vol] {
+                let dup_cand = if peer == p_vol {
+                    c2_vol.clone()
+                } else {
+                    c2.clone()
+                };
+                let _ = node.vote(peer, Vote::Notarize(dup_cand));
+                for v in 3..=(2 + budget) {
+                    let r = Round::new(epoch, View::new(v));
+                    let dummy =
+                        Candidate::new(r, View::zero(), genesis.id(), digest(100 + v as u8));
+                    let _ = node.vote(peer, Vote::Echo(dummy));
+                }
+            }
+
+            // Before re-entering view 2, confirm ordinary volatile p_vol was evicted while durable
+            // reservations (sv.notarize, cs.notarize, leader_proposal) survived eviction.
+            assert!(
+                !node.views[&View::new(2)].senders.contains_key(&p_vol),
+                "use_fast={use_fast}: ordinary volatile future slot for p_vol must evict"
+            );
+            assert_eq!(
+                node.views[&View::new(2)]
+                    .leader_proposal
+                    .as_ref()
+                    .map(|(id, _)| *id),
+                Some(c2.id()),
+                "use_fast={use_fast}: leader_proposal must remain c2 after eviction"
+            );
+            for peer in [l2, p_other1] {
+                assert!(
+                    node.views[&View::new(2)].candidates[&c2.id()]
+                        .notarize
+                        .contains(&peer),
+                    "use_fast={use_fast}: {peer} must remain in cs.notarize for c2 after eviction"
+                );
+            }
+
+            // Re-enter view 2 (certify(c1) = true) so view 2 is current and no longer filtered by
+            // the future-view budget.
+            let _ = node.certified(round1, c1.payload, true);
+            assert_eq!(node.current_view(), View::new(2));
+
+            // Ordinary volatile p_vol was evicted, so a different Notarize from p_vol is accepted
+            // without ConflictingNotarize.
+            let vol_out = node.vote(p_vol, Vote::Notarize(c2_alt.clone()));
+            assert!(
+                !vol_out.iter().any(|o| matches!(
+                    o,
+                    Output::Block {
+                        reason: BlockReason::ConflictingNotarize,
+                        ..
+                    }
+                )),
+                "use_fast={use_fast}: evicted volatile sender must not trigger ConflictingNotarize"
+            );
+
+            // Durable reservations for l2 and p_other1 survived eviction: a conflicting
+            // Notarize(c2_alt) must block with ConflictingNotarize, never replace leader_proposal,
+            // and never trigger Verify(c2_alt).
+            for peer in [l2, p_other1] {
+                let out = node.vote(peer, Vote::Notarize(c2_alt.clone()));
+                assert!(
+                    out.iter().any(|o| matches!(
+                        o,
+                        Output::Block {
+                            sender,
+                            reason: BlockReason::ConflictingNotarize
+                        } if *sender == peer
+                    )),
+                    "use_fast={use_fast}: durable Notarize reservation for {peer} must survive eviction: {out:?}"
+                );
+                assert!(
+                    !out.iter().any(|o| matches!(
+                        o,
+                        Output::Verify { candidate_id, .. } if *candidate_id == c2_alt.id()
+                    )),
+                    "use_fast={use_fast}: conflicting proposal must never trigger Verify"
+                );
+            }
+            assert_eq!(
+                node.views[&View::new(2)]
+                    .leader_proposal
+                    .as_ref()
+                    .map(|(id, _)| *id),
+                Some(c2.id()),
+                "use_fast={use_fast}: leader_proposal must remain c2 after conflicting vote"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r1_runtime_lock_guard_on_replayed_finalize_without_exit() {
+        let epoch = Epoch::new(1);
+        let (states, genesis) = make_started_cluster(4, epoch);
+        let round1 = Round::new(epoch, View::new(1));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(95));
+        let l1 = states[0].leader(View::new(1));
+        let l1_idx = l1.get() as usize;
+
+        // Replay only an own Finalize(c1) without any exit record into leader(1).
+        let mut locked = State::new(
+            epoch,
+            states[l1_idx].scheme.clone(),
+            states[l1_idx].elector.clone(),
+            genesis,
+        );
+        locked
+            .replay(Record::Vote(Vote::Finalize(c1, Signature)))
+            .unwrap();
+
+        // end_replay stays in cv = 1, must NOT panic, and must NOT request Propose.
+        let end_out = locked.end_replay();
+        assert_eq!(locked.current_view(), View::new(1));
+        assert!(
+            !end_out.iter().any(|o| matches!(o, Output::Propose(_))),
+            "locked leader must not emit Output::Propose in view 1: {end_out:?}"
+        );
+
+        // proposed() also returns early without panicking or emitting Notarize when locked.
+        locked.pending_propose = Some((View::new(1), locked.highest_finalized().clone()));
+        let prop_out = locked.proposed(View::new(1), Some(digest(96)));
+        assert!(
+            prop_out.is_empty(),
+            "locked leader proposed() must return early with no outputs: {prop_out:?}"
+        );
+        assert!(
+            !locked
+                .own_votes(View::new(1))
+                .iter()
+                .any(|v| matches!(v, Vote::Notarize(_)))
+        );
+    }
+
+    #[test]
+    fn test_r2_withholds_verify_after_certify_requested_in_view() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(97));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(98));
+
+        // Pick a follower of view 2.
+        let l2 = states[0].leader(View::new(2));
+        let f_idx = ((l2.get() as usize) + 1) % 4;
+        let peers_for_v2: Vec<Participant> = (0..4usize)
+            .filter(|&i| i != f_idx)
+            .map(Participant::from_usize)
+            .collect();
+
+        // 1. Follower f_idx reaches Q1(c1) in cv = 1 and latches fast(c1) with certify(1) pending.
+        let mut cert1_req = false;
+        for peer in &peers_for_v2 {
+            for o in states[f_idx].vote(*peer, Vote::Notarize(c1.clone())) {
+                if matches!(o, Output::Certify { round, payload } if round == round1 && payload == c1.payload)
+                {
+                    cert1_req = true;
+                }
+            }
+        }
+        assert!(cert1_req);
+        assert!(states[f_idx].is_fast(View::new(1), &c1.id()));
+        assert_eq!(states[f_idx].current_view(), View::new(1));
+
+        // 2. While still in cv = 1, Q = 3 peer Notarize(c2) votes arrive for view 2, requesting
+        // Output::Certify(2, c2.payload).
+        let mut cert2_req = false;
+        for peer in &peers_for_v2 {
+            for o in states[f_idx].vote(*peer, Vote::Notarize(c2.clone())) {
+                if matches!(o, Output::Certify { round, payload } if round == round2 && payload == c2.payload)
+                {
+                    cert2_req = true;
+                }
+            }
+        }
+        assert!(
+            cert2_req,
+            "Q1(c2) above cv must emit Output::Certify(2, c2)"
+        );
+        assert_eq!(states[f_idx].current_view(), View::new(1));
+
+        // 3. certify(1, c1) returns true -> enters cv = 2, casts Echo(c2) and Notarized(c2),
+        // latches fast(c2), and MUST NOT emit Output::Verify for view 2.
+        let enter2_out = states[f_idx].certified(round1, c1.payload, true);
+        assert_eq!(states[f_idx].current_view(), View::new(2));
+        assert!(
+            !enter2_out
+                .iter()
+                .any(|o| matches!(o, Output::Verify { context, .. } if context.round == round2)),
+            "evaluate_r2 must withhold Output::Verify once Certify was requested for view 2: {enter2_out:?}"
+        );
+        assert!(states[f_idx].is_fast(View::new(2), &c2.id()));
+        assert!(
+            states[f_idx]
+                .own_votes(View::new(2))
+                .contains(&Vote::Echo(c2.clone()))
+        );
+        assert!(
+            states[f_idx]
+                .own_votes(View::new(2))
+                .contains(&Vote::Notarized(c2.clone()))
+        );
+        assert!(
+            !states[f_idx]
+                .own_votes(View::new(2))
+                .iter()
+                .any(|v| matches!(v, Vote::Notarize(_)))
+        );
+
+        // 4. certify(2, c2) returns true -> casts Finalize(c2) and advances to cv = 3.
+        let fin2_out = states[f_idx].certified(round2, c2.payload, true);
+        assert_eq!(states[f_idx].current_view(), View::new(3));
+        assert!(has_broadcast(&fin2_out, &Vote::Finalize(c2, Signature)));
+    }
+
+    #[test]
     fn test_per_sender_bounds_and_wrong_epoch_drop_silently() {
         let epoch = Epoch::new(0);
         let (mut states, genesis) = make_started_cluster(7, epoch);
@@ -5377,25 +7238,44 @@ mod tests {
             let _ = states[0].vote(Participant::new(p), Vote::Notarize(c1.clone()));
         }
         let out = states[0].certified(round, digest(1), true);
-        assert!(has_broadcast(&out, &Vote::Finalize(c1, Signature)));
+        assert!(has_broadcast(&out, &Vote::Finalize(c1.clone(), Signature)));
+        // Fast exit leaves view 1 immediately upon fast(c1) && certified(c1).
+        assert_eq!(states[0].current_view(), View::new(2));
+
+        // Defensive replay of own Finalize(c1) without an exit record keeps the node in view 1
+        // with its lock set, exercising the in-view lock guards directly.
+        let mut locked = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis,
+        );
+        locked
+            .replay(Record::Vote(Vote::Notarize(c1.clone())))
+            .unwrap();
+        locked
+            .replay(Record::Vote(Vote::Finalize(c1, Signature)))
+            .unwrap();
+        let _ = locked.end_replay();
+        assert_eq!(locked.current_view(), View::new(1));
 
         // Timeout t_a while locked does NOT send Nullify, but DOES emit summary.
-        let out = states[0].timeout(View::new(1), TimeoutReason::Advance);
+        let out = locked.timeout(View::new(1), TimeoutReason::Advance);
         assert!(!has_broadcast(&out, &Vote::Nullify(round)));
         assert!(out.iter().any(|o| matches!(o, Output::BroadcastBatch(_))));
 
         // W Notarize(c2) while locked does NOT send Echo(c2).
-        let _ = states[0].vote(Participant::new(2), Vote::Notarize(c2.clone()));
-        let out = states[0].vote(Participant::new(3), Vote::Notarize(c2.clone()));
+        let _ = locked.vote(Participant::new(2), Vote::Notarize(c2.clone()));
+        let out = locked.vote(Participant::new(3), Vote::Notarize(c2.clone()));
         assert!(!has_broadcast(&out, &Vote::Echo(c2.clone())));
 
         // R4 and R6 have no lock check.
-        let _ = states[0].vote(Participant::new(2), Vote::Notarized(c2.clone()));
-        let out = states[0].vote(Participant::new(3), Vote::Notarized(c2.clone()));
+        let _ = locked.vote(Participant::new(2), Vote::Notarized(c2.clone()));
+        let out = locked.vote(Participant::new(3), Vote::Notarized(c2.clone()));
         assert!(has_broadcast(&out, &Vote::Notarized(c2)));
 
-        let _ = states[0].vote(Participant::new(2), Vote::Nullified(round));
-        let out = states[0].vote(Participant::new(3), Vote::Nullified(round));
+        let _ = locked.vote(Participant::new(2), Vote::Nullified(round));
+        let out = locked.vote(Participant::new(3), Vote::Nullified(round));
         assert!(has_broadcast(&out, &Vote::Nullified(round)));
     }
 
@@ -5610,7 +7490,21 @@ mod tests {
                 .contains(&Vote::Finalize(c1, Signature))
         );
 
-        // Restart node 0 from journal: peer Notarize votes are gone, lock is restored.
+        // Full journal replay restores Fast + Certified and advances cv to view 2.
+        let mut restarted_full = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis.clone(),
+        );
+        for rec in &journal {
+            restarted_full.replay(rec.clone()).unwrap();
+        }
+        let _ = restarted_full.end_replay();
+        assert_eq!(restarted_full.current_view(), View::new(2));
+
+        // Replaying own vote records without the Fast exit record keeps cv at view 1 with the
+        // lock restored, and the lock guard prevents Echo(c2) on W = 2 fresh peer Notarize(c2).
         let mut restarted = State::new(
             epoch,
             states[0].scheme.clone(),
@@ -5618,12 +7512,13 @@ mod tests {
             genesis,
         );
         for rec in journal {
-            restarted.replay(rec).unwrap();
+            if !matches!(rec, Record::Fast { .. }) {
+                restarted.replay(rec).unwrap();
+            }
         }
         let _ = restarted.end_replay();
         assert_eq!(restarted.current_view(), View::new(1));
 
-        // W = 2 fresh peer Notarize(c2) votes arrive, and the lock guard prevents Echo(c2).
         let _ = restarted.vote(Participant::new(1), Vote::Notarize(c2.clone()));
         let out = restarted.vote(Participant::new(2), Vote::Notarize(c2.clone()));
         assert!(!has_broadcast(&out, &Vote::Echo(c2)));
@@ -7987,61 +9882,60 @@ mod tests {
     }
 
     #[test]
-    fn test_statement_notarized_latch_in_cv_advances_view_without_adoption() {
+    fn test_statement_notarized_latch_advances_view_without_adoption() {
         let epoch = Epoch::new(0);
         let round1 = Round::new(epoch, View::new(1));
         let round2 = Round::new(epoch, View::new(2));
 
-        // Part A: n = 7 (Q = 5, W = 3). Node 0 holds Q1(c1), certified(c1), own Notarized(c1) and
-        // Finalize(c1), and Notarized(c1) from peers 1 and 2 (N = 3, FV = 1, still in cv = 1).
-        // Two Finalized(c2) statements from peers 3 and 4 keep F = 2 < W and FV = 3 < Q (no floor
-        // adoption) while completing N(c1) = 5 = Q. The second statement must latch
-        // Record::Notarized(c1) and advance cv to 2 in the same call.
+        // Part A: n = 7 (Q = 5, W = 3). While in cv = 1, node 0 buffers Q1(c2) in future view 2
+        // (which requests Certify without setting fast(c2)) and receives certified(c2, true), plus
+        // Notarized(c2) from peers 1 and 2 (N = 2 < W, still in cv = 1). Two Finalized(c3)
+        // statements (parent c2) from peers 3 and 4 keep F = 2 < W and FV = 2 < Q (no floor
+        // adoption) while lifting N(c2) to W (triggering own Notarized(c2)) and then Q = 5. The
+        // second statement must latch Record::Notarized(c2) and advance cv to 3 in the same call.
+        let round3 = Round::new(epoch, View::new(3));
         let (mut states, genesis) = make_started_cluster(7, epoch);
         let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(161));
         let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(162));
+        let c3 = Candidate::new(round3, View::new(2), c2.id(), digest(166));
 
         for p in [1u32, 2, 3, 4, 5] {
-            let _ = states[0].vote(Participant::new(p), Vote::Notarize(c1.clone()));
+            let _ = states[0].vote(Participant::new(p), Vote::Notarize(c2.clone()));
         }
-        let _ = states[0].certified(round1, c1.payload, true);
-        let _ = states[0].vote(Participant::new(1), Vote::Notarized(c1.clone()));
-        let _ = states[0].vote(Participant::new(2), Vote::Notarized(c1.clone()));
+        assert!(!states[0].is_fast(View::new(2), &c2.id()));
+        let _ = states[0].certified(round2, c2.payload, true);
+        let _ = states[0].vote(Participant::new(1), Vote::Notarized(c2.clone()));
+        let _ = states[0].vote(Participant::new(2), Vote::Notarized(c2.clone()));
         assert_eq!(states[0].current_view(), View::new(1));
         assert_eq!(states[0].highest_finalized(), &genesis);
-        assert!(!states[0].is_notarized(View::new(1), &c1.id()));
-        assert!(
-            states[0]
-                .own_votes(View::new(1))
-                .contains(&Vote::Finalize(c1.clone(), Signature))
-        );
+        assert!(!states[0].is_notarized(View::new(2), &c2.id()));
 
-        let out3 = states[0].statement(Participant::new(3), Statement::Finalized(c2.clone()));
+        let out3 = states[0].statement(Participant::new(3), Statement::Finalized(c3.clone()));
         assert_eq!(states[0].current_view(), View::new(1));
         assert!(!out3.iter().any(|o| matches!(o, Output::Entered { .. })));
 
-        let out4 = states[0].statement(Participant::new(4), Statement::Finalized(c2));
+        let out4 = states[0].statement(Participant::new(4), Statement::Finalized(c3));
         assert_eq!(
             states[0].highest_finalized(),
             &genesis,
-            "F = 2 < W and FV = 3 < Q must not adopt a new floor"
+            "F = 2 < W and FV = 2 < Q must not adopt a new floor"
         );
         assert!(
             out4.iter().any(|o| matches!(
                 o,
                 Output::Record(Record::Notarized { candidate, signers })
-                    if *candidate == c1
+                    if *candidate == c2
                         && signers.signers().iter().map(|p| p.get()).collect::<Vec<_>>()
                             == vec![0, 1, 2, 3, 4]
             )),
-            "second statement must latch Record::Notarized(c1) with staters 3 and 4: {out4:?}"
+            "second statement must latch Record::Notarized(c2) with staters 3 and 4: {out4:?}"
         );
         assert!(
             out4.iter()
-                .any(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(2))),
-            "completing N(c1) = Q for an already certified candidate in cv must emit Entered(2) in the same call: {out4:?}"
+                .any(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(3))),
+            "completing N(c2) = Q for an already certified candidate must emit Entered(3) in the same call: {out4:?}"
         );
-        assert_eq!(states[0].current_view(), View::new(2));
+        assert_eq!(states[0].current_view(), View::new(3));
         states[0].assert_statement_finality_bounds();
 
         // Part B: statement latches notarized(c1) for an already certified parent strictly below
@@ -8100,6 +9994,86 @@ mod tests {
             "statement latching an already certified parent must re-run R2 and emit Verify(p2): {out_stmt:?}"
         );
         s2[follower].assert_statement_finality_bounds();
+    }
+
+    #[test]
+    fn test_statement_does_not_set_fast_latch_while_latching_notarized() {
+        let epoch = Epoch::new(0);
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let (mut states, genesis) = make_started_cluster(7, epoch); // Q = 5, W = 3
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(171));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(172));
+
+        // Deliver 4 < Q first-hand Notarize(c1) votes in cv = 1: R3 casts own Echo(c1), Q2(c1)
+        // triggers own Notarized(c1), while |Notarize(c1)| = 4 < Q so fast(c1) must stay false.
+        for peer in [1u32, 2, 3, 4] {
+            let out = states[0].vote(Participant::new(peer), Vote::Notarize(c1.clone()));
+            assert!(
+                !out.iter()
+                    .any(|o| matches!(o, Output::Record(Record::Fast { .. }))),
+                "fewer than Q Notarize votes must not emit Record::Fast"
+            );
+        }
+        assert!(!states[0].is_fast(View::new(1), &c1.id()));
+        assert!(!states[0].is_notarized(View::new(1), &c1.id()));
+
+        // Add Notarized(c1) from peers 1 and 2 (N(c1) = {0, 1, 2} = 3 < Q) and c2's tuple.
+        let _ = states[0].vote(Participant::new(1), Vote::Notarized(c1.clone()));
+        let _ = states[0].vote(Participant::new(2), Vote::Notarized(c1.clone()));
+        let _ = states[0].vote(Participant::new(5), Vote::Notarized(c2.clone()));
+
+        // Peer 5's Finalized(c2) lifts N(c1) to 4 < Q without touching Q1(c1).
+        let out5 = states[0].statement(Participant::new(5), Statement::Finalized(c2.clone()));
+        assert!(
+            !out5
+                .iter()
+                .any(|o| matches!(o, Output::Record(Record::Fast { .. }))),
+            "Finalized statement must not emit Record::Fast"
+        );
+        assert!(!states[0].is_fast(View::new(1), &c1.id()));
+        assert!(!states[0].is_notarized(View::new(1), &c1.id()));
+        assert_eq!(states[0].current_view(), View::new(1));
+
+        // Peer 6's Finalized(c2) completes N(c1) = {0, 1, 2, 5, 6} = Q = 5 while |Notarize(c1)|
+        // remains 4 < Q and |F(c1)| = 2 < W. Must latch Record::Notarized(c1) and request
+        // Certify(c1), with NO Record::Fast and NO fast exit.
+        let out6 = states[0].statement(Participant::new(6), Statement::Finalized(c2));
+        assert!(
+            !out6
+                .iter()
+                .any(|o| matches!(o, Output::Record(Record::Fast { .. }))),
+            "statement completing N(c1) = Q with |Notarize(c1)| < Q must not emit Record::Fast: {out6:?}"
+        );
+        assert!(
+            !states[0].is_fast(View::new(1), &c1.id()),
+            "fast(c1) must stay false when |Notarize(c1)| < Q"
+        );
+        assert!(
+            out6.iter().any(|o| matches!(
+                o,
+                Output::Record(Record::Notarized { candidate, signers })
+                    if *candidate == c1
+                        && signers.signers().iter().any(|p| p == Participant::new(5))
+                        && signers.signers().iter().any(|p| p == Participant::new(6))
+            )),
+            "statement completing N(c1) = Q must latch Record::Notarized(c1) listing staters: {out6:?}"
+        );
+        assert!(states[0].is_notarized(View::new(1), &c1.id()));
+        assert!(
+            out6.iter().any(|o| matches!(
+                o,
+                Output::Certify { round, payload } if *round == round1 && *payload == c1.payload
+            )),
+            "notarized(c1) must request Certify"
+        );
+        assert!(
+            !out6.iter().any(|o| matches!(o, Output::Entered { .. })),
+            "uncertified notarized(c1) must not leave the view"
+        );
+        assert_eq!(states[0].current_view(), View::new(1));
+        assert_eq!(states[0].highest_finalized(), &genesis);
+        states[0].assert_statement_finality_bounds();
     }
 
     mod signed_finalize {

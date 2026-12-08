@@ -52,12 +52,14 @@
 //!
 //! Tracked window: views `v >= highest_finalized.view()`. Above `cv`, each peer is bounded to
 //! its `K = max(16, n)` highest future views, and evicting a peer from a future view removes it from
-//! every vote set of that view while leaving own votes cast. Under [`Signed`], a peer `Finalize`
-//! vote above `cv` is admitted only if the sender already holds that view among its future-view
-//! slots or has a free slot. It never evicts and is dropped unverified otherwise, while unsigned
-//! kinds still roll the `K`-slot window (recycling a slot allows a later `Finalize` for the new
-//! slot's view to be verified, and each verification is paid for by a message from that peer under
-//! the p2p rate limit). Below `cv`, only `N(c)`, `Nullified`, `Finalize`, and `Finalized`
+//! every volatile vote set of that view while preserving journal-backed `Notarize` membership
+//! restored from `Record::Echo` or `Record::Fast` (and any leader proposal derived from it) and
+//! leaving own votes cast. Under [`Signed`], a peer `Finalize` vote above `cv` is admitted only
+//! if the sender already holds that view among its future-view slots or has a free slot. It never
+//! evicts and is dropped unverified otherwise, while unsigned kinds still roll the `K`-slot
+//! window (recycling a slot allows a later `Finalize` for the new slot's view to be verified, and
+//! each verification is paid for by a message from that peer under the p2p rate limit). Below
+//! `cv`, only `N(c)`, `Nullified`, `Finalize`, and `Finalized`
 //! are counted. `Notarize`, `Echo`, and `Nullify` below `cv` are dropped. Each peer's 4 highest
 //! `Finalized` statements (by view) are retained.
 //!
@@ -74,29 +76,32 @@
 //! ```text
 //! Q1(c)        := |Notarize(c)| >= Q
 //! Q2(c)        := |Notarize(c) U Echo(c)| >= Q
+//! fast(c)      := Q1(c) held while view(c) == cv (latched and journaled as Record::Fast)
 //! F(c)         := senders stating Finalized(d) where d = c or c is reachable from d via
 //!                 parent_id links across held candidate tuples above the floor
 //! N(c)         := Notarized(c) U Finalize(c) U F(c)
 //! FV(c)        := Finalize(c) U F(c)   (Unsigned)
 //!              := Finalize(c)          (Signed)
 //! notarized(c) := |N(c)| >= Q
+//! strong(c)    := fast(c) OR notarized(c)
 //! nullified(v) := |Nullified(v)| >= Q
 //! finalized(c) := |FV(c)| >= Q  OR  (|F(c)| >= W and c's tuple is held)
 //! certified(c) := application answered certify(round, payload) = true
-//! exit(v)      := nullified(v) OR exists c: (notarized(c) AND certified(c)) OR finalized(c)
+//! exit(v)      := nullified(v) OR exists c: (strong(c) AND certified(c)) OR finalized(c)
+//!                 (fast(c) applies only in cv or when restored from Record::Fast)
 //! ```
 //!
-//! Voting and recovery flow:
+//! Voting and recovery flow (2 trips to enter the next view, 3 trips to finality):
 //!
 //! ```text
-//!   Leader R1 -> Notarize(c) --[R2 verify]--> Q1(c) --[certify]--> R7 Finalize(c) -> R8 Decide
-//!                     |                         |                                        ^
-//!                     +--[cv, W Notarize: R3]--> Echo(c)                                 |
-//!                     |                          |                                       |
-//!                     +--[cv Q2 or any W N: R4]-> Notarized(c) -> exit(v)                |
-//!   Own timeout -----[cv unlocked: R5]--> Nullify(v)                                     |
-//!                     +--[cv Q Nullify or any W Nullified: R6]--> Nullified(v) -> exit   |
-//!   Summary (t_s) ---> Finalized(c*) [R9] + NullifiedBitmap + >= w* + cv + rest ---------+
+//!   Leader R1 -> Notarize(c) --[R2 verify]--> Q1(c) [cv] -> R3/R4 -> Fast(c) --[certify]--> exit(cv)
+//!                     |                         |                                  |
+//!                     +--[cv, W Notarize: R3]--> Echo(c)                           +--> R7 Finalize(c) -> R8 Decide
+//!                     |                          |                                                            ^
+//!                     +--[cv Q2 or any W N: R4]-> Notarized(c) -> notarized(c) -> exit(v)                     |
+//!   Own timeout -----[cv unlocked: R5]--> Nullify(v)                                                          |
+//!                     +--[cv Q Nullify or any W Nullified: R6]--> Nullified(v) -> exit                        |
+//!   Summary (t_s) ---> Finalized(c*) [R9] + NullifiedBitmap + w* + stuck cv + open cv-1 + rest ---------------+
 //! ```
 //!
 //! # Rules and Durability
@@ -107,15 +112,19 @@
 //!   rules across jumped or restored views (including R7 and prior `certify = false` triggers),
 //!   and evaluates R1 and R2 on state already held for `cv`. `t_a` is never cancelled by a
 //!   proposal or `Finalize`.
-//! - **R1 PROPOSE**: Leader of `cv` with no own `Notarize` or `Nullify` in `cv` picks the
-//!   highest `w < cv` with an eligible parent (finalized, notarized and certified, or floor)
-//!   where every `w < y < cv` is nullified, requiring the finalized candidate if `w` is the
-//!   highest finalized view. It asks the application for a payload, re-checks guards, relays the
-//!   payload, and casts `Notarize(c)`.
+//! - **R1 PROPOSE**: Leader of `cv` with no own `Notarize`, `Nullify`, or `Finalize` in `cv`
+//!   picks the highest `w < cv` with an eligible parent (finalized, notarized and certified,
+//!   fast and certified while no total exit of `w` excludes it, or floor) where every `w < y < cv`
+//!   is nullified, requiring the finalized candidate if `w` is the highest finalized view and
+//!   otherwise preferring notarized and certified over fast-only. It asks the application for a
+//!   payload at most once per view, re-checks guards and parent eligibility when the payload
+//!   returns (spending a stale or excluded parent as a failed build), relays the payload, and
+//!   casts `Notarize(c)`.
 //! - **R2 NOTARIZE**: Follower in `cv` takes the leader's first `Notarize(c)`, checks no own
-//!   `Notarize` or `Nullify` in `cv`, `my_finalize(cv)` is unset or `c`,
-//!   `highest_finalized.view <= w < cv`, requires `highest_finalized` if `w` equals that view,
-//!   checks eligible parent `(w, parent_id)`, intermediate nullifications, and application
+//!   `Notarize` or `Nullify` in `cv`, `my_finalize(cv)` is unset or `c`, certification has not
+//!   already been requested or recorded for `cv`, `highest_finalized.view <= w < cv`, requires
+//!   `highest_finalized` if `w` equals that view, checks eligible parent `(w, parent_id)`
+//!   (finalized, or `strong(p) AND certified(p)`), intermediate nullifications, and application
 //!   `verify = true`, then casts `Notarize(c)`. Missing ancestry waits for summaries.
 //! - **R3 ECHO [current view only]**: Upon `|Notarize(c)| >= W`, send `Echo(c)` if not already
 //!   echoed, not own `Notarize(c)`, and lock is unset or `c`. The journal record stores the
@@ -129,7 +138,10 @@
 //!   already sent. Peer votes never trigger `Nullify`.
 //! - **R6 NULLIFIED**: Upon `|Nullify(v)| >= Q` in `cv`, or `|Nullified(v)| >= W` in any
 //!   tracked view, send `Nullified(v)` (no lock check).
-//! - **R7 FINALIZE [any tracked view <= cv]**: Upon `(Q1(c) OR notarized(c))` and
+//! - **FAST [current view only]**: Upon `Q1(c)` in `cv`, after R3 and R4 reach fixpoint and
+//!   before R7, latch `fast(c)` and journal `Record::Fast(c, senders)`. Nothing is reported for
+//!   `fast(c)` (reports stay tied to `notarized(c)`, `nullified(v)`, and `finalized(c)`).
+//! - **R7 FINALIZE [any tracked view <= cv]**: Upon `strong(c)` (`fast(c) OR notarized(c)`) and
 //!   `certified(c)`, if own `Notarize` is unset or `c`, unlocked, neither `Nullify` nor
 //!   `Nullified` was sent, and own `Echo` and `Notarized` contain no candidate other than `c`,
 //!   set lock and send `Finalize(c)`.
@@ -141,10 +153,11 @@
 //!   journals a receipt without reporting. At the floor view itself, `Notarized` and `Finalize`
 //!   votes for the floor candidate are still counted for R4 (casting own `Notarized` on `W`), R7
 //!   still casts own `Finalize` for the floor candidate once certified if its guards hold (first
-//!   casting own `Notarized` for that candidate if not yet cast), and while a statement-derived
-//!   floor holds no certificate under [`Signed`], valid `Finalize` votes (including own `Finalize`)
-//!   for that floor candidate also count toward a floor certificate upgrade until `Q` votes
-//!   assemble, journal a second `Record::Finalized` carrying the certificate, and report it once.
+//!   casting own `Notarized` for that candidate if not yet cast), and
+//!   while a statement-derived floor holds no certificate under [`Signed`], valid `Finalize` votes
+//!   (including own `Finalize`) for that floor candidate also count toward a floor certificate
+//!   upgrade until `Q` votes assemble, journal a second `Record::Finalized` carrying the
+//!   certificate, and report it once.
 //!   On first start above the journal's finalized view, [`Unsigned`] journals `Record::Floor`
 //!   without reporting, whereas [`Signed`] verifies `Floor::Finalized`, journals
 //!   `Record::Finalized` carrying its certificate, and reports it. Replay re-reports
@@ -158,24 +171,25 @@
 //!   `t_s` deadline when it emits a summary), broadcast at most `B = 4` batches per peer per
 //!   emission (at most `3 * B = 12` batches within one `t_s` window if `t_s`, `t_l`, and `t_a` all
 //!   fire in one view). Batch 0 begins with a fixed-order priority prefix (`Finalized(c*)` when `c*` is
-//!   above genesis, newest `NullifiedBitmap` chunk, own votes of `w*`, own votes of `cv` when
-//!   stuck or restarted, and own votes of `cv - 1`, capped at 63 items when rotating items exist),
-//!   followed by a rotating slice of all remaining own statements (other views `>= w*`
-//!   highest-view-first, older `NullifiedBitmap` chunks, and views below `w*`). When `Finalize`
-//!   carries non-zero signature bytes ([`Signed`]), the rotating slice is also bounded per peer
-//!   per tick by [`summary_rest_byte_budget`] (32 KiB, floored at one maximum-size `Statement`),
-//!   while the fixed priority prefix is always sent whole. Nothing is truncated without rotation,
-//!   and own `Notarized` votes whose certification returned `false` are omitted. Periodic ticks
-//!   omit votes cast since the previous summary emission, while timeout summaries include all own
-//!   votes.
-//! - **CERTIFY**: Request `certify(round, payload)` the first time `Q1(c)` or `notarized(c)`
-//!   holds for a non-finalized candidate, and re-request on restart if a crash occurred before
-//!   `Record::Certified` was synced.
+//!   above genesis, newest `NullifiedBitmap` chunk, own votes of `w*` where `w*` tracks only total
+//!   parents, own votes of `cv` when stuck or restarted, and own votes of `cv - 1` including
+//!   `Notarize` and `Echo` while `cv - 1` is open on a fast exit with no total exit, at most 37
+//!   statements and capped at 63 items when rotating items exist), followed by a rotating slice of
+//!   all remaining own statements (other views `>= w*` highest-view-first, older
+//!   `NullifiedBitmap` chunks, and views below `w*`). When `Finalize` carries non-zero signature
+//!   bytes ([`Signed`]), the rotating slice is also bounded per peer per tick by
+//!   [`summary_rest_byte_budget`] (32 KiB, floored at one maximum-size `Statement`), while the
+//!   fixed priority prefix is always sent whole. Nothing is truncated without rotation, and own
+//!   `Notarized` votes whose certification returned `false` are omitted. Periodic ticks omit votes
+//!   cast since the previous summary emission, while timeout summaries include all own votes.
+//! - **CERTIFY**: Request `certify(round, payload)` the first time `Q1(c)`, `fast(c)`, or
+//!   `notarized(c)` holds for a non-finalized candidate, and re-request on restart if a crash
+//!   occurred before `Record::Certified` was synced.
 //!
 //! # Deviations from IT-Kuplex and Safety Rationale
 //!
 //! - **No aged quorums**: Plain quorums avoid synchronized clocks. Safety does not rely on
-//!   ageing, and leader timeouts absorb the `2*delta` view-entry spread.
+//!   ageing, and leader timeouts absorb the `4 * Delta + 2 * C` view-entry spread.
 //! - **Application certification**: `certify` gates R7, notarized exit, and parent eligibility.
 //!   These are extra preconditions on honest actions, preserving safety.
 //! - **Direct `Nullify` on timeout (no `Bot1`/`W1`)**: Prevents a view whose payload cannot be
@@ -281,10 +295,11 @@
 //!   instance must use its own p2p channel and journal partition because `Unsigned` and `Signed`
 //!   encode `Finalize` differently on the wire and on disk. Non-genesis floors in the signed
 //!   variant require a verified `Finalization` certificate rather than a bare candidate.
-//! - **Timing**: Signing one `Finalize`, verifying up to `n` peer `Finalize` signatures in a
-//!   view, assembling the certificate, and syncing the journal add `V` to the view latency budget
-//!   (`t_l >= 3 * Delta + C + P + V + t_s`, `t_a >= 4 * Delta + 3 * C + P + V + t_s`). See
-//!   [`Config`] for channel sizing and summary byte bounds.
+//! - **Timing**: Set `t_l >= 5 * Delta + 2 * C + P + V + t_s` and
+//!   `t_a >= 6 * Delta + 4 * C + P + V + t_s`, where `V` is zero under [`Unsigned`] and bounds
+//!   signing one `Finalize`, verifying up to `n` peer `Finalize` signatures in a view, assembling
+//!   the certificate, and syncing the journal under [`Signed`]. See [`Config`] for channel sizing
+//!   and summary byte bounds.
 //!
 //! # Variant Comparison
 //!
@@ -298,13 +313,13 @@
 //! | Non-genesis [`Floor`] | Bare `Candidate` | Verified `Finalization` | N/A |
 //! | Marshal gap repair | Serial `Key::Block` walk | Parallel `Key::Finalized` | Parallel `Key::Finalized` |
 //! | P2P channels | 1 | 1 | 3 (votes, certs, resolver) |
-//! | Good-case view hops | 3 | 3 | 2 |
+//! | Good-case view hops | 2 | 2 | 2 |
 //!
 //! # Differences from Signed Simplex
 //!
-//! - Three hops to advance a view in the good case (`Notarize`, `Notarized`, enter) instead of
-//!   two, and three votes per node (`Notarize`, `Notarized`, `Finalize`) with zero certificates
-//!   on the wire.
+//! - Two hops to advance a view in the good case (first-hand `Notarize` quorum plus certify) and
+//!   three hops to finality, with three votes per node (`Notarize`, `Notarized`, `Finalize`) and
+//!   zero certificates on the wire.
 //! - One p2p channel carrying bounded statement batches and periodic summaries, with no
 //!   certificate channel and no request/response resolver.
 //! - Under `Unsigned`, all reported activities carry local signer receipts with
@@ -317,8 +332,9 @@
 //!   decided tip (not skipped ancestor views), `Proposal` carries `(round, parent_view, payload)`
 //!   without `parent_id`, and `CertifiableAutomaton::prepare` is never called. Applications needing
 //!   every block walk payload parent links (as Marshal does).
-//! - Lost `Notarize`, `Echo`, and `Nullify` votes are re-broadcast in summaries only while the
-//!   sender remains stuck in `cv`. `Scheme::member` and `Scheme::verifier` instances track
+//! - Lost `Nullify` votes are re-broadcast in summaries only while the sender remains stuck in
+//!   `cv`. Lost `Notarize` and `Echo` votes are re-broadcast while stuck in `cv` or while `cv - 1`
+//!   remains open on a fast exit. `Scheme::member` and `Scheme::verifier` instances track
 //!   quorums and emit reports without casting votes or sending summaries.
 //!
 //! # Epoch Boundaries

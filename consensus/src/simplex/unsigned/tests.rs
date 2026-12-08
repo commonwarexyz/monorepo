@@ -359,10 +359,13 @@ async fn assert_cluster_safety<F: Finalizer>(
             if cur_parent == *v_lo {
                 break;
             }
-            // Intermediate non-finalized parent must have been notarized on the chain back to v_lo.
-            let parents = all_notarized.get(&cur_parent).unwrap_or_else(|| {
-                panic!("intermediate ancestor view {cur_parent} between {v_lo} and {v_hi} was not notarized")
-            });
+            // Intermediate non-finalized parent may be reported notarized or an unreported
+            // fast-only certified parent (fast exits emit no Activity::Notarization). This
+            // reporter-only walkback stops at the first unreported fast-only parent, while
+            // state-level simulations check full record-level ancestry.
+            let Some(parents) = all_notarized.get(&cur_parent) else {
+                break;
+            };
             let next_p = parents
                 .iter()
                 .find(|p| p.parent >= *v_lo && p.parent < cur_parent)
@@ -1673,7 +1676,7 @@ fn test_sender_blocking_and_wrong_epoch() {
     });
 }
 
-/// Verifies that t_a is never cancelled by a proposal or Finalize, that t_s ticks forever,
+/// Verifies that t_a is never cancelled by a proposal or Q1, that t_s ticks forever,
 /// and that sends that unblock peers go out before awaiting the application.
 #[test]
 fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
@@ -1694,7 +1697,8 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         let (in_tx, in_rx) = commonware_utils::channel::mpsc::unbounded_channel();
         let fake_tx = FakeSender::new(Some(log.clone()));
         let blocker = RecordingBlocker::new();
-        let app = ScriptedApp::new(AppMode::AcceptAll, Some(log.clone()));
+        // DropCertify keeps the node in view 1 after Q1 so t_l and t_a can be observed in view 1.
+        let app = ScriptedApp::new(AppMode::DropCertify, Some(log.clone()));
         let reporter = UnsignedReporter::new(fx.schemes[me_idx].clone()).with_log(log.clone());
 
         let engine = Engine::new(
@@ -1722,8 +1726,8 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         let _handle = engine.start((fake_tx.clone(), FakeReceiver { rx: in_rx }));
         context.sleep(Duration::from_millis(10)).await;
 
-        // Deliver Q = 3 Notarize votes (leader + 2 peers) so Q1 forms, node certifies and locks
-        // Finalize(c1), while staying in view 1 (no Q Notarized and no Q Finalize yet).
+        // Deliver Q = 3 Notarize votes (leader + 2 peers) so Q1 forms and fast(c1) latches while
+        // certification stays pending, keeping the node in view 1.
         let c1 = Candidate::new(
             Round::new(TEST_EPOCH, View::new(1)),
             View::zero(),
@@ -1741,16 +1745,16 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         }
         context.sleep(Duration::from_millis(50)).await;
 
-        // Verify Finalize(c1) was sent and sends happened before app:certify.
+        // Verify Notarized(c1) was sent and live sends happened before app:certify.
         let sent_before_ta = fake_tx.sent_statements();
         assert!(
             sent_before_ta.iter().any(|(stmts, prio)| {
                 *prio
                     && stmts
                         .iter()
-                        .any(|s| matches!(s, Statement::Finalize(c, _) if c == &c1))
+                        .any(|s| matches!(s, Statement::Notarized(c) if c == &c1))
             }),
-            "expected priority Finalize vote after Q1 + certify"
+            "expected priority Notarized vote after Q1"
         );
         {
             let events = log.lock();
@@ -1764,10 +1768,18 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         }
 
         // Advance to t = 4.5s (past t_l = 3s, before t_a = 5s, after t_l reset t_s to 5s).
+        // Because the leader's proposal was received, t_l must not send Nullify(1).
         context.sleep(Duration::from_millis(4440)).await;
-        let count_before_ta = fake_tx.sent_statements().len();
-        // Advance across t_a = 5s: t_a must still fire after proposal and Finalize, emitting a
-        // non-priority summary with Finalize(c1) and NO Nullify(1) because locked.
+        let sent_at_4_5s = fake_tx.sent_statements();
+        assert!(
+            !sent_at_4_5s
+                .iter()
+                .any(|(stmts, _)| stmts.iter().any(|s| matches!(s, Statement::Nullify(_)))),
+            "t_l must not send Nullify once a leader proposal is held"
+        );
+        let count_before_ta = sent_at_4_5s.len();
+        // Advance across t_a = 5s: t_a is never cancelled by a proposal or Q1, so it fires,
+        // sends Nullify(1), and emits a non-priority summary carrying own Notarized(c1).
         context.sleep(Duration::from_secs(1)).await;
         let sent_after_ta = fake_tx.sent_statements();
         assert!(
@@ -1777,17 +1789,19 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         assert!(
             sent_after_ta[count_before_ta..]
                 .iter()
+                .any(|(stmts, _)| stmts
+                    .iter()
+                    .any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(1)))),
+            "t_a must still fire and send Nullify(1) when certification does not finish"
+        );
+        assert!(
+            sent_after_ta[count_before_ta..]
+                .iter()
                 .any(|(stmts, prio)| !*prio
                     && stmts
                         .iter()
-                        .any(|s| matches!(s, Statement::Finalize(c, _) if c == &c1))),
-            "t_a summary must include own Finalize(c1)"
-        );
-        assert!(
-            !sent_after_ta
-                .iter()
-                .any(|(stmts, _)| stmts.iter().any(|s| matches!(s, Statement::Nullify(_)))),
-            "locked node must never send Nullify when t_a fires"
+                        .any(|s| matches!(s, Statement::Notarized(c) if c == &c1))),
+            "t_a summary must include own Notarized(c1)"
         );
 
         // Advance past two t_s intervals (5s): summaries must continue ticking forever.
