@@ -296,7 +296,7 @@ where
 /// Returns whether `staged` holds an update resolved at `target`, advancing `cursor` past updates
 /// resolved below it. Successive calls must use non-decreasing `target`s.
 fn contains_staged<F: Family, U: update::Update>(
-    staged: &StagedUpdates<F, U>,
+    staged: &[StagedUpdate<F, U>],
     cursor: &mut usize,
     target: &Location<F>,
 ) -> bool {
