@@ -420,7 +420,7 @@
 //! where [`Verifier::is_batchable()`](commonware_cryptography::certificate::Verifier::is_batchable) returns `true`
 //! (such as [scheme::ed25519], [scheme::bls12381_multisig] and [scheme::bls12381_threshold]), `simplex` lazily
 //! verifies messages (only when a quorum is met), enabling efficient batch verification. For schemes where
-//! `is_batchable()` returns `false` (such as [scheme::secp256r1] and [scheme::ml_dsa]), signatures are verified
+//! `is_batchable()` returns `false` (such as [scheme::secp256r1], [scheme::ml_dsa] and [scheme::falcon]), signatures are verified
 //! eagerly as they arrive since there is no batching benefit.
 //!
 //! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
@@ -553,6 +553,14 @@
 //! a post-quantum scheme with three parameter sets. ML-DSA-65 has 1952 byte public keys and 3309 byte signatures.
 //! Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
 //! For 34 ML-DSA-65 signers, a certificate is about 112 KB.
+//!
+//! ### [scheme::falcon]
+//!
+//! [commonware_cryptography_falcon] signatures are Falcon, a post-quantum scheme that NIST has selected and not yet
+//! standardized (as FN-DSA). Falcon-512 has 897 byte public keys and 666 byte signatures, and Falcon-1024 has 1793 and
+//! 1280. Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
+//! For 34 Falcon-512 signers, a certificate is about 23 KB. Signing is deterministic and computes with integers only,
+//! so every target produces the same signatures (see `commonware_cryptography_falcon`).
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -952,7 +960,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, ml_dsa, secp256r1,
+                ed25519, falcon, ml_dsa, secp256r1,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -970,6 +978,7 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
         sha256::{Digest as Sha256Digest, Digest as D},
     };
+    use commonware_cryptography_falcon::Falcon512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
@@ -1589,6 +1598,17 @@ mod tests {
     fn test_all_online_ml_dsa() {
         all_online::<_, _, RoundRobin, _>(
             ml_dsa::fixture::<MlDsa65, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Runs consensus with every validator online on Falcon-512. The fixture macro above omits it.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_falcon() {
+        all_online::<_, _, RoundRobin, _>(
+            falcon::fixture::<Falcon512, _>,
             RoundRobin::default(),
             |_| Sequential,
         );
