@@ -130,7 +130,7 @@ use crate::{
             update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
         },
         metrics::Metrics,
-        operation::{Committable as _, Key},
+        operation::{Committable as _, Key, ReadKey},
         single_operation_root,
         value::ValueEncoding,
     },
@@ -211,7 +211,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, UnorderedUpdate<K, V>>: Codec,
+    Operation<F, UnorderedUpdate<K, V>>: Codec + ReadKey<F>,
 {
     /// Initialize an unordered `Any` authenticated db from the given config. Uncommitted log
     /// operations are discarded. `Some(max_size)` selects the latest retained commit with at most
@@ -238,7 +238,7 @@ where
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, OrderedUpdate<K, V>>: Codec,
+    Operation<F, OrderedUpdate<K, V>>: Codec + ReadKey<F>,
 {
     /// Initialize an ordered `Any` authenticated db from the given config. Uncommitted log
     /// operations are discarded. `Some(max_size)` selects the latest retained commit with at most
@@ -273,7 +273,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec + ReadKey<F>,
 {
     // Keep the selected commit unpublished until every variant-owned reconstruction constraint has
     // been checked against the same retained prefix.

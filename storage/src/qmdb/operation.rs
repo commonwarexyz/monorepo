@@ -32,6 +32,9 @@ pub const APPEND_CONTEXT: u8 = 4;
 /// If the key type encodes to a fixed size (see [EncodeSize::fixed_encode_size]), `as_ref()` must
 /// return that many bytes for every key. Writing, initializing, or syncing a database whose keys
 /// break this panics.
+///
+/// Encoding a key decoded from some bytes must reproduce those bytes. A database hashes some
+/// operations as stored and others as encoded again, and the two must agree.
 pub trait Key: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
 
 impl<T> Key for T where T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
@@ -78,6 +81,18 @@ pub trait Operation<F: Family>: Committable<F> {
 
     /// If this operation deletes its key's value.
     fn is_delete(&self) -> bool;
+}
+
+/// An [Operation] whose key can be read from its encoding without decoding the rest of it.
+pub trait ReadKey<F: Family>: Operation<F> + Read {
+    /// Read the key of the operation `encoded` holds, and whether the operation deletes it, with
+    /// the configuration the operation decodes with. Returns `None` for an operation without a
+    /// key. Fails if `encoded` does not begin with a known tag, followed by a key if the tag is a
+    /// keyed operation's, and may succeed even if the rest of `encoded` does not decode.
+    fn read_key(
+        encoded: &[u8],
+        cfg: &<Self as Read>::Cfg,
+    ) -> Result<Option<(Self::Key, bool)>, CodecError>;
 }
 
 /// Unpadded size of a fixed-encoded commit operation, context byte included.
