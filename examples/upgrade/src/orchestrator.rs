@@ -446,7 +446,7 @@ where
         channels: &mut Channels<S>,
     ) -> Result<Handle<()>, mux::Error>
     where
-        C: simplex::scheme::Scheme<Digest, PublicKey = PublicKey>,
+        C: simplex::scheme::Scheme<Digest, Name = PublicKey>,
         S: Sender<Name = PublicKey>,
     {
         // Open the subchannels of the epoch.
