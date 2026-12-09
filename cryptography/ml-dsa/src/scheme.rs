@@ -494,7 +494,6 @@ mod tests {
     }
 
     /// FIPS 204 parameters that fix the layout of a private key and of a signature's hint.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     trait Layout: Variant {
         /// Most hint indices a signature holds (`omega`).
         const OMEGA: usize;
@@ -509,7 +508,6 @@ mod tests {
         const ETA: u32;
     }
 
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     impl Layout for MlDsa44 {
         const OMEGA: usize = 80;
         const K: usize = 4;
@@ -517,7 +515,6 @@ mod tests {
         const ETA: u32 = 2;
     }
 
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     impl Layout for MlDsa65 {
         const OMEGA: usize = 55;
         const K: usize = 6;
@@ -525,7 +522,6 @@ mod tests {
         const ETA: u32 = 4;
     }
 
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     impl Layout for MlDsa87 {
         const OMEGA: usize = 75;
         const K: usize = 8;
@@ -959,7 +955,6 @@ mod tests {
     }
 
     /// Packs `count` copies of `value` in `bits` bits each, least significant bit first.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn pack(value: u32, bits: usize, count: usize) -> Vec<u8> {
         let mut packed = vec![0u8; count * bits / 8];
         for bit in (0..count * bits).filter(|bit| value >> (bit % bits) & 1 == 1) {
@@ -1079,6 +1074,81 @@ mod tests {
             MESSAGE,
             &signature
         ));
+    }
+
+    /// Returns the private key `sk` whose seeds and hash of the public key are zero, whose `s1`
+    /// and `s2` are zero, and whose `t0` holds `value` in every coefficient of its first
+    /// polynomial and zero in the others.
+    fn key_with_t0<V: Layout>(value: u32) -> Vec<u8> {
+        // A zero coefficient of s1 and s2 encodes as eta, and a coefficient of t0 encodes as
+        // its distance below 2^12.
+        let eta_bits = if V::ETA == 2 { 3 } else { 4 };
+        let mut signing_key = vec![0u8; 128];
+        signing_key.extend(pack(V::ETA, eta_bits, (V::L + V::K) * 256));
+        signing_key.extend(pack((1 << 12) - value, 13, 256));
+        signing_key.extend(pack(1 << 12, 13, (V::K - 1) * 256));
+        signing_key
+    }
+
+    /// Checks that this crate signs as the `ml-dsa` crate does when a mask meets one of the
+    /// bounds that reject it.
+    ///
+    /// Signing rejects a mask when `z` or the low bits reach their bound, when `c * t0`
+    /// reaches `gamma2`, or when the hint marks more than `omega` coefficients. A signer that
+    /// is off by one at a bound signs with a mask that others reject, and writes another
+    /// signature. Random messages rarely meet a bound, so a search over messages found the
+    /// ones below, one per bound. The private key expands from 32 bytes of 7, the context is
+    /// empty, and a message is the eight bytes of its number.
+    #[rstest]
+    #[case::ml_dsa_44(PhantomData::<MlDsa44>, [72, 18, 79, 332])]
+    #[case::ml_dsa_65(PhantomData::<MlDsa65>, [82, 91, 1039, 375])]
+    #[case::ml_dsa_87(PhantomData::<MlDsa87>, [37, 411, 780, 117])]
+    fn signs_at_bounds<V: Variant>(
+        #[case] _variant: PhantomData<V>,
+        // Messages for which a mask has z at its bound, low bits at their bound, a hint of
+        // omega + 1 coefficients, which is rejected, and a hint of omega, which is not.
+        #[case] messages: [u64; 4],
+    ) where
+        rustcrypto::RustCrypto: Backend<V>,
+        native::Native: Backend<V>,
+    {
+        let seed = [7u8; SEED_LENGTH];
+        let (reference_key, _) = <rustcrypto::RustCrypto as Backend<V>>::expand(&seed);
+        let (key, _) = <native::Native as Backend<V>>::expand(&seed);
+        for message in messages.map(u64::to_le_bytes) {
+            assert_eq!(
+                <native::Native as Backend<V>>::sign(&key, &[], &message),
+                <rustcrypto::RustCrypto as Backend<V>>::sign(&reference_key, &[], &message)
+            );
+        }
+    }
+
+    /// Checks that this crate signs as the `ml-dsa` crate does when `c * t0` reaches `gamma2`.
+    ///
+    /// No honest key meets this bound in practice, and ML-DSA-65 and ML-DSA-87 cannot meet it
+    /// at all, since `tau * 2^12` is below their `gamma2`. A coefficient of `c * t0` is an odd
+    /// multiple of the constant coefficient of [key_with_t0], so 3072 can make it `gamma2`
+    /// exactly, and 3968 can only pass it. A search found the message for each.
+    #[rstest]
+    // A coefficient of c * t0 equals gamma2 = 31 * 3072
+    #[case::at(3072, 14979)]
+    // A coefficient of c * t0 is 25 * 3968, past gamma2
+    #[case::past(3968, 341)]
+    fn signs_at_t0_bound(#[case] t0: u32, #[case] message: u64) {
+        let signing_key = key_with_t0::<MlDsa44>(t0);
+        let message = message.to_le_bytes();
+        assert_eq!(
+            <native::Native as Backend<MlDsa44>>::sign(
+                &<native::Native as Backend<MlDsa44>>::decode(&signing_key),
+                &[],
+                &message,
+            ),
+            <rustcrypto::RustCrypto as Backend<MlDsa44>>::sign(
+                &<rustcrypto::RustCrypto as Backend<MlDsa44>>::decode(&signing_key),
+                &[],
+                &message,
+            )
+        );
     }
 
     #[cfg(feature = "arbitrary")]

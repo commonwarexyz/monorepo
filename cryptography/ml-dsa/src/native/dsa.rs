@@ -510,8 +510,81 @@ pub mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::Plan;
+        use super::*;
+        use crate::{rustcrypto::RustCrypto, scheme::private::Backend};
         use commonware_invariants::minifuzz;
+        use commonware_simd::emulated::EmulatedScalar;
+
+        /// Checks that verification accepts a `z` whose largest coefficient is one below
+        /// `gamma1 - beta` and rejects one that reaches it, as the `ml-dsa` crate does.
+        ///
+        /// A signer never writes the second signature, so the test forges both under the
+        /// public key of the private key whose vectors are zero. Under that key, `w` is
+        /// `A * z` and the hint is empty, so any `z` signs with the hash of its high bits.
+        fn verifies_z_below_bound<P: Parameters, const K: usize, const L: usize>()
+        where
+            RustCrypto: Backend<P>,
+        {
+            let simd = EmulatedScalar;
+            let public_key = vec![0; P::PUBLIC_KEY];
+            let message = b"message";
+            let mu = representative(simd, &h(simd, &[&public_key]), &[], message);
+            let mut a = matrix::<K, L>();
+            sample::expand_a(simd, &[0; 32], &mut a);
+            let bound = P::GAMMA1 - P::BETA;
+            for (coefficient, valid) in [
+                (bound - 1, true),
+                (bound, false),
+                (Q - (bound - 1), true),
+                (Q - bound, false),
+            ] {
+                // Commit to w = A * z for a z with one nonzero coefficient.
+                let mut z = [Poly::ZERO; L];
+                z[L - 1].0[N - 1] = coefficient;
+                let mut transformed = z.clone();
+                ntt::forward(simd, &mut transformed);
+                let mut w = [Poly::ZERO; K];
+                for (row, w) in a.iter().zip(w.iter_mut()) {
+                    ntt::dot(simd, row, &transformed, w);
+                }
+                ntt::inverse(simd, &mut w);
+                let mut w1 = [Poly::ZERO; K];
+                round::high_bits::<_, P>(simd, &w, &mut w1);
+                let mut signature = commit::<_, P>(simd, &mu, &w1);
+                for z in &z {
+                    let mut encoded = vec![0; N * P::Z_BITS as usize / 8];
+                    encode::pack_signed(z, P::GAMMA1, P::Z_BITS, &mut encoded);
+                    signature.extend(encoded);
+                }
+                signature.resize(P::SIGNATURE, 0);
+
+                assert_eq!(
+                    verify::<_, P, K, L>(simd, &public_key, &[], message, &signature),
+                    valid,
+                    "coefficient {coefficient}"
+                );
+                assert_eq!(
+                    <RustCrypto as Backend<P>>::verify(&public_key, &[], message, &signature),
+                    valid,
+                    "coefficient {coefficient}"
+                );
+            }
+        }
+
+        #[test]
+        fn verifies_z_below_bound_ml_dsa_44() {
+            verifies_z_below_bound::<MlDsa44, 4, 4>();
+        }
+
+        #[test]
+        fn verifies_z_below_bound_ml_dsa_65() {
+            verifies_z_below_bound::<MlDsa65, 6, 5>();
+        }
+
+        #[test]
+        fn verifies_z_below_bound_ml_dsa_87() {
+            verifies_z_below_bound::<MlDsa87, 8, 7>();
+        }
 
         #[test]
         fn minifuzz_ml_dsa_44() {
