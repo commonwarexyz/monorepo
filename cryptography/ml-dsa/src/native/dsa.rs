@@ -4,7 +4,7 @@
 use super::field::Q;
 use super::{
     encode,
-    keccak::{SHAKE256, Shake},
+    keccak::{SHAKE256, STREAMS, Shake},
     ntt,
     params::{D, Parameters},
     poly::{self, N, Poly},
@@ -182,55 +182,57 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let mu = representative(simd, &key.tr, context, message);
     let mask_seed = Zeroizing::new(h::<S, 64>(simd, &[&key.key, &RND, &mu]));
 
-    // Every value that depends on the mask is secret until its signature passes the checks.
+    // A mask and every value computed from it are secret, so the buffers that hold them are
+    // zeroized. When a signature passes the checks, `z`, `w1`, and `hint` hold the public
+    // values that it encodes.
+    let mut masks = Zeroizing::new([[0; sample::MASK_BYTES]; STREAMS]);
     let mut y = Zeroizing::new([Poly::ZERO; L]);
-    let mut z = Zeroizing::new([Poly::ZERO; L]);
     let mut w = Zeroizing::new([Poly::ZERO; K]);
-    let mut w1 = Zeroizing::new([Poly::ZERO; K]);
     let mut r = Zeroizing::new([Poly::ZERO; K]);
-    let mut r0 = Zeroizing::new([Poly::ZERO; K]);
-    let mut ct0 = Zeroizing::new([Poly::ZERO; K]);
-    let mut hint = Zeroizing::new([Poly::ZERO; K]);
+    let mut scratch = Zeroizing::new([Poly::ZERO; K]);
+    let mut z = [Poly::ZERO; L];
+    let mut w1 = [Poly::ZERO; K];
+    let mut hint = [Poly::ZERO; K];
     let mut kappa = 0u16;
     loop {
         // Commit to a fresh mask y with the high bits of w = A * y.
-        sample::expand_mask::<S, P>(simd, &mask_seed, kappa, &mut *y);
+        sample::expand_mask::<S, P>(simd, &mask_seed, kappa, &mut *y, &mut masks);
         kappa = kappa
             .checked_add(L as u16)
             .expect("a signature must pass the checks before the counter of masks overflows");
-        z.clone_from(&y);
-        ntt::forward(simd, &mut *z);
+        z.clone_from_slice(&*y);
+        ntt::forward(simd, &mut z);
         for (row, w) in key.a.iter().zip(w.iter_mut()) {
-            ntt::dot(simd, row, &*z, w);
+            ntt::dot(simd, row, &z, w);
         }
         ntt::inverse(simd, &mut *w);
-        round::high_bits::<S, P>(simd, &*w, &mut *w1);
-        let challenge = commit::<S, P>(simd, &mu, &*w1);
+        round::high_bits::<S, P>(simd, &*w, &mut w1);
+        let challenge = commit::<S, P>(simd, &mu, &w1);
         let mut c = sample::sample_in_ball::<S, P>(simd, &challenge);
         ntt::forward(simd, core::slice::from_mut(&mut c));
 
         // z = y + c * s1 must hide s1.
-        multiply(simd, &c, &key.s1, &mut *z);
-        poly::add(simd, &mut *z, &*y);
-        if poly::norm(simd, &*z) >= P::GAMMA1 - P::BETA {
+        multiply(simd, &c, &key.s1, &mut z);
+        poly::add(simd, &mut z, &*y);
+        if poly::norm(simd, &z) >= P::GAMMA1 - P::BETA {
             continue;
         }
 
         // Subtracting c * s2 must not change the high bits of w.
-        multiply(simd, &c, &key.s2, &mut *r0);
-        r.clone_from(&w);
-        poly::sub(simd, &mut *r, &*r0);
-        round::low_bits::<S, P>(simd, &*r, &mut *r0);
-        if poly::norm(simd, &*r0) >= P::GAMMA2 - P::BETA {
+        multiply(simd, &c, &key.s2, &mut *r);
+        poly::sub_from(simd, &*w, &mut *r);
+        round::low_bits::<S, P>(simd, &*r, &mut *scratch);
+        if poly::norm(simd, &*scratch) >= P::GAMMA2 - P::BETA {
             continue;
         }
 
         // The hint lets a verifier, who lacks t0, recover those high bits.
-        multiply(simd, &c, &key.t0, &mut *ct0);
-        if poly::norm(simd, &*ct0) >= P::GAMMA2 {
+        let ct0 = &mut *scratch;
+        multiply(simd, &c, &key.t0, ct0);
+        if poly::norm(simd, ct0) >= P::GAMMA2 {
             continue;
         }
-        if round::make_hint::<S, P>(simd, &*r, &*ct0, &mut *hint) > P::OMEGA {
+        if round::make_hint::<S, P>(simd, &*r, ct0, &mut hint) > P::OMEGA {
             continue;
         }
 
@@ -242,7 +244,7 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
         for (z, encoded) in z.iter().zip(chunks) {
             encode::pack_signed(z, P::GAMMA1, P::Z_BITS, encoded);
         }
-        encode::pack_hint(&*hint, P::OMEGA, encoded_hint);
+        encode::pack_hint(&hint, P::OMEGA, encoded_hint);
         return signature;
     }
 }

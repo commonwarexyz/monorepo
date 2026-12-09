@@ -301,14 +301,21 @@ impl<const RATE: usize> Batch<RATE> {
         }
     }
 
-    /// Writes the next `RATE` bytes of the output of stream `j` to `blocks[j]`.
+    /// Writes the next `RATE` bytes of the output of stream `j` to `outputs[j]`, from `offset` on.
     ///
     /// # Panics
     ///
-    /// Panics if `blocks` holds fewer blocks than there are streams.
-    pub fn squeeze<S: Simd>(&mut self, simd: S, blocks: &mut [[u8; RATE]]) {
+    /// Panics if `outputs` holds fewer buffers than there are streams, or if a buffer ends
+    /// before `offset + RATE`.
+    pub fn squeeze<S: Simd, const LEN: usize>(
+        &mut self,
+        simd: S,
+        outputs: &mut [[u8; LEN]],
+        offset: usize,
+    ) {
         permute_streams(simd, &mut self.state, self.streams);
-        for (stream, block) in blocks[..self.streams].iter_mut().enumerate() {
+        for (stream, output) in outputs[..self.streams].iter_mut().enumerate() {
+            let block = &mut output[offset..offset + RATE];
             for (bytes, lanes) in block.as_chunks_mut::<8>().0.iter_mut().zip(&self.state) {
                 *bytes = lanes[stream].to_le_bytes();
             }
@@ -439,7 +446,7 @@ pub mod fuzz {
             let mut output = vec![Vec::new(); self.suffixes.len()];
             for _ in 0..self.blocks {
                 let mut blocks = [[0; RATE]; STREAMS];
-                batch.squeeze(simd, &mut blocks);
+                batch.squeeze(simd, &mut blocks, 0);
                 for (output, block) in output.iter_mut().zip(blocks) {
                     output.extend_from_slice(&block);
                 }

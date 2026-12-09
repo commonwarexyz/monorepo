@@ -79,6 +79,22 @@ pub fn sub<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
     )
 }
 
+/// Replaces `b` with `a - b`. Coefficients must be below `q`, and so are the differences.
+pub fn sub_from<S: Simd>(simd: S, a: &[Poly], b: &mut [Poly]) {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            zip(
+                simd,
+                b,
+                a,
+                #[inline(always)]
+                |b, a| reduce_once(simd, simd.u32_sub(simd.u32_add(a, simd.u32_splat(Q)), b)),
+            )
+        },
+    )
+}
+
 /// Returns the largest absolute value of the coefficients of `polys`, where a coefficient above
 /// `(q - 1) / 2` stands for the negative number `q` below it (the infinity norm of FIPS 204,
 /// Section 2.3).
@@ -150,7 +166,7 @@ pub mod fuzz {
         (0..len).map(|_| poly(u, bound)).collect()
     }
 
-    /// Runs [add], [sub], and [norm] on two vectors of polynomials.
+    /// Runs [add], [sub], [sub_from], and [norm] on two vectors of polynomials.
     struct Arithmetic(Vec<Poly>, Vec<Poly>);
 
     impl Kernel for Arithmetic {
@@ -161,6 +177,9 @@ pub mod fuzz {
             add(simd, &mut sum, &self.1);
             let mut difference = self.0.clone();
             sub(simd, &mut difference, &self.1);
+            let mut reversed = self.1.clone();
+            sub_from(simd, &self.0, &mut reversed);
+            assert_eq!(difference, reversed);
             (sum, difference, norm(simd, &self.0))
         }
     }
@@ -168,7 +187,7 @@ pub mod fuzz {
     /// A check of polynomial arithmetic on every backend.
     #[derive(Debug, Arbitrary)]
     pub enum Plan {
-        /// Check [add], [sub], and [norm] against one coefficient at a time.
+        /// Check [add], [sub], [sub_from], and [norm] against one coefficient at a time.
         Arithmetic,
     }
 

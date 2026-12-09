@@ -14,8 +14,9 @@ use super::{
 use commonware_simd::Simd;
 use zeroize::Zeroizing;
 
-/// Number of blocks of SHAKE256 that hold the 576 or 640 bytes of an encoded mask polynomial.
-const MASK_BLOCKS: usize = 5;
+/// Length in bytes of the whole blocks of SHAKE256 that hold the 576 or 640 bytes of an encoded
+/// mask polynomial.
+pub const MASK_BYTES: usize = 5 * SHAKE256;
 
 /// Appends to `coefficients`, up to its end, the numbers below `q` among the 23-bit numbers
 /// that `bytes` holds three bytes apart, and returns how many it appended (the loop of FIPS
@@ -68,16 +69,18 @@ fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usiz
 
 /// Fills each of at most [STREAMS] polynomials from its own stream of `batch`, with whatever
 /// `reject` keeps of each block.
+///
+/// `blocks` receives the output of the streams, which is as secret as their seed.
 fn fill<S: Simd, const RATE: usize>(
     simd: S,
     mut batch: Batch<RATE>,
     polys: &mut [Poly],
+    blocks: &mut [[u8; RATE]; STREAMS],
     reject: impl Fn(&[u8], &mut [u32]) -> usize,
 ) {
-    let mut blocks = Zeroizing::new([[0; RATE]; STREAMS]);
     let mut filled = [0; STREAMS];
     while filled[..polys.len()].iter().any(|&filled| filled < N) {
-        batch.squeeze(simd, &mut *blocks);
+        batch.squeeze(simd, blocks, 0);
         for ((poly, block), filled) in polys.iter_mut().zip(&*blocks).zip(&mut filled) {
             *filled += reject(block, &mut poly.0[*filled..]);
         }
@@ -89,6 +92,7 @@ fn fill<S: Simd, const RATE: usize>(
 /// `rows` holds the rows of the matrix. Every value is below `q`.
 pub fn expand_a<S: Simd, const L: usize>(simd: S, rho: &[u8; 32], rows: &mut [[Poly; L]]) {
     let polys = rows.as_flattened_mut();
+    let mut blocks = [[0; SHAKE128]; STREAMS];
     for (batch, polys) in polys.chunks_mut(STREAMS).enumerate() {
         // The stream of the polynomial in row `r` and column `s` absorbs `s` and then `r`.
         let mut suffixes = [[0; 2]; STREAMS];
@@ -97,7 +101,7 @@ pub fn expand_a<S: Simd, const L: usize>(simd: S, rho: &[u8; 32], rows: &mut [[P
             *suffix = [(index % L) as u8, (index / L) as u8];
         }
         let batch = Batch::<SHAKE128>::new(rho, &suffixes[..polys.len()]);
-        fill(simd, batch, polys, reject_uniform);
+        fill(simd, batch, polys, &mut blocks, reject_uniform);
     }
 }
 
@@ -110,6 +114,7 @@ pub fn expand_s<S: Simd, P: Parameters>(
     s2: &mut [Poly],
 ) {
     // The streams count through `s1` and then through `s2`.
+    let mut blocks = Zeroizing::new([[0; SHAKE256]; STREAMS]);
     let mut index = 0u16;
     for polys in s1.chunks_mut(STREAMS).chain(s2.chunks_mut(STREAMS)) {
         let mut suffixes = [[0; 2]; STREAMS];
@@ -118,30 +123,34 @@ pub fn expand_s<S: Simd, P: Parameters>(
             index += 1;
         }
         let batch = Batch::<SHAKE256>::new(seed, &suffixes[..polys.len()]);
-        fill(simd, batch, polys, reject_bounded::<P>);
+        fill(simd, batch, polys, &mut blocks, reject_bounded::<P>);
     }
 }
 
 /// Expands `seed` and the counter `kappa` into the mask `y`, whose coefficients are residues
 /// of numbers above `-gamma1` and at most `gamma1` (FIPS 204, Algorithm 34).
 ///
+/// `encoded` receives the encodings of the polynomials, which are as secret as the mask. A
+/// caller that draws several masks passes the same buffer and zeroizes it once.
+///
 /// # Panics
 ///
 /// Panics if `y` holds more than [STREAMS] polynomials.
-pub fn expand_mask<S: Simd, P: Parameters>(simd: S, seed: &[u8; 64], kappa: u16, y: &mut [Poly]) {
+pub fn expand_mask<S: Simd, P: Parameters>(
+    simd: S,
+    seed: &[u8; 64],
+    kappa: u16,
+    y: &mut [Poly],
+    encoded: &mut [[u8; MASK_BYTES]; STREAMS],
+) {
     let mut suffixes = [[0; 2]; STREAMS];
     let suffixes = &mut suffixes[..y.len()];
     for (suffix, index) in suffixes.iter_mut().zip(kappa..) {
         *suffix = index.to_le_bytes();
     }
     let mut batch = Batch::<SHAKE256>::new(seed, suffixes);
-    let mut blocks = Zeroizing::new([[0; SHAKE256]; STREAMS]);
-    let mut encoded = Zeroizing::new([[0; MASK_BLOCKS * SHAKE256]; STREAMS]);
-    for block in 0..MASK_BLOCKS {
-        batch.squeeze(simd, &mut *blocks);
-        for (encoded, block_bytes) in encoded.iter_mut().zip(&*blocks) {
-            encoded[block * SHAKE256..][..SHAKE256].copy_from_slice(block_bytes);
-        }
+    for offset in (0..MASK_BYTES).step_by(SHAKE256) {
+        batch.squeeze(simd, encoded, offset);
     }
     let len = N * P::Z_BITS as usize / 8;
     for (poly, encoded) in y.iter_mut().zip(&*encoded) {
@@ -157,19 +166,26 @@ pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8]) -> Poly
     let mut squeeze = shake.finish();
 
     // The first eight bytes give the signs, and each byte after them is a candidate position.
-    let mut signs = [0; 8];
-    squeeze.squeeze(simd, &mut signs);
-    let mut signs = u64::from_le_bytes(signs);
+    let mut block = [0; SHAKE256];
+    squeeze.squeeze(simd, &mut block);
+    let (signs, _) = block.split_first_chunk().expect("a block holds the signs");
+    let mut signs = u64::from_le_bytes(*signs);
+    let mut read = signs.to_le_bytes().len();
     let mut c = Poly::ZERO;
     for i in N - P::TAU..N {
         // Pick a position at most `i`, move its coefficient to `i`, and put the next sign
         // there, which leaves each choice of `tau` positions as likely as any other.
-        let mut position = [0];
-        squeeze.squeeze(simd, &mut position);
-        while usize::from(position[0]) > i {
-            squeeze.squeeze(simd, &mut position);
-        }
-        let position = usize::from(position[0]);
+        let position = loop {
+            if read == block.len() {
+                squeeze.squeeze(simd, &mut block);
+                read = 0;
+            }
+            let candidate = usize::from(block[read]);
+            read += 1;
+            if candidate <= i {
+                break candidate;
+            }
+        };
         c.0[i] = c.0[position];
         c.0[position] = if signs & 1 == 1 { Q - 1 } else { 1 };
         signs >>= 1;
@@ -329,7 +345,8 @@ pub mod fuzz {
             let mut s2 = vec![Poly::ZERO; K];
             expand_s::<S, P>(simd, &self.seed, &mut s1, &mut s2);
             let mut y = vec![Poly::ZERO; L];
-            expand_mask::<S, P>(simd, &self.seed, self.kappa, &mut y);
+            let mut encoded = [[0; MASK_BYTES]; STREAMS];
+            expand_mask::<S, P>(simd, &self.seed, self.kappa, &mut y, &mut encoded);
             Expanded {
                 a: a.into_iter().map(Vec::from).collect(),
                 s1,
