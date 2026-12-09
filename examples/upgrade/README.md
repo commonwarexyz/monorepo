@@ -6,10 +6,10 @@ Validators are named by an Ed25519 public key that never changes. The network mo
 classical to post-quantum cryptography at epoch `A`, and the chain keeps finalizing:
 
 ```text
-                  classical                     post-quantum
-  handshake       SAKE V0, X25519, Ed25519 key  SAKE V2, ML-KEM-768, ML-DSA-65 key
-  records         CUPS V0                       CUPS V1
-  certificates    BLS12-381 multisig            ML-DSA-65
+                  Classical                     MlDsa                             FnDsa (--random)
+  handshake       SAKE V0, X25519, Ed25519      SAKE V2 (0), ML-KEM-768, ML-DSA   SAKE V2 (1), ML-KEM-768, FN-DSA
+  records         CUPS V0                       CUPS V1                           CUPS V1
+  certificates    BLS12-381 multisig            ML-DSA-65                         FN-DSA-512
 ```
 
 A node that moves from `A-1` to `A` while running keeps accepting classical handshakes until it
@@ -72,5 +72,8 @@ validators dial the observer at port 3004 under the post-quantum suite, which it
 Each node logs `entered epoch` with the cryptography of each epoch it enters, and `connected`
 with the handshake of each connection. A validator stopped before the upgrade and started after
 it enters each epoch it missed in turn and catches up.
+
+Pass `--random` on every node to pick among all three eras (`Classical`, `MlDsa`, and `FnDsa`)
+at each epoch boundary from the digest of the previous epoch's last block.
 
 Each node keeps its storage in `./data/node-<index>`. Remove `./data` to start a new network.
