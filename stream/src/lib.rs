@@ -32,19 +32,13 @@ commonware_macros::stability_scope!(BETA {
     impl<P> SakeCupsSuite<P> {
         /// Returns the suite of a peer named by the key it holds. It names no versions.
         pub const fn keyed() -> Self {
-            Self {
-                handshake: sake::Suite::Keyed { version: None },
-                version: None,
-            }
+            Self::new(sake::Suite::Keyed { version: None })
         }
 
         /// Returns the suite of a peer whose name is a label for `key`, run at SAKE V2 with
         /// `scheme`. It names no CUPS version.
         pub const fn labeled(key: P, scheme: u8) -> Self {
-            Self {
-                handshake: sake::Suite::Labeled { key, scheme },
-                version: None,
-            }
+            Self::new(sake::Suite::Labeled { key, scheme })
         }
     }
 

@@ -126,6 +126,22 @@ pub struct Suite<H> {
     pub version: Option<Version>,
 }
 
+impl<H> Suite<H> {
+    /// Returns a suite that runs `handshake` with the configured record version.
+    pub const fn new(handshake: H) -> Self {
+        Self {
+            handshake,
+            version: None,
+        }
+    }
+
+    /// Sets the record version to run with the peer.
+    pub const fn with_version(mut self, version: Version) -> Self {
+        self.version = Some(version);
+        self
+    }
+}
+
 /// [Upgrader] that runs handshake `H`, then exchanges records of one [Version] sealed by `C`.
 ///
 /// Its [Suite] pairs the handshake's suite with the record version to run with one peer. A
