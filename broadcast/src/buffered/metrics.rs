@@ -1,19 +1,19 @@
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     Metrics as RuntimeMetrics,
     telemetry::metrics::{CounterFamily, EncodeStruct, Gauge, MetricsExt as _, status},
 };
+use commonware_utils::Array;
 
 /// Per-sequencer label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Sequencer<P: PublicKey> {
-    pub sequencer: P,
+pub struct Sequencer<N: Array> {
+    pub sequencer: N,
 }
 
 /// Metrics for the [super::Engine]
-pub struct Metrics<P: PublicKey> {
+pub struct Metrics<N: Array> {
     /// Number of broadcasts received by peer
-    pub peer: CounterFamily<Sequencer<P>>,
+    pub peer: CounterFamily<Sequencer<N>>,
     /// Number of received messages by status
     pub receive: status::Counter,
     /// Number of `subscribe` requests by status
@@ -25,7 +25,7 @@ pub struct Metrics<P: PublicKey> {
     pub waiters: Gauge,
 }
 
-impl<P: PublicKey> Metrics<P> {
+impl<N: Array> Metrics<N> {
     /// Create and return a new set of metrics, registered with the given context.
     pub fn init<E: RuntimeMetrics>(context: &E) -> Self {
         Self {

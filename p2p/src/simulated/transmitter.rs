@@ -1,8 +1,7 @@
 use super::bandwidth::{self, Flow, Rate};
 use crate::Channel;
-use commonware_cryptography::PublicKey;
 use commonware_runtime::IoBuf;
-use commonware_utils::{BigRationalExt, SystemTimeExt, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, BigRationalExt, SystemTimeExt, time::SYSTEM_TIME_PRECISION};
 use num_rational::BigRational;
 use num_traits::Zero;
 use std::{
@@ -13,19 +12,19 @@ use tracing::trace;
 
 /// Message that is waiting to be delivered.
 #[derive(Clone, Debug)]
-pub struct Completion<P: PublicKey> {
-    pub origin: P,
-    pub recipient: P,
+pub struct Completion<N: Array> {
+    pub origin: N,
+    pub recipient: N,
     pub channel: Channel,
     pub message: IoBuf,
     pub deliver_at: Option<SystemTime>,
 }
 
-impl<P: PublicKey> Completion<P> {
+impl<N: Array> Completion<N> {
     /// Creates a completion for a delivered message.
     const fn delivered(
-        origin: P,
-        recipient: P,
+        origin: N,
+        recipient: N,
         channel: Channel,
         message: IoBuf,
         deliver_at: SystemTime,
@@ -40,7 +39,7 @@ impl<P: PublicKey> Completion<P> {
     }
 
     /// Creates a completion for a dropped message.
-    const fn dropped(origin: P, recipient: P, channel: Channel, message: IoBuf) -> Self {
+    const fn dropped(origin: N, recipient: N, channel: Channel, message: IoBuf) -> Self {
         Self {
             origin,
             recipient,
@@ -78,9 +77,9 @@ struct Bandwidth {
 
 /// Status of a flow (a single transmission request).
 #[derive(Clone, Debug)]
-struct Status<P: PublicKey> {
-    origin: P,
-    recipient: P,
+struct Status<N: Array> {
+    origin: N,
+    recipient: N,
     latency: Duration,
     channel: Channel,
     message: IoBuf,
@@ -107,21 +106,21 @@ struct Status<P: PublicKey> {
 ///   for another outer tick. Flows that finish as a result are finalized in the same pass.
 ///   `schedule` keeps track of the earliest queued start time so `next` always reflects both
 ///   bandwidth expiries and queue readiness.
-pub struct State<P: PublicKey> {
-    bandwidth_caps: BTreeMap<P, Bandwidth>,
+pub struct State<N: Array> {
+    bandwidth_caps: BTreeMap<N, Bandwidth>,
     next_flow_id: u64,
-    assign_sequences: BTreeMap<(P, P), u128>,
-    active_flows: BTreeMap<(P, P), u64>,
-    all_flows: BTreeMap<u64, Status<P>>,
-    queued: BTreeMap<(P, P), VecDeque<Queued>>,
-    last_arrival_complete: BTreeMap<(P, P), SystemTime>,
+    assign_sequences: BTreeMap<(N, N), u128>,
+    active_flows: BTreeMap<(N, N), u64>,
+    all_flows: BTreeMap<u64, Status<N>>,
+    queued: BTreeMap<(N, N), VecDeque<Queued>>,
+    last_arrival_complete: BTreeMap<(N, N), SystemTime>,
     next_bandwidth_event: Option<SystemTime>,
     next_transmission_ready: Option<SystemTime>,
-    expected_sequences: BTreeMap<(P, P), u128>,
-    buffered: BTreeMap<(P, P), BTreeMap<u128, Buffered>>,
+    expected_sequences: BTreeMap<(N, N), u128>,
+    buffered: BTreeMap<(N, N), BTreeMap<u128, Buffered>>,
 }
 
-impl<P: PublicKey> State<P> {
+impl<N: Array> State<N> {
     /// Creates a new scheduler.
     pub const fn new() -> Self {
         Self {
@@ -143,10 +142,10 @@ impl<P: PublicKey> State<P> {
     pub fn limit(
         &mut self,
         now: SystemTime,
-        peer: &P,
+        peer: &N,
         egress: Option<usize>,
         ingress: Option<usize>,
-    ) -> Vec<Completion<P>> {
+    ) -> Vec<Completion<N>> {
         // Update bandwidth limits
         self.bandwidth_caps.insert(
             peer.clone(),
@@ -166,14 +165,14 @@ impl<P: PublicKey> State<P> {
     }
 
     /// Returns the egress bandwidth limit for `peer`.
-    fn egress_cap(&self, peer: &P) -> Option<u128> {
+    fn egress_cap(&self, peer: &N) -> Option<u128> {
         self.bandwidth_caps
             .get(peer)
             .and_then(|limits| limits.egress)
     }
 
     /// Returns the ingress bandwidth limit for `peer`.
-    fn ingress_cap(&self, peer: &P) -> Option<u128> {
+    fn ingress_cap(&self, peer: &N) -> Option<u128> {
         self.bandwidth_caps
             .get(peer)
             .and_then(|limits| limits.ingress)
@@ -190,7 +189,7 @@ impl<P: PublicKey> State<P> {
     }
 
     /// Advances the simulation to `now`, draining any completed transmissions.
-    pub fn advance(&mut self, now: SystemTime) -> Vec<Completion<P>> {
+    pub fn advance(&mut self, now: SystemTime) -> Vec<Completion<N>> {
         // Process all events until we arrive at now
         let mut completions = Vec::new();
         loop {
@@ -232,13 +231,13 @@ impl<P: PublicKey> State<P> {
     pub fn enqueue(
         &mut self,
         now: SystemTime,
-        origin: P,
-        recipient: P,
+        origin: N,
+        recipient: N,
         channel: Channel,
         message: IoBuf,
         latency: Duration,
         should_deliver: bool,
-    ) -> Vec<Completion<P>> {
+    ) -> Vec<Completion<N>> {
         if self.bandwidth_caps.is_empty() {
             return self.fulfill_unconstrained(
                 now,
@@ -271,13 +270,13 @@ impl<P: PublicKey> State<P> {
     fn fulfill_unconstrained(
         &mut self,
         now: SystemTime,
-        origin: P,
-        recipient: P,
+        origin: N,
+        recipient: N,
         channel: Channel,
         message: IoBuf,
         latency: Duration,
         should_deliver: bool,
-    ) -> Vec<Completion<P>> {
+    ) -> Vec<Completion<N>> {
         let key = (origin.clone(), recipient.clone());
         let last_arrival = self.last_arrival_complete.get(&key).cloned();
 
@@ -340,9 +339,9 @@ impl<P: PublicKey> State<P> {
     }
 
     /// Awakens any queued transmissions that have become ready to send at `now`.
-    fn wake(&mut self, now: SystemTime) -> Vec<Completion<P>> {
+    fn wake(&mut self, now: SystemTime) -> Vec<Completion<N>> {
         // Collect all queued keys
-        let queued_keys: Vec<(P, P)> = self.queued.keys().cloned().collect();
+        let queued_keys: Vec<(N, N)> = self.queued.keys().cloned().collect();
 
         // Check the ready_at values for each queued item
         let mut ready_pairs = Vec::new();
@@ -376,9 +375,9 @@ impl<P: PublicKey> State<P> {
 
     /// Recomputes bandwidth allocations and removes the flows that finished in the interval,
     /// returning them for `finish`.
-    fn rebalance(&mut self, now: SystemTime) -> Vec<(u64, Status<P>)> {
-        let mut active: Vec<Flow<P>> = Vec::new();
-        let mut finished: Vec<(u64, Status<P>)> = self
+    fn rebalance(&mut self, now: SystemTime) -> Vec<(u64, Status<N>)> {
+        let mut active: Vec<Flow<N>> = Vec::new();
+        let mut finished: Vec<(u64, Status<N>)> = self
             .all_flows
             .extract_if(.., |&flow_id, meta| {
                 // Account for bytes already in flight since the last tick
@@ -412,8 +411,8 @@ impl<P: PublicKey> State<P> {
             return finished;
         }
 
-        let mut egress_cap = |pk: &P| self.egress_cap(pk);
-        let mut ingress_cap = |pk: &P| self.ingress_cap(pk);
+        let mut egress_cap = |pk: &N| self.egress_cap(pk);
+        let mut ingress_cap = |pk: &N| self.ingress_cap(pk);
         let allocations = bandwidth::allocate(&active, &mut egress_cap, &mut ingress_cap);
         let mut earliest: Option<Duration> = None;
         for (flow_id, rate) in allocations {
@@ -453,9 +452,9 @@ impl<P: PublicKey> State<P> {
     /// Finalizes finished flows and starts follow-on work.
     fn finish(
         &mut self,
-        mut finished: Vec<(u64, Status<P>)>,
+        mut finished: Vec<(u64, Status<N>)>,
         now: SystemTime,
-    ) -> Vec<Completion<P>> {
+    ) -> Vec<Completion<N>> {
         // Flows that finish at one instant are finalized in the order they started, which is
         // ascending flow id.
         finished.sort_unstable_by_key(|(flow_id, _)| *flow_id);
@@ -504,13 +503,13 @@ impl<P: PublicKey> State<P> {
     /// Records the outcome of a transmission, handling sequencing and delivery bookkeeping.
     fn register_completion(
         &mut self,
-        origin: P,
-        recipient: P,
+        origin: N,
+        recipient: N,
         channel: Channel,
         message: IoBuf,
         arrival_complete_at: SystemTime,
         sequence: Option<u128>,
-    ) -> Vec<Completion<P>> {
+    ) -> Vec<Completion<N>> {
         let key = (origin.clone(), recipient.clone());
         self.last_arrival_complete.insert(key, arrival_complete_at);
 
@@ -535,11 +534,11 @@ impl<P: PublicKey> State<P> {
     /// Buffers an arrival until preceding transmissions are released.
     fn stash(
         &mut self,
-        origin: P,
-        recipient: P,
+        origin: N,
+        recipient: N,
         seq: u128,
         buffered: Buffered,
-    ) -> Vec<Completion<P>> {
+    ) -> Vec<Completion<N>> {
         let key = (origin, recipient);
         self.buffered
             .entry(key.clone())
@@ -549,7 +548,7 @@ impl<P: PublicKey> State<P> {
     }
 
     /// Emits any pending deliveries for the given pair whose sequence is now in order.
-    fn drain(&mut self, key: (P, P)) -> Vec<Completion<P>> {
+    fn drain(&mut self, key: (N, N)) -> Vec<Completion<N>> {
         let expected_entry = self.expected_sequences.entry(key.clone()).or_insert(0);
         let mut delivered = Vec::new();
 
@@ -581,7 +580,7 @@ impl<P: PublicKey> State<P> {
     /// Updates `next_transmission_ready` by peeking at each queue head.
     fn schedule(&mut self, now: SystemTime) {
         // Collect all queued keys
-        let queued_keys: Vec<(P, P)> = self.queued.keys().cloned().collect();
+        let queued_keys: Vec<(N, N)> = self.queued.keys().cloned().collect();
 
         // Check the ready_at values for each queued item
         let mut next_ready: Option<SystemTime> = None;
@@ -607,7 +606,7 @@ impl<P: PublicKey> State<P> {
 
     /// Attempts to start a new flow for the pair, returning the flows that finished in the
     /// rebalance this triggers.
-    fn launch(&mut self, origin: P, recipient: P, now: SystemTime) -> Vec<(u64, Status<P>)> {
+    fn launch(&mut self, origin: N, recipient: N, now: SystemTime) -> Vec<(u64, Status<N>)> {
         let key = (origin.clone(), recipient.clone());
         if self.active_flows.contains_key(&key) {
             return Vec::new();
@@ -649,12 +648,12 @@ impl<P: PublicKey> State<P> {
     /// Materializes a flow record and rebalances, returning the flows that finished.
     fn begin(
         &mut self,
-        origin: P,
-        recipient: P,
+        origin: N,
+        recipient: N,
         flow_id: u64,
         entry: Queued,
         now: SystemTime,
-    ) -> Vec<(u64, Status<P>)> {
+    ) -> Vec<(u64, Status<N>)> {
         let Queued {
             channel,
             message,
@@ -698,7 +697,7 @@ impl<P: PublicKey> State<P> {
     }
 
     /// Returns the next sequence identifier used to preserve FIFO delivery per link.
-    fn increment(&mut self, origin: &P, recipient: &P) -> u128 {
+    fn increment(&mut self, origin: &N, recipient: &N) -> u128 {
         let key = (origin.clone(), recipient.clone());
         let counter = self.assign_sequences.entry(key).or_insert(0);
         let seq = *counter;

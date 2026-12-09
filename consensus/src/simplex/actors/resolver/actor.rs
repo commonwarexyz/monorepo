@@ -308,7 +308,7 @@ impl<
         kind: Kind,
         target: Option<S::PublicKey>,
     ) where
-        R: TargetedResolver<Key = U64, Subscriber = Ask, PublicKey = S::PublicKey>,
+        R: TargetedResolver<Key = U64, Subscriber = Ask, Name = S::PublicKey>,
     {
         if view >= proposal || self.state.settled(view, kind) {
             return;
@@ -649,7 +649,7 @@ mod tests {
     }
 
     impl TargetedResolver for RecordingResolver {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn fetch_targeted(
             &mut self,

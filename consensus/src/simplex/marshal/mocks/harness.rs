@@ -1979,7 +1979,7 @@ impl TestHarness for StandardHarness {
         let resolver = resolver::init(context.child("resolver"), resolver_cfg, backfill);
 
         let broadcast_config = buffered::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             mailbox_size: config.mailbox_size,
             deque_size: 10,
             priority: false,
@@ -2217,7 +2217,7 @@ impl TestHarness for StandardHarness {
         let resolver = resolver::init(context.child("resolver"), resolver_cfg, backfill);
 
         let broadcast_config = buffered::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             mailbox_size: config.mailbox_size,
             deque_size: 10,
             priority: false,

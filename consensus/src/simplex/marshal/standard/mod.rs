@@ -6892,12 +6892,12 @@ mod tests {
     }
 
     impl TargetedResolver for RecordingResolver {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn fetch_targeted(
             &mut self,
             fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-            targets: NonEmptyVec<Self::PublicKey>,
+            targets: NonEmptyVec<Self::Name>,
         ) -> Feedback {
             self.targeted.lock().push((fetch.into().key, targets));
             Feedback::Ok
@@ -6905,7 +6905,7 @@ mod tests {
 
         fn fetch_all_targeted<F>(
             &mut self,
-            fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+            fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
         ) -> Feedback
         where
             F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
@@ -10602,7 +10602,7 @@ mod tests {
             .expect("failed to initialize finalized blocks archive");
 
             let broadcast_config = buffered::Config {
-                public_key: me.clone(),
+                name: me.clone(),
                 mailbox_size: NZUsize!(100),
                 deque_size: 10,
                 priority: false,
