@@ -22,7 +22,7 @@
 
 use super::{
     field::{self, NEG_Q_INV, Q, mul_shoup, reduce_once},
-    poly::{N, Poly},
+    poly::{MAX_LANES, N, Poly},
 };
 use commonware_simd::Simd;
 
@@ -42,9 +42,6 @@ const ZETAS: [u32; N] = {
 
 /// Bound of the outputs of [forward]: each of the eight levels adds `2q` to an input below `q`.
 pub const FORWARD_BOUND: u32 = 17 * Q;
-
-/// The most lanes of a `u32` vector on any backend.
-const MAX_LANES: usize = 16;
 
 /// The factors that one level of a transform multiplies by, one per butterfly in memory order.
 ///

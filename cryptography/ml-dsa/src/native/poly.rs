@@ -1,9 +1,14 @@
 //! Polynomials of the ring `Z_q[X] / (X^256 + 1)`.
 
+use super::field::{Q, reduce_once};
+use commonware_simd::Simd;
 use zeroize::Zeroize;
 
 /// Number of coefficients of a polynomial.
 pub const N: usize = 256;
+
+/// The most lanes of a `u32` vector on any backend.
+pub const MAX_LANES: usize = 16;
 
 /// A polynomial as its coefficients or, in the domain of the NTT, as its values.
 ///
@@ -23,10 +28,88 @@ impl Zeroize for Poly {
     }
 }
 
+/// Replaces each vector of the coefficients of `a` with `f` of it and of the vector of `b` at
+/// the same position.
+///
+/// # Panics
+///
+/// Panics if `a` and `b` differ in length.
+#[inline(always)]
+pub fn zip<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly], f: impl Fn(S::U32, S::U32) -> S::U32) {
+    assert_eq!(a.len(), b.len());
+    for (a, b) in a.iter_mut().zip(b) {
+        let vectors =
+            a.0.chunks_exact_mut(S::U32_LANES)
+                .zip(b.0.chunks_exact(S::U32_LANES));
+        for (a, b) in vectors {
+            simd.u32_store(f(simd.u32_load(a), simd.u32_load(b)), a);
+        }
+    }
+}
+
+/// Adds `b` to `a`. Coefficients must be below `q`, and so are the sums.
+pub fn add<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            zip(
+                simd,
+                a,
+                b,
+                #[inline(always)]
+                |a, b| reduce_once(simd, simd.u32_add(a, b)),
+            )
+        },
+    )
+}
+
+/// Subtracts `b` from `a`. Coefficients must be below `q`, and so are the differences.
+pub fn sub<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            zip(
+                simd,
+                a,
+                b,
+                #[inline(always)]
+                |a, b| reduce_once(simd, simd.u32_sub(simd.u32_add(a, simd.u32_splat(Q)), b)),
+            )
+        },
+    )
+}
+
+/// Returns the largest absolute value of the coefficients of `polys`, where a coefficient above
+/// `(q - 1) / 2` stands for the negative number `q` below it (the infinity norm of FIPS 204,
+/// Section 2.3).
+///
+/// Coefficients must be below `q`. The time taken does not depend on them.
+pub fn norm<S: Simd>(simd: S, polys: &[Poly]) -> u32 {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            let mut largest = simd.u32_splat(0);
+            for poly in polys {
+                for lanes in poly.0.chunks_exact(S::U32_LANES) {
+                    let value = simd.u32_load(lanes);
+                    let negated = simd.u32_sub(simd.u32_splat(Q), value);
+                    largest = simd.u32_max(largest, simd.u32_min(value, negated));
+                }
+            }
+            let mut lanes = [0; MAX_LANES];
+            simd.u32_store(largest, &mut lanes);
+            lanes.into_iter().fold(0, u32::max)
+        },
+    )
+}
+
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz {
+    //! Draws of polynomials and checks of their arithmetic.
+
     use super::*;
-    use arbitrary::Unstructured;
+    use crate::native::backends::{self, Kernel};
+    use arbitrary::{Arbitrary, Unstructured};
 
     /// Draws a polynomial with every coefficient below `bound`.
     ///
@@ -60,5 +143,73 @@ pub mod fuzz {
             }
         }
         Ok(poly)
+    }
+
+    /// Draws `len` polynomials with [poly].
+    pub fn polys(u: &mut Unstructured<'_>, len: usize, bound: u32) -> arbitrary::Result<Vec<Poly>> {
+        (0..len).map(|_| poly(u, bound)).collect()
+    }
+
+    /// Runs [add], [sub], and [norm] on two vectors of polynomials.
+    struct Arithmetic(Vec<Poly>, Vec<Poly>);
+
+    impl Kernel for Arithmetic {
+        type Output = (Vec<Poly>, Vec<Poly>, u32);
+
+        fn run<S: Simd>(&self, simd: S) -> Self::Output {
+            let mut sum = self.0.clone();
+            add(simd, &mut sum, &self.1);
+            let mut difference = self.0.clone();
+            sub(simd, &mut difference, &self.1);
+            (sum, difference, norm(simd, &self.0))
+        }
+    }
+
+    /// A check of polynomial arithmetic on every backend.
+    #[derive(Debug, Arbitrary)]
+    pub enum Plan {
+        /// Check [add], [sub], and [norm] against one coefficient at a time.
+        Arithmetic,
+    }
+
+    impl Plan {
+        /// Runs the check on inputs drawn from `u`.
+        pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+            match self {
+                Self::Arithmetic => {
+                    let len = u.int_in_range(0..=2)?;
+                    let (a, b) = (polys(u, len, Q)?, polys(u, len, Q)?);
+                    let (sum, difference, largest) =
+                        backends::run(&Arithmetic(a.clone(), b.clone()));
+                    for (((a, b), sum), difference) in a.iter().zip(&b).zip(&sum).zip(&difference) {
+                        for i in 0..N {
+                            assert_eq!(sum.0[i], (a.0[i] + b.0[i]) % Q);
+                            assert_eq!(difference.0[i], (a.0[i] + Q - b.0[i]) % Q);
+                        }
+                    }
+                    let expected = a
+                        .iter()
+                        .flat_map(|poly| poly.0)
+                        .map(|value| value.min(Q - value))
+                        .max();
+                    assert_eq!(largest, expected.unwrap_or(0));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Plan;
+        use commonware_invariants::minifuzz;
+
+        #[test]
+        fn minifuzz_arithmetic() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(1024)
+                .test(|u| Plan::Arithmetic.run(u));
+        }
     }
 }

@@ -1,0 +1,410 @@
+//! Splits of a coefficient into high and low bits, and the hints that correct high bits (FIPS
+//! 204, Section 7.4).
+//!
+//! Every kernel takes coefficients below `q`. A signed result, such as the low bits, is returned
+//! as its residue below `q`.
+
+use super::{
+    field::{Q, reduce_once},
+    params::{D, Parameters},
+    poly::{self, MAX_LANES, Poly},
+};
+use commonware_simd::Simd;
+
+/// Returns the residue below `q` of each lane, a two's complement number between `-q` and `q`.
+#[inline(always)]
+fn residue<S: Simd>(simd: S, signed: S::U32) -> S::U32 {
+    // Adding `q` to a negative lane wraps to a smaller word.
+    simd.u32_min(signed, simd.u32_add(signed, simd.u32_splat(Q)))
+}
+
+/// Returns the high bits `r1` of each lane `r` (FIPS 204, Algorithm 37).
+///
+/// `r1` is `r / (2 * gamma2)` rounded to the nearest integer, with the largest quotient wrapped
+/// to zero. The kernel divides in two steps, by 128 and then by `2 * gamma2 / 128`, with
+/// multiplications that are exact for every `r` below `q`.
+#[inline(always)]
+fn high<S: Simd, P: Parameters>(simd: S, r: S::U32) -> S::U32 {
+    let r = simd.u32_shr::<7>(simd.u32_add(r, simd.u32_splat(127)));
+    if P::GAMMA2 == (Q - 1) / 32 {
+        let product = simd.u32_mul(r, simd.u32_splat(1025));
+        let quotient = simd.u32_shr::<22>(simd.u32_add(product, simd.u32_splat(1 << 21)));
+        simd.u32_and(quotient, simd.u32_splat(15))
+    } else {
+        let product = simd.u32_mul(r, simd.u32_splat(11275));
+        let quotient = simd.u32_shr::<24>(simd.u32_add(product, simd.u32_splat(1 << 23)));
+
+        // Subtracting 44 from a smaller quotient wraps to a larger word.
+        simd.u32_min(quotient, simd.u32_sub(quotient, simd.u32_splat(44)))
+    }
+}
+
+/// Returns the low bits `r0` of each lane `r`, given its high bits (FIPS 204, Algorithm 38).
+///
+/// `r0` is between `-gamma2` and `gamma2`, and the lane returned is its residue below `q`.
+#[inline(always)]
+fn low<S: Simd, P: Parameters>(simd: S, r: S::U32, high: S::U32) -> S::U32 {
+    // Where the high bits wrapped to zero, `r0` is `r - q`, whose residue is `r` itself.
+    residue(
+        simd,
+        simd.u32_sub(r, simd.u32_mul(high, simd.u32_splat(2 * P::GAMMA2))),
+    )
+}
+
+/// Splits each coefficient `t` into `t1 * 2^d + t0` with `t0` between `-2^(d-1)` and `2^(d-1)`
+/// (FIPS 204, Algorithm 35).
+///
+/// `t` becomes `t0`, and `t1` receives the high part.
+///
+/// # Panics
+///
+/// Panics if `t` and `t1` differ in length.
+pub fn power2round<S: Simd>(simd: S, t: &mut [Poly], t1: &mut [Poly]) {
+    assert_eq!(t.len(), t1.len());
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            for (t, t1) in t.iter_mut().zip(t1.iter_mut()) {
+                let vectors =
+                    t.0.chunks_exact_mut(S::U32_LANES)
+                        .zip(t1.0.chunks_exact_mut(S::U32_LANES));
+                for (t, t1) in vectors {
+                    let value = simd.u32_load(t);
+                    let rounded = simd.u32_add(value, simd.u32_splat((1 << (D - 1)) - 1));
+                    let high = simd.u32_shr::<D>(rounded);
+                    let low = simd.u32_sub(value, simd.u32_shl::<D>(high));
+                    simd.u32_store(residue(simd, low), t);
+                    simd.u32_store(high, t1);
+                }
+            }
+        },
+    )
+}
+
+/// Sets `output` to the high bits of each coefficient of `r` (FIPS 204, Algorithm 37).
+pub fn high_bits<S: Simd, P: Parameters>(simd: S, r: &[Poly], output: &mut [Poly]) {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            poly::zip(
+                simd,
+                output,
+                r,
+                #[inline(always)]
+                |_, r| high::<S, P>(simd, r),
+            )
+        },
+    )
+}
+
+/// Sets `output` to the low bits of each coefficient of `r` (FIPS 204, Algorithm 38).
+pub fn low_bits<S: Simd, P: Parameters>(simd: S, r: &[Poly], output: &mut [Poly]) {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            poly::zip(
+                simd,
+                output,
+                r,
+                #[inline(always)]
+                |_, r| low::<S, P>(simd, r, high::<S, P>(simd, r)),
+            )
+        },
+    )
+}
+
+/// Marks in `hint`, with a one, each coefficient whose high bits change when `z` is added to
+/// `r`, and returns how many it marks.
+///
+/// This is `MakeHint(-z, r + z)` of FIPS 204, Algorithm 39.
+///
+/// # Panics
+///
+/// Panics if the three slices differ in length.
+pub fn make_hint<S: Simd, P: Parameters>(
+    simd: S,
+    r: &[Poly],
+    z: &[Poly],
+    hint: &mut [Poly],
+) -> usize {
+    assert_eq!(r.len(), z.len());
+    assert_eq!(r.len(), hint.len());
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            let mut count = simd.u32_splat(0);
+            for ((r, z), hint) in r.iter().zip(z).zip(hint.iter_mut()) {
+                let vectors =
+                    r.0.chunks_exact(S::U32_LANES)
+                        .zip(z.0.chunks_exact(S::U32_LANES))
+                        .zip(hint.0.chunks_exact_mut(S::U32_LANES));
+                for ((r, z), hint) in vectors {
+                    let r = simd.u32_load(r);
+                    let moved = reduce_once(simd, simd.u32_add(r, simd.u32_load(z)));
+                    let difference = simd.u32_xor(high::<S, P>(simd, r), high::<S, P>(simd, moved));
+
+                    // High bits are below 64, so adding 63 carries into bit 6 unless they are
+                    // equal.
+                    let changed = simd.u32_shr::<6>(simd.u32_add(difference, simd.u32_splat(63)));
+                    count = simd.u32_add(count, changed);
+                    simd.u32_store(changed, hint);
+                }
+            }
+            let mut lanes = [0; MAX_LANES];
+            simd.u32_store(count, &mut lanes);
+            lanes.into_iter().sum::<u32>() as usize
+        },
+    )
+}
+
+/// Replaces each coefficient of `r` with its high bits, moved one step toward its low bits
+/// where `hint` holds a one (FIPS 204, Algorithm 40).
+///
+/// # Panics
+///
+/// Panics if `hint` and `r` differ in length.
+pub fn use_hint<S: Simd, P: Parameters>(simd: S, hint: &[Poly], r: &mut [Poly]) {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            poly::zip(
+                simd,
+                r,
+                hint,
+                #[inline(always)]
+                |r, hint| {
+                    let high = high::<S, P>(simd, r);
+                    let low = low::<S, P>(simd, r, high);
+
+                    // The low bits are positive when their residue is between 1 and
+                    // `gamma2`. Either difference is negative otherwise.
+                    let above = simd.u32_sub(simd.u32_splat(P::GAMMA2), low);
+                    let below = simd.u32_sub(low, simd.u32_splat(1));
+                    let nonpositive = simd.u32_shr::<31>(simd.u32_or(above, below));
+
+                    // Step up for positive low bits and down otherwise, where the hint is set.
+                    let step =
+                        simd.u32_sub(simd.u32_splat(1), simd.u32_add(nonpositive, nonpositive));
+                    let moved = simd.u32_add(high, simd.u32_mul(hint, step));
+
+                    // Wrap a step below zero or past the largest value.
+                    if P::HIGH_VALUES == 16 {
+                        simd.u32_and(moved, simd.u32_splat(15))
+                    } else {
+                        let values = simd.u32_splat(P::HIGH_VALUES);
+                        let moved = simd.u32_min(moved, simd.u32_add(moved, values));
+                        simd.u32_min(moved, simd.u32_sub(moved, values))
+                    }
+                },
+            )
+        },
+    )
+}
+
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz {
+    //! Checks of the rounding kernels against the algorithms of FIPS 204 on signed integers.
+
+    use super::*;
+    use crate::{
+        MlDsa44, MlDsa65,
+        native::{
+            backends::{self, Kernel},
+            poly::{N, fuzz::polys},
+        },
+    };
+    use arbitrary::{Arbitrary, Unstructured};
+    use core::marker::PhantomData;
+
+    /// FIPS 204, Algorithm 35. Returns `(r1, r0)`.
+    pub fn reference_power2round(r: u32) -> (u32, i64) {
+        let r = i64::from(r);
+        let mut r0 = r % (1 << D);
+        if r0 > 1 << (D - 1) {
+            r0 -= 1 << D;
+        }
+        (((r - r0) >> D) as u32, r0)
+    }
+
+    /// FIPS 204, Algorithm 36. Returns `(r1, r0)`.
+    pub fn reference_decompose<P: Parameters>(r: u32) -> (u32, i64) {
+        let (r, gamma2) = (i64::from(r), i64::from(P::GAMMA2));
+        let mut r0 = r % (2 * gamma2);
+        if r0 > gamma2 {
+            r0 -= 2 * gamma2;
+        }
+        if r - r0 == i64::from(Q) - 1 {
+            (0, r0 - 1)
+        } else {
+            (((r - r0) / (2 * gamma2)) as u32, r0)
+        }
+    }
+
+    /// FIPS 204, Algorithm 40.
+    pub fn reference_use_hint<P: Parameters>(hint: u32, r: u32) -> u32 {
+        let (r1, r0) = reference_decompose::<P>(r);
+        match (hint, r0 > 0) {
+            (0, _) => r1,
+            (_, true) => (r1 + 1) % P::HIGH_VALUES,
+            (_, false) => (r1 + P::HIGH_VALUES - 1) % P::HIGH_VALUES,
+        }
+    }
+
+    /// Returns the residue below `q` of a number between `-q` and `q`.
+    pub fn reference_residue(signed: i64) -> u32 {
+        signed.rem_euclid(i64::from(Q)) as u32
+    }
+
+    /// Runs every kernel on `r`, with `z` as the second input of [make_hint] and of
+    /// [use_hint], reduced to a hint.
+    struct Round<P>(Vec<Poly>, Vec<Poly>, PhantomData<P>);
+
+    /// The output of each kernel, in the order of this module.
+    #[derive(Debug, PartialEq)]
+    struct Rounded {
+        t1: Vec<Poly>,
+        t0: Vec<Poly>,
+        high: Vec<Poly>,
+        low: Vec<Poly>,
+        made: Vec<Poly>,
+        count: usize,
+        used: Vec<Poly>,
+    }
+
+    impl<P: Parameters> Kernel for Round<P> {
+        type Output = Rounded;
+
+        fn run<S: Simd>(&self, simd: S) -> Rounded {
+            let Self(r, z, _) = self;
+            let mut t0 = r.clone();
+            let mut t1 = r.clone();
+            power2round(simd, &mut t0, &mut t1);
+            let mut high = r.clone();
+            high_bits::<S, P>(simd, r, &mut high);
+            let mut low = r.clone();
+            low_bits::<S, P>(simd, r, &mut low);
+            let mut made = r.clone();
+            let count = make_hint::<S, P>(simd, r, z, &mut made);
+            let mut hint = z.clone();
+            for coefficient in hint.iter_mut().flat_map(|hint| &mut hint.0) {
+                *coefficient &= 1;
+            }
+            let mut used = r.clone();
+            use_hint::<S, P>(simd, &hint, &mut used);
+            Rounded {
+                t1,
+                t0,
+                high,
+                low,
+                made,
+                count,
+                used,
+            }
+        }
+    }
+
+    /// Checks every kernel on `r` and `z` against the algorithms of FIPS 204.
+    fn check<P: Parameters>(r: Vec<Poly>, z: Vec<Poly>) {
+        let rounded = backends::run(&Round::<P>(r.clone(), z.clone(), PhantomData));
+        let mut count = 0;
+        for (index, (r, z)) in r.iter().zip(&z).enumerate() {
+            for i in 0..N {
+                let (r, z) = (r.0[i], z.0[i]);
+                let (t1, t0) = reference_power2round(r);
+                assert_eq!(rounded.t1[index].0[i], t1);
+                assert_eq!(rounded.t0[index].0[i], reference_residue(t0));
+                let (r1, r0) = reference_decompose::<P>(r);
+                assert_eq!(rounded.high[index].0[i], r1);
+                assert_eq!(rounded.low[index].0[i], reference_residue(r0));
+                let changed = r1 != reference_decompose::<P>((r + z) % Q).0;
+                assert_eq!(rounded.made[index].0[i], u32::from(changed));
+                count += usize::from(changed);
+                assert_eq!(rounded.used[index].0[i], reference_use_hint::<P>(z & 1, r));
+            }
+        }
+        assert_eq!(rounded.count, count);
+    }
+
+    /// A check of the rounding kernels on every backend.
+    #[derive(Debug, Arbitrary)]
+    pub enum Plan {
+        /// Check every kernel against FIPS 204 with the `gamma2` of ML-DSA-44.
+        Narrow,
+        /// Check every kernel against FIPS 204 with the `gamma2` of ML-DSA-65 and ML-DSA-87.
+        Wide,
+    }
+
+    impl Plan {
+        /// Runs the check on inputs drawn from `u`.
+        pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+            let len = u.int_in_range(0..=2)?;
+            let (r, z) = (polys(u, len, Q)?, polys(u, len, Q)?);
+            match self {
+                Self::Narrow => check::<MlDsa44>(r, z),
+                Self::Wide => check::<MlDsa65>(r, z),
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use commonware_invariants::minifuzz;
+
+        /// Returns every coefficient below `q` in order, the last polynomial padded with zeros.
+        fn every_coefficient() -> Vec<Poly> {
+            let mut coefficients = (0..Q).collect::<Vec<_>>();
+            coefficients.resize(coefficients.len().next_multiple_of(N), 0);
+            coefficients
+                .as_chunks::<N>()
+                .0
+                .iter()
+                .map(|chunk| Poly(*chunk))
+                .collect()
+        }
+
+        /// Checks every kernel on every coefficient, alone and next to a hint.
+        ///
+        /// The divisions of [high] are approximate multiplications, so only a check of every
+        /// input shows that they are exact.
+        #[test]
+        fn every_coefficient_rounds() {
+            let r = every_coefficient();
+
+            // Add one to every coefficient, and one more to make the hint of every second
+            // coefficient differ.
+            let mut z = vec![Poly([1; N]); r.len()];
+            for z in &mut z {
+                for coefficient in z.0.iter_mut().step_by(2) {
+                    *coefficient = 2;
+                }
+            }
+            check::<MlDsa44>(r.clone(), z.clone());
+            check::<MlDsa65>(r.clone(), z.clone());
+
+            // Swap the hints.
+            for coefficient in z.iter_mut().flat_map(|z| &mut z.0) {
+                *coefficient ^= 3;
+            }
+            check::<MlDsa44>(r.clone(), z.clone());
+            check::<MlDsa65>(r, z);
+        }
+
+        #[test]
+        fn minifuzz_narrow() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(256)
+                .test(|u| Plan::Narrow.run(u));
+        }
+
+        #[test]
+        fn minifuzz_wide() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(256)
+                .test(|u| Plan::Wide.run(u));
+        }
+    }
+}

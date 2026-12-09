@@ -9,6 +9,10 @@ pub enum Plan {
     Keccak(crate::native::keccak::fuzz::Plan),
     /// Exercise the number-theoretic transform.
     Ntt(crate::native::ntt::fuzz::Plan),
+    /// Exercise polynomial arithmetic.
+    Poly(crate::native::poly::fuzz::Plan),
+    /// Exercise the splits of coefficients into high and low bits.
+    Round(crate::native::round::fuzz::Plan),
 }
 
 impl Plan {
@@ -17,6 +21,8 @@ impl Plan {
         match self {
             Self::Keccak(plan) => plan.run(u),
             Self::Ntt(plan) => plan.run(u),
+            Self::Poly(plan) => plan.run(u),
+            Self::Round(plan) => plan.run(u),
         }
     }
 }

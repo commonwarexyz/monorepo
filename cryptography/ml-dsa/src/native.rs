@@ -6,7 +6,9 @@
 mod field;
 pub mod keccak;
 pub mod ntt;
-mod poly;
+mod params;
+pub mod poly;
+pub mod round;
 
 #[cfg(any(test, feature = "fuzz"))]
 mod backends;
