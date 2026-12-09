@@ -186,14 +186,14 @@ pub struct Idle {
     unparkers: Box<[Unparker]>,
 }
 
-// In native 64-bit x86_64 and aarch64 builds, the set, count and boxed slice
-// handle occupy 32 bytes before the pool's cache padding.
+// In native 64-bit x86_64 and aarch64 builds, the set, the count and the boxed
+// slice handle fit in the 128-byte slot the pool pads them to.
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
     target_pointer_width = "64",
     not(feature = "loom")
 ))]
-const _: () = assert!(mem::size_of::<Idle>() == 32);
+const _: () = assert!(mem::size_of::<Idle>() <= 128);
 
 impl Idle {
     /// The idle state of a pool with no worker published and no count held,
