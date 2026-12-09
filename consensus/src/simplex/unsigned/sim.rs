@@ -1,17 +1,23 @@
-//! In-process deterministic simulation tests for the pure unsigned Simplex state machine.
+//! In-process deterministic simulation tests for the pure signature-free Simplex state machine.
 //!
 //! Drives `n` state machines with a seeded RNG over lossy channels, periodic summaries,
-//! timeouts, Byzantine strategies, faithful ancestry-gated application answers, and journal
-//! restarts. Checks agreement, view safety, no honest-blocks-honest, summary batch bounds, and
-//! durability ordering after every step, plus notarized/nullified convergence, view alignment, and tip finality after a fair suffix.
+//! timeouts, Byzantine strategies, an application that answers from blocks it fetches by
+//! commitment, and journal restarts, including crashes that keep only part of the journal
+//! sections of a turn. Checks agreement, view safety, no honest-blocks-honest, summary batch
+//! bounds, and durability ordering after every step, plus notarized/nullified convergence, view
+//! alignment, and tip finality after a fair suffix.
 
 use super::{
     scheme::{Certificate, Scheme, fixture},
     state::{BlockReason, Output, State, TimeoutReason},
-    types::{Batch, Candidate, Id, MAX_SUMMARY_BATCHES_PER_TICK, Record, Statement, Vote},
+    tests::{UnsignedReporter, assert_reports_safe},
+    types::{
+        Batch, Candidate, FUTURE_VIEW_BUDGET, Id, MAX_SUMMARY_BATCHES_PER_TICK, Record, Statement,
+        Vote,
+    },
 };
 use crate::{
-    Viewable,
+    Reporter as _, Viewable,
     simplex::{
         elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
         types::{Activity, Context},
@@ -27,6 +33,56 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
 type SimState = State<PublicKey, Sha256Digest, RoundRobinElector<Scheme<PublicKey>>>;
+type SimOutput = Output<PublicKey, Sha256Digest>;
+
+/// Share of the turns with records in two or more journal sections that a torn sync cuts.
+pub(super) const TORN_SYNC_RATE: f64 = 0.5;
+
+/// Seed offset of the RNG that picks torn syncs, so the main RNG stream of a seed is unchanged
+/// until its first torn sync.
+pub(super) const TORN_SYNC_SEED: u64 = 0x7042_5359_4e43;
+
+/// Returns the outputs of one turn that survive a crash during its journal sync, or `None` if
+/// the RNG picks no crash or the records of `outputs` lie in fewer than two journal sections.
+/// The actor syncs the sections of a turn concurrently, so the crash keeps a prefix of the
+/// records of each section, possibly empty or whole. The relays before the first record already
+/// ran. No other effect of the turn ran.
+pub(super) fn torn_sync(
+    outputs: &[SimOutput],
+    rate: f64,
+    rng: &mut ChaCha8Rng,
+) -> Option<Vec<SimOutput>> {
+    let mut sections: BTreeMap<View, usize> = BTreeMap::new();
+    for output in outputs {
+        if let Output::Record(record) = output {
+            *sections.entry(record.view()).or_default() += 1;
+        }
+    }
+    if sections.len() < 2 || !rng.random_bool(rate) {
+        return None;
+    }
+    let mut left: BTreeMap<View, usize> = sections
+        .into_iter()
+        .map(|(view, len)| (view, rng.random_range(0..=len)))
+        .collect();
+    let mut kept = Vec::new();
+    let mut before_records = true;
+    for output in outputs {
+        match output {
+            Output::Relay { .. } if before_records => kept.push(output.clone()),
+            Output::Record(record) => {
+                before_records = false;
+                let left = left.get_mut(&record.view()).expect("section is counted");
+                if *left > 0 {
+                    *left -= 1;
+                    kept.push(output.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(kept)
+}
 
 #[derive(Clone, Debug)]
 enum WireMsg {
@@ -64,9 +120,12 @@ struct HonestNode {
     finalized: BTreeMap<View, Candidate<Sha256Digest>>,
     notarized: BTreeMap<View, BTreeSet<Id>>,
     nullified: BTreeSet<View>,
+    /// Every activity the node reported in a completed turn.
+    reports: Vec<Activity<Scheme<PublicKey>, Sha256Digest>>,
     blocked: BTreeMap<Participant, Vec<BlockReason>>,
     pending_propose: Option<Context<Sha256Digest, PublicKey>>,
-    pending_verify: Option<(View, Id, Sha256Digest)>,
+    /// Pending `verify`: the view, the candidate, and the parent view and payload of its context.
+    pending_verify: Option<(View, Id, (View, Sha256Digest))>,
     pending_certify: BTreeMap<(View, Sha256Digest), Round>,
 }
 
@@ -89,6 +148,7 @@ impl HonestNode {
             finalized: BTreeMap::new(),
             notarized: BTreeMap::new(),
             nullified: BTreeSet::new(),
+            reports: Vec::new(),
             blocked: BTreeMap::new(),
             pending_propose: None,
             pending_verify: None,
@@ -121,6 +181,16 @@ impl HonestNode {
     }
 }
 
+/// A block of the simulated application.
+struct Block {
+    /// Parent view and payload that the block commits to.
+    parent: (View, Sha256Digest),
+    /// Honest nodes that hold the block: its honest producer, the nodes that a test names with
+    /// `publish`, and every node that fetched the block to accept `verify` or to answer
+    /// `certify`. Only an online holder serves the block to another node.
+    holders: BTreeSet<usize>,
+}
+
 struct Sim {
     seed: u64,
     rng: ChaCha8Rng,
@@ -133,11 +203,19 @@ struct Sim {
     nodes: Vec<HonestNode>,
     pool: Vec<InFlight>,
     known_candidates: BTreeMap<Id, Candidate<Sha256Digest>>,
+    /// Blocks that some honest node holds, by payload commitment.
+    blocks: BTreeMap<Sha256Digest, Block>,
     certify_policy: CertifyPolicy,
     byzantine_policy: ByzantinePolicy,
     drop_rate: f64,
     next_payload_nonce: u64,
     trace: Vec<String>,
+    /// Picks torn syncs, apart from `rng`.
+    tear_rng: ChaCha8Rng,
+    /// Whether a turn may end in a torn sync and a restart (adversarial phases only).
+    tear: bool,
+    /// Number of torn syncs.
+    torn_syncs: usize,
 }
 
 impl Sim {
@@ -147,6 +225,25 @@ impl Sim {
         num_byzantine: usize,
         certify_policy: CertifyPolicy,
         byzantine_policy: ByzantinePolicy,
+    ) -> Self {
+        Self::with_elector(
+            seed,
+            n,
+            num_byzantine,
+            certify_policy,
+            byzantine_policy,
+            RoundRobin::default(),
+        )
+    }
+
+    /// Creates a simulation whose nodes elect leaders with `elector`.
+    fn with_elector(
+        seed: u64,
+        n: usize,
+        num_byzantine: usize,
+        certify_policy: CertifyPolicy,
+        byzantine_policy: ByzantinePolicy,
+        elector: RoundRobin<Sha256>,
     ) -> Self {
         let f = N3f1::max_faults(n) as usize;
         assert!(
@@ -165,7 +262,7 @@ impl Sim {
         let mut nodes = Vec::with_capacity(honest_count);
         for (i, scheme) in fx.schemes.iter().enumerate().take(honest_count) {
             let scheme = scheme.clone();
-            let elector = RoundRobin::<Sha256>::default().build(scheme.participants());
+            let elector = elector.clone().build(scheme.participants());
             nodes.push(HonestNode::new(
                 Participant::from_usize(i),
                 epoch,
@@ -186,11 +283,15 @@ impl Sim {
             nodes,
             pool: Vec::new(),
             known_candidates,
+            blocks: BTreeMap::new(),
             certify_policy,
             byzantine_policy,
             drop_rate: 0.0,
             next_payload_nonce: 1,
             trace: Vec::new(),
+            tear_rng: ChaCha8Rng::seed_from_u64(seed ^ TORN_SYNC_SEED),
+            tear: false,
+            torn_syncs: 0,
         };
 
         for i in 0..honest_count {
@@ -260,6 +361,17 @@ impl Sim {
     }
 
     fn process_outputs(&mut self, idx: usize, outputs: Vec<Output<PublicKey, Sha256Digest>>) {
+        if self.tear
+            && let Some(kept) = torn_sync(&outputs, TORN_SYNC_RATE, &mut self.tear_rng)
+        {
+            // The node crashes during the sync of this turn and restarts.
+            self.torn_syncs += 1;
+            self.log(format!("node {idx} torn sync"));
+            self.process_outputs_inner(idx, kept, false);
+            let out = self.nodes[idx].restart_from_journal(self.epoch, self.genesis.clone());
+            self.process_outputs_inner(idx, out, true);
+            return;
+        }
         self.process_outputs_inner(idx, outputs, false);
     }
 
@@ -269,6 +381,11 @@ impl Sim {
         outputs: Vec<Output<PublicKey, Sha256Digest>>,
         allow_journaled_finalization: bool,
     ) {
+        let reports = outputs.iter().filter_map(|o| match o {
+            Output::Report(act) => Some(act.clone()),
+            _ => None,
+        });
+        self.nodes[idx].reports.extend(reports);
         let from = Participant::from_usize(idx);
         let mut recorded_votes: Vec<Vote<Sha256Digest>> = Vec::new();
         let mut recorded_notarized = BTreeSet::new();
@@ -346,6 +463,22 @@ impl Sim {
                         }
                     }
                 }
+                Output::BroadcastFinalized(c) => {
+                    if !recorded_finalized.contains(&c.view()) {
+                        self.fail(&format!(
+                            "node {} broadcast Finalized(v{}) without preceding Record::Finalized",
+                            idx,
+                            c.view()
+                        ));
+                    }
+                    self.known_candidates.insert(c.id(), c.clone());
+                    let stmt = Statement::Finalized(c);
+                    for to in 0..self.honest_count {
+                        if to != idx {
+                            self.enqueue(from, to, WireMsg::Single(stmt.clone()));
+                        }
+                    }
+                }
                 Output::BroadcastBatch(batch) => {
                     for stmt in batch.statements() {
                         match stmt {
@@ -365,6 +498,7 @@ impl Sim {
                         }
                     }
                 }
+                // The producer holds the block from the moment it returned the payload.
                 Output::Relay { .. } => {}
                 Output::Propose(ctx) => {
                     self.nodes[idx].pending_propose = Some(ctx);
@@ -372,15 +506,18 @@ impl Sim {
                 Output::Verify {
                     context,
                     candidate_id,
-                    payload,
+                    ..
                 } => {
                     self.nodes[idx].pending_verify =
-                        Some((context.round.view(), candidate_id, payload));
+                        Some((context.round.view(), candidate_id, context.parent));
                 }
                 Output::Certify { round, payload } => {
-                    self.nodes[idx]
-                        .pending_certify
-                        .insert((round.view(), payload), round);
+                    // The actor skips a request at or below the floor when it dispatches it.
+                    if round.view() > self.nodes[idx].state.highest_finalized().view() {
+                        self.nodes[idx]
+                            .pending_certify
+                            .insert((round.view(), payload), round);
+                    }
                 }
                 Output::Entered { view, leader } => {
                     self.nodes[idx].pending_propose = None;
@@ -440,54 +577,166 @@ impl Sim {
                     if !recorded_finalized.contains(&v) && !in_journal {
                         self.fail("Pruned emitted without preceding Record::Finalized");
                     }
-                    self.nodes[idx]
-                        .pending_certify
-                        .retain(|(cv, _), _| *cv >= v);
+                    self.nodes[idx].pending_certify.retain(|(cv, _), _| *cv > v);
                 }
             }
         }
     }
 
-    /// Faithful application ancestry check: `verify` and `certify` answer at `idx` only once
-    /// every ancestor strictly above `idx`'s highest finalized view has been reported final or
-    /// notarized at `idx`, and the ancestor at `highest_finalized.view()` matches it.
+    /// Records that honest nodes `holders` hold the block `payload` with parent `parent`. A
+    /// payload commits to its parent, so every record of one payload must name the same parent.
+    fn add_block(
+        &mut self,
+        payload: Sha256Digest,
+        parent: (View, Sha256Digest),
+        holders: impl IntoIterator<Item = usize>,
+    ) {
+        let block = self.blocks.entry(payload).or_insert_with(|| Block {
+            parent,
+            holders: BTreeSet::new(),
+        });
+        assert_eq!(block.parent, parent, "payload commits to one parent");
+        block.holders.extend(holders);
+    }
+
+    /// Returns the parent view and payload that candidate `c` names.
+    fn named_parent(&self, c: &Candidate<Sha256Digest>) -> (View, Sha256Digest) {
+        let Some(parent) = self.known_candidates.get(&c.parent_id) else {
+            self.fail(&format!("parent of v{} candidate is unknown", c.view()));
+        };
+        (c.parent_view, parent.payload)
+    }
+
+    /// Application model for `propose` at `idx`: the application builds the block `payload` on
+    /// the parent of `ctx` and keeps it, then returns the payload to the node.
+    fn propose(
+        &mut self,
+        idx: usize,
+        ctx: &Context<Sha256Digest, PublicKey>,
+        payload: Sha256Digest,
+    ) -> Vec<SimOutput> {
+        self.add_block(payload, ctx.parent, [idx]);
+        self.nodes[idx]
+            .state
+            .proposed(ctx.round.view(), Some(payload))
+    }
+
+    /// Records that honest nodes `holders` hold the block of `c`, built on the parent that `c`
+    /// names: the recipients of a faulty leader's published block, or the nodes whose fixture
+    /// records say that they certified it. A faulty candidate whose block is not published has
+    /// no holder, so no node can fetch it.
+    fn publish(&mut self, c: &Candidate<Sha256Digest>, holders: impl IntoIterator<Item = usize>) {
+        let parent = self.named_parent(c);
+        self.add_block(c.payload, parent, holders);
+    }
+
+    /// Returns whether `idx` holds the block `payload` or can fetch it from an online holder.
+    fn block_available(&self, idx: usize, payload: &Sha256Digest) -> bool {
+        self.blocks.get(payload).is_some_and(|block| {
+            block
+                .holders
+                .iter()
+                .any(|&h| h == idx || self.nodes[h].online)
+        })
+    }
+
+    /// Returns the blocks that the application at `idx` fetches by commitment for the block
+    /// `payload`: that block and the blocks of its ancestors above `idx`'s highest finalized
+    /// view, found through the parent that each block commits to. Returns `None` unless each of
+    /// them is available and the links end exactly at that finalized candidate.
+    fn fetch_set(&self, idx: usize, payload: Sha256Digest) -> Option<Vec<Sha256Digest>> {
+        let floor = self.nodes[idx].state.highest_finalized();
+        let mut payloads = vec![payload];
+        let (mut pv, mut pp) = self.blocks.get(&payload)?.parent;
+        while pv > floor.view() {
+            let parent = self.blocks.get(&pp)?.parent;
+            if parent.0 >= pv {
+                return None;
+            }
+            payloads.push(pp);
+            (pv, pp) = parent;
+        }
+        let complete = pv == floor.view()
+            && pp == floor.payload
+            && payloads.iter().all(|p| self.block_available(idx, p));
+        complete.then_some(payloads)
+    }
+
+    /// Application model for `verify` at `idx` of the known candidate `candidate_id` with the
+    /// context parent `parent`. The application fetches the candidate's block and rejects it
+    /// when the block commits to another parent. Otherwise it fetches the blocks of the
+    /// ancestry as for `certify` and accepts. Returns `None` while a block it needs is
+    /// unavailable. Notarization reports at `idx` play no part.
+    fn verify_answer(
+        &self,
+        idx: usize,
+        candidate_id: &Id,
+        parent: (View, Sha256Digest),
+    ) -> Option<bool> {
+        let payload = self.known_candidates.get(candidate_id)?.payload;
+        if !self.block_available(idx, &payload) {
+            return None;
+        }
+        if self.blocks[&payload].parent != parent {
+            return Some(false);
+        }
+        self.fetch_set(idx, payload).map(|_| true)
+    }
+
+    /// Returns whether `verify` at `idx` accepts the known candidate `candidate_id` with the
+    /// parent that the candidate names.
     fn has_ancestry_for_app(&self, idx: usize, candidate_id: &Id) -> bool {
-        let Some(cand) = self.known_candidates.get(candidate_id) else {
+        let Some(c) = self.known_candidates.get(candidate_id) else {
             return false;
         };
-        let node = &self.nodes[idx];
-        let fin_view = node.state.highest_finalized().view();
-        let mut pv = cand.parent_view;
-        let mut pid = cand.parent_id;
-        while pv > fin_view {
-            let reported_fin = node.finalized.get(&pv).is_some_and(|fc| fc.id() == pid);
-            let reported_not = node
-                .notarized
-                .get(&pv)
-                .is_some_and(|ids| ids.contains(&pid));
-            if !reported_fin && !reported_not {
-                return false;
-            }
-            let Some(parent) = self.known_candidates.get(&pid) else {
-                return false;
-            };
-            if parent.parent_view >= parent.view() {
-                return false;
-            }
-            pv = parent.parent_view;
-            pid = parent.parent_id;
+        let Some(parent) = self.known_candidates.get(&c.parent_id) else {
+            return false;
+        };
+        self.verify_answer(idx, candidate_id, (c.parent_view, parent.payload)) == Some(true)
+    }
+
+    /// Completes the application's fetch for an accepting `verify` at `idx` before its answer:
+    /// when `verify_answer` accepts, `idx` keeps the blocks and this returns true.
+    fn fetch_for_verify(
+        &mut self,
+        idx: usize,
+        candidate_id: &Id,
+        parent: (View, Sha256Digest),
+    ) -> bool {
+        if self.verify_answer(idx, candidate_id, parent) != Some(true) {
+            return false;
         }
-        if pv == fin_view {
-            return pid == node.state.highest_finalized().id();
-        }
+        let payload = self.known_candidates[candidate_id].payload;
+        let payloads = self.fetch_set(idx, payload).expect("verify accepts");
+        self.keep_blocks(idx, payloads);
         true
     }
 
-    fn can_certify_payload(&self, idx: usize, round: Round, payload: Sha256Digest) -> bool {
-        self.known_candidates
-            .values()
-            .filter(|c| c.round == round && c.payload == payload)
-            .any(|c| self.has_ancestry_for_app(idx, &c.id()))
+    /// Records that `idx` fetched and keeps the blocks in `payloads`.
+    fn keep_blocks(&mut self, idx: usize, payloads: Vec<Sha256Digest>) {
+        for payload in payloads {
+            self.blocks
+                .get_mut(&payload)
+                .expect("fetched block exists")
+                .holders
+                .insert(idx);
+        }
+    }
+
+    /// Application model for `certify` at `idx` of the block `payload`: the application
+    /// fetches the blocks that `fetch_set` names.
+    fn can_certify_payload(&self, idx: usize, payload: Sha256Digest) -> bool {
+        self.fetch_set(idx, payload).is_some()
+    }
+
+    /// Completes the application's fetch for `certify` at `idx` of the block `payload` before
+    /// its answer: when the blocks are available, `idx` keeps them and this returns true.
+    fn fetch_for_certify(&mut self, idx: usize, payload: Sha256Digest) -> bool {
+        let Some(payloads) = self.fetch_set(idx, payload) else {
+            return false;
+        };
+        self.keep_blocks(idx, payloads);
+        true
     }
 
     fn check_invariants(&self) {
@@ -675,12 +924,14 @@ impl Sim {
 
         match self.rng.random_range(0..7u8) {
             0 => {
-                // Equivocating proposal to different honest peers.
+                // Equivocating proposal to different honest peers, each published to its
+                // recipient. No other faulty candidate is published.
                 let round = Round::new(self.epoch, View::new(max_cv));
                 for to in 0..self.honest_count {
                     let payload = self.next_digest();
                     let c = Candidate::new(round, View::zero(), self.genesis.id(), payload);
                     self.known_candidates.insert(c.id(), c.clone());
+                    self.publish(&c, [to]);
                     self.enqueue(byz, to, WireMsg::Single(Statement::Notarize(c)));
                 }
             }
@@ -708,7 +959,7 @@ impl Sim {
                 self.enqueue(byz, to, WireMsg::Single(stmt));
             }
             3 => {
-                // Far-future view spam (tests K = max(16, n) budget).
+                // Far-future view spam (tests K = 16 budget).
                 let future_v = View::new(max_cv + self.rng.random_range(1..60));
                 let to = self.rng.random_range(0..self.honest_count);
                 self.enqueue(
@@ -774,14 +1025,9 @@ impl Sim {
         }
     }
 
-    fn deliver_random_message(&mut self) -> bool {
-        if self.pool.is_empty() {
-            return false;
-        }
-        let pos = self.rng.random_range(0..self.pool.len());
-        let msg = self.pool.swap_remove(pos);
+    fn deliver(&mut self, msg: InFlight) {
         if !self.nodes[msg.to].online || self.nodes[msg.to].blocked.contains_key(&msg.from) {
-            return true;
+            return;
         }
         let out = match msg.msg {
             WireMsg::Single(s) => self.nodes[msg.to].state.statement(msg.from, s),
@@ -789,7 +1035,79 @@ impl Sim {
         };
         self.process_outputs(msg.to, out);
         self.check_invariants();
+    }
+
+    fn deliver_random_message(&mut self) -> bool {
+        if self.pool.is_empty() {
+            return false;
+        }
+        let pos = self.rng.random_range(0..self.pool.len());
+        let msg = self.pool.swap_remove(pos);
+        self.deliver(msg);
         true
+    }
+
+    /// Delivers the pooled messages that `select` accepts, including messages that their
+    /// delivery produces, until none remain. The other messages stay pooled.
+    fn deliver_selected(&mut self, select: impl Fn(&InFlight) -> bool) {
+        while let Some(pos) = self.pool.iter().position(&select) {
+            let msg = self.pool.remove(pos);
+            self.deliver(msg);
+        }
+    }
+
+    /// Answers the pending `verify` and `certify` requests of node `idx` that its application
+    /// can answer, including requests that those answers produce, until none remain. It answers
+    /// `certify` with `true`, so it runs only under `CertifyPolicy::AlwaysTrue`.
+    fn answer_node(&mut self, idx: usize) {
+        assert!(matches!(self.certify_policy, CertifyPolicy::AlwaysTrue));
+        loop {
+            if let Some((view, id, parent)) = self.nodes[idx].pending_verify
+                && self.verify_answer(idx, &id, parent).is_some()
+            {
+                self.nodes[idx].pending_verify = None;
+                let ok = self.fetch_for_verify(idx, &id, parent);
+                let out = self.nodes[idx].state.verified(view, id, ok);
+                self.process_outputs(idx, out);
+                continue;
+            }
+            let ready = self.nodes[idx]
+                .pending_certify
+                .keys()
+                .copied()
+                .find(|&(_, payload)| self.can_certify_payload(idx, payload));
+            let Some(key) = ready else {
+                break;
+            };
+            let round = self.nodes[idx]
+                .pending_certify
+                .remove(&key)
+                .expect("pending");
+            assert!(self.fetch_for_certify(idx, key.1));
+            let out = self.nodes[idx].state.certified(round, key.1, true);
+            self.process_outputs(idx, out);
+        }
+        self.check_invariants();
+    }
+
+    /// Answers the pending `propose` request of node `idx` and returns its candidate.
+    fn propose_at(&mut self, idx: usize) -> Candidate<Sha256Digest> {
+        let ctx = self.nodes[idx]
+            .pending_propose
+            .take()
+            .unwrap_or_else(|| self.fail(&format!("node {idx} has no pending propose")));
+        let payload = self.next_digest();
+        let out = self.propose(idx, &ctx, payload);
+        let candidate = out
+            .iter()
+            .find_map(|o| match o {
+                Output::Broadcast(Vote::Notarize(c)) => Some(c.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.fail(&format!("node {idx} cast no proposal")));
+        self.process_outputs(idx, out);
+        self.check_invariants();
+        candidate
     }
 
     fn answer_one_app_call(&mut self) -> bool {
@@ -801,16 +1119,16 @@ impl Sim {
             if node.pending_propose.is_some() {
                 candidates.push((i, 0));
             }
-            if let Some((_, cand_id, _)) = node.pending_verify
-                && self.has_ancestry_for_app(i, &cand_id)
+            if let Some((_, cand_id, parent)) = node.pending_verify
+                && self.verify_answer(i, &cand_id, parent).is_some()
             {
                 candidates.push((i, 1));
             }
-            let has_ready_certify = node.pending_certify.iter().any(|(&(v, payload), &round)| {
+            let has_ready_certify = node.pending_certify.iter().any(|(&(v, payload), _)| {
                 if matches!(self.certify_policy, CertifyPolicy::NeverOnView(bad) if bad == v) {
                     return false;
                 }
-                self.can_certify_payload(i, round, payload)
+                self.can_certify_payload(i, payload)
             });
             if has_ready_certify {
                 candidates.push((i, 2));
@@ -824,28 +1142,29 @@ impl Sim {
             0 => {
                 let ctx = self.nodes[idx].pending_propose.take().unwrap();
                 let payload = self.next_digest();
-                let out = self.nodes[idx]
-                    .state
-                    .proposed(ctx.round.view(), Some(payload));
+                let out = self.propose(idx, &ctx, payload);
                 self.process_outputs(idx, out);
             }
             1 => {
-                let (view, cand_id, _payload) = self.nodes[idx].pending_verify.take().unwrap();
-                let out = self.nodes[idx].state.verified(view, cand_id, true);
+                // The application can answer, so it rejects every candidate it does not accept.
+                let (view, cand_id, parent) = self.nodes[idx].pending_verify.take().unwrap();
+                let ok = self.fetch_for_verify(idx, &cand_id, parent);
+                let out = self.nodes[idx].state.verified(view, cand_id, ok);
                 self.process_outputs(idx, out);
             }
             _ => {
                 let ready_keys: Vec<_> = self.nodes[idx]
                     .pending_certify
                     .iter()
-                    .filter(|&(&(v, payload), &round)| {
+                    .filter(|&(&(v, payload), _)| {
                         !matches!(self.certify_policy, CertifyPolicy::NeverOnView(bad) if bad == v)
-                            && self.can_certify_payload(idx, round, payload)
+                            && self.can_certify_payload(idx, payload)
                     })
                     .map(|(&k, _)| k)
                     .collect();
                 let key = ready_keys[self.rng.random_range(0..ready_keys.len())];
                 let round = self.nodes[idx].pending_certify.remove(&key).unwrap();
+                assert!(self.fetch_for_certify(idx, key.1));
                 let ok = match self.certify_policy {
                     CertifyPolicy::AlwaysTrue | CertifyPolicy::NeverOnView(_) => true,
                     CertifyPolicy::FalseOnView(bad_v) => key.0 != bad_v,
@@ -924,6 +1243,7 @@ impl Sim {
 
     fn run_adversarial_phase(&mut self, steps: usize, drop_rate: f64) {
         self.drop_rate = drop_rate;
+        self.tear = true;
         for _ in 0..steps {
             let roll: u8 = self.rng.random_range(0..100);
             if roll < 45 {
@@ -944,7 +1264,7 @@ impl Sim {
                 let reason = if self.rng.random_bool(0.5) {
                     TimeoutReason::Leader
                 } else {
-                    TimeoutReason::Advance
+                    TimeoutReason::Certification
                 };
                 self.fire_timeout(idx, reason);
             } else {
@@ -954,6 +1274,7 @@ impl Sim {
                 self.check_invariants();
             }
         }
+        self.tear = false;
     }
 
     /// Fair suffix: zero drops, no Byzantine injections, prompt delivery, summary ticks, and
@@ -1039,7 +1360,7 @@ impl Sim {
             // Quiescent without enough finalizations (e.g. Byzantine leader or stuck view):
             // fire t_a on active honest nodes.
             for &i in &active {
-                self.fire_timeout(i, TimeoutReason::Advance);
+                self.fire_timeout(i, TimeoutReason::Certification);
             }
         }
 
@@ -1070,9 +1391,9 @@ fn sim_a_views_desynced() {
         let byz = Participant::new(3);
 
         sim.drop_rate = 1.0;
-        sim.fire_timeout(0, TimeoutReason::Advance);
-        sim.fire_timeout(1, TimeoutReason::Advance);
-        sim.fire_timeout(2, TimeoutReason::Advance);
+        sim.fire_timeout(0, TimeoutReason::Certification);
+        sim.fire_timeout(1, TimeoutReason::Certification);
+        sim.fire_timeout(2, TimeoutReason::Certification);
         sim.pool.clear();
 
         let out = sim.nodes[0]
@@ -1104,8 +1425,8 @@ fn sim_a_views_desynced() {
         let out = sim.nodes[1].state.vote(byz, Vote::Nullified(r1));
         sim.process_outputs(1, out);
 
-        sim.fire_timeout(0, TimeoutReason::Advance);
-        sim.fire_timeout(1, TimeoutReason::Advance);
+        sim.fire_timeout(0, TimeoutReason::Certification);
+        sim.fire_timeout(1, TimeoutReason::Certification);
         sim.pool.clear();
         for &(target, peers) in &[(0usize, [1u32, 3]), (1usize, [0u32, 3])] {
             for p in peers {
@@ -1132,9 +1453,8 @@ fn sim_a_views_desynced() {
 }
 
 /// n = 4, A, B, C finalize up to view F, one more view is nullified, C stops for good, and L
-/// (finalized view far below F) returns. Because verify and certify require reported ancestry back
-/// to highest_finalized, L cannot vote until it learns finality from A's and B's Finalized
-/// statements.
+/// (finalized view far below F) returns. L catches up from A's and B's summaries and finalizes
+/// past the nullified view together with A and B.
 #[test]
 fn sim_b_returning_node_at_tip_without_finality() {
     for seed in 0..500u64 {
@@ -1177,7 +1497,7 @@ fn sim_b_returning_node_at_tip_without_finality() {
                     break;
                 }
                 for i in 0..3 {
-                    sim.fire_timeout(i, TimeoutReason::Advance);
+                    sim.fire_timeout(i, TimeoutReason::Certification);
                 }
             }
         }
@@ -1204,7 +1524,7 @@ fn sim_b_returning_node_at_tip_without_finality() {
             for i in 0..3 {
                 sim.nodes[i].pending_propose = None;
                 sim.nodes[i].pending_verify = None;
-                sim.fire_timeout(i, TimeoutReason::Advance);
+                sim.fire_timeout(i, TimeoutReason::Certification);
             }
             sim.drain_messages_only(500);
             sim.fire_all_summary_ticks();
@@ -1304,7 +1624,7 @@ fn sim_c_withheld_finalize() {
                     sim.fire_summary_tick(idx);
                 } else {
                     let idx = sim.rng.random_range(0..n);
-                    sim.fire_timeout(idx, TimeoutReason::Advance);
+                    sim.fire_timeout(idx, TimeoutReason::Certification);
                 }
                 if step % 80 == 79 {
                     sim.fire_all_summary_ticks();
@@ -1351,7 +1671,7 @@ fn sim_c_withheld_finalize() {
                     break;
                 }
                 for i in 0..n {
-                    sim.fire_timeout(i, TimeoutReason::Advance);
+                    sim.fire_timeout(i, TimeoutReason::Certification);
                 }
             }
             for _ in 0..4 {
@@ -1403,7 +1723,7 @@ fn sim_d_cluster_restart_mid_view() {
                 sim.run_adversarial_phase(15, 0.25);
             }
             let nullify_idx = (seed as usize) % sim.honest_count;
-            sim.fire_timeout(nullify_idx, TimeoutReason::Advance);
+            sim.fire_timeout(nullify_idx, TimeoutReason::Certification);
             sim.run_adversarial_phase(20, 0.3);
 
             let pre_notarized: Vec<(usize, View, Vec<Vote<Sha256Digest>>)> = (0..sim.honest_count)
@@ -1453,15 +1773,16 @@ fn sim_d_cluster_restart_mid_view() {
 
         sim.drop_rate = 1.0;
         if l_idx < 2 {
-            sim.nodes[l_idx].pending_propose = None;
-            let out = sim.nodes[l_idx].state.proposed(View::new(1), Some(payload));
+            let ctx = sim.nodes[l_idx].pending_propose.take().unwrap();
+            let out = sim.propose(l_idx, &ctx, payload);
             sim.process_outputs(l_idx, out);
         }
         for i in 0..2 {
             if i != l_idx {
                 let out = sim.nodes[i].state.vote(leader1, Vote::Notarize(c1.clone()));
                 sim.process_outputs(i, out);
-                if let Some((v, id, _)) = sim.nodes[i].pending_verify.take() {
+                if let Some((v, id, parent)) = sim.nodes[i].pending_verify.take() {
+                    assert!(sim.fetch_for_verify(i, &id, parent));
                     let out = sim.nodes[i].state.verified(v, id, true);
                     sim.process_outputs(i, out);
                 }
@@ -1475,9 +1796,10 @@ fn sim_d_cluster_restart_mid_view() {
             .state
             .vote(Participant::new(3), Vote::Notarize(c1));
         sim.process_outputs(0, out);
+        assert!(sim.fetch_for_certify(0, payload));
         let out = sim.nodes[0].state.certified(r1, payload, true);
         sim.process_outputs(0, out);
-        sim.fire_timeout(2, TimeoutReason::Advance);
+        sim.fire_timeout(2, TimeoutReason::Certification);
         sim.pool.clear();
 
         assert!(
@@ -1535,8 +1857,8 @@ fn sim_e_split_exits() {
 
         let c1 = if l_idx < 3 {
             let payload = sim.next_digest();
-            sim.nodes[l_idx].pending_propose = None;
-            let out = sim.nodes[l_idx].state.proposed(View::new(1), Some(payload));
+            let ctx = sim.nodes[l_idx].pending_propose.take().unwrap();
+            let out = sim.propose(l_idx, &ctx, payload);
             sim.process_outputs(l_idx, out);
             Candidate::new(r1, View::zero(), sim.genesis.id(), payload)
         } else {
@@ -1551,7 +1873,8 @@ fn sim_e_split_exits() {
             if i != l_idx {
                 let out = sim.nodes[i].state.vote(leader1, Vote::Notarize(c1.clone()));
                 sim.process_outputs(i, out);
-                if let Some((v, id, _)) = sim.nodes[i].pending_verify.take() {
+                if let Some((v, id, parent)) = sim.nodes[i].pending_verify.take() {
+                    assert!(sim.fetch_for_verify(i, &id, parent));
                     let out = sim.nodes[i].state.verified(v, id, true);
                     sim.process_outputs(i, out);
                 }
@@ -1575,13 +1898,14 @@ fn sim_e_split_exits() {
         sim.process_outputs(0, out);
         let out = sim.nodes[0].state.vote(byz, Vote::Notarized(c1.clone()));
         sim.process_outputs(0, out);
+        assert!(sim.fetch_for_certify(0, c1.payload));
         let out = sim.nodes[0].state.certified(r1, c1.payload, true);
         sim.process_outputs(0, out);
         assert_eq!(sim.nodes[0].state.current_view(), View::new(2));
 
         sim.drop_rate = 1.0;
-        sim.fire_timeout(1, TimeoutReason::Advance);
-        sim.fire_timeout(2, TimeoutReason::Advance);
+        sim.fire_timeout(1, TimeoutReason::Certification);
+        sim.fire_timeout(2, TimeoutReason::Certification);
         sim.pool.clear();
         for &(target, peers) in &[(1usize, [2u32, 3]), (2usize, [1u32, 3])] {
             for p in peers {
@@ -1653,7 +1977,7 @@ fn sim_f_byzantine_leader_equivocates_and_echoes_all() {
                 sim.drain_quiescent();
                 for i in 0..sim.honest_count {
                     if sim.nodes[i].state.current_view() < byz_view {
-                        sim.fire_timeout(i, TimeoutReason::Advance);
+                        sim.fire_timeout(i, TimeoutReason::Certification);
                     }
                 }
             }
@@ -1666,6 +1990,7 @@ fn sim_f_byzantine_leader_equivocates_and_echoes_all() {
                 let payload = sim.next_digest();
                 let c = Candidate::new(round, parent.view(), parent.id(), payload);
                 sim.known_candidates.insert(c.id(), c.clone());
+                sim.publish(&c, [i]);
                 sim.enqueue(
                     byz_leader,
                     i,
@@ -1725,7 +2050,7 @@ fn sim_g_byzantine_proposal_nonexistent_ancestry() {
                 sim.drain_quiescent();
                 for i in 0..sim.honest_count {
                     if sim.nodes[i].state.current_view() < byz_view {
-                        sim.fire_timeout(i, TimeoutReason::Advance);
+                        sim.fire_timeout(i, TimeoutReason::Certification);
                     }
                 }
             }
@@ -1797,7 +2122,7 @@ fn sim_h_restart_echo_attack() {
                 sim.drain_quiescent();
                 for i in 0..sim.honest_count {
                     if sim.nodes[i].state.current_view() < byz_view {
-                        sim.fire_timeout(i, TimeoutReason::Advance);
+                        sim.fire_timeout(i, TimeoutReason::Certification);
                     }
                 }
             }
@@ -1815,11 +2140,14 @@ fn sim_h_restart_echo_attack() {
                 let payload = sim.next_digest();
                 let c = Candidate::new(round, parent.view(), parent.id(), payload);
                 sim.known_candidates.insert(c.id(), c.clone());
+                sim.publish(&c, [h]);
                 let out = sim.nodes[h]
                     .state
                     .vote(byz_leader, Vote::Notarize(c.clone()));
                 sim.process_outputs(h, out);
-                if let Some((v, id, _)) = sim.nodes[h].pending_verify.take() {
+                if let Some((v, id, parent)) = sim.nodes[h].pending_verify.take()
+                    && sim.fetch_for_verify(h, &id, parent)
+                {
                     let out = sim.nodes[h].state.verified(v, id, true);
                     sim.process_outputs(h, out);
                 }
@@ -1903,6 +2231,8 @@ fn sim_i_finality_knowers_apart_on_chain() {
                 payload,
             );
             sim.known_candidates.insert(c.id(), c.clone());
+            // Every honest node certified c1..c5 below, so it holds their blocks.
+            sim.publish(&c, 0..5);
             chain.push(c.clone());
             prev = c;
         }
@@ -2044,8 +2374,8 @@ fn sim_j_boot_and_restart_silent_leader() {
 
         let active: Vec<usize> = (0..4).filter(|&i| i != silent).collect();
         // First two honest nodes time out -> only 2 Nullify votes (< Q = 3).
-        sim2.fire_timeout(active[0], TimeoutReason::Advance);
-        sim2.fire_timeout(active[1], TimeoutReason::Advance);
+        sim2.fire_timeout(active[0], TimeoutReason::Certification);
+        sim2.fire_timeout(active[1], TimeoutReason::Certification);
         sim2.drain_quiescent();
         assert!(!sim2.nodes[active[0]].state.is_nullified(View::new(1)));
 
@@ -2060,7 +2390,7 @@ fn sim_j_boot_and_restart_silent_leader() {
         sim2.process_outputs_inner(active[2], restart_out, true);
 
         // Restarted node's fresh timer fires -> view 1 reaches Q Nullify, nullifies, and advances!
-        sim2.fire_timeout(active[2], TimeoutReason::Advance);
+        sim2.fire_timeout(active[2], TimeoutReason::Certification);
         sim2.run_fair_suffix(2);
     }
 }
@@ -2189,7 +2519,7 @@ fn sim_k_half_batch_receiver_long_window() {
 }
 
 /// a node restarted with an older configured floor keeps its journaled floor,
-/// re-reports Finalized records above the configured floor, and never votes in a pruned view.
+/// re-reports only the Finalized record of that floor, and never votes in a pruned view.
 #[test]
 fn sim_l_restart_older_configured_floor() {
     for seed in 0..500u64 {
@@ -2232,7 +2562,7 @@ fn sim_l_restart_older_configured_floor() {
                     break;
                 }
                 for i in 0..3 {
-                    sim.fire_timeout(i, TimeoutReason::Advance);
+                    sim.fire_timeout(i, TimeoutReason::Certification);
                 }
             }
         }
@@ -2247,16 +2577,9 @@ fn sim_l_restart_older_configured_floor() {
             .find(|c| c.view() < journal_fin_view)
             .cloned()
             .unwrap_or_else(|| sim.genesis.clone());
-        let expected_rereports: Vec<View> = sim.nodes[target]
-            .journal
-            .iter()
-            .filter_map(|r| match r {
-                Record::Finalized { candidate, .. } if candidate.view() > older_floor.view() => {
-                    Some(candidate.view())
-                }
-                _ => None,
-            })
-            .collect();
+        // The simulated journal keeps the sections below the floor, as after a crash before the
+        // prune. The restart reports none of their records.
+        let expected_rereports = vec![journal_fin_view];
 
         let restart_out = sim.nodes[target].restart_from_journal(sim.epoch, older_floor);
         let actual_rereports: Vec<View> = restart_out
@@ -2301,7 +2624,7 @@ fn sim_l_restart_older_configured_floor() {
             assert!(
                 sim.nodes[target]
                     .state
-                    .timeout(v, TimeoutReason::Advance)
+                    .timeout(v, TimeoutReason::Certification)
                     .is_empty()
             );
             assert!(sim.nodes[target].state.own_votes(v).is_empty());
@@ -2314,7 +2637,8 @@ fn sim_l_restart_older_configured_floor() {
 /// n = 4, GST at 0, no loss. In every honest-led view, the link from
 /// the leader to one honest voter is slow (0.9 * Delta) while every other link is fast
 /// (0.1 * Delta). The Byzantine node votes Notarize and Notarized but never Finalize. Every
-/// honest-led view must finalize at all three honest nodes.
+/// honest-led view must finalize at all three honest nodes, and its slow voter must cast Finalize
+/// without its own Notarize.
 #[test]
 fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
     const DELTA: u64 = 100;
@@ -2400,6 +2724,8 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
         let mut byz_notarize_seen: BTreeMap<Id, BTreeSet<Participant>> = BTreeMap::new();
         let mut byz_sent_notarize: BTreeSet<View> = BTreeSet::new();
         let mut byz_sent_notarized: BTreeSet<Id> = BTreeSet::new();
+        // Own Notarize (false) and Finalize (true) votes of each honest node, by view.
+        let mut own_votes: [BTreeSet<(View, bool)>; 3] = Default::default();
 
         let dispatch_outputs = |idx: usize,
                                 now: u64,
@@ -2407,6 +2733,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                                 states_ref: &[SimState],
                                 fin_ref: &mut [BTreeMap<View, Candidate<Sha256Digest>>; 3],
                                 known_ref: &mut BTreeMap<Id, Candidate<Sha256Digest>>,
+                                votes_ref: &mut [BTreeSet<(View, bool)>; 3],
                                 q: &mut BTreeMap<(u64, u64), Ev>,
                                 seq_ref: &mut u64| {
             let from = Participant::from_usize(idx);
@@ -2445,6 +2772,29 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                             );
                         }
                         push(now + FAST, Ev::ByzDeliver { from, stmt });
+                    }
+                    Output::BroadcastFinalized(c) => {
+                        known_ref.insert(c.id(), c.clone());
+                        let v = c.view();
+                        let leader_v = states_ref[0].leader(v).get() as usize;
+                        for to in (0..3).filter(|&to| to != idx) {
+                            let delay = if leader_v < 3
+                                && idx == leader_v
+                                && to == slow_voter_for(v, leader_v)
+                            {
+                                SLOW
+                            } else {
+                                FAST
+                            };
+                            push(
+                                now + delay,
+                                Ev::Deliver {
+                                    from,
+                                    to,
+                                    msg: WireMsg::Single(Statement::Finalized(c.clone())),
+                                },
+                            );
+                        }
                     }
                     Output::BroadcastBatch(batch) => {
                         let cv = states_ref[idx].current_view();
@@ -2518,13 +2868,19 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                             Ev::Timeout {
                                 node: idx,
                                 view,
-                                reason: TimeoutReason::Advance,
+                                reason: TimeoutReason::Certification,
                             },
                         );
                     }
                     Output::Record(Record::Finalized { candidate, .. }) => {
                         known_ref.insert(candidate.id(), candidate.clone());
                         fin_ref[idx].insert(candidate.view(), candidate);
+                    }
+                    Output::Record(Record::Vote(Vote::Notarize(c))) => {
+                        votes_ref[idx].insert((c.view(), false));
+                    }
+                    Output::Record(Record::Vote(Vote::Finalize(c))) => {
+                        votes_ref[idx].insert((c.view(), true));
                     }
                     Output::Block { sender, reason } => {
                         assert!(
@@ -2551,6 +2907,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                 &states,
                 &mut finalized_by_node,
                 &mut known_cands,
+                &mut own_votes,
                 &mut queue,
                 &mut seq,
             );
@@ -2583,6 +2940,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         &states,
                         &mut finalized_by_node,
                         &mut known_cands,
+                        &mut own_votes,
                         &mut queue,
                         &mut seq,
                     );
@@ -2643,6 +3001,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         &states,
                         &mut finalized_by_node,
                         &mut known_cands,
+                        &mut own_votes,
                         &mut queue,
                         &mut seq,
                     );
@@ -2660,6 +3019,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         &states,
                         &mut finalized_by_node,
                         &mut known_cands,
+                        &mut own_votes,
                         &mut queue,
                         &mut seq,
                     );
@@ -2677,6 +3037,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         &states,
                         &mut finalized_by_node,
                         &mut known_cands,
+                        &mut own_votes,
                         &mut queue,
                         &mut seq,
                     );
@@ -2691,6 +3052,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                             &states,
                             &mut finalized_by_node,
                             &mut known_cands,
+                            &mut own_votes,
                             &mut queue,
                             &mut seq,
                         );
@@ -2705,6 +3067,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         &states,
                         &mut finalized_by_node,
                         &mut known_cands,
+                        &mut own_votes,
                         &mut queue,
                         &mut seq,
                     );
@@ -2734,26 +3097,33 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
         }
 
         // Every honest-led view in 1..=target_views MUST be finalized at ALL THREE honest nodes
-        // (and directly finalized by Q Finalize votes at >= 2 honest nodes, proving the slow
-        // voter cast Finalize via notarized(c) + certification without own Notarize in every honest-led view).
+        // and decided locally (not only as an ancestor) at >= 2 of them. Its slow voter casts
+        // Finalize without its own Notarize: it notarizes and certifies the candidate from the
+        // other votes, and leaves the view before the leader's proposal reaches it.
         let mut honest_led_checked = 0usize;
         for v_num in 1..=target_views {
             let v = View::new(v_num);
-            if (states[0].leader(v).get() as usize) < 3 {
+            let leader_v = states[0].leader(v).get() as usize;
+            if leader_v < 3 {
                 honest_led_checked += 1;
-                let direct_count = (0..3)
+                let local_count = (0..3)
                     .filter(|&i| finalized_by_node[i].contains_key(&v))
                     .count();
                 assert!(
-                    direct_count >= 2,
-                    "seed={}: honest-led view {} had only {} direct finalizers (finalized={:?})",
+                    local_count >= 2,
+                    "seed={}: honest-led view {} had only {} local decisions (finalized={:?})",
                     seed,
                     v,
-                    direct_count,
+                    local_count,
                     finalized_by_node
                         .iter()
                         .map(|m| m.keys().collect::<Vec<_>>())
                         .collect::<Vec<_>>()
+                );
+                let slow = slow_voter_for(v, leader_v);
+                assert!(
+                    own_votes[slow].contains(&(v, true)) && !own_votes[slow].contains(&(v, false)),
+                    "seed={seed}: slow voter {slow} of view {v} must cast Finalize without Notarize"
                 );
                 for (i, chain) in finalized_chain.iter().enumerate() {
                     assert!(
@@ -2776,6 +3146,7 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
 /// General lossy adversarial simulation across n = 4, 5, 6, 7, 10 with 2,000 seeds total.
 #[test]
 fn sim_lossy_adversarial_many_seeds_and_sizes() {
+    let mut torn_syncs = 0;
     for n in [4usize, 5, 6, 7, 10] {
         let f = N3f1::max_faults(n) as usize;
         for seed in 0..400u64 {
@@ -2788,9 +3159,12 @@ fn sim_lossy_adversarial_many_seeds_and_sizes() {
                 ByzantinePolicy::EquivocatingAndChaos,
             );
             sim.run_adversarial_phase(120, 0.35);
+            torn_syncs += sim.torn_syncs;
             sim.run_fair_suffix(2);
+            check_reports(&sim, 0..sim.honest_count);
         }
     }
+    assert!(torn_syncs > 0);
 }
 
 /// Certify-false and certify-never-answers under lossy links.
@@ -2811,16 +3185,17 @@ fn sim_certify_false_and_never_answers_lossy() {
     }
 }
 
-/// Exercises a returning node that adopts statement finality before receiving floor votes
-/// (n = 7, f = 2, Q = 5, W = 3):
+/// Exercises a returning node that adopts statement finality before it receives a vote for that
+/// candidate (n = 7, f = 2, Q = 5, W = 3):
 /// - Honest A, C, D, E vote p in view u while honest L is offline.
 /// - Z1 sends Notarize(p) to A, C, D, E so all four reach Q1(p), certify p, and lock (Finalize(p)),
 ///   holding N(p) = 4 < Q = 5.
 /// - Z1 sends Finalize(p) to A only, so only A finalizes p and enters u + 1.
 /// - L returns and receives W = 3 Finalized(p) statements from Z1, Z2, and A before any
 ///   Notarized(p)/Finalize(p) from C, D, E, adopting statement floor p with no own vote in u.
-/// - Z1 and Z2 go silent. L states Finalized(p) in its summaries, completing FV(p) at locked
-///   C, D, E so they leave view u and every honest node finalizes views above u.
+/// - Z1 and Z2 go silent. L's Finalized(p) statement, broadcast at its decision and in its
+///   summaries, completes FV(p) at locked C, D, E so they leave view u and every honest node
+///   finalizes views above u.
 #[test]
 fn sim_n7_returning_node_statement_floor_closes_view() {
     let mut tested = 0u64;
@@ -2860,7 +3235,7 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
             .expect("honest leader A must have pending_propose in view 1");
         let payload = sim.next_digest();
         let p = Candidate::new(ctx.round, View::zero(), sim.genesis.id(), payload);
-        let out = sim.nodes[a_idx].state.proposed(u, Some(payload));
+        let out = sim.propose(a_idx, &ctx, payload);
         sim.process_outputs(a_idx, out);
 
         // Z1 sends Notarize(p) to A, C, D, E so all four reach Q1(p) = 5 once A, C, D, E vote.
@@ -2959,10 +3334,10 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
 /// Exercises slow certification on one honest node at n = 4 (honest A, B, C and faulty Z):
 /// In every view, B and C certify quickly and send Finalize while Z sends Finalize to A only.
 /// A reaches Q = 3 Finalize = {B, C, Z} and moves its floor before its own certify answers.
-/// When A's certify answers true, A must still cast and broadcast its own Finalize(c) at its
-/// floor view so B and C finalize instead of advancing views forever with zero finalizations.
+/// A's Finalized(c) statement must complete FV(c) at B and C so they finalize instead of
+/// advancing views forever with zero finalizations.
 #[test]
-fn sim_n4_slow_certify_floor_finalize_liveness() {
+fn sim_n4_slow_certify_statement_closes_finality() {
     for seed in 0..5u64 {
         let mut sim = Sim::new(
             240_000 + seed,
@@ -3011,7 +3386,7 @@ fn sim_n4_slow_certify_floor_finalize_liveness() {
                 payload,
             );
             // Actually capture the exact candidate broadcast by proposed().
-            let prop_out = sim.nodes[l_idx].state.proposed(v, Some(payload));
+            let prop_out = sim.propose(l_idx, &ctx, payload);
             let c_v = prop_out
                 .iter()
                 .find_map(|o| match o {
@@ -3026,9 +3401,9 @@ fn sim_n4_slow_certify_floor_finalize_liveness() {
                 sim.drain_messages_only(200);
                 let mut did = false;
                 for idx in 0..3 {
-                    if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
+                    if let Some((vv, cid, parent)) = sim.nodes[idx].pending_verify
                         && vv == v
-                        && sim.has_ancestry_for_app(idx, &cid)
+                        && sim.fetch_for_verify(idx, &cid, parent)
                     {
                         sim.nodes[idx].pending_verify = None;
                         let out = sim.nodes[idx].state.verified(vv, cid, true);
@@ -3038,6 +3413,7 @@ fn sim_n4_slow_certify_floor_finalize_liveness() {
                 }
                 for &idx in &bc {
                     if let Some(r) = sim.nodes[idx].pending_certify.remove(&(v, payload)) {
+                        assert!(sim.fetch_for_certify(idx, payload));
                         let out = sim.nodes[idx].state.certified(r, payload, true);
                         sim.process_outputs(idx, out);
                         did = true;
@@ -3062,12 +3438,6 @@ fn sim_n4_slow_certify_floor_finalize_liveness() {
                 assert_eq!(node.state.current_view(), View::new(view_num + 1));
             }
 
-            // Now A's slower certify answers true.
-            if let Some(r) = sim.nodes[a_idx].pending_certify.remove(&(v, payload)) {
-                let out_cert = sim.nodes[a_idx].state.certified(r, payload, true);
-                sim.process_outputs(a_idx, out_cert);
-            }
-            sim.drain_messages_only(500);
             sim.fire_all_summary_ticks();
             sim.drain_messages_only(500);
             sim.check_invariants();
@@ -3149,6 +3519,7 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
         let p1 = sim.next_digest();
         let c1 = Candidate::new(round1, View::zero(), sim.genesis.id(), p1);
         sim.known_candidates.insert(c1.id(), c1.clone());
+        sim.publish(&c1, honest);
         let mut y_to_x_q: VecDeque<InFlight> = VecDeque::new();
         for &idx in &honest {
             let out = sim.nodes[idx].state.vote(z1, Vote::Notarize(c1.clone()));
@@ -3157,14 +3528,15 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
         for _ in 0..50 {
             deliver_fifo(&mut sim, false, &mut y_to_x_q);
             for &idx in &honest {
-                if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
-                    && sim.has_ancestry_for_app(idx, &cid)
+                if let Some((vv, cid, parent)) = sim.nodes[idx].pending_verify
+                    && sim.fetch_for_verify(idx, &cid, parent)
                 {
                     sim.nodes[idx].pending_verify = None;
                     let out = sim.nodes[idx].state.verified(vv, cid, true);
                     sim.process_outputs(idx, out);
                 }
                 if let Some(r) = sim.nodes[idx].pending_certify.remove(&(View::new(1), p1)) {
+                    assert!(sim.fetch_for_certify(idx, p1));
                     let out = sim.nodes[idx].state.certified(r, p1, true);
                     sim.process_outputs(idx, out);
                 }
@@ -3194,7 +3566,7 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
                     });
                 assert_eq!(ctx.round.view(), v);
                 let payload = sim.next_digest();
-                let prop_out = sim.nodes[leader_idx].state.proposed(v, Some(payload));
+                let prop_out = sim.propose(leader_idx, &ctx, payload);
                 let c_v = prop_out
                     .iter()
                     .find_map(|o| match o {
@@ -3221,23 +3593,24 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
                 for _ in 0..50 {
                     deliver_fifo(&mut sim, true, &mut y_to_x_q);
                     for &idx in &[c_idx, d_idx, e_idx, y_idx] {
-                        if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
+                        if let Some((vv, cid, parent)) = sim.nodes[idx].pending_verify
                             && vv == v
-                            && sim.has_ancestry_for_app(idx, &cid)
+                            && sim.fetch_for_verify(idx, &cid, parent)
                         {
                             sim.nodes[idx].pending_verify = None;
                             let out = sim.nodes[idx].state.verified(vv, cid, true);
                             sim.process_outputs(idx, out);
                         }
                         if let Some(r) = sim.nodes[idx].pending_certify.remove(&(v, c_v.payload)) {
+                            assert!(sim.fetch_for_certify(idx, c_v.payload));
                             let out = sim.nodes[idx].state.certified(r, c_v.payload, true);
                             sim.process_outputs(idx, out);
                         }
                     }
                     // X also verifies if it is in v (e.g. follower on B/C when it has ancestry).
-                    if let Some((vv, cid, _)) = sim.nodes[x_idx].pending_verify
+                    if let Some((vv, cid, parent)) = sim.nodes[x_idx].pending_verify
                         && vv == v
-                        && sim.has_ancestry_for_app(x_idx, &cid)
+                        && sim.fetch_for_verify(x_idx, &cid, parent)
                     {
                         sim.nodes[x_idx].pending_verify = None;
                         let out = sim.nodes[x_idx].state.verified(vv, cid, true);
@@ -3257,16 +3630,18 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
                     Candidate::new(round, last_block.view(), last_block.id(), sim.next_digest());
                 sim.known_candidates.insert(e_cand.id(), e_cand.clone());
                 sim.known_candidates.insert(e_rival.id(), e_rival.clone());
+                sim.publish(&e_cand, h_set);
+                sim.publish(&e_rival, [y_idx]);
 
                 // Steer Y onto rival e_rival BEFORE H's grade-3 traffic for e_cand reaches Y.
                 let out_y = sim.nodes[y_idx]
                     .state
                     .vote(f_leader, Vote::Notarize(e_rival.clone()));
                 sim.process_outputs(y_idx, out_y);
-                if let Some((vv, cid, _)) = sim.nodes[y_idx].pending_verify
+                if let Some((vv, cid, parent)) = sim.nodes[y_idx].pending_verify
                     && vv == v
                     && cid == e_rival.id()
-                    && sim.has_ancestry_for_app(y_idx, &cid)
+                    && sim.fetch_for_verify(y_idx, &cid, parent)
                 {
                     sim.nodes[y_idx].pending_verify = None;
                     let out = sim.nodes[y_idx].state.verified(vv, cid, true);
@@ -3297,9 +3672,9 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
                 for _ in 0..50 {
                     deliver_fifo(&mut sim, true, &mut y_to_x_q);
                     for &idx in &h_set {
-                        if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
+                        if let Some((vv, cid, parent)) = sim.nodes[idx].pending_verify
                             && vv == v
-                            && sim.has_ancestry_for_app(idx, &cid)
+                            && sim.fetch_for_verify(idx, &cid, parent)
                         {
                             sim.nodes[idx].pending_verify = None;
                             let out = sim.nodes[idx].state.verified(vv, cid, true);
@@ -3307,6 +3682,7 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
                         }
                         if let Some(r) = sim.nodes[idx].pending_certify.remove(&(v, e_cand.payload))
                         {
+                            assert!(sim.fetch_for_certify(idx, e_cand.payload));
                             let out = sim.nodes[idx].state.certified(r, e_cand.payload, true);
                             sim.process_outputs(idx, out);
                         }
@@ -3322,13 +3698,6 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
                 }
                 deliver_fifo(&mut sim, true, &mut y_to_x_q);
                 assert_eq!(sim.nodes[x_idx].state.highest_finalized(), &e_cand);
-
-                // Let X certify e_cand (tests whether exact-floor R7 at X breaks the stall).
-                let out_xc = sim.nodes[x_idx]
-                    .state
-                    .certified(round, e_cand.payload, true);
-                sim.process_outputs(x_idx, out_xc);
-                deliver_fifo(&mut sim, true, &mut y_to_x_q);
 
                 // Now deliver Y's delayed FIFO queue to X (after X already pruned the segment).
                 while let Some(pkt) = y_to_x_q.pop_front() {
@@ -3349,6 +3718,7 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
                         .pending_certify
                         .remove(&(v, e_cand.payload))
                     {
+                        assert!(sim.fetch_for_certify(y_idx, e_cand.payload));
                         let out = sim.nodes[y_idx].state.certified(r, e_cand.payload, true);
                         sim.process_outputs(y_idx, out);
                     }
@@ -3380,7 +3750,6 @@ fn sim_n7_fixed_laggard_private_checkpoints_reach_common_finality() {
             )
         })
         .collect();
-        eprintln!("fixed-laggard seed={seed}: {}", summary.join(", "));
 
         for &idx in &honest {
             let new_finals = sim.nodes[idx]
@@ -3479,6 +3848,7 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
                 let cand =
                     Candidate::new(round, last_block.view(), last_block.id(), sim.next_digest());
                 sim.known_candidates.insert(cand.id(), cand.clone());
+                sim.publish(&cand, honest);
                 for &idx in &honest {
                     let out = sim.nodes[idx]
                         .state
@@ -3497,7 +3867,7 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
                     });
                 assert_eq!(ctx.round.view(), v);
                 let payload = sim.next_digest();
-                let prop_out = sim.nodes[leader_idx].state.proposed(v, Some(payload));
+                let prop_out = sim.propose(leader_idx, &ctx, payload);
                 let cand = prop_out
                     .iter()
                     .find_map(|o| match o {
@@ -3522,9 +3892,9 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
             for _ in 0..30 {
                 deliver_all_fifo(&mut sim);
                 for &idx in &honest {
-                    if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
+                    if let Some((vv, cid, parent)) = sim.nodes[idx].pending_verify
                         && vv == v
-                        && sim.has_ancestry_for_app(idx, &cid)
+                        && sim.fetch_for_verify(idx, &cid, parent)
                     {
                         sim.nodes[idx].pending_verify = None;
                         let out = sim.nodes[idx].state.verified(vv, cid, true);
@@ -3545,6 +3915,7 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
                 for key @ (idx, cv, payload) in ready {
                     certify_due.remove(&key);
                     if let Some(r) = sim.nodes[idx].pending_certify.remove(&(cv, payload)) {
+                        assert!(sim.fetch_for_certify(idx, payload));
                         let out = sim.nodes[idx].state.certified(r, payload, true);
                         sim.process_outputs(idx, out);
                     }
@@ -3596,10 +3967,6 @@ fn sim_n7_alternating_private_checkpoints_reach_common_finality() {
             )
         })
         .collect();
-        eprintln!(
-            "alternating-checkpoints seed={seed}: {}",
-            summary.join(", ")
-        );
 
         for &idx in &honest {
             let new_finals = sim.nodes[idx].finalized.len();
@@ -3628,11 +3995,7 @@ struct JumpedPeerOutcome {
 /// Finalize from everyone after view 5. D's Finalized(y5) statement must still count in N(c2..c4)
 /// at A so A latches Record::Notarized(c2), certifies c2, casts Finalize(c2), leaves view 2
 /// without Nullify(2), and lets every honest node finalize above view 5.
-fn run_jumped_peer_skipped_views(
-    seed: u64,
-    ancestry_gated_certify: bool,
-    xy_advance_after_v5: bool,
-) -> JumpedPeerOutcome {
+fn run_jumped_peer_skipped_views(seed: u64, xy_advance_after_v5: bool) -> JumpedPeerOutcome {
     let mut sim = Sim::new(
         270_000 + seed,
         7,
@@ -3689,11 +4052,7 @@ fn run_jumped_peer_skipped_views(
 
     // Answers ready app calls. Pending certifies are stored in a BTreeMap keyed by (View, Digest),
     // so iterating ready keys answers certify requests in ascending view order (c2 before y5).
-    let answer_app = |sim: &mut Sim,
-                      nodes: &[usize],
-                      gated_certify: bool,
-                      max_propose_view: Option<View>|
-     -> bool {
+    let answer_app = |sim: &mut Sim, nodes: &[usize], max_propose_view: Option<View>| -> bool {
         let mut did = false;
         for &idx in nodes {
             if let Some(max_v) = max_propose_view
@@ -3704,14 +4063,12 @@ fn run_jumped_peer_skipped_views(
             {
                 let ctx = sim.nodes[idx].pending_propose.take().unwrap();
                 let payload = sim.next_digest();
-                let out = sim.nodes[idx]
-                    .state
-                    .proposed(ctx.round.view(), Some(payload));
+                let out = sim.propose(idx, &ctx, payload);
                 sim.process_outputs(idx, out);
                 did = true;
             }
-            if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
-                && sim.has_ancestry_for_app(idx, &cid)
+            if let Some((vv, cid, parent)) = sim.nodes[idx].pending_verify
+                && sim.fetch_for_verify(idx, &cid, parent)
             {
                 sim.nodes[idx].pending_verify = None;
                 let out = sim.nodes[idx].state.verified(vv, cid, true);
@@ -3721,13 +4078,14 @@ fn run_jumped_peer_skipped_views(
             let ready_certs: Vec<(View, Sha256Digest)> = sim.nodes[idx]
                 .pending_certify
                 .iter()
-                .filter(|&(&(_, payload), &round)| {
-                    !gated_certify || sim.can_certify_payload(idx, round, payload)
-                })
+                .filter(|&(&(_, payload), _)| sim.can_certify_payload(idx, payload))
                 .map(|(&k, _)| k)
                 .collect();
             for key in ready_certs {
-                if let Some(r) = sim.nodes[idx].pending_certify.remove(&key) {
+                if let Some(&r) = sim.nodes[idx].pending_certify.get(&key)
+                    && sim.fetch_for_certify(idx, key.1)
+                {
+                    sim.nodes[idx].pending_certify.remove(&key);
                     let out = sim.nodes[idx].state.certified(r, key.1, true);
                     sim.process_outputs(idx, out);
                     did = true;
@@ -3742,7 +4100,7 @@ fn run_jumped_peer_skipped_views(
     // Phase 1: View 1 (leader A) establishes common finalized block c1 across all 5 honest nodes.
     for _ in 0..50 {
         deliver_all(&mut sim, false, &mut d_delayed);
-        let did = answer_app(&mut sim, &honest, true, Some(View::new(1)));
+        let did = answer_app(&mut sim, &honest, Some(View::new(1)));
         deliver_all(&mut sim, false, &mut d_delayed);
         if !did && sim.pool.is_empty() {
             break;
@@ -3769,7 +4127,7 @@ fn run_jumped_peer_skipped_views(
             .expect("honest leader in views 2..4 must have pending_propose");
         assert_eq!(ctx.round.view(), v);
         let payload = sim.next_digest();
-        let prop_out = sim.nodes[leader_idx].state.proposed(v, Some(payload));
+        let prop_out = sim.propose(leader_idx, &ctx, payload);
         let c_v = prop_out
             .iter()
             .find_map(|o| match o {
@@ -3795,7 +4153,7 @@ fn run_jumped_peer_skipped_views(
         }
         for _ in 0..50 {
             deliver_all(&mut sim, true, &mut d_delayed);
-            let did = answer_app(&mut sim, &[a_idx, b_idx, c_idx, e_idx], true, None);
+            let did = answer_app(&mut sim, &[a_idx, b_idx, c_idx, e_idx], None);
             deliver_all(&mut sim, true, &mut d_delayed);
             if !did && sim.pool.is_empty() {
                 break;
@@ -3821,6 +4179,7 @@ fn run_jumped_peer_skipped_views(
     let round5 = Round::new(sim.epoch, View::new(5));
     let y5 = Candidate::new(round5, c4.view(), c4.id(), sim.next_digest());
     sim.known_candidates.insert(y5.id(), y5.clone());
+    sim.publish(&y5, fast_honest);
     for &target in &fast_honest {
         for fz in [y_part, x_part] {
             let o1 = sim.nodes[target].state.vote(fz, Vote::Notarize(y5.clone()));
@@ -3833,7 +4192,7 @@ fn run_jumped_peer_skipped_views(
     }
     for _ in 0..50 {
         deliver_all(&mut sim, true, &mut d_delayed);
-        let did = answer_app(&mut sim, &[b_idx, c_idx, e_idx], true, None);
+        let did = answer_app(&mut sim, &[b_idx, c_idx, e_idx], None);
         deliver_all(&mut sim, true, &mut d_delayed);
         if !did && sim.pool.is_empty() {
             break;
@@ -3919,8 +4278,9 @@ fn run_jumped_peer_skipped_views(
         );
     }
 
-    // Check A's exact state right after view 5 settles (before answering A's pending_certify(y5)):
-    // N(c2) = N(c3) = N(c4) = {A, B, C, E} = 4 < Q, N(y5) = {A, B, C, D, E} = 5 = Q.
+    // Check A's state right after view 5 settles, before A answers certify for y5. After D
+    // advertises y5, its transitive support gives A five senders for c2, c3, and c4. A also has
+    // five senders for y5.
     for (v_num, cand) in [
         (2u64, &cands_2_to_4[0]),
         (3, &cands_2_to_4[1]),
@@ -3949,7 +4309,7 @@ fn run_jumped_peer_skipped_views(
             .contains_key(&(View::new(5), y5.payload)),
         "A must have pending certify for y5"
     );
-    let a_post_v5_can_certify_y5 = sim.can_certify_payload(a_idx, round5, y5.payload);
+    let a_post_v5_can_certify_y5 = sim.can_certify_payload(a_idx, y5.payload);
 
     // Phase 4: Post-view-5 suffix (views 6..=11).
     // X and Y withhold Finalize from everyone and send nothing to A, ever. They also do not
@@ -3957,7 +4317,7 @@ fn run_jumped_peer_skipped_views(
     let settle = |sim: &mut Sim, d_delayed: &mut Vec<InFlight>, max_propose_view: Option<View>| {
         for _ in 0..80 {
             deliver_all(sim, false, d_delayed);
-            let did = answer_app(sim, &honest, ancestry_gated_certify, max_propose_view);
+            let did = answer_app(sim, &honest, max_propose_view);
             deliver_all(sim, false, d_delayed);
             if !did && sim.pool.is_empty() {
                 break;
@@ -3969,7 +4329,7 @@ fn run_jumped_peer_skipped_views(
         }
         for _ in 0..80 {
             deliver_all(sim, false, d_delayed);
-            let did = answer_app(sim, &honest, ancestry_gated_certify, max_propose_view);
+            let did = answer_app(sim, &honest, max_propose_view);
             deliver_all(sim, false, d_delayed);
             if !did && sim.pool.is_empty() {
                 break;
@@ -3977,8 +4337,8 @@ fn run_jumped_peer_skipped_views(
         }
     };
 
-    // First settle without proposing or firing timeouts so any ready certify (for example direct
-    // certify at A) runs in ascending view order before view 6 begins or t_a fires.
+    // First settle without proposing or firing timeouts so any ready certify at A runs in
+    // ascending view order before view 6 begins or t_a fires.
     settle(&mut sim, &mut d_delayed, None);
 
     let mut last_tip = y5.clone();
@@ -4012,6 +4372,7 @@ fn run_jumped_peer_skipped_views(
             if leader_idx == x_idx || leader_idx == y_idx {
                 let cand = Candidate::new(round, last_tip.view(), last_tip.id(), sim.next_digest());
                 sim.known_candidates.insert(cand.id(), cand.clone());
+                sim.publish(&cand, bcde);
                 for &target in &bcde {
                     for fz in [x_part, y_part] {
                         let o1 = sim.nodes[target]
@@ -4065,7 +4426,7 @@ fn run_jumped_peer_skipped_views(
 
             for &idx in &honest {
                 if sim.nodes[idx].state.current_view() <= v {
-                    sim.fire_timeout(idx, TimeoutReason::Advance);
+                    sim.fire_timeout(idx, TimeoutReason::Certification);
                 }
             }
             settle(&mut sim, &mut d_delayed, Some(v));
@@ -4087,7 +4448,7 @@ fn run_jumped_peer_skipped_views(
             }
             settle(&mut sim, &mut d_delayed, max_v);
             for &idx in &honest {
-                sim.fire_timeout(idx, TimeoutReason::Advance);
+                sim.fire_timeout(idx, TimeoutReason::Certification);
             }
             settle(&mut sim, &mut d_delayed, max_v);
         }
@@ -4148,7 +4509,7 @@ fn run_jumped_peer_skipped_views(
     let role_ids =
         format!("roles(A={a_idx},B={b_idx},C={c_idx},D={d_idx},E={e_idx},X={x_idx},Y={y_idx})");
     let trace = format!(
-        "seed={seed} gated={ancestry_gated_certify} xy_adv={xy_advance_after_v5} {role_ids}: \
+        "seed={seed} xy_adv={xy_advance_after_v5} {role_ids}: \
          post_v5_not={a_post_v5_notarized:?} post_v5_can_certify_y5={a_post_v5_can_certify_y5}, \
          A_cv={}, A_nullify2={a_journaled_nullify_v2}, A_fin_c2={a_journaled_finalize_c2}, \
          A_not_c2_signers={a_journaled_notarized_c2_signers:?}, A_fin_y5={a_journaled_finalize_y5}, \
@@ -4170,28 +4531,15 @@ fn run_jumped_peer_skipped_views(
     }
 }
 
-fn assert_jumped_peer_skipped_views(
-    label: &str,
-    ancestry_gated_certify: bool,
-    xy_advance_after_v5: bool,
-) {
+fn assert_jumped_peer_skipped_views(label: &str, xy_advance_after_v5: bool) {
     for seed in 0..3u64 {
-        let out = run_jumped_peer_skipped_views(seed, ancestry_gated_certify, xy_advance_after_v5);
+        let out = run_jumped_peer_skipped_views(seed, xy_advance_after_v5);
         let a1_ok = out.a_cv.get() > 5 && !out.a_journaled_nullify_v2;
         let a2_ok = out.a_journaled_finalize_c2;
         let a2b_ok = out
             .a_journaled_notarized_c2_signers
             .as_ref()
             .is_some_and(|s| s.contains(&out.d_id));
-        let a3_ok = out
-            .honest_finals_above_v5
-            .iter()
-            .all(|(_, _, above)| !above.is_empty());
-        eprintln!(
-            "{label} seed={seed}: (1)={a1_ok} (2)={a2_ok} (2b)={a2b_ok} (3)={a3_ok} | {}",
-            out.trace
-        );
-
         assert!(
             a1_ok,
             "{label}: expected A's current view to advance past 5 without journaling Nullify(2) ({})",
@@ -4217,374 +4565,706 @@ fn assert_jumped_peer_skipped_views(
     }
 }
 
-/// Exercises n = 7 (Q = 5, W = 3) with ancestry-gated certify when peer D decides view 5 before
-/// views 2..4 arrive and faulty X, Y keep sending Notarize and Notarized (no Finalize or Nullify)
-/// after view 5. D's Finalized(y5) statement must notarize c2..c4 at A so every honest node
-/// finalizes above view 5.
+/// Exercises n = 7 (Q = 5, W = 3) when peer D decides view 5 before views 2..4 arrive and
+/// faulty X, Y keep sending Notarize and Notarized (no Finalize or Nullify) after view 5.
+/// D's Finalized(y5) statement must notarize c2 at A and let A cast Finalize(c2) when certify
+/// answers in ascending view order.
 #[test]
-fn sim_n7_jumped_peer_statement_notarizes_skipped_views_ancestry_certify_faulty_advance() {
-    assert_jumped_peer_skipped_views("jumped_ancestry_faulty_advance", true, true);
+fn sim_n7_jumped_peer_statement_notarizes_skipped_views_faulty_advance() {
+    assert_jumped_peer_skipped_views("jumped_faulty_advance", true);
 }
 
-/// Exercises n = 7 (Q = 5, W = 3) with ancestry-gated certify when peer D decides view 5 before
-/// views 2..4 arrive and faulty X, Y go silent after view 5. D's Finalized(y5) statement must
-/// notarize c2..c4 at A so every honest node finalizes above view 5.
+/// Exercises n = 7 (Q = 5, W = 3) when peer D decides view 5 before views 2..4 arrive and
+/// faulty X, Y go silent after view 5. D's Finalized(y5) statement must notarize c2 at A and
+/// let A cast Finalize(c2) when certify answers in ascending view order.
 #[test]
-fn sim_n7_jumped_peer_statement_notarizes_skipped_views_ancestry_certify_faulty_silent() {
-    assert_jumped_peer_skipped_views("jumped_ancestry_faulty_silent", true, false);
+fn sim_n7_jumped_peer_statement_notarizes_skipped_views_faulty_silent() {
+    assert_jumped_peer_skipped_views("jumped_faulty_silent", false);
 }
 
-/// Exercises n = 7 (Q = 5, W = 3) with direct certify when peer D decides view 5 before views
-/// 2..4 arrive and faulty X, Y keep sending Notarize and Notarized (no Finalize or Nullify)
-/// after view 5. D's Finalized(y5) statement must still notarize c2 at A and let A cast
-/// Finalize(c2) when certify answers in ascending view order.
+/// Exercises a laggard more than K views behind the tip while fewer than W honest nodes decided
+/// ahead (n = 4, Q = 3, W = 2, honest A, B, R and faulty D):
+/// - R is cut off while A, B, and D run views 1..=40. A and B nullify R's views with D's votes
+///   and notarize and certify every other view. D sends Finalize only to A, so A decides every
+///   block and B decides none.
+/// - D goes silent and R returns in view 1, more than K views below the tip c40. R cannot hold
+///   its peers' votes for every view in between.
+/// - A's and B's summaries carry their votes for c40, so R notarizes c40. R certifies c40 from
+///   fetched blocks, enters view 41, casts Finalize(c40), and decides c40. The committee then
+///   finalizes above view 40.
 #[test]
-fn sim_n7_jumped_peer_statement_notarizes_skipped_views_direct_certify_faulty_advance() {
-    assert_jumped_peer_skipped_views("jumped_direct_faulty_advance", false, true);
-}
-
-/// Exercises n = 7 (Q = 5, W = 3) with direct certify when peer D decides view 5 before views
-/// 2..4 arrive and faulty X, Y go silent after view 5. D's Finalized(y5) statement must still
-/// notarize c2 at A and let A cast Finalize(c2) when certify answers in ascending view order.
-#[test]
-fn sim_n7_jumped_peer_statement_notarizes_skipped_views_direct_certify_faulty_silent() {
-    assert_jumped_peer_skipped_views("jumped_direct_faulty_silent", false, false);
-}
-
-/// Exercises n = 19 (Q = 13, W = 7, f = 6) with lagging honest node A stuck in cv = 2 while
-/// 11 fast honest peers plus 6 faulty peers advance views 2..=18. Only W - 1 = 6 fast peers'
-/// votes for view 3 reach A so view 3's linking tuple is held purely in volatile future-view
-/// slots. Jumped honest peer D decides view 18 before views 2..=17 arrive, prunes below 18,
-/// leads and decides view 19 (17 views above A's cv = 2), and advertises Finalized(y19).
-/// With K = max(16, 19) = 19, view 19's votes do not evict view 3 at A, so D's statement walks
-/// y19 -> c18 -> ... -> c3 -> c2 and A journals Record::Notarized(c2) listing D in its receipt.
-#[test]
-fn sim_n19_jumped_peer_statement_links_17_views_above_cv() {
+fn sim_n4_laggard_beyond_future_view_budget_decides_tip() {
+    let tip_view = 40u64;
     for seed in 0..3u64 {
         let mut sim = Sim::new(
-            280_000 + seed,
-            19,
-            0,
+            290_000 + seed,
+            4,
+            1,
             CertifyPolicy::AlwaysTrue,
             ByzantinePolicy::Silent,
         );
-        // Cyclic leader rotation for views 1..=19:
-        //   v1 (cycle[0])          = A (honest lagging node, establishes common c1, all enter cv = 2)
-        //   v2..=12 (cycle[1..12]) = 11 fast honest nodes
-        //   v13..=18 (cycle[12..18]) = 6 faulty nodes
-        //   v19 (cycle[18])        = D (honest jumped node, decides c18, proposes and decides y19)
-        let cycle: Vec<usize> = (1..=19)
+        let leaders: Vec<usize> = (0..=tip_view + 1)
             .map(|v| sim.nodes[0].state.leader(View::new(v)).get() as usize)
             .collect();
-        let a_idx = cycle[0];
-        let fast_honest: Vec<usize> = cycle[1..12].to_vec();
-        let faulty_indices: Vec<usize> = cycle[12..18].to_vec();
-        let d_idx = cycle[18];
-        for &f_idx in &faulty_indices {
-            sim.nodes[f_idx].online = false;
-        }
-        let faulty_parts: Vec<Participant> = faulty_indices
-            .iter()
-            .map(|&i| Participant::from_usize(i))
-            .collect();
-        let mut honest = vec![a_idx];
-        honest.extend_from_slice(&fast_honest);
-        honest.push(d_idx);
-        let mut fast_and_a = vec![a_idx];
-        fast_and_a.extend_from_slice(&fast_honest);
-        // First 6 (= W - 1) fast peers whose view-3 votes reach A. The other 5 drop view-3 packets to A.
-        let v3_to_a_senders: BTreeSet<Participant> = fast_honest[..6]
-            .iter()
-            .map(|&i| Participant::from_usize(i))
-            .collect();
+        // R leads neither the tip view nor the view after it.
+        let tip_leader = leaders[tip_view as usize];
+        let next_leader = leaders[tip_view as usize + 1];
+        let r_idx = (0..3)
+            .find(|&i| i != tip_leader && i != next_leader)
+            .expect("an honest node leads neither view");
+        let ab: Vec<usize> = (0..3).filter(|&i| i != r_idx).collect();
+        let (a_idx, b_idx) = (ab[0], ab[1]);
+        let d = Participant::new(3);
+        sim.nodes[r_idx].online = false;
 
-        let deliver_all = |sim: &mut Sim,
-                           hold_d_inbound: bool,
-                           drop_v3_excess_to_a: bool,
-                           d_delayed: &mut Vec<InFlight>| {
-            let mut rounds = 0usize;
-            while !sim.pool.is_empty() && rounds < 4000 {
-                rounds += 1;
-                let batch = std::mem::take(&mut sim.pool);
-                for pkt in batch {
-                    if faulty_indices.contains(&pkt.to) {
-                        continue;
-                    }
-                    if hold_d_inbound && pkt.to == d_idx {
-                        d_delayed.push(pkt);
-                        continue;
-                    }
-                    if drop_v3_excess_to_a
-                        && pkt.to == a_idx
-                        && !v3_to_a_senders.contains(&pkt.from)
-                    {
-                        let stmt_is_v3 = |s: &Statement<Sha256Digest>| match s {
-                            Statement::Notarize(c)
-                            | Statement::Echo(c)
-                            | Statement::Notarized(c)
-                            | Statement::Finalize(c)
-                            | Statement::Finalized(c) => c.view() == View::new(3),
-                            Statement::Nullify(r) | Statement::Nullified(r) => {
-                                r.view() == View::new(3)
-                            }
-                            Statement::NullifiedBitmap(_) => false,
-                        };
-                        let is_v3 = match &pkt.msg {
-                            WireMsg::Single(stmt) => stmt_is_v3(stmt),
-                            WireMsg::Batch(b) => b.statements().iter().any(stmt_is_v3),
-                        };
-                        if is_v3 {
-                            continue;
-                        }
-                    }
+        // Delivers every queued message and answers ready verify and certify calls at A and B.
+        let settle = |sim: &mut Sim| {
+            for _ in 0..200 {
+                let mut did = false;
+                for pkt in std::mem::take(&mut sim.pool) {
                     let out = match pkt.msg {
                         WireMsg::Single(stmt) => sim.nodes[pkt.to].state.statement(pkt.from, stmt),
                         WireMsg::Batch(b) => sim.nodes[pkt.to].state.batch(pkt.from, b),
                     };
                     sim.process_outputs(pkt.to, out);
-                }
-            }
-        };
-
-        let answer_app = |sim: &mut Sim, nodes: &[usize], max_propose_view: Option<View>| -> bool {
-            let mut did = false;
-            for &idx in nodes {
-                if let Some(max_v) = max_propose_view
-                    && sim.nodes[idx]
-                        .pending_propose
-                        .as_ref()
-                        .is_some_and(|ctx| ctx.round.view() <= max_v)
-                {
-                    let ctx = sim.nodes[idx].pending_propose.take().unwrap();
-                    let payload = sim.next_digest();
-                    let out = sim.nodes[idx]
-                        .state
-                        .proposed(ctx.round.view(), Some(payload));
-                    sim.process_outputs(idx, out);
                     did = true;
                 }
-                if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
-                    && sim.has_ancestry_for_app(idx, &cid)
-                {
-                    sim.nodes[idx].pending_verify = None;
-                    let out = sim.nodes[idx].state.verified(vv, cid, true);
-                    sim.process_outputs(idx, out);
-                    did = true;
-                }
-                let ready_certs: Vec<(View, Sha256Digest)> = sim.nodes[idx]
-                    .pending_certify
-                    .iter()
-                    .filter(|&(&(_, payload), &round)| sim.can_certify_payload(idx, round, payload))
-                    .map(|(&k, _)| k)
-                    .collect();
-                for key in ready_certs {
-                    if let Some(r) = sim.nodes[idx].pending_certify.remove(&key) {
-                        let out = sim.nodes[idx].state.certified(r, key.1, true);
+                for idx in [a_idx, b_idx] {
+                    if let Some((v, id, parent)) = sim.nodes[idx].pending_verify
+                        && sim.fetch_for_verify(idx, &id, parent)
+                    {
+                        sim.nodes[idx].pending_verify = None;
+                        let out = sim.nodes[idx].state.verified(v, id, true);
                         sim.process_outputs(idx, out);
                         did = true;
                     }
+                    let ready: Vec<(View, Sha256Digest)> = sim.nodes[idx]
+                        .pending_certify
+                        .iter()
+                        .filter(|&(&(_, payload), _)| sim.can_certify_payload(idx, payload))
+                        .map(|(&key, _)| key)
+                        .collect();
+                    for key in ready {
+                        if let Some(&round) = sim.nodes[idx].pending_certify.get(&key)
+                            && sim.fetch_for_certify(idx, key.1)
+                        {
+                            sim.nodes[idx].pending_certify.remove(&key);
+                            let out = sim.nodes[idx].state.certified(round, key.1, true);
+                            sim.process_outputs(idx, out);
+                            did = true;
+                        }
+                    }
                 }
-            }
-            did
-        };
-
-        let mut d_delayed: Vec<InFlight> = Vec::new();
-
-        // Phase 1: View 1 (leader A) establishes common finalized block c1 across all 13 honest nodes.
-        for _ in 0..50 {
-            deliver_all(&mut sim, false, false, &mut d_delayed);
-            let did = answer_app(&mut sim, &honest, Some(View::new(1)));
-            deliver_all(&mut sim, false, false, &mut d_delayed);
-            if !did && sim.pool.is_empty() {
-                break;
-            }
-        }
-        let c1 = sim.nodes[a_idx].state.highest_finalized().clone();
-        assert_eq!(c1.view(), View::new(1));
-        for &idx in &honest {
-            assert_eq!(sim.nodes[idx].state.highest_finalized(), &c1);
-            assert_eq!(sim.nodes[idx].state.current_view(), View::new(2));
-        }
-
-        // Phase 2: Views 2..=18 (11 fast honest leaders then 6 faulty leaders).
-        // Fast honest (11) + faulty (6) advance through c2..c18 while D's inbound is held,
-        // faulty send nothing to A, and only 6 (< W = 7) fast peers' view-3 votes reach A.
-        let mut last_block = c1.clone();
-        let mut c2_opt = None;
-        for view_num in 2..=18u64 {
-            let v = View::new(view_num);
-            let round = Round::new(sim.epoch, v);
-            let leader_idx = sim.nodes[a_idx].state.leader(v).get() as usize;
-
-            let c_v = if fast_honest.contains(&leader_idx) {
-                let ctx = sim.nodes[leader_idx]
-                    .pending_propose
-                    .take()
-                    .expect("fast honest leader must have pending_propose");
-                assert_eq!(ctx.round.view(), v);
-                let payload = sim.next_digest();
-                let prop_out = sim.nodes[leader_idx].state.proposed(v, Some(payload));
-                let cand = prop_out
-                    .iter()
-                    .find_map(|o| match o {
-                        Output::Broadcast(Vote::Notarize(c)) => Some(c.clone()),
-                        _ => None,
-                    })
-                    .expect("fast honest leader must broadcast Notarize");
-                sim.process_outputs(leader_idx, prop_out);
-                cand
-            } else {
-                assert!(faulty_indices.contains(&leader_idx));
-                let cand =
-                    Candidate::new(round, last_block.view(), last_block.id(), sim.next_digest());
-                sim.known_candidates.insert(cand.id(), cand.clone());
-                cand
-            };
-
-            deliver_all(&mut sim, true, true, &mut d_delayed);
-            for &target in &fast_honest {
-                for &fz in &faulty_parts {
-                    let o1 = sim.nodes[target]
-                        .state
-                        .vote(fz, Vote::Notarize(c_v.clone()));
-                    sim.process_outputs(target, o1);
-                    let o2 = sim.nodes[target]
-                        .state
-                        .vote(fz, Vote::Notarized(c_v.clone()));
-                    sim.process_outputs(target, o2);
-                }
-            }
-            for _ in 0..50 {
-                deliver_all(&mut sim, true, true, &mut d_delayed);
-                let did = answer_app(&mut sim, &fast_and_a, None);
-                deliver_all(&mut sim, true, true, &mut d_delayed);
-                if !did && sim.pool.is_empty() {
+                if !did {
                     break;
                 }
             }
-            for &idx in &fast_honest {
-                assert_eq!(sim.nodes[idx].state.current_view(), View::new(view_num + 1));
-                assert_eq!(sim.nodes[idx].state.highest_finalized(), &c1);
-            }
-            assert_eq!(sim.nodes[a_idx].state.current_view(), View::new(2));
-            if view_num == 2 {
-                c2_opt = Some(c_v.clone());
-            }
-            last_block = c_v;
-        }
-        let c2 = c2_opt.expect("c2 must be constructed");
-        let c18 = last_block;
+        };
 
-        // Confirm A cast own Notarized(c2) (N(c2) = 12 < Q = 13) and has NO own vote in view 3.
-        assert!(
-            sim.nodes[a_idx]
-                .state
-                .own_votes(View::new(2))
-                .contains(&Vote::Notarized(c2.clone()))
-        );
-        assert!(
-            sim.nodes[a_idx].state.own_votes(View::new(3)).is_empty(),
-            "A must hold view 3 purely via volatile future-view votes from W - 1 = 6 peers"
-        );
-        assert!(!sim.nodes[a_idx].state.is_notarized(View::new(2), &c2.id()));
-
-        // Phase 3: Reordered inbound at D: 13 Finalize(c18) votes (11 fast honest + 2 faulty)
-        // arrive at D before views 2..=17, so D decides c18, prunes below 18, and enters cv = 19.
-        assert_eq!(sim.nodes[d_idx].state.current_view(), View::new(2));
-        for &idx in &fast_honest {
-            let out = sim.nodes[d_idx]
-                .state
-                .vote(Participant::from_usize(idx), Vote::Finalize(c18.clone()));
-            sim.process_outputs(d_idx, out);
-        }
-        for &fz in &faulty_parts[..2] {
-            let out = sim.nodes[d_idx].state.vote(fz, Vote::Finalize(c18.clone()));
-            sim.process_outputs(d_idx, out);
-        }
-        assert_eq!(sim.nodes[d_idx].state.highest_finalized(), &c18);
-        assert_eq!(sim.nodes[d_idx].state.current_view(), View::new(19));
-
-        // D is the honest leader of view 19 (17 views above A's cv = 2). D proposes y19 on c18,
-        // then fast honest + D + faulty advance view 19 and D decides y19 before emitting a summary.
-        let ctx19 = sim.nodes[d_idx]
-            .pending_propose
-            .take()
-            .expect("D must have pending_propose as leader of view 19");
-        assert_eq!(ctx19.round.view(), View::new(19));
-        let p19 = sim.next_digest();
-        let prop19 = sim.nodes[d_idx].state.proposed(View::new(19), Some(p19));
-        let y19 = prop19
-            .iter()
-            .find_map(|o| match o {
-                Output::Broadcast(Vote::Notarize(c)) => Some(c.clone()),
-                _ => None,
-            })
-            .expect("D must broadcast Notarize(y19)");
-        assert_eq!(y19.parent_id, c18.id());
-        sim.process_outputs(d_idx, prop19);
-        deliver_all(&mut sim, false, true, &mut d_delayed);
-
-        let mut fast_and_d = fast_honest.clone();
-        fast_and_d.push(d_idx);
-        for &target in &fast_and_d {
-            for &fz in &faulty_parts {
-                let o1 = sim.nodes[target]
-                    .state
-                    .vote(fz, Vote::Notarize(y19.clone()));
-                sim.process_outputs(target, o1);
-                let o2 = sim.nodes[target]
-                    .state
-                    .vote(fz, Vote::Notarized(y19.clone()));
-                sim.process_outputs(target, o2);
-            }
-        }
-        for _ in 0..50 {
-            deliver_all(&mut sim, false, true, &mut d_delayed);
-            let did = answer_app(&mut sim, &fast_and_d, None);
-            deliver_all(&mut sim, false, true, &mut d_delayed);
-            if !did && sim.pool.is_empty() {
-                break;
-            }
-        }
-        // One faulty Finalize(y19) to D only -> D decides y19 (floor = v19, 17 views above A's cv = 2).
-        let out_d_fin = sim.nodes[d_idx]
-            .state
-            .vote(faulty_parts[0], Vote::Finalize(y19.clone()));
-        sim.process_outputs(d_idx, out_d_fin);
-        deliver_all(&mut sim, false, true, &mut d_delayed);
-        assert_eq!(sim.nodes[d_idx].state.highest_finalized(), &y19);
-
-        // Deliver D's summary carrying Finalized(y19) to A.
-        let d_sum = sim.nodes[d_idx].state.summary_tick();
-        sim.process_outputs(d_idx, d_sum);
-        deliver_all(&mut sim, false, true, &mut d_delayed);
-
-        // D never cast any vote in skipped views 2..=17.
-        for v_num in 2..=17u64 {
-            assert!(
-                sim.nodes[d_idx]
-                    .state
-                    .own_votes(View::new(v_num))
-                    .is_empty()
-            );
-        }
-        sim.check_invariants();
-
-        // A must have kept view 3's linking tuple across the 17 future views (3..=19), walked
-        // y19 -> c18 -> ... -> c3 -> c2, and journaled Record::Notarized(c2) listing D.
-        let a_not_c2_signers: Option<Vec<u32>> =
-            sim.nodes[a_idx].journal.iter().find_map(|r| match r {
-                Record::Notarized { candidate, signers } if *candidate == c2 => {
-                    Some(signers.signers().iter().map(|p| p.get()).collect())
+        let mut tip = sim.genesis.clone();
+        for view_num in 1..=tip_view {
+            let v = View::new(view_num);
+            let round = Round::new(sim.epoch, v);
+            let leader = leaders[view_num as usize];
+            if leader == r_idx {
+                // A and B time out in R's view and nullify it with D's votes.
+                for idx in [a_idx, b_idx] {
+                    sim.fire_timeout(idx, TimeoutReason::Leader);
+                    for vote in [Vote::Nullify(round), Vote::Nullified(round)] {
+                        let out = sim.nodes[idx].state.vote(d, vote);
+                        sim.process_outputs(idx, out);
+                    }
                 }
-                _ => None,
-            });
+                settle(&mut sim);
+            } else {
+                let c_v = if leader == 3 {
+                    // D proposes on the tip and publishes its block to A and B.
+                    let c = Candidate::new(round, tip.view(), tip.id(), sim.next_digest());
+                    sim.known_candidates.insert(c.id(), c.clone());
+                    sim.publish(&c, [a_idx, b_idx]);
+                    c
+                } else {
+                    let ctx = sim.nodes[leader]
+                        .pending_propose
+                        .take()
+                        .expect("honest leader must have pending_propose");
+                    assert_eq!(ctx.round.view(), v);
+                    let payload = sim.next_digest();
+                    let out = sim.propose(leader, &ctx, payload);
+                    let c = out
+                        .iter()
+                        .find_map(|o| match o {
+                            Output::Broadcast(Vote::Notarize(c)) => Some(c.clone()),
+                            _ => None,
+                        })
+                        .expect("honest leader must broadcast Notarize");
+                    sim.process_outputs(leader, out);
+                    c
+                };
+                for idx in [a_idx, b_idx] {
+                    for vote in [Vote::Notarize(c_v.clone()), Vote::Notarized(c_v.clone())] {
+                        let out = sim.nodes[idx].state.vote(d, vote);
+                        sim.process_outputs(idx, out);
+                    }
+                }
+                settle(&mut sim);
+                // D sends Finalize only to A, so A decides and B does not.
+                let out = sim.nodes[a_idx].state.vote(d, Vote::Finalize(c_v.clone()));
+                sim.process_outputs(a_idx, out);
+                settle(&mut sim);
+                assert_eq!(sim.nodes[a_idx].state.highest_finalized(), &c_v);
+                tip = c_v;
+            }
+            for idx in [a_idx, b_idx] {
+                assert_eq!(
+                    sim.nodes[idx].state.current_view(),
+                    View::new(view_num + 1),
+                    "seed={seed}: node {idx} failed to leave view {view_num}"
+                );
+            }
+        }
+
+        // Only A decided ahead, and R is more than K views below the tip.
+        assert_eq!(tip.view(), View::new(tip_view));
+        assert_eq!(
+            sim.nodes[b_idx].state.highest_finalized().view(),
+            View::zero()
+        );
+        assert_eq!(sim.nodes[r_idx].state.current_view(), View::new(1));
+        assert!(tip_view - 1 > FUTURE_VIEW_BUDGET as u64);
+
+        // D stays silent and R returns.
+        sim.nodes[r_idx].online = true;
+        sim.run_fair_suffix(2);
         assert!(
-            a_not_c2_signers
-                .as_ref()
-                .is_some_and(|s| s.contains(&(d_idx as u32))),
-            "seed={seed}: expected A to journal Record::Notarized(c2) with D ({d_idx}) in its receipt (got {a_not_c2_signers:?}, A_cv={})",
-            sim.nodes[a_idx].state.current_view().get()
+            sim.nodes[r_idx].finalized.contains_key(&tip.view()),
+            "seed={seed}: R must decide the tip c{tip_view}"
+        );
+        assert!(sim.nodes[b_idx].state.highest_finalized().view() >= tip.view());
+    }
+}
+
+/// Exercises the application model of block availability (n = 4, Q = 3, W = 2, honest A, B, C
+/// and faulty D, which leads view 3):
+/// - D publishes to A a block x on p, a block of view 1, and proposes x on genesis to C. C
+///   fetches x from A, finds that x commits to p, and rejects the proposal.
+/// - D proposes c3 to A and B without publishing its block, so neither can fetch it for verify.
+/// - D publishes the block of c3 to A only, and A goes offline. As the sole holder A serves
+///   nothing, so B still cannot verify c3.
+/// - A returns. B fetches c3 from A, verifies it, and keeps its copy. With A offline B can still
+///   read c3, and with A and B offline C, which never fetched c3, cannot.
+#[test]
+fn sim_app_fetches_blocks_only_from_reachable_holders() {
+    let mut sim = Sim::new(
+        300_000,
+        4,
+        1,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let (a, b, c_node) = (0usize, 1usize, 2usize);
+    let d = Participant::new(3);
+    assert_eq!(sim.nodes[0].state.leader(View::new(3)), d);
+
+    // Views 1 and 2 time out and are nullified.
+    for v in 1..=2u64 {
+        for i in 0..3 {
+            sim.nodes[i].pending_propose = None;
+            sim.fire_timeout(i, TimeoutReason::Leader);
+        }
+        sim.drain_messages_only(500);
+        for node in &sim.nodes {
+            assert_eq!(node.state.current_view(), View::new(v + 1));
+        }
+    }
+
+    // D publishes p and x on p to A, and proposes x on genesis to C. C's application fetches x
+    // from A and rejects it, because x commits to p and the context names genesis.
+    let round1 = Round::new(sim.epoch, View::new(1));
+    let round3 = Round::new(sim.epoch, View::new(3));
+    let p = Candidate::new(round1, View::zero(), sim.genesis.id(), sim.next_digest());
+    let x = Candidate::new(round3, p.view(), p.id(), sim.next_digest());
+    for cand in [&p, &x] {
+        sim.known_candidates.insert(cand.id(), cand.clone());
+        sim.publish(cand, [a]);
+    }
+    let forged = Candidate::new(round3, View::zero(), sim.genesis.id(), x.payload);
+    sim.known_candidates.insert(forged.id(), forged.clone());
+    let out = sim.nodes[c_node]
+        .state
+        .vote(d, Vote::Notarize(forged.clone()));
+    sim.process_outputs(c_node, out);
+    let (v, id, parent) = sim.nodes[c_node].pending_verify.take().unwrap();
+    assert_eq!(id, forged.id());
+    assert_eq!(parent, (View::zero(), sim.genesis.payload));
+    assert!(sim.block_available(c_node, &x.payload));
+    assert_eq!(sim.verify_answer(c_node, &id, parent), Some(false));
+    assert!(!sim.fetch_for_verify(c_node, &id, parent));
+    let out = sim.nodes[c_node].state.verified(v, id, false);
+    sim.process_outputs(c_node, out);
+    let votes = sim.nodes[c_node].state.own_votes(View::new(3));
+    assert!(votes.contains(&Vote::Nullify(round3)));
+    assert!(!votes.contains(&Vote::Notarize(forged)));
+
+    // D proposes c3 on genesis to A and B without publishing its block.
+    let c3 = Candidate::new(round3, View::zero(), sim.genesis.id(), sim.next_digest());
+    sim.known_candidates.insert(c3.id(), c3.clone());
+    for i in [a, b] {
+        let out = sim.nodes[i].state.vote(d, Vote::Notarize(c3.clone()));
+        sim.process_outputs(i, out);
+        assert_eq!(
+            sim.nodes[i].pending_verify.map(|(_, id, _)| id),
+            Some(c3.id())
+        );
+        assert!(!sim.has_ancestry_for_app(i, &c3.id()));
+    }
+
+    // D publishes the block to A only, and A goes offline.
+    sim.publish(&c3, [a]);
+    sim.nodes[a].online = false;
+    assert!(!sim.has_ancestry_for_app(b, &c3.id()));
+
+    // A returns: B fetches c3 from A and verifies it.
+    sim.nodes[a].online = true;
+    let (v, id, parent) = sim.nodes[b].pending_verify.take().unwrap();
+    assert!(sim.fetch_for_verify(b, &id, parent));
+    let out = sim.nodes[b].state.verified(v, id, true);
+    sim.process_outputs(b, out);
+    assert!(
+        sim.nodes[b]
+            .state
+            .own_votes(View::new(3))
+            .contains(&Vote::Notarize(c3.clone()))
+    );
+
+    // B keeps its own copy, and C has none.
+    sim.nodes[a].online = false;
+    sim.nodes[c_node].online = false;
+    assert!(sim.has_ancestry_for_app(b, &c3.id()));
+    sim.nodes[c_node].online = true;
+    sim.nodes[b].online = false;
+    assert!(!sim.has_ancestry_for_app(c_node, &c3.id()));
+}
+
+/// Exercises a certify that fetches a parent block and decides in the same answer (n = 4,
+/// Q = 3, W = 2, honest A, B, C and faulty D):
+/// - A alone holds p (view 1, on genesis) and c (view 2, on p).
+/// - B nullifies view 1, counts Finalize(c) from A and D, notarizes c, and requests certify.
+/// - B's application fetches c and p, and B's certify answer casts its own Finalize(c), so B
+///   decides c in the same answer.
+/// - With A offline, C can still fetch p and c from B alone.
+#[test]
+fn sim_app_keeps_blocks_fetched_for_a_deciding_certify() {
+    let mut sim = Sim::new(
+        310_000,
+        4,
+        1,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let (a, b, c_node) = (0usize, 1usize, 2usize);
+    let d = Participant::new(3);
+    let round1 = Round::new(sim.epoch, View::new(1));
+    let round2 = Round::new(sim.epoch, View::new(2));
+    let p = Candidate::new(round1, View::zero(), sim.genesis.id(), sim.next_digest());
+    let c = Candidate::new(round2, View::new(1), p.id(), sim.next_digest());
+    for cand in [&p, &c] {
+        sim.known_candidates.insert(cand.id(), cand.clone());
+        sim.publish(cand, [a]);
+    }
+
+    // B nullifies view 1 with the Nullified votes of A, C, and D.
+    for sender in [
+        Participant::from_usize(a),
+        Participant::from_usize(c_node),
+        d,
+    ] {
+        let out = sim.nodes[b].state.vote(sender, Vote::Nullified(round1));
+        sim.process_outputs(b, out);
+    }
+    assert_eq!(sim.nodes[b].state.current_view(), View::new(2));
+
+    // Finalize(c) from A and D makes B cast Notarized(c), notarize c, and request certify.
+    for sender in [Participant::from_usize(a), d] {
+        let out = sim.nodes[b].state.vote(sender, Vote::Finalize(c.clone()));
+        sim.process_outputs(b, out);
+    }
+    assert!(sim.nodes[b].state.is_notarized(View::new(2), &c.id()));
+    assert_eq!(
+        sim.nodes[b]
+            .pending_certify
+            .remove(&(View::new(2), c.payload)),
+        Some(round2)
+    );
+
+    // B fetches c and p, and its certify answer decides c.
+    assert!(sim.fetch_for_certify(b, c.payload));
+    let out = sim.nodes[b].state.certified(round2, c.payload, true);
+    sim.process_outputs(b, out);
+    assert_eq!(sim.nodes[b].state.highest_finalized(), &c);
+
+    // With A offline, C (still at genesis) fetches p and c from B alone.
+    sim.nodes[a].online = false;
+    assert!(sim.has_ancestry_for_app(c_node, &p.id()));
+    assert!(sim.has_ancestry_for_app(c_node, &c.id()));
+}
+
+/// Exercises a crash after a leader relays its proposal and before its Notarize record syncs
+/// (n = 4). The actor relays the payload before the sync, so the block stays fetchable from the
+/// leader, and the leader casts no vote in that view.
+#[test]
+fn sim_app_keeps_relayed_block_when_crash_loses_the_proposal_vote() {
+    let mut seed = 320_000;
+    let mut sim = loop {
+        let sim = Sim::new(
+            seed,
+            4,
+            1,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
+        if (sim.nodes[0].state.leader(View::new(1)).get() as usize) < sim.honest_count {
+            break sim;
+        }
+        seed += 1;
+    };
+    let v1 = View::new(1);
+    let leader = sim.nodes[0].state.leader(v1).get() as usize;
+    let ctx = sim.nodes[leader].pending_propose.take().unwrap();
+    let payload = sim.next_digest();
+    let out = sim.propose(leader, &ctx, payload);
+    assert!(matches!(out.first(), Some(Output::Relay { .. })));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Record(Record::Vote(Vote::Notarize(_)))))
+    );
+
+    // The crash keeps the relay and loses the record, so nothing else of the turn runs.
+    sim.process_outputs_inner(leader, out[..1].to_vec(), false);
+    let out = sim.nodes[leader].restart_from_journal(sim.epoch, sim.genesis.clone());
+    sim.process_outputs_inner(leader, out, true);
+    assert!(
+        sim.nodes[leader]
+            .journal
+            .iter()
+            .all(|r| !matches!(r, Record::Vote(_)))
+    );
+    assert!(sim.nodes[leader].state.own_votes(v1).is_empty());
+    assert!(
+        sim.pool
+            .iter()
+            .all(|m| m.from != Participant::from_usize(leader))
+    );
+    let follower = (leader + 1) % sim.honest_count;
+    assert!(sim.block_available(follower, &payload));
+}
+
+/// Returns whether `m` carries `Notarize(c)`.
+fn carries_notarize(m: &InFlight, c: &Candidate<Sha256Digest>) -> bool {
+    matches!(&m.msg, WireMsg::Single(Statement::Notarize(x)) if x == c)
+}
+
+/// Returns whether `m` carries `Notarized(c)`.
+fn carries_notarized(m: &InFlight, c: &Candidate<Sha256Digest>) -> bool {
+    matches!(&m.msg, WireMsg::Single(Statement::Notarized(x)) if x == c)
+}
+
+/// Returns whether `m` carries `Finalized(c)`.
+fn carries_finalized(m: &InFlight, c: &Candidate<Sha256Digest>) -> bool {
+    matches!(&m.msg, WireMsg::Single(Statement::Finalized(x)) if x == c)
+}
+
+/// Feeds the reports of `nodes`, in this order, to the reporter oracle of the end-to-end tests.
+fn check_reports(sim: &Sim, nodes: impl IntoIterator<Item = usize>) {
+    let reporters: Vec<_> = nodes
+        .into_iter()
+        .map(|i| {
+            let mut reporter = UnsignedReporter::new(sim.nodes[i].scheme.clone());
+            for act in sim.nodes[i].reports.clone() {
+                let _ = reporter.report(act);
+            }
+            reporter
+        })
+        .collect();
+    assert_reports_safe(&reporters);
+}
+
+/// Statements can decide an ancestor in a view that the deciding node reported nullified, and a
+/// view can hold a notarized rival of a final candidate whose parent lies on another branch
+/// (n = 7, honest A to E, faulty Z3, which leads view 3, and Z. B leads view 4, D and E are the
+/// two lowest other indices, and A and C are the rest):
+/// 1. L on genesis in view 1 and S on genesis in view 2 are notarized at every honest node, and
+///    both views are nullified. The leader of view 2 builds on genesis because it enters view 2
+///    on the nullification before it certifies L.
+/// 2. In view 3, Z3 proposes P on L to A, B and C, and R on S to D and E. A holds a quorum for P.
+///    C echoes R on the votes of D, E and Z, so D holds Q2(R). P is notarized at A, B, C and E,
+///    and R at C, D and E.
+/// 3. B leads view 4 on P, and a quorum of Finalize(T) decides T at A. Then the statements of A
+///    for T and of Z3 and Z for L decide L at E, which reported view 1 nullified.
+/// 4. The statements of A for T and of Z3 and Z for P decide P at D, which reported R notarized
+///    in view 3.
+///
+/// After step 3, D is node 0 and reports only R in view 3, and the reports of view 2 name only S,
+/// whose parent view lies below view 1. A parent walk through the reported notarizations that
+/// takes the first report of each view follows R and S and finds no link back to view 1.
+#[test]
+fn sim_reports_name_a_rival_on_another_branch_below_a_final_candidate() {
+    let is_faulty = |p: Participant| p.get() >= 5;
+    let (mut sim, leaders) = (0u64..1_000)
+        .find_map(|s| {
+            let sim = Sim::with_elector(
+                390_000,
+                7,
+                2,
+                CertifyPolicy::AlwaysTrue,
+                ByzantinePolicy::Silent,
+                RoundRobin::shuffled(&s.to_be_bytes()),
+            );
+            let leaders: Vec<Participant> = (1..=4)
+                .map(|v| sim.nodes[0].state.leader(View::new(v)))
+                .collect();
+            let order = !is_faulty(leaders[0])
+                && !is_faulty(leaders[1])
+                && is_faulty(leaders[2])
+                && !is_faulty(leaders[3])
+                && leaders[3].get() != 0;
+            order.then_some((sim, leaders))
+        })
+        .expect("honest leaders of views 1, 2 and 4 and a faulty leader of view 3");
+    let (l1, l2, b) = (
+        leaders[0].get() as usize,
+        leaders[1].get() as usize,
+        leaders[3].get() as usize,
+    );
+    let z3 = leaders[2];
+    let z = Participant::new(if z3.get() == 5 { 6 } else { 5 });
+    let others: Vec<usize> = (0..5).filter(|&i| i != b).collect();
+    let (d, e, a, c) = (others[0], others[1], others[2], others[3]);
+    assert_eq!(d, 0);
+    let honest = 0..5usize;
+    let round = |v: u64| Round::new(Epoch::new(0), View::new(v));
+    let to_any = |m: &InFlight, nodes: &[usize]| nodes.contains(&m.to);
+
+    // Step 1: L and S are notarized everywhere, and views 1 and 2 are nullified everywhere. The
+    // first votes reach every node before the timeouts, and the certify answers come last.
+    let ctx = sim.nodes[l1]
+        .pending_propose
+        .clone()
+        .expect("l1 leads view 1");
+    assert_eq!(ctx.parent, (View::zero(), sim.genesis.payload));
+    let l = sim.propose_at(l1);
+    sim.deliver_selected(|m| carries_notarize(m, &l));
+    for i in honest.clone() {
+        sim.answer_node(i);
+    }
+    sim.deliver_selected(|m| carries_notarize(m, &l));
+    for i in honest.clone() {
+        sim.fire_timeout(i, TimeoutReason::Certification);
+    }
+    sim.deliver_selected(|_| true);
+    let ctx = sim.nodes[l2]
+        .pending_propose
+        .clone()
+        .expect("l2 leads view 2");
+    assert_eq!(ctx.parent, (View::zero(), sim.genesis.payload));
+    let s = sim.propose_at(l2);
+    sim.deliver_selected(|m| carries_notarize(m, &s));
+    for i in honest.clone() {
+        sim.answer_node(i);
+    }
+    sim.deliver_selected(|m| carries_notarize(m, &s));
+    for i in honest.clone() {
+        sim.fire_timeout(i, TimeoutReason::Certification);
+    }
+    sim.deliver_selected(|_| true);
+    for i in honest.clone() {
+        sim.answer_node(i);
+        let node = &sim.nodes[i];
+        assert_eq!(node.state.current_view(), View::new(3), "node {i}");
+        assert!(node.nullified.contains(&View::new(1)) && node.nullified.contains(&View::new(2)));
+        assert!(node.notarized[&View::new(1)].contains(&l.id()));
+        assert!(node.notarized[&View::new(2)].contains(&s.id()));
+    }
+
+    // Step 2: Z3 proposes P on L and R on S.
+    let p = Candidate::new(round(3), View::new(1), l.id(), sim.next_digest());
+    let r = Candidate::new(round(3), View::new(2), s.id(), sim.next_digest());
+    for (x, voters) in [(&p, [a, b, c].as_slice()), (&r, [d, e].as_slice())] {
+        sim.known_candidates.insert(x.id(), x.clone());
+        sim.publish(x, voters.iter().copied());
+        for &i in voters {
+            sim.enqueue(z3, i, WireMsg::Single(Statement::Notarize(x.clone())));
+        }
+    }
+    sim.deliver_selected(|m| m.from == z3);
+    for i in [a, b, c, d, e] {
+        sim.answer_node(i);
+    }
+    sim.enqueue(z, a, WireMsg::Single(Statement::Notarize(p.clone())));
+    sim.deliver_selected(|m| m.to == a && carries_notarize(m, &p));
+    sim.enqueue(z, c, WireMsg::Single(Statement::Notarize(r.clone())));
+    sim.deliver_selected(|m| m.to == c && carries_notarize(m, &r));
+    sim.enqueue(z, d, WireMsg::Single(Statement::Notarize(r.clone())));
+    sim.deliver_selected(|m| {
+        m.to == d
+            && (carries_notarize(m, &r)
+                || matches!(&m.msg, WireMsg::Single(Statement::Echo(y)) if *y == r))
+    });
+    for (x, nodes) in [(&p, &[a, b, c, e][..]), (&r, &[c, d, e])] {
+        for from in [z3, z] {
+            for &i in nodes {
+                sim.enqueue(from, i, WireMsg::Single(Statement::Notarized(x.clone())));
+            }
+        }
+        sim.deliver_selected(|m| to_any(m, nodes) && carries_notarized(m, x));
+    }
+    for i in [a, b, c] {
+        sim.answer_node(i);
+        assert_eq!(sim.nodes[i].state.current_view(), View::new(4), "node {i}");
+    }
+    for i in [a, b, c, e] {
+        assert!(
+            sim.nodes[i].notarized[&View::new(3)].contains(&p.id()),
+            "node {i}"
         );
     }
+    assert_eq!(
+        sim.nodes[d].notarized[&View::new(3)],
+        BTreeSet::from([r.id()])
+    );
+    assert!(!sim.nodes[b].notarized[&View::new(3)].contains(&r.id()));
+
+    // Step 3: B leads view 4 on P, and T is final at A.
+    let ctx = sim.nodes[b]
+        .pending_propose
+        .clone()
+        .expect("b leads view 4");
+    assert_eq!(ctx.parent, (View::new(3), p.payload));
+    let t = sim.propose_at(b);
+    sim.deliver_selected(|m| to_any(m, &[a, c]) && carries_notarize(m, &t));
+    for i in [a, c] {
+        sim.answer_node(i);
+    }
+    for from in [z3, z] {
+        for i in [a, b, c] {
+            sim.enqueue(from, i, WireMsg::Single(Statement::Notarize(t.clone())));
+        }
+        sim.enqueue(from, a, WireMsg::Single(Statement::Finalize(t.clone())));
+    }
+    sim.deliver_selected(|m| to_any(m, &[a, b, c]) && carries_notarize(m, &t));
+    for i in [a, b, c] {
+        sim.answer_node(i);
+    }
+    sim.deliver_selected(|m| {
+        m.to == a && matches!(&m.msg, WireMsg::Single(Statement::Finalize(y)) if *y == t)
+    });
+    assert_eq!(sim.nodes[a].finalized.get(&View::new(4)), Some(&t));
+
+    // The statements of A for T and of Z3 and Z for L decide L at E.
+    let from_a = Participant::from_usize(a);
+    sim.deliver_selected(|m| m.from == from_a && m.to == e && carries_finalized(m, &t));
+    for from in [z3, z] {
+        sim.enqueue(from, e, WireMsg::Single(Statement::Finalized(l.clone())));
+    }
+    sim.deliver_selected(|m| m.to == e && carries_finalized(m, &l));
+    assert_eq!(sim.nodes[e].finalized.get(&View::new(1)), Some(&l));
+
+    // The oracle reads the reports, so the run checks them.
+    let finalizes = |act: &Activity<Scheme<PublicKey>, Sha256Digest>,
+                     x: &Candidate<Sha256Digest>| {
+        matches!(act, Activity::Finalization(f) if f.proposal == x.proposal())
+    };
+    assert!(sim.nodes[a].reports.iter().any(|act| finalizes(act, &t)));
+    assert!(
+        sim.nodes[e]
+            .reports
+            .iter()
+            .any(|act| matches!(act, Activity::Nullification(n) if n.view() == View::new(1)))
+    );
+    assert!(sim.nodes[e].reports.iter().any(|act| finalizes(act, &l)));
+    let notarized_at_d: Vec<_> = sim.nodes[d]
+        .reports
+        .iter()
+        .filter_map(|act| match act {
+            Activity::Notarization(n) if n.view() == View::new(3) => Some(n.proposal.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notarized_at_d, vec![r.proposal()]);
+    check_reports(&sim, honest.clone());
+
+    // Step 4: the statements of A for T and of Z3 and Z for P decide P at D.
+    sim.deliver_selected(|m| m.from == from_a && m.to == d && carries_finalized(m, &t));
+    for from in [z3, z] {
+        sim.enqueue(from, d, WireMsg::Single(Statement::Finalized(p.clone())));
+    }
+    sim.deliver_selected(|m| m.to == d && carries_finalized(m, &p));
+    assert_eq!(sim.nodes[d].finalized.get(&View::new(3)), Some(&p));
+    assert!(sim.nodes[d].reports.iter().any(|act| finalizes(act, &p)));
+    check_reports(&sim, honest);
+}
+
+/// Checks the torn-sync crash model on interleaved records of views 1 and 2: each section keeps a
+/// prefix of its records, some crash loses an earlier record of one section and keeps a later
+/// record of the other, and only the relays before the first record survive among the other
+/// outputs.
+#[test]
+fn torn_sync_keeps_a_prefix_of_each_section() {
+    let epoch = Epoch::new(0);
+    let r1 = Round::new(epoch, View::new(1));
+    let r2 = Round::new(epoch, View::new(2));
+    let genesis = Candidate::genesis(epoch, Sha256Digest::from([0u8; 32]));
+    let c2 = Candidate::new(
+        r2,
+        View::zero(),
+        genesis.id(),
+        Sha256Digest::from([2u8; 32]),
+    );
+    let relay = |byte: u8| Output::Relay {
+        round: r2,
+        payload: Sha256Digest::from([byte; 32]),
+    };
+    let record = |vote: Vote<Sha256Digest>| Output::Record(Record::Vote(vote));
+    let outputs: Vec<SimOutput> = vec![
+        relay(8),
+        record(Vote::Nullified(r1)),
+        record(Vote::Notarize(c2.clone())),
+        Output::Broadcast(Vote::Notarize(c2.clone())),
+        record(Vote::Nullify(r1)),
+        relay(9),
+        record(Vote::Notarized(c2)),
+        Output::Entered {
+            view: View::new(2),
+            leader: Participant::new(0),
+        },
+    ];
+    let section = |o: &SimOutput| match o {
+        Output::Record(r) => Some(r.view()),
+        _ => None,
+    };
+
+    let mut split = false;
+    for seed in 0..64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let kept = torn_sync(&outputs, 1.0, &mut rng).expect("records lie in two sections");
+        let others: Vec<&SimOutput> = kept.iter().filter(|o| section(o).is_none()).collect();
+        assert_eq!(others, vec![&outputs[0]]);
+        for view in [View::new(1), View::new(2)] {
+            let all: Vec<&SimOutput> = outputs
+                .iter()
+                .filter(|o| section(o) == Some(view))
+                .collect();
+            let got: Vec<&SimOutput> = kept.iter().filter(|o| section(o) == Some(view)).collect();
+            assert_eq!(got[..], all[..got.len()]);
+        }
+        split |= outputs.iter().enumerate().any(|(i, later)| {
+            section(later).is_some()
+                && kept.contains(later)
+                && outputs[..i].iter().any(|earlier| {
+                    section(earlier).is_some_and(|v| Some(v) != section(later))
+                        && !kept.contains(earlier)
+                })
+        });
+    }
+    assert!(split);
 }

@@ -288,6 +288,8 @@ mod tests {
         bls12381::primitives::variant::{MinPk, MinSig},
         sha256::Digest as Sha256Digest,
     };
+    use commonware_cryptography_fn_dsa::FnDsa512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_parallel::Sequential;
     use commonware_utils::{non_empty, test_rng};
 
@@ -359,6 +361,20 @@ mod tests {
     fn test_transfer_matches_verify_certificate_secp256r1() {
         let mut rng = test_rng();
         let fx = secp256r1::fixture(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_ml_dsa() {
+        let mut rng = test_rng();
+        let fx = ml_dsa::fixture::<MlDsa65, _>(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_fn_dsa() {
+        let mut rng = test_rng();
+        let fx = fn_dsa::fixture::<FnDsa512, _>(&mut rng, NAMESPACE, 4);
         assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
     }
 

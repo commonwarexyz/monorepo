@@ -1,9 +1,10 @@
 //! Pure state machine for signature-free Simplex consensus.
 //!
-//! All protocol rules (R0-R9, CERTIFY, transitive statement finality, durability ordering, per-sender validity, future
-//! view bounds, and periodic summaries) live here with no I/O, clocks, async tasks, or
-//! randomness. An actor feeds inputs and executes returned [`Output`] values in order, syncing
-//! every [`Output::Record`] before any subsequent effect that depends on it.
+//! All protocol rules (R0-R9, CERTIFY, transitive statement finality, durability ordering,
+//! per-sender validity, future view bounds, and periodic summaries) live here with no I/O,
+//! clocks, async tasks, or randomness. An actor feeds inputs and executes returned [`Output`]
+//! values in order, syncing every [`Output::Record`] before any subsequent effect that depends on
+//! it.
 
 use crate::{
     Epochable, Viewable,
@@ -32,8 +33,8 @@ use thiserror::Error;
 pub enum TimeoutReason {
     /// Leader timeout (`t_l`), triggers `Nullify` only while no leader proposal is held.
     Leader,
-    /// Advance timeout (`t_a`), triggers `Nullify` whenever unlocked in the current view.
-    Advance,
+    /// Certification timeout (`t_a`), triggers `Nullify` whenever unlocked in the current view.
+    Certification,
 }
 
 /// Local peer-validity violation reported by [`Output::Block`].
@@ -75,18 +76,25 @@ pub enum ReplayError {
     /// Journal contained both own `Nullify` and own `Finalize` for the same view.
     #[error("own nullify conflicts with own finalize in view {0}")]
     NullifyFinalizeConflict(View),
+    /// Journal contained an own `Echo` vote record without its triggering voters.
+    #[error("own echo without triggers in view {0}")]
+    EchoWithoutTriggers(View),
 }
 
 /// Ordered side effects emitted by [`State`].
 ///
-/// Every [`Output::Record`] precedes the effects (`Broadcast`, `BroadcastBatch`, `Report`,
-/// `Entered`, `Pruned`) that depend on it. Callers must persist and sync each record first.
+/// Every [`Output::Record`] precedes the effects (`Broadcast`, `BroadcastFinalized`,
+/// `BroadcastBatch`, `Report`, `Entered`, `Pruned`) that depend on it. Callers must persist and
+/// sync each record first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output<P: PublicKey, D: Digest> {
     /// Append and sync this record to the journal before executing dependent effects.
     Record(Record<D>),
     /// Broadcast a newly cast live vote to all participants.
     Broadcast(Vote<D>),
+    /// Broadcast `Finalized(c)` for a newly decided candidate to all participants with the live
+    /// votes, after its `Record::Finalized`.
+    BroadcastFinalized(Candidate<D>),
     /// Broadcast a pre-built summary batch of already-durable statements to all participants.
     BroadcastBatch(Batch<D>),
     /// Relay a locally constructed proposal payload to peers.
@@ -225,8 +233,10 @@ impl<D: Digest> CandidateState<D> {
         set
     }
 
-    fn remove_sender(&mut self, sender: Participant) {
-        self.notarize.remove(&sender);
+    fn remove_sender(&mut self, sender: Participant, keep_notarize: bool) {
+        if !keep_notarize {
+            self.notarize.remove(&sender);
+        }
         self.echo.remove(&sender);
         self.notarized_votes.remove(&sender);
         self.finalize.remove(&sender);
@@ -249,6 +259,9 @@ impl<D: Digest> CandidateState<D> {
 #[derive(Clone, Debug, Default)]
 struct SenderViewState {
     notarize: Option<Id>,
+    /// Set when replay restored `notarize` from the triggers of an own `Record::Echo`. Eviction
+    /// from a future view keeps such a vote. Compaction below `cv` clears it.
+    notarize_durable: bool,
     finalize: Option<Id>,
     nullify: bool,
     nullified: bool,
@@ -295,6 +308,7 @@ impl<D: Digest> OwnVotes<D> {
     }
 
     /// Returns every own vote cast in `round` in deterministic order.
+    #[cfg(test)]
     fn all_votes(&self, round: Round) -> Vec<Vote<D>> {
         let mut votes = Vec::new();
         if let Some((_, c, _)) = &self.notarize {
@@ -404,13 +418,14 @@ impl<D: Digest> ViewState<D> {
                 .any(|cs| cs.is_notarized || cs.is_finalized)
     }
 
-    /// Compacts a view that is now below `cv`: drops `Notarize`, `Echo`, and `Nullify` sets,
+    /// Compacts a view strictly below `cv`: drops `Notarize`, `Echo`, and `Nullify` sets,
     /// returning `(child_key, parent_key)` for every dropped candidate tuple.
     fn compact_below_cv(&mut self) -> Vec<((View, Id), (View, Id))> {
         self.nullify.clear();
         self.leader_proposal = None;
         for sv in self.senders.values_mut() {
             sv.notarize = None;
+            sv.notarize_durable = false;
             sv.echo.clear();
         }
         let mut removed = Vec::new();
@@ -457,41 +472,39 @@ enum SummaryCursor {
     BelowWStar(Option<View>, usize),
 }
 
-impl SummaryCursor {
-    /// Linear key matching traversal order across one full cycle of the rotating rest.
-    const fn ord_key(self) -> (u8, Option<u64>, usize) {
-        match self {
-            Self::AboveWStar(None, sub) => (0, None, sub),
-            Self::AboveWStar(Some(v), sub) => (0, Some(u64::MAX - v.get()), sub),
-            Self::OlderBitmaps(None) => (1, None, 0),
-            Self::OlderBitmaps(Some(rem)) => (1, Some(u64::MAX - rem as u64), 0),
-            Self::BelowWStar(None, sub) => (2, None, sub),
-            Self::BelowWStar(Some(v), sub) => (2, Some(v.get()), sub),
-        }
-    }
+/// A rotating summary statement with its position and the cursors before and after it.
+type RotatingStatement<D> = (Statement<D>, (u8, u64, usize), SummaryCursor, SummaryCursor);
 
-    /// Returns whether a non-empty cyclic step from `self` to `to` crosses or lands on `target`.
-    fn crossed(self, to: Self, target: Self) -> bool {
-        let kf = self.ord_key();
-        let kt = to.ord_key();
-        if kf == kt {
-            return false;
-        }
-        let kx = target.ord_key();
-        if kf < kt {
-            kf < kx && kx <= kt
-        } else {
-            kf < kx || kx <= kt
-        }
-    }
+/// Rotation order of the summary statements that follow the fixed prefix in one emission.
+struct Rotation<'a> {
+    /// Older `NullifiedBitmap` chunks (Seg 1), oldest first.
+    older_bms: &'a [NullifiedBitmap],
+    floor_view: View,
+    w_star: View,
+    prio_start: View,
+    cv: View,
+    prev_cv: Option<View>,
+    include_cv_all: bool,
+    skip_recent: bool,
+    tick_seq: u64,
 }
 
+/// Maximum number of bitmap chunks in one summary batch.
+const SUMMARY_BITMAPS_PER_BATCH: usize = 2;
+
+/// Maximum number of views that one own `NullifiedBitmap` chunk spans. A batch with
+/// `SUMMARY_BITMAPS_PER_BATCH` chunks then holds at most `MAX_NULLIFIED_BITMAP_VIEWS` set views.
+const SUMMARY_BITMAP_VIEWS: u64 = (MAX_NULLIFIED_BITMAP_VIEWS / SUMMARY_BITMAPS_PER_BATCH) as u64;
+
+/// Appends own nullified `view` to the last chunk of `bms`, or starts a new chunk when `view`
+/// lies `SUMMARY_BITMAP_VIEWS` or more above the last chunk's base. Returns `false` if `view` is
+/// below that base.
 fn append_nullified_to_bms(epoch: Epoch, bms: &mut Vec<NullifiedBitmap>, view: View) -> bool {
     if let Some(last) = bms.last_mut() {
         if view < last.base() {
             return false;
         }
-        if last.try_set_view(view) {
+        if view.get() - last.base().get() < SUMMARY_BITMAP_VIEWS && last.try_set_view(view) {
             return true;
         }
     }
@@ -510,11 +523,15 @@ fn append_nullified_to_bms(epoch: Epoch, bms: &mut Vec<NullifiedBitmap>, view: V
 ///                                                  v
 ///                                            +-----------+
 ///                                            |   State   | ---> Output::Record (sync first)
-///                                            +-----------+ ---> Relay / Broadcast / BroadcastBatch
+///                                            +-----------+ ---> Relay / Broadcast
+///                                                  |       ---> BroadcastFinalized
+///                                                  |       ---> BroadcastBatch
 ///                                                  |       ---> Propose / Verify / Certify
 ///                                                  |       ---> Entered / Report / Block / Pruned
 ///                                                  v
-///                               tracked views [highest_finalized, cv] + per-sender K future
+///                               tracked views [highest_finalized, cv]
+///                               + per-sender volatile votes in K future views
+///                               + first Notarize votes restored from own Echo records
 ///                               + 4 recent Finalized statements per sender
 /// ```
 #[derive(Clone, Debug)]
@@ -550,7 +567,8 @@ where
     nullified_runs: BTreeMap<View, View>,
     /// Tracked views strictly above `highest_finalized` that hold at least one eligible parent.
     eligible_parent_views: BTreeSet<View>,
-    /// Each peer's up to `max(FUTURE_VIEW_BUDGET, n)` highest tracked views strictly above `cv`.
+    /// Each peer's up to `FUTURE_VIEW_BUDGET` highest views strictly above `cv` admitted for its
+    /// volatile votes.
     future_views: BTreeMap<Participant, BTreeSet<View>>,
     /// Each peer's up to `FINALIZED_STATEMENTS_PER_SENDER` highest `Finalized` statements.
     sender_finalized: BTreeMap<Participant, BTreeMap<(View, Id), Candidate<D>>>,
@@ -569,23 +587,17 @@ where
     max_own_nullified_tick: u64,
     /// Tracked non-zero views with at least one eligible own `Notarized` or own `Finalize` vote.
     own_value_views: BTreeSet<View>,
-    /// Rotation cursor for the non-priority tail of bounded periodic summaries.
+    /// Start of the next summary window in the rotating tail of bounded periodic summaries.
     summary_cursor: SummaryCursor,
-    /// Start of the current full rotation pass (advances on full-cycle completion).
-    summary_pass_start: SummaryCursor,
-    /// Next pass start captured at the end of batch 0 on the first tick of a pass.
-    summary_next_pass_start: Option<SummaryCursor>,
-    /// Number of rotating statements placed in batch 0 on the first tick of the current pass.
-    summary_pass_b0_len: usize,
-    /// Within-tick rotation offset for non-bitmap rotating items when a pass wraps with no slack.
-    summary_pass_shift: usize,
+    /// Position of the rotating statement owed to batch 0. It names the first rotating statement
+    /// at or after it, and only the run that batch 0 takes from that statement moves it.
+    summary_b0_cursor: SummaryCursor,
     pending_propose: Option<(View, Candidate<D>)>,
     pending_verify: Option<(View, Id, Candidate<D>)>,
     verified_rejected: Option<(View, Id)>,
+    // Step counters for the work-bound tests. Test builds only.
     #[cfg(test)]
     statement_walk_steps: usize,
-    #[cfg(test)]
-    r2_nullified_scan_steps: usize,
     #[cfg(test)]
     summary_scan_steps: usize,
 }
@@ -603,8 +615,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the committee is empty, `elector` does not use single-view rotating terms, or
-    /// `floor` belongs to a different epoch.
+    /// Panics if the committee is empty, `elector` does not use single-view rotating terms, `floor`
+    /// belongs to a different epoch, or `floor` is at view `u64::MAX`.
     pub fn new(epoch: Epoch, scheme: Scheme<P>, elector: E, floor: Candidate<D>) -> Self {
         assert!(
             !scheme.participants().is_empty(),
@@ -670,25 +682,15 @@ where
             max_own_nullified_tick: 0,
             own_value_views: BTreeSet::new(),
             summary_cursor: SummaryCursor::AboveWStar(None, 0),
-            summary_pass_start: SummaryCursor::AboveWStar(None, 0),
-            summary_next_pass_start: None,
-            summary_pass_b0_len: 0,
-            summary_pass_shift: 0,
+            summary_b0_cursor: SummaryCursor::AboveWStar(None, 0),
             pending_propose: None,
             pending_verify: None,
             verified_rejected: None,
             #[cfg(test)]
             statement_walk_steps: 0,
             #[cfg(test)]
-            r2_nullified_scan_steps: 0,
-            #[cfg(test)]
             summary_scan_steps: 0,
         }
-    }
-
-    /// Returns the engine epoch.
-    pub const fn epoch(&self) -> Epoch {
-        self.epoch
     }
 
     /// Returns this participant's signer index, or `None` if observing.
@@ -724,25 +726,19 @@ where
     }
 
     /// Returns the quorum size `Q = n - f`.
+    #[cfg(test)]
     pub const fn quorum(&self) -> usize {
         self.quorum
     }
 
     /// Returns the weak quorum size `W = f + 1`.
+    #[cfg(test)]
     pub const fn weak_quorum(&self) -> usize {
         self.weak_quorum
     }
 
-    /// Returns the per-peer future-view budget `K = max(FUTURE_VIEW_BUDGET, n)`.
-    pub const fn future_view_budget(&self) -> usize {
-        if self.n > FUTURE_VIEW_BUDGET {
-            self.n
-        } else {
-            FUTURE_VIEW_BUDGET
-        }
-    }
-
     /// Returns all own votes cast in `view`, if `view` is tracked.
+    #[cfg(test)]
     pub fn own_votes(&self, view: View) -> Vec<Vote<D>> {
         if !self.tracks(view) {
             return Vec::new();
@@ -754,6 +750,7 @@ where
     }
 
     /// Returns whether `notarized(c)` holds for `id` in `view`.
+    #[cfg(test)]
     pub fn is_notarized(&self, view: View, id: &Id) -> bool {
         self.views
             .get(&view)
@@ -762,11 +759,13 @@ where
     }
 
     /// Returns whether `nullified(view)` holds.
+    #[cfg(test)]
     pub fn is_nullified(&self, view: View) -> bool {
         self.views.get(&view).is_some_and(|vs| vs.is_nullified)
     }
 
     /// Returns whether `finalized(c)` holds for `id` in `view`.
+    #[cfg(test)]
     pub fn is_finalized(&self, view: View, id: &Id) -> bool {
         if view == self.highest_finalized.view() && self.highest_finalized.id() == *id {
             return true;
@@ -778,6 +777,7 @@ where
     }
 
     /// Returns every candidate that holds `notarized(c)` in `view`.
+    #[cfg(test)]
     pub fn notarized_candidates(&self, view: View) -> Vec<Candidate<D>> {
         self.views
             .get(&view)
@@ -791,15 +791,8 @@ where
             .unwrap_or_default()
     }
 
-    /// Returns whether `exit(view)` currently holds.
-    pub fn has_exit(&self, view: View) -> bool {
-        if view == self.highest_finalized.view() && !view.is_zero() {
-            return true;
-        }
-        self.views.get(&view).is_some_and(ViewState::exit)
-    }
-
     /// Returns the number of tracked view entries currently allocated in memory.
+    #[cfg(test)]
     pub fn tracked_view_count(&self) -> usize {
         self.views.len()
     }
@@ -890,20 +883,7 @@ where
                             self.register_held_child(&c);
                         }
                     }
-                    Vote::Echo(c) => {
-                        let id = c.id();
-                        vs.own.echo.entry(id).or_insert_with(|| (c.clone(), 0));
-                        vs.senders.entry(me).or_default().echo.insert(id);
-                        let new_tuple = !vs.candidates.contains_key(&id);
-                        vs.candidates
-                            .entry(id)
-                            .or_insert_with(|| CandidateState::new(c.clone()))
-                            .echo
-                            .insert(me);
-                        if new_tuple {
-                            self.register_held_child(&c);
-                        }
-                    }
+                    Vote::Echo(_) => return Err(ReplayError::EchoWithoutTriggers(view)),
                     Vote::Notarized(c) => {
                         let id = c.id();
                         vs.own.notarized.entry(id).or_insert_with(|| (c.clone(), 0));
@@ -988,6 +968,7 @@ where
                     let sv = vs.senders.entry(sender).or_default();
                     if sv.notarize.is_none() {
                         sv.notarize = Some(id);
+                        sv.notarize_durable = true;
                         vs.candidates
                             .entry(id)
                             .or_insert_with(|| CandidateState::new(candidate.clone()))
@@ -1089,9 +1070,9 @@ where
     ///
     /// Persists a higher configured floor as `Record::Floor`, re-reports replayed `Notarization`,
     /// `Certification`, `Nullification`, and `Finalized` records strictly above the configured
-    /// floor, prunes below any restored floor, enters `1 + highest restored exit` (emitting
-    /// [`Output::Entered`] so callers arm `t_l` and `t_a` afresh), re-requests missing
-    /// certifications, and evaluates all rules on restored state.
+    /// floor and at or above the restored floor, prunes below any restored floor, enters
+    /// `1 + highest restored exit` (emitting [`Output::Entered`] so callers arm `t_l` and `t_a`
+    /// afresh), re-requests missing certifications, and evaluates all rules on restored state.
     pub fn end_replay(&mut self) -> Vec<Output<P, D>> {
         if self.started {
             return Vec::new();
@@ -1128,7 +1109,8 @@ where
         }
 
         // Re-report replayed Notarization, Certification, Nullification, and Finalization facts
-        // strictly above the configured floor in ascending view order.
+        // strictly above the configured floor in ascending view order. A crash before the prune
+        // of a restored floor can leave sections below it, and their facts are not re-reported.
         let replayed_nots = std::mem::take(&mut self.replayed_notarizations);
         let replayed_certs = std::mem::take(&mut self.replayed_certifications);
         let replayed_nulls = std::mem::take(&mut self.replayed_nullifications);
@@ -1143,7 +1125,7 @@ where
         for &v in replayed_fins.keys() {
             fact_views.insert(v);
         }
-        for v in fact_views {
+        for &v in fact_views.range(self.highest_finalized.view()..) {
             for (&(_, id), (candidate, signers)) in replayed_nots.range(
                 (v, Id::ZERO)
                     ..=(
@@ -1240,7 +1222,6 @@ where
         }
 
         let _ = self.advance_views_and_settle(&mut outputs);
-        self.try_cast_floor_finalize(&mut outputs);
         self.evaluate_current_view(&mut outputs);
         // Remove any journal sections strictly below the restored floor left behind by a crash
         // between journal sync and prune.
@@ -1273,6 +1254,7 @@ where
     }
 
     /// Processes a single unsigned [`Statement`] received directly from `sender`.
+    #[cfg(test)]
     pub fn statement(&mut self, sender: Participant, stmt: Statement<D>) -> Vec<Output<P, D>> {
         if !self.started {
             return Vec::new();
@@ -1283,6 +1265,7 @@ where
     }
 
     /// Convenience wrapper that feeds a [`Vote`] as a [`Statement`].
+    #[cfg(test)]
     pub fn vote(&mut self, sender: Participant, vote: Vote<D>) -> Vec<Output<P, D>> {
         self.statement(sender, Statement::from(vote))
     }
@@ -1299,8 +1282,9 @@ where
             .unwrap_or(floor_view)
     }
 
-    /// Builds bounded summary batches (at most `MAX_SUMMARY_BATCHES_PER_TICK`) including all
-    /// own votes (used for immediate timeout summaries and inspection).
+    /// Builds the next bounded summary (at most `MAX_SUMMARY_BATCHES_PER_TICK` batches) and
+    /// advances the rotation. Includes eligible own votes cast since the last emission.
+    #[cfg(test)]
     pub fn build_summary(&mut self) -> Vec<Batch<D>> {
         self.build_summary_inner(false)
     }
@@ -1406,17 +1390,16 @@ where
             }
         }
         // Rebuild cache once (only after prune_below or out-of-order old Nullified vote).
-        let mut views = Vec::new();
+        let mut bms = Vec::new();
         for (&v, &t) in &self.own_nullified_views {
             #[cfg(test)]
             {
                 self.summary_scan_steps += 1;
             }
             if t < cutoff {
-                views.push(v);
+                append_nullified_to_bms(self.epoch, &mut bms, v);
             }
         }
-        let bms = NullifiedBitmap::from_views(self.epoch, &views);
         self.cached_nullified_bms = Some((cutoff, bms.clone()));
         bms
     }
@@ -1444,6 +1427,155 @@ where
         }
     }
 
+    /// Returns the first rotating statement at or after `cursor` in rotation order, with its
+    /// position and the cursors before and after it. The order wraps once from Seg 2 to Seg 0. A
+    /// second wrap, with `wrapped` already set, returns `None`.
+    fn next_rotating(
+        &mut self,
+        rotation: &Rotation<'_>,
+        cursor: &mut SummaryCursor,
+        wrapped: &mut bool,
+        view_buf: &mut Vec<Statement<D>>,
+    ) -> Option<RotatingStatement<D>> {
+        loop {
+            match *cursor {
+                SummaryCursor::AboveWStar(bound, sub_idx) => {
+                    let next_v = match bound {
+                        None => self
+                            .own_value_views
+                            .range(rotation.prio_start..)
+                            .next_back()
+                            .copied(),
+                        Some(b) if b >= rotation.prio_start => self
+                            .own_value_views
+                            .range(rotation.prio_start..=b)
+                            .next_back()
+                            .copied(),
+                        Some(_) => None,
+                    };
+                    let Some(v) = next_v else {
+                        *cursor = SummaryCursor::OlderBitmaps(None);
+                        continue;
+                    };
+                    #[cfg(test)]
+                    {
+                        self.summary_scan_steps += 1;
+                    }
+                    // A sub-index counts statements of the bound's own view only.
+                    let sub_idx = if bound == Some(v) { sub_idx } else { 0 };
+                    let next = match v.previous() {
+                        Some(nb) if nb >= rotation.prio_start => {
+                            SummaryCursor::AboveWStar(Some(nb), 0)
+                        }
+                        _ => SummaryCursor::OlderBitmaps(None),
+                    };
+                    let skip = v.is_zero()
+                        || v == rotation.w_star
+                        || (rotation.include_cv_all && v == rotation.cv)
+                        || rotation.prev_cv == Some(v);
+                    if !skip {
+                        view_buf.clear();
+                        self.view_value_stmts(v, rotation.skip_recent, rotation.tick_seq, view_buf);
+                        if sub_idx < view_buf.len() {
+                            let before = SummaryCursor::AboveWStar(Some(v), sub_idx);
+                            let after = if sub_idx + 1 < view_buf.len() {
+                                SummaryCursor::AboveWStar(Some(v), sub_idx + 1)
+                            } else {
+                                next
+                            };
+                            let stmt = view_buf.swap_remove(sub_idx);
+                            return Some((stmt, (0, v.get(), sub_idx), before, after));
+                        }
+                    }
+                    *cursor = next;
+                }
+                SummaryCursor::OlderBitmaps(rem_opt) => {
+                    let len = rotation.older_bms.len();
+                    let rem = rem_opt.unwrap_or(len).min(len);
+                    if rem == 0 {
+                        *cursor = SummaryCursor::BelowWStar(None, 0);
+                        continue;
+                    }
+                    let idx = rem - 1;
+                    let after = if idx > 0 {
+                        SummaryCursor::OlderBitmaps(Some(idx))
+                    } else {
+                        SummaryCursor::BelowWStar(None, 0)
+                    };
+                    let stmt = Statement::NullifiedBitmap(rotation.older_bms[idx].clone());
+                    let before = SummaryCursor::OlderBitmaps(Some(rem));
+                    return Some((stmt, (1, idx as u64, 0), before, after));
+                }
+                SummaryCursor::BelowWStar(bound, sub_idx) => {
+                    let next_v = if rotation.w_star <= rotation.floor_view {
+                        None
+                    } else {
+                        match bound {
+                            None => self
+                                .own_value_views
+                                .range(rotation.floor_view..rotation.w_star)
+                                .next()
+                                .copied(),
+                            Some(b) if b < rotation.w_star => self
+                                .own_value_views
+                                .range(b.max(rotation.floor_view)..rotation.w_star)
+                                .next()
+                                .copied(),
+                            Some(_) => None,
+                        }
+                    };
+                    let Some(v) = next_v else {
+                        if *wrapped {
+                            return None;
+                        }
+                        *wrapped = true;
+                        *cursor = SummaryCursor::AboveWStar(None, 0);
+                        continue;
+                    };
+                    #[cfg(test)]
+                    {
+                        self.summary_scan_steps += 1;
+                    }
+                    // A sub-index counts statements of the bound's own view only.
+                    let sub_idx = if bound == Some(v) { sub_idx } else { 0 };
+                    let next = v
+                        .get()
+                        .checked_add(1)
+                        .map(View::new)
+                        .filter(|nb| *nb < rotation.w_star)
+                        .map(|nb| SummaryCursor::BelowWStar(Some(nb), 0));
+                    let skip = v.is_zero()
+                        || (rotation.include_cv_all && v == rotation.cv)
+                        || rotation.prev_cv == Some(v);
+                    if !skip {
+                        view_buf.clear();
+                        self.view_value_stmts(v, rotation.skip_recent, rotation.tick_seq, view_buf);
+                        if sub_idx < view_buf.len() {
+                            let before = SummaryCursor::BelowWStar(Some(v), sub_idx);
+                            let after = if sub_idx + 1 < view_buf.len() {
+                                SummaryCursor::BelowWStar(Some(v), sub_idx + 1)
+                            } else {
+                                next.unwrap_or(SummaryCursor::AboveWStar(None, 0))
+                            };
+                            let stmt = view_buf.swap_remove(sub_idx);
+                            return Some((stmt, (2, v.get(), sub_idx), before, after));
+                        }
+                    }
+                    match next {
+                        Some(next) => *cursor = next,
+                        None => {
+                            if *wrapped {
+                                return None;
+                            }
+                            *wrapped = true;
+                            *cursor = SummaryCursor::AboveWStar(None, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn build_summary_inner(&mut self, skip_recent: bool) -> Vec<Batch<D>> {
         if !self.started || self.me.is_none() {
             return Vec::new();
@@ -1462,7 +1594,8 @@ where
         let newest_bm = nullified_bms.pop();
         let older_bms = nullified_bms;
 
-        // Fixed priority prefix (always fits within one batch, at most 34 statements):
+        // Fixed priority prefix (at most 34 statements while the per-view bounds hold; capped at
+        // 61, and an excess continues in batch 1):
         // 1. Finalized(c*) for highest finalized candidate (when above genesis).
         // 2. Newest NullifiedBitmap chunk.
         // 3. Own Notarized and Finalize votes of w*.
@@ -1510,421 +1643,161 @@ where
             self.view_value_stmts(prev, skip_recent, tick_seq, &mut fixed_priority);
         }
 
-        // Pull rotating statements incrementally in O(what is sent) using self.summary_cursor:
-        // Seg 0: own_value_views >= max(w*, floor), descending.
-        // Seg 1: older NullifiedBitmap chunks, newest first.
-        // Seg 2: own_value_views in [floor, w*), ascending.
-        let mut fixed_overflow: Vec<Statement<D>> = Vec::new();
-        let fixed_cap = MAX_BATCH_SIZE - 1;
-        if fixed_priority.len() > fixed_cap {
-            fixed_overflow = fixed_priority.split_off(fixed_cap);
-        }
-        let fixed_len = fixed_priority.len();
-        let fixed_bm_views: u64 = fixed_priority
-            .iter()
-            .map(|stmt| match stmt {
-                Statement::NullifiedBitmap(bm) => bm.bits().count_ones(),
-                _ => 0,
-            })
-            .sum();
-
-        // Reserve batch capacity for fixed_priority plus any overflow before pulling rotating items.
-        let mut batches_closed = 0usize;
-        let mut cur_len = fixed_len;
-        let mut cur_bm_views = fixed_bm_views;
-        for stmt in &fixed_overflow {
-            let stmt_bm_views = match stmt {
-                Statement::NullifiedBitmap(bm) => bm.bits().count_ones(),
-                _ => 0,
-            };
-            let fits_len = cur_len < MAX_BATCH_SIZE;
-            let fits_bm = stmt_bm_views == 0
-                || cur_len == 0
-                || cur_bm_views.saturating_add(stmt_bm_views) <= MAX_NULLIFIED_BITMAP_VIEWS as u64;
-            if !fits_len || !fits_bm {
-                if cur_len > 0 {
-                    batches_closed += 1;
-                    cur_len = 0;
-                    cur_bm_views = 0;
-                }
-                if batches_closed >= MAX_SUMMARY_BATCHES_PER_TICK {
-                    break;
-                }
-            }
-            cur_len += 1;
-            cur_bm_views = cur_bm_views.saturating_add(stmt_bm_views);
-        }
-
-        let mut cursor = self.summary_cursor;
-        let mut prev_accepted = self.summary_cursor;
-        let mut first_pos: Option<(u8, u64, usize)> = None;
-        let mut hit_first_pos = false;
-        let mut physical_wrapped = false;
-        let mut pass_completed = false;
-        let mut extra_after_pass = 0usize;
-        let mut covered_next_start = false;
-        let mut batch0_end_cursor: Option<SummaryCursor> = None;
-        let mut b0_rot_len = 0usize;
-        let mut rot_stmts: Vec<Statement<D>> = Vec::new();
-        let mut view_buf: Vec<Statement<D>> = Vec::new();
-
-        while batches_closed < MAX_SUMMARY_BATCHES_PER_TICK {
-            let mut fetched = None;
-            loop {
-                match cursor {
-                    SummaryCursor::AboveWStar(bound, sub_idx) => {
-                        let next_v = match bound {
-                            None => self
-                                .own_value_views
-                                .range(prio_start..)
-                                .next_back()
-                                .copied(),
-                            Some(b) if b >= prio_start => self
-                                .own_value_views
-                                .range(prio_start..=b)
-                                .next_back()
-                                .copied(),
-                            Some(_) => None,
-                        };
-                        let Some(v) = next_v else {
-                            cursor = SummaryCursor::OlderBitmaps(None);
-                            continue;
-                        };
-                        #[cfg(test)]
-                        {
-                            self.summary_scan_steps += 1;
-                        }
-                        let next_bound = v.previous();
-                        if v.is_zero()
-                            || v == w_star
-                            || (include_cv_all && v == cv)
-                            || prev_cv == Some(v)
-                        {
-                            cursor = match next_bound {
-                                Some(nb) if nb >= prio_start => {
-                                    SummaryCursor::AboveWStar(Some(nb), 0)
-                                }
-                                _ => SummaryCursor::OlderBitmaps(None),
-                            };
-                            continue;
-                        }
-                        view_buf.clear();
-                        self.view_value_stmts(v, skip_recent, tick_seq, &mut view_buf);
-                        if sub_idx < view_buf.len() {
-                            let pos = (0u8, v.get(), sub_idx);
-                            let before = SummaryCursor::AboveWStar(Some(v), sub_idx);
-                            let after = if sub_idx + 1 < view_buf.len() {
-                                SummaryCursor::AboveWStar(Some(v), sub_idx + 1)
-                            } else {
-                                match next_bound {
-                                    Some(nb) if nb >= prio_start => {
-                                        SummaryCursor::AboveWStar(Some(nb), 0)
-                                    }
-                                    _ => SummaryCursor::OlderBitmaps(None),
-                                }
-                            };
-                            fetched = Some((view_buf.swap_remove(sub_idx), pos, before, after));
-                            break;
-                        }
-                        cursor = match next_bound {
-                            Some(nb) if nb >= prio_start => SummaryCursor::AboveWStar(Some(nb), 0),
-                            _ => SummaryCursor::OlderBitmaps(None),
-                        };
-                    }
-                    SummaryCursor::OlderBitmaps(rem_opt) => {
-                        let rem = rem_opt.unwrap_or(older_bms.len()).min(older_bms.len());
-                        if rem == 0 {
-                            cursor = SummaryCursor::BelowWStar(None, 0);
-                            continue;
-                        }
-                        let idx = rem - 1;
-                        let pos = (1u8, idx as u64, 0);
-                        let before = SummaryCursor::OlderBitmaps(Some(rem));
-                        let after = if idx > 0 {
-                            SummaryCursor::OlderBitmaps(Some(idx))
-                        } else {
-                            SummaryCursor::BelowWStar(None, 0)
-                        };
-                        fetched = Some((
-                            Statement::NullifiedBitmap(older_bms[idx].clone()),
-                            pos,
-                            before,
-                            after,
-                        ));
-                        break;
-                    }
-                    SummaryCursor::BelowWStar(bound, sub_idx) => {
-                        let next_v = if w_star <= floor_view {
-                            None
-                        } else {
-                            match bound {
-                                None => self
-                                    .own_value_views
-                                    .range(floor_view..w_star)
-                                    .next()
-                                    .copied(),
-                                Some(b) if b < w_star => self
-                                    .own_value_views
-                                    .range(b.max(floor_view)..w_star)
-                                    .next()
-                                    .copied(),
-                                Some(_) => None,
-                            }
-                        };
-                        let Some(v) = next_v else {
-                            if physical_wrapped {
-                                break;
-                            }
-                            physical_wrapped = true;
-                            cursor = SummaryCursor::AboveWStar(None, 0);
-                            continue;
-                        };
-                        #[cfg(test)]
-                        {
-                            self.summary_scan_steps += 1;
-                        }
-                        let next_bound = v.get().checked_add(1).map(View::new);
-                        if v.is_zero() || (include_cv_all && v == cv) || prev_cv == Some(v) {
-                            cursor = match next_bound {
-                                Some(nb) if nb < w_star => SummaryCursor::BelowWStar(Some(nb), 0),
-                                _ => {
-                                    if physical_wrapped {
-                                        break;
-                                    }
-                                    physical_wrapped = true;
-                                    SummaryCursor::AboveWStar(None, 0)
-                                }
-                            };
-                            continue;
-                        }
-                        view_buf.clear();
-                        self.view_value_stmts(v, skip_recent, tick_seq, &mut view_buf);
-                        if sub_idx < view_buf.len() {
-                            let pos = (2u8, v.get(), sub_idx);
-                            let before = SummaryCursor::BelowWStar(Some(v), sub_idx);
-                            let after = if sub_idx + 1 < view_buf.len() {
-                                SummaryCursor::BelowWStar(Some(v), sub_idx + 1)
-                            } else {
-                                match next_bound {
-                                    Some(nb) if nb < w_star => {
-                                        SummaryCursor::BelowWStar(Some(nb), 0)
-                                    }
-                                    _ => SummaryCursor::AboveWStar(None, 0),
-                                }
-                            };
-                            fetched = Some((view_buf.swap_remove(sub_idx), pos, before, after));
-                            break;
-                        }
-                        cursor = match next_bound {
-                            Some(nb) if nb < w_star => SummaryCursor::BelowWStar(Some(nb), 0),
-                            _ => {
-                                if physical_wrapped {
-                                    break;
-                                }
-                                physical_wrapped = true;
-                                SummaryCursor::AboveWStar(None, 0)
-                            }
-                        };
-                    }
-                }
-            }
-            let Some((stmt, pos, cursor_before, cursor_after)) = fetched else {
+        // Place the fixed prefix and find the free statement and chunk slots of each batch. A
+        // batch holds at most MAX_BATCH_SIZE statements and SUMMARY_BITMAPS_PER_BATCH chunks.
+        // The fixed prefix leaves batch 0 at least one free slot beyond its chunk slots, and a
+        // longer fixed prefix continues in batch 1.
+        let is_chunk = |stmt: &Statement<D>| matches!(stmt, Statement::NullifiedBitmap(_));
+        let free_chunk_slots = |batch: &[Statement<D>]| {
+            let chunks = batch.iter().filter(|stmt| is_chunk(stmt)).count();
+            SUMMARY_BITMAPS_PER_BATCH
+                .saturating_sub(chunks)
+                .min(MAX_BATCH_SIZE - batch.len())
+        };
+        let fixed_cap = MAX_BATCH_SIZE - 1 - SUMMARY_BITMAPS_PER_BATCH;
+        let fixed_overflow = if fixed_priority.len() > fixed_cap {
+            fixed_priority.split_off(fixed_cap)
+        } else {
+            Vec::new()
+        };
+        let mut batches: Vec<Vec<Statement<D>>> = vec![Vec::new(); MAX_SUMMARY_BATCHES_PER_TICK];
+        batches[0] = fixed_priority;
+        for stmt in fixed_overflow {
+            let Some(batch) = batches[1..]
+                .iter_mut()
+                .find(|batch| batch.len() < MAX_BATCH_SIZE)
+            else {
                 break;
             };
-            if let Some(fp) = first_pos {
-                if pos == fp {
-                    hit_first_pos = true;
-                    break;
-                }
-            } else {
-                first_pos = Some(pos);
-            }
-
-            let stmt_bm_views = match &stmt {
-                Statement::NullifiedBitmap(bm) => bm.bits().count_ones(),
-                _ => 0,
-            };
-            let fits_len = cur_len < MAX_BATCH_SIZE;
-            let fits_bm = stmt_bm_views == 0
-                || cur_len == 0
-                || cur_bm_views.saturating_add(stmt_bm_views) <= MAX_NULLIFIED_BITMAP_VIEWS as u64;
-            if !fits_len || !fits_bm {
-                if batches_closed == 0 && batch0_end_cursor.is_none() {
-                    // Snapshot batch 0's end for the half-quota pass shift.
-                    batch0_end_cursor = Some(if b0_rot_len > 0 {
-                        cursor_before
-                    } else {
-                        cursor_after
-                    });
-                }
-                if cur_len > 0 {
-                    batches_closed += 1;
-                    cur_len = 0;
-                    cur_bm_views = 0;
-                }
-                if batches_closed >= MAX_SUMMARY_BATCHES_PER_TICK {
-                    // Empty space between prev_accepted and cursor_before may cross pass_start.
-                    if !pass_completed
-                        && !rot_stmts.is_empty()
-                        && prev_accepted.crossed(cursor_before, self.summary_pass_start)
-                    {
-                        pass_completed = true;
-                    }
-                    // Leave cursor at the rejected item so the next tick starts on it.
-                    cursor = cursor_before;
-                    break;
-                }
-            }
-            if batches_closed == 0 {
-                b0_rot_len += 1;
-            }
-            cur_len += 1;
-            cur_bm_views = cur_bm_views.saturating_add(stmt_bm_views);
-            rot_stmts.push(stmt);
-
-            // Detect full-cycle completion against summary_pass_start only on accepted items.
-            if pass_completed {
-                extra_after_pass += 1;
-                if let Some(next_start) = self.summary_next_pass_start
-                    && prev_accepted.crossed(cursor_after, next_start)
-                {
-                    covered_next_start = true;
-                }
-            } else if prev_accepted.crossed(cursor_after, self.summary_pass_start) {
-                pass_completed = true;
-                if prev_accepted.crossed(cursor_before, self.summary_pass_start) {
-                    extra_after_pass += 1;
-                }
-                if let Some(next_start) = self.summary_next_pass_start
-                    && self.summary_pass_start.crossed(cursor_after, next_start)
-                {
-                    covered_next_start = true;
-                }
-            }
-            prev_accepted = cursor_after;
-            cursor = cursor_after;
+            batch.push(stmt);
         }
+        let item_cap: usize = batches
+            .iter()
+            .map(|batch| MAX_BATCH_SIZE - batch.len())
+            .sum();
+        let chunk_cap: usize = batches.iter().map(|batch| free_chunk_slots(batch)).sum();
 
-        // Apply within-tick rotation to non-bitmap rotating items when active, keeping every
-        // NullifiedBitmap at its original slot so batch counts and bitmap budgets stay exact.
-        if self.summary_pass_shift > 0 && rot_stmts.len() > 1 {
-            let non_bm_indices: Vec<usize> = rot_stmts
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| (!matches!(s, Statement::NullifiedBitmap(_))).then_some(i))
-                .collect();
-            if non_bm_indices.len() > 1 {
-                let shift = self.summary_pass_shift % non_bm_indices.len();
-                if shift > 0 {
-                    let mut slots: Vec<Option<Statement<D>>> =
-                        rot_stmts.into_iter().map(Some).collect();
-                    let mut vals: Vec<Statement<D>> = non_bm_indices
-                        .iter()
-                        .map(|&i| slots[i].take().expect("slot populated"))
-                        .collect();
-                    vals.rotate_left(shift);
-                    for (i, stmt) in non_bm_indices.into_iter().zip(vals) {
-                        slots[i] = Some(stmt);
-                    }
-                    rot_stmts = slots
-                        .into_iter()
-                        .map(|s| s.expect("slot restored"))
-                        .collect();
-                }
-            }
-        }
-
-        let rot_len = rot_stmts.len();
-        let mut batches: Vec<Vec<Statement<D>>> = Vec::with_capacity(MAX_SUMMARY_BATCHES_PER_TICK);
-        let mut cur_batch: Vec<Statement<D>> = Vec::new();
-        let mut pack_bm_views = 0u64;
-        for stmt in fixed_priority
-            .into_iter()
-            .chain(fixed_overflow)
-            .chain(rot_stmts)
+        // Pull the window: the rotating statements that follow summary_cursor in rotation order,
+        // until the next statement exceeds the free slots of this emission or the rotation ends.
+        let rotation = Rotation {
+            older_bms: &older_bms,
+            floor_view,
+            w_star,
+            prio_start,
+            cv,
+            prev_cv,
+            include_cv_all,
+            skip_recent,
+            tick_seq,
+        };
+        let mut cursor = self.summary_cursor;
+        let mut wrapped = false;
+        let mut first_pos = None;
+        let mut full_cycle = true;
+        let mut window: Vec<(Statement<D>, SummaryCursor, SummaryCursor)> = Vec::new();
+        let mut window_chunks = 0usize;
+        let mut view_buf: Vec<Statement<D>> = Vec::new();
+        while let Some((stmt, pos, before, after)) =
+            self.next_rotating(&rotation, &mut cursor, &mut wrapped, &mut view_buf)
         {
-            let stmt_bm_views = match &stmt {
-                Statement::NullifiedBitmap(bm) => bm.bits().count_ones(),
-                _ => 0,
-            };
-            let fits_len = cur_batch.len() < MAX_BATCH_SIZE;
-            let fits_bm = stmt_bm_views == 0
-                || cur_batch.is_empty()
-                || pack_bm_views.saturating_add(stmt_bm_views) <= MAX_NULLIFIED_BITMAP_VIEWS as u64;
-            if !fits_len || !fits_bm {
-                if !cur_batch.is_empty() {
-                    batches.push(std::mem::take(&mut cur_batch));
-                    pack_bm_views = 0;
-                }
-                if batches.len() >= MAX_SUMMARY_BATCHES_PER_TICK {
-                    break;
-                }
+            if first_pos == Some(pos) {
+                break;
             }
-            pack_bm_views = pack_bm_views.saturating_add(stmt_bm_views);
-            cur_batch.push(stmt);
+            first_pos.get_or_insert(pos);
+            let chunk = is_chunk(&stmt);
+            if window.len() == item_cap || (chunk && window_chunks == chunk_cap) {
+                // Leave the cursor on the rejected statement so the next emission starts on it.
+                cursor = before;
+                full_cycle = false;
+                break;
+            }
+            window_chunks += usize::from(chunk);
+            window.push((stmt, before, after));
+            cursor = after;
         }
-        if !cur_batch.is_empty() && batches.len() < MAX_SUMMARY_BATCHES_PER_TICK {
-            batches.push(cur_batch);
+        if !full_cycle {
+            self.summary_cursor = cursor;
         }
 
-        if rot_len == 0 || batch0_end_cursor.is_none() {
-            // All rotating statements fit inside batch 0 (or rest is empty).
-            self.summary_cursor = SummaryCursor::AboveWStar(None, 0);
-            self.summary_pass_start = SummaryCursor::AboveWStar(None, 0);
-            self.summary_next_pass_start = None;
-            self.summary_pass_b0_len = 0;
-            self.summary_pass_shift = 0;
-        } else {
-            if self.summary_next_pass_start.is_none() {
-                self.summary_next_pass_start = batch0_end_cursor;
-                self.summary_pass_b0_len = b0_rot_len.max(1);
-            }
-            if hit_first_pos {
-                // Entire rotating rest fit in one tick: shift pass start by batch 0's tail.
-                let next_start = self
-                    .summary_next_pass_start
-                    .take()
-                    .unwrap_or(SummaryCursor::AboveWStar(None, 0));
-                self.summary_pass_start = next_start;
-                self.summary_cursor = next_start;
-                self.summary_pass_b0_len = 0;
-                self.summary_pass_shift = 0;
-            } else if pass_completed {
-                let next_start = self
-                    .summary_next_pass_start
-                    .take()
-                    .unwrap_or(SummaryCursor::AboveWStar(None, 0));
-                let b0_needed = self.summary_pass_b0_len.max(1);
-                if covered_next_start && extra_after_pass >= b0_needed {
-                    // Wrap tick already covered [pass_start, next_start), so rewinding to
-                    // next_start skips nothing while advancing batch 0 by its tail.
-                    self.summary_pass_start = next_start;
-                    self.summary_cursor = next_start;
-                    self.summary_pass_shift = 0;
-                } else {
-                    // Wrap tick stopped before next_start. Keep cursor where it left off so
-                    // nothing is skipped, and shift non-bitmap items inside each tick of the
-                    // next pass so batch 0 still covers every item.
-                    let step = b0_needed.saturating_sub(extra_after_pass).max(1);
-                    self.summary_pass_start = cursor;
-                    self.summary_cursor = cursor;
-                    self.summary_pass_shift = (self.summary_pass_shift + step) % rot_len;
+        // Batch 0 takes a run of the window that starts at the rotating statement owed to batch
+        // 0, and the batch-0 cursor moves past that run. The owed position resolves to the first
+        // rotating statement at or after it, so the run starts in whichever window holds that
+        // statement. Outside a full cycle the run ends at the end of the window.
+        let owed = {
+            let mut at = self.summary_b0_cursor;
+            let mut owed_wrapped = false;
+            self.next_rotating(&rotation, &mut at, &mut owed_wrapped, &mut view_buf)
+                .map(|(_, _, before, _)| before)
+        };
+        let run_start =
+            owed.and_then(|owed| window.iter().position(|(_, before, _)| *before == owed));
+        let mut run: Vec<usize> = Vec::new();
+        if let Some(run_start) = run_start {
+            // Leave batch 0 a free slot for every chunk slot it has, so the chunks of the window
+            // still fit after the run.
+            let chunk_slots = free_chunk_slots(&batches[0]);
+            let value_slots = MAX_BATCH_SIZE - batches[0].len() - chunk_slots;
+            let (mut values, mut chunks) = (0usize, 0usize);
+            for offset in 0..window.len() {
+                let mut i = run_start + offset;
+                if i >= window.len() {
+                    if !full_cycle {
+                        break;
+                    }
+                    i -= window.len();
                 }
-                self.summary_pass_b0_len = 0;
-            } else {
-                // Mid-pass: advance by all emitted batches so full-quota receivers rotate at full speed.
-                self.summary_cursor = cursor;
+                if is_chunk(&window[i].0) {
+                    if chunks == chunk_slots {
+                        break;
+                    }
+                    chunks += 1;
+                } else {
+                    if values == value_slots {
+                        break;
+                    }
+                    values += 1;
+                }
+                run.push(i);
             }
+        }
+        if let Some(&last) = run.last() {
+            self.summary_b0_cursor = window[last].2;
+        }
+
+        // Batch 0 takes the run. Every other chunk then takes the first batch with a free chunk
+        // slot, and every other statement takes the first batch with a free slot. The pull
+        // admitted no more statements and chunks than these slots hold.
+        let mut rest: Vec<Option<Statement<D>>> =
+            window.into_iter().map(|(stmt, _, _)| Some(stmt)).collect();
+        for i in run {
+            batches[0].push(rest[i].take().expect("run indices are distinct"));
+        }
+        for slot in rest.iter_mut() {
+            if slot.as_ref().is_some_and(is_chunk) {
+                let batch = batches
+                    .iter_mut()
+                    .find(|batch| free_chunk_slots(batch) > 0)
+                    .expect("pull admits no more chunks than chunk slots");
+                batch.push(slot.take().expect("slot holds a chunk"));
+            }
+        }
+        for stmt in rest.into_iter().flatten() {
+            let batch = batches
+                .iter_mut()
+                .find(|batch| batch.len() < MAX_BATCH_SIZE)
+                .expect("pull admits no more statements than slots");
+            batch.push(stmt);
         }
 
         batches
             .into_iter()
-            .map(|chunk| Batch::new(chunk).expect("chunk is non-empty"))
+            .filter(|batch| !batch.is_empty())
+            .map(|batch| Batch::new(batch).expect("batch is non-empty"))
             .collect()
     }
 
-    /// Periodic summary tick (`t_s`): broadcasts up to `B` summary batches, omitting own votes
-    /// cast since the previous tick.
+    /// Periodic summary tick (`t_s`): builds and broadcasts up to `B` summary batches. Omits own
+    /// votes cast since the previous periodic or timeout emission.
     pub fn summary_tick(&mut self) -> Vec<Output<P, D>> {
         if !self.started {
             return Vec::new();
@@ -2056,30 +1929,7 @@ where
             return outputs;
         }
         let view = round.view();
-        let floor_view = self.highest_finalized.view();
-        if view < floor_view || view.get() == u64::MAX {
-            return outputs;
-        }
-        if view == floor_view {
-            if view.is_zero() || payload != self.highest_finalized.payload {
-                return outputs;
-            }
-            let vs = self.views.entry(view).or_default();
-            if matches!(vs.certify.get(&payload), Some(CertifyStatus::Certified(_))) {
-                return outputs;
-            }
-            vs.certify
-                .insert(payload, CertifyStatus::Certified(success));
-            outputs.push(Output::Record(Record::Certified {
-                round,
-                payload,
-                success,
-            }));
-            if success {
-                self.try_cast_floor_finalize(&mut outputs);
-            } else {
-                self.refresh_own_value_view(view);
-            }
+        if view <= self.highest_finalized.view() || view.get() == u64::MAX {
             return outputs;
         }
 
@@ -2137,7 +1987,7 @@ where
         let mut outputs = Vec::new();
 
         let should_nullify = match reason {
-            TimeoutReason::Advance => true,
+            TimeoutReason::Certification => true,
             TimeoutReason::Leader => {
                 // t_l fires R5 only if no proposal from the leader is held.
                 !self
@@ -2219,7 +2069,7 @@ where
             self.process_vote(sender, Vote::Nullified(Round::new(self.epoch, v)), outputs);
         }
         // Cap future views processed from a single bitmap to the sender's K highest views.
-        let keep_start = above_cv.len().saturating_sub(self.future_view_budget());
+        let keep_start = above_cv.len().saturating_sub(FUTURE_VIEW_BUDGET);
         for v in &above_cv[keep_start..] {
             self.process_vote(sender, Vote::Nullified(Round::new(self.epoch, *v)), outputs);
         }
@@ -2542,7 +2392,7 @@ where
 
     /// R8 via `|F(c)| >= W` or `|FV(c)| >= Q` during statement propagation: writes
     /// `Record::Finalized` with the `FV` sender bitmap directly (without latching
-    /// `Record::Notarized`), reports, prunes, and checks floor R7.
+    /// `Record::Notarized`), reports, and installs the new floor.
     fn adopt_statement_finality(
         &mut self,
         candidate: Candidate<D>,
@@ -2572,10 +2422,21 @@ where
             proposal: candidate.proposal(),
             certificate: signers,
         })));
+        self.install_floor(candidate, outputs);
+    }
+
+    /// Completes R8 after `Record::Finalized` for `candidate`: a signer also broadcasts the decision
+    /// as `Finalized(candidate)` once, then `highest_finalized` moves to `candidate` and views
+    /// strictly below it are pruned. A receiver that accepts the statement can count this node in
+    /// `N` and `FV` before the next summary.
+    fn install_floor(&mut self, candidate: Candidate<D>, outputs: &mut Vec<Output<P, D>>) {
+        let view = candidate.view();
+        if self.me.is_some() {
+            outputs.push(Output::BroadcastFinalized(candidate.clone()));
+        }
         self.highest_finalized = candidate;
         self.prune_below(view);
         outputs.push(Output::Pruned(view));
-        self.try_cast_floor_finalize(outputs);
     }
 
     fn process_vote(
@@ -2585,19 +2446,8 @@ where
         outputs: &mut Vec<Output<P, D>>,
     ) {
         let view = vote.view();
-        if view.get() == u64::MAX {
-            return;
-        }
-        // Drop incoming peer votes strictly below highest_finalized (and view 0). At the floor
-        // view itself, count Notarized and Finalize votes for the floor candidate so R4 casts own
-        // Notarized(c) on W.
-        if view <= self.highest_finalized.view() {
-            if !view.is_zero()
-                && view == self.highest_finalized.view()
-                && matches!(vote, Vote::Notarized(_) | Vote::Finalize(_))
-            {
-                self.process_floor_vote(sender, vote, outputs);
-            }
+        // Drop incoming peer votes at View::MAX or at or below highest_finalized (including view 0).
+        if view <= self.highest_finalized.view() || view.get() == u64::MAX {
             return;
         }
 
@@ -2634,135 +2484,13 @@ where
         self.after_view_updated(view, outputs);
     }
 
-    /// Counts a peer's `Notarized` or `Finalize` vote for the current floor candidate.
-    ///
-    /// Preserves per-sender bounds and fires R4 once `|N(c)| >= W` when own `Notarized(c)` has
-    /// not yet been cast.
-    fn process_floor_vote(
-        &mut self,
-        sender: Participant,
-        vote: Vote<D>,
-        outputs: &mut Vec<Output<P, D>>,
-    ) {
-        let view = vote.view();
-        let (c, is_finalize) = match vote {
-            Vote::Notarized(c) => (c, false),
-            Vote::Finalize(c) => (c, true),
-            _ => return,
-        };
-        if c != self.highest_finalized {
-            return;
-        }
-        let id = c.id();
-        let need_r4 = self.me.is_some()
-            && !self
-                .views
-                .get(&view)
-                .is_some_and(|vs| vs.own.notarized.contains_key(&id));
-        if !need_r4 {
-            return;
-        }
-
-        if is_finalize {
-            let vs = self.views.entry(view).or_default();
-            let sv = vs.senders.entry(sender).or_default();
-            if let Some(prev) = sv.finalize {
-                if prev == id {
-                    return;
-                }
-                outputs.push(Output::Block {
-                    sender,
-                    reason: BlockReason::ConflictingFinalize,
-                });
-                return;
-            }
-            if sv.nullify {
-                outputs.push(Output::Block {
-                    sender,
-                    reason: BlockReason::NullifyFinalize,
-                });
-                return;
-            }
-            sv.finalize = Some(id);
-            let cs = vs.candidates.entry(id).or_insert_with(|| {
-                let mut cs = CandidateState::new(c.clone());
-                cs.is_finalized = true;
-                cs
-            });
-            cs.finalize.insert(sender);
-        } else {
-            let vs = self.views.entry(view).or_default();
-            let sv = vs.senders.entry(sender).or_default();
-            if sv.notarized.contains(&id) || sv.notarized.len() >= MAX_NOTARIZED_PER_SENDER {
-                return;
-            }
-            sv.notarized.insert(id);
-            let cs = vs.candidates.entry(id).or_insert_with(|| {
-                let mut cs = CandidateState::new(c.clone());
-                cs.is_finalized = true;
-                cs
-            });
-            cs.notarized_votes.insert(sender);
-        }
-
-        if self
-            .views
-            .get(&view)
-            .and_then(|vs| vs.candidates.get(&id))
-            .is_some_and(|cs| cs.n_count() >= self.weak_quorum)
-        {
-            self.cast_own_vote(Vote::Notarized(c), outputs);
-        }
-    }
-
-    /// Casts own `Finalize` for the current floor candidate when certified and R7 guards hold.
-    ///
-    /// Keeps R7 alive at the floor view when peer finality arrives before the local `certify`
-    /// answer, or when certification already succeeded before the floor moved to that candidate.
-    fn try_cast_floor_finalize(&mut self, outputs: &mut Vec<Output<P, D>>) {
-        if self.me.is_none() {
-            return;
-        }
-        let view = self.highest_finalized.view();
-        if view.is_zero() {
-            return;
-        }
-        let id = self.highest_finalized.id();
-        let can_finalize = self.views.get(&view).is_some_and(|vs| {
-            vs.certified(&self.highest_finalized.payload)
-                && vs.own.finalize.is_none()
-                && vs.own.nullify.is_none()
-                && vs.own.nullified.is_none()
-                && vs
-                    .own
-                    .notarize
-                    .as_ref()
-                    .is_none_or(|(nid, _, _)| *nid == id)
-                && vs.own.echo.keys().all(|eid| *eid == id)
-                && vs.own.notarized.keys().all(|nid| *nid == id)
-        });
-        if !can_finalize {
-            return;
-        }
-        let need_notarized = !self
-            .views
-            .get(&view)
-            .is_some_and(|vs| vs.own.notarized.contains_key(&id));
-        let floor = self.highest_finalized.clone();
-        if need_notarized {
-            self.cast_own_vote(Vote::Notarized(floor.clone()), outputs);
-        }
-        self.cast_own_vote(Vote::Finalize(floor), outputs);
-    }
-
     /// Admits `view > self.cv` into `sender`'s bounded future-view budget `K`.
     fn admit_future_view(&mut self, sender: Participant, view: View) -> bool {
-        let budget = self.future_view_budget();
         let entry = self.future_views.entry(sender).or_default();
         if entry.contains(&view) {
             return true;
         }
-        if entry.len() < budget {
+        if entry.len() < FUTURE_VIEW_BUDGET {
             entry.insert(view);
             return true;
         }
@@ -2777,20 +2505,37 @@ where
     }
 
     /// Removes all volatile votes cast by `sender` in an evicted future view `view > self.cv`.
+    ///
+    /// A `Notarize` that replay restored from an own `Record::Echo` is kept, with its place in
+    /// the candidate's `Notarize` set and the leader proposal it set.
     fn evict_sender_from_future_view(&mut self, sender: Participant, view: View) {
         let leader = self.leader(view);
         let mut remove_view = false;
         let mut removed = Vec::new();
         if let Some(vs) = self.views.get_mut(&view) {
-            vs.senders.remove(&sender);
+            let kept = match vs.senders.get_mut(&sender) {
+                Some(sv) if sv.notarize_durable => {
+                    let kept = sv.notarize;
+                    *sv = SenderViewState {
+                        notarize: kept,
+                        notarize_durable: true,
+                        ..Default::default()
+                    };
+                    kept
+                }
+                _ => {
+                    vs.senders.remove(&sender);
+                    None
+                }
+            };
             vs.nullify.remove(&sender);
             vs.nullified_votes.remove(&sender);
-            if sender == leader {
+            if sender == leader && kept.is_none() {
                 vs.leader_proposal = None;
                 vs.leader_static_failed = false;
             }
             vs.candidates.retain(|&id, cs| {
-                cs.remove_sender(sender);
+                cs.remove_sender(sender, kept == Some(id));
                 if cs.is_empty_volatile() {
                     removed.push((
                         (view, id),
@@ -2972,6 +2717,9 @@ where
         let vs = self.views.entry(view).or_default();
         debug_assert!(!vs.own.echo.contains_key(&id));
         vs.own.echo.insert(id, (candidate.clone(), tick));
+        // The trigger sets of own Echo votes in one view are disjoint, and each holds at least W
+        // peers, so they stay within the per-sender bound.
+        debug_assert!(vs.own.echo.len() <= MAX_ECHO_PER_SENDER);
         vs.senders.entry(me).or_default().echo.insert(id);
         let new_tuple = !vs.candidates.contains_key(&id);
         vs.candidates
@@ -3080,9 +2828,13 @@ where
         })
     }
 
-    /// R5 NULLIFY: runs only for a local timeout trigger in `view == self.cv`.
+    /// R5 NULLIFY: runs only for a local timeout trigger in `view == self.cv`: a timer, a dropped
+    /// proposal, a failed verification, or a failed R2 static check. It casts nothing in the
+    /// terminal view `u64::MAX`, where a timeout still marks the view stuck and sends a summary.
+    /// The other R5 trigger, `certify = false` in `cv`, cannot occur there because `certified`
+    /// drops view `u64::MAX`.
     fn trigger_timeout_nullify(&mut self, view: View, outputs: &mut Vec<Output<P, D>>) {
-        if view != self.cv || self.me.is_none() {
+        if view != self.cv || view.get() == u64::MAX || self.me.is_none() {
             return;
         }
         let can_nullify = self
@@ -3326,10 +3078,7 @@ where
                     certificate: signers,
                 })));
                 if view > self.highest_finalized.view() {
-                    self.highest_finalized = candidate;
-                    self.prune_below(view);
-                    outputs.push(Output::Pruned(view));
-                    self.try_cast_floor_finalize(outputs);
+                    self.install_floor(candidate, outputs);
                 }
                 break;
             }
@@ -3395,7 +3144,7 @@ where
         self.pending_verify = None;
         self.verified_rejected = None;
 
-        // Views <= cv are no longer future views, freeing per-sender future-view slots.
+        // Drop views at or below new_cv from per-sender future-view sets.
         for views in self.future_views.values_mut() {
             views.retain(|v| *v > new_cv);
         }
@@ -3406,7 +3155,7 @@ where
             self.evaluate_view_fixpoint(view, outputs);
         }
 
-        // Compact views that are now strictly below cv.
+        // Compact views strictly below new_cv.
         let floor_view = self.highest_finalized.view();
         let compact_views: Vec<View> = self
             .views
@@ -3426,12 +3175,16 @@ where
         true
     }
 
-    /// Evaluates R1 (if leader of `cv`) or R2 (if follower with a leader proposal in `cv`).
+    /// Evaluates R1 (if leader of `cv`) or R2 (if follower with a leader proposal in `cv`). In
+    /// the terminal view `u64::MAX`, it starts no proposal and no verification.
     fn evaluate_current_view(&mut self, outputs: &mut Vec<Output<P, D>>) {
         let Some(me) = self.me else {
             return;
         };
         let view = self.cv;
+        if view.get() == u64::MAX {
+            return;
+        }
         let leader = self.leader(view);
         if self
             .views
@@ -3525,6 +3278,17 @@ where
         {
             return;
         }
+        // Once certification was requested for any payload of this view in this process, or
+        // restored from a journaled Certified record, do not request verify for the view. This
+        // check runs before the static proposal checks, so an invalid proposal falls back to t_a.
+        // The node takes part through Echo, Notarized, and Finalize instead.
+        if self
+            .views
+            .get(&view)
+            .is_some_and(|vs| !vs.certify.is_empty())
+        {
+            return;
+        }
         if self
             .pending_verify
             .as_ref()
@@ -3564,10 +3328,6 @@ where
             return;
         };
 
-        #[cfg(test)]
-        {
-            self.r2_nullified_scan_steps += 1;
-        }
         if !self.all_nullified_between_readonly(w, view) {
             return;
         }
@@ -3746,9 +3506,11 @@ where
             self.held_children, expected,
             "held_children drifted from currently held tuples"
         );
-        let budget = self.future_view_budget();
         for views in self.future_views.values() {
-            assert!(views.len() <= budget, "future_views exceeded budget");
+            assert!(
+                views.len() <= FUTURE_VIEW_BUDGET,
+                "future_views exceeded budget"
+            );
         }
     }
 }
@@ -3760,12 +3522,14 @@ mod tests {
         elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
         unsigned::scheme::fixture,
     };
+    use commonware_codec::{Decode, Encode};
     use commonware_cryptography::{ed25519::PublicKey, sha256::Digest as Sha256Digest};
     use commonware_utils::test_rng;
     use rand::{RngExt, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
     type TestState = State<PublicKey, Sha256Digest, RoundRobinElector<Scheme<PublicKey>>>;
+    type TestOutputs = Vec<Output<PublicKey, Sha256Digest>>;
 
     fn digest(byte: u8) -> Sha256Digest {
         Sha256Digest::from([byte; 32])
@@ -3846,7 +3610,7 @@ mod tests {
         );
         assert!(
             states[0]
-                .timeout(View::new(1), TimeoutReason::Advance)
+                .timeout(View::new(1), TimeoutReason::Certification)
                 .is_empty()
         );
         assert!(states[0].summary_tick().is_empty());
@@ -4139,175 +3903,55 @@ mod tests {
     }
 
     #[test]
-    fn test_floor_view_r4_notarized_and_restart() {
-        let epoch = Epoch::new(1);
-        let (mut states, genesis) = make_started_cluster(7, epoch); // Q = 5, W = 3
-        let round5 = Round::new(epoch, View::new(5));
-        let p = Candidate::new(round5, View::zero(), genesis.id(), digest(55));
-        let mut journal = Vec::new();
-
-        // Adopt floor p in view 5 from W = 3 Finalized statements with no own vote in view 5.
-        for peer in [1u32, 2, 3] {
-            let out = states[0].statement(Participant::new(peer), Statement::Finalized(p.clone()));
-            for o in out {
-                if let Output::Record(r) = o {
-                    journal.push(r);
-                }
-            }
-        }
-        assert_eq!(states[0].highest_finalized(), &p);
-        assert_eq!(states[0].current_view(), View::new(6));
-        assert!(states[0].own_votes(View::new(5)).is_empty());
-
-        // Fewer than W = 3 distinct N(p) senders emit nothing (same sender's Notarized + Finalize
-        // counts once).
-        assert!(
-            states[0]
-                .vote(Participant::new(1), Vote::Notarized(p.clone()))
-                .is_empty()
-        );
-        assert!(
-            states[0]
-                .vote(Participant::new(1), Vote::Finalize(p.clone()))
-                .is_empty()
-        );
-        assert!(
-            states[0]
-                .vote(Participant::new(2), Vote::Finalize(p.clone()))
-                .is_empty()
-        );
-        assert!(states[0].own_votes(View::new(5)).is_empty());
-
-        // W-th distinct sender (peer 3) triggers R4: journal before broadcast, exactly once.
-        let out_w = states[0].vote(Participant::new(3), Vote::Notarized(p.clone()));
-        let expected_vote = Vote::Notarized(p.clone());
-        assert!(
-            record_precedes_broadcast(&out_w, &expected_vote),
-            "floor R4 must journal Record::Vote(Notarized(p)) before Broadcast: {out_w:?}"
-        );
-        let bcast_count = out_w
-            .iter()
-            .filter(|o| matches!(o, Output::Broadcast(v) if *v == expected_vote))
-            .count();
-        assert_eq!(bcast_count, 1);
-        assert!(
-            !out_w.iter().any(|o| matches!(
-                o,
-                Output::Report(_)
-                    | Output::Pruned(_)
-                    | Output::Entered { .. }
-                    | Output::Certify { .. }
-            )),
-            "floor R4 must not emit extra floor side effects: {out_w:?}"
-        );
-        for o in out_w {
-            if let Output::Record(r) = o {
-                journal.push(r);
-            }
-        }
-        assert_eq!(
-            states[0].own_votes(View::new(5)),
-            vec![expected_vote.clone()]
-        );
-        states[0].assert_statement_finality_bounds();
-
-        // Summaries restate own Notarized(p) for the floor view.
-        let summary_now = states[0].build_summary();
-        assert!(
-            summary_now
-                .iter()
-                .flat_map(|b| b.statements())
-                .any(|s| matches!(s, Statement::Notarized(c) if *c == p)),
-            "build_summary must restate own Notarized(p) at floor"
-        );
-        // First tick skips recent live vote and advances tick_seq. Next tick restates it.
-        let _ = states[0].summary_tick();
-        let tick2 = states[0].summary_tick();
-        assert!(
-            tick2.iter().any(|o| matches!(
-                o,
-                Output::BroadcastBatch(b)
-                    if b.statements()
-                        .iter()
-                        .any(|s| matches!(s, Statement::Notarized(c) if *c == p))
-            )),
-            "periodic summary_tick must restate own Notarized(p) at floor"
-        );
-
-        // Further peer votes for p at view 5 do not cast a second Notarized(p).
-        assert!(
-            states[0]
-                .vote(Participant::new(4), Vote::Notarized(p.clone()))
-                .is_empty()
-        );
-        assert!(
-            states[0]
-                .vote(Participant::new(5), Vote::Finalize(p.clone()))
-                .is_empty()
-        );
-
-        // Restart replays the journaled own Notarized(p), restates it, and does not send a second one.
-        let mut restarted = State::new(
-            epoch,
-            states[0].scheme.clone(),
-            states[0].elector.clone(),
-            genesis,
-        );
-        for rec in journal {
-            restarted.replay(rec).unwrap();
-        }
-        let _ = restarted.end_replay();
-        assert_eq!(restarted.highest_finalized(), &p);
-        assert_eq!(restarted.current_view(), View::new(6));
-        assert_eq!(restarted.own_votes(View::new(5)), vec![expected_vote]);
-        let restart_tick = restarted.summary_tick();
-        assert!(
-            restart_tick.iter().any(|o| matches!(
-                o,
-                Output::BroadcastBatch(b)
-                    if b.statements()
-                        .iter()
-                        .any(|s| matches!(s, Statement::Notarized(c) if *c == p))
-            )),
-            "restarted node must restate replayed own Notarized(p) at floor"
-        );
-        for peer in [1u32, 2, 3, 4] {
-            assert!(
-                restarted
-                    .vote(Participant::new(peer), Vote::Notarized(p.clone()))
-                    .is_empty(),
-                "restarted node must not emit a second Notarized(p)"
-            );
-            assert!(
-                restarted
-                    .vote(Participant::new(peer), Vote::Finalize(p.clone()))
-                    .is_empty(),
-                "restarted node must not emit a second Notarized(p) on Finalize"
-            );
-        }
-        restarted.assert_statement_finality_bounds();
-    }
-
-    #[test]
-    fn test_floor_view_r7_finalize_and_guards_and_restart() {
+    fn test_r8_broadcasts_finalized_once_and_drops_floor_view_input() {
         let epoch = Epoch::new(1);
         let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
         let round1 = Round::new(epoch, View::new(1));
         let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(71));
-        let c_other = Candidate::new(round1, View::zero(), genesis.id(), digest(72));
+        let announced = |out: &[Output<PublicKey, Sha256Digest>]| -> Vec<Candidate<Sha256Digest>> {
+            out.iter()
+                .filter_map(|o| match o {
+                    Output::BroadcastFinalized(c) => Some(c.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let finalized_record_pos = |out: &[Output<PublicKey, Sha256Digest>]| {
+            out.iter()
+                .position(|o| matches!(o, Output::Record(Record::Finalized { candidate, .. }) if *candidate == c1))
+                .expect("decision must journal Finalized(c1)")
+        };
+        let announce_pos = |out: &[Output<PublicKey, Sha256Digest>]| {
+            out.iter()
+                .position(|o| matches!(o, Output::BroadcastFinalized(_)))
+                .expect("decision must broadcast Finalized(c1)")
+        };
+        let no_summary = |out: &[Output<PublicKey, Sha256Digest>]| {
+            !out.iter().any(|o| matches!(o, Output::BroadcastBatch(_)))
+        };
 
-        // 1. Node 0 receives Q = 3 peer Finalize(c1) votes BEFORE its own certify answers.
-        // Its floor moves to c1 (cv = 2) with no own Finalize(c1).
-        let mut journal = Vec::new();
-        for peer in [1u32, 2, 3] {
-            for o in states[0].vote(Participant::new(peer), Vote::Finalize(c1.clone())) {
-                if let Output::Record(r) = o {
-                    journal.push(r);
-                }
-            }
-        }
+        // 1. R8 by |FV(c1)| >= Q: the third peer Finalize(c1) decides c1. The decision journals
+        // Finalized(c1) and then broadcasts Finalized(c1) once, apart from any summary.
+        let _ = states[0].vote(Participant::new(1), Vote::Finalize(c1.clone()));
+        let _ = states[0].vote(Participant::new(2), Vote::Finalize(c1.clone()));
+        let out = states[0].vote(Participant::new(3), Vote::Finalize(c1.clone()));
         assert_eq!(states[0].highest_finalized(), &c1);
-        assert_eq!(states[0].current_view(), View::new(2));
+        assert_eq!(announced(&out), vec![c1.clone()]);
+        assert!(finalized_record_pos(&out) < announce_pos(&out));
+        assert!(no_summary(&out));
+
+        // At the floor, the summary still carries node 0's own Notarized(c1).
+        assert!(
+            states[0]
+                .build_summary()
+                .iter()
+                .flat_map(|b| b.statements())
+                .any(|s| *s == Statement::Notarized(c1.clone()))
+        );
+
+        // A certify answer for the floor candidate is dropped like any answer at or below the
+        // floor. It journals no Certified record and casts no own Finalize(c1).
+        assert!(states[0].certified(round1, c1.payload, true).is_empty());
         assert!(
             !states[0]
                 .own_votes(View::new(1))
@@ -4315,404 +3959,44 @@ mod tests {
                 .any(|v| matches!(v, Vote::Finalize(_)))
         );
 
-        // Wrong payload at the floor view or a view strictly below the floor emits nothing.
+        // 2. R8 by |F(c1)| >= W: node 1 adopts c1 from two Finalized statements and broadcasts
+        // Finalized(c1) once.
+        let _ = states[1].statement(Participant::new(2), Statement::Finalized(c1.clone()));
+        let out = states[1].statement(Participant::new(3), Statement::Finalized(c1.clone()));
+        assert_eq!(states[1].highest_finalized(), &c1);
+        assert_eq!(announced(&out), vec![c1.clone()]);
+        assert!(finalized_record_pos(&out) < announce_pos(&out));
+        assert!(no_summary(&out));
+
+        // Peer votes for the floor view are dropped. W votes for c1 cast no own Notarized(c1) and
+        // create no state for view 1.
         assert!(
-            states[0]
-                .certified(round1, c_other.payload, true)
+            states[1]
+                .vote(Participant::new(2), Vote::Notarized(c1.clone()))
                 .is_empty()
         );
-
-        // When certified(c1, true) arrives, R7 at the floor view journals and broadcasts own
-        // Finalize(c1) exactly once, and summaries restate it.
-        let out_cert = states[0].certified(round1, c1.payload, true);
-        let expected_fin = Vote::Finalize(c1.clone());
         assert!(
-            record_precedes_broadcast(&out_cert, &expected_fin),
-            "floor R7 must journal Record::Vote(Finalize(c1)) before Broadcast: {out_cert:?}"
+            states[1]
+                .vote(Participant::new(3), Vote::Finalize(c1.clone()))
+                .is_empty()
         );
-        let fin_bcasts = out_cert
-            .iter()
-            .filter(|o| matches!(o, Output::Broadcast(v) if *v == expected_fin))
-            .count();
-        assert_eq!(fin_bcasts, 1);
-        for o in out_cert {
-            if let Output::Record(r) = o {
-                journal.push(r);
-            }
-        }
-        assert!(states[0].own_votes(View::new(1)).contains(&expected_fin));
+        assert!(states[1].own_votes(View::new(1)).is_empty());
+        assert!(!states[1].views.contains_key(&View::new(1)));
 
-        // Repeated certified(c1, true) does not emit a second Finalize(c1).
-        assert!(states[0].certified(round1, c1.payload, true).is_empty());
-
-        // Summaries restate own Finalize(c1) at the floor view.
-        assert!(
-            states[0]
-                .build_summary()
-                .iter()
-                .flat_map(|b| b.statements())
-                .any(|s| matches!(s, Statement::Finalize(c) if *c == c1)),
-            "build_summary must restate own Finalize(c1) at the floor view"
-        );
-        let _ = states[0].summary_tick();
-        let tick2 = states[0].summary_tick();
-        assert!(
-            tick2.iter().any(|o| matches!(
-                o,
-                Output::BroadcastBatch(b)
-                    if b.statements()
-                        .iter()
-                        .any(|s| matches!(s, Statement::Finalize(c) if *c == c1))
-            )),
-            "periodic summary_tick must restate own Finalize(c1) at the floor view"
-        );
-
-        // Restart replays own Finalize(c1), restates it, and never sends a second one.
-        let mut restarted = State::new(
+        // 3. A verifier decides c1 from Q Finalize votes and broadcasts nothing.
+        let mut verifier = State::new(
             epoch,
-            states[0].scheme.clone(),
-            states[0].elector.clone(),
-            genesis.clone(),
-        );
-        for rec in journal {
-            restarted.replay(rec).unwrap();
-        }
-        let end_out = restarted.end_replay();
-        assert!(
-            !has_broadcast(&end_out, &expected_fin),
-            "replay must not broadcast a second Finalize(c1)"
-        );
-        assert!(restarted.own_votes(View::new(1)).contains(&expected_fin));
-        assert!(restarted.certified(round1, c1.payload, true).is_empty());
-
-        // 2a. Statement-route floor adoption when already certified: node 0 already certified c1,
-        // then adopts floor c1 from W Finalized statements. Adopting the floor must immediately
-        // journal and broadcast own Finalize(c1).
-        let (mut states_stmt, _) = make_started_cluster(4, epoch);
-        let _ = states_stmt[0].certified(round1, c1.payload, true);
-        assert!(
-            !states_stmt[0]
-                .own_votes(View::new(1))
-                .contains(&expected_fin)
-        );
-        let _ = states_stmt[0].statement(Participant::new(1), Statement::Finalized(c1.clone()));
-        let stmt_adopt_out =
-            states_stmt[0].statement(Participant::new(2), Statement::Finalized(c1.clone()));
-        assert_eq!(states_stmt[0].highest_finalized(), &c1);
-        assert!(
-            record_precedes_broadcast(&stmt_adopt_out, &expected_fin),
-            "adopting already-certified statement floor must cast own Finalize(c1): {stmt_adopt_out:?}"
-        );
-
-        // 2b. Restart with restored Record::Finalized(c1) and Record::Certified(c1, true)
-        // (crash cut before Record::Vote(Finalize)): end_replay casts own Finalize(c1) once
-        // without emitting a spurious Certify request.
-        let mut crash_cut = State::new(
-            epoch,
-            states[0].scheme.clone(),
+            Scheme::verifier(states[0].scheme.participants().clone()),
             states[0].elector.clone(),
             genesis,
         );
-        let fin_cert = Certificate::new(4, [1u32, 2, 3].into_iter().map(Participant::new)).unwrap();
-        crash_cut
-            .replay(Record::Finalized {
-                candidate: c1.clone(),
-                signers: fin_cert,
-            })
-            .unwrap();
-        crash_cut
-            .replay(Record::Certified {
-                round: round1,
-                payload: c1.payload,
-                success: true,
-            })
-            .unwrap();
-        let cut_out = crash_cut.end_replay();
-        assert!(
-            record_precedes_broadcast(&cut_out, &expected_fin),
-            "end_replay with certified floor must cast own Finalize(c1): {cut_out:?}"
-        );
-        assert!(
-            !cut_out.iter().any(|o| matches!(o, Output::Certify { .. })),
-            "end_replay must not re-request Certify for certified floor: {cut_out:?}"
-        );
-
-        // 3. R7 guards at the floor view: any violated guard blocks own Finalize(c1).
-        // (a) Own Nullify(1) cast before floor adoption.
-        let (mut s_nullify, _) = make_started_cluster(4, epoch);
-        let _ = s_nullify[0].timeout(View::new(1), TimeoutReason::Advance);
+        let _ = verifier.end_replay();
+        let mut out = Vec::new();
         for peer in [1u32, 2, 3] {
-            let _ = s_nullify[0].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
+            out.extend(verifier.vote(Participant::new(peer), Vote::Finalize(c1.clone())));
         }
-        assert!(!has_broadcast(
-            &s_nullify[0].certified(round1, c1.payload, true),
-            &expected_fin
-        ));
-
-        // (b) Own Nullified(1) cast before floor adoption.
-        let (mut s_nullified, _) = make_started_cluster(4, epoch);
-        let _ = s_nullified[0].vote(Participant::new(1), Vote::Nullified(round1));
-        let _ = s_nullified[0].vote(Participant::new(2), Vote::Nullified(round1));
-        for peer in [1u32, 2, 3] {
-            let _ = s_nullified[0].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
-        }
-        assert!(!has_broadcast(
-            &s_nullified[0].certified(round1, c1.payload, true),
-            &expected_fin
-        ));
-
-        // (c) Own Notarize(c_other) for c_other != c1.
-        let (mut s_notarize, _) = make_started_cluster(4, epoch);
-        let l1 = s_notarize[0].leader(View::new(1));
-        let f_idx = ((l1.get() as usize) + 1) % 4;
-        let _ = s_notarize[f_idx].vote(l1, Vote::Notarize(c_other.clone()));
-        let _ = s_notarize[f_idx].verified(View::new(1), c_other.id(), true);
-        for peer in (0..4u32).filter(|p| *p as usize != f_idx) {
-            let _ = s_notarize[f_idx].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
-        }
-        assert!(!has_broadcast(
-            &s_notarize[f_idx].certified(round1, c1.payload, true),
-            &expected_fin
-        ));
-
-        // (d) Own Echo(c_other) for c_other != c1.
-        let (mut s_echo, _) = make_started_cluster(4, epoch);
-        let _ = s_echo[0].vote(Participant::new(1), Vote::Notarize(c_other.clone()));
-        let _ = s_echo[0].vote(Participant::new(2), Vote::Notarize(c_other.clone()));
-        assert!(
-            s_echo[0]
-                .own_votes(View::new(1))
-                .contains(&Vote::Echo(c_other.clone()))
-        );
-        for peer in [1u32, 2, 3] {
-            let _ = s_echo[0].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
-        }
-        assert!(!has_broadcast(
-            &s_echo[0].certified(round1, c1.payload, true),
-            &expected_fin
-        ));
-
-        // (e) Own Notarized(c_other) for c_other != c1.
-        let (mut s_notarized, _) = make_started_cluster(4, epoch);
-        let _ = s_notarized[0].vote(Participant::new(1), Vote::Notarized(c_other.clone()));
-        let _ = s_notarized[0].vote(Participant::new(2), Vote::Notarized(c_other.clone()));
-        assert!(
-            s_notarized[0]
-                .own_votes(View::new(1))
-                .contains(&Vote::Notarized(c_other))
-        );
-        for peer in [1u32, 2, 3] {
-            let _ = s_notarized[0].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
-        }
-        assert!(!has_broadcast(
-            &s_notarized[0].certified(round1, c1.payload, true),
-            &expected_fin
-        ));
-    }
-
-    #[test]
-    fn test_floor_view_r7_casts_notarized_before_finalize_and_restart() {
-        let epoch = Epoch::new(1);
-        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
-        let round1 = Round::new(epoch, View::new(1));
-        let round2 = Round::new(epoch, View::new(2));
-        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(74));
-        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(75));
-        let expected_not2 = Vote::Notarized(c2.clone());
-        let expected_fin2 = Vote::Finalize(c2.clone());
-
-        // Case A (certify answered BEFORE statement-floor adoption):
-        // Node 0 stays in cv = 1, buffers Q = 3 peer Notarize(c2) for future view 2 (triggering
-        // Output::Certify(2, c2) with no own Notarized(c2)), receives certified(2, c2, true),
-        // then adopts floor c2 from W = 2 Finalized(c2) statements.
-        let mut journal = Vec::new();
-        let mut cert_requested = false;
-        for peer in [1u32, 2, 3] {
-            for o in states[0].vote(Participant::new(peer), Vote::Notarize(c2.clone())) {
-                if matches!(o, Output::Certify { round, payload } if round == round2 && payload == c2.payload)
-                {
-                    cert_requested = true;
-                }
-                if let Output::Record(r) = o {
-                    journal.push(r);
-                }
-            }
-        }
-        assert!(cert_requested);
-        assert_eq!(states[0].current_view(), View::new(1));
-        assert!(states[0].own_votes(View::new(2)).is_empty());
-
-        for o in states[0].certified(round2, c2.payload, true) {
-            if let Output::Record(r) = o {
-                journal.push(r);
-            }
-        }
-        assert_eq!(states[0].current_view(), View::new(1));
-        assert!(states[0].own_votes(View::new(2)).is_empty());
-
-        for o in states[0].statement(Participant::new(1), Statement::Finalized(c2.clone())) {
-            if let Output::Record(r) = o {
-                journal.push(r);
-            }
-        }
-        let adopt_out = states[0].statement(Participant::new(2), Statement::Finalized(c2.clone()));
-        assert_eq!(states[0].highest_finalized(), &c2);
-
-        let rec_not = adopt_out
-            .iter()
-            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_not2))
-            .unwrap_or_else(|| {
-                panic!("floor R7 must journal own Notarized(c2) before Finalize(c2): {adopt_out:?}")
-            });
-        let bcast_not = adopt_out
-            .iter()
-            .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_not2))
-            .expect("floor R7 must broadcast own Notarized(c2)");
-        let rec_fin = adopt_out
-            .iter()
-            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_fin2))
-            .expect("floor R7 must journal own Finalize(c2)");
-        let bcast_fin = adopt_out
-            .iter()
-            .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_fin2))
-            .expect("floor R7 must broadcast own Finalize(c2)");
-        assert!(rec_not < bcast_not);
-        assert!(rec_fin < bcast_fin);
-        assert!(
-            rec_not < rec_fin,
-            "Notarized(c2) record must precede Finalize(c2) record"
-        );
-        assert!(
-            bcast_not < bcast_fin,
-            "Notarized(c2) broadcast must precede Finalize(c2) broadcast"
-        );
-        for o in adopt_out {
-            if let Output::Record(r) = o {
-                journal.push(r);
-            }
-        }
-
-        // Full replay sends neither vote again.
-        let mut restarted = State::new(
-            epoch,
-            states[0].scheme.clone(),
-            states[0].elector.clone(),
-            genesis.clone(),
-        );
-        for rec in &journal {
-            restarted.replay(rec.clone()).unwrap();
-        }
-        let end_out = restarted.end_replay();
-        assert!(!has_broadcast(&end_out, &expected_not2));
-        assert!(!has_broadcast(&end_out, &expected_fin2));
-        assert!(restarted.own_votes(View::new(2)).contains(&expected_not2));
-        assert!(restarted.own_votes(View::new(2)).contains(&expected_fin2));
-
-        // Crash cut keeping Finalized + Certified + Vote(Notarized) (lost Vote(Finalize)):
-        // end_replay casts only Finalize(c2), not a second Notarized(c2).
-        let cut_after_not = journal
-            .iter()
-            .position(|r| matches!(r, Record::Vote(v) if *v == expected_fin2))
-            .unwrap();
-        let mut cut1 = State::new(
-            epoch,
-            states[0].scheme.clone(),
-            states[0].elector.clone(),
-            genesis.clone(),
-        );
-        for rec in &journal[..cut_after_not] {
-            cut1.replay(rec.clone()).unwrap();
-        }
-        let cut1_out = cut1.end_replay();
-        assert!(!has_broadcast(&cut1_out, &expected_not2));
-        assert!(record_precedes_broadcast(&cut1_out, &expected_fin2));
-
-        // Crash cut keeping Finalized + Certified (lost both votes): end_replay casts
-        // Notarized(c2) before Finalize(c2).
-        let cut_before_not = journal
-            .iter()
-            .position(|r| matches!(r, Record::Vote(v) if *v == expected_not2))
-            .unwrap();
-        let mut cut2 = State::new(
-            epoch,
-            states[0].scheme.clone(),
-            states[0].elector.clone(),
-            genesis.clone(),
-        );
-        for rec in &journal[..cut_before_not] {
-            cut2.replay(rec.clone()).unwrap();
-        }
-        let cut2_out = cut2.end_replay();
-        let c2_rec_not = cut2_out
-            .iter()
-            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_not2))
-            .expect("replay floor R7 must journal Notarized(c2) before Finalize(c2)");
-        let c2_rec_fin = cut2_out
-            .iter()
-            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_fin2))
-            .expect("replay floor R7 must journal Finalize(c2)");
-        assert!(c2_rec_not < c2_rec_fin);
-
-        // Case B (certify answered AFTER statement-floor adoption):
-        let (mut states_b, _) = make_started_cluster(4, epoch);
-        let mut journal_b = Vec::new();
-        for peer in [1u32, 2, 3] {
-            for o in states_b[0].vote(Participant::new(peer), Vote::Notarize(c2.clone())) {
-                if let Output::Record(r) = o {
-                    journal_b.push(r);
-                }
-            }
-        }
-        for peer in [1u32, 2] {
-            for o in states_b[0].statement(Participant::new(peer), Statement::Finalized(c2.clone()))
-            {
-                if let Output::Record(r) = o {
-                    journal_b.push(r);
-                }
-            }
-        }
-        assert_eq!(states_b[0].highest_finalized(), &c2);
-        assert!(states_b[0].own_votes(View::new(2)).is_empty());
-
-        let cert_out = states_b[0].certified(round2, c2.payload, true);
-        let b_rec_not = cert_out
-            .iter()
-            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_not2))
-            .expect("late floor certify must journal own Notarized(c2) before Finalize(c2)");
-        let b_bcast_not = cert_out
-            .iter()
-            .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_not2))
-            .expect("late floor certify must broadcast own Notarized(c2)");
-        let b_rec_fin = cert_out
-            .iter()
-            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_fin2))
-            .expect("late floor certify must journal own Finalize(c2)");
-        let b_bcast_fin = cert_out
-            .iter()
-            .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_fin2))
-            .expect("late floor certify must broadcast own Finalize(c2)");
-        assert!(b_rec_not < b_bcast_not);
-        assert!(b_rec_fin < b_bcast_fin);
-        assert!(b_rec_not < b_rec_fin);
-        assert!(b_bcast_not < b_bcast_fin);
-        for o in cert_out {
-            if let Output::Record(r) = o {
-                journal_b.push(r);
-            }
-        }
-
-        let mut restarted_b = State::new(
-            epoch,
-            states_b[0].scheme.clone(),
-            states_b[0].elector.clone(),
-            genesis,
-        );
-        for rec in journal_b {
-            restarted_b.replay(rec).unwrap();
-        }
-        let end_b = restarted_b.end_replay();
-        assert!(!has_broadcast(&end_b, &expected_not2));
-        assert!(!has_broadcast(&end_b, &expected_fin2));
+        assert_eq!(verifier.highest_finalized(), &c1);
+        assert!(announced(&out).is_empty());
     }
 
     #[test]
@@ -4734,34 +4018,36 @@ mod tests {
         )));
 
         // 3 distinct Echo candidates counted, 4th silently dropped (no Block, not counted).
-        for k in 0..MAX_ECHO_PER_SENDER as u8 {
-            let ck = Candidate::new(round1, View::zero(), genesis.id(), digest(10 + k));
-            let out = states[0].vote(Participant::new(1), Vote::Echo(ck));
-            assert!(!out.iter().any(|o| matches!(o, Output::Block { .. })));
-        }
+        let echoed: BTreeSet<Id> = (0..3u8)
+            .map(|k| {
+                let ck = Candidate::new(round1, View::zero(), genesis.id(), digest(10 + k));
+                let out = states[0].vote(Participant::new(1), Vote::Echo(ck.clone()));
+                assert!(!out.iter().any(|o| matches!(o, Output::Block { .. })));
+                ck.id()
+            })
+            .collect();
         let extra_echo = Candidate::new(round1, View::zero(), genesis.id(), digest(99));
         let out = states[0].vote(Participant::new(1), Vote::Echo(extra_echo.clone()));
         assert!(out.is_empty());
-        assert!(
-            !states[0].views[&View::new(1)]
-                .candidates
-                .contains_key(&extra_echo.id())
-        );
+        let vs = &states[0].views[&View::new(1)];
+        assert_eq!(vs.senders[&Participant::new(1)].echo, echoed);
+        assert!(!vs.candidates.contains_key(&extra_echo.id()));
 
         // 8 distinct Notarized candidates counted, 9th silently dropped (no Block, not counted).
-        for k in 0..MAX_NOTARIZED_PER_SENDER as u8 {
-            let ck = Candidate::new(round1, View::zero(), genesis.id(), digest(50 + k));
-            let out = states[0].vote(Participant::new(2), Vote::Notarized(ck));
-            assert!(!out.iter().any(|o| matches!(o, Output::Block { .. })));
-        }
+        let notarized: BTreeSet<Id> = (0..8u8)
+            .map(|k| {
+                let ck = Candidate::new(round1, View::zero(), genesis.id(), digest(50 + k));
+                let out = states[0].vote(Participant::new(2), Vote::Notarized(ck.clone()));
+                assert!(!out.iter().any(|o| matches!(o, Output::Block { .. })));
+                ck.id()
+            })
+            .collect();
         let extra_not = Candidate::new(round1, View::zero(), genesis.id(), digest(199));
         let out = states[0].vote(Participant::new(2), Vote::Notarized(extra_not.clone()));
         assert!(out.is_empty());
-        assert!(
-            !states[0].views[&View::new(1)]
-                .candidates
-                .contains_key(&extra_not.id())
-        );
+        let vs = &states[0].views[&View::new(1)];
+        assert_eq!(vs.senders[&Participant::new(2)].notarized, notarized);
+        assert!(!vs.candidates.contains_key(&extra_not.id()));
 
         // Per-sender faults (conflicting Notarize, conflicting Finalize, Nullify+Finalize) DO block.
         let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(201));
@@ -5012,7 +4298,7 @@ mod tests {
         assert!(has_broadcast(&out, &Vote::Finalize(c1)));
 
         // Timeout t_a while locked does NOT send Nullify, but DOES emit summary.
-        let out = states[0].timeout(View::new(1), TimeoutReason::Advance);
+        let out = states[0].timeout(View::new(1), TimeoutReason::Certification);
         assert!(!has_broadcast(&out, &Vote::Nullify(round)));
         assert!(out.iter().any(|o| matches!(o, Output::BroadcastBatch(_))));
 
@@ -5042,7 +4328,7 @@ mod tests {
         let cand = Candidate::new(round, View::zero(), genesis.id(), digest(3));
 
         let _ = states[f_idx].vote(leader1, Vote::Notarize(cand.clone()));
-        let out = states[f_idx].timeout(View::new(1), TimeoutReason::Advance);
+        let out = states[f_idx].timeout(View::new(1), TimeoutReason::Certification);
         assert!(has_broadcast(&out, &Vote::Nullify(round)));
         assert!(
             states[f_idx]
@@ -5106,13 +4392,12 @@ mod tests {
                 .any(|o| matches!(o, Output::Block { .. }))
         );
 
-        // Future-view budget K = max(16, n).
-        let budget = states[0].future_view_budget();
+        // Future-view budget K = 16.
         let peer = Participant::new(3);
         for v in 2..=30u64 {
             let _ = states[0].vote(peer, Vote::Nullified(Round::new(epoch, View::new(v))));
         }
-        assert_eq!(states[0].future_views[&peer].len(), budget);
+        assert_eq!(states[0].future_views[&peer].len(), FUTURE_VIEW_BUDGET);
         assert_eq!(
             *states[0].future_views[&peer].first().unwrap(),
             View::new(15)
@@ -5124,78 +4409,36 @@ mod tests {
     }
 
     #[test]
-    fn test_future_view_budget_scales_with_committee_size_n19() {
+    fn test_future_view_budget_is_16_at_n19() {
         let epoch = Epoch::new(0);
-        let (mut states, genesis) = make_started_cluster(19, epoch);
+        let (mut states, genesis) = make_started_cluster(19, epoch); // Q = 13, W = 7
+        let expected: BTreeSet<View> = (15..=30u64).map(View::new).collect();
+
+        // A peer's votes for views 2..=30 keep only its 16 highest views, 15..=30. The tuple of
+        // view 12, held only through that peer's vote, leaves with the view.
         let peer = Participant::new(1);
-        assert_eq!(states[0].current_view(), View::new(1));
-        assert_eq!(states[0].future_view_budget(), 19);
-
-        // Send Notarized votes for 19 consecutive future views (2..=20) from one sender.
-        // With K = max(16, 19) = 19, all 19 views must be held with no eviction.
-        let mut parent_v = View::zero();
-        let mut parent_id = genesis.id();
-        let mut cands = Vec::new();
-        for v_num in 2..=20u64 {
-            let v = View::new(v_num);
-            let c = Candidate::new(
-                Round::new(epoch, v),
-                parent_v,
-                parent_id,
-                digest(v_num as u8),
-            );
-            let _ = states[0].vote(peer, Vote::Notarized(c.clone()));
-            parent_v = v;
-            parent_id = c.id();
-            cands.push(c);
+        let c12 = Candidate::new(
+            Round::new(epoch, View::new(12)),
+            View::zero(),
+            genesis.id(),
+            digest(12),
+        );
+        for v in 2..=30u64 {
+            let vote = if v == 12 {
+                Vote::Notarized(c12.clone())
+            } else {
+                Vote::Nullified(Round::new(epoch, View::new(v)))
+            };
+            let _ = states[0].vote(peer, vote);
         }
-        assert_eq!(
-            states[0].future_views[&peer].len(),
-            19,
-            "at n = 19, all 19 consecutive future views must be held without eviction"
-        );
-        assert_eq!(
-            *states[0].future_views[&peer].first().unwrap(),
-            View::new(2),
-            "view 2 must not be evicted before the 20th future view"
-        );
-        assert_eq!(
-            *states[0].future_views[&peer].last().unwrap(),
-            View::new(20)
-        );
-        for c in &cands {
-            assert!(
-                states[0]
-                    .views
-                    .get(&c.view())
-                    .is_some_and(|vs| vs.candidates.contains_key(&c.id())),
-                "candidate tuple for v{} must still be held",
-                c.view().get()
-            );
-        }
+        assert_eq!(states[0].future_views[&peer], expected);
+        assert!(!states[0].views.contains_key(&View::new(12)));
 
-        // The 20th future view (v = 21) evicts the lowest held future view (v = 2).
-        let c21 = Candidate::new(
-            Round::new(epoch, View::new(21)),
-            parent_v,
-            parent_id,
-            digest(21),
-        );
-        let _ = states[0].vote(peer, Vote::Notarized(c21));
-        assert_eq!(states[0].future_views[&peer].len(), 19);
-        assert_eq!(
-            *states[0].future_views[&peer].first().unwrap(),
-            View::new(3),
-            "20th future view must evict the lowest held view (v2)"
-        );
-        assert_eq!(
-            *states[0].future_views[&peer].last().unwrap(),
-            View::new(21)
-        );
-        assert!(
-            !states[0].views.contains_key(&View::new(2)),
-            "evicted volatile view 2 must be removed"
-        );
+        // One bitmap for views 2..=30 from another peer is admitted for the same 16 views.
+        let bitmap_peer = Participant::new(2);
+        let bm = NullifiedBitmap::new(epoch, View::new(2), BitMap::ones(29)).unwrap();
+        let _ = states[0].statement(bitmap_peer, Statement::NullifiedBitmap(bm));
+        assert_eq!(states[0].future_views[&bitmap_peer], expected);
         states[0].assert_statement_finality_bounds();
     }
 
@@ -5422,7 +4665,8 @@ mod tests {
         );
         let cert = Certificate::new(4, [0, 1, 2].map(Participant::new)).unwrap();
 
-        // Configured floor is c2 (view 2) while the journal holds Finalized(c2), Finalized(c5), and Finalized(c8).
+        // Configured floor is c2 (view 2) while the journal holds Finalized(c2), Finalized(c5), and
+        // Finalized(c8), as after a crash before the prune of the sections below view 8.
         let mut node = State::new(
             epoch,
             states[0].scheme.clone(),
@@ -5453,12 +4697,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // Strictly above configured floor (v2): c5 and c8 re-reported, NOT c2.
-        assert_eq!(reported_views, vec![View::new(5), View::new(8)]);
+        // Strictly above the configured floor (v2) and at or above the restored floor (v8): only
+        // c8 is re-reported.
+        assert_eq!(reported_views, vec![View::new(8)]);
         assert_eq!(node.highest_finalized(), &c8);
         assert_eq!(node.current_view(), View::new(9));
 
         // Higher configured floor (c8) ignores older journal Finalized(c2) and never moves down.
+        // A Finalized record at the configured floor itself is not re-reported.
         let mut higher = State::new(
             epoch,
             states[0].scheme.clone(),
@@ -5468,6 +4714,12 @@ mod tests {
         higher
             .replay(Record::Finalized {
                 candidate: c2,
+                signers: cert.clone(),
+            })
+            .unwrap();
+        higher
+            .replay(Record::Finalized {
+                candidate: c8.clone(),
                 signers: cert,
             })
             .unwrap();
@@ -5478,6 +4730,149 @@ mod tests {
         );
         assert_eq!(higher.highest_finalized(), &c8);
         assert_eq!(higher.current_view(), View::new(9));
+    }
+
+    #[test]
+    fn test_r2_no_verify_after_certify_requested_in_view() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(81));
+        let c1_alt = Candidate::new(round1, View::zero(), genesis.id(), digest(82));
+        let leader1 = states[0].leader(View::new(1));
+        let followers: Vec<usize> = (0..4)
+            .filter(|&i| Participant::from_usize(i) != leader1)
+            .collect();
+        let other_followers = |me: usize| -> Vec<Participant> {
+            followers
+                .iter()
+                .filter(|&&i| i != me)
+                .map(|&i| Participant::from_usize(i))
+                .collect()
+        };
+        let has_verify = |out: &[Output<PublicKey, Sha256Digest>]| {
+            out.iter().any(|o| matches!(o, Output::Verify { .. }))
+        };
+        let has_certify = |out: &[Output<PublicKey, Sha256Digest>], c: &Candidate<Sha256Digest>| {
+            out.iter().any(|o| {
+                matches!(o, Output::Certify { round, payload } if *round == c.round && *payload == c.payload)
+            })
+        };
+
+        // 1. Same payload: W Notarized(c1) from the other followers lift N(c1) to Q through own
+        // Notarized(c1), which requests certify. The leader's Notarize(c1) arrives later and
+        // requests no verify. Certifying c1 still lets R7 cast Finalize(c1).
+        let f = followers[0];
+        let mut out = Vec::new();
+        for p in other_followers(f) {
+            out.extend(states[f].vote(p, Vote::Notarized(c1.clone())));
+        }
+        assert!(has_certify(&out, &c1));
+        let out = states[f].vote(leader1, Vote::Notarize(c1.clone()));
+        assert!(
+            !has_verify(&out),
+            "R2 must not verify after certify: {out:?}"
+        );
+        let out = states[f].certified(round1, c1.payload, true);
+        assert!(has_broadcast(&out, &Vote::Finalize(c1.clone())));
+        assert!(
+            !states[f]
+                .own_votes(View::new(1))
+                .iter()
+                .any(|v| matches!(v, Vote::Notarize(_)))
+        );
+
+        // 2. Competing payload: certify was requested for c1_alt, so the leader's Notarize(c1)
+        // requests no verify.
+        let f = followers[1];
+        let mut out = Vec::new();
+        for p in other_followers(f) {
+            out.extend(states[f].vote(p, Vote::Notarized(c1_alt.clone())));
+        }
+        assert!(has_certify(&out, &c1_alt));
+        let out = states[f].vote(leader1, Vote::Notarize(c1.clone()));
+        assert!(
+            !has_verify(&out),
+            "R2 must not verify after certify: {out:?}"
+        );
+        assert!(
+            !states[f]
+                .own_votes(View::new(1))
+                .iter()
+                .any(|v| matches!(v, Vote::Notarize(_)))
+        );
+
+        // 3. A verify request made before certify may still complete with own Notarize(c1).
+        let f = followers[2];
+        let out = states[f].vote(leader1, Vote::Notarize(c1.clone()));
+        assert!(has_verify(&out));
+        let mut out = Vec::new();
+        for p in other_followers(f) {
+            out.extend(states[f].vote(p, Vote::Notarized(c1.clone())));
+        }
+        assert!(has_certify(&out, &c1));
+        let out = states[f].verified(View::new(1), c1.id(), true);
+        assert!(record_precedes_broadcast(&out, &Vote::Notarize(c1.clone())));
+
+        // 4. After a restart, a Certified record restored from the journal blocks verify with no
+        // certify request in this process.
+        let f = followers[0];
+        let mut restored = State::new(
+            epoch,
+            states[f].scheme.clone(),
+            states[f].elector.clone(),
+            genesis,
+        );
+        restored
+            .replay(Record::Certified {
+                round: round1,
+                payload: c1.payload,
+                success: true,
+            })
+            .unwrap();
+        let out = restored.end_replay();
+        assert!(!out.iter().any(|o| matches!(o, Output::Certify { .. })));
+        assert_eq!(restored.current_view(), View::new(1));
+        let out = restored.vote(leader1, Vote::Notarize(c1));
+        assert!(
+            !has_verify(&out),
+            "R2 must not verify after certify: {out:?}"
+        );
+
+        // 5. Certify requested while the view was still a future view: a follower of view 2 in
+        // cv = 1 notarizes c2 and requests certify, holds the leader's Notarize(c2), and then
+        // enters view 2 through nullified(1). Entering requests no verify for c2.
+        let (mut states, genesis) = make_started_cluster(4, epoch);
+        let round2 = Round::new(epoch, View::new(2));
+        let c2 = Candidate::new(round2, View::zero(), genesis.id(), digest(83));
+        let leader2 = states[0].leader(View::new(2));
+        let g = (0..4)
+            .find(|&i| {
+                let p = Participant::from_usize(i);
+                p != leader1 && p != leader2
+            })
+            .expect("a node leads neither view 1 nor view 2");
+        let peers: Vec<Participant> = (0..4)
+            .filter(|&i| i != g)
+            .map(Participant::from_usize)
+            .collect();
+        let mut out = Vec::new();
+        for &p in peers.iter().filter(|&&p| p != leader2).take(2) {
+            out.extend(states[g].vote(p, Vote::Notarized(c2.clone())));
+        }
+        assert!(has_certify(&out, &c2));
+        let _ = states[g].vote(leader2, Vote::Notarize(c2.clone()));
+        let mut out = Vec::new();
+        for &p in &peers {
+            out.extend(states[g].vote(p, Vote::Nullified(round1)));
+        }
+        assert_eq!(states[g].current_view(), View::new(2));
+        assert!(
+            !has_verify(&out),
+            "R2 must not verify after certify: {out:?}"
+        );
+        let out = states[g].certified(round2, c2.payload, true);
+        assert!(has_broadcast(&out, &Vote::Finalize(c2)));
     }
 
     #[test]
@@ -5739,7 +5134,7 @@ mod tests {
         // Stale view timeout does nothing.
         assert!(
             states[f_idx]
-                .timeout(View::new(2), TimeoutReason::Advance)
+                .timeout(View::new(2), TimeoutReason::Certification)
                 .is_empty()
         );
 
@@ -5749,9 +5144,9 @@ mod tests {
         assert!(!has_broadcast(&out, &Vote::Nullify(round1)));
 
         // t_a casts Nullify when unlocked, and a second t_a does not send a duplicate Nullify.
-        let out1 = states[f_idx].timeout(View::new(1), TimeoutReason::Advance);
+        let out1 = states[f_idx].timeout(View::new(1), TimeoutReason::Certification);
         assert!(has_broadcast(&out1, &Vote::Nullify(round1)));
-        let out2 = states[f_idx].timeout(View::new(1), TimeoutReason::Advance);
+        let out2 = states[f_idx].timeout(View::new(1), TimeoutReason::Certification);
         assert!(!has_broadcast(&out2, &Vote::Nullify(round1)));
 
         // t_l with NO leader proposal DOES Nullify.
@@ -5830,7 +5225,7 @@ mod tests {
 
         // 5. Own Nullify blocks Finalize(c1).
         let mut s = make_follower();
-        let _ = s.timeout(View::new(1), TimeoutReason::Advance);
+        let _ = s.timeout(View::new(1), TimeoutReason::Certification);
         let _ = s.vote(other_peers[0], Vote::Notarized(c1.clone()));
         let _ = s.vote(other_peers[1], Vote::Notarized(c1.clone()));
         let out = s.certified(round1, c1.payload, true);
@@ -5925,9 +5320,8 @@ mod tests {
                 .contains(&peer)
         );
 
-        // Push higher views from peer 3 beyond its future-view budget -> evicts views 2 and 3.
-        let budget = states[0].future_view_budget() as u64;
-        for v in 4..=(4 + budget) {
+        // Push 16 higher views (4..=19) from peer 3 -> evicts views 2 and 3 for peer 3.
+        for v in 4..4 + FUTURE_VIEW_BUDGET as u64 {
             let _ = states[0].vote(peer, Vote::Nullify(Round::new(epoch, View::new(v))));
         }
 
@@ -5948,7 +5342,7 @@ mod tests {
     }
 
     #[test]
-    fn test_f1_r7_runs_for_jumped_over_view() {
+    fn test_r7_runs_for_jumped_over_view() {
         let epoch = Epoch::new(0);
         let (mut states, genesis) = make_started_cluster(4, epoch);
         let s = &mut states[0];
@@ -5972,7 +5366,7 @@ mod tests {
     }
 
     #[test]
-    fn test_f2_r7_runs_at_end_replay_for_view_below_cv() {
+    fn test_r7_runs_at_end_replay_for_view_below_cv() {
         let epoch = Epoch::new(0);
         let (mut states, genesis) = make_started_cluster(4, epoch);
         let r1 = Round::new(epoch, View::new(1));
@@ -6014,7 +5408,7 @@ mod tests {
     }
 
     #[test]
-    fn test_f3_statement_floor_reevaluates_r1_and_r2_without_entering_view() {
+    fn test_statement_floor_reevaluates_r1_and_r2_without_entering_view() {
         let epoch = Epoch::new(0);
         let (mut states, genesis) = make_started_cluster(4, epoch);
         let leader3 = states[0].leader(View::new(3));
@@ -6079,7 +5473,7 @@ mod tests {
     }
 
     #[test]
-    fn test_f4_certify_false_before_entry_and_on_replay_triggers_nullify() {
+    fn test_certify_false_before_entry_and_on_replay_triggers_nullify() {
         let epoch = Epoch::new(0);
         let (mut states, genesis) = make_started_cluster(4, epoch);
         let r1 = Round::new(epoch, View::new(1));
@@ -6149,6 +5543,11 @@ mod tests {
             matches!(out.first(), Some(Output::Record(Record::Floor(candidate))) if *candidate == c5),
             "first start above journal floor must emit Record::Floor(floor) first"
         );
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Report(Activity::Finalization(_)))),
+            "configured floor must not be reported on initial boot"
+        );
         let journal: Vec<Record<Sha256Digest>> = out
             .into_iter()
             .filter_map(|o| match o {
@@ -6176,6 +5575,11 @@ mod tests {
                 Output::Record(Record::Floor(_) | Record::Finalized { .. })
             )),
             "second start with journal already at floor must not re-journal floor"
+        );
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Report(Activity::Finalization(_)))),
+            "configured floor must never be re-reported as Activity::Finalization on lower-floor restart"
         );
     }
 
@@ -6496,27 +5900,437 @@ mod tests {
     }
 
     #[test]
-    fn test_f0_view_max_does_not_panic() {
+    fn test_terminal_view_inputs_leave_state_unchanged() {
+        // At n = 2 and 3, W = 1, so one accepted statement or vote at u64::MAX would take effect.
         let epoch = Epoch::new(0);
+        let max = Round::new(epoch, View::new(u64::MAX));
+        let assert_unchanged = |node: &TestState, genesis: &Candidate<Sha256Digest>| {
+            assert_eq!(node.highest_finalized(), genesis);
+            assert_eq!(node.current_view(), View::new(1));
+            assert!(!node.views.contains_key(&max.view()));
+            assert!(node.future_views.values().all(|views| views.is_empty()));
+            assert!(node.sender_finalized.is_empty());
+            assert!(node.finalized_stmt_index.is_empty());
+        };
         for n in [2u32, 3] {
             let (mut states, genesis) = make_started_cluster(n, epoch);
-            let c_max = Candidate::new(
-                Round::new(epoch, View::new(u64::MAX)),
-                View::zero(),
-                genesis.id(),
-                digest(9),
-            );
-            let _ = states[0].statement(Participant::new(1), Statement::Finalized(c_max));
-            assert_eq!(states[0].current_view(), View::new(1));
+            let c_max = Candidate::new(max, View::zero(), genesis.id(), digest(9));
+            let out = states[0].statement(Participant::new(1), Statement::Finalized(c_max));
+            assert!(out.is_empty(), "{out:?}");
+            assert_unchanged(&states[0], &genesis);
 
+            let (mut states, genesis) = make_started_cluster(n, epoch);
             for p in 1..n {
-                let _ = states[0].vote(
-                    Participant::new(p),
-                    Vote::Nullified(Round::new(epoch, View::new(u64::MAX))),
-                );
+                let out = states[0].vote(Participant::new(p), Vote::Nullified(max));
+                assert!(out.is_empty(), "{out:?}");
             }
-            assert_eq!(states[0].current_view(), View::new(1));
+            assert_unchanged(&states[0], &genesis);
         }
+    }
+
+    /// Starts four nodes at a configured floor at `floor_view` (a candidate on genesis) and
+    /// returns them, the floor, and the outputs of each start.
+    fn start_at_floor(
+        floor_view: u64,
+    ) -> (Vec<TestState>, Candidate<Sha256Digest>, Vec<TestOutputs>) {
+        let epoch = Epoch::new(0);
+        let (states, genesis) = make_cluster(4, epoch);
+        let floor = Candidate::new(
+            Round::new(epoch, View::new(floor_view)),
+            View::zero(),
+            genesis.id(),
+            digest(7),
+        );
+        let mut nodes = Vec::new();
+        let mut outs = Vec::new();
+        for s in states {
+            let mut node = State::new(epoch, s.scheme, s.elector, floor.clone());
+            outs.push(node.end_replay());
+            nodes.push(node);
+        }
+        (nodes, floor, outs)
+    }
+
+    /// Checks that view `u64::MAX` is terminal at `node`, which must be in it. `out` holds
+    /// every output of the node since it started. The check fires both timers, stale
+    /// application callbacks and a summary tick. It requires no request, vote or record for
+    /// `u64::MAX`, a decodable form of every record, vote and batch, and a summary that starts
+    /// with `Finalized` of the floor. It then restarts the node from the decoded records and
+    /// checks the restarted node the same way.
+    fn assert_terminal(node: &mut TestState, out: TestOutputs) {
+        fn check(node: &mut TestState, mut out: TestOutputs) -> Vec<Record<Sha256Digest>> {
+            let last = View::new(u64::MAX);
+            let round = Round::new(node.epoch, last);
+            assert_eq!(node.current_view(), last);
+            out.extend(node.timeout(last, TimeoutReason::Leader));
+            out.extend(node.timeout(last, TimeoutReason::Certification));
+            out.extend(node.proposed(last, Some(digest(0xEE))));
+            out.extend(node.proposed(last, None));
+            out.extend(node.verified(last, Id::ZERO, true));
+            out.extend(node.verified(last, Id::ZERO, false));
+            out.extend(node.certified(round, digest(0xEE), false));
+            let summary = node.summary_tick();
+            let Some(Output::BroadcastBatch(first)) = summary.first() else {
+                panic!("summary must carry a batch: {summary:?}");
+            };
+            assert_eq!(
+                first.statements()[0],
+                Statement::Finalized(node.highest_finalized().clone())
+            );
+            out.extend(summary);
+
+            let n = node.scheme.participants().len();
+            let decode_batch = |batch: &Batch<Sha256Digest>| {
+                let decoded = Batch::<Sha256Digest>::decode_cfg(batch.encode(), &MAX_BATCH_SIZE)
+                    .expect("batch decodes");
+                assert_eq!(&decoded, batch);
+            };
+            let mut records = Vec::new();
+            for o in &out {
+                match o {
+                    Output::Propose(ctx) => assert!(ctx.round.view() < last, "{o:?}"),
+                    Output::Verify { context, .. } => {
+                        assert!(context.round.view() < last, "{o:?}");
+                    }
+                    Output::Certify { round, .. } => assert!(round.view() < last, "{o:?}"),
+                    Output::Record(record) => {
+                        let decoded = Record::<Sha256Digest>::decode_cfg(record.encode(), &n)
+                            .unwrap_or_else(|e| panic!("{record:?} does not decode: {e:?}"));
+                        assert_eq!(&decoded, record);
+                        records.push(decoded);
+                    }
+                    Output::Broadcast(vote) => {
+                        decode_batch(&Batch::new(vec![Statement::from(vote.clone())]).unwrap());
+                    }
+                    Output::BroadcastFinalized(c) => assert!(c.view() < last, "{o:?}"),
+                    Output::BroadcastBatch(batch) => decode_batch(batch),
+                    _ => {}
+                }
+            }
+            assert!(node.own_votes(last).is_empty());
+            records
+        }
+
+        let records = check(node, out);
+        let genesis = Candidate::genesis(node.epoch, digest(0));
+        let mut restarted = State::new(
+            node.epoch,
+            node.scheme.clone(),
+            node.elector.clone(),
+            genesis,
+        );
+        for record in records {
+            restarted.replay(record).unwrap();
+        }
+        let out = restarted.end_replay();
+        check(&mut restarted, out);
+        assert_eq!(restarted.highest_finalized(), node.highest_finalized());
+    }
+
+    #[test]
+    fn test_last_view_floor_at_max_minus_one_is_terminal() {
+        let (mut nodes, floor, mut outs) = start_at_floor(u64::MAX - 1);
+        let leader = nodes[0].leader(View::new(u64::MAX)).get() as usize;
+        let follower = (leader + 1) % nodes.len();
+        for idx in [leader, follower] {
+            assert!(outs[idx].contains(&Output::Record(Record::Floor(floor.clone()))));
+            let out = std::mem::take(&mut outs[idx]);
+            assert_terminal(&mut nodes[idx], out);
+        }
+    }
+
+    #[test]
+    fn test_last_view_floor_at_max_minus_two_votes_in_last_real_view() {
+        let last_real = View::new(u64::MAX - 1);
+        let (mut nodes, floor, outs) = start_at_floor(u64::MAX - 2);
+        let leader = nodes[0].leader(last_real).get() as usize;
+        let (follower, other) = ((leader + 1) % 4, (leader + 2) % 4);
+
+        // The leader proposes on the floor and casts Notarize.
+        let ctx = outs[leader]
+            .iter()
+            .find_map(|o| match o {
+                Output::Propose(ctx) => Some(ctx.clone()),
+                _ => None,
+            })
+            .expect("leader proposes in the last real view");
+        assert_eq!(ctx.round.view(), last_real);
+        assert_eq!(ctx.parent, (floor.view(), floor.payload));
+        let out = nodes[leader].proposed(last_real, Some(digest(0x51)));
+        let c = out
+            .iter()
+            .find_map(|o| match o {
+                Output::Broadcast(Vote::Notarize(c)) => Some(c.clone()),
+                _ => None,
+            })
+            .expect("leader casts Notarize");
+
+        // A follower verifies the proposal and votes for it. Another one nullifies on timeout.
+        let out = nodes[follower].vote(Participant::new(leader as u32), Vote::Notarize(c.clone()));
+        assert!(
+            out.iter().any(
+                |o| matches!(o, Output::Verify { candidate_id, .. } if *candidate_id == c.id())
+            )
+        );
+        let out = nodes[follower].verified(last_real, c.id(), true);
+        assert!(has_broadcast(&out, &Vote::Notarize(c)));
+        let out = nodes[other].timeout(last_real, TimeoutReason::Certification);
+        assert!(has_broadcast(
+            &out,
+            &Vote::Nullify(Round::new(Epoch::new(0), last_real))
+        ));
+    }
+
+    #[test]
+    fn test_last_view_entered_from_decision_nullification_and_certified_notarization() {
+        let last_real = View::new(u64::MAX - 1);
+        let round = Round::new(Epoch::new(0), last_real);
+        for route in 0..3 {
+            let (mut nodes, floor, mut outs) = start_at_floor(u64::MAX - 2);
+            // The node leads view u64::MAX and follows the leader of the last real view.
+            let me = nodes[0].leader(View::new(u64::MAX)).get() as usize;
+            let leader = nodes[0].leader(last_real);
+            let peers: Vec<Participant> = (0..4u32)
+                .filter(|&p| p as usize != me)
+                .map(Participant::new)
+                .collect();
+            let c = Candidate::new(round, floor.view(), floor.id(), digest(0x61));
+            let mut out = std::mem::take(&mut outs[me]);
+            let node = &mut nodes[me];
+            match route {
+                0 => {
+                    for &p in &peers {
+                        out.extend(node.vote(p, Vote::Finalize(c.clone())));
+                    }
+                }
+                1 => {
+                    for &p in &peers {
+                        out.extend(node.vote(p, Vote::Nullified(round)));
+                    }
+                }
+                _ => {
+                    out.extend(node.vote(leader, Vote::Notarize(c.clone())));
+                    out.extend(node.verified(last_real, c.id(), true));
+                    for &p in &peers {
+                        out.extend(node.vote(p, Vote::Notarized(c.clone())));
+                    }
+                    assert!(out.contains(&Output::Certify {
+                        round,
+                        payload: c.payload,
+                    }));
+                    out.extend(node.certified(round, c.payload, true));
+                    assert_eq!(node.current_view(), View::new(u64::MAX));
+                    assert_eq!(node.highest_finalized(), &floor);
+
+                    // The remaining Finalize votes still decide the last real view.
+                    for &p in &peers[..2] {
+                        out.extend(node.vote(p, Vote::Finalize(c.clone())));
+                    }
+                }
+            }
+            let decided = if route == 1 { &floor } else { &c };
+            assert_eq!(node.highest_finalized(), decided);
+            assert_terminal(node, out);
+        }
+    }
+
+    #[test]
+    fn test_last_view_entered_by_finalized_statements() {
+        let epoch = Epoch::new(0);
+        let (mut states, genesis) = make_cluster(4, epoch);
+        let me = states[0].leader(View::new(u64::MAX)).get() as usize;
+        let node = &mut states[me];
+        let mut out = node.end_replay();
+        let c = Candidate::new(
+            Round::new(epoch, View::new(u64::MAX - 1)),
+            View::zero(),
+            genesis.id(),
+            digest(0x71),
+        );
+        for p in (0..4u32).filter(|&p| p as usize != me).take(2) {
+            out.extend(node.statement(Participant::new(p), Statement::Finalized(c.clone())));
+        }
+        assert_eq!(node.highest_finalized(), &c);
+        assert!(out.iter().any(
+            |o| matches!(o, Output::Record(Record::Finalized { candidate, .. }) if *candidate == c)
+        ));
+        assert_terminal(node, out);
+    }
+
+    /// Appends the records in `out` to `journal`. A torn sync keeps only the records of
+    /// section `view`.
+    fn journal_records(
+        journal: &mut Vec<Record<Sha256Digest>>,
+        out: &TestOutputs,
+        torn: Option<View>,
+    ) {
+        for o in out {
+            if let Output::Record(record) = o
+                && torn.is_none_or(|view| record.view() == view)
+            {
+                journal.push(record.clone());
+            }
+        }
+    }
+
+    /// Restarts `node` at a genesis floor from `journal` and journals the outputs of the start.
+    fn restart_from(node: &TestState, journal: &mut Vec<Record<Sha256Digest>>) -> TestState {
+        let genesis = Candidate::genesis(node.epoch, digest(0));
+        let mut fresh = State::new(
+            node.epoch,
+            node.scheme.clone(),
+            node.elector.clone(),
+            genesis,
+        );
+        for record in journal.iter() {
+            fresh.replay(record.clone()).unwrap();
+        }
+        let out = fresh.end_replay();
+        journal_records(journal, &out, None);
+        fresh
+    }
+
+    #[test]
+    fn test_echo_bound_holds_across_torn_syncs_and_future_view_eviction() {
+        // n = 6: Q = 5, W = 2. Z leads view 2 and sends c_k to honest h_k. Each round, H restarts
+        // below view 2 with the Echo records of earlier rounds, and Z evicts view 2 from its
+        // future views. The batch exits view 1 and submits Z's vote for c_k. Only c_0 reaches W.
+        // The sync of that turn keeps section 2 and loses section 1, so H restarts below view 2
+        // again.
+        let epoch = Epoch::new(0);
+        let (states, genesis) = make_cluster(6, epoch);
+        let v1 = Round::new(epoch, View::new(1));
+        let v2 = Round::new(epoch, View::new(2));
+        let z = states[0].leader(v2.view());
+        let h = (z.get() as usize + 1) % 6;
+        let honest: Vec<Participant> = (0..6u32)
+            .map(Participant::new)
+            .filter(|p| *p != z && p.get() as usize != h)
+            .collect();
+        let cands: Vec<Candidate<Sha256Digest>> = (0..4u8)
+            .map(|k| Candidate::new(v2, View::zero(), genesis.id(), digest(0x80 + k)))
+            .collect();
+
+        let mut journal = Vec::new();
+        let mut node = restart_from(&states[h], &mut journal);
+        for (k, c) in cands.iter().enumerate() {
+            if k > 0 {
+                node = restart_from(&node, &mut journal);
+            }
+            assert_eq!(node.current_view(), View::new(1));
+
+            // Z admits view 2 with a repeated vote and evicts it with votes in K higher views.
+            let mut out = node.vote(z, Vote::Notarize(cands[0].clone()));
+            for v in 3..3 + FUTURE_VIEW_BUDGET as u64 {
+                out.extend(node.vote(z, Vote::Nullify(Round::new(epoch, View::new(v)))));
+            }
+            out.extend(node.vote(honest[k], Vote::Notarize(c.clone())));
+            for &p in &honest[..3] {
+                out.extend(node.vote(p, Vote::Nullified(v1)));
+            }
+            journal_records(&mut journal, &out, None);
+            assert_eq!(node.current_view(), View::new(1));
+
+            let batch = Batch::new(vec![
+                Statement::Nullified(v1),
+                Statement::Notarize(c.clone()),
+            ])
+            .unwrap();
+            let out = node.batch(z, batch);
+            assert_eq!(node.current_view(), View::new(2));
+            journal_records(&mut journal, &out, Some(View::new(2)));
+        }
+
+        let echoes: BTreeSet<Id> = journal
+            .iter()
+            .filter_map(|record| match record {
+                Record::Echo { candidate, .. } => Some(candidate.id()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(echoes, BTreeSet::from([cands[0].id()]));
+    }
+
+    #[test]
+    fn test_replayed_echo_triggers_survive_future_view_eviction() {
+        // n = 4: Q = 3, W = 2. H restarts below view 2 with an own Echo(c) whose triggers are the
+        // leader of view 2 and peer a. Peer b has an ordinary vote in view 2.
+        let epoch = Epoch::new(0);
+        let (states, genesis) = make_cluster(4, epoch);
+        let v1 = Round::new(epoch, View::new(1));
+        let v2 = Round::new(epoch, View::new(2));
+        let leader = states[0].leader(v2.view());
+        let h = (leader.get() as usize + 1) % 4;
+        let a = Participant::from_usize((h + 1) % 4);
+        let b = Participant::from_usize((h + 2) % 4);
+        let c = Candidate::new(v2, View::zero(), genesis.id(), digest(0x91));
+        let rival = Candidate::new(v2, View::zero(), genesis.id(), digest(0x92));
+
+        let mut journal = vec![Record::Echo {
+            candidate: c.clone(),
+            triggers: Certificate::new(4, [leader, a]).unwrap(),
+        }];
+        let mut node = restart_from(&states[h], &mut journal);
+        assert_eq!(node.current_view(), View::new(1));
+
+        // Each peer votes once in view 2 and then in K higher views, which evicts view 2. Peer a
+        // also casts Nullified(2), which eviction removes although a keeps its restored vote.
+        let _ = node.vote(a, Vote::Nullified(v2));
+        assert!(node.views[&v2.view()].nullified_votes.contains(&a));
+        for p in [leader, a, b] {
+            let _ = node.vote(p, Vote::Notarize(c.clone()));
+            for v in 3..3 + FUTURE_VIEW_BUDGET as u64 {
+                let _ = node.vote(p, Vote::Nullify(Round::new(epoch, View::new(v))));
+            }
+        }
+
+        assert!(node.views[&v2.view()].nullified_votes.is_empty());
+
+        // H enters view 2 and still counts the restored triggers in Notarize(c). It holds the
+        // restored proposal, so the leader timer casts nothing. A Nullified(2) from a counts
+        // again.
+        for p in [leader, a, b] {
+            let _ = node.vote(p, Vote::Nullified(v1));
+        }
+        assert_eq!(node.current_view(), View::new(2));
+        assert_eq!(
+            node.views[&v2.view()].candidates[&c.id()].notarize,
+            BTreeSet::from([leader, a])
+        );
+        let _ = node.vote(a, Vote::Nullified(v2));
+        assert_eq!(node.views[&v2.view()].nullified_votes, BTreeSet::from([a]));
+        let out = node.timeout(v2.view(), TimeoutReason::Leader);
+        assert!(!has_broadcast(&out, &Vote::Nullify(v2)), "{out:?}");
+
+        // A rival Notarize from a restored trigger is a fault. Peer b can replace its evicted first
+        // vote.
+        for p in [leader, a] {
+            let out = node.vote(p, Vote::Notarize(rival.clone()));
+            assert!(
+                out.contains(&Output::Block {
+                    sender: p,
+                    reason: BlockReason::ConflictingNotarize,
+                }),
+                "{p}: {out:?}"
+            );
+        }
+        let out = node.vote(b, Vote::Notarize(rival.clone()));
+        assert!(
+            !out.iter().any(|o| matches!(o, Output::Block { .. })),
+            "{out:?}"
+        );
+        assert!(
+            node.views[&v2.view()].candidates[&rival.id()]
+                .notarize
+                .contains(&b)
+        );
+        assert_eq!(
+            node.views[&v2.view()]
+                .leader_proposal
+                .as_ref()
+                .map(|(id, _)| *id),
+            Some(c.id())
+        );
     }
 
     #[test]
@@ -6574,8 +6388,7 @@ mod tests {
             len
         );
 
-        // R2 ancestry check: leader proposes on genesis across 2000 nullified views.
-        // Repeated evaluations must not rescan O(window) nullified views.
+        // R2 ancestry check: the leader proposes on genesis across 2000 nullified views.
         let cv = s.current_view();
         let leader = s.leader(cv);
         let follower_idx = ((leader.get() + 1) % 4) as usize;
@@ -6599,14 +6412,12 @@ mod tests {
             genesis2.id(),
             digest(99),
         );
-        sf.r2_nullified_scan_steps = 0;
         let out = sf.vote(leader, Vote::Notarize(prop));
         assert!(out.iter().any(|o| matches!(o, Output::Verify { .. })));
-        assert!(
-            sf.r2_nullified_scan_steps <= 32,
-            "R2 nullified check did {} scan steps across window={}",
-            sf.r2_nullified_scan_steps,
-            len
+        // R2 checks the nullified views between the parent and cv through one run.
+        assert_eq!(
+            sf.nullified_runs,
+            BTreeMap::from([(View::new(1), View::new(len))])
         );
     }
 
@@ -6654,7 +6465,7 @@ mod tests {
     }
 
     #[test]
-    fn test_f1_statement_finality_survives_compaction_and_rearrival() {
+    fn test_statement_finality_survives_compaction_and_rearrival() {
         // n = 4 (W = 2), node X (index 0) at cv = 3, floor genesis, chain c3 <- d4 <- e5.
         let epoch = Epoch::new(0);
         let (mut states, genesis) = make_started_cluster(4, epoch);
@@ -6720,7 +6531,7 @@ mod tests {
     }
 
     #[test]
-    fn test_f2_statement_finality_maps_bounded_under_eviction_flood() {
+    fn test_statement_finality_maps_bounded_under_eviction() {
         let epoch = Epoch::new(0);
         let (mut states, _) = make_started_cluster(4, epoch);
         let x = &mut states[0];
@@ -6747,9 +6558,8 @@ mod tests {
 
         x.assert_statement_finality_bounds();
         let aux = statement_finality_aux_size(x);
-        let budget = x.future_view_budget();
         assert!(
-            aux <= 4 * 4 + 2 * budget + 16,
+            aux <= 4 * 4 + 2 * FUTURE_VIEW_BUDGET + 16,
             "statement-finality auxiliary maps grew unboundedly to {aux} entries after 10,000 iterations"
         );
     }
@@ -6764,7 +6574,7 @@ mod tests {
             let w = x.weak_quorum();
 
             // Build a deeper chain/DAG across views 1..=60 so compaction, future-view
-            // eviction (K = max(16, n)), statement eviction (4/sender), and re-arrival all overlap.
+            // eviction (K = 16), statement eviction (4/sender), and re-arrival all overlap.
             let mut by_view: BTreeMap<View, Vec<Candidate<Sha256Digest>>> = BTreeMap::new();
             by_view.insert(View::zero(), vec![genesis]);
             let mut all_cands: Vec<Candidate<Sha256Digest>> = Vec::new();
@@ -6897,56 +6707,6 @@ mod tests {
     }
 
     #[test]
-    fn test_configured_floor_not_reported_on_lower_floor_restart() {
-        let epoch = Epoch::new(0);
-        let (states, genesis) = make_cluster(4, epoch);
-        let c5 = Candidate::new(
-            Round::new(epoch, View::new(5)),
-            View::zero(),
-            genesis.id(),
-            digest(5),
-        );
-
-        let mut first = State::new(
-            epoch,
-            states[0].scheme.clone(),
-            states[0].elector.clone(),
-            c5.clone(),
-        );
-        let out = first.end_replay();
-        assert!(
-            !out.iter()
-                .any(|o| matches!(o, Output::Report(Activity::Finalization(_)))),
-            "configured floor must not be reported on initial boot"
-        );
-        let journal: Vec<Record<Sha256Digest>> = out
-            .into_iter()
-            .filter_map(|o| match o {
-                Output::Record(r) => Some(r),
-                _ => None,
-            })
-            .collect();
-
-        let mut restarted = State::new(
-            epoch,
-            states[0].scheme.clone(),
-            states[0].elector.clone(),
-            genesis,
-        );
-        for rec in journal {
-            restarted.replay(rec).unwrap();
-        }
-        let out = restarted.end_replay();
-        assert_eq!(restarted.highest_finalized(), &c5);
-        assert_eq!(restarted.current_view(), View::new(6));
-        assert!(
-            !out.iter()
-                .any(|o| matches!(o, Output::Report(Activity::Finalization(_)))),
-            "configured floor must never be re-reported as Activity::Finalization on lower-floor restart"
-        );
-    }
-
-    #[test]
     fn test_end_replay_emits_pruned_for_restored_floor() {
         let epoch = Epoch::new(0);
         let (states, genesis) = make_cluster(4, epoch);
@@ -6973,6 +6733,92 @@ mod tests {
             out.contains(&Output::Pruned(View::new(5))),
             "end_replay must emit Output::Pruned for restored highest finalized view above 0"
         );
+    }
+
+    #[test]
+    fn test_replay_rejects_own_echo_without_triggers() {
+        // The engine journals an own Echo only as Record::Echo with its triggering voters.
+        let epoch = Epoch::new(0);
+        let (states, genesis) = make_cluster(4, epoch);
+        let c1 = Candidate::new(
+            Round::new(epoch, View::new(1)),
+            View::zero(),
+            genesis.id(),
+            digest(1),
+        );
+        let mut node = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis,
+        );
+        assert_eq!(
+            node.replay(Record::Vote(Vote::Echo(c1))),
+            Err(ReplayError::EchoWithoutTriggers(View::new(1)))
+        );
+    }
+
+    #[test]
+    fn test_end_replay_reports_nothing_below_a_restored_floor() {
+        // A crash between the sync of Record::Floor(c5) and the prune of the sections below it
+        // leaves sections 2 to 4. A restart with the genesis floor replays them.
+        let epoch = Epoch::new(0);
+        let (states, genesis) = make_cluster(4, epoch);
+        let cert = Certificate::new(4, [0, 1, 2].map(Participant::new)).unwrap();
+        let c2 = Candidate::new(
+            Round::new(epoch, View::new(2)),
+            View::zero(),
+            genesis.id(),
+            digest(2),
+        );
+        let c3 = Candidate::new(
+            Round::new(epoch, View::new(3)),
+            c2.view(),
+            c2.id(),
+            digest(3),
+        );
+        let c5 = Candidate::new(
+            Round::new(epoch, View::new(5)),
+            c3.view(),
+            c3.id(),
+            digest(5),
+        );
+        let mut node = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis,
+        );
+        for record in [
+            Record::Finalized {
+                candidate: c2,
+                signers: cert.clone(),
+            },
+            Record::Notarized {
+                candidate: c3,
+                signers: cert.clone(),
+            },
+            Record::Certified {
+                round: Round::new(epoch, View::new(3)),
+                payload: digest(3),
+                success: true,
+            },
+            Record::Nullified {
+                round: Round::new(epoch, View::new(4)),
+                signers: cert,
+            },
+            Record::Floor(c5.clone()),
+        ] {
+            node.replay(record).unwrap();
+        }
+        let out = node.end_replay();
+        assert_eq!(node.highest_finalized(), &c5);
+        let reports: Vec<_> = out
+            .iter()
+            .filter(|o| matches!(o, Output::Report(_)))
+            .collect();
+        assert!(reports.is_empty(), "{reports:?}");
+        assert!(out.contains(&Output::Pruned(View::new(5))));
     }
 
     #[test]
@@ -7120,39 +6966,48 @@ mod tests {
 
             let mut last_seen: BTreeMap<View, usize> = BTreeMap::new();
             let mut max_gap: BTreeMap<View, usize> = BTreeMap::new();
-            let mut seen_b0: BTreeSet<View> = BTreeSet::new();
 
-            // Run enough ticks to wrap the pass start across the full ring.
+            // Run enough ticks to cover the rotating statements in batch 0, twice. The second span
+            // is a batch-0-only receiver that joins after the first sweep.
             let ticks = max_allowed_gap * 25;
-            for tick in 0..ticks {
-                let batches: Vec<Batch<Sha256Digest>> = node
-                    .summary_tick()
-                    .into_iter()
-                    .filter_map(|o| match o {
-                        Output::BroadcastBatch(b) => Some(b),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(batches.len(), MAX_SUMMARY_BATCHES_PER_TICK);
-                for (bi, batch) in batches.iter().enumerate() {
-                    for stmt in batch.statements() {
-                        if let Statement::Notarized(c) = stmt {
-                            let v = c.view();
-                            if expected_rest.contains(&v) {
-                                if let Some(prev) = last_seen.insert(v, tick) {
-                                    let gap = tick - prev;
-                                    let entry = max_gap.entry(v).or_insert(0);
-                                    if gap > *entry {
-                                        *entry = gap;
+            for span in 0..2 {
+                let mut seen_b0: BTreeSet<View> = BTreeSet::new();
+                for tick in span * ticks..(span + 1) * ticks {
+                    let batches: Vec<Batch<Sha256Digest>> = node
+                        .summary_tick()
+                        .into_iter()
+                        .filter_map(|o| match o {
+                            Output::BroadcastBatch(b) => Some(b),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(batches.len(), MAX_SUMMARY_BATCHES_PER_TICK);
+                    for (bi, batch) in batches.iter().enumerate() {
+                        for stmt in batch.statements() {
+                            if let Statement::Notarized(c) = stmt {
+                                let v = c.view();
+                                if expected_rest.contains(&v) {
+                                    if let Some(prev) = last_seen.insert(v, tick) {
+                                        let gap = tick - prev;
+                                        let entry = max_gap.entry(v).or_insert(0);
+                                        if gap > *entry {
+                                            *entry = gap;
+                                        }
                                     }
-                                }
-                                if bi == 0 {
-                                    seen_b0.insert(v);
+                                    if bi == 0 {
+                                        seen_b0.insert(v);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                assert_eq!(
+                    seen_b0.len(),
+                    rest_len,
+                    "a batch-0-only receiver joining at tick {} must observe every rotating rest item",
+                    span * ticks
+                );
             }
 
             assert_eq!(
@@ -7166,18 +7021,360 @@ mod tests {
                     gap <= max_allowed_gap,
                     "rest item view {v} had gap {gap} > ceil({rest_len} / {budget}) = {max_allowed_gap}"
                 );
-                let tail_gap = ticks - last_seen[&v];
+                let tail_gap = 2 * ticks - last_seen[&v];
                 assert!(
                     tail_gap <= max_allowed_gap,
                     "rest item view {v} was not re-sent within {max_allowed_gap} ticks at end (tail_gap={tail_gap})"
                 );
             }
-            assert_eq!(
-                seen_b0.len(),
-                rest_len,
-                "batch-0-only receiver must still observe every rotating rest item"
-            );
         }
+    }
+
+    #[test]
+    fn test_summary_rotation_serves_batch_zero_and_packs_bitmap_chunks() {
+        let epoch = Epoch::new(0);
+        let (states, genesis) = make_cluster(4, epoch);
+        let make_cand = |v: u64| {
+            let mut buf = [0u8; 32];
+            buf[..8].copy_from_slice(&v.to_be_bytes());
+            buf[8] = 0xA5;
+            Candidate::new(
+                Round::new(epoch, View::new(v)),
+                View::zero(),
+                genesis.id(),
+                Sha256Digest::from(buf),
+            )
+        };
+        // R9: own chunks span at most 2048 views. Packing these dense nullified views into
+        // longer chunks would put more than MAX_NULLIFIED_BITMAP_VIEWS set views in batch 0.
+        let chunk_span = 2048u64;
+        let nullified: BTreeSet<View> = (2..=4097u64).chain(4400..=4500).map(View::new).collect();
+        // A contiguous ring, and a ring whose missing view 153 falls on a window boundary.
+        let contiguous: Vec<u64> = (3..=403).collect();
+        let gapped: Vec<u64> = (3..=152).chain(154..=404).collect();
+        for lower in [contiguous, gapped] {
+            let cert = Certificate::new(4, [0, 1, 2].map(Participant::new)).unwrap();
+            let mut node = State::new(
+                epoch,
+                states[0].scheme.clone(),
+                states[0].elector.clone(),
+                genesis.clone(),
+            );
+
+            // Floor c1, and w* = 600 notarized and certified with own Notarized and Finalize.
+            node.replay(Record::Finalized {
+                candidate: make_cand(1),
+                signers: cert.clone(),
+            })
+            .unwrap();
+            let c_w = make_cand(600);
+            node.replay(Record::Vote(Vote::Notarized(c_w.clone())))
+                .unwrap();
+            node.replay(Record::Vote(Vote::Finalize(c_w.clone())))
+                .unwrap();
+            node.replay(Record::Notarized {
+                candidate: c_w.clone(),
+                signers: cert.clone(),
+            })
+            .unwrap();
+            node.replay(Record::Certified {
+                round: c_w.round,
+                payload: c_w.payload,
+                success: true,
+            })
+            .unwrap();
+
+            // Uncertified own Notarized votes in 99 views above w* and 401 views below it.
+            let mut rest: BTreeSet<(bool, View)> = BTreeSet::new();
+            for v in (601..=699u64).chain(lower.iter().copied()) {
+                node.replay(Record::Vote(Vote::Notarized(make_cand(v))))
+                    .unwrap();
+                rest.insert((false, View::new(v)));
+            }
+            // Own Nullified votes pack into the older chunks at 2..=2049 and 2050..=4097, which
+            // rotate, and the newest chunk at 4400..=4500.
+            rest.insert((true, View::new(2)));
+            rest.insert((true, View::new(2050)));
+            for &v in &nullified {
+                node.replay(Record::Vote(Vote::Nullified(Round::new(epoch, v))))
+                    .unwrap();
+            }
+            node.replay(Record::Nullified {
+                round: Round::new(epoch, View::new(4500)),
+                signers: cert,
+            })
+            .unwrap();
+            node.replay(Record::Vote(Vote::Nullify(Round::new(
+                epoch,
+                View::new(4501),
+            ))))
+            .unwrap();
+            let _ = node.end_replay();
+            assert_eq!(node.current_view(), View::new(4501));
+            assert_eq!(node.summary_priority_view(), View::new(600));
+
+            // The fixed prefix holds Finalized(c1), the newest chunk, Notarized(w*), Finalize(w*),
+            // and Nullify(cv). The 502 rotating statements are exactly two emissions of 251.
+            let fixed_len = 5usize;
+            let budget = MAX_SUMMARY_BATCHES_PER_TICK * MAX_BATCH_SIZE - fixed_len;
+            assert_eq!(rest.len(), 2 * budget);
+            let max_allowed_gap = rest.len().div_ceil(budget);
+
+            let mut last_seen: BTreeMap<(bool, View), usize> = BTreeMap::new();
+            let mut max_gap: BTreeMap<(bool, View), usize> = BTreeMap::new();
+            let mut chunks: BTreeMap<View, Vec<View>> = BTreeMap::new();
+            let ticks = 40;
+            // The second span is a batch-0-only receiver that joins after the first sweep.
+            for span in 0..2 {
+                let mut seen_b0: BTreeSet<(bool, View)> = BTreeSet::new();
+                for tick in span * ticks..(span + 1) * ticks {
+                    let batches: Vec<Batch<Sha256Digest>> = node
+                        .summary_tick()
+                        .into_iter()
+                        .filter_map(|o| match o {
+                            Output::BroadcastBatch(b) => Some(b),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(batches.len(), MAX_SUMMARY_BATCHES_PER_TICK);
+                    assert!(
+                        matches!(
+                            &batches[0].statements()[1],
+                            Statement::NullifiedBitmap(bm) if bm.end_view() == View::new(4500)
+                        ),
+                        "tick {tick}: the newest chunk must stay second in batch 0"
+                    );
+                    for (bi, batch) in batches.iter().enumerate() {
+                        // The wire codec decodes every batch, which checks its bitmap budget.
+                        let decoded =
+                            Batch::<Sha256Digest>::decode_cfg(batch.encode(), &MAX_BATCH_SIZE)
+                                .expect("summary batch must decode");
+                        assert_eq!(&decoded, batch);
+                        for stmt in batch.statements() {
+                            let key = match stmt {
+                                Statement::Notarized(c) => (false, c.view()),
+                                Statement::NullifiedBitmap(bm) => {
+                                    assert!(
+                                        bm.end_view().get() - bm.base().get() < chunk_span,
+                                        "tick {tick}: chunk at {} spans more than {chunk_span} views",
+                                        bm.base()
+                                    );
+                                    chunks.insert(bm.base(), bm.views().collect());
+                                    (true, bm.base())
+                                }
+                                _ => continue,
+                            };
+                            if !rest.contains(&key) {
+                                continue;
+                            }
+                            if let Some(prev) = last_seen.insert(key, tick) {
+                                let gap = max_gap.entry(key).or_insert(0);
+                                *gap = (*gap).max(tick - prev);
+                            }
+                            if bi == 0 {
+                                seen_b0.insert(key);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    seen_b0,
+                    rest,
+                    "a batch-0-only receiver joining at tick {} must observe every rotating statement",
+                    span * ticks
+                );
+            }
+
+            // A receiver of every batch sees each rotating statement within the gap bound.
+            assert_eq!(last_seen.len(), rest.len());
+            for key in &rest {
+                let gap = max_gap.get(key).copied().unwrap_or(usize::MAX);
+                assert!(
+                    gap <= max_allowed_gap,
+                    "rotating statement {key:?} had gap {gap} > {max_allowed_gap}"
+                );
+                assert!(2 * ticks - last_seen[key] <= max_allowed_gap);
+            }
+            // The emitted chunks hold each own nullified view exactly once.
+            let mut covered = BTreeSet::new();
+            for views in chunks.values() {
+                for &v in views {
+                    assert!(covered.insert(v), "view {v} sits in two chunks");
+                }
+            }
+            assert_eq!(covered, nullified);
+        }
+    }
+
+    #[test]
+    fn test_summary_rotation_resolves_cursors_after_view_and_w_star_changes() {
+        let epoch = Epoch::new(0);
+        let (states, genesis) = make_cluster(4, epoch);
+        let cert = Certificate::new(4, [0, 1, 2].map(Participant::new)).unwrap();
+        let make_cand = |v: u64, tag: u8, parent: &Candidate<Sha256Digest>| {
+            let mut buf = [0u8; 32];
+            buf[..8].copy_from_slice(&v.to_be_bytes());
+            buf[8] = tag;
+            Candidate::new(
+                Round::new(epoch, View::new(v)),
+                parent.view(),
+                parent.id(),
+                Sha256Digest::from(buf),
+            )
+        };
+        let batches_of = |out: Vec<Output<_, Sha256Digest>>| -> Vec<Batch<Sha256Digest>> {
+            out.into_iter()
+                .filter_map(|o| match o {
+                    Output::BroadcastBatch(b) => Some(b),
+                    _ => None,
+                })
+                .collect()
+        };
+        let notarized_in = |batches: &[Batch<Sha256Digest>]| -> BTreeSet<Candidate<Sha256Digest>> {
+            batches
+                .iter()
+                .flat_map(|batch| batch.statements())
+                .filter_map(|stmt| match stmt {
+                    Statement::Notarized(c) => Some(c.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut node = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis.clone(),
+        );
+        let c1 = make_cand(1, 0, &genesis);
+        node.replay(Record::Finalized {
+            candidate: c1.clone(),
+            signers: cert.clone(),
+        })
+        .unwrap();
+
+        // Two own Notarized votes in each of views 2..=91. A view sends its votes in id order.
+        let mut pairs: BTreeMap<View, [Candidate<Sha256Digest>; 2]> = BTreeMap::new();
+        for v in 2..=91u64 {
+            let mut pair = [make_cand(v, 0xA1, &c1), make_cand(v, 0xB2, &c1)];
+            pair.sort_by_key(|c| c.id());
+            for c in &pair {
+                node.replay(Record::Vote(Vote::Notarized(c.clone())))
+                    .unwrap();
+            }
+            pairs.insert(View::new(v), pair);
+        }
+        // Notarized candidates that are not certified yet: one in view 50, so w* is the floor, and
+        // both in view 61. Each has a certify request.
+        let c50 = pairs[&View::new(50)][0].clone();
+        let notarized: Vec<_> = pairs[&View::new(61)]
+            .iter()
+            .cloned()
+            .chain([c50.clone()])
+            .collect();
+        for c in &notarized {
+            node.replay(Record::Notarized {
+                candidate: c.clone(),
+                signers: cert.clone(),
+            })
+            .unwrap();
+        }
+        node.replay(Record::Nullified {
+            round: Round::new(epoch, View::new(92)),
+            signers: cert,
+        })
+        .unwrap();
+        let out = node.end_replay();
+        for c in &notarized {
+            assert!(out.contains(&Output::Certify {
+                round: c.round,
+                payload: c.payload,
+            }));
+        }
+        assert_eq!(node.current_view(), View::new(93));
+        assert_eq!(node.summary_priority_view(), View::new(1));
+
+        // The fixed prefix holds Finalized(c1) only. All 180 rotating votes fit in one emission.
+        // Batch 0 takes a run of 61 of them, from view 91 down to the first vote of view 61.
+        let mut rest: BTreeSet<Candidate<Sha256Digest>> = pairs
+            .values()
+            .flat_map(|pair| pair.iter().cloned())
+            .collect();
+        let value_slots = MAX_BATCH_SIZE - 1 - SUMMARY_BITMAPS_PER_BATCH;
+        let batches = batches_of(node.summary_tick());
+        assert_eq!(notarized_in(&batches), rest);
+        let b0 = batches[0].statements();
+        assert_eq!(b0.len(), MAX_BATCH_SIZE);
+        assert_eq!(b0[0], Statement::Finalized(c1.clone()));
+        assert_eq!(
+            b0[value_slots],
+            Statement::Notarized(pairs[&View::new(61)][0].clone())
+        );
+        assert_eq!(
+            node.summary_b0_cursor,
+            SummaryCursor::AboveWStar(Some(View::new(61)), 1)
+        );
+
+        // Certify returns false for both candidates of view 61, so both votes leave the rotation.
+        // The batch-0 cursor then resolves to the first vote of view 60. A sub-index kept from
+        // view 61 would skip it.
+        for c in &pairs[&View::new(61)] {
+            let _ = node.certified(c.round, c.payload, false);
+            rest.remove(c);
+        }
+        let sweep = rest.len().div_ceil(value_slots);
+        let mut seen_b0 = BTreeSet::new();
+        for emission in 0..sweep {
+            let batches = batches_of(node.summary_tick());
+            assert_eq!(notarized_in(&batches), rest);
+            let b0 = batches[0].statements();
+            if emission == 0 {
+                assert_eq!(
+                    b0[1],
+                    Statement::Notarized(pairs[&View::new(60)][0].clone())
+                );
+            }
+            seen_b0.extend(notarized_in(&batches[..1]));
+        }
+        assert_eq!(
+            seen_b0, rest,
+            "batch 0 must sweep the rotation in {sweep} emissions"
+        );
+
+        // Certifying view 50 moves w* to it. Its two votes join the fixed prefix, and the other
+        // views reorder: views 91..=51 first, then views 2..=49 in ascending order. Own Notarized
+        // for the other candidate of view 50 blocks R7.
+        let _ = node.certified(c50.round, c50.payload, true);
+        assert_eq!(node.summary_priority_view(), View::new(50));
+        let fixed = [
+            Statement::Finalized(c1),
+            Statement::Notarized(pairs[&View::new(50)][0].clone()),
+            Statement::Notarized(pairs[&View::new(50)][1].clone()),
+        ];
+        for c in &pairs[&View::new(50)] {
+            rest.remove(c);
+        }
+        let value_slots = MAX_BATCH_SIZE - fixed.len() - SUMMARY_BITMAPS_PER_BATCH;
+        let sweep = rest.len().div_ceil(value_slots);
+        let mut seen_b0 = BTreeSet::new();
+        for _ in 0..sweep {
+            let batches = batches_of(node.summary_tick());
+            let b0 = batches[0].statements();
+            assert_eq!(b0[..fixed.len()], fixed);
+            let mut sent = notarized_in(&batches);
+            for c in &pairs[&View::new(50)] {
+                assert!(sent.remove(c));
+            }
+            assert_eq!(sent, rest);
+            seen_b0.extend(b0[fixed.len()..].iter().filter_map(|stmt| match stmt {
+                Statement::Notarized(c) => Some(c.clone()),
+                _ => None,
+            }));
+        }
+        assert_eq!(
+            seen_b0, rest,
+            "batch 0 must sweep the new order in {sweep} emissions"
+        );
     }
 
     #[test]

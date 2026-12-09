@@ -13,7 +13,8 @@
 //!                                                  |
 //!                                                  v
 //!                                      synchronous effects in order:
-//!                                      Broadcast(prio), BroadcastBatch, Block,
+//!                                      Broadcast and BroadcastFinalized (prio),
+//!                                      BroadcastBatch, Block,
 //!                                      Report, Entered (re-arm t_l, t_a), Pruned (abort)
 //!                                                  |
 //!                                                  v
@@ -31,7 +32,7 @@ use crate::{
             config::Floor,
             scheme::Scheme,
             state::{BlockReason, Output, State, TimeoutReason},
-            types::{Batch, Id, MAX_BATCH_SIZE, Record, Statement, Vote},
+            types::{Batch, Id, MAX_BATCH_SIZE, Record, Statement},
         },
     },
     types::{Epoch, Round, View},
@@ -100,14 +101,14 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TimerKind {
     Leader,
-    Advance,
+    Certification,
     Summary,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
 enum TimeoutMetricReason {
     Leader,
-    Advance,
+    Certification,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -210,7 +211,7 @@ where
     certification_timeout: Duration,
     summary_interval: Duration,
     leader_deadline: Option<SystemTime>,
-    advance_deadline: Option<SystemTime>,
+    certification_deadline: Option<SystemTime>,
     summary_deadline: SystemTime,
 
     current_view: Gauge,
@@ -268,7 +269,7 @@ where
             certification_timeout: cfg.certification_timeout,
             summary_interval: cfg.summary_interval,
             leader_deadline: None,
-            advance_deadline: None,
+            certification_deadline: None,
             summary_deadline: now + cfg.summary_interval,
 
             current_view,
@@ -322,14 +323,14 @@ where
 
     /// Computes the earliest armed timer deadline and kind.
     ///
-    /// View timers (`Leader` then `Advance`) win ties over `Summary` so a view timeout marks the
-    /// view stuck before the periodic summary tick advances `tick_seq`.
+    /// View timers (`Leader` then `Certification`) win ties over `Summary` so a view timeout marks
+    /// the view stuck before the periodic summary tick advances `tick_seq`.
     fn next_timer(&self) -> (SystemTime, TimerKind) {
         let mut best = (self.summary_deadline, TimerKind::Summary);
-        if let Some(advance) = self.advance_deadline
-            && advance <= best.0
+        if let Some(certification) = self.certification_deadline
+            && certification <= best.0
         {
-            best = (advance, TimerKind::Advance);
+            best = (certification, TimerKind::Certification);
         }
         if let Some(leader) = self.leader_deadline
             && leader <= best.0
@@ -354,11 +355,11 @@ where
                 }
                 outputs
             }
-            TimerKind::Advance => {
-                self.advance_deadline = None;
+            TimerKind::Certification => {
+                self.certification_deadline = None;
                 let cv = self.state.current_view();
-                self.record_timeout(cv, TimeoutMetricReason::Advance);
-                let outputs = self.state.timeout(cv, TimeoutReason::Advance);
+                self.record_timeout(cv, TimeoutMetricReason::Certification);
+                let outputs = self.state.timeout(cv, TimeoutReason::Certification);
                 if outputs
                     .iter()
                     .any(|o| matches!(o, Output::BroadcastBatch(_)))
@@ -396,19 +397,18 @@ where
         self
     }
 
-    /// Flushes accumulated live votes as priority batches of at most `MAX_BATCH_SIZE`.
+    /// Flushes accumulated live statements (votes and decision statements) as priority batches
+    /// of at most `MAX_BATCH_SIZE`.
     fn flush_live_votes<T: Sender<PublicKey = P>>(
         sender: &mut WrappedSender<T, Batch<D>>,
-        live_votes: &mut Vec<Vote<D>>,
+        live_votes: &mut Vec<Statement<D>>,
     ) {
         if live_votes.is_empty() {
             return;
         }
         let drained = std::mem::take(live_votes);
         for chunk in drained.chunks(MAX_BATCH_SIZE) {
-            let statements: Vec<Statement<D>> =
-                chunk.iter().cloned().map(Statement::from).collect();
-            let batch = Batch::new(statements).expect("chunk is non-empty");
+            let batch = Batch::new(chunk.to_vec()).expect("chunk is non-empty");
             sender.send(Recipients::All, batch, true);
         }
     }
@@ -418,9 +418,9 @@ where
     /// 1. Any leading `Relay` before the first `Record` runs immediately so payload bytes overlap
     ///    disk sync.
     /// 2. Every `Record` in `outputs` is appended in order and synced in a single journal sync.
-    /// 3. All synchronous effects (`Relay`, `Broadcast`, `BroadcastBatch`, `Block`, `Report`,
-    ///    `Entered`, `Pruned` abort) run in order with zero awaits, so peer-unblocking sends
-    ///    always go out before any await on the application.
+    /// 3. All synchronous effects (`Relay`, `Broadcast`, `BroadcastFinalized`, `BroadcastBatch`,
+    ///    `Block`, `Report`, `Entered`, `Pruned` abort) run in order with zero awaits, so
+    ///    peer-unblocking sends always go out before any await on the application.
     /// 4. Deferred application calls (`Propose`, `Verify`, `Certify`) and `journal.prune` run
     ///    after all sends and after sync.
     async fn execute_outputs<T: Sender<PublicKey = P>>(
@@ -463,7 +463,7 @@ where
         );
 
         // Phase 2: execute all synchronous side effects in output order before any await.
-        let mut live_votes: Vec<Vote<D>> = Vec::new();
+        let mut live_votes: Vec<Statement<D>> = Vec::new();
         let mut deferred_app: Vec<DeferredApp<P, D>> = Vec::new();
         let mut prune_to: Option<View> = None;
 
@@ -477,7 +477,10 @@ where
                     }
                 }
                 Output::Broadcast(vote) => {
-                    live_votes.push(vote);
+                    live_votes.push(Statement::from(vote));
+                }
+                Output::BroadcastFinalized(candidate) => {
+                    live_votes.push(Statement::Finalized(candidate));
                 }
                 Output::BroadcastBatch(batch) => {
                     Self::flush_live_votes(sender, &mut live_votes);
@@ -504,7 +507,7 @@ where
                 Output::Entered { view, leader } => {
                     let now = self.context.current();
                     self.leader_deadline = Some(now + self.leader_timeout);
-                    self.advance_deadline = Some(now + self.certification_timeout);
+                    self.certification_deadline = Some(now + self.certification_timeout);
                     if pending_propose.as_ref().is_some_and(|(v, _)| *v < view) {
                         *pending_propose = None;
                     }
@@ -515,10 +518,7 @@ where
                 }
                 Output::Pruned(view) => {
                     prune_to = Some(prune_to.map_or(view, |prev| prev.max(view)));
-                    let floor = self.state.highest_finalized();
-                    certify_aborters.retain(|(v, p), _| {
-                        *v > floor.view() || (*v == floor.view() && *p == floor.payload)
-                    });
+                    certify_aborters.retain(|(v, _), _| *v > view);
                 }
                 Output::Propose(context) => {
                     deferred_app.push(DeferredApp::Propose(context));
@@ -567,8 +567,7 @@ where
                 }
                 DeferredApp::Certify { round, payload } => {
                     let view = round.view();
-                    let floor = self.state.highest_finalized();
-                    if view < floor.view() || (view == floor.view() && payload != floor.payload) {
+                    if view <= self.state.highest_finalized().view() {
                         continue;
                     }
                     let rx = self.automaton.certify(round, payload).await;

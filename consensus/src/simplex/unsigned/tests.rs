@@ -10,11 +10,11 @@ use crate::{
         types::{Activity, Context, Finalization, Notarization, Nullification, Proposal},
         unsigned::{
             Batch, Candidate, Certificate, Config, Engine, Floor, MAX_BATCH_SIZE,
-            MAX_SUMMARY_BATCHES_PER_TICK, Record, Scheme, Statement, Vote, max_payload_size,
-            scheme::fixture,
+            MAX_SUMMARY_BATCHES_PER_TICK, Scheme, Statement, Vote, max_payload_size,
+            scheme::fixture, types::Record,
         },
     },
-    types::{Epoch, Participant, Round, View},
+    types::{Epoch, Participant, Round, TermLength, View, ViewDelta},
 };
 use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::{Decode, Encode};
@@ -61,15 +61,15 @@ const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
 const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1000));
 const TEST_EPOCH: Epoch = Epoch::new(333);
 
-/// Mock reporter for unsigned Simplex that validates structure and codec round-trips without
-/// calling cryptographic verification (which always fails closed for unsigned schemes).
+/// Mock reporter for signature-free Simplex that validates structure and codec round-trips
+/// without calling cryptographic verification (which always fails closed for unsigned schemes).
 type NotarizationMap<P, D> = Arc<Mutex<BTreeMap<View, Vec<Notarization<Scheme<P>, D>>>>>;
 type FinalizationMap<P, D> = Arc<Mutex<BTreeMap<View, (Finalization<Scheme<P>, D>, usize)>>>;
 type ReporterGenerations = Arc<Mutex<Vec<Vec<UnsignedReporter<PublicKey, Sha256Digest>>>>>;
 type SentLog = Arc<Mutex<Vec<(Vec<Statement<Sha256Digest>>, bool)>>>;
 
 #[derive(Clone)]
-struct UnsignedReporter<P: PublicKeyTrait, D: Digest> {
+pub(super) struct UnsignedReporter<P: PublicKeyTrait, D: Digest> {
     scheme: Scheme<P>,
     notarizations: NotarizationMap<P, D>,
     certifications: NotarizationMap<P, D>,
@@ -81,7 +81,7 @@ struct UnsignedReporter<P: PublicKeyTrait, D: Digest> {
 }
 
 impl<P: PublicKeyTrait, D: Digest> UnsignedReporter<P, D> {
-    fn new(scheme: Scheme<P>) -> Self {
+    pub(super) fn new(scheme: Scheme<P>) -> Self {
         Self {
             scheme,
             notarizations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -112,27 +112,6 @@ impl<P: PublicKeyTrait, D: Digest> UnsignedReporter<P, D> {
             .lock()
             .get(&view)
             .map_or(0, |(_, count)| *count)
-    }
-
-    fn assert_local_safety(&self) {
-        let finalizations = self.finalizations.lock();
-        let nullifications = self.nullifications.lock();
-        let notarizations = self.notarizations.lock();
-
-        for (view, (fin, _)) in finalizations.iter() {
-            assert!(
-                !nullifications.contains_key(view),
-                "view {view} reported both Finalization and Nullification"
-            );
-            if let Some(nots) = notarizations.get(view) {
-                for not in nots {
-                    assert_eq!(
-                        not.proposal, fin.proposal,
-                        "view {view} reported conflicting Notarization and Finalization"
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -250,9 +229,36 @@ async fn assert_cluster_safety(
     allowed_blocked: &HashSet<PublicKey>,
     require_any_blocked: bool,
 ) {
+    let blocked = oracle.blocked().await.unwrap();
+    if require_any_blocked {
+        assert!(!blocked.is_empty(), "expected Byzantine peer to be blocked");
+    }
+    for (blocker, blocked_peer) in &blocked {
+        assert!(
+            allowed_blocked.contains(blocked_peer),
+            "honest peer {blocked_peer:?} was unexpectedly blocked by {blocker:?}"
+        );
+    }
+    // Read the reports after the last await, so the check covers every report made before the
+    // caller returns.
+    assert_reports_safe(reporters);
+}
+
+/// Verifies that the honest reporters agree on each finalized view and that the finalized
+/// proposals lie on one chain of parent views.
+///
+/// `reporters` must hold every report of the honest nodes since their common starting floor,
+/// across all restarts. A reporter created at a restart holds only the facts at or above the
+/// restored floor. A node can adopt a configured floor through statements even if no reporter
+/// observed the skipped views.
+///
+/// `Finalized` statements can decide an ancestor in a view that some node, the deciding node
+/// included, reported nullified or notarized for another proposal. So the reports exclude neither
+/// from the view of a finalization. The simulation checks both exclusions for a candidate with
+/// `Q - f` honest `Finalize` votes.
+pub(super) fn assert_reports_safe(reporters: &[UnsignedReporter<PublicKey, Sha256Digest>]) {
     let mut agreed: BTreeMap<View, Proposal<Sha256Digest>> = BTreeMap::new();
     for reporter in reporters {
-        reporter.assert_local_safety();
         for (view, proposal) in reporter.finalized_map() {
             if let Some(existing) = agreed.get(&view) {
                 assert_eq!(
@@ -265,36 +271,13 @@ async fn assert_cluster_safety(
         }
     }
     let mut all_nullified: BTreeSet<View> = BTreeSet::new();
-    let mut all_notarized: BTreeMap<View, Vec<Proposal<Sha256Digest>>> = BTreeMap::new();
     for reporter in reporters {
-        let nulls = reporter.nullifications.lock();
-        let nots = reporter.notarizations.lock();
-        all_nullified.extend(nulls.keys().copied());
-        for (&v, list) in nots.iter() {
-            let entry = all_notarized.entry(v).or_default();
-            for not in list {
-                if !entry.contains(&not.proposal) {
-                    entry.push(not.proposal.clone());
-                }
-            }
-        }
-        for (view, proposal) in &agreed {
-            assert!(
-                !nulls.contains_key(view),
-                "view {view} was finalized at one honest node and nullified at another"
-            );
-            if let Some(list) = nots.get(view) {
-                for not in list {
-                    assert_eq!(
-                        not.proposal, *proposal,
-                        "view {view} had conflicting notarization at another honest node"
-                    );
-                }
-            }
-        }
+        all_nullified.extend(reporter.nullifications.lock().keys().copied());
     }
-    // Verify all finalized proposals lie on one parent-linked chain and every skipped view
-    // between a finalized view and its parent was nullified.
+    // Check that the finalized proposals lie on one chain of parent views and that every view that
+    // a finalized proposal skips was nullified. `Proposal` has no parent id, and a proposal that a
+    // node reported notarized in a parent view can be a rival on another branch. So the check
+    // covers only the parent edge of each finalized proposal. The simulation checks the id chain.
     let chain: Vec<(View, Proposal<Sha256Digest>)> = agreed.into_iter().collect();
     for (view, proposal) in &chain {
         assert!(
@@ -302,6 +285,14 @@ async fn assert_cluster_safety(
             "finalized view {view} has parent {} >= view",
             proposal.parent
         );
+        for y in (proposal.parent.get() + 1)..view.get() {
+            let yv = View::new(y);
+            assert!(
+                all_nullified.contains(&yv),
+                "skipped view {yv} between parent {} and {view} was not nullified",
+                proposal.parent
+            );
+        }
     }
     for pair in chain.windows(2) {
         let (v_lo, _) = &pair[0];
@@ -311,44 +302,81 @@ async fn assert_cluster_safety(
             "finalized view {v_hi} skips over finalized view {v_lo} (parent is {})",
             p_hi.parent
         );
-        let mut cur_v = *v_hi;
-        let mut cur_parent = p_hi.parent;
-        loop {
-            for y in (cur_parent.get() + 1)..cur_v.get() {
-                let yv = View::new(y);
-                assert!(
-                    all_nullified.contains(&yv),
-                    "skipped view {yv} between parent {cur_parent} and {cur_v} was not nullified"
-                );
-            }
-            if cur_parent == *v_lo {
-                break;
-            }
-            // Intermediate non-finalized parent must have been notarized on the chain back to v_lo.
-            let parents = all_notarized.get(&cur_parent).unwrap_or_else(|| {
-                panic!("intermediate ancestor view {cur_parent} between {v_lo} and {v_hi} was not notarized")
-            });
-            let next_p = parents
-                .iter()
-                .find(|p| p.parent >= *v_lo && p.parent < cur_parent)
-                .unwrap_or_else(|| {
-                    panic!("no notarized ancestor at {cur_parent} links back to {v_lo}")
-                });
-            cur_v = cur_parent;
-            cur_parent = next_p.parent;
-        }
     }
+}
 
-    let blocked = oracle.blocked().await.unwrap();
-    if require_any_blocked {
-        assert!(!blocked.is_empty(), "expected Byzantine peer to be blocked");
-    }
-    for (blocker, blocked_peer) in &blocked {
-        assert!(
-            allowed_blocked.contains(blocked_peer),
-            "honest peer {blocked_peer:?} was unexpectedly blocked by {blocker:?}"
-        );
-    }
+/// The gap check needs the reports of every restart. n = 5 (Q = 4): every node decides view 1,
+/// four nodes nullify view 2 and decide view 3 on view 1, and all five restart. Replay reports
+/// again only the facts at or above the restored floor, so the fresh reporters hold the
+/// decisions of views 1 and 3 and no nullification of view 2.
+#[test]
+fn test_reports_safe_takes_gap_witnesses_from_every_generation() {
+    let n = 5u32;
+    let fx = fixture(&mut test_rng(), n);
+    let receipt = |k: u32| Certificate::new(n, (0..k).map(Participant::new)).unwrap();
+    let proposal = |view: u64, parent: u64, byte: u8| {
+        Proposal::new(
+            Round::new(TEST_EPOCH, View::new(view)),
+            View::new(parent),
+            Sha256Digest::from([byte; 32]),
+        )
+    };
+    let (p1, p3) = (proposal(1, 0, 1), proposal(3, 1, 3));
+    let finalization = |p: &Proposal<Sha256Digest>| {
+        Activity::Finalization(Finalization {
+            proposal: p.clone(),
+            certificate: receipt(4),
+        })
+    };
+    let nullification_2 = Activity::Nullification(Nullification {
+        round: Round::new(TEST_EPOCH, View::new(2)),
+        certificate: receipt(4),
+    });
+    let reporter = |i: usize, activities: Vec<Activity<Scheme<PublicKey>, Sha256Digest>>| {
+        let mut reporter = UnsignedReporter::new(fx.schemes[i].clone());
+        for activity in activities {
+            let _ = reporter.report(activity);
+        }
+        reporter
+    };
+
+    // Before the restart, node 0 decides view 1, and nodes 1 to 4 also nullify view 2 and decide
+    // view 3. After it, node 0 reports view 1 again and adopts view 3 from statements, and nodes
+    // 1 to 4 report view 3 again.
+    let mut reporters: Vec<_> = (0..5)
+        .map(|i| match i {
+            0 => reporter(i, vec![finalization(&p1)]),
+            _ => reporter(
+                i,
+                vec![
+                    finalization(&p1),
+                    nullification_2.clone(),
+                    finalization(&p3),
+                ],
+            ),
+        })
+        .collect();
+    let fresh: Vec<_> = (0..5)
+        .map(|i| match i {
+            0 => reporter(i, vec![finalization(&p1), finalization(&p3)]),
+            _ => reporter(i, vec![finalization(&p3)]),
+        })
+        .collect();
+
+    let fresh_only = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_reports_safe(&fresh);
+    }))
+    .expect_err("the fresh reporters hold no witness for view 2");
+    let message = fresh_only
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        message.contains("skipped view 2 between parent 1 and 3 was not nullified"),
+        "{message}"
+    );
+    reporters.extend(fresh);
+    assert_reports_safe(&reporters);
 }
 
 async fn start_unsigned_network(
@@ -794,7 +822,10 @@ fn test_unclean_shutdown() {
                 },
             };
 
-            assert_cluster_safety(&reporters, &mut oracle, &HashSet::new(), false).await;
+            // The reporters of this run hold only the facts at or above each restored floor, so
+            // the checks take the reports of every run.
+            let history: Vec<_> = all_generations.lock().iter().flatten().cloned().collect();
+            assert_cluster_safety(&history, &mut oracle, &HashSet::new(), false).await;
             done
         };
 
@@ -811,23 +842,15 @@ fn test_unclean_shutdown() {
         prev_checkpoint = Some(checkpoint);
     }
 
-    // Cross-generation agreement: no two generations or validators ever disagreed on a view.
+    // The last run checked the reports of every run, so no two runs or validators disagreed on a
+    // view.
     let gens = all_generations.lock();
     assert!(gens.len() >= 2, "expected at least one unclean shutdown");
-    let mut global_agreed: BTreeMap<View, Proposal<Sha256Digest>> = BTreeMap::new();
-    for generation in gens.iter() {
-        for rep in generation {
-            rep.assert_local_safety();
-            for (view, proposal) in rep.finalized_map() {
-                if let Some(prev) = global_agreed.get(&view) {
-                    assert_eq!(*prev, proposal, "cross-restart disagreement in view {view}");
-                } else {
-                    global_agreed.insert(view, proposal);
-                }
-            }
-        }
-    }
-    assert!(!global_agreed.is_empty());
+    assert!(
+        gens.iter()
+            .flatten()
+            .any(|rep| !rep.finalized_map().is_empty())
+    );
 }
 
 /// Byzantine leader that sends different valid proposals to different peers when it leads,
@@ -2253,7 +2276,39 @@ fn test_config_rejects_summary_interval_ge_leader_timeout() {
     cfg.assert();
 }
 
-/// Verifies coincident leader/advance and summary deadlines emit at most B summary batches.
+#[test]
+#[should_panic(expected = "term length 1")]
+fn test_config_rejects_multi_view_terms() {
+    let mut rng = test_rng();
+    let fx = fixture(&mut rng, 4);
+    let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
+    let app = ScriptedApp::new(AppMode::AcceptAll, None);
+    let cfg = Config {
+        scheme: fx.schemes[0].clone(),
+        elector: RoundRobin::<Sha256>::default().with_term(
+            TermLength::new(NZU32!(2)),
+            Duration::from_secs(10),
+            ViewDelta::zero(),
+        ),
+        blocker: RecordingBlocker::new(),
+        automaton: app.clone(),
+        relay: app,
+        reporter: UnsignedReporter::new(fx.schemes[0].clone()),
+        partition: "cfg_term_check".to_string(),
+        epoch: TEST_EPOCH,
+        floor: Floor::Genesis(genesis.payload),
+        replay_buffer: NZUsize!(64 * 1024),
+        write_buffer: NZUsize!(64 * 1024),
+        page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+        leader_timeout: Duration::from_secs(1),
+        certification_timeout: Duration::from_secs(2),
+        summary_interval: Duration::from_millis(500),
+    };
+    cfg.assert();
+}
+
+/// Verifies that the first summary tick emits B summary batches, and that a leader deadline that
+/// coincides with the next summary deadline casts Nullify and emits B more, not 2 * B.
 #[test]
 fn test_coincident_timers_respect_summary_batch_bound() {
     let partition = "coincident_timers_test".to_string();
@@ -2293,7 +2348,10 @@ fn test_coincident_timers_respect_summary_batch_bound() {
                 let mut p = [0u8; 32];
                 p[..8].copy_from_slice(&v.to_be_bytes());
                 let c = Candidate::new(r, View::zero(), genesis.id(), Sha256Digest::from(p));
-                let (j, _, _) = journal.append(v, &Record::Vote(Vote::Notarized(c))).await.unwrap();
+                let (j, _, _) = journal
+                    .append(v, &Record::Vote(Vote::Notarized(c)))
+                    .await
+                    .unwrap();
                 let (j, _, _) = j
                     .append(
                         v,
@@ -2337,23 +2395,25 @@ fn test_coincident_timers_respect_summary_batch_bound() {
 
         // Let the t = 1s summary tick finish.
         context.sleep(Duration::from_millis(1500)).await;
-        let summaries_before = fake_tx
-            .sent_statements()
-            .iter()
-            .filter(|(_, prio)| !*prio)
-            .count();
+        let sent_before = fake_tx.sent_statements();
+        let summaries_before = sent_before.iter().filter(|(_, prio)| !*prio).count();
+        assert_eq!(summaries_before, MAX_SUMMARY_BATCHES_PER_TICK);
 
-        // Advance across t = 2s where leader_deadline == summary_deadline == 2s.
+        // Advance across t = 2s where leader_deadline == summary_deadline == 2s. The leader
+        // timer casts Nullify(301), which the periodic tick cannot do.
         context.sleep(Duration::from_millis(1000)).await;
-        let summaries_after = fake_tx
-            .sent_statements()
-            .iter()
-            .filter(|(_, prio)| !*prio)
-            .count();
+        let sent_after = fake_tx.sent_statements();
+        let summaries_after = sent_after.iter().filter(|(_, prio)| !*prio).count();
         let emitted_at_2s = summaries_after - summaries_before;
+        assert_eq!(
+            emitted_at_2s, MAX_SUMMARY_BATCHES_PER_TICK,
+            "coincident leader and summary timers emitted {emitted_at_2s} summary batches"
+        );
+        let nullify = Statement::Nullify(Round::new(TEST_EPOCH, View::new(301)));
         assert!(
-            emitted_at_2s <= MAX_SUMMARY_BATCHES_PER_TICK,
-            "coincident leader and summary timers emitted {emitted_at_2s} summary batches (max {MAX_SUMMARY_BATCHES_PER_TICK})"
+            sent_after[sent_before.len()..]
+                .iter()
+                .any(|(stmts, prio)| *prio && stmts.contains(&nullify))
         );
     });
 }
@@ -3485,7 +3545,7 @@ fn test_e2e_returning_node_transitive_finality() {
     });
 }
 
-/// E2E: realistic p2p quota sized per Config docs (B / summary_interval + live votes/s).
+/// E2E: realistic p2p quota sized per Config docs (B / summary_interval + live messages/s).
 #[test]
 fn test_e2e_realistic_p2p_quota() {
     deterministic::Runner::timed(Duration::from_secs(180)).start(|mut context| async move {
@@ -3493,9 +3553,9 @@ fn test_e2e_realistic_p2p_quota() {
         let fx = fixture(&mut context, n);
         let mut oracle =
             start_unsigned_network(context.child("net_quota"), fx.participants.clone(), true).await;
-        // With summary_interval = 500ms (B/t_s = 8/s) and steady-state live votes (~12/s),
-        // size per-peer quota at 24/s (instead of 1000/s).
-        let realistic_quota = Quota::per_second(NZU32!(24));
+        // With summary_interval = 500ms (B/t_s = 8/s) and steady-state live messages (4 per view,
+        // ~16/s), size per-peer quota at 28/s (instead of 1000/s).
+        let realistic_quota = Quota::per_second(NZU32!(28));
         let mut channels = HashMap::new();
         for pk in &fx.participants {
             let ch = oracle

@@ -95,12 +95,12 @@ where
     ///
     /// `network` must be scoped to this engine's epoch (for example, a muxed sub-channel per
     /// epoch) because any peer outside this epoch's participant set is blocked on its first
-    /// message. It carries bounded [`Batch`](super::Batch) messages containing live votes,
-    /// periodic `Finalized` statements, and compact `NullifiedBitmap` summaries. Peers are
-    /// authenticated exclusively by their connection identity. Non-participants and peers
-    /// sending malformed bytes or conflicting votes are blocked, while wrong-epoch statements
-    /// from current participants are dropped silently. Size the channel using
-    /// [`max_payload_size`](super::max_payload_size) and the quota guidance on [`Config`].
+    /// message. It carries bounded [`Batch`](super::Batch) messages: live votes, the `Finalized`
+    /// statement of each decision, and summaries of the node's own statements. Peers are
+    /// authenticated exclusively by their connection identity.
+    /// Non-participants and peers sending malformed bytes or conflicting votes are blocked, while
+    /// wrong-epoch statements from current participants are dropped silently. Size the channel
+    /// using [`max_payload_size`](super::max_payload_size) and the quota guidance on [`Config`].
     pub fn start(
         mut self,
         network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),

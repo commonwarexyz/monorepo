@@ -6,10 +6,7 @@ use crate::{
         Plan,
         elector::{self, Elector, Scheduled},
         types::{Activity, Context},
-        unsigned::{
-            scheme::Scheme,
-            types::{Candidate, MAX_BATCH_SIZE, MAX_SUMMARY_BATCHES_PER_TICK},
-        },
+        unsigned::{scheme::Scheme, types::Candidate},
     },
     types::{Epoch, TermLength, View},
 };
@@ -18,18 +15,19 @@ use commonware_p2p::Blocker;
 use commonware_runtime::buffer::paged::CacheRef;
 use std::{num::NonZeroUsize, time::Duration};
 
-/// Finalized root from which an unsigned Simplex instance starts.
+/// Finalized root from which a signature-free Simplex instance starts.
 ///
 /// The effective floor is the higher (by view) of this configured floor and the highest
 /// `Finalized` or `Floor` record in the node's own journal.
 ///
 /// A configured `Floor::Finalized` candidate is trusted by both this node and the network
-/// because unsigned Simplex has no transferable quorum proofs and the node advertises its
+/// because signature-free Simplex has no transferable quorum proofs and the node advertises its
 /// floor in periodic `Finalized` statements. Honest nodes must agree on any configured floor
 /// (mismatched floors break agreement). On startup, a configured floor above the journal's
 /// highest finalized view is persisted as a `Record::Floor` entry before any other effect so a
 /// later restart with a lower configured floor cannot roll back. A configured floor is never
-/// reported as `Activity::Finalization`.
+/// reported as `Activity::Finalization`. Give Marshal the same trusted floor, and restore
+/// application state through the preceding height.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Floor<D: Digest> {
     /// Start from the epoch genesis payload at view 0.
@@ -86,21 +84,24 @@ impl<D: Digest> Floor<D> {
 /// - **Payload limit**: set the channel maximum payload size to at least
 ///   [`max_payload_size::<D>()`](super::max_payload_size) (wrapped with
 ///   `commonware_p2p::max_message_size`).
-/// - **Rate limit**: live votes and summaries share each peer's single p2p rate-limiter bucket.
-///   Setting `priority = true` on live votes orders queued frames ahead of summaries on the wire
-///   but does not bypass the rate limiter. A periodic tick emits at most `B` =
-///   [`MAX_SUMMARY_BATCHES_PER_TICK`] (4) summary batches
-///   per [`summary_interval`](Self::summary_interval). In addition, `leader_timeout` and
-///   `certification_timeout` each emit up to `B` summary batches while pushing the next periodic
-///   deadline forward by one `summary_interval`. Because a periodic tick can fire right before
-///   `leader_timeout` and `certification_timeout - leader_timeout` can be shorter than
-///   `summary_interval`, one view can emit up to `3 * B` (12) summary batches within less than
-///   one `summary_interval`, alongside live vote batches (3 per steady-state view, up to 14 in an
-///   equivocated view).
+/// - **Rate limit**: live messages and summaries share each peer's single p2p rate-limiter bucket.
+///   Live messages carry votes and the `Finalized` statement of a decision. Setting
+///   `priority = true` on them orders queued frames ahead of summaries on the wire but does not
+///   bypass the rate limiter. A periodic tick emits at most `B` =
+///   [`MAX_SUMMARY_BATCHES_PER_TICK`](super::types::MAX_SUMMARY_BATCHES_PER_TICK) (4)
+///   summary batches per [`summary_interval`](Self::summary_interval). In addition,
+///   `leader_timeout` and `certification_timeout` each emit up to `B` summary batches while
+///   pushing the next periodic deadline forward by one `summary_interval`. Because a periodic
+///   tick can fire right before `leader_timeout` and `certification_timeout - leader_timeout` can
+///   be shorter than `summary_interval`, one view can emit up to `3 * B` (12) summary batches
+///   within less than one `summary_interval`, alongside live messages (4 per steady-state view:
+///   three vote batches and the `Finalized` statement of a decision, up to 15 in an equivocated
+///   view).
 ///
-///   Operator recipe for the per-peer quota: set sustained rate above
-///   `(B / summary_interval) + (3 / expected_view_time)` messages per second, and burst capacity
-///   above `3 * B + 14` (26) messages so timeout summaries never starve priority live votes.
+///   Operator recipe for the per-peer quota: for steady-state views, budget
+///   `B / summary_interval` summary batches per second and four live messages per view. Add up to
+///   `B` batches per view timeout and allow up to 15 live messages in an equivocated view. Allow
+///   bursts of `3 * B + 15` (27) messages and extra capacity for decisions of older views.
 ///
 /// # Timer Sizing Recipe
 ///
@@ -140,9 +141,10 @@ where
 
     /// Application automaton for proposal building, verification, and certification.
     ///
-    /// The automaton must be able to fetch and certify a notarized payload without waiting for
-    /// finality, and payload digests must commit to their parent payload so `verify` rejects
-    /// forged parent links.
+    /// `verify` and `certify` must answer from the payload and from blocks that the application
+    /// fetches by commitment from any peer that holds them. They must not wait for this engine to
+    /// report an ancestor as notarized or finalized at this node. Payload digests must commit to
+    /// their parent payload so `verify` rejects forged parent links.
     pub automaton: A,
 
     /// Relay used to broadcast locally built proposal payloads.
@@ -153,8 +155,8 @@ where
 
     /// Storage partition for the consensus journal. Must be unique per validator and per epoch.
     ///
-    /// A journal written by a signer cannot be reopened as an observer (`me = None`), and an
-    /// observer journal must not be reused to start a signer.
+    /// A non-signer (`Scheme::member` or `Scheme::verifier`) fails to replay the own votes in a
+    /// signer's journal, and a signer must not start from a non-signer's journal.
     pub partition: String,
 
     /// Epoch for this engine instance (statements from other epochs are ignored).
@@ -177,10 +179,11 @@ where
     ///
     /// Must satisfy `t_l >= 3 * Delta + C + P + t_s` (where `Delta` is the post-GST one-way delay
     /// bound, `P` is application `propose` latency, and `C` is application `verify` or `certify`
-    /// latency including payload fetch) and `summary_interval < leader_timeout < certification_timeout`.
+    /// latency including payload fetch) and
+    /// `summary_interval < leader_timeout < certification_timeout`.
     pub leader_timeout: Duration,
 
-    /// Advance timeout (`t_a`): time to wait in a view before an unlocked participant sends
+    /// Certification timeout (`t_a`): time to wait in a view before an unlocked participant sends
     /// `Nullify` and an immediate summary. Never cancelled by a proposal or `Finalize`.
     ///
     /// Must satisfy `t_a >= 4 * Delta + 3 * C + P + t_s` (with `Delta`, `C`, and `P` as defined on
@@ -190,13 +193,10 @@ where
     /// Periodic summary interval (`t_s`): cadence for stubborn re-broadcast of owned statements
     /// (at most `MAX_SUMMARY_BATCHES_PER_TICK` batches of `MAX_BATCH_SIZE` statements per tick).
     ///
-    /// Must be greater than zero and strictly less than `leader_timeout` so dropped live
-    /// proposals and votes are repaired by a summary before `leader_timeout` expires.
+    /// Set this interval above zero and below `leader_timeout`. After a view timeout, summaries
+    /// also carry the node's current proposal and first-layer votes while it remains in the view.
     pub summary_interval: Duration,
 }
-
-// Keep documentation constants referenced even when docs are not built.
-const _: (usize, usize) = (MAX_BATCH_SIZE, MAX_SUMMARY_BATCHES_PER_TICK);
 
 impl<P, L, B, D, A, R, F> Config<P, L, B, D, A, R, F>
 where
@@ -240,15 +240,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        simplex::{
-            elector::{Config as _, RoundRobin, RoundRobinElector},
-            unsigned::{scheme::fixture, types::Id},
-        },
-        types::{Round, ViewDelta},
-    };
-    use commonware_cryptography::{Sha256, ed25519::PublicKey, sha256::Digest as Sha256Digest};
-    use commonware_utils::{NZU32, test_rng};
+    use crate::{simplex::unsigned::types::Id, types::Round};
+    use commonware_cryptography::sha256::Digest as Sha256Digest;
 
     #[test]
     fn test_floor_validation_and_candidate() {
@@ -272,6 +265,15 @@ mod tests {
         fin_floor.assert(epoch);
         assert_eq!(fin_floor.view(), View::new(5));
         assert_eq!(fin_floor.candidate(epoch), cand);
+
+        // A floor at the last real view is valid. Its node starts in the terminal view.
+        let last_real = Candidate::new(
+            Round::new(epoch, View::new(u64::MAX - 1)),
+            View::new(4),
+            Id::ZERO,
+            Sha256Digest::from([3u8; 32]),
+        );
+        Floor::Finalized(last_real).assert(epoch);
     }
 
     #[test]
@@ -294,6 +296,18 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "floor view cannot be u64::MAX")]
+    fn test_floor_rejects_view_max() {
+        let cand = Candidate::new(
+            Round::new(Epoch::new(1), View::new(u64::MAX)),
+            View::new(4),
+            Id::ZERO,
+            Sha256Digest::from([2u8; 32]),
+        );
+        Floor::Finalized(cand).assert(Epoch::new(1));
+    }
+
+    #[test]
     #[should_panic(expected = "floor parent view must be strictly less than floor view")]
     fn test_floor_rejects_invalid_parent_view() {
         let cand = Candidate::new(
@@ -303,24 +317,5 @@ mod tests {
             Sha256Digest::from([2u8; 32]),
         );
         Floor::Finalized(cand).assert(Epoch::new(1));
-    }
-
-    #[test]
-    #[should_panic(expected = "term length 1")]
-    fn test_elector_term_length_validated() {
-        let mut rng = test_rng();
-        let fx = fixture(&mut rng, 4);
-        let elector = RoundRobin::<Sha256>::default().with_term(
-            TermLength::new(NZU32!(2)),
-            Duration::from_secs(10),
-            ViewDelta::zero(),
-        );
-        let built: RoundRobinElector<Scheme<PublicKey>> =
-            elector.build(fx.schemes[0].participants());
-        assert_eq!(
-            built.terms().length(),
-            TermLength::ONE,
-            "unsigned simplex requires single-view rotating leaders (term length 1)"
-        );
     }
 }

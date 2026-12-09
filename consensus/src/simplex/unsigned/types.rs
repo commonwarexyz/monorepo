@@ -17,12 +17,11 @@ use commonware_utils::bitmap::BitMap;
 use core::fmt::{self, Display, Formatter};
 
 /// Domain separator for hash-chained candidate identifiers.
-pub const CANDIDATE_ID_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_UNSIGNED_CANDIDATE_ID";
+const CANDIDATE_ID_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_UNSIGNED_CANDIDATE_ID";
 
-/// Minimum number of future views above the current view tracked per peer.
-///
-/// Each [`State`](super::State) tracks up to `K = max(FUTURE_VIEW_BUDGET, n)` future views per
-/// peer, where `n` is the committee size.
+/// Maximum number of future views above the current view in which a peer's volatile votes are
+/// tracked. First `Notarize` votes that replay restored from own `Echo` records are kept
+/// outside this budget.
 pub const FUTURE_VIEW_BUDGET: usize = 16;
 
 /// Maximum number of statements carried in a single wire [`Batch`].
@@ -40,7 +39,8 @@ pub const MAX_NULLIFIED_BITMAP_VIEWS: usize = 4096;
 /// Maximum number of recent `Finalized` statements retained per sender.
 pub const FINALIZED_STATEMENTS_PER_SENDER: usize = 4;
 
-/// Maximum number of summary batches emitted per peer per `t_s` tick.
+/// Maximum number of summary batches sent to each peer in one emission (a `t_s` tick or a view
+/// timeout).
 pub const MAX_SUMMARY_BATCHES_PER_TICK: usize = 4;
 
 /// Fixed-width SHA-256 identifier of a [`Candidate`].
@@ -103,8 +103,9 @@ impl Read for Id {
 
 /// A candidate value voted on in a view.
 ///
-/// Unlike signed Simplex proposals, a view in unsigned Simplex can have more than one notarized
-/// candidate. Carrying `parent_id` alongside `parent_view` uniquely pins the chosen parent.
+/// Unlike signed Simplex proposals, a view in signature-free Simplex can have more than one
+/// notarized candidate. Carrying `parent_id` alongside `parent_view` uniquely pins the chosen
+/// parent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Candidate<D: Digest> {
     /// Round (epoch and view) of this candidate.
@@ -118,7 +119,7 @@ pub struct Candidate<D: Digest> {
 }
 
 impl<D: Digest> Candidate<D> {
-    /// Constructs a candidate without checking view ordering (enforced by R2 and decode).
+    /// Constructs a candidate. R2 checks that a proposal names an earlier parent view.
     pub const fn new(round: Round, parent_view: View, parent_id: Id, payload: D) -> Self {
         Self {
             round,
@@ -440,11 +441,11 @@ impl NullifiedBitmap {
         Some(Self { epoch, base, bits })
     }
 
-    /// Packs a sorted list of non-zero views into minimal bounded bitmaps.
-    ///
-    /// Duplicate or zero views are ignored. Gaps of `MAX_NULLIFIED_BITMAP_VIEWS` or more start a
-    /// new bitmap.
-    pub fn from_views(epoch: Epoch, views: &[View]) -> Vec<Self> {
+    /// Packs a sorted list of views into bitmaps. It ignores zero views, duplicates and `u64::MAX`.
+    /// A view that lies `MAX_NULLIFIED_BITMAP_VIEWS` or more above the base of the current bitmap
+    /// starts a new bitmap.
+    #[cfg(test)]
+    pub(crate) fn from_views(epoch: Epoch, views: &[View]) -> Vec<Self> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < views.len() {
@@ -495,8 +496,8 @@ impl NullifiedBitmap {
 
     /// Returns the highest view slot covered by this bitmap.
     ///
-    /// Guaranteed exact and non-panicking because [`Self::new`], [`Self::from_views`], and
-    /// [`Read`] enforce a non-empty bitmap with `base + len - 1 < u64::MAX`.
+    /// Guaranteed exact and non-panicking because its constructors and [`Read`] enforce a
+    /// non-empty bitmap with `base + len - 1 < u64::MAX`.
     pub const fn end_view(&self) -> View {
         View::new(
             self.base
@@ -507,6 +508,7 @@ impl NullifiedBitmap {
 
     /// Sets `view` in this bitmap when `view` is within `MAX_NULLIFIED_BITMAP_VIEWS` of
     /// `self.base` and below `u64::MAX`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn try_set_view(&mut self, view: View) -> bool {
         let base = self.base.get();
         let v = view.get();
@@ -910,7 +912,7 @@ pub fn max_payload_size<D: Digest>() -> usize {
 /// vote, reporting a quorum fact, entering a view, or pruning).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Record<D: Digest> {
-    /// Own vote cast by this participant (all six vote kinds).
+    /// Own vote other than `Echo`. An `Echo` uses the separate record with its triggering voters.
     Vote(Vote<D>),
     /// Local receipt that a candidate reached a grade-3 quorum (`|N(c)| >= Q`).
     Notarized {
@@ -944,10 +946,12 @@ pub enum Record<D: Digest> {
         /// Whether certification succeeded.
         success: bool,
     },
-    /// Own `Echo(c)` vote together with the `W` senders whose `Notarize(c)` triggered it.
+    /// Own `Echo(c)` and the senders whose `Notarize(c)` votes triggered it.
     ///
     /// Restoring the triggering `Notarize` senders on replay prevents a restarting node from
-    /// reusing a sender across candidates and exceeding the per-view `Echo` bound.
+    /// reusing a sender across candidates and exceeding the per-view `Echo` bound. Eviction
+    /// from a future view keeps these restored votes until the view is compacted below the
+    /// current view, so the bound also holds after a restart below the record's view.
     Echo {
         /// Candidate being echoed.
         candidate: Candidate<D>,
@@ -1216,7 +1220,7 @@ mod tests {
     }
 
     #[test]
-    fn test_candidate_id_injective_over_every_field() {
+    fn test_candidate_id_commits_to_each_field() {
         let base = sample_candidate();
         let base_id = base.id();
 
@@ -1236,19 +1240,15 @@ mod tests {
         diff_parent_id.parent_id = Id::new(digest(42));
         assert_ne!(base_id, diff_parent_id.id());
 
-        let mut diff_payload = base.clone();
+        let mut diff_payload = base;
         diff_payload.payload = digest(10);
         assert_ne!(base_id, diff_payload.id());
 
-        let expected = Id(Sha256::hash(&[
-            CANDIDATE_ID_DOMAIN,
-            &base.round.epoch().get().to_be_bytes(),
-            &base.round.view().get().to_be_bytes(),
-            &base.parent_view.get().to_be_bytes(),
-            base.parent_id.as_ref(),
-            base.payload.as_ref(),
-        ]));
-        assert_eq!(base_id, expected);
+        // SHA-256 of the documented layout, computed outside this crate.
+        assert_eq!(
+            base_id.to_string(),
+            "6339776156a592a8838f3febe4ffc3e75429a321850d90e538c554491bec984b"
+        );
     }
 
     #[test]
@@ -1468,18 +1468,27 @@ mod tests {
         assert!(Batch::<Sha256Digest>::decode_cfg(empty, &MAX_BATCH_SIZE).is_err());
         assert!(Batch::<Sha256Digest>::new(Vec::new()).is_none());
 
-        // Widest batch (64 max-size NullifiedBitmaps at u64::MAX epoch) fits max_payload_size.
-        let wide_bm = NullifiedBitmap {
-            epoch: Epoch::new(u64::MAX),
-            base: View::new(u64::MAX - MAX_NULLIFIED_BITMAP_VIEWS as u64),
-            bits: BitMap::ones(MAX_NULLIFIED_BITMAP_VIEWS as u64),
-        };
-        let full_batch = Batch::new(vec![
-            Statement::<Sha256Digest>::NullifiedBitmap(wide_bm);
-            MAX_BATCH_SIZE
-        ])
-        .unwrap();
-        assert!(full_batch.encode().len() <= max_payload_size::<Sha256Digest>());
+        // The widest batch that decodes: 64 disjoint full-width bitmaps with high bases at the
+        // u64::MAX epoch, one set bit each. It fits max_payload_size.
+        let width = MAX_NULLIFIED_BITMAP_VIEWS as u64;
+        let wide: Vec<Statement<Sha256Digest>> = (1..=MAX_BATCH_SIZE as u64)
+            .map(|i| {
+                let mut bits = BitMap::zeroes(width);
+                bits.set(0, true);
+                Statement::NullifiedBitmap(NullifiedBitmap {
+                    epoch: Epoch::new(u64::MAX),
+                    base: View::new(u64::MAX - i * width),
+                    bits,
+                })
+            })
+            .collect();
+        let full_batch = Batch::new(wide).unwrap();
+        let bytes = full_batch.encode();
+        assert!(bytes.len() <= max_payload_size::<Sha256Digest>());
+        assert_eq!(
+            Batch::<Sha256Digest>::decode_cfg(bytes, &MAX_BATCH_SIZE).unwrap(),
+            full_batch
+        );
     }
 
     #[test]

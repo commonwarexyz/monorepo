@@ -77,11 +77,6 @@ impl Certificate {
         Ok(Self { signers })
     }
 
-    /// Wraps a non-empty [`Signers`] bitmap as a certificate.
-    pub fn from_signers(signers: Signers) -> Option<Self> {
-        (signers.count() > 0).then_some(Self { signers })
-    }
-
     /// Returns the non-empty bitmap of locally counted participant indices.
     pub const fn signers(&self) -> &Signers {
         &self.signers
@@ -135,8 +130,8 @@ impl arbitrary::Arbitrary<'_> for Certificate {
 
 /// Unsigned certificate scheme for [`crate::simplex::unsigned`].
 ///
-/// Every verification method fails closed (`false` or `Err`) because unsigned attestations and
-/// certificates are never transferable across peers.
+/// Verification rejects every unsigned attestation and certificate because another peer cannot
+/// authenticate it.
 #[derive(Clone, Debug)]
 pub struct Scheme<P: PublicKey> {
     participants: Set<P>,
@@ -324,15 +319,7 @@ impl<P: PublicKey> CertificateScheme for Scheme<P> {
             }
             signers.push(signer);
         }
-
-        let signers = Signers::try_from((&self.participants, signers))?;
-        let required = self.participants.quorum::<N3f1>();
-        let found = u32::try_from(signers.count()).expect("signer count exceeds u32::MAX");
-        if found < required {
-            return Err(AssemblyError::InsufficientAttestations(required, found));
-        }
-
-        Ok(Certificate { signers })
+        self.certificate(signers)
     }
 
     fn is_attributable() -> bool {

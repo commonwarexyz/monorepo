@@ -1,13 +1,16 @@
-//! Randomized adversarial fuzz harness for the pure unsigned Simplex state machine.
+//! Randomized adversarial fuzz harness for the pure signature-free Simplex state machine.
 //!
 //! Exercises coordinated Byzantine senders, equivocating forks, Byzantine `Finalized` statements
-//! for real chains, random restarts with crash cuts inside one output list, `certify` responses
-//! above `cv` (both true and false), and statement-floor adoption without entering a view.
-//! Checks per-node lock discipline, per-view Echo and Notarized bounds, honest Notarize evidence, durability ordering,
+//! for real chains, random restarts, crash cuts that keep a prefix of a turn's records or all of
+//! them and a prefix of its other effects, torn syncs that keep a prefix of each journal section
+//! of a turn, `certify` responses above `cv` (both true and false), and statement-floor adoption
+//! without entering a view. Checks per-node lock
+//! discipline, per-view Echo and Notarized bounds, honest Notarize evidence, durability ordering,
 //! global chain agreement, and fair-suffix liveness.
 
 use super::{
     scheme::{Scheme, fixture},
+    sim::{TORN_SYNC_RATE, TORN_SYNC_SEED, torn_sync},
     state::{Output, State, TimeoutReason},
     types::{
         Batch, Candidate, Id, MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Record, Statement,
@@ -39,8 +42,10 @@ struct Node {
     scheme: Scheme<PublicKey>,
     state: FuzzState,
     journal: Vec<Record<D>>,
-    propose: Option<View>,
-    verify: Option<(View, Id)>,
+    /// Pending `propose`: the view, and the parent view and payload of its context.
+    propose: Option<(View, (View, D))>,
+    /// Pending `verify`: the view, the candidate, and the parent view and payload of its context.
+    verify: Option<(View, Id, (View, D))>,
     certify: Vec<(Round, D)>,
     // Every own vote ever journaled, keyed by view.
     notarize: BTreeMap<View, Id>,
@@ -49,7 +54,6 @@ struct Node {
     nullified: BTreeSet<View>,
     echo: BTreeMap<View, BTreeSet<Id>>,
     notarized: BTreeMap<View, BTreeSet<Id>>,
-    notarized_facts: BTreeMap<View, BTreeSet<Id>>,
     finalized: BTreeMap<View, Candidate<D>>,
     restarts: usize,
 }
@@ -57,6 +61,8 @@ struct Node {
 struct Harness {
     seed: u64,
     rng: ChaCha8Rng,
+    /// Picks torn syncs, apart from `rng`.
+    tear_rng: ChaCha8Rng,
     n: usize,
     h: usize,
     q: usize,
@@ -64,6 +70,11 @@ struct Harness {
     nodes: Vec<Node>,
     pool: Vec<(Participant, usize, Msg)>,
     known: BTreeMap<Id, Candidate<D>>,
+    /// Blocks, by payload commitment, that some honest node holds, with the parent view and
+    /// payload that each block commits to: blocks that an honest node built, and blocks that a
+    /// faulty leader published to an honest node. A node that fetches a block only keeps another
+    /// copy, because honest nodes never go offline here.
+    blocks: BTreeMap<D, (View, D)>,
     by_view: BTreeMap<View, Vec<Candidate<D>>>,
     all_final: BTreeMap<View, Candidate<D>>,
     stats: BTreeMap<&'static str, u64>,
@@ -99,7 +110,6 @@ impl Harness {
                 nullified: BTreeSet::new(),
                 echo: BTreeMap::new(),
                 notarized: BTreeMap::new(),
-                notarized_facts: BTreeMap::new(),
                 finalized: BTreeMap::new(),
                 restarts: 0,
             });
@@ -110,6 +120,7 @@ impl Harness {
         let mut harn = Self {
             seed,
             rng,
+            tear_rng: ChaCha8Rng::seed_from_u64(seed ^ TORN_SYNC_SEED),
             n,
             h,
             q,
@@ -117,6 +128,7 @@ impl Harness {
             nodes,
             pool: Vec::new(),
             known,
+            blocks: BTreeMap::new(),
             by_view: BTreeMap::new(),
             all_final: BTreeMap::new(),
             stats: BTreeMap::new(),
@@ -443,7 +455,7 @@ impl Harness {
             self.nodes[i].state.current_view()
         ));
         self.stat("restarts");
-        self.apply_inner(i, out, None);
+        self.apply_inner(i, out);
     }
 
     fn apply(&mut self, i: usize, outs: Vec<Out>) {
@@ -452,19 +464,54 @@ impl Harness {
         } else {
             None
         };
-        self.apply_inner(i, outs, cut);
+        if let Some(k) = cut {
+            // A crash in the turn. The relays before the first record ran, and the actor syncs
+            // every record before any other effect. The cut keeps the first k records, or every
+            // record and the first k effects after them.
+            self.stat("crash_cuts");
+            self.log.push(format!("node {i} CRASH CUT at position {k}"));
+            let first_record = outs
+                .iter()
+                .position(|o| matches!(o, Output::Record(_)))
+                .unwrap_or(outs.len());
+            let (mut kept, mut records, mut effects) = (Vec::new(), Vec::new(), Vec::new());
+            for (j, o) in outs.into_iter().enumerate() {
+                match o {
+                    Output::Record(_) => records.push(o),
+                    Output::Relay { .. } if j < first_record => kept.push(o),
+                    _ => effects.push(o),
+                }
+            }
+            if k < records.len() {
+                records.truncate(k);
+                kept.extend(records);
+            } else {
+                effects.truncate(k - records.len());
+                kept.extend(records);
+                kept.extend(effects);
+            }
+            self.apply_inner(i, kept);
+            self.restart(i);
+            return;
+        }
+        // A crash during the sync of the turn keeps a prefix of each journal section.
+        if self.chaos
+            && let Some(kept) = torn_sync(&outs, TORN_SYNC_RATE, &mut self.tear_rng)
+        {
+            self.stat("torn_syncs");
+            self.log
+                .push(format!("node {i} TORN SYNC kept {} outputs", kept.len()));
+            self.apply_inner(i, kept);
+            self.restart(i);
+            return;
+        }
+        self.apply_inner(i, outs);
     }
 
-    fn apply_inner(&mut self, i: usize, outs: Vec<Out>, cut: Option<usize>) {
+    fn apply_inner(&mut self, i: usize, outs: Vec<Out>) {
         let me = Participant::from_usize(i);
         let mut recorded: Vec<Vote<D>> = Vec::new();
-        for (k, o) in outs.into_iter().enumerate() {
-            if cut == Some(k) {
-                self.stat("crash_cuts");
-                self.log.push(format!("node {i} CRASH CUT at output {k}"));
-                self.restart(i);
-                return;
-            }
+        for o in outs {
             match o {
                 Output::Record(rec) => {
                     match &rec {
@@ -483,11 +530,6 @@ impl Harness {
                         }
                         Record::Notarized { candidate, .. } => {
                             self.learn(candidate);
-                            self.nodes[i]
-                                .notarized_facts
-                                .entry(candidate.view())
-                                .or_default()
-                                .insert(candidate.id());
                         }
                         Record::Finalized { candidate, signers } => {
                             self.learn(candidate);
@@ -516,6 +558,15 @@ impl Harness {
                         }
                     }
                 }
+                Output::BroadcastFinalized(c) => {
+                    self.learn(&c);
+                    for to in 0..self.h {
+                        if to != i {
+                            self.pool
+                                .push((me, to, Msg::One(Statement::Finalized(c.clone()))));
+                        }
+                    }
+                }
                 Output::BroadcastBatch(b) => {
                     for s in b.statements() {
                         if let Statement::Notarize(c)
@@ -534,14 +585,29 @@ impl Harness {
                         }
                     }
                 }
-                Output::Relay { .. } | Output::Report(_) | Output::Pruned(_) => {}
-                Output::Propose(ctx) => self.nodes[i].propose = Some(ctx.round.view()),
+                // The producer holds the block from the moment it returned the payload.
+                Output::Relay { .. } | Output::Report(_) => {}
+                Output::Pruned(v) => {
+                    // The actor aborts certify calls at or below the new floor.
+                    self.nodes[i].certify.retain(|(r, _)| r.view() > v);
+                }
+                Output::Propose(ctx) => {
+                    self.nodes[i].propose = Some((ctx.round.view(), ctx.parent));
+                }
                 Output::Verify {
                     context,
                     candidate_id,
                     ..
-                } => self.nodes[i].verify = Some((context.round.view(), candidate_id)),
-                Output::Certify { round, payload } => self.nodes[i].certify.push((round, payload)),
+                } => {
+                    self.nodes[i].verify =
+                        Some((context.round.view(), candidate_id, context.parent));
+                }
+                Output::Certify { round, payload } => {
+                    // The actor skips a request at or below the floor when it dispatches it.
+                    if round.view() > self.nodes[i].state.highest_finalized().view() {
+                        self.nodes[i].certify.push((round, payload));
+                    }
+                }
                 Output::Entered { view, .. } => {
                     self.nodes[i].propose = None;
                     self.nodes[i].verify = None;
@@ -585,38 +651,45 @@ impl Harness {
         true
     }
 
-    /// Returns whether node `i` knows the ancestry from `candidate_id` back to its highest
-    /// finalized candidate.
-    fn has_ancestry_for_app(&self, i: usize, candidate_id: &Id) -> bool {
-        let Some(cand) = self.known.get(candidate_id) else {
+    /// Records the block `payload`, built on `parent`. A payload commits to its parent, so every
+    /// record of one payload must name the same parent.
+    fn add_block(&mut self, payload: D, parent: (View, D)) {
+        if *self.blocks.entry(payload).or_insert(parent) != parent {
+            self.fail(format!("payload {payload:?} names two parents"));
+        }
+    }
+
+    /// Returns whether `certify` at node `i` can answer for the block `payload`: the
+    /// application fetches that block and the blocks of its ancestors above node `i`'s highest
+    /// finalized view, found through the parent that each block commits to, and the links end
+    /// exactly at that finalized candidate.
+    fn can_certify(&self, i: usize, payload: &D) -> bool {
+        let Some(&(mut pv, mut pp)) = self.blocks.get(payload) else {
             return false;
         };
-        let node = &self.nodes[i];
-        let fin_view = node.state.highest_finalized().view();
-        let mut pv = cand.parent_view;
-        let mut pid = cand.parent_id;
-        while pv > fin_view {
-            let known_fin = node.finalized.get(&pv).is_some_and(|fc| fc.id() == pid);
-            let known_not = node
-                .notarized_facts
-                .get(&pv)
-                .is_some_and(|ids| ids.contains(&pid));
-            if !known_fin && !known_not {
-                return false;
-            }
-            let Some(parent) = self.known.get(&pid) else {
+        let floor = self.nodes[i].state.highest_finalized();
+        while pv > floor.view() {
+            let Some(&(gv, gp)) = self.blocks.get(&pp) else {
                 return false;
             };
-            if parent.parent_view >= parent.view() {
+            if gv >= pv {
                 return false;
             }
-            pv = parent.parent_view;
-            pid = parent.parent_id;
+            (pv, pp) = (gv, gp);
         }
-        if pv == fin_view {
-            return pid == node.state.highest_finalized().id();
+        pv == floor.view() && pp == floor.payload
+    }
+
+    /// Returns the answer of `verify` at node `i` for `candidate_id` with the context parent
+    /// `parent`, or `None` while a block it needs is missing. The application rejects a block
+    /// that commits to another parent, and otherwise fetches the blocks as for `certify`.
+    fn verify_answer(&self, i: usize, candidate_id: &Id, parent: (View, D)) -> Option<bool> {
+        let payload = self.known.get(candidate_id)?.payload;
+        if *self.blocks.get(&payload)? != parent {
+            return Some(false);
         }
-        true
+        self.can_certify(i, &payload)
+            .then_some(Self::verify_ok(candidate_id))
     }
 
     fn app(&mut self) -> bool {
@@ -625,12 +698,16 @@ impl Harness {
             if node.propose.is_some() {
                 opts.push((i, 0));
             }
-            if let Some((_, id)) = node.verify
-                && self.has_ancestry_for_app(i, &id)
+            if let Some((_, id, parent)) = node.verify
+                && self.verify_answer(i, &id, parent).is_some()
             {
                 opts.push((i, 1));
             }
-            if !node.certify.is_empty() {
+            if node
+                .certify
+                .iter()
+                .any(|(_, payload)| self.can_certify(i, payload))
+            {
                 opts.push((i, 2));
             }
         }
@@ -640,28 +717,41 @@ impl Harness {
         let (i, k) = opts[self.rng.random_range(0..opts.len())];
         let out = match k {
             0 => {
-                let v = self.nodes[i].propose.take().unwrap();
+                // The application keeps the block that it builds on the context's parent.
+                let (v, parent) = self.nodes[i].propose.take().unwrap();
                 let p = if self.chaos && self.rng.random_bool(0.03) {
                     None
                 } else {
                     Some(self.fresh())
                 };
+                if let Some(p) = p {
+                    self.add_block(p, parent);
+                }
                 self.nodes[i].state.proposed(v, p)
             }
             1 => {
-                let (v, id) = self.nodes[i].verify.take().unwrap();
-                self.nodes[i].state.verified(v, id, Self::verify_ok(&id))
+                let (v, id, parent) = self.nodes[i].verify.take().unwrap();
+                let ok = self
+                    .verify_answer(i, &id, parent)
+                    .expect("verify is answerable");
+                self.nodes[i].state.verified(v, id, ok)
             }
             _ => {
                 let cv = self.nodes[i].state.current_view();
-                let above_pos = self.nodes[i]
-                    .certify
+                let ready: Vec<usize> = (0..self.nodes[i].certify.len())
+                    .filter(|&k| {
+                        let (_, payload) = self.nodes[i].certify[k];
+                        self.can_certify(i, &payload)
+                    })
+                    .collect();
+                let above_pos = ready
                     .iter()
-                    .position(|(r, _)| r.view() > cv);
+                    .copied()
+                    .find(|&k| self.nodes[i].certify[k].0.view() > cv);
                 let pos = if let Some(p) = above_pos.filter(|_| self.rng.random_bool(0.75)) {
                     p
                 } else {
-                    self.rng.random_range(0..self.nodes[i].certify.len())
+                    ready[self.rng.random_range(0..ready.len())]
                 };
                 let (round, payload) = self.nodes[i].certify.swap_remove(pos);
                 let ok = Self::certify_ok(&payload);
@@ -746,8 +836,12 @@ impl Harness {
                     self.learn(&c);
                     cands.push(c);
                 }
+                // Each recipient gets the block of the candidate sent to it. No other faulty
+                // candidate is published.
                 for to in 0..self.h {
                     let c = cands[self.rng.random_range(0..cands.len())].clone();
+                    let parent = (c.parent_view, self.known[&c.parent_id].payload);
+                    self.add_block(c.payload, parent);
                     self.pool.push((from, to, Msg::One(Statement::Notarize(c))));
                 }
                 self.stat("byz_forks");
@@ -879,7 +973,7 @@ impl Harness {
                 let r = if self.rng.random_bool(0.5) {
                     TimeoutReason::Leader
                 } else {
-                    TimeoutReason::Advance
+                    TimeoutReason::Certification
                 };
                 self.timeout(i, r);
             } else if roll < 95 {
@@ -946,7 +1040,7 @@ impl Harness {
                 }
                 if self.pool.is_empty() && round % 2 == 1 {
                     for i in 0..self.h {
-                        self.timeout(i, TimeoutReason::Advance);
+                        self.timeout(i, TimeoutReason::Certification);
                     }
                 }
             }
@@ -982,6 +1076,7 @@ fn fuzz_n4_coordinated_byz_restarts_and_crash_cuts() {
     let stats = run_fuzz(4, 1, 0..1000, 500);
     assert!(*stats.get("d12_finalize_without_own_notarize").unwrap_or(&0) > 0);
     assert!(*stats.get("crash_cuts").unwrap_or(&0) > 0);
+    assert!(*stats.get("torn_syncs").unwrap_or(&0) > 0);
     assert!(*stats.get("restarts").unwrap_or(&0) > 0);
     assert!(*stats.get("byz_forks").unwrap_or(&0) > 0);
     assert!(*stats.get("certify_above_cv").unwrap_or(&0) > 0);
@@ -995,6 +1090,8 @@ fn fuzz_n5_n6_coordinated_byz_restarts_and_crash_cuts() {
     let s6 = run_fuzz(6, 1, 0..250, 700);
     assert!(*s5.get("crash_cuts").unwrap_or(&0) > 0);
     assert!(*s6.get("crash_cuts").unwrap_or(&0) > 0);
+    assert!(*s5.get("torn_syncs").unwrap_or(&0) > 0);
+    assert!(*s6.get("torn_syncs").unwrap_or(&0) > 0);
 }
 
 #[test]
@@ -1002,6 +1099,7 @@ fn fuzz_n7_coordinated_byz_restarts_and_crash_cuts() {
     let stats = run_fuzz(7, 2, 0..350, 800);
     assert!(*stats.get("d12_finalize_without_own_notarize").unwrap_or(&0) > 0);
     assert!(*stats.get("crash_cuts").unwrap_or(&0) > 0);
+    assert!(*stats.get("torn_syncs").unwrap_or(&0) > 0);
     assert!(*stats.get("byz_forks").unwrap_or(&0) > 0);
 }
 
