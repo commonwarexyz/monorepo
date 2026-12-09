@@ -4,7 +4,7 @@
 //! below `q`. A word has nine bits more than `q`, so kernels let coefficients grow past `q` and
 //! document the bound of every input and output.
 
-use commonware_simd::Simd;
+use commonware_simd::{Neon, Operation, Simd};
 
 /// The modulus `q = 2^23 - 2^13 + 1`.
 pub const Q: u32 = 8_380_417;
@@ -60,17 +60,40 @@ pub const fn shoup(w: u32) -> u32 {
 /// one, so `a * w - t * q` is in `[0, 2q)` and its low 32 bits are exact.
 #[inline(always)]
 pub fn mul_shoup<S: Simd>(simd: S, a: S::U32, w: S::U32, w_shoup: S::U32) -> S::U32 {
-    // The high word of `2a * w_shoup` is the quotient. The even lanes give it in the low word
-    // of each quadword after a shift, and the odd lanes give it in the high word directly.
-    let doubled = simd.u32_add(a, a);
-    let even = simd.u64_shr::<32>(simd.u32_mul_even(doubled, w_shoup));
-    let odd = simd.u32_mul_odd(doubled, w_shoup);
-    let high_words = simd.u64_as_u32(simd.u64_splat(0xffff_ffff_0000_0000));
-    let quotient = simd.u32_select(high_words, simd.u64_as_u32(odd), simd.u64_as_u32(even));
+    let quotient = simd.execute(ShoupQuotient::<S>(a, w_shoup));
     simd.u32_sub(
         simd.u32_mul(a, w),
         simd.u32_mul(quotient, simd.u32_splat(Q)),
     )
+}
+
+/// Computes `floor(a * w_shoup / 2^31)` in each lane, for lanes below `2^31`.
+struct ShoupQuotient<S: Simd>(S::U32, S::U32);
+
+impl<S: Simd> Operation<S> for ShoupQuotient<S> {
+    type Output = S::U32;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> S::U32 {
+        let Self(a, w_shoup) = self;
+
+        // The high word of `2a * w_shoup` is the quotient. The even lanes give it in the low
+        // word of each quadword after a shift, and the odd lanes give it in the high word
+        // directly.
+        let doubled = simd.u32_add(a, a);
+        let even = simd.u64_shr::<32>(simd.u32_mul_even(doubled, w_shoup));
+        let odd = simd.u32_mul_odd(doubled, w_shoup);
+        let high_words = simd.u64_as_u32(simd.u64_splat(0xffff_ffff_0000_0000));
+        simd.u32_select(high_words, simd.u64_as_u32(odd), simd.u64_as_u32(even))
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S) -> S::U32
+    where
+        S: Neon,
+    {
+        simd.u32_doubling_mul_high(self.0, self.1)
+    }
 }
 
 /// Subtracts `q` from each lane that is at least `q`.
