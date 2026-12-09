@@ -26,6 +26,19 @@
 //! reader that selects an unpublished page always gets the page or the batch's error. The cache
 //! takes its lock before any batch's lock, and holds batches weakly so a finished or dropped
 //! batch never needs the cache lock.
+//!
+//! # Retired Blobs
+//!
+//! Every handle that reads a blob through the cache holds the blob's [PageLease]. Dropping the
+//! last one retires the blob: no reader can reach its cached pages again, so they only await
+//! removal. The drop removes none of them, so its cost does not depend on how many pages the
+//! blob has cached.
+//!
+//! The cache keeps a list of each blob's resident pages ([Residency]) and removes a retired
+//! blob's pages one at a time. Each insert, and each cached page a warm marks expected, first
+//! removes one page of the oldest retired blob that still has one ([Cache::reclaim]). Retired
+//! pages thus leave at least as fast as new pages arrive, and a cache that takes no new pages
+//! keeps them in slots nothing else needs.
 
 use super::{
     CHECKSUM_SIZE, WarmError, get_page_with_checksum_from_blob, physical_page,
@@ -639,8 +652,8 @@ struct Cache {
     residency: Residency,
 
     /// The blobs whose last handle dropped while they had resident pages, oldest first. No handle
-    /// can read or cache their pages again, and each insert removes one page of the first blob
-    /// that still has one.
+    /// can read or cache their pages again, and each insert, and each resident page marked
+    /// expected, removes one page of the first blob that still has one.
     retired: VecDeque<u64>,
 }
 
@@ -705,17 +718,17 @@ impl Residency {
         }
     }
 
-    /// Record that `slot` holds a page of `blob_id`. `prior` is the blob whose page the slot held
-    /// before, if any. An empty slot joins the head of `blob_id`'s list, and one that held another
-    /// blob's page moves there from that blob's list. A slot that held a page of `blob_id` keeps
-    /// its place.
-    fn link(&mut self, slot: usize, blob_id: u64, prior: Option<u64>) {
+    /// Record that slot `index` holds a page of `blob_id`. `prior` is the blob whose page the
+    /// slot held before, if any. An empty slot joins the head of `blob_id`'s list, and one that
+    /// held another blob's page moves there from that blob's list. A slot that held a page of
+    /// `blob_id` keeps its place.
+    fn link(&mut self, index: u32, blob_id: u64, prior: Option<u64>) {
+        let slot: usize = Widen::widen(index);
         match prior {
             Some(prior) if prior == blob_id => return,
             Some(prior) => self.unlink(slot, prior),
             None => {}
         }
-        let index = u32::try_from(slot).expect("slot index must fit a u32");
         let head = self.heads.insert(blob_id, index).unwrap_or(NONE);
         if head != NONE {
             self.links[Widen::widen(head)].prev = index;
@@ -1468,27 +1481,33 @@ impl Cache {
         let page_size: usize = self.page_size.widen();
         assert_eq!(page.len(), page_size);
         self.reclaim();
-        let (slot, buf, prior) = self
+        let cache::SlotEntry {
+            slot,
+            value: buf,
+            prior,
+        } = self
             .cache
             .get_or_insert_mut_with_prior_key((blob_id, page_num), || IoBufMut::zeroed(page_size));
         buf.as_mut().copy_from_slice(page);
+        let index = u32::try_from(slot).expect("slot index must fit a u32");
         let hint = self.hint_index(blob_id, page_num);
-        self.hints[hint] = u32::try_from(slot).unwrap_or(u32::MAX);
+        self.hints[hint] = index;
         self.residency
-            .link(slot, blob_id, prior.map(|(prior, _)| prior));
+            .link(index, blob_id, prior.map(|(prior, _)| prior));
     }
 
     /// Remove one page of the oldest retired blob that still has a resident page, freeing its
     /// slot.
     ///
     /// A blob id is leased once and a retired blob has no handle, so nothing reads or caches a
-    /// retired blob's pages and they only await removal. Every insert removes one before it
-    /// takes a slot, so retired pages leave at least as fast as new pages arrive, and a cache
-    /// that takes no inserts keeps them in slots nothing else needs.
+    /// retired blob's pages and they only await removal. Every insert, and every [Self::expect]
+    /// of a resident page, removes one before it can take a slot, so retired pages leave at least
+    /// as fast as new pages arrive, and a cache that takes no new pages keeps them in slots
+    /// nothing else needs.
     ///
     /// A retired blob left without a page, by this removal or by inserts that displaced its
     /// pages, is forgotten the next time it is at the front, so each retirement adds at most one
-    /// such step to a later insert.
+    /// such step to a later call.
     fn reclaim(&mut self) {
         while let Some(&blob_id) = self.retired.front() {
             let Some(slot) = self.residency.pop_head(blob_id) else {
@@ -1510,27 +1529,49 @@ impl Cache {
         let page_size: usize = self.page_size.widen();
         assert_eq!(page.len(), page_size);
         self.reclaim();
-        let (slot, buf, prior, evicted) = self
+        let cache::ExpectedEntry {
+            slot,
+            value: buf,
+            prior,
+            evicted,
+        } = self
             .cache
             .get_or_insert_mut_expected_with_prior_key((blob_id, page_num), || {
                 IoBufMut::zeroed(page_size)
             });
         buf.as_mut().copy_from_slice(page);
+        let index = u32::try_from(slot).expect("slot index must fit a u32");
         let hint = self.hint_index(blob_id, page_num);
-        self.hints[hint] = u32::try_from(slot).unwrap_or(u32::MAX);
-        if let Some((freed, (owner, _))) = evicted {
+        self.hints[hint] = index;
+        if let Some(cache::Evicted {
+            slot: freed,
+            key: (owner, _),
+        }) = evicted
+        {
             self.residency.unlink(freed, owner);
         }
         self.residency
-            .link(slot, blob_id, prior.map(|(prior, _)| prior));
+            .link(index, blob_id, prior.map(|(prior, _)| prior));
     }
 
     /// Mark the page expected if it is resident (see
-    /// [cache::Cache::expect_returning_evicted]). A page evicted to make room leaves its blob's
-    /// list. Returns whether the page is resident.
+    /// [cache::Cache::expect_returning_evicted]). A resident page can move into a full Main, so
+    /// for one the call first removes one page of a retired blob, if any remains, as an insert
+    /// does. A page evicted to make room leaves its blob's list. Returns whether the page is
+    /// resident.
     fn expect(&mut self, blob_id: u64, page_num: u64) -> bool {
-        let (resident, evicted) = self.cache.expect_returning_evicted(&(blob_id, page_num));
-        if let Some((freed, (owner, _))) = evicted {
+        let key = (blob_id, page_num);
+
+        // A page that is not resident takes no slot, so it removes no retired page.
+        if !self.retired.is_empty() && self.cache.contains(&key) {
+            self.reclaim();
+        }
+        let (resident, evicted) = self.cache.expect_returning_evicted(&key);
+        if let Some(cache::Evicted {
+            slot: freed,
+            key: (owner, _),
+        }) = evicted
+        {
             self.residency.unlink(freed, owner);
         }
         resident
@@ -5130,6 +5171,35 @@ mod tests {
         assert!(cache_ref.is_cached(live_id, 0));
         assert!(!cache_ref.is_cached(live_id, 1));
         assert_eq!(cache_ref.cache.read().cache.len(), 1);
+        cache_ref.cache.read().check_residency();
+    }
+
+    /// Marking a page expected can move it from Small into a full Main. With a retired page
+    /// resident, the call removes that page first, so the move displaces no leased blob's page.
+    #[test]
+    fn test_expect_removes_a_retired_page_before_taking_a_slot() {
+        // Capacity 20 splits into 2 Small and 18 Main slots. The live blob's first two pages
+        // stay in Small, and its other pages and the retired blob's fill Main.
+        let page_size: usize = PAGE_SIZE.widen();
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(20));
+        let live = PageLease::new(cache_ref.clone());
+        let retired = PageLease::new(cache_ref.clone());
+        let live_id = live.id();
+        live.cache(&vec![1; page_size * 10], 0);
+        retired.cache(&vec![1; page_size * 10], 0);
+        drop(retired);
+        assert_eq!(cache_ref.retired_pages(), 10);
+
+        // Page 0 moves to Main in the slot a retired page gave up.
+        assert!(cache_ref.cache.write().expect(live_id, 0));
+        assert_eq!(cache_ref.cache.read().resident(live_id), 10);
+        assert_eq!(cache_ref.retired_pages(), 9);
+        cache_ref.cache.read().check_residency();
+
+        // A page that is not resident takes no slot, so the call removes no retired page.
+        assert!(!cache_ref.cache.write().expect(live_id, 10));
+        assert_eq!(cache_ref.retired_pages(), 9);
+        assert_eq!(cache_ref.cache.read().resident(live_id), 10);
         cache_ref.cache.read().check_residency();
     }
 

@@ -122,6 +122,45 @@ pub struct Cache<K, V> {
     ghost: GhostQueue<K>,
 }
 
+/// The entry [Cache::get_or_insert_mut_with_prior_key] returns for its key, with the key its
+/// slot held before.
+#[derive(Debug)]
+pub struct SlotEntry<'a, K, V> {
+    /// The slot that holds the key.
+    pub slot: usize,
+    /// The key's value.
+    pub value: &'a mut V,
+    /// A key for the entry that held `slot` before the call, if one was live. On a hit that is
+    /// the caller's key, and the cache keeps its stored key. On a miss it is the resident
+    /// evicted to make room. A miss into vacant or freed capacity leaves it `None`.
+    pub prior: Option<K>,
+}
+
+/// A resident evicted to make room for another, as [Cache::expect_returning_evicted] and
+/// [Cache::get_or_insert_mut_expected_with_prior_key] report it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evicted<K> {
+    /// The slot the resident held, which is free after the call.
+    pub slot: usize,
+    /// The resident's key.
+    pub key: K,
+}
+
+/// The entry [Cache::get_or_insert_mut_expected_with_prior_key] returns for its key, with what
+/// the call displaced.
+#[derive(Debug)]
+pub struct ExpectedEntry<'a, K, V> {
+    /// The slot that holds the key.
+    pub slot: usize,
+    /// The key's value.
+    pub value: &'a mut V,
+    /// A key for the entry that held `slot` before the call (see [SlotEntry::prior]).
+    pub prior: Option<K>,
+    /// The resident evicted from another slot, which happens only when the key was resident in
+    /// Small and moved to a full Main (see [Cache::expect]).
+    pub evicted: Option<Evicted<K>>,
+}
+
 impl<K: Hash + Eq, V> Cache<K, V> {
     /// Creates an empty cache with room for `capacity` residents.
     pub fn new(capacity: NonZeroUsize) -> Self {
@@ -314,10 +353,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     }
 
     /// Like [Self::get_or_insert_mut], and also returns a key for the entry that
-    /// held the returned slot before this call, if one was live. On a hit that
-    /// is the caller's `key`, and the cache keeps its stored key. On a miss it
-    /// is the resident evicted to make room for `key`. A miss into vacant or
-    /// freed capacity returns `None`.
+    /// held the returned slot before this call (see [SlotEntry]).
     ///
     /// Callers that track entries by slot use the returned key to retire what
     /// they recorded for the slot's previous entry. An evicted key is cloned,
@@ -326,7 +362,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         &mut self,
         key: K,
         make: F,
-    ) -> (usize, &mut V, Option<K>)
+    ) -> SlotEntry<'_, K, V>
     where
         K: Clone,
     {
@@ -338,7 +374,11 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             }
             None => self.insert(key, hash, None, make, K::clone),
         };
-        (slot, &mut self.slots[slot].value, prior)
+        SlotEntry {
+            slot,
+            value: &mut self.slots[slot].value,
+            prior,
+        }
     }
 
     /// Like [Self::get_or_insert_mut], for a key the caller expects to request soon but has not
@@ -383,29 +423,26 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         (slot, &mut self.slots[slot].value)
     }
 
-    /// Like [Self::get_or_insert_mut_expected], and also returns what the call displaced.
+    /// Like [Self::get_or_insert_mut_expected], and also returns what the call displaced (see
+    /// [ExpectedEntry]).
     ///
-    /// The key is for the entry that held the returned slot before this call, as
-    /// [Self::get_or_insert_mut_with_prior_key] returns it. The pair is the slot and key of a
-    /// resident evicted from another slot, which happens only when `key` was resident in Small
-    /// and moved to a full Main (see [Self::expect]). That slot is free afterwards.
-    ///
-    /// Callers that track entries by slot use both to retire what they recorded. Evicted keys
-    /// are cloned.
+    /// Callers that track entries by slot use the prior key and the evicted resident to retire
+    /// what they recorded. Evicted keys are cloned.
     pub fn get_or_insert_mut_expected_with_prior_key<F: FnOnce() -> V>(
         &mut self,
         key: K,
         make: F,
-    ) -> (usize, &mut V, Option<K>, Option<(usize, K)>)
+    ) -> ExpectedEntry<'_, K, V>
     where
         K: Clone,
     {
         let hash = self.hasher.hash_one(&key);
         let (slot, prior, evicted) = match self.find_slot_hashed(&key, hash) {
             Some(slot) => {
-                let evicted = self
-                    .expect_resident(slot)
-                    .map(|freed| (freed, self.slots[freed].key.clone()));
+                let evicted = self.expect_resident(slot).map(|freed| Evicted {
+                    slot: freed,
+                    key: self.slots[freed].key.clone(),
+                });
                 (slot, Some(key), evicted)
             }
             None => {
@@ -414,7 +451,12 @@ impl<K: Hash + Eq, V> Cache<K, V> {
                 (slot, prior, None)
             }
         };
-        (slot, &mut self.slots[slot].value, prior, evicted)
+        ExpectedEntry {
+            slot,
+            value: &mut self.slots[slot].value,
+            prior,
+            evicted,
+        }
     }
 
     /// Marks a resident `key` as expected to be requested soon, returning whether it is resident.
@@ -432,21 +474,22 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         true
     }
 
-    /// Like [Self::expect], and also returns the slot and key of the Main resident evicted to
-    /// make room for a Small resident, if any. That slot is free afterwards.
+    /// Like [Self::expect], and also returns the Main resident evicted to make room for a Small
+    /// resident, if any.
     ///
-    /// Callers that track entries by slot use the pair to retire what they recorded for the
-    /// evicted entry. The evicted key is cloned.
-    pub fn expect_returning_evicted(&mut self, key: &K) -> (bool, Option<(usize, K)>)
+    /// Callers that track entries by slot use it to retire what they recorded for the evicted
+    /// entry. The evicted key is cloned.
+    pub fn expect_returning_evicted(&mut self, key: &K) -> (bool, Option<Evicted<K>>)
     where
         K: Clone,
     {
         let Some(slot) = self.find_slot(key) else {
             return (false, None);
         };
-        let evicted = self
-            .expect_resident(slot)
-            .map(|freed| (freed, self.slots[freed].key.clone()));
+        let evicted = self.expect_resident(slot).map(|freed| Evicted {
+            slot: freed,
+            key: self.slots[freed].key.clone(),
+        });
         (true, evicted)
     }
 
@@ -1575,7 +1618,7 @@ mod tests {
 
         // A Small resident moves to the full Main, evicting a Main resident whose slot is freed.
         let (resident, evicted) = cache.expect_returning_evicted(&2);
-        let (freed, key) = evicted.unwrap();
+        let Evicted { slot: freed, key } = evicted.unwrap();
         assert!(resident && (10..100).contains(&key));
         assert!(!cache.contains(&key) && cache.contains(&2));
         assert_eq!(cache.key_at(freed), None);
@@ -1583,13 +1626,23 @@ mod tests {
         cache.check_invariants();
 
         // A hit on a Main resident reports the key itself and evicts nothing.
-        let (slot, _, prior, evicted) = cache.get_or_insert_mut_expected_with_prior_key(60, || 0);
+        let ExpectedEntry {
+            slot,
+            prior,
+            evicted,
+            ..
+        } = cache.get_or_insert_mut_expected_with_prior_key(60, || 0);
         assert_eq!(cache.key_at(slot), Some(&60));
         assert_eq!((prior, evicted), (Some(60), None));
 
         // Main is full, so a missing key replaces a Main resident in the slot it returns, even
         // with a free slot available.
-        let (slot, _, prior, evicted) = cache.get_or_insert_mut_expected_with_prior_key(1000, || 0);
+        let ExpectedEntry {
+            slot,
+            prior,
+            evicted,
+            ..
+        } = cache.get_or_insert_mut_expected_with_prior_key(1000, || 0);
         let replaced = prior.unwrap();
         assert!(replaced != 1000 && !cache.contains(&replaced));
         assert_eq!(cache.key_at(slot), Some(&1000));
@@ -1597,8 +1650,13 @@ mod tests {
 
         // A hit on a Small resident reports the key itself and the Main resident it evicted
         // from another slot.
-        let (slot, _, prior, evicted) = cache.get_or_insert_mut_expected_with_prior_key(3, || 0);
-        let (freed, key) = evicted.unwrap();
+        let ExpectedEntry {
+            slot,
+            prior,
+            evicted,
+            ..
+        } = cache.get_or_insert_mut_expected_with_prior_key(3, || 0);
+        let Evicted { slot: freed, key } = evicted.unwrap();
         assert_eq!(prior, Some(3));
         assert!(freed != slot && !cache.contains(&key));
         assert_eq!(cache.key_at(freed), None);
@@ -1606,7 +1664,8 @@ mod tests {
 
         // A missing key that takes unused capacity displaces nothing.
         let mut cache = Cache::<u64, u64>::new(NZUsize!(100));
-        let (_, _, prior, evicted) = cache.get_or_insert_mut_expected_with_prior_key(7, || 0);
+        let ExpectedEntry { prior, evicted, .. } =
+            cache.get_or_insert_mut_expected_with_prior_key(7, || 0);
         assert_eq!((prior, evicted), (None, None));
         cache.check_invariants();
     }
@@ -1991,27 +2050,35 @@ mod tests {
         // Capacity two splits into one Small and one Main slot. Misses into vacant capacity report
         // nothing, and a hit reports the key itself.
         let mut cache = Cache::new(NZUsize!(2));
-        let (small, _, prior) = cache.get_or_insert_mut_with_prior_key(1u64, || 0u64);
+        let SlotEntry {
+            slot: small, prior, ..
+        } = cache.get_or_insert_mut_with_prior_key(1u64, || 0u64);
         assert_eq!(prior, None);
-        let (main, _, prior) = cache.get_or_insert_mut_with_prior_key(2, || 0);
+        let SlotEntry {
+            slot: main, prior, ..
+        } = cache.get_or_insert_mut_with_prior_key(2, || 0);
         assert_eq!(prior, None);
-        let (slot, _, prior) = cache.get_or_insert_mut_with_prior_key(1, || unreachable!());
+        let SlotEntry { slot, prior, .. } =
+            cache.get_or_insert_mut_with_prior_key(1, || unreachable!());
         assert_eq!((slot, prior), (small, Some(1)));
 
         // The young hit earned no promotion, so a new key evicts the Small resident, and the
         // evicted key enters Ghost.
-        let (slot, _, prior) = cache.get_or_insert_mut_with_prior_key(3, || unreachable!());
+        let SlotEntry { slot, prior, .. } =
+            cache.get_or_insert_mut_with_prior_key(3, || unreachable!());
         assert_eq!((slot, prior), (small, Some(1)));
 
         // The Ghost hit admits the key to Main, evicting the Main resident.
-        let (slot, _, prior) = cache.get_or_insert_mut_with_prior_key(1, || unreachable!());
+        let SlotEntry { slot, prior, .. } =
+            cache.get_or_insert_mut_with_prior_key(1, || unreachable!());
         assert_eq!((slot, prior), (main, Some(2)));
         assert!(!cache.contains(&2) && cache.contains(&1) && cache.contains(&3));
 
         // A freed slot keeps a stale key that belongs to no resident, so reusing it reports
         // nothing.
         assert!(cache.remove(&3));
-        let (slot, _, prior) = cache.get_or_insert_mut_with_prior_key(4, || unreachable!());
+        let SlotEntry { slot, prior, .. } =
+            cache.get_or_insert_mut_with_prior_key(4, || unreachable!());
         assert_eq!((slot, prior), (small, None));
         cache.check_invariants();
 
@@ -2019,7 +2086,8 @@ mod tests {
         // reports nothing, even for a key equal to the placeholder.
         let mut cache = Cache::new(NZUsize!(2));
         cache.prefill(|| 0u64);
-        let (_, _, prior) = cache.get_or_insert_mut_with_prior_key(0u64, || unreachable!());
+        let SlotEntry { prior, .. } =
+            cache.get_or_insert_mut_with_prior_key(0u64, || unreachable!());
         assert_eq!(prior, None);
         cache.check_invariants();
     }

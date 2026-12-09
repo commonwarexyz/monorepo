@@ -131,7 +131,11 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 // or nothing when the key took unused capacity.
                 let present = cache.contains(&key);
                 let len = cache.len();
-                let (slot, stored, prior) = cache.get_or_insert_mut_with_prior_key(key, || value);
+                let SlotEntry {
+                    slot,
+                    value: stored,
+                    prior,
+                } = cache.get_or_insert_mut_with_prior_key(key, || value);
                 *stored = value;
                 assert_eq!(cache.key_at(slot), Some(&key));
                 if present {
@@ -221,7 +225,11 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 if present {
                     check_expected(&cache, &key, referenced);
                 }
-                if let Some((freed, evicted)) = evicted {
+                if let Some(Evicted {
+                    slot: freed,
+                    key: evicted,
+                }) = evicted
+                {
                     assert!(present && evicted != key);
                     assert_eq!(cache.len(), len - 1);
                     assert_eq!(cache.key_at(freed), None);
@@ -237,12 +245,20 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 // resident from another slot.
                 let (present, len) = (cache.contains(&key), cache.len());
                 let referenced = main_reference(&cache, &key);
-                let (slot, stored, prior, evicted) =
-                    cache.get_or_insert_mut_expected_with_prior_key(key, || value);
+                let ExpectedEntry {
+                    slot,
+                    value: stored,
+                    prior,
+                    evicted,
+                } = cache.get_or_insert_mut_expected_with_prior_key(key, || value);
                 *stored = value;
                 assert_eq!(cache.key_at(slot), Some(&key));
                 check_expected(&cache, &key, referenced);
-                if let Some((freed, evicted)) = evicted {
+                if let Some(Evicted {
+                    slot: freed,
+                    key: evicted,
+                }) = evicted
+                {
                     assert!(present && freed != slot && evicted != key);
                     assert_eq!(cache.len(), len - 1);
                     assert_eq!(cache.key_at(freed), None);
