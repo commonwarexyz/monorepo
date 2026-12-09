@@ -10,7 +10,7 @@
 //! ```
 
 use crate::types::Digest;
-pub use crate::types::Era;
+pub use crate::types::{Dissemination, Era};
 use commonware_consensus::{
     simplex::scheme,
     types::{Epoch, FixedEpocher},
@@ -65,11 +65,17 @@ pub const CERTIFICATE_CHANNEL: u64 = 1;
 /// Channel that consensus fetches missing certificates on.
 pub const RESOLVER_CHANNEL: u64 = 2;
 
-/// Channel that marshal fetches missing blocks and finalizations on.
+/// Channel that standard marshal fetches missing blocks and finalizations on.
 pub const BACKFILL_CHANNEL: u64 = 3;
 
-/// Channel that proposed blocks are broadcast on.
+/// Channel that standard marshal broadcasts proposed blocks on.
 pub const BROADCAST_CHANNEL: u64 = 4;
+
+/// Channel that coding marshal fetches missing blocks and finalizations on.
+pub const CODING_BACKFILL_CHANNEL: u64 = 5;
+
+/// Channel that coding marshal disperses and gossips erasure-coded shards on.
+pub const SHARDS_CHANNEL: u64 = 6;
 
 /// Messages per second one peer may send on one channel.
 pub const MESSAGE_RATE: Quota = Quota::per_second(NZU32!(128));
@@ -126,9 +132,14 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Returns a fixed-upgrade plan that switches from [Era::Classical] to [Era::MlDsa] at
-    /// `upgrade_epoch`.
+    /// Returns a fixed-upgrade plan that switches from [Era::Classical] + [Dissemination::Standard]
+    /// to [Era::MlDsa] + [Dissemination::Coding] at `upgrade_epoch`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `upgrade_epoch` is zero.
     pub const fn fixed(epoch_length: NonZeroU64, upgrade_epoch: Epoch) -> Self {
+        assert!(!upgrade_epoch.is_zero(), "upgrade_epoch must be non-zero");
         Self {
             epoch_length,
             mode: Mode::Fixed { upgrade_epoch },
@@ -165,6 +176,27 @@ impl Plan {
                 }
                 let digest = Sha256::hash(&[parent.as_ref(), &epoch.get().to_be_bytes()]);
                 Era::ALL[usize::from(digest.as_ref()[0]) % Era::ALL.len()]
+            }
+        }
+    }
+
+    /// Returns the marshal dissemination mode `epoch` runs under, given the digest of its
+    /// boundary parent block.
+    pub fn dissemination(&self, epoch: Epoch, parent: Digest) -> Dissemination {
+        match self.mode {
+            Mode::Fixed { upgrade_epoch } => {
+                if epoch.get() < upgrade_epoch.get() {
+                    Dissemination::Standard
+                } else {
+                    Dissemination::Coding
+                }
+            }
+            Mode::Random => {
+                if epoch.is_zero() {
+                    return Dissemination::Standard;
+                }
+                let digest = Sha256::hash(&[parent.as_ref(), &epoch.get().to_be_bytes()]);
+                Dissemination::ALL[usize::from(digest.as_ref()[1]) % Dissemination::ALL.len()]
             }
         }
     }
@@ -229,13 +261,17 @@ mod tests {
     #[test]
     fn era_changes_at_the_upgrade_epoch() {
         let genesis = Block::genesis().digest();
-        for (epoch, era) in [
-            (0, Era::Classical),
-            (1, Era::Classical),
-            (2, Era::MlDsa),
-            (9, Era::MlDsa),
+        for (epoch, era, dissemination) in [
+            (0, Era::Classical, Dissemination::Standard),
+            (1, Era::Classical, Dissemination::Standard),
+            (2, Era::MlDsa, Dissemination::Coding),
+            (9, Era::MlDsa, Dissemination::Coding),
         ] {
             assert_eq!(FIXED.era(Epoch::new(epoch), genesis), era);
+            assert_eq!(
+                FIXED.dissemination(Epoch::new(epoch), genesis),
+                dissemination
+            );
         }
     }
 

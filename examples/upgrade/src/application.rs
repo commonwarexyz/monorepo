@@ -1,6 +1,7 @@
-//! Propose and verify blocks, and follow the finalized chain.
+//! Propose and verify blocks, and follow the finalized chain across standard and coding
+//! epochs.
 
-use crate::types::{Block, Digest, PublicKey, Scheme};
+use crate::types::{Block, CodingBlock, CodingContext, Digest, PublicKey, Scheme};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Application as ConsensusApplication, Heightable as _, Reporter,
@@ -33,11 +34,44 @@ const MAX_BLOCK_TIMESTAMP_MS: u64 = 7_258_118_400_000;
 /// milliseconds. Blocks farther ahead sleep until the local clock enters this window.
 const MAX_LEAD: u64 = 5_000;
 
+/// Waits until [BLOCK_INTERVAL] has passed since `parent_timestamp` and returns a valid proposal
+/// timestamp.
+async fn next_timestamp<E: Clock>(context: &E, parent_timestamp: u64) -> Option<u64> {
+    let now = context.current().epoch_millis();
+    let earliest = parent_timestamp.checked_add(BLOCK_INTERVAL)?;
+    if earliest > MAX_BLOCK_TIMESTAMP_MS {
+        return None;
+    }
+    if now < earliest {
+        context.sleep(Duration::from_millis(earliest - now)).await;
+    }
+    let timestamp = context.current().epoch_millis().max(earliest);
+    (timestamp <= MAX_BLOCK_TIMESTAMP_MS).then_some(timestamp)
+}
+
+/// Checks deterministic timestamp bounds and waits until the local clock enters [MAX_LEAD].
+async fn verify_timestamp<E: Clock>(context: &E, parent_timestamp: u64, timestamp: u64) -> bool {
+    // Reject only on deterministic protocol rules. Never reject on the local clock: verify
+    // gates certification, which Simplex requires to be deterministic across validators.
+    if timestamp <= parent_timestamp || timestamp > MAX_BLOCK_TIMESTAMP_MS {
+        return false;
+    }
+
+    // Wait until the local clock enters the lead window. If the block is dated too far
+    // ahead, consensus cancels this future when the view times out or finalization retires
+    // the round. The cap above keeps this SystemTime addition in range on every platform.
+    let deadline =
+        SystemTime::UNIX_EPOCH + Duration::from_millis(timestamp.saturating_sub(MAX_LEAD));
+    context.sleep_until(deadline).await;
+    true
+}
+
 /// Application of the example. Its blocks carry no transactions.
 ///
-/// Wrapped by marshal's [Inline](commonware_consensus::marshal::standard::Inline), it proposes
-/// and verifies blocks for the consensus engine of each epoch. As marshal's reporter, it
-/// receives every finalized block in order. Clones share what it was delivered.
+/// Wrapped by `marshal::standard::Inline` for standard epochs and via [CodingApplication] by
+/// `marshal::coding::Marshaled` for coding epochs, it proposes and verifies blocks for each
+/// epoch's engine. As the reporter of both marshals, it receives every finalized block in
+/// contiguous height order. Clones share what it was delivered.
 #[derive(Clone, Default)]
 pub struct Application {
     delivered: Arc<Mutex<Option<Delivered>>>,
@@ -59,6 +93,11 @@ impl Application {
         Self::default()
     }
 
+    /// Returns a handle that shares this application's delivered state for `marshal::coding`.
+    pub fn coding(&self) -> CodingApplication {
+        CodingApplication(self.clone())
+    }
+
     /// Returns the height of the first finalized block marshal delivered since the node
     /// started, if any. Every height from it through [Application::tip] was delivered in order.
     pub fn first(&self) -> Option<Height> {
@@ -69,6 +108,24 @@ impl Application {
     /// the node started, if any.
     pub fn tip(&self) -> Option<(Height, Digest)> {
         self.delivered.lock().map(|delivered| delivered.tip)
+    }
+
+    /// Records a finalized block delivered by either marshal, asserting contiguous height order.
+    fn record_delivery(&self, height: Height, digest: Digest) {
+        let tip = (height, digest);
+        info!(%height, digest = %tip.1, "finalized block");
+        let mut delivered = self.delivered.lock();
+        match delivered.as_mut() {
+            None => *delivered = Some(Delivered { first: height, tip }),
+            Some(delivered) => {
+                assert_eq!(
+                    height,
+                    delivered.tip.0.next(),
+                    "marshal must deliver each block one height above the last"
+                );
+                delivered.tip = tip;
+            }
+        }
     }
 }
 
@@ -84,24 +141,8 @@ impl<E: Clock> ConsensusApplication<E> for Application {
         mut ancestry: impl Ancestry<Self::Block>,
         (): Self::Input,
     ) -> Option<Digested<Self::Block>> {
-        // The stream starts with the block to extend.
         let parent = ancestry.next().await?;
-
-        // Wait until the block interval has passed since the parent.
-        let now = context.current().epoch_millis();
-        let earliest = parent.inner().timestamp.checked_add(BLOCK_INTERVAL)?;
-        if earliest > MAX_BLOCK_TIMESTAMP_MS {
-            return None;
-        }
-        if now < earliest {
-            context.sleep(Duration::from_millis(earliest - now)).await;
-        }
-
-        // A timestamp after the parent's keeps the block valid when the local clock is behind.
-        let timestamp = context.current().epoch_millis().max(earliest);
-        if timestamp > MAX_BLOCK_TIMESTAMP_MS {
-            return None;
-        }
+        let timestamp = next_timestamp(&context, parent.inner().timestamp).await?;
         let block = Block::new(parent.digest(), parent.height().next(), timestamp);
         Some(Digested::compute(block, &Sequential).await)
     }
@@ -111,26 +152,10 @@ impl<E: Clock> ConsensusApplication<E> for Application {
         (context, _): (E, Self::Context),
         mut ancestry: impl Ancestry<Self::Block>,
     ) -> bool {
-        // The stream starts with the block to verify, then its parent. Marshal has already
-        // checked that the block names the parent and sits one height above it.
         let (Some(block), Some(parent)) = (ancestry.next().await, ancestry.next().await) else {
             return false;
         };
-
-        // Reject only on deterministic protocol rules. Never reject on the local clock: verify
-        // gates certification, which Simplex requires to be deterministic across validators.
-        let timestamp = block.inner().timestamp;
-        if timestamp <= parent.inner().timestamp || timestamp > MAX_BLOCK_TIMESTAMP_MS {
-            return false;
-        }
-
-        // Wait until the local clock enters the lead window. If the block is dated too far
-        // ahead, consensus cancels this future when the view times out or finalization retires
-        // the round. The cap above keeps this SystemTime addition in range on every platform.
-        let deadline =
-            SystemTime::UNIX_EPOCH + Duration::from_millis(timestamp.saturating_sub(MAX_LEAD));
-        context.sleep_until(deadline).await;
-        true
+        verify_timestamp(&context, parent.inner().timestamp, block.inner().timestamp).await
     }
 }
 
@@ -138,28 +163,62 @@ impl Reporter for Application {
     type Activity = Update<Block>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        // A tip update names a finalized block that marshal may not hold yet.
         let Update::Block(block, acknowledgement) = activity else {
             return Feedback::Ok;
         };
+        self.record_delivery(block.height(), block.digest());
+        acknowledgement.acknowledge();
+        Feedback::Ok
+    }
+}
 
-        // Marshal delivers blocks in order and may deliver one again after a restart.
-        let height = block.height();
-        let tip = (height, block.digest());
-        info!(%height, digest = %tip.1, "finalized block");
-        let mut delivered = self.delivered.lock();
-        match delivered.as_mut() {
-            None => *delivered = Some(Delivered { first: height, tip }),
-            Some(delivered) => {
-                assert_eq!(
-                    height,
-                    delivered.tip.0.next(),
-                    "marshal must deliver each block one height above the last"
-                );
-                delivered.tip = tip;
-            }
-        }
-        drop(delivered);
+/// Adapter of [Application] for `marshal::coding` epochs.
+#[derive(Clone)]
+pub struct CodingApplication(Application);
+
+impl<E: Clock> ConsensusApplication<E> for CodingApplication {
+    type SigningScheme = Scheme;
+    type Context = CodingContext;
+    type Block = CodingBlock;
+    type Input = ();
+
+    async fn propose(
+        &mut self,
+        (context, consensus_context): (E, Self::Context),
+        mut ancestry: impl Ancestry<Self::Block>,
+        (): Self::Input,
+    ) -> Option<Digested<Self::Block>> {
+        let parent = ancestry.next().await?;
+        let timestamp = next_timestamp(&context, parent.inner().timestamp).await?;
+        let block = CodingBlock::new(
+            consensus_context,
+            parent.digest(),
+            parent.height().next(),
+            timestamp,
+        );
+        Some(Digested::compute(block, &Sequential).await)
+    }
+
+    async fn verify(
+        &mut self,
+        (context, _): (E, Self::Context),
+        mut ancestry: impl Ancestry<Self::Block>,
+    ) -> bool {
+        let (Some(block), Some(parent)) = (ancestry.next().await, ancestry.next().await) else {
+            return false;
+        };
+        verify_timestamp(&context, parent.inner().timestamp, block.inner().timestamp).await
+    }
+}
+
+impl Reporter for CodingApplication {
+    type Activity = Update<CodingBlock>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        let Update::Block(block, acknowledgement) = activity else {
+            return Feedback::Ok;
+        };
+        self.0.record_delivery(block.height(), block.digest());
         acknowledgement.acknowledge();
         Feedback::Ok
     }
@@ -183,7 +242,6 @@ mod tests {
     #[case::past_the_bound(MAX_LEAD + 500, 500)]
     fn verify_waits_for_lead_window(#[case] lead: u64, #[case] expected_wait: u64) {
         deterministic::Runner::default().start(|context| async move {
-            // Build a parent at the local time and a child `lead` ahead of the local clock.
             context.sleep(Duration::from_secs(1)).await;
             let now = context.current().epoch_millis();
             let genesis = Block::genesis().digest();
@@ -192,7 +250,6 @@ mod tests {
             let block = Block::new(parent.digest(), Height::new(2), now + lead);
             let block = Digested::compute(block, &Sequential).await;
 
-            // Verify the child in the view after its parent.
             let consensus = Context {
                 round: Round::new(Epoch::zero(), View::new(2)),
                 leader: ed25519::PrivateKey::from_seed(0).public_key(),

@@ -263,14 +263,15 @@ impl Network {
         }
     }
 
-    /// Returns the provider marshal verifies certificates with. `schedule` names the scheme of
-    /// each epoch the node has entered.
-    pub fn provider(&self, schedule: indexed::Index<Epoch, Era>) -> Provider {
+    /// Returns the provider marshal and the shard engine verify certificates and resolve local
+    /// committee membership with. `schedule` names the scheme of each epoch the node has entered.
+    pub fn provider(&self, keys: &Keys, schedule: indexed::Index<Epoch, Era>) -> Provider {
+        let schemes = self.schemes(keys);
         indexed_scheme::Provider::new(
             schedule,
-            ConstantProvider::new(Bls::verifier(NAMESPACE, self.bls_participants())),
-            ConstantProvider::new(MlDsa::verifier(NAMESPACE, self.ml_dsa_participants())),
-            ConstantProvider::new(FnDsa::verifier(NAMESPACE, self.fn_dsa_participants())),
+            ConstantProvider::new(schemes.classical),
+            ConstantProvider::new(schemes.ml_dsa),
+            ConstantProvider::new(schemes.fn_dsa),
         )
     }
 

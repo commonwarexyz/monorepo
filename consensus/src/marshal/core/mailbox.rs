@@ -1,4 +1,6 @@
 use super::{Processed, Variant, durability::Durable as _};
+#[commonware_macros::stability(ALPHA)]
+use crate::Heightable as _;
 use crate::{
     Reporter,
     marshal::{
@@ -219,6 +221,22 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The candidate floor finalization, verified by the actor before use.
         finalization: Finalization<S, V::Commitment>,
     },
+    /// Installs a locally trusted, already-processed anchor block without pruning.
+    #[cfg(not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    )))] // ALPHA
+    SetAnchor {
+        /// The span carried with this request.
+        span: Span,
+        /// The locally trusted anchor block.
+        anchor: V::Block,
+        /// Completed once the anchor and updated floor are durable.
+        ack: oneshot::Sender<()>,
+    },
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
     /// The block at the given height is kept, and storage may keep some older blocks.
@@ -347,6 +365,14 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::HintNotarized { span, .. }
             | Self::SetFloor { span, .. }
             | Self::Prune { span, .. } => span,
+            #[cfg(not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            )))] // ALPHA
+            Self::SetAnchor { span, .. } => span,
         }
     }
 
@@ -369,6 +395,14 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             Self::Verified { .. } => "verified",
             Self::Certified { .. } => "certified",
             Self::SetFloor { .. } => "set_floor",
+            #[cfg(not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            )))] // ALPHA
+            Self::SetAnchor { .. } => "set_anchor",
             Self::Prune { .. } => "prune",
             Self::Notarization { .. } => "notarization",
             Self::Finalization { .. } => "finalization",
@@ -414,6 +448,14 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::Notarization { .. }
             | Self::Finalization { .. }
             | Self::Certification { .. } => false,
+            #[cfg(not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            )))] // ALPHA
+            Self::SetAnchor { .. } => false,
         }
     }
 
@@ -440,6 +482,14 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::Notarization { .. }
             | Self::Finalization { .. }
             | Self::Certification { .. } => false,
+            #[cfg(not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            )))] // ALPHA
+            Self::SetAnchor { .. } => false,
         }
     }
 }
@@ -1048,6 +1098,35 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
             span: info_span!("marshal.mailbox.set_floor", round = %finalization.round()),
             finalization,
         });
+    }
+
+    /// Installs a locally trusted, already-processed anchor block without a finalization
+    /// certificate or pruning.
+    ///
+    /// If the anchor's height is above the processed height, marshal stores and syncs the
+    /// anchor, records it as processed, clears any pending floor transition, raises the round
+    /// floor over any epoch ending at or below it, and resumes delivery and gap repair from the
+    /// next height. Existing data below the anchor is kept, and `Identifier::Latest` trails the
+    /// processed height until a later finalization is stored. If a block is already stored at the
+    /// anchor's height, its commitment must match. The anchor height must be less than
+    /// `u64::MAX`.
+    ///
+    /// Returns `true` once the actor has handled the anchor (including stale or idempotent
+    /// anchors), or `false` if the actor stopped.
+    #[commonware_macros::stability(ALPHA)]
+    #[must_use = "callers must check that the actor handled the anchor before proceeding"]
+    pub async fn set_anchor(&self, anchor: impl Into<V::Block>) -> bool {
+        let anchor = anchor.into();
+        let (ack, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::SetAnchor {
+            span: info_span!(
+                "marshal.mailbox.set_anchor",
+                height = anchor.height().traced()
+            ),
+            anchor,
+            ack,
+        });
+        receiver.await.is_ok()
     }
 
     /// Requests pruning finalized blocks and certificates below the given height.

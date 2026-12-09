@@ -9,6 +9,7 @@
 //!   handshake       SAKE V0, X25519, Ed25519 key  SAKE V2, ML-KEM-768, ML-DSA-65 key
 //!   records         CUPS V0                       CUPS V1
 //!   certificates    BLS12-381 multisig            ML-DSA-65
+//!   marshal         standard (full blocks)        coding (Reed-Solomon shards)
 //! ```
 //!
 //! A node that moves from `A-1` to `A` while running keeps accepting classical handshakes until
@@ -43,7 +44,7 @@
 //!   | lookup network                                             |
 //!   | handshake of each peer: the suite its peer set names       |
 //!   +----+----------+-----------+------------+-------------+-----+
-//!        | votes    | certs     | resolver   | backfill    | broadcast
+//!        | votes    | certs     | resolver   | backfill    | broadcast / shards
 //!   +----v----------v-----------v----+       |             |
 //!   | mux by epoch                   |       |             |
 //!   +----+---------------------------+       |             |
@@ -53,14 +54,15 @@
 //!   | BLS12-381 / ML-DSA-65 / FN-DSA |       |             |
 //!   +----+----------------------+----+       |             |
 //!        | certificates         | propose, verify          |
-//!   +----v-----+           +----v-----------------+        |
-//!   | Lift     |---------->| Inline (application) |        |
-//!   +----------+  Era      +----+-----------------+        |
+//!   +----v-----+          +-----v----------------------+   |
+//!   | Lift     |--------->| Inline / coding::Marshaled |   |
+//!   +----------+  Era     +-----+----------------------+   |
 //!                 variant       | blocks, certificates     |
 //!   +---------------------------v------------v-------------v-----+
-//!   | marshal on impl_certificate_indexed!: one archive, all 3 eras |
+//!   | standard & coding marshals on impl_certificate_indexed!      |
+//!   | (handed off across mode boundaries via set_anchor)         |
 //!   +----+--------------------------------------------------+----+
-//!        | finalized blocks, in order                       |
+//!        | finalized blocks, in contiguous height order     |
 //!   +----v----------+                             +---------v----+
 //!   | application   |                             | orchestrator |
 //!   +---------------+                             +--------------+

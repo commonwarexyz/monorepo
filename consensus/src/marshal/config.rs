@@ -22,6 +22,21 @@ use std::num::{NonZeroU64, NonZeroUsize};
 pub enum Start<S: Scheme, C: Digest, B> {
     /// Start from the height-zero genesis block.
     Genesis(B),
+    /// Start from a locally trusted, already-processed anchor block.
+    ///
+    /// The anchor is stored as finalized and recorded as processed without a finalization
+    /// certificate or pruning, so `Identifier::Latest` trails the processed height until a later
+    /// finalization is stored. Delivery and gap repair begin at the height above it, and the
+    /// round floor covers every epoch ending at or below the anchor. Durable progress above
+    /// the anchor takes precedence on restart. The anchor height must be less than `u64::MAX`.
+    #[cfg(not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    )))] // ALPHA
+    Anchor(B),
     /// Start from a finalized commitment.
     Floor(Finalization<S, C>),
 }

@@ -229,8 +229,10 @@
 //! above the block's height, so acknowledging a delivered block never moves the
 //! [processed height](core::Processed) above the highest stored finalization. Every stored block
 //! below a finalized block is one of its ancestors, so that finalization also covers a block that
-//! has none of its own. The block at height zero is delivered without one. The rule applies to
-//! every block [`store::Blocks`] serves, including a block that marshal did not write.
+//! has none of its own. The block at height zero is delivered without one, and a locally trusted
+//! anchor (`Start::Anchor` or `core::Mailbox::set_anchor`) advances the processed height without
+//! storing a certificate. The rule applies to every block [`store::Blocks`] serves, including a
+//! block that marshal did not write.
 //!
 //! The two syncs run concurrently, so a process that stops between them (span 3) can leave one
 //! store holding a height that the other lacks. The figure draws [`store::Blocks`] finishing

@@ -66,12 +66,12 @@ struct Validator {
     #[arg(long, default_value = "40")]
     epoch_length: NonZeroU64,
 
-    /// First epoch that runs post-quantum cryptography in fixed mode.
-    #[arg(long, default_value_t = 2)]
-    upgrade_epoch: u64,
+    /// First epoch that runs post-quantum cryptography and coding marshal in fixed mode.
+    #[arg(long, default_value = "2")]
+    upgrade_epoch: NonZeroU64,
 
-    /// Pick Classical, ML-DSA, or FN-DSA dynamically at each epoch boundary from the finalized
-    /// boundary block digest instead of a single fixed upgrade.
+    /// Pick the cryptographic era (Classical, ML-DSA, FN-DSA) and marshal mode (standard, coding)
+    /// dynamically at each epoch boundary from the finalized boundary block digest.
     #[arg(long, default_value_t = false)]
     random: bool,
 
@@ -95,7 +95,7 @@ impl Validator {
         let plan = if self.random {
             Plan::random(self.epoch_length)
         } else {
-            Plan::fixed(self.epoch_length, Epoch::new(self.upgrade_epoch))
+            Plan::fixed(self.epoch_length, Epoch::new(self.upgrade_epoch.get()))
         };
         validator::Config {
             keys: Keys::from_seed(self.index),

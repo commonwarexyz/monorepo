@@ -1,31 +1,36 @@
-//! Wire one node: network, marshal, application, and orchestrator.
+//! Wire one node: network, standard and coding marshals, application, and orchestrator.
 
 use crate::{
     application::Application,
     config::{
-        BACKFILL_CHANNEL, BROADCAST_CHANNEL, CERTIFICATE_CHANNEL, IO_BUFFER_SIZE,
-        ITEMS_PER_SECTION, MAILBOX_SIZE, MESSAGE_RATE, NAMESPACE, P2P_SUFFIX, PAGE_CACHE_SIZE,
-        PAGE_SIZE, RESOLVER_CHANNEL, TRACKED_PEER_SETS, VOTE_CHANNEL,
+        BACKFILL_CHANNEL, BROADCAST_CHANNEL, CERTIFICATE_CHANNEL, CODING_BACKFILL_CHANNEL,
+        IO_BUFFER_SIZE, ITEMS_PER_SECTION, MAILBOX_SIZE, MESSAGE_RATE, NAMESPACE, P2P_SUFFIX,
+        PAGE_CACHE_SIZE, PAGE_SIZE, RESOLVER_CHANNEL, SHARDS_CHANNEL, TRACKED_PEER_SETS,
+        VOTE_CHANNEL,
     },
     epochs::Epochs,
     handshake::{Connections, Observed},
     keys::{Keys, Network},
     orchestrator,
-    types::{Block, Bls, Digest, FnDsa, Marshal, MlDsa, Scheme},
+    types::{
+        Block, Bls, CodingBlock, CodingCommitment, CodingMarshal, CodingVariant, Digest, FnDsa,
+        MlDsa, Scheme, StandardMarshal,
+    },
 };
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporters,
     marshal::{
         self,
+        coding::{Marshaled, MarshaledConfig, shards},
         core::Actor as MarshalActor,
         resolver::p2p as marshal_resolver,
         standard::{Inline, Standard},
     },
     simplex,
-    types::ViewDelta,
+    types::{Height, ViewDelta},
 };
-use commonware_cryptography::{Digested, Signer as _, certificate::Provider as _};
+use commonware_cryptography::{Digested, Digestible as _, Signer as _, certificate::Provider as _};
 use commonware_macros::boxed;
 use commonware_p2p::{
     authenticated::{self, lookup},
@@ -63,10 +68,13 @@ pub struct Config {
 
 /// Handles to a running node.
 pub struct Started {
-    /// Marshal of the node, to read the blocks and finalizations it holds.
-    pub marshal: Marshal,
+    /// Standard marshal of the node, to read standard-epoch blocks and finalizations.
+    pub standard: StandardMarshal,
 
-    /// Application of the node, to read the finalized tip.
+    /// Coding marshal of the node, to read coding-epoch blocks and finalizations.
+    pub coding: CodingMarshal,
+
+    /// Application of the node, to read the finalized tip across both marshals.
     pub application: Application,
 }
 
@@ -87,7 +95,17 @@ fn max_message_size(participants: u32) -> u32 {
         prefixed(simplex::max_payload_size::<Bls, Digest>(participants)),
         prefixed(simplex::max_payload_size::<MlDsa, Digest>(participants)),
         prefixed(simplex::max_payload_size::<FnDsa, Digest>(participants)),
+        prefixed(simplex::max_payload_size::<Bls, CodingCommitment>(
+            participants,
+        )),
+        prefixed(simplex::max_payload_size::<MlDsa, CodingCommitment>(
+            participants,
+        )),
+        prefixed(simplex::max_payload_size::<FnDsa, CodingCommitment>(
+            participants,
+        )),
         marshal::max_payload_size::<Standard<Block>, Scheme>(participants, &()),
+        marshal::max_payload_size::<CodingVariant, Scheme>(participants, &()),
     ])
 }
 
@@ -116,14 +134,16 @@ fn archive_config<C>(
 /// Starts every actor of a node and runs until one stops.
 ///
 /// ```text
-///   lookup network ----> orchestrator ----> engine of the epoch
+///   lookup network ----> orchestrator ----> engine of epoch e (Standard or Coding)
 ///         |                   ^                    |
 ///         |                   | finalized blocks   | blocks and certificates
 ///         |                   |                    v
-///         +--------------> marshal <----------- application wrapper
-///      backfill, broadcast    |
-///                             v finalized blocks
-///                        application
+///         +----------> standard marshal <----- Inline(Application)
+///         |  backfill, broadcast |
+///         |                      +----------> application (contiguous heights)
+///         |                      |
+///         +----------> coding marshal <------- Marshaled(CodingApplication)
+///            backfill, shards
 /// ```
 #[boxed]
 async fn run<E>(context: E, config: Config, started: oneshot::Sender<Started>)
@@ -159,12 +179,21 @@ where
     let resolver_network = p2p.register(RESOLVER_CHANNEL, MESSAGE_RATE);
     let backfill_network = p2p.register(BACKFILL_CHANNEL, MESSAGE_RATE);
     let broadcast_network = p2p.register(BROADCAST_CHANNEL, MESSAGE_RATE);
+    let coding_backfill_network = p2p.register(CODING_BACKFILL_CHANNEL, MESSAGE_RATE);
+    let shards_network = p2p.register(SHARDS_CHANNEL, MESSAGE_RATE);
     let p2p_handle = p2p.start();
 
-    // Start the resolver and the broadcast engine that marshal fetches and receives blocks
-    // through.
-    let resolver = marshal_resolver::init(
-        context.child("marshal_resolver"),
+    // Name every epoch the node entered before it stopped. This must happen before the archives
+    // open, since both marshals read stored certificates while they start.
+    let epochs = Epochs::init(
+        context.child("epochs"),
+        format!("{partition_prefix}-epochs"),
+    )
+    .await;
+
+    // Start the standard marshal's resolver and buffered broadcast engine.
+    let standard_resolver = marshal_resolver::init(
+        context.child("standard_resolver"),
         marshal_resolver::Config {
             name: name.clone(),
             peer_provider: oracle.clone(),
@@ -177,7 +206,7 @@ where
         },
         backfill_network,
     );
-    let (broadcast_engine, buffer) = buffered::Engine::new(
+    let (broadcast_engine, broadcast_buffer) = buffered::Engine::new(
         context.child("broadcast"),
         buffered::Config {
             name: name.clone(),
@@ -192,47 +221,65 @@ where
     );
     let broadcast_handle = broadcast_engine.start(broadcast_network);
 
-    // Name every epoch the node entered before it stopped. This must happen before the archives
-    // open, since marshal reads stored certificates while it starts and picks the scheme of each
-    // from its epoch.
-    let epochs = Epochs::init(
-        context.child("epochs"),
-        format!("{partition_prefix}-epochs"),
-    )
-    .await;
+    // Start the coding marshal's resolver and erasure-coded shard engine.
+    let coding_provider = network.provider(&keys, epochs.coding_schedule());
+    let coding_resolver = marshal_resolver::init(
+        context.child("coding_resolver"),
+        marshal_resolver::Config {
+            name: name.clone(),
+            peer_provider: oracle.clone(),
+            blocker: oracle.clone(),
+            mailbox_size: MAILBOX_SIZE,
+            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+            fetch_retry_delay: Duration::from_millis(100),
+            priority_requests: false,
+            priority_responses: false,
+        },
+        coding_backfill_network,
+    );
+    let (shards_engine, shards_mailbox) = shards::Engine::new(
+        context.child("shards"),
+        shards::Config {
+            scheme_provider: coding_provider.clone(),
+            blocker: oracle.clone(),
+            block_codec_config: (),
+            strategy: Sequential,
+            mailbox_size: MAILBOX_SIZE,
+            peer_buffer_size: NZUsize!(16),
+            records: NZUsize!(16),
+            peer_provider: oracle.clone(),
+        },
+    );
+    let shards_handle = shards_engine.start(shards_network);
 
-    // Open the archives. A stored finalization decodes under the scheme the schedule names for
-    // its epoch, so one archive holds the certificates of all three schemes.
-    let provider = network.provider(epochs.schedule());
-    let finalizations_by_height = prunable::Archive::init(
+    // Open the standard marshal archives and initialize the actor from height-zero genesis.
+    let standard_provider = network.provider(&keys, epochs.standard_schedule());
+    let std_finalizations = prunable::Archive::init(
         context.child("finalizations_by_height"),
         archive_config(
             &partition_prefix,
             "finalizations",
             page_cache.clone(),
-            provider.certificate_codec_config_unbounded(),
+            standard_provider.certificate_codec_config_unbounded(),
         ),
     )
     .await
-    .expect("finalizations archive must open");
-    let finalized_blocks = prunable::Archive::init(
+    .expect("standard finalizations archive must open");
+    let std_blocks = prunable::Archive::init(
         context.child("finalized_blocks"),
         archive_config(&partition_prefix, "blocks", page_cache.clone(), ()),
     )
     .await
-    .expect("blocks archive must open");
-
-    // Start one marshal that serves every epoch. It verifies each certificate under the scheme
-    // of the certificate's epoch.
+    .expect("standard blocks archive must open");
     let genesis = Digested::compute(Block::genesis(), &Sequential).await;
-    let (marshal_actor, marshal, _) = MarshalActor::init(
-        context.child("marshal"),
-        finalizations_by_height,
-        finalized_blocks,
+    let (standard_actor, standard_marshal, _) = MarshalActor::init(
+        context.child("standard_marshal"),
+        std_finalizations,
+        std_blocks,
         marshal::Config {
-            provider,
+            provider: standard_provider,
             epocher: epocher.clone(),
-            start: marshal::Start::Genesis(genesis),
+            start: marshal::Start::Genesis(genesis.clone()),
             partition_prefix: partition_prefix.clone(),
             mailbox_size: MAILBOX_SIZE,
             view_retention: ViewDelta::new(10),
@@ -249,23 +296,87 @@ where
     )
     .await;
 
-    // Start the orchestrator. The engine of each epoch runs the application wrapped by marshal.
-    // The wrapper disseminates blocks and handles the epoch boundaries.
+    // Open the coding marshal archives and initialize the actor anchored at height zero so it
+    // stays idle until the orchestrator anchors it at the first coding epoch boundary.
+    let coding_finalizations = prunable::Archive::init(
+        context.child("coding_finalizations_by_height"),
+        archive_config(
+            &partition_prefix,
+            "coding-finalizations",
+            page_cache.clone(),
+            coding_provider.certificate_codec_config_unbounded(),
+        ),
+    )
+    .await
+    .expect("coding finalizations archive must open");
+    let coding_blocks = prunable::Archive::init(
+        context.child("coding_finalized_blocks"),
+        archive_config(&partition_prefix, "coding-blocks", page_cache.clone(), ()),
+    )
+    .await
+    .expect("coding blocks archive must open");
+    let coding_genesis = CodingBlock::encode_anchor(
+        genesis.digest(),
+        Height::zero(),
+        0,
+        network.validators[0].identity.name.clone(),
+        u16::try_from(participants).expect("validators must fit in u16"),
+    )
+    .await;
+    let (coding_actor, coding_marshal, _) = MarshalActor::init(
+        context.child("coding_marshal"),
+        coding_finalizations,
+        coding_blocks,
+        marshal::Config {
+            provider: coding_provider.clone(),
+            epocher: epocher.clone(),
+            start: marshal::Start::Anchor(coding_genesis),
+            partition_prefix: format!("{partition_prefix}-coding"),
+            mailbox_size: MAILBOX_SIZE,
+            view_retention: ViewDelta::new(10),
+            prunable_items_per_section: ITEMS_PER_SECTION,
+            page_cache: page_cache.clone(),
+            replay_buffer: IO_BUFFER_SIZE,
+            key_write_buffer: IO_BUFFER_SIZE,
+            value_write_buffer: IO_BUFFER_SIZE,
+            block_codec_config: (),
+            max_repair: NZUsize!(10),
+            max_pending_acks: NZUsize!(1),
+            strategy: Sequential,
+        },
+    )
+    .await;
+
+    // Start the orchestrator with both application wrappers.
     let application = Application::new();
-    let (orchestrator_actor, orchestrator_mailbox) = orchestrator::Actor::new(
+    let standard_application = Inline::new(
+        context.child("standard_application"),
+        application.clone(),
+        standard_marshal.clone(),
+        epocher.clone(),
+    );
+    let coding_application = Marshaled::new(
+        context.child("coding_application"),
+        MarshaledConfig {
+            application: application.coding(),
+            marshal: coding_marshal.clone(),
+            shards: shards_mailbox.clone(),
+            scheme_provider: coding_provider,
+            strategy: Sequential,
+            epocher,
+        },
+    );
+    let (orchestrator_actor, standard_orchestrator, coding_orchestrator) = orchestrator::Actor::new(
         context.child("orchestrator"),
         orchestrator::Config {
             schemes: network.schemes(&keys),
             network,
             epochs,
             oracle,
-            marshal: marshal.clone(),
-            application: Inline::new(
-                context.child("application"),
-                application.clone(),
-                marshal.clone(),
-                epocher,
-            ),
+            standard_marshal: standard_marshal.clone(),
+            standard_application,
+            coding_marshal: coding_marshal.clone(),
+            coding_application,
             page_cache,
             partition_prefix,
         },
@@ -273,12 +384,17 @@ where
     let orchestrator_handle =
         orchestrator_actor.start(vote_network, certificate_network, resolver_network);
 
-    // Deliver finalized blocks to the application and to the orchestrator.
-    let reporters = Reporters::from((application.clone(), orchestrator_mailbox));
-    let marshal_handle = marshal_actor.start(reporters, buffer, resolver);
+    // Deliver finalized blocks from each marshal to the shared application and the orchestrator.
+    let standard_reporters = Reporters::from((application.clone(), standard_orchestrator));
+    let standard_handle =
+        standard_actor.start(standard_reporters, broadcast_buffer, standard_resolver);
+    let coding_reporters = Reporters::from((application.coding(), coding_orchestrator));
+    let coding_handle = coding_actor.start(coding_reporters, shards_mailbox, coding_resolver);
+
     info!(%name, "started");
     started.send_lossy(Started {
-        marshal,
+        standard: standard_marshal,
+        coding: coding_marshal,
         application,
     });
 
@@ -286,8 +402,10 @@ where
     let stopped = Handle::select([
         p2p_handle,
         broadcast_handle,
+        shards_handle,
         orchestrator_handle,
-        marshal_handle,
+        standard_handle,
+        coding_handle,
     ])
     .await;
     warn!(?stopped, "node stopped");

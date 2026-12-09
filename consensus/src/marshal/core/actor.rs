@@ -215,25 +215,54 @@ where
             Stream::new(context.child("stream"), &application_metadata_partition).await;
         let last_processed_height = stream.processed_height();
 
-        // Genesis is a local anchor. A floor finalization is verified and
+        // Genesis and Anchor are local anchors. A floor finalization is verified and
         // resolved after `run` receives the resolver and buffer.
-        let configured = match config.start {
+        let (configured, last_processed_height) = match config.start {
             Start::Genesis(anchor) => {
                 assert_eq!(
                     anchor.height(),
                     Height::zero(),
                     "genesis anchor must be at height zero"
                 );
-                finalized_blocks = Self::ensure_genesis_anchor(
+                (finalized_blocks, _) = Self::ensure_local_anchor(
                     finalized_blocks,
                     anchor,
                     last_processed_height,
                     &config.strategy,
                 )
                 .await;
-                None
+                (None, last_processed_height)
             }
-            Start::Floor(finalization) => Some(finalization),
+            #[cfg(not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            )))] // ALPHA
+            Start::Anchor(anchor) => {
+                let anchor_height = anchor.height();
+                assert!(
+                    anchor_height.get() < u64::MAX,
+                    "anchor height must have a successor"
+                );
+                (finalized_blocks, _) = Self::ensure_local_anchor(
+                    finalized_blocks,
+                    anchor,
+                    last_processed_height,
+                    &config.strategy,
+                )
+                .await;
+                let processed =
+                    if last_processed_height.is_none_or(|existing| existing < anchor_height) {
+                        stream.acknowledge(anchor_height);
+                        Some(anchor_height)
+                    } else {
+                        last_processed_height
+                    };
+                (None, processed)
+            }
+            Start::Floor(finalization) => (Some(finalization), last_processed_height),
         };
 
         // The metadata's round floor can be lower than what the archives and the epocher justify.
@@ -244,8 +273,8 @@ where
         // find the next block archived with its finalization.
         //
         // That archived block raises the floor to its finalization round and covers the epochs
-        // ending at or below it. Init syncs a higher floor to the metadata, so a later start reads
-        // it even after the application retires those epochs.
+        // ending at or below it. Init syncs any buffered processed height or higher round floor to
+        // the metadata, so a later start reads them even after earlier epochs are retired.
         let (derived, witnessed) = Self::derive_cutoff(
             &finalizations_by_height,
             &finalized_blocks,
@@ -256,8 +285,11 @@ where
         .await;
         if derived > stream.cutoff() {
             stream.set_cutoff(derived);
-            stream = stream.sync().await.expect("restored round floor must sync");
         }
+        stream = stream
+            .sync()
+            .await
+            .expect("restored stream metadata must sync");
         let last_processed =
             last_processed_height.map(|height| Self::processed(&finalized_blocks, height));
 
@@ -308,14 +340,19 @@ where
         )
     }
 
-    async fn ensure_genesis_anchor(
+    async fn ensure_local_anchor(
         mut finalized_blocks: FB,
         anchor: V::Block,
         last_processed_height: Option<Height>,
         strategy: &T,
-    ) -> FB {
+    ) -> (FB, bool) {
         let anchor_height = anchor.height();
         let anchor_commitment = V::commitment(&anchor);
+        let kind = if anchor_height.is_zero() {
+            "genesis"
+        } else {
+            "anchor"
+        };
         match finalized_blocks
             .get(ArchiveID::Index(anchor_height.get()))
             .await
@@ -325,37 +362,38 @@ where
                 assert_eq!(
                     stored.height(),
                     anchor_height,
-                    "stored genesis block height mismatch"
+                    "stored {kind} block height mismatch"
                 );
                 assert!(
                     V::commitment(&stored) == anchor_commitment,
-                    "stored genesis block does not match configured anchor"
+                    "stored {kind} block does not match configured anchor"
                 );
+                (finalized_blocks, false)
             }
             Ok(None) => {
                 if let Some(existing) =
-                    last_processed_height.filter(|height| anchor_height < *height)
+                    last_processed_height.filter(|height| anchor_height <= *height)
                 {
                     warn!(
                         height = %anchor_height,
                         %existing,
                         "ignoring stale anchor"
                     );
-                    return finalized_blocks;
+                    return (finalized_blocks, false);
                 }
 
                 finalized_blocks = finalized_blocks
                     .put(anchor.digest(), &anchor.into())
                     .await
-                    .expect("failed to store startup anchor")
+                    .expect("failed to store local anchor")
                     .sync()
                     .await
-                    .expect("failed to sync startup anchor");
-                debug!(height = %anchor_height, "stored genesis block");
+                    .expect("failed to sync local anchor");
+                debug!(height = %anchor_height, kind, "stored local anchor");
+                (finalized_blocks, true)
             }
-            Err(err) => panic!("failed to check startup anchor: {err}"),
+            Err(err) => panic!("failed to check local anchor: {err}"),
         }
-        finalized_blocks
     }
 
     /// Start the actor.
@@ -994,6 +1032,19 @@ where
                     .install_floor(finalization, resolver, buffer, waiters, application)
                     .await;
             }
+            #[cfg(not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            )))] // ALPHA
+            Message::SetAnchor { anchor, ack, .. } => {
+                self = self
+                    .install_anchor(anchor, resolver, buffer, application)
+                    .await;
+                ack.send_lossy(());
+            }
             Message::Prune { height, .. } => {
                 // Only allow pruning at or below the current floor.
                 if height > self.floor.processed_height() {
@@ -1253,6 +1304,72 @@ where
         }
         self.block_subscriptions
             .insert(span, key, response, waiters, buffer);
+    }
+
+    /// Stores a locally trusted anchor block and advances the processed floor without pruning.
+    #[commonware_macros::stability(ALPHA)]
+    async fn install_anchor<Buf, R>(
+        mut self: Box<Self>,
+        anchor: V::Block,
+        resolver: &mut R,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Box<Self>
+    where
+        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    {
+        let height = anchor.height();
+        assert!(
+            height.get() < u64::MAX,
+            "anchor height must have a successor"
+        );
+        let existing_processed = self.floor.processed().map(Processed::height);
+        let synced;
+        (self.finalized_blocks, synced) = Self::ensure_local_anchor(
+            self.finalized_blocks,
+            anchor.clone(),
+            existing_processed,
+            &self.strategy,
+        )
+        .await;
+
+        if existing_processed.is_some_and(|existing| height <= existing) {
+            return self;
+        }
+
+        // Ensure the anchor is durable when it was already present as a buffered write.
+        if !synced {
+            self.finalized_blocks = self
+                .finalized_blocks
+                .sync()
+                .await
+                .expect("failed to sync local anchor");
+        }
+        self.block_subscriptions.notify(&anchor);
+
+        // Supersede any pending floor transition and drop acks, staged blocks, and certified
+        // entries at or below the anchor while preserving in-flight acks strictly above it.
+        self.floor.clear_pending();
+        self.pending_acks.retain_above(height);
+        self.staged.retain(height.next());
+        self.certified.retain(height.next());
+        self.update_processed(Processed::Block(height), resolver);
+        self = self
+            .cover_closed_epoch(height, buffer, application, resolver)
+            .await;
+        self.stream = self
+            .stream
+            .sync()
+            .await
+            .expect("failed to sync anchor metadata");
+
+        let repaired;
+        (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await;
+        if repaired {
+            self = self.sync_finalized().await;
+        }
+        self.try_dispatch_blocks(application).await
     }
 
     /// Verifies and installs a floor, awaiting the anchor block from the buffer or peers if needed.
@@ -2459,11 +2576,15 @@ where
         }
 
         // Fill internal gaps by walking backward from each gap's end block.
+        // Never walk backward from an uncertified block above `self.tip`.
         'cache_repair: loop {
             let (gap_start, Some(gap_end)) = self.finalized_blocks.next_gap(start) else {
                 // No gaps detected
                 return (self, wrote);
             };
+            if gap_end > self.tip {
+                return (self, wrote);
+            }
 
             // Attempt to repair the gap backwards from the end of the gap, using
             // blocks from our local storage. The walkback only needs each

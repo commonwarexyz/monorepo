@@ -1,22 +1,20 @@
-//! The scheme of every epoch a node has entered, kept across restarts.
+//! The scheme and marshal dissemination mode of every epoch a node has entered, kept across
+//! restarts.
 //!
-//! Marshal picks the scheme of a certificate from the certificate's epoch, through a
-//! [indexed::Index]. A node names an epoch in the schedule when it enters it, and writes the
-//! name to disk first:
+//! Each marshal (standard and coding) picks the scheme of a certificate from the certificate's
+//! epoch through its own [indexed::Index]. A node names an epoch on disk first, then inserts it
+//! into the schedule of the marshal that owns that epoch:
 //!
 //! ```text
-//!   enter epoch e    write (e, era) to disk  ->  name e in the schedule  ->  start the engine
-//!   restart          read every (e, era)     ->  name each one           ->  open the archives
+//!   enter epoch e    write (e, era, mode) to disk -> name e in mode's schedule -> start engine
+//!   restart          read every (e, era, mode)    -> populate both schedules   -> open archives
 //! ```
 //!
-//! Marshal reads stored certificates while it starts, so the schedule must name their epochs
-//! before marshal opens its archives. Every epoch that has a stored certificate was entered,
-//! and so is on disk.
-//!
-//! A node cannot verify a certificate of an epoch it has not entered, so a node that is behind
-//! names epochs one at a time as the [orchestrator](crate::orchestrator) moves it ahead.
+//! Marshal reads stored certificates while it starts, so both schedules must name their epochs
+//! before their archives open. Keeping separate schedules ensures the standard marshal only
+//! verifies standard epochs and the coding marshal only verifies coding epochs.
 
-use crate::types::Era;
+use crate::types::{Dissemination, Era};
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::certificate::indexed;
 use commonware_storage::{
@@ -24,18 +22,42 @@ use commonware_storage::{
     metadata::{self, Metadata},
 };
 use commonware_utils::sequence::U64;
+use std::collections::BTreeMap;
 
-/// Names the era of each epoch the node enters, on disk and in the schedule marshal reads.
+/// Packs an [Era] and a [Dissemination] mode into one byte for durable storage.
+const fn encode_entry(era: Era, dissemination: Dissemination) -> u8 {
+    era.to_u8() | (dissemination.to_u8() << 4)
+}
+
+/// Decodes a packed [Era] and [Dissemination] mode from storage.
+const fn decode_entry(raw: u8) -> Option<(Era, Dissemination)> {
+    let Some(era) = Era::from_u8(raw & 0x0F) else {
+        return None;
+    };
+    let Some(dissemination) = Dissemination::from_u8(raw >> 4) else {
+        return None;
+    };
+    Some((era, dissemination))
+}
+
+/// Names the era and dissemination mode of each epoch the node enters, on disk and in the
+/// schedules each marshal reads.
 pub struct Epochs<E: Context> {
-    /// Era of each named epoch. Clones share it with the provider marshal verifies with.
-    schedule: indexed::Index<Epoch, Era>,
+    /// Era of each standard-marshal epoch.
+    standard: indexed::Index<Epoch, Era>,
 
-    /// Encoded era of each entered epoch. Empty while a write is in flight.
+    /// Era of each coding-marshal epoch.
+    coding: indexed::Index<Epoch, Era>,
+
+    /// Dissemination mode of every entered epoch.
+    disseminations: BTreeMap<Epoch, Dissemination>,
+
+    /// Packed `(era, dissemination)` of each entered epoch. Empty while a write is in flight.
     store: Option<Metadata<E, U64, u8>>,
 }
 
 impl<E: Context> Epochs<E> {
-    /// Opens the store in `partition` and names every epoch it holds.
+    /// Opens the store in `partition` and populates both schedules from every stored epoch.
     pub async fn init(context: E, partition: String) -> Self {
         let store = Metadata::<E, U64, u8>::init(
             context,
@@ -46,53 +68,75 @@ impl<E: Context> Epochs<E> {
         )
         .await
         .expect("the epochs store must open");
-        let schedule = indexed::Index::new();
+        let standard = indexed::Index::new();
+        let coding = indexed::Index::new();
+        let mut disseminations = BTreeMap::new();
         for epoch in store.keys() {
-            let raw = *store.get(epoch).expect("stored epoch must have an era");
-            let era = Era::from_u8(raw).expect("stored era byte must be valid");
-            schedule.set(Epoch::new(u64::from(epoch)), era);
+            let raw = *store.get(epoch).expect("stored epoch must have an entry");
+            let (era, dissemination) = decode_entry(raw).expect("stored epoch byte must be valid");
+            let epoch = Epoch::new(u64::from(epoch));
+            match dissemination {
+                Dissemination::Standard => standard.set(epoch, era),
+                Dissemination::Coding => coding.set(epoch, era),
+            }
+            disseminations.insert(epoch, dissemination);
         }
         Self {
-            schedule,
+            standard,
+            coding,
+            disseminations,
             store: Some(store),
         }
     }
 
-    /// Returns the schedule marshal verifies and decodes certificates with. Clones share their
-    /// entries, so it includes every epoch named later.
-    pub fn schedule(&self) -> indexed::Index<Epoch, Era> {
-        self.schedule.clone()
+    /// Returns the schedule the standard marshal verifies and decodes certificates with.
+    pub fn standard_schedule(&self) -> indexed::Index<Epoch, Era> {
+        self.standard.clone()
     }
 
-    /// Names `epoch` as `era`, on disk and then in the schedule.
+    /// Returns the schedule the coding marshal and shard engine use.
+    pub fn coding_schedule(&self) -> indexed::Index<Epoch, Era> {
+        self.coding.clone()
+    }
+
+    /// Returns the dissemination mode recorded for `epoch`, if entered.
+    pub fn dissemination(&self, epoch: Epoch) -> Option<Dissemination> {
+        self.disseminations.get(&epoch).copied()
+    }
+
+    /// Names `epoch` as `(era, dissemination)`, on disk and then in that mode's schedule.
     ///
     /// # Panics
     ///
-    /// Panics if `epoch` is already named with a different era, if the write fails, or if an
-    /// earlier call was dropped during its write.
-    pub async fn name(&mut self, epoch: Epoch, era: Era) {
+    /// Panics if `epoch` is already named with a different era or dissemination mode, if the write
+    /// fails, or if an earlier call was dropped during its write.
+    pub async fn name(&mut self, epoch: Epoch, era: Era, dissemination: Dissemination) {
         let key = U64::new(epoch.get());
-        let encoded = era.to_u8();
+        let encoded = encode_entry(era, dissemination);
         let store = self
             .store
             .take()
             .expect("an earlier call must not be dropped while it writes the epochs store");
 
-        // Refuse another era before anything is written, so the disk keeps the first one.
+        // Refuse another assignment before anything is written, so the disk keeps the first one.
         let store = match store.get(&key) {
             Some(stored) => {
                 assert_eq!(
                     *stored, encoded,
-                    "an epoch must keep the era it was first named with"
+                    "an epoch must keep the era and dissemination it was first named with"
                 );
                 store
             }
             None => store
                 .put_sync(key, encoded)
                 .await
-                .expect("the era of the epoch must be written to disk"),
+                .expect("the epoch assignment must be written to disk"),
         };
         self.store = Some(store);
-        self.schedule.set(epoch, era);
+        match dissemination {
+            Dissemination::Standard => self.standard.set(epoch, era),
+            Dissemination::Coding => self.coding.set(epoch, era),
+        }
+        self.disseminations.insert(epoch, dissemination);
     }
 }

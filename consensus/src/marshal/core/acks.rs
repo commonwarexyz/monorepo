@@ -48,6 +48,26 @@ impl<A: Acknowledgement> PendingAcks<A> {
         self.queue.clear();
     }
 
+    /// Drops pending acks at or below `height` while preserving queued acks strictly above it.
+    #[commonware_macros::stability(ALPHA)]
+    pub(super) fn retain_above(&mut self, height: Height) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|ack| ack.height <= height)
+        {
+            self.current = None.into();
+        }
+        while self.queue.front().is_some_and(|ack| ack.height <= height) {
+            self.queue.pop_front();
+        }
+        if self.current.is_none()
+            && let Some(next) = self.queue.pop_front()
+        {
+            self.current.replace(next);
+        }
+    }
+
     /// Returns the currently armed ack future (if any) for `select_loop!`.
     pub(super) const fn current(&mut self) -> &mut OptionFuture<PendingAck<A>> {
         &mut self.current

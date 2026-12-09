@@ -1188,6 +1188,26 @@ mod tests {
     }
 
     #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_start_anchor_starts_above_anchor_and_closes_epoch<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::start_anchor_starts_above_anchor_and_closes_epoch::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_set_anchor_advances_floor_and_keeps_history<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::set_anchor_advances_floor_and_keeps_history::<H>();
+    }
+
+    #[rstest]
     // The archived tip is the finalization of block three, above the repaired block.
     #[case::inline_below_tip(PhantomData::<InlineHarness>, false)]
     #[case::deferred_below_tip(PhantomData::<DeferredHarness>, false)]

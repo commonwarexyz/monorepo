@@ -1,8 +1,8 @@
-//! End-to-end runs of fixed and dynamic multi-era cryptography switching on the deterministic
-//! runtime, over real lookup networking.
+//! End-to-end runs of fixed and dynamic multi-era cryptography and marshal (`standard` <->
+//! `coding`) switching on the deterministic runtime, over real lookup networking.
 
 use crate::{
-    config::{Era, Plan, TRACKED_PEER_SETS},
+    config::{Dissemination, Era, Plan, TRACKED_PEER_SETS},
     handshake::{Connection, Connections},
     keys::{Keys, Network, Suite},
     types::{Block, Certificate, Digest, PublicKey},
@@ -27,18 +27,20 @@ use std::{
     time::Duration,
 };
 
-/// Fixed upgrade plan: epochs of five heights, upgraded at epoch 2.
+/// Fixed upgrade plan: epochs of five heights, upgrading from Classical + Standard to
+/// MlDsa + Coding at epoch 2.
 ///
 /// ```text
-///   epoch      0        1        2          3          4          5          6 ..
-///   heights    0..=4    5..=9    10..=14    15..=19    20..=24    25..=29    30..
-///   era        Classical         MlDsa
+///   epoch          0        1        2          3          4          5          6 ..
+///   heights        0..=4    5..=9    10..=14    15..=19    20..=24    25..=29    30..
+///   era            Classical         MlDsa
+///   dissemination  Standard          Coding
 /// ```
 const FIXED_UPGRADE_EPOCH: u64 = 2;
 const FIXED_PLAN: Plan = Plan::fixed(NZU64!(5), Epoch::new(FIXED_UPGRADE_EPOCH));
 
-/// Random multi-era plan: epochs of four heights, choosing Classical, MlDsa, or FnDsa at each
-/// epoch boundary from the finalized boundary block digest.
+/// Random multi-era plan: epochs of four heights, choosing `(Era, Dissemination)` at each epoch
+/// boundary from the finalized boundary block digest.
 const RANDOM_PLAN: Plan = Plan::random(NZU64!(4));
 
 /// Number of validators. They take positions zero to three.
@@ -76,9 +78,6 @@ struct World {
 impl World {
     /// Returns a network of [VALIDATORS] validators and one observer on `plan`, with no node
     /// running.
-    ///
-    /// Peers dial the validator that restarts at the address of its second run. In its other
-    /// runs no peer reaches it, and it connects by dialing them.
     fn new(context: deterministic::Context, plan: Plan) -> Self {
         let network = Network::from_seeds(plan, VALIDATORS, 1, |index| {
             address(index, u64::from(index == RESTARTED))
@@ -167,9 +166,6 @@ impl World {
     }
 
     /// Returns the suite peers connect to the node at position `index` under in `era`.
-    ///
-    /// All three suites are built here without [Identity::suite](crate::keys::Identity::suite). A
-    /// sampled handshake belongs to an era only if its suite equals the value for that era.
     fn suite(&self, index: u64, era: Era) -> Suite {
         match era {
             Era::Classical => cups::Suite::new(sake::Suite::keyed::<ed25519::PublicKey, _>(
@@ -192,10 +188,6 @@ impl World {
     }
 
     /// Returns the era of the suite `connection` ran under.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the suite is none of the three [World::suite] returns for the peer.
     fn era(&self, (_, peer, suite): &Connection) -> Era {
         let index = (0..=OBSERVER)
             .find(|&index| self.name(index) == *peer)
@@ -221,71 +213,146 @@ impl World {
         })
     }
 
-    /// Returns the expected [Era] for `epoch` on node `index`, derived from its finalized
-    /// boundary parent block.
-    async fn expected_era(&self, index: u64, epoch: Epoch) -> Era {
+    /// Derives `(Era, Dissemination)` for every epoch `0..=max_epoch` from node `index`'s
+    /// finalized boundary blocks.
+    async fn expected_schedule(&self, index: u64, max_epoch: Epoch) -> Vec<(Era, Dissemination)> {
         let epocher = self.network.plan.epocher();
-        let parent_digest: Digest = match epoch.previous() {
-            None => Block::genesis().digest(),
-            Some(prev) => {
-                let parent_height = epocher.last(prev).expect("epocher must cover every epoch");
-                self.node(index)
-                    .marshal
-                    .get_block(parent_height)
-                    .await
-                    .expect("node must hold finalized boundary block")
-                    .digest()
-            }
-        };
-        self.network.plan.era(epoch, parent_digest)
+        let mut schedule = Vec::with_capacity(max_epoch.get() as usize + 1);
+        for epoch_num in 0..=max_epoch.get() {
+            let epoch = Epoch::new(epoch_num);
+            let parent_digest: Digest = match epoch.previous() {
+                None => Block::genesis().digest(),
+                Some(prev) => {
+                    let parent_height = epocher.last(prev).expect("epocher must cover every epoch");
+                    let (_, prev_dissemination) = schedule[prev.get() as usize];
+                    match prev_dissemination {
+                        Dissemination::Standard => self
+                            .node(index)
+                            .standard
+                            .get_block(parent_height)
+                            .await
+                            .expect("node must hold standard boundary block")
+                            .digest(),
+                        Dissemination::Coding => self
+                            .node(index)
+                            .coding
+                            .get_block(parent_height)
+                            .await
+                            .expect("node must hold coding boundary block")
+                            .digest(),
+                    }
+                }
+            };
+            let era = self.network.plan.era(epoch, parent_digest);
+            let dissemination = self.network.plan.dissemination(epoch, parent_digest);
+            schedule.push((era, dissemination));
+        }
+        schedule
     }
 
-    /// Checks that every finalization the node at position `index` stores up to height
-    /// `through` matches the expected scheme of its epoch, and returns the set of eras observed.
-    ///
-    /// A node that synced a height by following parent digests stores no finalization for it.
-    async fn check_finalizations(&self, index: u64, through: u64) -> BTreeSet<u8> {
+    /// Checks that every finalization node `index` stores up to `through` lives in the expected
+    /// marshal (`standard` or `coding`) and carries a certificate of the expected scheme, and
+    /// returns the sets of observed eras and dissemination modes.
+    async fn check_finalizations(
+        &self,
+        index: u64,
+        through: u64,
+    ) -> (BTreeSet<u8>, BTreeSet<Dissemination>) {
         let epocher = self.network.plan.epocher();
-        let mut seen = BTreeSet::new();
+        let max_epoch = epocher.containing(Height::new(through)).unwrap().epoch();
+        let schedule = self.expected_schedule(index, max_epoch).await;
+        let mut seen_eras = BTreeSet::new();
+        let mut seen_modes = BTreeSet::new();
         for height in (1..=through).map(Height::new) {
-            let Some(finalization) = self.node(index).marshal.get_finalization(height).await else {
-                continue;
-            };
             let epoch = epocher.containing(height).unwrap().epoch();
-            assert_eq!(finalization.epoch(), epoch);
-            let expected = self.expected_era(index, epoch).await;
-            match (expected, &finalization.certificate) {
+            let (expected_era, expected_mode) = schedule[epoch.get() as usize];
+            let std_fin = self.node(index).standard.get_finalization(height).await;
+            let coding_fin = self.node(index).coding.get_finalization(height).await;
+            let cert = match expected_mode {
+                Dissemination::Standard => {
+                    assert!(
+                        coding_fin.is_none(),
+                        "node {index} must not store a coding finalization for standard height {height}"
+                    );
+                    let Some(fin) = std_fin else {
+                        continue;
+                    };
+                    assert_eq!(fin.epoch(), epoch);
+                    fin.certificate
+                }
+                Dissemination::Coding => {
+                    assert!(
+                        std_fin.is_none(),
+                        "node {index} must not store a standard finalization for coding height {height}"
+                    );
+                    let Some(fin) = coding_fin else {
+                        continue;
+                    };
+                    assert_eq!(fin.epoch(), epoch);
+                    fin.certificate
+                }
+            };
+            match (expected_era, &cert) {
                 (Era::Classical, Certificate::Classical(_))
                 | (Era::MlDsa, Certificate::MlDsa(_))
                 | (Era::FnDsa, Certificate::FnDsa(_)) => {
-                    seen.insert(expected.to_u8());
+                    seen_eras.insert(expected_era.to_u8());
+                    seen_modes.insert(expected_mode);
                 }
                 (era, _) => panic!(
                     "node {index} must store a certificate of the {era:?} scheme at {height}"
                 ),
             }
         }
-        seen
+        (seen_eras, seen_modes)
+    }
+
+    /// Returns the finalized block digest at `height` on node `index`.
+    async fn block_digest(&self, index: u64, height: u64) -> Digest {
+        let epocher = self.network.plan.epocher();
+        let height = Height::new(height);
+        let epoch = epocher.containing(height).unwrap().epoch();
+        let schedule = self.expected_schedule(index, epoch).await;
+        let (_, mode) = schedule[epoch.get() as usize];
+        match mode {
+            Dissemination::Standard => {
+                self.node(index)
+                    .standard
+                    .get_info(height)
+                    .await
+                    .expect("node must hold standard block at target height")
+                    .1
+            }
+            Dissemination::Coding => {
+                self.node(index)
+                    .coding
+                    .get_info(height)
+                    .await
+                    .expect("node must hold coding block at target height")
+                    .1
+            }
+        }
     }
 }
 
 /// Runs the network through the fixed upgrade with `seed` and returns a digest of the run.
 ///
 /// ```text
-///   epoch         0    1    2    3    4    5    6    7    8    9 ..
-///   validator 0   ===================================================
-///   validator 1   ===================================================
-///   validator 2   ===================================================
-///   validator 3   =======x                 ======x===================
-///   observer                                          ===============
-///   certificates  BLS12-381 | ML-DSA-65
+///   epoch          0    1    2    3    4    5    6    7    8    9 ..
+///   validator 0    ===================================================
+///   validator 1    ===================================================
+///   validator 2    ===================================================
+///   validator 3    =======x                 ======x===================
+///   observer                                           ===============
+///   certificates   BLS12-381 | ML-DSA-65
+///   marshal        Standard  | Coding
 /// ```
 fn upgrade(seed: u64) -> String {
     let config = deterministic::Config::default()
         .with_seed(seed)
         .with_timeout(Some(Duration::from_secs(600)));
     deterministic::Runner::new(config).start(|context| async move {
-        // Start the validators and let them finalize under classical cryptography.
+        // Start the validators and let them finalize under classical cryptography and standard marshal.
         let mut world = World::new(context, FIXED_PLAN);
         let validators: Vec<u64> = (0..VALIDATORS).collect();
         for &index in &validators {
@@ -306,9 +373,8 @@ fn upgrade(seed: u64) -> String {
         assert!(world.tip(RESTARTED) < world.last(1));
         world.stop(RESTARTED).await;
 
-        // The other three finalize through the upgrade. Poll until the latest handshake in each
-        // direction between them is ML-DSA. Each poll checks, after reading the handshakes, that
-        // none of them has processed the last block before `REJOIN_EPOCH`.
+        // The other three finalize through the upgrade (ML-DSA + Coding). Poll until the latest
+        // handshake in each direction between them is ML-DSA.
         let running = [0, 1, 2];
         world.reach(&running, world.first(FIXED_UPGRADE_EPOCH)).await;
         loop {
@@ -330,28 +396,30 @@ fn upgrade(seed: u64) -> String {
         world.reach(&running, world.first(REJOIN_EPOCH) + 1).await;
         let classical = world.connections.classical();
 
-        // Restart the stopped validator. It starts in epoch 1, before the upgrade, and catches up.
+        // Restart the stopped validator. It starts in epoch 1 (Standard) and catches up across
+        // the Standard -> Coding boundary into ML-DSA + Coding.
         world.launch(RESTARTED, 1).await;
         let target = world.tip(0) + FIXED_PLAN.epoch_length.get();
         world.reach(&validators, target).await;
 
-        // Stop it again once it stores ML-DSA certificates, and restart it. It names every epoch
-        // it entered with the era it stored for it, and catches up.
-        let seen = world.check_finalizations(RESTARTED, target).await;
-        assert!(seen.contains(&Era::Classical.to_u8()));
-        assert!(seen.contains(&Era::MlDsa.to_u8()));
+        // Stop it again once it stores ML-DSA + Coding certificates, and restart it.
+        let (seen_eras, seen_modes) = world.check_finalizations(RESTARTED, target).await;
+        assert!(seen_eras.contains(&Era::Classical.to_u8()));
+        assert!(seen_eras.contains(&Era::MlDsa.to_u8()));
+        assert!(seen_modes.contains(&Dissemination::Standard));
+        assert!(seen_modes.contains(&Dissemination::Coding));
         world.stop(RESTARTED).await;
         world.launch(RESTARTED, 2).await;
         let target = world.tip(0) + FIXED_PLAN.epoch_length.get();
         world.reach(&validators, target).await;
 
-        // Start a node that has never run. It syncs every block from genesis.
+        // Start a node that has never run. It syncs every block from genesis across both marshals.
         world.launch(OBSERVER, 0).await;
         let target = world.tip(0) + FIXED_PLAN.epoch_length.get();
         let nodes: Vec<u64> = (0..=OBSERVER).collect();
         world.reach(&nodes, target).await;
 
-        // The observer was delivered every block from genesis in order.
+        // The observer was delivered every block from genesis in contiguous order.
         assert_eq!(
             world.node(OBSERVER).application.first(),
             Some(Height::zero()),
@@ -359,7 +427,6 @@ fn upgrade(seed: u64) -> String {
         );
 
         // Wait until the last handshake each node recorded with every other is ML-DSA.
-        // The classical handshake count still matches the sample taken above.
         while !world.all_handshakes_in(&nodes, Era::MlDsa) {
             world.context.sleep(Duration::from_millis(10)).await;
         }
@@ -369,28 +436,24 @@ fn upgrade(seed: u64) -> String {
             "no classical handshake may complete after the sample"
         );
 
-        // Every node stores certificates of both tested schemes (Classical and ML-DSA), each in
-        // the epochs of its era, and all of them hold the same chain.
+        // Every node stores certificates of both schemes in the right marshal and agrees on the tip.
         let mut digests = Vec::new();
         for &index in &nodes {
-            let seen = world.check_finalizations(index, target).await;
-            assert!(seen.contains(&Era::Classical.to_u8()));
-            assert!(seen.contains(&Era::MlDsa.to_u8()));
-            let info = world
-                .node(index)
-                .marshal
-                .get_info(Height::new(target))
-                .await;
-            let (_, digest) = info.expect("node must hold the block at the target height");
-            digests.push(digest);
+            let (seen_eras, seen_modes) = world.check_finalizations(index, target).await;
+            assert!(seen_eras.contains(&Era::Classical.to_u8()));
+            assert!(seen_eras.contains(&Era::MlDsa.to_u8()));
+            assert!(seen_modes.contains(&Dissemination::Standard));
+            assert!(seen_modes.contains(&Dissemination::Coding));
+            digests.push(world.block_digest(index, target).await);
         }
         assert!(digests.iter().all(|digest| *digest == digests[0]));
         format!("{}-{}", world.context.auditor().state(), digests[0])
     })
 }
 
-/// Runs the network in dynamic random mode across BLS12-381, ML-DSA-65, and FN-DSA-512, verifying
-/// live certificate and handshake switching across all three eras, crash recovery, and late sync.
+/// Runs the network in dynamic random mode across BLS12-381, ML-DSA-65, and FN-DSA-512 and
+/// switching back and forth between `marshal::standard` and `marshal::coding`, verifying live
+/// transitions, crash recovery, and late observer sync from genesis.
 fn random_eras(seed: u64) -> String {
     let config = deterministic::Config::default()
         .with_seed(seed)
@@ -402,28 +465,41 @@ fn random_eras(seed: u64) -> String {
             world.launch(index, 0).await;
         }
 
-        // Advance until all three certificate schemes have been produced and at least three
-        // handshake suites have completed live transitions.
+        // Advance until all three certificate schemes, all three handshake suites, and both
+        // marshal switches (Standard -> Coding and Coding -> Standard) have occurred live.
         let mut epoch = 0u64;
         loop {
             epoch += 1;
             let height = world.last(epoch);
             world.reach(&validators, height).await;
-            let seen_certs = world.check_finalizations(0, height).await;
+            let (seen_certs, seen_modes) = world.check_finalizations(0, height).await;
             let seen_handshakes = Era::ALL
                 .into_iter()
                 .all(|era| world.connections.count(era) > 0);
-            if seen_certs.len() == Era::ALL.len() && seen_handshakes && epoch >= 5 {
+            let schedule = world.expected_schedule(0, Epoch::new(epoch)).await;
+            let saw_std_to_coding = schedule
+                .windows(2)
+                .any(|w| w[0].1 == Dissemination::Standard && w[1].1 == Dissemination::Coding);
+            let saw_coding_to_std = schedule
+                .windows(2)
+                .any(|w| w[0].1 == Dissemination::Coding && w[1].1 == Dissemination::Standard);
+            if seen_certs.len() == Era::ALL.len()
+                && seen_modes.len() == Dissemination::ALL.len()
+                && seen_handshakes
+                && saw_std_to_coding
+                && saw_coding_to_std
+                && epoch >= 5
+            {
                 break;
             }
             assert!(
                 epoch < 24,
-                "random mode must exercise all three eras within 24 epochs"
+                "random mode must exercise all three eras and bidirectional standard <-> coding switches within 24 epochs"
             );
         }
 
         // Stop one validator, let the others advance two more epochs across random boundaries,
-        // then restart it and confirm it catches up using its persisted epoch schedule.
+        // then restart it and confirm it catches up across both marshals.
         world.stop(RESTARTED).await;
         let running = [0, 1, 2];
         epoch += 2;
@@ -432,8 +508,8 @@ fn random_eras(seed: u64) -> String {
         epoch += 1;
         world.reach(&validators, world.last(epoch)).await;
 
-        // Start a late observer from genesis and confirm it derives every epoch's era from the
-        // finalized boundary blocks and syncs the entire multi-era chain.
+        // Start a late observer from genesis and confirm it derives every epoch's era and
+        // dissemination mode from finalized boundary blocks and syncs the entire chain.
         world.launch(OBSERVER, 0).await;
         epoch += 1;
         let target = world.last(epoch);
@@ -445,41 +521,31 @@ fn random_eras(seed: u64) -> String {
             "the observer must be delivered every block from genesis"
         );
 
-        // Every node stores valid certificates matching each epoch's dynamically chosen era
-        // across all three schemes, and all nodes agree on the chain tip.
+        // Every node stores valid certificates matching each epoch's era and dissemination mode,
+        // and all nodes agree on the chain tip.
         let mut digests = Vec::new();
         for &index in &nodes {
-            let seen = world.check_finalizations(index, target).await;
+            let (seen_eras, seen_modes) = world.check_finalizations(index, target).await;
             assert_eq!(
-                seen.len(),
+                seen_eras.len(),
                 Era::ALL.len(),
                 "node {index} must store certificates from all three eras"
             );
-            let (_, digest) = world
-                .node(index)
-                .marshal
-                .get_info(Height::new(target))
-                .await
-                .expect("node must hold the block at the target height");
-            digests.push(digest);
+            assert_eq!(
+                seen_modes.len(),
+                Dissemination::ALL.len(),
+                "node {index} must store finalizations from both standard and coding marshals"
+            );
+            digests.push(world.block_digest(index, target).await);
         }
         assert!(digests.iter().all(|digest| *digest == digests[0]));
         format!("{}-{}", world.context.auditor().state(), digests[0])
     })
 }
 
-/// Checks that a network of four validators upgrades its handshake, its record protocol, and
-/// its certificates at an epoch boundary without stopping:
-///
-/// - every application finalizes blocks well past the upgrade
-/// - every stored finalization is a certificate of the scheme of its epoch
-/// - connections run under the classical suite before the upgrade and under the ML-DSA suite
-///   after it
-/// - the running validators move to the ML-DSA suite before they evict the classical one
-/// - a validator stopped before the upgrade and restarted long after it catches up
-/// - that validator catches up again after a restart with ML-DSA certificates on disk
-/// - a node that joins after the upgrade is delivered every block from genesis, in order
-/// - two runs with the same seed end in the same state
+/// Checks that a network of four validators upgrades its handshake, record protocol, certificate
+/// scheme, and marshal dissemination (`standard` -> `coding`) at an epoch boundary without
+/// stopping.
 #[test]
 fn network_upgrades_without_stopping() {
     let state = upgrade(0);
@@ -487,13 +553,8 @@ fn network_upgrades_without_stopping() {
 }
 
 /// Checks that a network of four validators dynamically switches across BLS12-381, ML-DSA-65, and
-/// FN-DSA-512 certificates and handshakes at epoch boundaries derived from finalized blocks:
-///
-/// - all three certificate schemes and all three handshake suites are exercised live
-/// - one untagged marshal archive holds certificates of all three schemes
-/// - a validator stopped mid-run catches up after restart with all three eras on disk
-/// - a late observer derives every epoch's era from finalized boundary blocks from genesis
-/// - two runs with the same seed end in the same state
+/// FN-DSA-512 and back and forth between `marshal::standard` and `marshal::coding` at epoch
+/// boundaries derived from finalized blocks.
 #[test]
 fn network_switches_randomly_across_three_eras() {
     let state = random_eras(0);

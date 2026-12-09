@@ -1,15 +1,16 @@
 //! Report the certificates of one epoch's engine to a reporter that holds every era's scheme.
 
-use crate::types::{Certificate, Digest, Scheme};
+use crate::types::{Certificate, Scheme};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Reporter,
     simplex::types::{Activity, Finalization, Notarization, Nullification},
 };
-use commonware_cryptography::certificate;
+use commonware_cryptography::{Digest, certificate};
+use std::marker::PhantomData;
 
-/// Reporter of an engine on scheme `S`. It forwards the certificates marshal needs to a
-/// reporter on [Scheme], each wrapped as the variant of the scheme its epoch uses.
+/// Reporter of an engine on scheme `S` and payload `D`. It forwards the certificates marshal needs
+/// to a reporter on [Scheme], each wrapped as the variant of the scheme its epoch uses.
 ///
 /// ```text
 ///   engine on S                                        reporter on Scheme
@@ -23,21 +24,38 @@ use commonware_cryptography::certificate;
 /// Votes are dropped because [Scheme] never signs and has no vote to carry. Marshal reads none.
 /// Nullifications are forwarded because marshal's application wrapper releases the state of
 /// earlier epochs on any activity of a later one.
-#[derive(Clone)]
-pub struct Lift<S: certificate::Scheme, R> {
+pub struct Lift<S: certificate::Scheme, D, R> {
     reporter: R,
     wrap: fn(S::Certificate) -> Certificate,
+    _digest: PhantomData<D>,
 }
 
-impl<S: certificate::Scheme, R> Lift<S, R> {
+impl<S: certificate::Scheme, D, R: Clone> Clone for Lift<S, D, R> {
+    fn clone(&self) -> Self {
+        Self {
+            reporter: self.reporter.clone(),
+            wrap: self.wrap,
+            _digest: PhantomData,
+        }
+    }
+}
+
+impl<S: certificate::Scheme, D, R> Lift<S, D, R> {
     /// Returns a reporter that wraps each certificate with `wrap` and forwards it to
     /// `reporter`.
     pub const fn new(reporter: R, wrap: fn(S::Certificate) -> Certificate) -> Self {
-        Self { reporter, wrap }
+        Self {
+            reporter,
+            wrap,
+            _digest: PhantomData,
+        }
     }
 
     /// Returns `notarization` with its certificate wrapped.
-    fn notarization(&self, notarization: Notarization<S, Digest>) -> Notarization<Scheme, Digest> {
+    fn notarization(&self, notarization: Notarization<S, D>) -> Notarization<Scheme, D>
+    where
+        D: Digest,
+    {
         Notarization {
             proposal: notarization.proposal,
             certificate: (self.wrap)(notarization.certificate),
@@ -45,12 +63,13 @@ impl<S: certificate::Scheme, R> Lift<S, R> {
     }
 }
 
-impl<S, R> Reporter for Lift<S, R>
+impl<S, D, R> Reporter for Lift<S, D, R>
 where
     S: certificate::Scheme,
-    R: Reporter<Activity = Activity<Scheme, Digest>>,
+    D: Digest,
+    R: Reporter<Activity = Activity<Scheme, D>>,
 {
-    type Activity = Activity<S, Digest>;
+    type Activity = Activity<S, D>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         let activity = match activity {
@@ -80,7 +99,7 @@ mod tests {
     use crate::{
         config::Plan,
         keys::{Keys, Network},
-        types::{Bls, Era, FnDsa, MlDsa},
+        types::{Bls, Digest, Era, FnDsa, MlDsa},
     };
     use commonware_consensus::{
         Epochable as _,
@@ -157,15 +176,13 @@ mod tests {
     /// given, and that a vote does not.
     #[test]
     fn nullifications_are_forwarded_and_votes_dropped() {
-        // Build the classical schemes of four validators.
         let network = network();
         let classical: Vec<Bls> = (0..4)
             .map(|seed| network.schemes(&Keys::from_seed(seed)).classical)
             .collect();
 
-        // Report a vote and then a nullification through the adapter.
         let recorder = Recorder::default();
-        let mut lift = Lift::<Bls, _>::new(recorder.clone(), Certificate::Classical);
+        let mut lift = Lift::<Bls, Digest, _>::new(recorder.clone(), Certificate::Classical);
         let finalization = finalization(&classical, 1);
         let vote =
             Finalize::sign(&classical[0], finalization.proposal).expect("validator must sign");
@@ -173,19 +190,12 @@ mod tests {
         let nullification = nullification(&classical, 1);
         let _ = lift.report(Activity::Nullification(nullification.clone()));
 
-        // Only the nullification arrives, under its variant and in its round.
         let reported = recorder.0.lock();
         let [Activity::Nullification(lifted)] = reported.as_slice() else {
             panic!("only the nullification must be reported");
         };
-        assert_eq!(
-            lifted.round, nullification.round,
-            "the nullification must keep its round"
-        );
-        assert!(
-            matches!(lifted.certificate, Certificate::Classical(_)),
-            "the nullification must arrive under the variant it was given"
-        );
+        assert_eq!(lifted.round, nullification.round);
+        assert!(matches!(lifted.certificate, Certificate::Classical(_)));
     }
 
     /// Checks that a finalization of each scheme reaches the reporter wrapped as its variant and
@@ -193,7 +203,6 @@ mod tests {
     /// verify in another era's epoch.
     #[test]
     fn lifted_finalizations_verify_in_their_era() {
-        // Build the three schemes of four validators.
         let network = network();
         let schemes: Vec<_> = (0..4)
             .map(|seed| network.schemes(&Keys::from_seed(seed)))
@@ -202,16 +211,14 @@ mod tests {
         let ml_dsa: Vec<MlDsa> = schemes.iter().map(|s| s.ml_dsa.clone()).collect();
         let fn_dsa: Vec<FnDsa> = schemes.iter().map(|s| s.fn_dsa.clone()).collect();
 
-        // Report one finalization of each scheme through its adapter.
         let recorder = Recorder::default();
-        let mut lift_bls = Lift::<Bls, _>::new(recorder.clone(), Certificate::Classical);
+        let mut lift_bls = Lift::<Bls, Digest, _>::new(recorder.clone(), Certificate::Classical);
         let _ = lift_bls.report(Activity::Finalization(finalization(&classical, 1)));
-        let mut lift_mldsa = Lift::<MlDsa, _>::new(recorder.clone(), Certificate::MlDsa);
+        let mut lift_mldsa = Lift::<MlDsa, Digest, _>::new(recorder.clone(), Certificate::MlDsa);
         let _ = lift_mldsa.report(Activity::Finalization(finalization(&ml_dsa, 2)));
-        let mut lift_fn_dsa = Lift::<FnDsa, _>::new(recorder.clone(), Certificate::FnDsa);
+        let mut lift_fn_dsa = Lift::<FnDsa, Digest, _>::new(recorder.clone(), Certificate::FnDsa);
         let _ = lift_fn_dsa.report(Activity::Finalization(finalization(&fn_dsa, 3)));
 
-        // Each arrives under its variant and verifies under the scheme of its epoch.
         let reported = recorder.0.lock();
         let [
             Activity::Finalization(bls_fin),
@@ -229,7 +236,7 @@ mod tests {
         schedule.set(Epoch::new(1), Era::Classical);
         schedule.set(Epoch::new(2), Era::MlDsa);
         schedule.set(Epoch::new(3), Era::FnDsa);
-        let provider = network.provider(schedule);
+        let provider = network.provider(&Keys::from_seed(0), schedule);
         let mut rng = test_rng();
         for finalization in [bls_fin, mldsa_fin, fn_dsa_fin] {
             let scheme = provider
@@ -238,7 +245,6 @@ mod tests {
             assert!(finalization.verify(&mut rng, scheme.as_ref(), &Sequential));
         }
 
-        // A certificate from one era does not verify under another era's epoch.
         let scheme = provider
             .scheme(Epoch::new(2))
             .expect("schedule must name the epoch");

@@ -1,55 +1,58 @@
-//! Run the consensus engine of one epoch at a time.
+//! Run the consensus engine of one epoch at a time across both cryptographic eras and
+//! marshal dissemination variants (`standard` and `coding`).
 //!
-//! Each epoch runs its own Simplex engine on the scheme [Plan](crate::config::Plan) names for
-//! it. The engine of epoch `e` uses subchannel `e` of the vote, certificate, and resolver
-//! channels. When marshal delivers the last block of an epoch, the orchestrator moves to the
-//! next one:
+//! Each epoch runs its own Simplex engine on the scheme and dissemination mode [Plan](crate::config::Plan)
+//! selects for it. The engine of epoch `e` uses subchannel `e` of the vote, certificate, and
+//! resolver channels. When the active marshal delivers the last block of an epoch, the
+//! orchestrator transitions to the next one:
 //!
 //! ```text
-//!   marshal delivers the last block of epoch e
-//!        |
-//!        v
-//!   name the era of e + 1                    on disk, then in marshal's schedule
-//!        |
-//!        v
-//!   register the peer sets of e + 1          lookup dials under the suites of e + 1
-//!        |
-//!        v
-//!   start the engine of e + 1                on subchannel e + 1, on the scheme of e + 1
-//!        |
-//!        v
-//!   stop the engine of e
-//!        |
-//!        v
-//!   acknowledge the block                    marshal delivers the first block of e + 1
+//!   same mode:     enter(e + 1) -> swap engine -> acknowledge last block of e
+//!
+//!   mode switch:   acknowledge last block of e (old marshal syncs processed = H)
+//!                       |
+//!                       v
+//!                  new_marshal.set_anchor(anchor(B_H))   durable anchor at H, closes epoch e
+//!                       |
+//!                       v
+//!                  epochs.name(e + 1, era, new_mode)     disk + new marshal's schedule
+//!                       |
+//!                       v
+//!                  register peer sets -> start engine(e + 1) -> stop engine(e)
 //! ```
 //!
-//! A node that starts enters the epoch of the first block it has not processed. If the network
-//! is ahead, votes and certificates arrive on subchannels of later epochs. The orchestrator
-//! cannot verify them, so it takes each as a hint to have marshal fetch the finalization of the
-//! last block of the current epoch from the sender. Marshal verifies it under the scheme of the
-//! current epoch and delivers the blocks below it. The last one moves the orchestrator to the
-//! next epoch, so a node that is behind catches up one epoch at a time.
+//! Acknowledging the boundary block on the old marshal before naming `e + 1` in the new
+//! marshal's schedule guarantees strict height-ordered delivery to the application across mode
+//! switches and restarts: the old marshal has no scheme for `e + 1`, and the new marshal cannot
+//! verify or deliver `e + 1` until `e` is durable on disk.
 
 use crate::{
-    application::Application,
-    config::{Era, IO_BUFFER_SIZE, MAILBOX_SIZE},
+    application::{Application, CodingApplication},
+    config::{Dissemination, Era, IO_BUFFER_SIZE, MAILBOX_SIZE},
     epochs::Epochs,
     keys::{Network, Schemes, Suite},
     lift::Lift,
-    types::{Block, Certificate, Digest, Marshal, PublicKey, Scheme},
+    types::{
+        Block, Certificate, CodingBlock, CodingCommitment, CodingMarshal, CodingScheme, Digest,
+        Provider, PublicKey, Scheme, StandardMarshal,
+    },
 };
 use commonware_actor::{
     Feedback,
     mailbox::{self, Policy},
 };
 use commonware_consensus::{
-    Heightable as _, Reporter,
-    marshal::{Update, standard::Inline},
-    simplex::{self, Floor, ForwardPolicy, SkipBudget, SkipPolicy, elector::RoundRobin},
+    CertifiableAutomaton, Heightable as _, Relay, Reporter,
+    marshal::{Update, coding::Marshaled, standard::Inline},
+    simplex::{
+        self, Floor, ForwardPolicy, Plan as RelayPlan, SkipBudget, SkipPolicy, elector::RoundRobin,
+    },
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
-use commonware_cryptography::{Digestible as _, Sha256, certificate::Verifier};
+use commonware_cryptography::{
+    Committable as _, Digest as DigestTrait, Digested, Digestible as _, Sha256,
+    certificate::Verifier,
+};
 use commonware_macros::select_loop;
 use commonware_p2p::{
     Channel, Message, Receiver, Sender,
@@ -59,6 +62,7 @@ use commonware_p2p::{
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef, spawn_cell,
+    utils::reschedule,
 };
 use commonware_utils::{
     Acknowledgement as _, NZDuration, acknowledgement::Exact, channel::mpsc, vec::NonEmptyVec,
@@ -67,16 +71,28 @@ use rand_core::CryptoRng;
 use std::{collections::VecDeque, time::Duration};
 use tracing::{debug, info, warn};
 
-/// Application every engine runs. Marshal wraps [Application] and also forwards the
-/// certificates an engine reports to marshal.
-pub type Automaton<E> = Inline<E, Scheme, Application, Block, FixedEpocher>;
+/// Application wrapper for `marshal::standard` epochs.
+pub type StandardAutomaton<E> = Inline<E, Scheme, Application, Block, FixedEpocher>;
+
+/// Application wrapper for `marshal::coding` epochs.
+pub type CodingAutomaton<E> = Marshaled<
+    E,
+    CodingApplication,
+    CodingBlock,
+    CodingScheme,
+    Sha256,
+    Provider,
+    Sequential,
+    FixedEpocher,
+>;
 
 /// Messages of unregistered subchannels, each with its subchannel.
 type Backup = mpsc::Receiver<(Channel, Message<PublicKey>)>;
 
-/// Height of a finalized block marshal delivered, with the acknowledgement marshal waits for.
+/// Height of a finalized block either marshal delivered, with the acknowledgement it waits for.
 pub struct Finalized {
     height: Height,
+    dissemination: Dissemination,
     acknowledgement: Exact,
 }
 
@@ -89,13 +105,13 @@ impl Policy for Finalized {
     }
 }
 
-/// Reporter that gives the orchestrator every finalized block marshal delivers.
+/// Reporter that gives the orchestrator every finalized block `marshal::standard` delivers.
 #[derive(Clone)]
-pub struct Mailbox {
+pub struct StandardMailbox {
     sender: mailbox::Sender<Finalized>,
 }
 
-impl Reporter for Mailbox {
+impl Reporter for StandardMailbox {
     type Activity = Update<Block>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
@@ -104,6 +120,28 @@ impl Reporter for Mailbox {
         };
         self.sender.enqueue(Finalized {
             height: block.height(),
+            dissemination: Dissemination::Standard,
+            acknowledgement,
+        })
+    }
+}
+
+/// Reporter that gives the orchestrator every finalized block `marshal::coding` delivers.
+#[derive(Clone)]
+pub struct CodingMailbox {
+    sender: mailbox::Sender<Finalized>,
+}
+
+impl Reporter for CodingMailbox {
+    type Activity = Update<CodingBlock>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        let Update::Block(block, acknowledgement) = activity else {
+            return Feedback::Ok;
+        };
+        self.sender.enqueue(Finalized {
+            height: block.height(),
+            dissemination: Dissemination::Coding,
             acknowledgement,
         })
     }
@@ -117,17 +155,23 @@ pub struct Config<E: Clock + Metrics + Storage> {
     /// Schemes the local node votes with.
     pub schemes: Schemes,
 
-    /// Names the era of each epoch the node enters, for marshal.
+    /// Names the era and dissemination mode of each epoch the node enters, for both marshals.
     pub epochs: Epochs<E>,
 
     /// Registers peer sets with the network and blocks peers for the engines.
     pub oracle: Oracle<PublicKey, Suite>,
 
-    /// Marshal that orders the finalized blocks of every epoch.
-    pub marshal: Marshal,
+    /// Standard marshal that orders finalized blocks for `Dissemination::Standard` epochs.
+    pub standard_marshal: StandardMarshal,
 
-    /// Application given to every engine.
-    pub application: Automaton<E>,
+    /// Application wrapper given to `Dissemination::Standard` engines.
+    pub standard_application: StandardAutomaton<E>,
+
+    /// Coding marshal that orders finalized blocks for `Dissemination::Coding` epochs.
+    pub coding_marshal: CodingMarshal,
+
+    /// Application wrapper given to `Dissemination::Coding` engines.
+    pub coding_application: CodingAutomaton<E>,
 
     /// Page cache of the engine journals.
     pub page_cache: CacheRef,
@@ -148,6 +192,7 @@ struct Channels<S: Sender> {
 /// The running engine.
 struct Active {
     epoch: Epoch,
+    dissemination: Dissemination,
     handle: Handle<()>,
 }
 
@@ -156,6 +201,13 @@ impl Drop for Active {
     fn drop(&mut self) {
         self.handle.abort();
     }
+}
+
+/// Summary of an epoch boundary block needed to derive and anchor the next epoch.
+struct Boundary {
+    height: Height,
+    digest: Digest,
+    timestamp: u64,
 }
 
 /// Runs the consensus engine of the current epoch, as the [module docs](self) describe.
@@ -169,8 +221,10 @@ where
     schemes: Schemes,
     epochs: Epochs<E>,
     oracle: Oracle<PublicKey, Suite>,
-    marshal: Marshal,
-    application: Automaton<E>,
+    standard_marshal: StandardMarshal,
+    standard_application: StandardAutomaton<E>,
+    coding_marshal: CodingMarshal,
+    coding_application: CodingAutomaton<E>,
     page_cache: CacheRef,
     partition_prefix: String,
 }
@@ -179,9 +233,13 @@ impl<E> Actor<E>
 where
     E: Spawner + Metrics + CryptoRng + Clock + Storage,
 {
-    /// Returns the orchestrator and the reporter to install in marshal.
-    pub fn new(context: E, config: Config<E>) -> (Self, Mailbox) {
+    /// Returns the orchestrator and the reporters to install in the standard and coding marshals.
+    pub fn new(context: E, config: Config<E>) -> (Self, StandardMailbox, CodingMailbox) {
         let (sender, mailbox) = mailbox::new(context.child("mailbox"), MAILBOX_SIZE);
+        let standard = StandardMailbox {
+            sender: sender.clone(),
+        };
+        let coding = CodingMailbox { sender };
         (
             Self {
                 context: ContextCell::new(context),
@@ -190,12 +248,15 @@ where
                 schemes: config.schemes,
                 epochs: config.epochs,
                 oracle: config.oracle,
-                marshal: config.marshal,
-                application: config.application,
+                standard_marshal: config.standard_marshal,
+                standard_application: config.standard_application,
+                coding_marshal: config.coding_marshal,
+                coding_application: config.coding_application,
                 page_cache: config.page_cache,
                 partition_prefix: config.partition_prefix,
             },
-            Mailbox { sender },
+            standard,
+            coding,
         )
     }
 
@@ -213,8 +274,8 @@ where
         spawn_cell!(self.context, self.run(votes, certificates, resolver))
     }
 
-    /// Enters the epoch marshal has reached, then moves to the next epoch each time marshal
-    /// delivers the last block of the current one.
+    /// Enters the epoch the marshals have reached, then moves to the next epoch each time the
+    /// active marshal delivers the last block of the current one.
     async fn run<S, R>(mut self, votes: (S, R), certificates: (S, R), resolver: (S, R))
     where
         S: Sender<Name = PublicKey>,
@@ -223,17 +284,21 @@ where
         let mut channels = self.channels(votes, certificates, resolver);
         let epocher = self.network.plan.epocher();
 
-        // Enter the epoch of the first block the node has not processed.
-        let epoch = self
-            .marshal
-            .get_processed()
-            .await
-            .map_or_else(Epoch::zero, |processed| {
-                epocher
-                    .containing(processed.height().next())
-                    .expect("epocher must cover every height")
-                    .epoch()
-            });
+        // Enter the epoch of the first block the node has not processed across both marshals.
+        // On a fresh node, the standard marshal has not yet processed height zero while the
+        // coding marshal starts anchored at height zero, so start in epoch zero.
+        let std_processed = self.standard_marshal.get_processed().await;
+        let coding_processed = self.coding_marshal.get_processed().await;
+        let epoch = std_processed.map_or_else(Epoch::zero, |std_pos| {
+            let latest = coding_processed.map_or_else(
+                || std_pos.height(),
+                |coding_pos| std_pos.height().max(coding_pos.height()),
+            );
+            epocher
+                .containing(latest.next())
+                .expect("epocher must cover every height")
+                .epoch()
+        });
         let Some(mut active) = self.enter(epoch, &epocher, &mut channels).await else {
             return;
         };
@@ -247,13 +312,13 @@ where
                 debug!("vote channel closed, stopping orchestrator");
                 break;
             } => {
-                self.hint(&epocher, active.epoch, subchannel, from);
+                self.hint(&epocher, &active, subchannel, from);
             },
             Some((subchannel, (from, _))) = channels.certificate_backup.recv() else {
                 debug!("certificate channel closed, stopping orchestrator");
                 break;
             } => {
-                self.hint(&epocher, active.epoch, subchannel, from);
+                self.hint(&epocher, &active, subchannel, from);
             },
             result = &mut active.handle => {
                 warn!(epoch = %active.epoch, ?result, "engine stopped, stopping orchestrator");
@@ -315,27 +380,70 @@ where
         }
     }
 
-    /// Asks `from` for the finalization of the last block of epoch `ours` if `from` sent a
-    /// message of a later epoch.
-    ///
-    /// Marshal verifies the answer under the scheme of `ours`, so a false hint costs only a
-    /// fetch from its sender.
-    fn hint(&self, epocher: &FixedEpocher, ours: Epoch, subchannel: Channel, from: PublicKey) {
+    /// Asks `from` for the finalization of the last block of `active.epoch` through the active
+    /// marshal if `from` sent a message of a later epoch.
+    fn hint(&self, epocher: &FixedEpocher, active: &Active, subchannel: Channel, from: PublicKey) {
         let theirs = Epoch::new(subchannel);
-        if theirs <= ours {
+        if theirs <= active.epoch {
             return;
         }
-        let boundary = epocher.last(ours).expect("epocher must cover every epoch");
-        debug!(%ours, %theirs, ?from, %boundary, "peer is ahead, fetching the end of the epoch");
-        self.marshal
-            .hint_finalized(boundary, NonEmptyVec::new(from));
+        let boundary = epocher
+            .last(active.epoch)
+            .expect("epocher must cover every epoch");
+        debug!(
+            ours = %active.epoch,
+            %theirs,
+            ?from,
+            %boundary,
+            dissemination = ?active.dissemination,
+            "peer is ahead, fetching the end of the epoch"
+        );
+        let targets = NonEmptyVec::new(from);
+        match active.dissemination {
+            Dissemination::Standard => self.standard_marshal.hint_finalized(boundary, targets),
+            Dissemination::Coding => self.coding_marshal.hint_finalized(boundary, targets),
+        }
+    }
+
+    /// Reads the finalized boundary block at `height` from the marshal that owns `dissemination`.
+    async fn boundary(&self, dissemination: Dissemination, height: Height) -> Option<Boundary> {
+        match dissemination {
+            Dissemination::Standard => {
+                let block = self.standard_marshal.get_block(height).await?;
+                Some(Boundary {
+                    height: block.height(),
+                    digest: block.digest(),
+                    timestamp: block.inner().timestamp,
+                })
+            }
+            Dissemination::Coding => {
+                let block = self.coding_marshal.get_block(height).await?;
+                Some(Boundary {
+                    height: block.height(),
+                    digest: block.digest(),
+                    timestamp: block.inner().timestamp,
+                })
+            }
+        }
+    }
+
+    /// Waits until the marshal for `dissemination` has durably recorded `height` as processed,
+    /// returning `false` if the marshal stopped.
+    async fn wait_processed(&self, dissemination: Dissemination, height: Height) -> bool {
+        loop {
+            let processed = match dissemination {
+                Dissemination::Standard => self.standard_marshal.get_processed().await,
+                Dissemination::Coding => self.coding_marshal.get_processed().await,
+            };
+            match processed {
+                Some(position) if position.height() >= height => return true,
+                None if self.boundary(dissemination, height).await.is_none() => return false,
+                _ => reschedule().await,
+            }
+        }
     }
 
     /// Handles a finalized block and returns whether the orchestrator keeps running.
-    ///
-    /// The last block of the current epoch is acknowledged only once the engine of the next
-    /// epoch runs. Marshal holds at most one unacknowledged block (`max_pending_acks` is one),
-    /// so it delivers no block of an epoch that has no engine.
     async fn finalized<S>(
         &mut self,
         finalized: Finalized,
@@ -359,8 +467,29 @@ where
             return true;
         }
 
-        // Start the next engine before the current one stops.
-        let Some(next) = self.enter(active.epoch.next(), epocher, channels).await else {
+        let next_epoch = active.epoch.next();
+        let Some(boundary) = self.boundary(finalized.dissemination, last).await else {
+            warn!(epoch = %active.epoch, "marshal stopped before boundary lookup");
+            return false;
+        };
+        let next_dissemination = self.network.plan.dissemination(next_epoch, boundary.digest);
+
+        if next_dissemination != active.dissemination {
+            // Drain the boundary acknowledgement on the old marshal before opening the new
+            // epoch on the other marshal, so neither marshal can race the other across a crash.
+            finalized.acknowledgement.acknowledge();
+            if !self.wait_processed(finalized.dissemination, last).await {
+                return false;
+            }
+            let Some(next) = self.enter(next_epoch, epocher, channels).await else {
+                return false;
+            };
+            *active = next;
+            return true;
+        }
+
+        // Same marshal: start the next engine before acknowledging the boundary block.
+        let Some(next) = self.enter(next_epoch, epocher, channels).await else {
             return false;
         };
         *active = next;
@@ -368,10 +497,8 @@ where
         true
     }
 
-    /// Names the era of `epoch` for marshal, registers its peer sets, and starts its engine on
-    /// the scheme of its era.
-    ///
-    /// Returns `None` if marshal or a muxer has stopped.
+    /// Anchors the target marshal if switching dissemination, names the epoch in [Epochs],
+    /// registers its peer sets, and starts its Simplex engine.
     async fn enter<S>(
         &mut self,
         epoch: Epoch,
@@ -381,47 +508,170 @@ where
     where
         S: Sender<Name = PublicKey>,
     {
-        // An epoch builds on the last block of the epoch before it, or on genesis.
-        let parent = epoch
-            .previous()
-            .and_then(|previous| epocher.last(previous))
-            .unwrap_or_else(Height::zero);
-        let Some(parent) = self.marshal.get_block(parent).await else {
-            warn!(%epoch, "marshal stopped before the epoch started");
-            return None;
+        let (prev_dissemination, boundary) = match epoch.previous() {
+            None => {
+                let genesis = Block::genesis();
+                (
+                    Dissemination::Standard,
+                    Boundary {
+                        height: genesis.height,
+                        digest: genesis.digest(),
+                        timestamp: genesis.timestamp,
+                    },
+                )
+            }
+            Some(previous) => {
+                let prev_dissemination = self
+                    .epochs
+                    .dissemination(previous)
+                    .expect("previous epoch must be recorded before entering the next");
+                let parent_height = epocher
+                    .last(previous)
+                    .expect("epocher must cover every epoch");
+                let Some(boundary) = self.boundary(prev_dissemination, parent_height).await else {
+                    warn!(%epoch, "marshal stopped before the epoch started");
+                    return None;
+                };
+                (prev_dissemination, boundary)
+            }
         };
 
-        // Name the era of the epoch before its engine starts, so marshal can verify every
-        // certificate of the epoch. In random mode the era is derived directly from the
-        // finalized boundary block digest.
         let plan = self.network.plan;
-        let floor = parent.digest();
-        let era = plan.era(epoch, floor);
-        self.epochs.name(epoch, era).await;
+        let era = plan.era(epoch, boundary.digest);
+        let dissemination = plan.dissemination(epoch, boundary.digest);
 
-        // Register the peer sets of the epoch in the order `Plan::peer_sets` returns them. The
-        // network keeps a connection made under an older suite until its replacement connects.
-        for (id, era) in plan.peer_sets(epoch, era) {
-            let _ = self.oracle.track_suites(id, self.network.peer_set(era));
+        // Anchor the target marshal before naming the epoch in its schedule so it never accepts
+        // certificates for `epoch` before its processed floor reaches `boundary.height`.
+        if dissemination != prev_dissemination {
+            match dissemination {
+                Dissemination::Standard => {
+                    let anchor = Digested::compute(
+                        Block::new(boundary.digest, boundary.height, boundary.timestamp),
+                        &Sequential,
+                    )
+                    .await;
+                    if !self.standard_marshal.set_anchor(anchor).await {
+                        warn!(%epoch, "standard marshal stopped while installing anchor");
+                        return None;
+                    }
+                }
+                Dissemination::Coding => {
+                    let leader = self.network.validators[0].identity.name.clone();
+                    let participants = u16::try_from(self.network.validators.len())
+                        .expect("validators must fit in u16");
+                    let anchor = CodingBlock::encode_anchor(
+                        boundary.digest,
+                        boundary.height,
+                        boundary.timestamp,
+                        leader,
+                        participants,
+                    )
+                    .await;
+                    if !self.coding_marshal.set_anchor(anchor).await {
+                        warn!(%epoch, "coding marshal stopped while installing anchor");
+                        return None;
+                    }
+                }
+            }
         }
 
-        // Start the engine on the scheme of the epoch. Its certificates reach marshal wrapped
-        // as that era's variant.
-        let started = match era {
-            Era::Classical => {
-                let scheme = self.schemes.classical.clone();
-                self.engine(epoch, floor, scheme, Certificate::Classical, channels)
-                    .await
+        // Persist the epoch's era and dissemination mode before starting its engine.
+        self.epochs.name(epoch, era, dissemination).await;
+
+        // Register the peer sets of the epoch in the order `Plan::peer_sets` returns them.
+        for (id, peer_era) in plan.peer_sets(epoch, era) {
+            let _ = self
+                .oracle
+                .track_suites(id, self.network.peer_set(peer_era));
+        }
+
+        // Start the engine on the scheme and dissemination mode of the epoch.
+        let started = match dissemination {
+            Dissemination::Standard => {
+                let Some(parent) = self.standard_marshal.get_block(boundary.height).await else {
+                    warn!(%epoch, "standard marshal stopped before floor read");
+                    return None;
+                };
+                let floor = parent.digest();
+                let app = self.standard_application.clone();
+                match era {
+                    Era::Classical => {
+                        self.engine(
+                            epoch,
+                            floor,
+                            self.schemes.classical.clone(),
+                            Certificate::Classical,
+                            app,
+                            channels,
+                        )
+                        .await
+                    }
+                    Era::MlDsa => {
+                        self.engine(
+                            epoch,
+                            floor,
+                            self.schemes.ml_dsa.clone(),
+                            Certificate::MlDsa,
+                            app,
+                            channels,
+                        )
+                        .await
+                    }
+                    Era::FnDsa => {
+                        self.engine(
+                            epoch,
+                            floor,
+                            self.schemes.fn_dsa.clone(),
+                            Certificate::FnDsa,
+                            app,
+                            channels,
+                        )
+                        .await
+                    }
+                }
             }
-            Era::MlDsa => {
-                let scheme = self.schemes.ml_dsa.clone();
-                self.engine(epoch, floor, scheme, Certificate::MlDsa, channels)
-                    .await
-            }
-            Era::FnDsa => {
-                let scheme = self.schemes.fn_dsa.clone();
-                self.engine(epoch, floor, scheme, Certificate::FnDsa, channels)
-                    .await
+            Dissemination::Coding => {
+                let Some(parent) = self.coding_marshal.get_block(boundary.height).await else {
+                    warn!(%epoch, "coding marshal stopped before floor read");
+                    return None;
+                };
+                let floor: CodingCommitment = parent.commitment();
+                let app = self.coding_application.clone();
+                match era {
+                    Era::Classical => {
+                        self.engine(
+                            epoch,
+                            floor,
+                            self.schemes.classical.clone(),
+                            Certificate::Classical,
+                            app,
+                            channels,
+                        )
+                        .await
+                    }
+                    Era::MlDsa => {
+                        self.engine(
+                            epoch,
+                            floor,
+                            self.schemes.ml_dsa.clone(),
+                            Certificate::MlDsa,
+                            app,
+                            channels,
+                        )
+                        .await
+                    }
+                    Era::FnDsa => {
+                        self.engine(
+                            epoch,
+                            floor,
+                            self.schemes.fn_dsa.clone(),
+                            Certificate::FnDsa,
+                            app,
+                            channels,
+                        )
+                        .await
+                    }
+                }
             }
         };
         let handle = match started {
@@ -431,40 +681,48 @@ where
                 return None;
             }
         };
-        info!(%epoch, cryptography = ?era, "entered epoch");
-        Some(Active { epoch, handle })
+        info!(%epoch, cryptography = ?era, ?dissemination, "entered epoch");
+        Some(Active {
+            epoch,
+            dissemination,
+            handle,
+        })
     }
 
-    /// Starts the engine of `epoch` on `scheme`, from the block with digest `floor`. The
-    /// engine reports each certificate to marshal wrapped by `wrap`.
-    async fn engine<C, S>(
+    /// Starts the engine of `epoch` on `scheme` and payload `D`, from `floor`.
+    async fn engine<C, D, A, S>(
         &self,
         epoch: Epoch,
-        floor: Digest,
+        floor: D,
         scheme: C,
         wrap: fn(<C as Verifier>::Certificate) -> Certificate,
+        application: A,
         channels: &mut Channels<S>,
     ) -> Result<Handle<()>, mux::Error>
     where
-        C: simplex::scheme::Scheme<Digest, Name = PublicKey>,
+        D: DigestTrait,
+        C: simplex::scheme::Scheme<D, Name = PublicKey>,
+        A: CertifiableAutomaton<Digest = D, Context = simplex::types::Context<D, PublicKey>>
+            + Relay<Digest = D, Name = PublicKey, Plan = RelayPlan<PublicKey>>
+            + Reporter<Activity = simplex::types::Activity<Scheme, D>>
+            + Clone
+            + Send
+            + 'static,
         S: Sender<Name = PublicKey>,
     {
-        // Open the subchannels of the epoch.
         let vote = channels.vote.register(epoch.get()).await?;
         let certificate = channels.certificate.register(epoch.get()).await?;
         let resolver = channels.resolver.register(epoch.get()).await?;
 
-        // Start the engine. Its journal is kept in a partition of its own, so an engine that
-        // restarts in the same epoch resumes from it.
         let engine = simplex::Engine::new(
             self.context.child("engine").with_attribute("epoch", epoch),
             simplex::Config {
                 scheme,
                 elector: RoundRobin::<Sha256>::default(),
                 blocker: self.oracle.clone(),
-                automaton: self.application.clone(),
-                relay: self.application.clone(),
-                reporter: Lift::<C, _>::new(self.application.clone(), wrap),
+                automaton: application.clone(),
+                relay: application.clone(),
+                reporter: Lift::<C, D, _>::new(application, wrap),
                 track_historical_votes: false,
                 strategy: Sequential,
                 partition: format!("{}-consensus-{epoch}", self.partition_prefix),
