@@ -340,6 +340,19 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
         longs(n, n.u32_widen_madd(n.u64_load(&acc), na, nb)),
         longs(e, e.u32_widen_madd(e.u64_load(&acc), ea, eb))
     );
+
+    // One draw in four multiplies the most negative lane by itself, the one product that
+    // saturates.
+    let mut a: [u32; 4] = u.arbitrary()?;
+    let mut b: [u32; 4] = u.arbitrary()?;
+    if u.ratio(1, 4)? {
+        a[0] = 1 << 31;
+        b[0] = 1 << 31;
+    }
+    assert_eq!(
+        words(n, n.u32_doubling_mul_high(n.u32_load(&a), n.u32_load(&b))),
+        words(e, e.u32_doubling_mul_high(e.u32_load(&a), e.u32_load(&b)))
+    );
     let a: [u32; 4] = u.arbitrary()?;
     let b: [u32; 4] = u.arbitrary()?;
     let c: [u32; 4] = u.arbitrary()?;

@@ -846,6 +846,41 @@ mod test_utils {
         }
     }
 
+    pub fn doubling<S: Neon>(simd: S) {
+        let lanes = [
+            0,
+            1,
+            0x7fff_ffff,
+            0x8000_0000,
+            0x8000_0001,
+            u32::MAX,
+            0x1234_5678,
+        ];
+        for a in lanes {
+            for b in lanes {
+                // Lanes are two's complement integers, and only the square of the most
+                // negative one saturates.
+                let doubled = 2 * i128::from(a as i32) * i128::from(b as i32);
+                let expected = if a == 1 << 31 && b == 1 << 31 {
+                    0x7fff_ffff
+                } else {
+                    (doubled >> 32) as u32
+                };
+                let (av, bv) = (simd.u32_splat(a), simd.u32_splat(b));
+                assert_eq!(
+                    words(simd, simd.u32_doubling_mul_high(av, bv)),
+                    [expected; 4],
+                    "{a:#x} * {b:#x}"
+                );
+
+                // Lanes below 2^31 give the quotient that Shoup's multiplication needs.
+                if a < 1 << 31 && b < 1 << 31 {
+                    assert_eq!(u64::from(expected), (u64::from(a) * u64::from(b)) >> 31);
+                }
+            }
+        }
+    }
+
     pub fn widening<S: Neon>(simd: S) {
         let input = [u64::MAX, 0x1234_5678_9abc_def0];
         let a = simd.u64_narrow(simd.u64_load(&input));

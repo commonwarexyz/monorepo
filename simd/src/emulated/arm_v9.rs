@@ -120,6 +120,11 @@ impl Neon for EmulatedArmV9 {
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         super::neon::EmulatedNeon.u32_widen_madd(acc, a, b)
     }
+
+    #[inline]
+    fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        super::neon::EmulatedNeon.u32_doubling_mul_high(a, b)
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +219,7 @@ mod tests {
         arm(EmulatedArmV9);
         super::super::test_utils::neon(EmulatedArmV9);
         super::super::test_utils::widening(EmulatedArmV9);
+        super::super::test_utils::doubling(EmulatedArmV9);
     }
 
     #[test]

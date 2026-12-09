@@ -11,12 +11,13 @@ use core::arch::aarch64::{
     vget_low_u8, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u32, vld1q_u64,
     vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16,
     vmovn_u64, vmull_p8, vmull_u32, vmulq_u32, vorrq_u8, vorrq_u32, vorrq_u64, vqaddq_u8,
-    vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_u8_u32,
-    vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u32_u8, vreinterpretq_u32_u64,
-    vreinterpretq_u64_u8, vreinterpretq_u64_u32, vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32,
-    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32,
-    vshlq_u64, vshrn_n_u64, vshrq_n_u8, vst1q_u8, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u32,
-    vsubq_u64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
+    vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s32_u32,
+    vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u32_s32,
+    vreinterpretq_u32_u8, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
+    vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32,
+    vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64, vshrq_n_u8, vst1q_u8,
+    vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8,
+    vzip2q_u8,
 };
 
 /// Native NEON execution token with 16 byte, four u32, and two u64 lanes.
@@ -878,6 +879,17 @@ impl Neon for NativeNeon {
     fn u32_widen_madd(self, acc: uint64x2_t, a: uint32x2_t, b: uint32x2_t) -> uint64x2_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vmlal_u32(acc, a, b) }
+    }
+
+    #[inline]
+    fn u32_doubling_mul_high(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vreinterpretq_u32_s32(vqdmulhq_s32(
+                vreinterpretq_s32_u32(a),
+                vreinterpretq_s32_u32(b),
+            ))
+        }
     }
 }
 

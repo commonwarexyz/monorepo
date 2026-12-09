@@ -622,6 +622,11 @@ impl Neon for NativeArmV9 {
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         self.0.u32_widen_madd(acc, a, b)
     }
+
+    #[inline]
+    fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_doubling_mul_high(a, b)
+    }
 }
 
 impl ArmV9 for NativeArmV9 {

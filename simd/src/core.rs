@@ -757,6 +757,13 @@ pub trait Neon: Simd {
 
     /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^64` for `0 <= i < 2`.
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64;
+
+    /// Let `s(x) = x` if `x < 2^31`, otherwise `x - 2^32` (the lane as a two's complement
+    /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^32) mod 2^32`, except that
+    /// `r[i] = 2^31 - 1` if `a[i] = b[i] = 2^31` (SQDMULH).
+    ///
+    /// For `a[i], b[i] < 2^31`, `r[i] = floor(a[i] * b[i] / 2^31)`.
+    fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32;
 }
 
 /// Equivalent algorithm paths selected by a concrete backend token.
