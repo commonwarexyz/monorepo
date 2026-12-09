@@ -22,6 +22,7 @@ commonware-cryptography.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-math.workspace = true
+commonware-simd.workspace = true
 commonware-utils.workspace = true
 rand_core.workspace = true
 zeroize = { workspace = true, features = ["zeroize_derive"] }
@@ -41,8 +42,10 @@ workspace = true
 features = ["alloc", "zeroize"]
 
 [dev-dependencies]
+arbitrary = { workspace = true, features = ["derive"] }
 commonware-conformance.workspace = true
 commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-invariants.workspace = true
 commonware-parallel.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
 ml-dsa = { workspace = true, features = ["alloc", "zeroize"] }
@@ -62,6 +65,7 @@ arbitrary = [
 	"dep:arbitrary",
 	"std",
 ]
+fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "std" ]
 std = [
 	"bytes/std",
 	"commonware-codec/std",
@@ -69,6 +73,7 @@ std = [
 	"commonware-formatting/std",
 	"commonware-macros/std",
 	"commonware-math/std",
+	"commonware-simd/std",
 	"commonware-utils/std",
 	"zeroize/std",
 ]

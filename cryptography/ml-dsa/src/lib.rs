@@ -141,6 +141,30 @@ mod aws_lc;
 mod rustcrypto;
 
 #[cfg(all(
+    any(test, feature = "fuzz"),
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))] // ALPHA
+mod native;
+
+#[cfg(all(
+    feature = "fuzz",
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))] // ALPHA
+pub mod fuzz;
+
+#[cfg(all(
     feature = "std",
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(any(

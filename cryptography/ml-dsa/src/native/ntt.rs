@@ -1,0 +1,654 @@
+//! The number-theoretic transform (NTT) of FIPS 204 and products in its domain.
+//!
+//! [forward] maps a polynomial of `Z_q[X] / (X^256 + 1)` to its values at the 256 primitive
+//! 512th roots of unity, and [inverse] maps the values back. Polynomials multiply value by value
+//! in that domain, which [dot] does.
+//!
+//! # Bounds
+//!
+//! The kernels reduce lazily (see [super::field]). Each states the bound of its inputs and
+//! outputs:
+//!
+//! ```text
+//!   kernel    inputs below                      outputs below   outputs scaled by
+//!   -------   -------------------------------   -------------   -----------------
+//!   forward   q                                 17q             1
+//!   dot       sum of products below 2^32 * q    q               2^-32
+//!   inverse   q                                 q               2^32
+//! ```
+//!
+//! [dot] reduces with Montgomery's method, which divides by `2^32`. Every inverse transform of
+//! ML-DSA follows a product, so [inverse] multiplies by `2^32` while it divides by 256.
+
+use super::{
+    field::{self, NEG_Q_INV, Q, mul_shoup, reduce_once},
+    poly::{N, Poly},
+};
+use commonware_simd::Simd;
+
+/// A primitive 512th root of unity modulo `q` (FIPS 204, Section 2.5).
+const ZETA: u32 = 1753;
+
+/// `ZETAS[m] = ZETA^brv(m)`, where `brv` reverses the eight bits of `m` (FIPS 204, Appendix B).
+const ZETAS: [u32; N] = {
+    let mut zetas = [0; N];
+    let mut m = 0;
+    while m < N {
+        zetas[m] = field::pow(ZETA, (m as u8).reverse_bits() as u32);
+        m += 1;
+    }
+    zetas
+};
+
+/// Bound of the outputs of [forward]: each of the eight levels adds `2q` to an input below `q`.
+pub const FORWARD_BOUND: u32 = 17 * Q;
+
+/// The most lanes of a `u32` vector on any backend.
+const MAX_LANES: usize = 16;
+
+/// The factors that one level of a transform multiplies by, one per butterfly in memory order.
+///
+/// A level pairs coefficients `len` apart in blocks of `2 * len`, and every butterfly of a block
+/// has the same factor. Storing a factor per butterfly lets a vector of any width load the
+/// factors of its lanes.
+struct Level {
+    /// The factor `w` of each butterfly.
+    value: [u32; N / 2],
+
+    /// [field::shoup] of each `w`.
+    shoup: [u32; N / 2],
+}
+
+impl Level {
+    /// Returns the factors of the level that pairs coefficients `len` apart.
+    ///
+    /// The forward transform reads [ZETAS] upward from index 1 (FIPS 204, Algorithm 41) and the
+    /// inverse reads it downward from index 255 (Algorithm 42).
+    const fn new(len: usize, inverse: bool) -> Self {
+        let blocks = N / 2 / len;
+        let mut level = Self {
+            value: [0; N / 2],
+            shoup: [0; N / 2],
+        };
+        let mut butterfly = 0;
+        while butterfly < N / 2 {
+            let block = butterfly / len;
+            let zeta = if inverse {
+                ZETAS[2 * blocks - 1 - block]
+            } else {
+                ZETAS[blocks + block]
+            };
+            level.value[butterfly] = zeta;
+            level.shoup[butterfly] = field::shoup(zeta);
+            butterfly += 1;
+        }
+        level
+    }
+}
+
+/// Levels of [forward], from `len = 128` down to `len = 1`.
+static FORWARD: [Level; 8] = [
+    Level::new(128, false),
+    Level::new(64, false),
+    Level::new(32, false),
+    Level::new(16, false),
+    Level::new(8, false),
+    Level::new(4, false),
+    Level::new(2, false),
+    Level::new(1, false),
+];
+
+/// Levels of [inverse] from `len = 1` up to `len = 64`. The level `len = 128` has one factor,
+/// which [INVERSE_LAST] holds.
+static INVERSE: [Level; 7] = [
+    Level::new(1, true),
+    Level::new(2, true),
+    Level::new(4, true),
+    Level::new(8, true),
+    Level::new(16, true),
+    Level::new(32, true),
+    Level::new(64, true),
+];
+
+/// `2^32 / 256 mod q`, which the last level of [inverse] multiplies every sum by.
+const INVERSE_SCALE: u32 = field::mul(field::R, field::pow(256, Q - 2));
+
+/// [INVERSE_SCALE] times the factor of the last level of [inverse], which multiplies every
+/// difference.
+const INVERSE_LAST: u32 = field::mul(INVERSE_SCALE, ZETAS[1]);
+
+/// Lane indices that move the operands of a level's butterflies between two vectors in memory
+/// order and one vector per operand.
+///
+/// The indices serve a level whose blocks are shorter than two vectors, so a vector holds low
+/// and high halves of several blocks.
+struct Shuffle {
+    /// Gathers the low half of every block of two vectors.
+    low: [u32; MAX_LANES],
+
+    /// Gathers the high half of every block of two vectors.
+    high: [u32; MAX_LANES],
+
+    /// Returns the two halves to the first vector in memory order.
+    first: [u32; MAX_LANES],
+
+    /// Returns the two halves to the second vector in memory order.
+    second: [u32; MAX_LANES],
+}
+
+impl Shuffle {
+    /// Returns the indices for vectors of `lanes` lanes and a level that pairs coefficients
+    /// `len` apart. The level needs them when `len < lanes`.
+    const fn new(lanes: usize, len: usize) -> Self {
+        let mut low = [0; MAX_LANES];
+        let mut high = [0; MAX_LANES];
+        let mut memory = [0; 2 * MAX_LANES];
+        let mut lane = 0;
+        while lane < lanes && len < lanes {
+            // Lane `lane` of the gathered vectors pairs these two positions of memory.
+            let position = lane / len * 2 * len + lane % len;
+            low[lane] = position as u32;
+            high[lane] = (position + len) as u32;
+            memory[position] = lane as u32;
+            memory[position + len] = (lanes + lane) as u32;
+            lane += 1;
+        }
+        let mut first = [0; MAX_LANES];
+        let mut second = [0; MAX_LANES];
+        let mut lane = 0;
+        while lane < lanes {
+            first[lane] = memory[lane];
+            second[lane] = memory[lanes + lane];
+            lane += 1;
+        }
+        Self {
+            low,
+            high,
+            first,
+            second,
+        }
+    }
+}
+
+/// The operation that a level of a transform applies to each pair of coefficients.
+///
+/// A level names its butterfly as a type because a function passed as a value is called
+/// through an adapter that the compiler may leave outside the kernel, where vector
+/// instructions do not inline.
+trait Butterfly {
+    /// Returns the new pair for the low coefficient `a` and the high coefficient `b` of a
+    /// pair, given their factor `w` and its Shoup quotient.
+    fn apply<S: Simd>(
+        simd: S,
+        a: S::U32,
+        b: S::U32,
+        w: S::U32,
+        w_shoup: S::U32,
+    ) -> (S::U32, S::U32);
+}
+
+/// Applies the butterfly `B` to every pair of coefficients `LEN` apart, with the factors of
+/// `level`.
+#[inline(always)]
+fn level<S: Simd, B: Butterfly, const LEN: usize>(
+    simd: S,
+    coefficients: &mut [u32; N],
+    level: &Level,
+) {
+    let lanes = S::U32_LANES;
+    if LEN >= lanes {
+        // Each half of a block is a whole number of vectors.
+        let blocks = coefficients
+            .chunks_exact_mut(2 * LEN)
+            .zip(level.value.as_chunks::<LEN>().0)
+            .zip(level.shoup.as_chunks::<LEN>().0);
+        for ((block, w), w_shoup) in blocks {
+            let (low, high) = block.split_at_mut(LEN);
+            let vectors = low
+                .chunks_exact_mut(lanes)
+                .zip(high.chunks_exact_mut(lanes))
+                .zip(w.chunks_exact(lanes))
+                .zip(w_shoup.chunks_exact(lanes));
+            for (((low, high), w), w_shoup) in vectors {
+                let (a, b) = B::apply(
+                    simd,
+                    simd.u32_load(low),
+                    simd.u32_load(high),
+                    simd.u32_load(w),
+                    simd.u32_load(w_shoup),
+                );
+                simd.u32_store(a, low);
+                simd.u32_store(b, high);
+            }
+        }
+    } else {
+        // A vector holds several blocks, so gather the halves of the blocks of two vectors.
+        let shuffle = const { Shuffle::new(S::U32_LANES, LEN) };
+        let gather_low = simd.u32_load(&shuffle.low);
+        let gather_high = simd.u32_load(&shuffle.high);
+        let scatter_first = simd.u32_load(&shuffle.first);
+        let scatter_second = simd.u32_load(&shuffle.second);
+        let pairs = coefficients
+            .chunks_exact_mut(2 * lanes)
+            .zip(level.value.chunks_exact(lanes))
+            .zip(level.shoup.chunks_exact(lanes));
+        for ((pair, w), w_shoup) in pairs {
+            let (first, second) = pair.split_at_mut(lanes);
+            let (x, y) = (simd.u32_load(first), simd.u32_load(second));
+            let (a, b) = B::apply(
+                simd,
+                simd.u32_permute2(x, y, gather_low),
+                simd.u32_permute2(x, y, gather_high),
+                simd.u32_load(w),
+                simd.u32_load(w_shoup),
+            );
+            simd.u32_store(simd.u32_permute2(a, b, scatter_first), first);
+            simd.u32_store(simd.u32_permute2(a, b, scatter_second), second);
+        }
+    }
+}
+
+/// The butterfly of [forward]: `(a, b)` becomes `(a + w * b, a - w * b)`.
+///
+/// Both outputs are below the bound of `a` plus `2q`. `b` must be below `2^31`.
+struct Forward;
+
+impl Butterfly for Forward {
+    #[inline(always)]
+    fn apply<S: Simd>(
+        simd: S,
+        a: S::U32,
+        b: S::U32,
+        w: S::U32,
+        w_shoup: S::U32,
+    ) -> (S::U32, S::U32) {
+        // The product is below `2q`, so adding `2q` keeps the difference from wrapping.
+        let product = mul_shoup(simd, b, w, w_shoup);
+        let difference = simd.u32_sub(simd.u32_add(a, simd.u32_splat(2 * Q)), product);
+        (simd.u32_add(a, product), difference)
+    }
+}
+
+/// The butterfly of the level of [inverse] that pairs coefficients `2^LOG_LEN` apart: `(a, b)`
+/// becomes `(a + b, w * (b - a))`.
+///
+/// Both inputs must be below `2^LOG_LEN * q`. The sum is below twice that, and the product is
+/// below `2q`.
+struct Inverse<const LOG_LEN: u32>;
+
+impl<const LOG_LEN: u32> Butterfly for Inverse<LOG_LEN> {
+    #[inline(always)]
+    fn apply<S: Simd>(
+        simd: S,
+        a: S::U32,
+        b: S::U32,
+        w: S::U32,
+        w_shoup: S::U32,
+    ) -> (S::U32, S::U32) {
+        // Adding the bound of `a`, a multiple of `q`, keeps the difference from wrapping.
+        let difference = simd.u32_sub(simd.u32_add(b, simd.u32_splat(Q << LOG_LEN)), a);
+        (simd.u32_add(a, b), mul_shoup(simd, difference, w, w_shoup))
+    }
+}
+
+/// Replaces each polynomial with its values at the roots of unity (FIPS 204, Algorithm 41).
+///
+/// Coefficients must be below `q`. The values are below [FORWARD_BOUND].
+pub fn forward<S: Simd>(simd: S, polys: &mut [Poly]) {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            for poly in polys.iter_mut() {
+                let coefficients = &mut poly.0;
+                level::<S, Forward, 128>(simd, coefficients, &FORWARD[0]);
+                level::<S, Forward, 64>(simd, coefficients, &FORWARD[1]);
+                level::<S, Forward, 32>(simd, coefficients, &FORWARD[2]);
+                level::<S, Forward, 16>(simd, coefficients, &FORWARD[3]);
+                level::<S, Forward, 8>(simd, coefficients, &FORWARD[4]);
+                level::<S, Forward, 4>(simd, coefficients, &FORWARD[5]);
+                level::<S, Forward, 2>(simd, coefficients, &FORWARD[6]);
+                level::<S, Forward, 1>(simd, coefficients, &FORWARD[7]);
+            }
+        },
+    )
+}
+
+/// Replaces the values of each polynomial with `2^32` times its coefficients (FIPS 204,
+/// Algorithm 42).
+///
+/// Values must be below `q`, and so are the coefficients.
+///
+/// Level `i` doubles the bound of its inputs, `2^i * q`. The last level, the eighth, sees sums
+/// below `2^8 * q < 2^31`, which [mul_shoup] accepts.
+pub fn inverse<S: Simd>(simd: S, polys: &mut [Poly]) {
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            let scale = simd.u32_splat(INVERSE_SCALE);
+            let scale_shoup = simd.u32_splat(field::shoup(INVERSE_SCALE));
+            let last = simd.u32_splat(INVERSE_LAST);
+            let last_shoup = simd.u32_splat(field::shoup(INVERSE_LAST));
+            for poly in polys.iter_mut() {
+                let coefficients = &mut poly.0;
+                level::<S, Inverse<0>, 1>(simd, coefficients, &INVERSE[0]);
+                level::<S, Inverse<1>, 2>(simd, coefficients, &INVERSE[1]);
+                level::<S, Inverse<2>, 4>(simd, coefficients, &INVERSE[2]);
+                level::<S, Inverse<3>, 8>(simd, coefficients, &INVERSE[3]);
+                level::<S, Inverse<4>, 16>(simd, coefficients, &INVERSE[4]);
+                level::<S, Inverse<5>, 32>(simd, coefficients, &INVERSE[5]);
+                level::<S, Inverse<6>, 64>(simd, coefficients, &INVERSE[6]);
+
+                // The last level multiplies both outputs: the sum by the scale, and the
+                // difference by the scale times the level's factor.
+                let (low, high) = coefficients.split_at_mut(N / 2);
+                let vectors = low
+                    .chunks_exact_mut(S::U32_LANES)
+                    .zip(high.chunks_exact_mut(S::U32_LANES));
+                for (low, high) in vectors {
+                    let (a, b) = (simd.u32_load(low), simd.u32_load(high));
+                    let sum = simd.u32_add(a, b);
+                    let difference = simd.u32_sub(simd.u32_add(b, simd.u32_splat(Q << 7)), a);
+                    let a = mul_shoup(simd, sum, scale, scale_shoup);
+                    let b = mul_shoup(simd, difference, last, last_shoup);
+                    simd.u32_store(reduce_once(simd, a), low);
+                    simd.u32_store(reduce_once(simd, b), high);
+                }
+            }
+        },
+    )
+}
+
+/// Sets `output` to `2^-32` times the sum of the value-by-value products `a[i] * b[i]`.
+///
+/// The sum over `i` of the product of the bounds of `a[i]` and `b[i]` must be below `2^32 * q`.
+/// Two outputs of [forward] satisfy this, and so do seven products of a polynomial below `q`
+/// with an output of [forward]. The values of `output` are below `q`.
+///
+/// # Panics
+///
+/// Panics if `a` and `b` differ in length.
+pub fn dot<S: Simd>(simd: S, a: &[Poly], b: &[Poly], output: &mut Poly) {
+    assert_eq!(a.len(), b.len());
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            let lanes = S::U32_LANES;
+            for (index, output) in output.0.chunks_exact_mut(lanes).enumerate() {
+                // Sum the 64-bit products of the even and of the odd lanes. The bound on the
+                // inputs keeps each sum below `2^32 * q`.
+                let mut even = simd.u64_splat(0);
+                let mut odd = simd.u64_splat(0);
+                for (a, b) in a.iter().zip(b) {
+                    let x = simd.u32_load(&a.0[index * lanes..]);
+                    let y = simd.u32_load(&b.0[index * lanes..]);
+                    even = simd.u64_add(even, simd.u32_mul_even(x, y));
+                    odd = simd.u64_add(odd, simd.u32_mul_odd(x, y));
+                }
+                let reduced = simd.u64_or(
+                    simd.u64_shr::<32>(montgomery(simd, even)),
+                    montgomery(simd, odd),
+                );
+                simd.u32_store(reduce_once(simd, simd.u64_as_u32(reduced)), output);
+            }
+        },
+    )
+}
+
+/// Adds to each lane of `sum` the multiple of `q` that clears its low word (Montgomery
+/// reduction).
+///
+/// For a lane below `2^32 * q`, the high word of the result is congruent to `2^-32` times the
+/// lane and is below `2q`.
+#[inline(always)]
+fn montgomery<S: Simd>(simd: S, sum: S::U64) -> S::U64 {
+    // Only the product in the low word of each quadword, an even lane, is used.
+    let multiple = simd.u32_mul(simd.u64_as_u32(sum), simd.u32_splat(NEG_Q_INV));
+    simd.u64_add(sum, simd.u32_mul_even(multiple, simd.u32_splat(Q)))
+}
+
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz {
+    //! Checks of the transforms against the algorithms of FIPS 204 written with one reduction
+    //! per operation.
+
+    use super::*;
+    use crate::native::{
+        backends::{self, Kernel},
+        poly::fuzz::poly,
+    };
+    use arbitrary::{Arbitrary, Unstructured};
+
+    /// FIPS 204, Algorithm 41.
+    pub fn reference_forward(w: &mut [u32; N]) {
+        let mut m = 0;
+        let mut len = N / 2;
+        while len >= 1 {
+            for start in (0..N).step_by(2 * len) {
+                m += 1;
+                for j in start..start + len {
+                    let t = field::mul(ZETAS[m], w[j + len]);
+                    w[j + len] = (w[j] + Q - t) % Q;
+                    w[j] = (w[j] + t) % Q;
+                }
+            }
+            len /= 2;
+        }
+    }
+
+    /// FIPS 204, Algorithm 42.
+    pub fn reference_inverse(w: &mut [u32; N]) {
+        let mut m = N;
+        let mut len = 1;
+        while len < N {
+            for start in (0..N).step_by(2 * len) {
+                m -= 1;
+                for j in start..start + len {
+                    let t = w[j];
+                    w[j] = (t + w[j + len]) % Q;
+                    w[j + len] = field::mul(Q - ZETAS[m], (t + Q - w[j + len]) % Q);
+                }
+            }
+            len *= 2;
+        }
+        for coefficient in w {
+            *coefficient = field::mul(*coefficient, 8_347_681);
+        }
+    }
+
+    /// Returns the product of `a` and `b` modulo `X^256 + 1`, one term at a time.
+    fn schoolbook(a: &[u32; N], b: &[u32; N]) -> [u32; N] {
+        let mut product = [0; N];
+        for (i, &x) in a.iter().enumerate() {
+            for (j, &y) in b.iter().enumerate() {
+                // `X^256 = -1`, so a term past the last coefficient wraps with its sign flipped.
+                let term = field::mul(x, y);
+                let k = (i + j) % N;
+                product[k] = (product[k] + if i + j < N { term } else { Q - term }) % Q;
+            }
+        }
+        product
+    }
+
+    /// Runs [forward] on one polynomial.
+    struct Forward(Poly);
+
+    impl Kernel for Forward {
+        type Output = Poly;
+
+        fn run<S: Simd>(&self, simd: S) -> Poly {
+            let mut poly = self.0.clone();
+            forward(simd, core::slice::from_mut(&mut poly));
+            poly
+        }
+    }
+
+    /// Runs [inverse] on one polynomial.
+    struct Inverse(Poly);
+
+    impl Kernel for Inverse {
+        type Output = Poly;
+
+        fn run<S: Simd>(&self, simd: S) -> Poly {
+            let mut poly = self.0.clone();
+            inverse(simd, core::slice::from_mut(&mut poly));
+            poly
+        }
+    }
+
+    /// Runs [dot] on two vectors of polynomials.
+    struct Dot(Vec<Poly>, Vec<Poly>);
+
+    impl Kernel for Dot {
+        type Output = Poly;
+
+        fn run<S: Simd>(&self, simd: S) -> Poly {
+            let mut output = Poly::ZERO;
+            dot(simd, &self.0, &self.1, &mut output);
+            output
+        }
+    }
+
+    /// Multiplies two polynomials through the domain of the NTT.
+    struct Multiply(Poly, Poly);
+
+    impl Kernel for Multiply {
+        type Output = Poly;
+
+        fn run<S: Simd>(&self, simd: S) -> Poly {
+            let mut factors = [self.0.clone(), self.1.clone()];
+            forward(simd, &mut factors);
+            let mut product = Poly::ZERO;
+            dot(simd, &factors[..1], &factors[1..], &mut product);
+            inverse(simd, core::slice::from_mut(&mut product));
+            product
+        }
+    }
+
+    /// Checks [forward] on `input` against Algorithm 41 and its output bound.
+    fn check_forward(input: Poly) {
+        let output = backends::run(&Forward(input.clone()));
+        assert!(output.0.iter().all(|&value| value < FORWARD_BOUND));
+        let mut expected = input.0;
+        reference_forward(&mut expected);
+        assert_eq!(output.0.map(|value| value % Q), expected);
+    }
+
+    /// A check of the transforms on every backend.
+    #[derive(Debug, Arbitrary)]
+    pub enum Plan {
+        /// Check [forward] against Algorithm 41 and its output bound.
+        Forward,
+        /// Check [inverse] against Algorithm 42.
+        Inverse,
+        /// Check [dot] against a sum of products reduced one at a time, at both of its input
+        /// bounds.
+        Dot,
+        /// Check that the transforms and [dot] multiply two polynomials as the ring does.
+        Multiply,
+    }
+
+    impl Plan {
+        /// Runs the check on inputs drawn from `u`.
+        pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+            match self {
+                Self::Forward => check_forward(poly(u, Q)?),
+                Self::Inverse => {
+                    let input = poly(u, Q)?;
+                    let output = backends::run(&Inverse(input.clone()));
+                    let mut expected = input.0;
+                    reference_inverse(&mut expected);
+                    assert_eq!(output.0, expected.map(|value| field::mul(value, field::R)));
+                }
+                Self::Dot => {
+                    // Either one product of two outputs of the forward transform, or up to
+                    // seven products of a canonical polynomial with such an output.
+                    let (terms, bound) = if u.arbitrary()? {
+                        (1, FORWARD_BOUND)
+                    } else {
+                        (u.int_in_range(0..=7)?, Q)
+                    };
+                    let a = (0..terms)
+                        .map(|_| poly(u, bound))
+                        .collect::<arbitrary::Result<Vec<_>>>()?;
+                    let b = (0..terms)
+                        .map(|_| poly(u, FORWARD_BOUND))
+                        .collect::<arbitrary::Result<Vec<_>>>()?;
+                    let output = backends::run(&Dot(a.clone(), b.clone()));
+                    let unscale = field::pow(field::R, Q - 2);
+                    let expected: [u32; N] = core::array::from_fn(|i| {
+                        let sum = a.iter().zip(&b).fold(0, |sum, (a, b)| {
+                            (sum + field::mul(a.0[i] % Q, b.0[i] % Q)) % Q
+                        });
+                        field::mul(sum, unscale)
+                    });
+                    assert_eq!(output.0, expected);
+                }
+                Self::Multiply => {
+                    let (a, b) = (poly(u, Q)?, poly(u, Q)?);
+                    let product = backends::run(&Multiply(a.clone(), b.clone()));
+                    assert_eq!(product.0, schoolbook(&a.0, &b.0));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use commonware_invariants::minifuzz;
+
+        /// Checks a butterfly of [forward] that subtracts a product above `q` from zero.
+        ///
+        /// Shoup's quotient is one short for the inverse of a factor, so the product is `q + 1`
+        /// and only an offset above `q` keeps the difference from wrapping.
+        #[test]
+        fn forward_subtracts_product_above_q() {
+            let factor = ZETAS[1];
+            let inverse = field::pow(factor, Q - 2);
+            let quotient = (u64::from(inverse) * u64::from(field::shoup(factor))) >> 31;
+            assert_eq!(
+                u64::from(inverse) * u64::from(factor) - quotient * u64::from(Q),
+                u64::from(Q) + 1
+            );
+
+            // The first level multiplies the high half by the factor and subtracts the
+            // products from the low half.
+            let mut input = Poly::ZERO;
+            input.0[N / 2..].fill(inverse);
+            check_forward(input);
+        }
+
+        #[test]
+        fn minifuzz_forward() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(1024)
+                .test(|u| Plan::Forward.run(u));
+        }
+
+        #[test]
+        fn minifuzz_inverse() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(1024)
+                .test(|u| Plan::Inverse.run(u));
+        }
+
+        #[test]
+        fn minifuzz_dot() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(1024)
+                .test(|u| Plan::Dot.run(u));
+        }
+
+        #[test]
+        fn minifuzz_multiply() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(256)
+                .test(|u| Plan::Multiply.run(u));
+        }
+    }
+}
