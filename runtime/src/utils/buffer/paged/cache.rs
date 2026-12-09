@@ -1961,7 +1961,8 @@ impl PageLease {
     }
 
     /// [CacheRef::read_after_miss] for this blob, read from `blob`. The bytes below the pruning
-    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached].
+    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached] while the rest
+    /// are read through the cache.
     pub(super) async fn read_after_miss<B: Blob>(
         &self,
         blob: &Arc<B>,
@@ -1969,19 +1970,25 @@ impl PageLease {
         offset: u64,
     ) -> Result<(), Error> {
         let (pruned, buf) = buf.split_at_mut(self.pruned_prefix(offset, buf.len()));
-        let cacheable: u64 = Widen::widen(pruned.len());
-        if !pruned.is_empty() {
-            self.cache_ref
-                .read_uncached(blob.as_ref(), vec![(pruned, offset)])
-                .await?;
+        if pruned.is_empty() {
+            return self
+                .cache_ref
+                .read_after_miss(blob, self.id, buf, offset)
+                .await;
         }
-        self.cache_ref
-            .read_after_miss(blob, self.id, buf, offset + cacheable)
-            .await
+        let cacheable: u64 = Widen::widen(pruned.len());
+        futures::try_join!(
+            self.cache_ref
+                .read_uncached(blob.as_ref(), vec![(pruned, offset)]),
+            self.cache_ref
+                .read_after_miss(blob, self.id, buf, offset + cacheable),
+        )?;
+        Ok(())
     }
 
     /// [CacheRef::read_after_misses] for this blob, read from `blob`. The bytes below the pruning
-    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached].
+    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached] while the rest
+    /// are read through the cache.
     pub(super) async fn read_after_misses<B: Blob>(
         &self,
         blob: &Arc<B>,
@@ -1999,16 +2006,22 @@ impl PageLease {
             *offset += Widen::widen(len);
             *buf = rest;
         }
-        if !pruned.is_empty() {
-            self.cache_ref.read_uncached(blob.as_ref(), pruned).await?;
-            ranges.retain(|(buf, _)| !buf.is_empty());
-            if ranges.is_empty() {
-                return Ok(());
-            }
+        if pruned.is_empty() {
+            return self
+                .cache_ref
+                .read_after_misses(blob, self.id, ranges)
+                .await;
         }
-        self.cache_ref
-            .read_after_misses(blob, self.id, ranges)
-            .await
+        ranges.retain(|(buf, _)| !buf.is_empty());
+        let uncached = self.cache_ref.read_uncached(blob.as_ref(), pruned);
+        if ranges.is_empty() {
+            return uncached.await;
+        }
+        futures::try_join!(
+            uncached,
+            self.cache_ref.read_after_misses(blob, self.id, ranges),
+        )?;
+        Ok(())
     }
 
     /// [CacheRef::warm] for this blob, read from `blob`.
@@ -2036,8 +2049,8 @@ impl PageLease {
 
     /// [CacheRef::evict] for this blob.
     pub(super) fn evict(&self, below: u64) {
-        // Record the bound first, so a warm that starts during the eviction already skips the
-        // pages it covers.
+        // Record the bound first, so a warm or a missed read that starts during the eviction
+        // already treats the pages it covers as pruned.
         let page_size: u64 = self.cache_ref.page_size.widen();
         self.bound.fetch_max(below / page_size, Ordering::Relaxed);
         self.cache_ref.evict(self.id, below);
@@ -3805,6 +3818,7 @@ mod tests {
     fn test_batch_checks_read_many_output(
         #[case] script: Vec<Step>,
         #[case] expected: Option<Error>,
+        #[values(false, true)] pruned: bool,
     ) {
         let executor = deterministic::Runner::default();
         executor.start(|_| async move {
@@ -3813,16 +3827,36 @@ mod tests {
                 ScriptedBlob::new(std::iter::once(Step::Wait(started)).chain(script).collect());
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
 
-            // A batch of pages 0-2 starts reading, and a read of the same pages joins it.
-            let mut first = pin!(read_first_bytes(&blob, &cache_ref, &[0, 1, 2]));
-            assert!(poll!(first.as_mut()).is_pending());
-            let mut second = pin!(read_first_bytes(&blob, &cache_ref, &[0, 1, 2]));
-            assert!(poll!(second.as_mut()).is_pending());
+            let results = if pruned {
+                // Below the pruning bound, a read checks the output of its own batched read,
+                // which no other read can join, and caches none of its pages.
+                let lease = PageLease::new(cache_ref.clone());
+                lease.evict(3 * PAGE_SIZE_U64);
+                let view = full_view(&blob, &lease, 3);
+                let mut read = pin!(async {
+                    let mut buf = vec![0u8; 3];
+                    let ranges = [(0, 1), (PAGE_SIZE_U64, 1), (2 * PAGE_SIZE_U64, 1)];
+                    view.read_ranges_into(&mut buf, &ranges).await.map(|_| buf)
+                });
+                assert!(poll!(read.as_mut()).is_pending());
+                assert_idle(&cache_ref);
+                start.send(()).unwrap();
+                let result = read.await;
+                assert!((0..3).all(|page| !is_cached(&cache_ref, lease.id(), page)));
+                vec![result]
+            } else {
+                // A batch of pages 0-2 starts reading, and a read of the same pages joins it.
+                let mut first = pin!(read_first_bytes(&blob, &cache_ref, &[0, 1, 2]));
+                assert!(poll!(first.as_mut()).is_pending());
+                let mut second = pin!(read_first_bytes(&blob, &cache_ref, &[0, 1, 2]));
+                assert!(poll!(second.as_mut()).is_pending());
 
-            // Both reads see the batch's result.
-            start.send(()).unwrap();
-            let (first, second) = futures::join!(first, second);
-            for result in [first, second] {
+                // Both reads see the batch's result.
+                start.send(()).unwrap();
+                let (first, second) = futures::join!(first, second);
+                vec![first, second]
+            };
+            for result in results {
                 match &expected {
                     None => assert_eq!(result.unwrap(), [0, 1, 2]),
                     Some(expected) => assert_eq!(
@@ -6071,8 +6105,8 @@ mod tests {
     /// Assert that no reader could join a read of pages `pages` of the blob cached under `id`.
     fn assert_unshared(cache_ref: &CacheRef, id: u64, pages: Range<u64>) {
         let cache = cache_ref.cache.read();
-        assert!(cache.page_fetches.is_empty());
         for page in pages {
+            assert!(!cache.page_fetches.contains_key(&(id, page)));
             assert!(cache.batches.find_unpublished(id, page).is_none());
         }
     }
@@ -6090,13 +6124,21 @@ mod tests {
             let view = full_view(&blob, &lease, PAGES);
 
             // A read from inside page 1 to inside page 4 crosses the bound. While it reads its
-            // pruned pages, the cache holds nothing another reader could join.
+            // pruned pages, the cache holds nothing another reader could join for them, and its
+            // fetch of page 3 is already in flight.
             let start = PAGE_SIZE_U64 + 7;
             let mut buf = vec![0u8; 3 * PAGE_SIZE.get() as usize];
             {
                 let mut read = pin!(view.read_into(&mut buf, start));
                 assert!(poll!(read.as_mut()).is_pending());
                 assert_unshared(&cache_ref, id, 0..BOUND);
+                assert!(
+                    cache_ref
+                        .cache
+                        .read()
+                        .page_fetches
+                        .contains_key(&(id, BOUND))
+                );
                 open(&mut opens);
                 read.await.unwrap();
             }
@@ -6154,6 +6196,12 @@ mod tests {
                 let mut read = pin!(view.read_ranges_into(&mut buf, &ranges));
                 assert!(poll!(read.as_mut()).is_pending());
                 assert_unshared(&cache_ref, id, 0..BOUND);
+
+                // The batch reading pages 3 and 5 through the cache is already in flight.
+                {
+                    let cache = cache_ref.cache.read();
+                    assert!(cache.batches.find_unpublished(id, BOUND).is_some());
+                }
                 open(&mut opens);
                 assert_eq!(read.await.unwrap(), 0);
             }
