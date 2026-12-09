@@ -83,12 +83,13 @@ impl<B: Blob> Sealed<B> {
         self.inner.lease.cache_ref()
     }
 
-    /// Drop the pages below logical `offset` (clamped to [Self::size]) from the page cache. Use it
-    /// for bytes the caller does not expect to read again.
+    /// Drop every page that lies entirely below logical `offset` (clamped to [Self::size]) from the
+    /// page cache, and never cache it again. This applies to every handle to the blob, not only
+    /// this one.
     ///
-    /// Every page that lies entirely below the offset leaves the cache and is never cached again.
     /// The bytes are not deleted and stay readable, but reads of them bypass the cache. The offset
-    /// only moves forward: a prune at or below an earlier one does nothing.
+    /// only moves forward: a prune at or below an earlier one does nothing. A prune can return
+    /// while an earlier prune of the same blob is still removing lower pages.
     ///
     /// The call is synchronous and performs no I/O. Its cost is bounded by the size of the cache.
     pub fn prune(&self, offset: u64) {

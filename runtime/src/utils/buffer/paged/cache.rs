@@ -662,8 +662,8 @@ struct Cache {
     /// the cache.
     residency: Residency,
 
-    /// The first page each pruned blob may cache, so a pruned page that a read fetches again
-    /// stays out. A blob's bound leaves with its last handle.
+    /// The pruning bound of each pruned blob. The entry is removed when the blob's last handle
+    /// drops.
     pruned: AHashMap<u64, u64>,
 
     /// The blobs whose last handle dropped while they had resident pages, oldest first. No handle
@@ -862,8 +862,6 @@ impl CacheRef {
     /// Any `page_size` is accepted, but physical pages that do not align with blob pages (see the
     /// module docs) amplify cold random reads. Use [super::page_size] to pick an aligned value.
     /// Cache misses request [ReadOptions::DONT_CACHE] because the fetched page is retained here.
-    /// A miss below its blob's pruning bound is fetched with the same request and not retained
-    /// here.
     ///
     /// # Panics
     ///
@@ -1467,8 +1465,8 @@ impl CacheRef {
         buf.len() - self.cache_pages(blob_id, buf.chunks_exact(page_size), offset)
     }
 
-    /// Insert whole logical pages under one cache lock, returning the number of bytes consumed,
-    /// whether or not the blob's pruning bound admitted their pages.
+    /// Insert whole logical pages under one cache lock and return the number of bytes consumed.
+    /// A page below the blob's pruning bound is not cached but still counts as consumed.
     fn cache_pages<'a>(
         &self,
         blob_id: u64,
@@ -1490,18 +1488,17 @@ impl CacheRef {
         consumed
     }
 
-    /// Drop the cached pages of blob `blob_id` lying entirely below logical offset `below` and
-    /// keep them out, so a read that fetches one of them again does not cache it. Their slots are
-    /// freed for new pages, and the bytes remain readable from the blob.
+    /// Drop the cached pages of blob `blob_id` that lie entirely below logical offset `below`, and
+    /// never cache them again. The bytes remain readable from the blob.
     ///
-    /// Each call records its bound before removing pages, so a call whose bound does not advance
-    /// returns at once. A call that removes by key covers only the pages from the previous bound
-    /// up to its own, so it can return while an earlier call is still removing lower pages. A call
-    /// that walks the resident pages removes every one below its bound.
+    /// The call first records the blob's new pruning bound, which keeps those pages out from then
+    /// on. It returns at once if the bound does not advance.
     ///
-    /// A call looks up each page its bound newly covers when those are fewer than the blob's
-    /// resident pages, and otherwise walks the resident pages. Its cost follows the smaller count
-    /// unless other threads disturb the walk (see [Self::evict_resident]).
+    /// It then removes the pages between the previous bound and the new one, whichever way visits
+    /// fewer pages: by looking up each page in that range ([Self::evict_range]), or by walking the
+    /// blob's resident pages ([Self::evict_resident]). The walk can visit more if other threads
+    /// disturb it. An earlier call may still be removing pages below the previous bound when this
+    /// one returns.
     fn evict(&self, blob_id: u64, below: u64) {
         let page_size: u64 = self.page_size.widen();
         let bound = below / page_size;
@@ -1539,10 +1536,11 @@ impl CacheRef {
         }
     }
 
-    /// Remove the pages of `blob_id` numbered in `pages` by key, leaving lower pages to the
-    /// earlier calls whose ranges cover them. The removal yields the lock after every
-    /// [PAGES_PER_LOCK] lookups. The caller's pruning bound must already refuse these pages, so no
-    /// page the removal has passed can return while it yields.
+    /// Look up each page of `blob_id` numbered in `pages` and remove the ones that are cached,
+    /// yielding the lock after every [PAGES_PER_LOCK] lookups.
+    ///
+    /// The caller must record the blob's pruning bound first. Without it, another thread could
+    /// cache a page again after the removal has passed it.
     fn evict_range(mut cache: RwLockWriteGuard<'_, Cache>, blob_id: u64, pages: Range<u64>) {
         let end = pages.end;
         for (visited, page_num) in (1usize..).zip(pages) {
@@ -1578,16 +1576,18 @@ impl CacheRef {
         }
     }
 
-    /// Walk the list of `blob_id` and remove each page whose page number satisfies `evict`. A
-    /// matching page linked at the list's head during a yield is not visited and survives, so
-    /// [Self::evict] publishes its bound first to keep such pages out.
+    /// Walk the list of `blob_id` and remove each page whose page number satisfies `evict`.
     ///
-    /// The walk yields the lock after every [PAGES_PER_LOCK] visits. Other threads may remove the
-    /// next slot from the list during a yield and send the walk back to the list's head, over
-    /// pages it kept. A walk that is still going after as many visits as the cache holds slots
-    /// therefore finishes with [Self::evict_slots], whose single pass nothing can send back. No
-    /// list spans more slots than the cache, so an undisturbed walk never needs that pass, and
-    /// the two together visit fewer than twice the cache's capacity plus [PAGES_PER_LOCK] slots.
+    /// The walk yields the lock after every [PAGES_PER_LOCK] visits, and other threads can change
+    /// the list while it is yielded. A page they add is linked at the head, behind the walk, so the
+    /// walk does not visit it. [Self::evict] records its bound first, which keeps any matching page
+    /// from being added. If they remove the slot the walk would resume at, the walk restarts from
+    /// the head.
+    ///
+    /// Restarts could repeat without end. A walk that has made as many visits as the cache has
+    /// slots therefore finishes with [Self::evict_slots], a single pass over every slot that
+    /// nothing can restart. An undisturbed walk never needs that pass, and the two together visit
+    /// fewer than twice the cache's capacity plus [PAGES_PER_LOCK] slots.
     fn evict_resident(
         mut cache: RwLockWriteGuard<'_, Cache>,
         blob_id: u64,
@@ -1609,11 +1609,11 @@ impl CacheRef {
                 cache.residency.unlink(slot, owner);
             }
 
-            // While the lock is yielded, other threads only unlink slots, link slots at the head,
-            // or give a slot another page of the same blob without moving it. None of these
-            // reorders the remaining slots, so if the next slot still holds one of the blob's
-            // pages, it remains in the list and every page resident before the yield that the walk
-            // has yet to reach still follows it. Otherwise resume from the head.
+            // Other threads can change the list while the lock is yielded, but only by unlinking
+            // a slot, linking a slot at the head, or replacing a slot's page with another page of
+            // the same blob. None of these moves a slot later in the list. So if the next slot
+            // still holds one of the blob's pages, every page the walk has yet to visit still
+            // follows it, and the walk continues from there. Otherwise it restarts from the head.
             if let Some(next) = cursor
                 && visited.is_multiple_of(PAGES_PER_LOCK)
             {
@@ -1630,12 +1630,14 @@ impl CacheRef {
         }
     }
 
-    /// Visit every slot once and remove each page of `blob_id` whose page number satisfies
-    /// `evict`, yielding the lock after every [PAGES_PER_LOCK] slots.
+    /// Check every slot in the cache once and remove each page of `blob_id` whose page number
+    /// satisfies `evict`, yielding the lock after every [PAGES_PER_LOCK] slots.
     ///
-    /// The caller's pruning bound must already refuse the pages `evict` selects, so none of them
-    /// can enter a slot the pass has left. The pass costs the cache's capacity however few pages
-    /// the blob has resident, so only a walk that churn keeps restarting ends with it.
+    /// A full pass is slow, so this is only the fallback for a list walk that has been restarted
+    /// too many times (see [Self::evict_resident]).
+    ///
+    /// The caller must record the blob's pruning bound first. Without it, another thread could
+    /// cache a matching page in a slot the pass has already checked, and the pass would miss it.
     fn evict_slots(
         mut cache: RwLockWriteGuard<'_, Cache>,
         blob_id: u64,
@@ -1898,9 +1900,10 @@ impl Cache {
     }
 }
 
-/// The page-cache identity of one blob, held by every handle that can read it through the cache.
-/// Dropping the last one retires the blob. Its pruning bound is dropped, and its cached pages,
-/// which no reader can reach again, are removed by later inserts.
+/// The page-cache identity of one blob, shared by every handle that can read the blob through
+/// the cache. Dropping the last handle drops the lease, which retires the blob: its pruning
+/// bound is forgotten, and its cached pages, which nothing can read again, are removed by later
+/// inserts.
 ///
 /// Handles reach the cache only through their lease and an id is leased once, so every page the
 /// cache holds belongs to a blob some handle still leases or to a retired blob. Dropping takes
@@ -5994,8 +5997,8 @@ mod tests {
         assert_eq!(cache_ref.retired_pages(), 0);
         assert!((0..3).all(|page| cache_ref.is_cached(fresh.id(), page)));
 
-        // An insert its blob's pruning bound refuses removes nothing, and one that rewrites a
-        // resident page still removes a retired page.
+        // An insert refused by its blob's pruning bound removes no retired page. An insert that
+        // rewrites a resident page still removes one.
         let pruned = PageLease::new(cache_ref.clone());
         pruned.cache(&vec![1; page_size * 2], 0);
         let pruned_id = pruned.id();
