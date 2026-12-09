@@ -77,7 +77,7 @@ commonware_macros::stability_scope!(ALPHA {
 commonware_macros::stability_scope!(BETA {
     #[cfg(not(feature = "std"))]
     use alloc::{sync::Arc, vec::Vec};
-    use commonware_codec::{BufsMut, Encode, EncodeSize, ReadExt, Write};
+    use commonware_codec::{BufsMut, CodecFixed, Encode, EncodeSize, ReadExt, Write};
     use commonware_math::algebra::Random;
     use commonware_parallel::Strategy;
     use commonware_utils::Array;
@@ -105,6 +105,9 @@ commonware_macros::stability_scope!(BETA {
     pub mod chacha20_poly1305;
     #[cfg(feature = "std")]
     pub use crate::chacha20_poly1305::ChaCha20Poly1305;
+
+    pub mod x25519;
+    pub use crate::x25519::X25519;
 
     #[cfg(feature = "std")]
     pub mod handshake;
@@ -566,6 +569,62 @@ commonware_macros::stability_scope!(BETA {
                 )
                 .concat()
         })
+    }
+
+    /// A key encapsulation mechanism (KEM) for an authenticated key exchange.
+    ///
+    /// ```text
+    /// Initiator                                     Responder
+    ///   | (dk, ek) = generate()                        |
+    ///   |-- ek --------------------------------------->|
+    ///   |               (ct, secret) = encapsulate(ek) |
+    ///   |<--------------------------------------- ct --|
+    ///   | secret = decapsulate(dk, ct)                 |
+    /// ```
+    ///
+    /// The enclosing protocol must authenticate `ek` and `ct` and must confirm the shared secret
+    /// before using it. Methods return `None` for a rejected key or ciphertext. A mechanism with
+    /// implicit rejection returns an unrelated secret for an invalid ciphertext, and only that
+    /// confirmation detects it.
+    ///
+    /// The shared secret is raw key-exchange output, never a key by itself, and its bytes may not
+    /// be uniformly random. Use it only as input to a key derivation that also binds the encodings
+    /// of `ek` and `ct`.
+    ///
+    /// Implementations draw all randomness from the supplied RNG, so a deterministic RNG
+    /// reproduces every output. Shared secrets zeroize on drop, and an implementation should
+    /// zeroize its decapsulation keys on drop too.
+    ///
+    /// A mechanism holds no state. Its functions take no receiver, and a caller names the
+    /// mechanism with a type parameter.
+    pub trait Kem: Clone + fmt::Debug + Send + Sync + 'static {
+        /// Secret key that decapsulates one exchange.
+        type DecapsulationKey: Send + 'static;
+
+        /// Public key sent by the initiator. Its encoding has a fixed size.
+        type EncapsulationKey: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
+
+        /// Encapsulated shared secret sent by the responder. Its encoding has a fixed size.
+        type Ciphertext: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
+
+        /// Shared secret bytes. The type must hold them inline without pointers so [Secret] can
+        /// zeroize them.
+        type SharedSecret: AsRef<[u8]> + Send + 'static;
+
+        /// Generates a fresh decapsulation key and its public encapsulation key.
+        fn generate(rng: impl CryptoRng) -> (Self::DecapsulationKey, Self::EncapsulationKey);
+
+        /// Encapsulates a fresh shared secret for `ek`, or returns `None` if the key is rejected.
+        fn encapsulate(
+            rng: impl CryptoRng,
+            ek: &Self::EncapsulationKey,
+        ) -> Option<(Self::Ciphertext, Secret<Self::SharedSecret>)>;
+
+        /// Consumes `dk` to decapsulate `ct`, or returns `None` if the ciphertext is rejected.
+        fn decapsulate(
+            dk: Self::DecapsulationKey,
+            ct: &Self::Ciphertext,
+        ) -> Option<Secret<Self::SharedSecret>>;
     }
 
     /// Authenticated encryption of an ordered sequence of messages.
