@@ -238,6 +238,7 @@ macro_rules! impl_simplex_multi {
 
         /// A certificate from one of the configured eras, encoded identically to that era's
         /// native certificate with no tag byte.
+        #[allow(clippy::large_enum_variant)]
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub enum Certificate {
             /// First configured era.
@@ -764,11 +765,13 @@ mod tests {
             .encode()
     }
 
-    fn fixtures() -> (
+    type Fixtures = (
         Fixture<ed25519::Scheme>,
         Fixture<bls12381_multisig::Scheme<PublicKey, MinPk>>,
         Fixture<bls12381_threshold_vrf::Scheme<PublicKey, MinPk>>,
-    ) {
+    );
+
+    fn fixtures() -> Fixtures {
         let mut rng = test_rng();
         (
             ed25519::fixture(&mut rng, b"multi-ed25519", 4),
