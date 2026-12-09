@@ -144,10 +144,15 @@ impl Tree {
 
     /// Aborts the task and all descendants rooted at this node.
     pub(crate) fn abort(self: &Arc<Self>) {
-        // A leaf, the common case for a finished task, needs no work list.
+        // A node that was already aborted has nothing left to abort.
         let Some(children) = self.abort_node() else {
             return;
         };
+
+        // A leaf, the common case for a finished task, needs no work list.
+        if children.is_empty() {
+            return;
+        }
 
         // Walk the supervision tree iteratively so deep clone/spawn chains do
         // not exhaust the thread stack while propagating aborts.
