@@ -116,6 +116,7 @@ jobs:
           - fuzz_dir: cryptography/fuzz
             partition: "4/4"
           - fuzz_dir: cryptography/curve25519/fuzz
+          - fuzz_dir: cryptography/ml-dsa/fuzz
           - fuzz_dir: math/fuzz
           - fuzz_dir: p2p/fuzz
           - fuzz_dir: parallel/fuzz
