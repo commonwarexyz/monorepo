@@ -897,10 +897,8 @@ stability_scope!(BETA {
             after: Option<Removal>,
         ) -> impl Future<Output = Removal> + Send {
             async move {
-                if let Err(error) = crate::storage::validate_removals(&removals) {
-                    return Removal::ready(Err(error));
-                }
                 let result = async {
+                    crate::storage::validate_removals(&removals)?;
                     if let Some(after) = after {
                         after.await?;
                     }
