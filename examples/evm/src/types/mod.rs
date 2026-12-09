@@ -8,6 +8,7 @@
 //! while QMDB merkleization, storage-slot keying, erasure coding, block
 //! digests, and transaction digests use the caller's chosen `H: Hasher`.
 
+pub mod hash_chain;
 pub mod header;
 pub mod receipt;
 pub mod state;
@@ -15,6 +16,12 @@ pub mod tx;
 
 use commonware_consensus::types::{TermLength, ViewDelta};
 use commonware_utils::{NZU16, NZU32, NZU64, NZUsize};
+pub use hash_chain::{
+    HASH_CHAIN_AUTH_SIZE, HASH_CHAIN_CHAINS, HASH_CHAIN_LEN, HASH_CHAIN_SIG_SIZE, HASH_CHAIN_STEPS,
+    HASH_CHAIN_TARGET_SUM, HashChainAccount, HashChainKeyRegistry, HashChainRotation, HashChainSig,
+    HashChainVerifyItem, derive_hash_chain_address, verify_hash_chain_all_parallel,
+    verify_hash_chain_batch_parallel, verify_hash_chain_one,
+};
 pub use header::{Block, Header, MAX_BLOCK_BODY_BYTES};
 pub use receipt::{
     CompactEoaReceipt, CompactEoaReceiptChunk, LogRecord, Receipt, ReceiptStatus, receipts_root,
@@ -23,8 +30,8 @@ pub use receipt::{
 };
 pub use state::{
     AccountKey, AccountRecord, CodeBytes, CodeHashKey, MAX_CONTRACT_CODE_SIZE, StorageSlotValue,
-    account_key, code_hash_key, derive_address, sender_pubkey_code_key, storage_db_key,
-    storage_slot_value, storage_value_to_u256,
+    account_key, code_hash_key, derive_address, storage_db_key, storage_slot_value,
+    storage_value_to_u256,
 };
 use std::{
     num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
@@ -32,9 +39,9 @@ use std::{
 };
 pub use tx::{
     AccessListEntry, AccessMode, MAX_ACCESS_LIST_ACCOUNTS, MAX_ACCESS_LIST_STORAGE_KEYS,
-    MAX_INITCODE_SIZE, MAX_TX_CALLDATA_SIZE, MAX_TX_ENCODED_SIZE, PublicKeyResolver, RawPublicKey,
-    SenderKeyRegistry, SignedTx, TX_TYPE_BYTE, TX_TYPE_REGISTERED_BYTE, TxSenderAuth, UnsignedTx,
-    VerifiedTx, VerifiedTxRef, txs_root, txs_root_from_hashes,
+    MAX_INITCODE_SIZE, MAX_TX_CALLDATA_SIZE, MAX_TX_ENCODED_SIZE, SignedTx, TX_TYPE_BYTE,
+    TX_TYPE_INIT_BYTE, TxSenderAuth, UnsignedTx, VerifiedTx, VerifiedTxRef, txs_root,
+    txs_root_from_hashes,
 };
 
 /// Globally unique namespace for consensus votes and certificates.
@@ -42,9 +49,6 @@ pub const CONSENSUS_NAMESPACE: &[u8] = b"_COMMONWARE_EXAMPLES_EVM_CONSENSUS";
 
 /// Globally unique namespace for P2P transport handshakes.
 pub const P2P_NAMESPACE: &[u8] = b"_COMMONWARE_EXAMPLES_EVM_P2P";
-
-/// Globally unique namespace for custom transaction signatures.
-pub const TX_NAMESPACE: &[u8] = b"_COMMONWARE_EXAMPLES_EVM_TX";
 
 /// Default chain ID for the example EVM network.
 pub const DEFAULT_CHAIN_ID: u64 = 13370;

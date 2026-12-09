@@ -191,18 +191,18 @@ impl<H: Hasher, P: PublicKey, K: Digest> Header<H, P, K> {
 }
 
 /// Complete block carrying a header (with consensus identity `P`) and ordered
-/// custom transactions (signed under execution key `TxP`).
-pub struct Block<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey = P> {
+/// WOTS+C hash-chain transactions.
+pub struct Block<H: Hasher, P: PublicKey, C: CodingScheme> {
     /// Block header with consensus context and 3-QMDB commitments.
     pub header: Header<H, P, Commitment<Self, C, H>>,
-    /// Ordered list of signed custom transactions.
-    pub transactions: Vec<SignedTx<TxP>>,
+    /// Ordered list of signed WOTS+C transactions.
+    pub transactions: Vec<SignedTx>,
     /// Optional pre-encoded bytes for transactions computed in parallel during
     /// proposal so Reed-Solomon coding avoids a serial re-encode pass.
     pub(crate) preencoded_txs: Option<Bytes>,
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Clone for Block<H, P, C, TxP> {
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Clone for Block<H, P, C> {
     fn clone(&self) -> Self {
         Self {
             header: self.header.clone(),
@@ -212,17 +212,15 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Clone for Block<H
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> PartialEq for Block<H, P, C, TxP> {
+impl<H: Hasher, P: PublicKey, C: CodingScheme> PartialEq for Block<H, P, C> {
     fn eq(&self, other: &Self) -> bool {
         self.header == other.header && self.transactions == other.transactions
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Eq for Block<H, P, C, TxP> {}
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Eq for Block<H, P, C> {}
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> std::fmt::Debug
-    for Block<H, P, C, TxP>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> std::fmt::Debug for Block<H, P, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Block")
             .field("header", &self.header)
@@ -231,7 +229,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> std::fmt::Debug
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, TxP> {
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Block<H, P, C> {
     /// Constructs the genesis block (height 0) from initial empty QMDB targets.
     #[allow(clippy::too_many_arguments)]
     pub fn genesis(
@@ -272,7 +270,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, Tx
                 storage_root,
                 storage_target,
                 code_target,
-                txs_root: txs_root::<H, TxP>(&[]),
+                txs_root: txs_root::<H>(&[]),
                 receipts_root: receipts_root::<H>(&[]),
             },
             transactions: Vec::new(),
@@ -280,18 +278,20 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, Tx
         }
     }
 
-    /// Encodes a transaction slice into the exact wire format of `Vec<SignedTx<TxP>>`
+    /// Encodes a transaction slice into the exact wire format of `Vec<SignedTx>`
     /// using parallel chunk serialization so proposal overlaps serialization with
     /// QMDB merkleization.
-    pub fn encode_txs_parallel<S: Strategy>(strategy: &S, txs: &[SignedTx<TxP>]) -> Bytes {
+    pub fn encode_txs_parallel<S: Strategy>(strategy: &S, txs: &[SignedTx]) -> Bytes {
         if txs.len() <= 128 {
             let mut out = BytesMut::with_capacity(txs.encode_size());
             txs.write(&mut out);
             return out.freeze();
         }
-        let per_tx_hint = 160usize.saturating_add(<TxP::Signature as FixedSize>::SIZE);
+        let per_tx_hint = txs
+            .first()
+            .map_or(440usize, |tx| tx.encode_size().saturating_add(16));
         let chunk_size = txs.len().div_ceil(24).max(64);
-        let chunks: Vec<&[SignedTx<TxP>]> = txs.chunks(chunk_size).collect();
+        let chunks: Vec<&[SignedTx]> = txs.chunks(chunk_size).collect();
         let encoded_chunks: Vec<Vec<u8>> = strategy.map_collect_vec(&chunks, |chunk| {
             let mut local = Vec::with_capacity(chunk.len().saturating_mul(per_tx_hint));
             for tx in *chunk {
@@ -313,11 +313,13 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, Tx
     /// each transaction is serialized while hot in L1 cache.
     pub fn clone_and_encode_txs_parallel<S: Strategy>(
         strategy: &S,
-        candidates: &[std::sync::Arc<crate::types::VerifiedTx<H, TxP>>],
+        candidates: &[std::sync::Arc<crate::types::VerifiedTx<H>>],
         indices: &[usize],
-    ) -> (Vec<SignedTx<TxP>>, Bytes) {
-        let per_tx_hint = 160usize.saturating_add(<TxP::Signature as FixedSize>::SIZE);
+    ) -> (Vec<SignedTx>, Bytes) {
         let n = indices.len();
+        let per_tx_hint = indices.first().map_or(440usize, |&i| {
+            candidates[i].signed.encode_size().saturating_add(16)
+        });
         if n <= 128 {
             let mut txs = Vec::with_capacity(n);
             let mut out = BytesMut::with_capacity(n.saturating_mul(per_tx_hint) + 16);
@@ -331,17 +333,16 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, Tx
         }
         let chunk_size = n.div_ceil(24).max(64);
         let chunks: Vec<&[usize]> = indices.chunks(chunk_size).collect();
-        let groups: Vec<(Vec<SignedTx<TxP>>, Vec<u8>)> =
-            strategy.map_collect_vec(&chunks, |chunk| {
-                let mut local_txs = Vec::with_capacity(chunk.len());
-                let mut local_buf = Vec::with_capacity(chunk.len().saturating_mul(per_tx_hint));
-                for &i in *chunk {
-                    let signed = &candidates[i].signed;
-                    signed.write(&mut local_buf);
-                    local_txs.push(signed.clone());
-                }
-                (local_txs, local_buf)
-            });
+        let groups: Vec<(Vec<SignedTx>, Vec<u8>)> = strategy.map_collect_vec(&chunks, |chunk| {
+            let mut local_txs = Vec::with_capacity(chunk.len());
+            let mut local_buf = Vec::with_capacity(chunk.len().saturating_mul(per_tx_hint));
+            for &i in *chunk {
+                let signed = &candidates[i].signed;
+                signed.write(&mut local_buf);
+                local_txs.push(signed.clone());
+            }
+            (local_txs, local_buf)
+        });
         let len_size = n.encode_size();
         let body_size: usize = groups.iter().map(|(_, b)| b.len()).sum();
         let mut txs = Vec::with_capacity(n);
@@ -355,7 +356,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, Tx
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Write for Block<H, P, C, TxP> {
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Write for Block<H, P, C> {
     fn write(&self, buf: &mut impl BufMut) {
         self.header.write(buf);
         if let Some(ref preencoded) = self.preencoded_txs {
@@ -366,7 +367,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Write for Block<H
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> EncodeSize for Block<H, P, C, TxP> {
+impl<H: Hasher, P: PublicKey, C: CodingScheme> EncodeSize for Block<H, P, C> {
     fn encode_size(&self) -> usize {
         let txs_size = self
             .preencoded_txs
@@ -376,13 +377,13 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> EncodeSize for Bl
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Read for Block<H, P, C, TxP> {
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Read for Block<H, P, C> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
         let header = Header::read(buf)?;
         let transactions =
-            Vec::<SignedTx<TxP>>::read_cfg(buf, &(RangeCfg::from(0..=MAX_BLOCK_TXS), ()))?;
+            Vec::<SignedTx>::read_cfg(buf, &(RangeCfg::from(0..=MAX_BLOCK_TXS), ()))?;
         Ok(Self {
             header,
             transactions,
@@ -391,7 +392,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Read for Block<H,
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Digestible for Block<H, P, C, TxP> {
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Digestible for Block<H, P, C> {
     type Digest = H::Digest;
 
     fn digest(&self) -> H::Digest {
@@ -402,23 +403,19 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Digestible for Bl
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Heightable for Block<H, P, C, TxP> {
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Heightable for Block<H, P, C> {
     fn height(&self) -> Height {
         self.header.height
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> ConsensusBlock
-    for Block<H, P, C, TxP>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> ConsensusBlock for Block<H, P, C> {
     fn parent(&self) -> H::Digest {
         self.header.parent
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> CertifiableBlock
-    for Block<H, P, C, TxP>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> CertifiableBlock for Block<H, P, C> {
     type Context = Context<Commitment<Self, C, H>, P>;
 
     fn context(&self) -> Self::Context {
@@ -426,9 +423,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> CertifiableBlock
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> BoundedBlock
-    for Block<H, P, C, TxP>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> BoundedBlock for Block<H, P, C> {
     fn max_encode_size(_: &Self::Cfg) -> usize {
         let body_bound = MAX_BLOCK_BODY_BYTES.max(MAX_TX_ENCODED_SIZE);
         Header::<H, P, Commitment<Self, C, H>>::max_encode_size() + 5 + body_bound
@@ -470,10 +465,11 @@ mod tests {
 
     #[test]
     fn block_preencoded_txs_matches_standard_encode_bit_for_bit() {
-        use crate::types::{AccessListEntry, UnsignedTx};
+        use crate::types::{AccessListEntry, HashChainAccount, UnsignedTx};
         use alloy_primitives::{Address, Bytes as AlloyBytes, U256};
 
         let signers: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
+        let accounts: Vec<_> = (0..4u64).map(HashChainAccount::from_seed).collect();
         let target = Target {
             root: Sha256::hash(&[b"root"]),
             range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
@@ -490,6 +486,8 @@ mod tests {
         let to = Address::repeat_byte(0x22);
         block.transactions = (0..300u64)
             .map(|nonce| {
+                let acct = &accounts[(nonce as usize) % accounts.len()];
+                let next_k = acct.key_hash(nonce + 1);
                 UnsignedTx {
                     chain_id: 13370,
                     nonce,
@@ -500,7 +498,7 @@ mod tests {
                     data: AlloyBytes::new(),
                     access_list: vec![AccessListEntry::write(to, Vec::new())],
                 }
-                .sign::<Sha256, _>(&signers[(nonce as usize) % signers.len()])
+                .sign_hash_chain_auto::<Sha256>(acct, next_k)
             })
             .collect();
 

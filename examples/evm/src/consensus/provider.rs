@@ -224,9 +224,9 @@ impl<S: CertificateScheme> CertificateProvider for DynamicProvider<S> {
 /// Finalized block artifact emitted by [`EvmApplication`](super::EvmApplication) to
 /// downstream observers (specifically the Secondary Indexer node's Exoware publisher).
 #[derive(Clone, Debug)]
-pub struct FinalizedBlockEvent<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey = P> {
+pub struct FinalizedBlockEvent<H: Hasher, P: PublicKey, C: CodingScheme> {
     /// Finalized block.
-    pub block: Block<H, P, C, TxP>,
+    pub block: Block<H, P, C>,
     /// Block digest under `H`.
     pub block_hash: H::Digest,
     /// Ordered execution receipts for `block.transactions`.

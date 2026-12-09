@@ -24,6 +24,8 @@
 //! AVX-512 hashes batches of 16 equal-length contiguous messages in independent
 //! SIMD lanes, producing the ordinary SHA-256 digest of each message.
 
+#[commonware_macros::stability(ALPHA)]
+use super::WotsLanesX16;
 use super::{DIGEST_LENGTH, Digest};
 
 #[cfg(all(target_arch = "aarch64", any(target_feature = "sha2", feature = "std")))]
@@ -185,6 +187,70 @@ pub(super) fn hash_x16(messages: [&[u8]; X16_LANES]) -> Option<[Digest; X16_LANE
             Some(digests)
         } else {
             None
+        }
+    }
+}
+
+/// Runs `steps` chained single-block (64-byte) SHA-256 compressions across 16 AVX-512 lanes.
+///
+/// Returns `true` if the AVX-512 kernel ran, or `false` if AVX-512F/BW/VL is unavailable.
+#[commonware_macros::stability(ALPHA)]
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn step_chain_x16(
+    blocks: &mut [[u8; 64]; X16_LANES],
+    pos_offset: usize,
+    val_offset: usize,
+    steps: usize,
+) -> bool {
+    if !supports_hash_x16() {
+        return false;
+    }
+    cfg_if::cfg_if! {
+        if #[cfg(any(
+            feature = "std",
+            all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+            ),
+        ))] {
+            assert!(pos_offset < 64 && val_offset + 16 <= 64);
+            // SAFETY: `supports_hash_x16` established every required target feature
+            // and bounds were checked above.
+            unsafe { x86_64::step_chain_x16(blocks, pos_offset, val_offset, steps) };
+            true
+        } else {
+            let _ = (blocks, pos_offset, val_offset, steps);
+            false
+        }
+    }
+}
+
+/// Runs `steps` word-major register-resident WOTS+C 42-byte SHA-256 chain steps
+/// across 16 AVX-512 lanes. Returns `true` if the AVX-512 kernel ran.
+#[commonware_macros::stability(ALPHA)]
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn step_wots_x16(lanes: &mut WotsLanesX16, steps: usize) -> bool {
+    if !supports_hash_x16() {
+        return false;
+    }
+    cfg_if::cfg_if! {
+        if #[cfg(any(
+            feature = "std",
+            all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+            ),
+        ))] {
+            // SAFETY: `supports_hash_x16` established AVX-512F/BW/VL availability.
+            unsafe { x86_64::step_wots_x16(lanes, steps) };
+            true
+        } else {
+            let _ = (lanes, steps);
+            false
         }
     }
 }

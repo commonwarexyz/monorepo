@@ -14,12 +14,12 @@ pub mod validate;
 
 use crate::{
     metrics::MempoolMetrics,
-    types::{SenderKeyRegistry, SignedTx, VerifiedTx},
+    types::{HashChainKeyRegistry, SignedTx, VerifiedTx},
 };
 use ahash::{AHashMap, AHashSet};
 use alloy_primitives::Address;
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::sync::Mutex;
 use std::{
@@ -32,8 +32,8 @@ use std::{
 };
 use thiserror::Error;
 pub use validate::{
-    StaticValidationConfig, StaticValidationError, TxVerifier, VerifiedSigCache,
-    validate_tx_static, validate_tx_static_cached, validate_tx_static_with_registry,
+    StaticValidationConfig, StaticValidationError, VerifiedSigCache, validate_tx_static,
+    validate_tx_static_cached, validate_tx_static_with_registry,
 };
 
 /// Number of sender-address shards partitioning the local mempool and
@@ -59,11 +59,11 @@ fn shard_index(addr: &Address) -> usize {
     mempool_shard_index(addr)
 }
 
-type PickedTx<H, P> = (Arc<VerifiedTx<H, P>>, u64, usize);
+type PickedTx<H> = (Arc<VerifiedTx<H>>, u64, usize);
 
-struct ShardSelectPass<H: Hasher, P: PublicKey> {
+struct ShardSelectPass<H: Hasher> {
     shard_idx: usize,
-    picked: Vec<PickedTx<H, P>>,
+    picked: Vec<PickedTx<H>>,
     /// Senders picked in Pass 0 that still have deeper nonces (`(addr, next_min_nonce)`).
     deeper_senders: Vec<(Address, u64)>,
 }
@@ -125,7 +125,7 @@ impl MempoolConfig {
                 },
                 block_gas_limit,
             },
-            max_txs: 524_288,
+            max_txs: 1_048_576,
             max_txs_per_sender: 16_384,
             max_bytes: 512 * 1024 * 1024,
             replacement_bump_percent: 10,
@@ -148,17 +148,17 @@ pub enum MempoolError {
     ReplacementUnderpriced { got: u128, required: u128 },
 }
 
-struct PoolEntry<H: Hasher, P: PublicKey> {
-    tx: Arc<VerifiedTx<H, P>>,
+struct PoolEntry<H: Hasher> {
+    tx: Arc<VerifiedTx<H>>,
     encoded_size: usize,
 }
 
-struct MempoolShard<H: Hasher, P: PublicKey> {
-    by_sender: AHashMap<Address, BTreeMap<u64, PoolEntry<H, P>>>,
+struct MempoolShard<H: Hasher> {
+    by_sender: AHashMap<Address, BTreeMap<u64, PoolEntry<H>>>,
     hashes: AHashSet<H::Digest>,
 }
 
-impl<H: Hasher, P: PublicKey> Default for MempoolShard<H, P> {
+impl<H: Hasher> Default for MempoolShard<H> {
     fn default() -> Self {
         Self {
             by_sender: AHashMap::new(),
@@ -167,10 +167,10 @@ impl<H: Hasher, P: PublicKey> Default for MempoolShard<H, P> {
     }
 }
 
-struct MempoolShared<H: Hasher, P: PublicKey> {
-    shards: [Mutex<MempoolShard<H, P>>; NUM_SHARDS],
-    sig_cache: Arc<VerifiedSigCache<H, P>>,
-    sender_registry: Arc<SenderKeyRegistry<P>>,
+struct MempoolShared<H: Hasher> {
+    shards: [Mutex<MempoolShard<H>>; NUM_SHARDS],
+    sig_cache: Arc<VerifiedSigCache<H>>,
+    hc_registry: Arc<HashChainKeyRegistry>,
     total_txs: AtomicUsize,
     total_bytes: AtomicUsize,
     total_senders: AtomicUsize,
@@ -179,13 +179,13 @@ struct MempoolShared<H: Hasher, P: PublicKey> {
 }
 
 /// Thread-safe handle to the sharded closed local transaction mempool.
-pub struct Mempool<H: Hasher, P: PublicKey> {
+pub struct Mempool<H: Hasher> {
     config: MempoolConfig,
-    shared: Arc<MempoolShared<H, P>>,
+    shared: Arc<MempoolShared<H>>,
     metrics: MempoolMetrics,
 }
 
-impl<H: Hasher, P: PublicKey> Clone for Mempool<H, P> {
+impl<H: Hasher> Clone for Mempool<H> {
     fn clone(&self) -> Self {
         Self {
             config: self.config,
@@ -195,7 +195,7 @@ impl<H: Hasher, P: PublicKey> Clone for Mempool<H, P> {
     }
 }
 
-impl<H: Hasher, P: PublicKey> Mempool<H, P> {
+impl<H: Hasher> Mempool<H> {
     /// Creates a new empty mempool with the given bounds.
     pub fn new(config: MempoolConfig) -> Self {
         Self::with_metrics(config, MempoolMetrics::default())
@@ -209,7 +209,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
             shared: Arc::new(MempoolShared {
                 shards,
                 sig_cache: Arc::new(VerifiedSigCache::new()),
-                sender_registry: Arc::new(SenderKeyRegistry::new()),
+                hc_registry: Arc::new(HashChainKeyRegistry::new()),
                 total_txs: AtomicUsize::new(0),
                 total_bytes: AtomicUsize::new(0),
                 total_senders: AtomicUsize::new(0),
@@ -268,19 +268,19 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
 
     /// Returns the shared cache of cryptographically verified transaction digests.
     #[inline]
-    pub fn verified_sig_cache(&self) -> Arc<VerifiedSigCache<H, P>> {
+    pub fn verified_sig_cache(&self) -> Arc<VerifiedSigCache<H>> {
         Arc::clone(&self.shared.sig_cache)
     }
 
-    /// Returns the shared sender public-key registry used for compact `0x7f` transactions.
+    /// Returns the shared WOTS+C hash-chain key registry.
     #[inline]
-    pub fn sender_key_registry(&self) -> Arc<SenderKeyRegistry<P>> {
-        Arc::clone(&self.shared.sender_registry)
+    pub fn hash_chain_registry(&self) -> Arc<HashChainKeyRegistry> {
+        Arc::clone(&self.shared.hc_registry)
     }
 
     /// Validates `signed` statically (including signature verification) and
     /// inserts it into the mempool. Returns the transaction hash on success.
-    pub fn insert(&self, signed: SignedTx<P>) -> Result<H::Digest, MempoolError> {
+    pub fn insert(&self, signed: SignedTx) -> Result<H::Digest, MempoolError> {
         let res = self.insert_inner(signed);
         match &res {
             Ok(_) => {
@@ -295,8 +295,8 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
 
     fn insert_into_shard(
         &self,
-        shard: &mut MempoolShard<H, P>,
-        verified: VerifiedTx<H, P>,
+        shard: &mut MempoolShard<H>,
+        verified: VerifiedTx<H>,
         encoded_size: usize,
         capacity_reserved: bool,
     ) -> Result<(H::Digest, isize, isize, isize), MempoolError> {
@@ -420,12 +420,12 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
         }
     }
 
-    fn insert_inner(&self, signed: SignedTx<P>) -> Result<H::Digest, MempoolError> {
-        let verified = validate_tx_static_with_registry::<H, P>(
+    fn insert_inner(&self, signed: SignedTx) -> Result<H::Digest, MempoolError> {
+        let verified = validate_tx_static_with_registry::<H>(
             signed,
             &self.config.validation,
             Some(&self.shared.sig_cache),
-            Some(&self.shared.sender_registry),
+            Some(&self.shared.hc_registry),
         )?;
         let encoded_size = verified.signed.encode_size();
         let s_idx = shard_index(&verified.sender);
@@ -464,7 +464,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
     /// so concurrent HTTP ingress workers avoid global mutex contention.
     pub fn insert_verified_batch(
         &self,
-        verified: Vec<(VerifiedTx<H, P>, usize)>,
+        verified: Vec<(VerifiedTx<H>, usize)>,
     ) -> Result<(usize, usize, Option<H::Digest>), MempoolError> {
         if verified.is_empty() {
             return Ok((0, 0, None));
@@ -503,7 +503,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
         }
 
         // Group entries by shard so each touched shard mutex is acquired once.
-        let mut by_shard: [Vec<(VerifiedTx<H, P>, usize)>; NUM_SHARDS] =
+        let mut by_shard: [Vec<(VerifiedTx<H>, usize)>; NUM_SHARDS] =
             std::array::from_fn(|_| Vec::new());
         for (vtx, sz) in verified {
             let idx = shard_index(&vtx.sender);
@@ -564,7 +564,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
         gas_limit: u64,
         max_txs: usize,
         max_body_bytes: usize,
-    ) -> Vec<VerifiedTx<H, P>> {
+    ) -> Vec<VerifiedTx<H>> {
         self.select_for_block_after(gas_limit, max_txs, max_body_bytes, None)
             .into_iter()
             .map(|tx| (*tx).clone())
@@ -580,7 +580,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
         max_txs: usize,
         max_body_bytes: usize,
         min_nonces: Option<&AHashMap<Address, u64>>,
-    ) -> Vec<Arc<VerifiedTx<H, P>>> {
+    ) -> Vec<Arc<VerifiedTx<H>>> {
         let single: Vec<&AHashMap<Address, u64>> = min_nonces.into_iter().collect();
         self.select_for_block_after_slices(gas_limit, max_txs, max_body_bytes, &single)
     }
@@ -593,7 +593,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
         max_txs: usize,
         max_body_bytes: usize,
         min_nonce_layers: &[Arc<AHashMap<Address, u64>>],
-    ) -> Vec<Arc<VerifiedTx<H, P>>> {
+    ) -> Vec<Arc<VerifiedTx<H>>> {
         let refs: Vec<&AHashMap<Address, u64>> = min_nonce_layers.iter().map(Arc::as_ref).collect();
         self.select_for_block_after_slices(gas_limit, max_txs, max_body_bytes, &refs)
     }
@@ -607,7 +607,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
         max_txs: usize,
         max_body_bytes: usize,
         min_nonce_layers: &[Arc<ShardedNonceMap>],
-    ) -> Vec<Arc<VerifiedTx<H, P>>> {
+    ) -> Vec<Arc<VerifiedTx<H>>> {
         #[inline]
         fn lookup_sharded_min_nonce(
             layers: &[Arc<ShardedNonceMap>],
@@ -644,7 +644,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
             let mut next_cursor = (start + 1) & (NUM_SHARDS - 1);
 
             for (wave_idx, wave) in ordered_shards.chunks(SELECT_WAVE_SHARDS).enumerate() {
-                let pass0: Vec<ShardSelectPass<H, P>> = strategy.map_collect_vec(wave, |&s_idx| {
+                let pass0: Vec<ShardSelectPass<H>> = strategy.map_collect_vec(wave, |&s_idx| {
                     let shard = self.shared.shards[s_idx].lock();
                     if shard.by_sender.is_empty() {
                         return ShardSelectPass {
@@ -754,7 +754,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
                     .div_ceil(deeper_sender_count.max(1))
                     .saturating_add(2)
                     .clamp(1, 64);
-                let shard_queues: Vec<Vec<Vec<PickedTx<H, P>>>> =
+                let shard_queues: Vec<Vec<Vec<PickedTx<H>>>> =
                     strategy.map_collect_vec(&shards_with_depth, |(s_idx, senders)| {
                         let shard = self.shared.shards[*s_idx].lock();
                         let mut queues = Vec::with_capacity(senders.len());
@@ -762,7 +762,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
                             let Some(q) = shard.by_sender.get(&addr) else {
                                 continue;
                             };
-                            let items: Vec<PickedTx<H, P>> = q
+                            let items: Vec<PickedTx<H>> = q
                                 .range(start_nonce..)
                                 .take(max_per_sender)
                                 .map(|(_, e)| {
@@ -775,7 +775,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
                         }
                         queues
                     });
-                let mut flat_queues: Vec<Vec<PickedTx<H, P>>> =
+                let mut flat_queues: Vec<Vec<PickedTx<H>>> =
                     Vec::with_capacity(deeper_sender_count);
                 for sq in shard_queues {
                     flat_queues.extend(sq);
@@ -824,8 +824,8 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
         }
 
         let shard_ids: [usize; NUM_SHARDS] = std::array::from_fn(|i| i);
-        type SenderQueueEntry<H, P> = (Address, Vec<(Arc<VerifiedTx<H, P>>, usize)>);
-        let shard_queues: Vec<Vec<SenderQueueEntry<H, P>>> =
+        type SenderQueueEntry<H> = (Address, Vec<(Arc<VerifiedTx<H>>, usize)>);
+        let shard_queues: Vec<Vec<SenderQueueEntry<H>>> =
             strategy.map_collect_vec(&shard_ids, |&s_idx| {
                 let shard = self.shared.shards[s_idx].lock();
                 if shard.by_sender.is_empty() {
@@ -837,7 +837,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
                         continue;
                     }
                     let min_nonce = lookup_sharded_min_nonce(min_nonce_layers, s_idx, addr);
-                    let items: Vec<(Arc<VerifiedTx<H, P>>, usize)> = q
+                    let items: Vec<(Arc<VerifiedTx<H>>, usize)> = q
                         .range(min_nonce..)
                         .map(|(_, e)| (Arc::clone(&e.tx), e.encoded_size))
                         .collect();
@@ -848,8 +848,8 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
                 out
             });
 
-        type SenderQueueSnapshot<H, P> = (Vec<(Arc<VerifiedTx<H, P>>, usize)>, usize);
-        let mut queues: Vec<SenderQueueSnapshot<H, P>> = Vec::new();
+        type SenderQueueSnapshot<H> = (Vec<(Arc<VerifiedTx<H>>, usize)>, usize);
+        let mut queues: Vec<SenderQueueSnapshot<H>> = Vec::new();
         let mut heap = BinaryHeap::new();
         for group in shard_queues {
             for (addr, items) in group {
@@ -903,7 +903,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
         max_txs: usize,
         max_body_bytes: usize,
         min_nonce_layers: &[&AHashMap<Address, u64>],
-    ) -> Vec<Arc<VerifiedTx<H, P>>> {
+    ) -> Vec<Arc<VerifiedTx<H>>> {
         #[inline]
         fn lookup_min_nonce(layers: &[&AHashMap<Address, u64>], addr: &Address) -> u64 {
             for layer in layers {
@@ -1050,8 +1050,8 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
             }
         }
 
-        type SenderQueueSnapshot<H, P> = (Vec<(Arc<VerifiedTx<H, P>>, usize)>, usize);
-        let mut queues: Vec<SenderQueueSnapshot<H, P>> = Vec::new();
+        type SenderQueueSnapshot<H> = (Vec<(Arc<VerifiedTx<H>>, usize)>, usize);
+        let mut queues: Vec<SenderQueueSnapshot<H>> = Vec::new();
         let mut heap = BinaryHeap::new();
         for shard_lock in &self.shared.shards {
             let shard = shard_lock.lock();
@@ -1060,7 +1060,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
                     continue;
                 }
                 let min_nonce = lookup_min_nonce(min_nonce_layers, addr);
-                let items: Vec<(Arc<VerifiedTx<H, P>>, usize)> = q
+                let items: Vec<(Arc<VerifiedTx<H>>, usize)> = q
                     .range(min_nonce..)
                     .map(|(_, e)| (Arc::clone(&e.tx), e.encoded_size))
                     .collect();
@@ -1286,16 +1286,13 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AccessListEntry, UnsignedTx};
+    use crate::types::{AccessListEntry, HashChainAccount, UnsignedTx};
     use alloy_primitives::{Bytes, U256};
-    use commonware_cryptography::{Sha256, Signer as _, ed25519};
+    use commonware_cryptography::Sha256;
 
-    fn make_tx(
-        signer: &ed25519::PrivateKey,
-        nonce: u64,
-        fee: u128,
-    ) -> SignedTx<ed25519::PublicKey> {
+    fn make_tx(acct: &HashChainAccount, nonce: u64, fee: u128) -> SignedTx {
         let to = Address::repeat_byte(0x99);
+        let next_k = acct.key_hash(nonce + 1);
         UnsignedTx {
             chain_id: 13370,
             nonce,
@@ -1306,18 +1303,18 @@ mod tests {
             data: Bytes::new(),
             access_list: vec![AccessListEntry::write(to, vec![])],
         }
-        .sign::<Sha256, _>(signer)
+        .sign_hash_chain_auto::<Sha256>(acct, next_k)
     }
 
     #[test]
     fn mempool_orders_by_fee_preserves_nonce_and_replaces() {
-        let pool = Mempool::<Sha256, ed25519::PublicKey>::new(MempoolConfig::default_for_chain(
+        let pool = Mempool::<Sha256>::new(MempoolConfig::default_for_chain(
             13370,
             1_000_000_000,
             30_000_000,
         ));
-        let alice = ed25519::PrivateKey::from_seed(1);
-        let bob = ed25519::PrivateKey::from_seed(2);
+        let alice = HashChainAccount::from_seed(1);
+        let bob = HashChainAccount::from_seed(2);
 
         let h_a0 = pool.insert(make_tx(&alice, 0, 1_000_000_000)).unwrap();
         let _h_a1 = pool.insert(make_tx(&alice, 1, 5_000_000_000)).unwrap();
@@ -1346,18 +1343,18 @@ mod tests {
 
     #[test]
     fn sharded_parallel_select_respects_ancestor_layers_and_depth() {
-        let pool = Mempool::<Sha256, ed25519::PublicKey>::new(MempoolConfig::default_for_chain(
+        let pool = Mempool::<Sha256>::new(MempoolConfig::default_for_chain(
             13370,
             1_000_000_000,
             30_000_000,
         ));
         let mut senders = Vec::new();
         for seed in 10..26u64 {
-            let sk = ed25519::PrivateKey::from_seed(seed);
+            let acct = HashChainAccount::from_seed(seed);
             for nonce in 0..3u64 {
-                pool.insert(make_tx(&sk, nonce, 1_000_000_000)).unwrap();
+                pool.insert(make_tx(&acct, nonce, 1_000_000_000)).unwrap();
             }
-            senders.push(crate::types::derive_address::<Sha256, _>(&sk.public_key()));
+            senders.push(acct.address());
         }
 
         let mut layer0: ShardedNonceMap = std::array::from_fn(|_| AHashMap::new());

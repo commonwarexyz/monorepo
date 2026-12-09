@@ -7,7 +7,7 @@
 use ahash::AHashMap;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use commonware_allocator::mimalloc;
-use commonware_cryptography::{Sha256, Signer as _, ed25519::PrivateKey};
+use commonware_cryptography::{Sha256, ed25519};
 use commonware_evm::{
     evm::BlockContext,
     parallel::{execute_block_propose, scheduler::WaveSchedule},
@@ -16,7 +16,7 @@ use commonware_evm::{
     },
     types::{
         AccessListEntry, AccessMode, AccountRecord, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_CHAIN_ID, UnsignedTx, VerifiedTx, account_key, derive_address, storage_db_key,
+        DEFAULT_CHAIN_ID, HashChainAccount, UnsignedTx, VerifiedTx, account_key, storage_db_key,
     },
 };
 use commonware_glue::stateful::db::{DatabaseSet as _, Unmerkleized as _};
@@ -29,18 +29,13 @@ use std::{hint::black_box, path::PathBuf};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
-fn make_disjoint_txs(
-    count: usize,
-) -> (
-    PrewarmSnapshot,
-    Vec<VerifiedTx<Sha256, commonware_cryptography::ed25519::PublicKey>>,
-) {
+fn make_disjoint_txs(count: usize) -> (PrewarmSnapshot, Vec<VerifiedTx<Sha256>>) {
     let mut snap = PrewarmSnapshot::default();
     let mut txs = Vec::with_capacity(count);
     let one_eth = U256::from(1_000_000_000_000_000_000u128);
     for i in 0..count {
-        let signer = PrivateKey::from_seed(i as u64 + 1);
-        let sender = derive_address::<Sha256, _>(&signer.public_key());
+        let acct = HashChainAccount::from_seed(i as u64 + 1);
+        let sender = acct.address();
         let mut recipient_bytes = [0u8; 20];
         recipient_bytes[0..8].copy_from_slice(&(i as u64 + 100_000).to_be_bytes());
         let recipient = Address::from(recipient_bytes);
@@ -59,7 +54,7 @@ fn make_disjoint_txs(
                 AccessListEntry::write(recipient, Vec::new()),
             ],
         };
-        let signed = unsigned.sign::<Sha256, _>(&signer);
+        let signed = unsigned.sign_hash_chain_init::<Sha256>(&acct, acct.key_hash(1));
         txs.push(VerifiedTx::new_unchecked(signed));
     }
     (snap, txs)
@@ -134,7 +129,7 @@ fn bench_parallel_evm(c: &mut Criterion) {
         group.throughput(Throughput::Elements(count as u64));
         group.bench_function(format!("mode=sequential txs={count}"), |b| {
             b.iter(|| {
-                let out = execute_block_propose::<Sha256, _, _>(
+                let out = execute_block_propose::<Sha256, ed25519::PublicKey, _>(
                     &Sequential,
                     &block_ctx,
                     &snap,
@@ -147,7 +142,7 @@ fn bench_parallel_evm(c: &mut Criterion) {
         });
         group.bench_function(format!("mode=rayon_4 txs={count}"), |b| {
             b.iter(|| {
-                let out = execute_block_propose::<Sha256, _, _>(
+                let out = execute_block_propose::<Sha256, ed25519::PublicKey, _>(
                     &rayon,
                     &block_ctx,
                     &snap,

@@ -44,20 +44,6 @@ pub const fn code_hash_key(code_hash: B256) -> CodeHashKey {
     CodeHashKey::new(code_hash.0)
 }
 
-/// Domain-separated `CodeQmdb` key storing a sender's registered public key.
-///
-/// Uses an explicit domain prefix so registered public-key entries never
-/// collide with Keccak-256 contract bytecode hashes stored in the same QMDB.
-#[inline]
-pub fn sender_pubkey_code_key<H: Hasher>(address: Address) -> CodeHashKey {
-    let digest = H::hash(&[b"_COMMONWARE_EVM_SENDER_PK_V1", address.as_slice()]);
-    let bytes = digest.as_ref();
-    let mut out = [0u8; 32];
-    let len = bytes.len().min(32);
-    out[..len].copy_from_slice(&bytes[..len]);
-    CodeHashKey::new(out)
-}
-
 /// Converts a [`U256`] storage word into a [`StorageSlotValue`].
 #[inline]
 pub const fn storage_slot_value(word: U256) -> StorageSlotValue {
@@ -94,10 +80,11 @@ pub fn storage_db_key<H: Hasher>(address: Address, slot: U256) -> H::Digest {
     H::hash(&[address.as_slice(), &slot_bytes])
 }
 
-/// Fixed-size (72-byte) account value stored in the accounts QMDB.
+/// Fixed-size (104-byte) account value stored in the accounts QMDB.
 ///
-/// Empty accounts (`nonce == 0 && balance == 0 && code_hash == KECCAK256_EMPTY`)
-/// are represented by absence (`Slot::Delete`) in QMDB.
+/// Carries EVM account state (`nonce`, `balance`, `code_hash`) plus optional
+/// stateful WOTS+C hash-chain account authentication state (`hc_label`, `hc_key`).
+/// Empty accounts are represented by absence (`Slot::Delete`) in QMDB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccountRecord {
     /// Transaction counter for EOAs or creation counter for contracts.
@@ -106,6 +93,10 @@ pub struct AccountRecord {
     pub balance: U256,
     /// Keccak-256 hash of deployed runtime bytecode (`KECCAK256_EMPTY` if none).
     pub code_hash: B256,
+    /// Immutable 16-byte WOTS+C hash-chain account label (set on first spend, counter 0).
+    pub hc_label: [u8; 16],
+    /// Current active 16-byte WOTS+C key hash `K_nonce` (rotated on every spend).
+    pub hc_key: [u8; 16],
 }
 
 impl Default for AccountRecord {
@@ -114,6 +105,8 @@ impl Default for AccountRecord {
             nonce: 0,
             balance: U256::ZERO,
             code_hash: KECCAK256_EMPTY,
+            hc_label: [0u8; 16],
+            hc_key: [0u8; 16],
         }
     }
 }
@@ -126,6 +119,8 @@ impl AccountRecord {
             nonce,
             balance,
             code_hash: KECCAK256_EMPTY,
+            hc_label: [0u8; 16],
+            hc_key: [0u8; 16],
         }
     }
 
@@ -135,13 +130,19 @@ impl AccountRecord {
             nonce,
             balance,
             code_hash,
+            hc_label: [0u8; 16],
+            hc_key: [0u8; 16],
         }
     }
 
     /// Returns whether this account is empty under EIP-161 rules.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.nonce == 0 && self.balance.is_zero() && self.code_hash == KECCAK256_EMPTY
+        self.nonce == 0
+            && self.balance.is_zero()
+            && self.code_hash == KECCAK256_EMPTY
+            && self.hc_label == [0u8; 16]
+            && self.hc_key == [0u8; 16]
     }
 
     /// Converts this QMDB record into an `evm2` [`AccountInfo`] without
@@ -158,12 +159,14 @@ impl AccountRecord {
             nonce: info.nonce,
             balance: info.balance,
             code_hash: info.code_hash,
+            hc_label: [0u8; 16],
+            hc_key: [0u8; 16],
         }
     }
 }
 
 impl FixedSize for AccountRecord {
-    const SIZE: usize = u64::SIZE + 32 + 32;
+    const SIZE: usize = u64::SIZE + 32 + 32 + 16 + 16;
 }
 
 impl Write for AccountRecord {
@@ -171,6 +174,8 @@ impl Write for AccountRecord {
         self.nonce.write(buf);
         buf.put_slice(&self.balance.to_be_bytes::<32>());
         buf.put_slice(self.code_hash.as_slice());
+        buf.put_slice(&self.hc_label);
+        buf.put_slice(&self.hc_key);
     }
 }
 
@@ -181,10 +186,14 @@ impl Read for AccountRecord {
         let nonce = u64::read(buf)?;
         let balance_bytes = <[u8; 32]>::read(buf)?;
         let code_hash_bytes = <[u8; 32]>::read(buf)?;
+        let hc_label = <[u8; 16]>::read(buf)?;
+        let hc_key = <[u8; 16]>::read(buf)?;
         Ok(Self {
             nonce,
             balance: U256::from_be_bytes(balance_bytes),
             code_hash: B256::from(code_hash_bytes),
+            hc_label,
+            hc_key,
         })
     }
 }
@@ -243,6 +252,8 @@ mod tests {
             nonce: 42,
             balance: U256::from(1_000_000_000_000_000_000_u128),
             code_hash: B256::repeat_byte(0xab),
+            hc_label: [0x11u8; 16],
+            hc_key: [0x22u8; 16],
         };
         let encoded = rec.encode();
         assert_eq!(encoded.len(), AccountRecord::SIZE);

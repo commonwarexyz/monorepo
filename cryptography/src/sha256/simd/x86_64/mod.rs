@@ -28,6 +28,8 @@ cfg_if! {
     ))] {
         mod x16;
         pub(super) use x16::hash_x16_equal;
+        #[commonware_macros::stability(ALPHA)]
+        pub(super) use x16::{step_chain_x16, step_wots_x16};
     }
 }
 

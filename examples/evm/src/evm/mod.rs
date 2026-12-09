@@ -3,7 +3,7 @@
 //!
 //! # Design Notes
 //!
-//! - Only our single custom transaction type (`TX_TYPE_BYTE = 0x7e`) is
+//! - Only WOTS+C hash-chain transactions (`0x7c` / `0x7d`) are
 //!   registered in the [`TxRegistry`].
 //! - Transaction fees (`gas_used * effective_gas_price`) are burned rather than
 //!   credited to `block.beneficiary` inside per-transaction execution. This

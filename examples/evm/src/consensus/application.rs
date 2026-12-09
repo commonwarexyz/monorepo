@@ -8,8 +8,8 @@ use crate::{
     },
     evm::{BlockContext, VALIDATOR_PRECOMPILE_ADDRESS, pubkey_words},
     mempool::{
-        Mempool, ShardedNonceMap, TxVerifier, VerifiedSigCache, mempool_shard_index,
-        validate::{build_unchecked_block_tx_refs, validate_block_txs_batch_refs_with_registry},
+        Mempool, ShardedNonceMap, VerifiedSigCache, mempool_shard_index,
+        validate::{build_unchecked_block_tx_refs, validate_block_txs_batch_refs_with_expected},
     },
     metrics::EvmAppMetrics,
     parallel::{
@@ -18,15 +18,14 @@ use crate::{
     },
     state::{EvmDatabases, EvmMerkleized, EvmUnmerkleized, PrewarmedBatches, StateDiff},
     types::{
-        Block, CodeHashKey, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_TERM_LENGTH, Header,
+        Block, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_TERM_LENGTH, HashChainKeyRegistry, Header,
         MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS, MAX_PARTICIPANTS, MAX_TIMESTAMP_STEP_SECS,
-        RawPublicKey, SenderKeyRegistry, SignedTx, TxSenderAuth, VerifiedTx, VerifiedTxRef,
-        derive_address, receipts_root_compact_eoa_chunks_parallel, receipts_root_parallel,
-        sender_pubkey_code_key, txs_root_from_hashes,
+        TxSenderAuth, VerifiedTxRef, derive_address, receipts_root_compact_eoa_chunks_parallel,
+        receipts_root_parallel, txs_root_from_hashes,
     },
 };
-use ahash::{AHashMap, AHashSet};
-use alloy_primitives::{Address, B256, Bytes};
+use ahash::AHashMap;
+use alloy_primitives::{Address, B256};
 use commonware_codec::EncodeSize as _;
 use commonware_coding::Scheme as CodingScheme;
 use commonware_consensus::{
@@ -35,10 +34,7 @@ use commonware_consensus::{
     simplex::types::Context,
     types::{Epoch, Height, TermLength, coding::Commitment},
 };
-use commonware_cryptography::{
-    Digestible as _, Hasher, PublicKey,
-    certificate::{Scheme as CertificateScheme, Verifier as CertificateVerifier},
-};
+use commonware_cryptography::{Digestible as _, Hasher, certificate::Scheme as CertificateScheme};
 use commonware_glue::stateful::{
     Application, Finality, Input, Proposed,
     db::{DatabaseSet, Merkleized as _},
@@ -48,7 +44,7 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context as StorageContext;
 use commonware_utils::channel::{mpsc, oneshot};
 use futures::StreamExt as _;
-use rand_core::CryptoRng;
+
 use std::{
     marker::PhantomData,
     num::NonZeroU64,
@@ -66,23 +62,20 @@ fn elapsed_secs(clock: &impl Clock, start: std::time::SystemTime) -> f64 {
 }
 
 /// Finalized block event paired with a durability acknowledgement channel.
-pub type IndexerDelivery<H, P, CS, TxP = P> =
-    (FinalizedBlockEvent<H, P, CS, TxP>, oneshot::Sender<()>);
+pub type IndexerDelivery<H, P, CS> = (FinalizedBlockEvent<H, P, CS>, oneshot::Sender<()>);
 
 /// Bounded channel sender delivering finalized blocks to the Secondary Indexer.
-pub type FinalizedEventSender<H, P, CS, TxP = P> = mpsc::Sender<IndexerDelivery<H, P, CS, TxP>>;
+pub type FinalizedEventSender<H, P, CS> = mpsc::Sender<IndexerDelivery<H, P, CS>>;
 
-/// Stateful EVM application driven by `glue::stateful` and erasure-coded Simplex,
-/// generic over consensus scheme `Sch` and execution transaction key `TxP`.
-pub struct EvmApplication<E, H, Sch, CS, S, TxP = <Sch as CertificateVerifier>::PublicKey>
+/// Stateful EVM application driven by `glue::stateful` and erasure-coded Simplex.
+pub struct EvmApplication<E, H, Sch, CS, S>
 where
     H: Hasher,
     Sch: CertificateScheme,
     CS: CodingScheme,
     S: Strategy,
-    TxP: PublicKey,
 {
-    genesis_block: Block<H, Sch::PublicKey, CS, TxP>,
+    genesis_block: Block<H, Sch::PublicKey, CS>,
     genesis_state: GenesisState<Sch::PublicKey>,
     blocks_per_epoch: NonZeroU64,
     term_length: TermLength,
@@ -91,24 +84,23 @@ where
     finalized_tracker: FinalizedHeightTracker,
     execution_cache: PendingExecutionCache<H>,
     /// Optional closed local mempool pruned when blocks finalize.
-    mempool: Option<Mempool<H, TxP>>,
+    mempool: Option<Mempool<H>>,
     /// Bounded cache of verified transaction digests shared with mempool (when present).
-    sig_cache: Arc<VerifiedSigCache<H, TxP>>,
-    /// Shared sender public-key registry for compact `0x7f` registered transactions.
-    sender_registry: Arc<SenderKeyRegistry<TxP>>,
+    sig_cache: Arc<VerifiedSigCache<H>>,
+    /// Shared WOTS+C hash-chain key registry synchronized with mempool.
+    hc_registry: Arc<HashChainKeyRegistry>,
     /// Optional finalized-block stream consumed by the Secondary Indexer node.
-    indexer_tx: Option<FinalizedEventSender<H, Sch::PublicKey, CS, TxP>>,
+    indexer_tx: Option<FinalizedEventSender<H, Sch::PublicKey, CS>>,
     metrics: EvmAppMetrics,
     _marker: PhantomData<(E, Sch)>,
 }
 
-impl<E, H, Sch, CS, S, TxP> Clone for EvmApplication<E, H, Sch, CS, S, TxP>
+impl<E, H, Sch, CS, S> Clone for EvmApplication<E, H, Sch, CS, S>
 where
     H: Hasher,
     Sch: CertificateScheme,
     CS: CodingScheme,
     S: Strategy,
-    TxP: PublicKey,
 {
     fn clone(&self) -> Self {
         Self {
@@ -122,7 +114,7 @@ where
             execution_cache: self.execution_cache.clone(),
             mempool: self.mempool.clone(),
             sig_cache: Arc::clone(&self.sig_cache),
-            sender_registry: Arc::clone(&self.sender_registry),
+            hc_registry: Arc::clone(&self.hc_registry),
             indexer_tx: self.indexer_tx.clone(),
             metrics: self.metrics.clone(),
             _marker: PhantomData,
@@ -130,23 +122,22 @@ where
     }
 }
 
-impl<E, H, Sch, CS, S, TxP> EvmApplication<E, H, Sch, CS, S, TxP>
+impl<E, H, Sch, CS, S> EvmApplication<E, H, Sch, CS, S>
 where
     E: Spawner + StorageContext,
     H: Hasher,
     Sch: CertificateScheme,
     CS: CodingScheme,
     S: Strategy,
-    TxP: PublicKey,
 {
     /// Creates a new [`EvmApplication`] instance with unregistered default metrics.
     pub fn new(
-        genesis_block: Block<H, Sch::PublicKey, CS, TxP>,
+        genesis_block: Block<H, Sch::PublicKey, CS>,
         genesis_state: GenesisState<Sch::PublicKey>,
         strategy: S,
         finalized_tracker: FinalizedHeightTracker,
-        mempool: Option<Mempool<H, TxP>>,
-        indexer_tx: Option<FinalizedEventSender<H, Sch::PublicKey, CS, TxP>>,
+        mempool: Option<Mempool<H>>,
+        indexer_tx: Option<FinalizedEventSender<H, Sch::PublicKey, CS>>,
     ) -> Self {
         Self::with_metrics(
             genesis_block,
@@ -163,13 +154,13 @@ where
     /// Creates a new [`EvmApplication`] wired to registered Prometheus [`EvmAppMetrics`].
     #[allow(clippy::too_many_arguments)]
     pub fn with_metrics(
-        genesis_block: Block<H, Sch::PublicKey, CS, TxP>,
+        genesis_block: Block<H, Sch::PublicKey, CS>,
         genesis_state: GenesisState<Sch::PublicKey>,
         blocks_per_epoch: NonZeroU64,
         strategy: S,
         finalized_tracker: FinalizedHeightTracker,
-        mempool: Option<Mempool<H, TxP>>,
-        indexer_tx: Option<FinalizedEventSender<H, Sch::PublicKey, CS, TxP>>,
+        mempool: Option<Mempool<H>>,
+        indexer_tx: Option<FinalizedEventSender<H, Sch::PublicKey, CS>>,
         metrics: EvmAppMetrics,
     ) -> Self {
         Self {
@@ -185,10 +176,10 @@ where
                 .as_ref()
                 .map(Mempool::verified_sig_cache)
                 .unwrap_or_else(|| Arc::new(VerifiedSigCache::new())),
-            sender_registry: mempool
+            hc_registry: mempool
                 .as_ref()
-                .map(Mempool::sender_key_registry)
-                .unwrap_or_else(|| Arc::new(SenderKeyRegistry::new())),
+                .map(Mempool::hash_chain_registry)
+                .unwrap_or_else(|| Arc::new(HashChainKeyRegistry::new())),
             mempool,
             indexer_tx,
             metrics,
@@ -229,32 +220,6 @@ where
         }
     }
 
-    /// Collects deterministic sorted `(CodeHashKey, raw_pk_bytes)` pairs for
-    /// inline `PublicKey` transactions whose sender is not yet confirmed
-    /// finalized in `CodeQmdb`. Returns empty with zero allocation on steady-state
-    /// `Registered` blocks.
-    fn collect_new_sender_pks<'a>(
-        &self,
-        txs: impl Iterator<Item = (Address, &'a SignedTx<TxP>)>,
-    ) -> Vec<(CodeHashKey, Bytes)> {
-        let mut out: Vec<(CodeHashKey, Bytes)> = Vec::new();
-        for (sender, signed) in txs {
-            if let TxSenderAuth::PublicKey(raw_pk) = &signed.auth
-                && !self.sender_registry.is_committed(&sender)
-            {
-                out.push((
-                    sender_pubkey_code_key::<H>(sender),
-                    Bytes::copy_from_slice(raw_pk.as_bytes()),
-                ));
-            }
-        }
-        if out.len() > 1 {
-            out.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-            out.dedup_by(|(a, _), (b, _)| a == b);
-        }
-        out
-    }
-
     fn initial_seed_for_height(
         &self,
         height: Height,
@@ -277,56 +242,67 @@ where
     async fn execute_and_merkleize_verify(
         &self,
         runtime_ctx: &E,
-        block: &Block<H, Sch::PublicKey, CS, TxP>,
-        batches: EvmUnmerkleized<E, H, S>,
-        verified_txs: &[VerifiedTxRef<'_, H, TxP>],
+        block: &Block<H, Sch::PublicKey, CS>,
+        batches: Option<EvmUnmerkleized<E, H, S>>,
+        precomputed: Option<(
+            crate::state::BlockAccessPlan,
+            WaveSchedule,
+            PrewarmedBatches<E, H, S>,
+        )>,
+        verified_txs: &[VerifiedTxRef<'_, H>],
     ) -> Option<(EvmMerkleized<E, H, S>, H::Digest, CachedExecution<H>, u64)> {
         let height_u64 = block.height().get();
         let tx_count = verified_txs.len();
         let need_full = self.indexer_tx.is_some();
         let (initial_overlay, seed_accs, seed_stos) = self.initial_seed_for_height(block.height());
-        let sched_start = runtime_ctx.current();
-        let (plan, schedule) = info_span!(
-            "evm.plan_and_schedule",
-            height = height_u64,
-            tx_count = tx_count
-        )
-        .in_scope(|| {
-            let sched_inputs: Vec<(Address, &crate::types::UnsignedTx)> =
-                verified_txs.iter().map(|tx| (tx.sender, tx.tx())).collect();
-            WaveSchedule::plan_and_schedule_parallel(
-                &self.strategy,
-                &sched_inputs,
-                seed_accs,
-                seed_stos,
-                MAX_PARTICIPANTS.get() as usize,
-                pubkey_words::<Sch::PublicKey>(),
+        let (plan, schedule, mut prewarmed) = if let Some(pre) = precomputed {
+            pre
+        } else {
+            let batches = batches.expect("either batches or precomputed must be provided");
+            let sched_start = runtime_ctx.current();
+            let (plan, schedule) = info_span!(
+                "evm.plan_and_schedule",
+                height = height_u64,
+                tx_count = tx_count
             )
-        });
-        self.metrics
-            .schedule_duration
-            .observe(elapsed_secs(runtime_ctx, sched_start));
-        let ro_keys = plan.read_only_accounts.len() + plan.read_only_storage.len();
-        let rw_keys = plan.writable_accounts.len() + plan.writable_storage.len();
-        let prewarm_start = runtime_ctx.current();
-        let mut prewarmed =
-            PrewarmedBatches::prewarm_with_runtime(&self.strategy, runtime_ctx, batches, &plan)
-                .instrument(info_span!(
-                    "evm.prewarm",
-                    height = height_u64,
-                    ro_keys = ro_keys,
-                    rw_keys = rw_keys
-                ))
-                .await
-                .expect("QMDB prewarm failed");
-        self.metrics
-            .prewarm_duration
-            .observe(elapsed_secs(runtime_ctx, prewarm_start));
-        self.metrics.prewarm_ro_keys.inc_by(ro_keys as u64);
-        self.metrics.prewarm_rw_staged_keys.inc_by(rw_keys as u64);
-        self.metrics
-            .prewarm_bytecodes
-            .inc_by(prewarmed.snapshot.bytecodes.len() as u64);
+            .in_scope(|| {
+                let sched_inputs: Vec<(Address, &crate::types::UnsignedTx)> =
+                    verified_txs.iter().map(|tx| (tx.sender, tx.tx())).collect();
+                WaveSchedule::plan_and_schedule_parallel(
+                    &self.strategy,
+                    &sched_inputs,
+                    seed_accs,
+                    seed_stos,
+                    MAX_PARTICIPANTS.get() as usize,
+                    pubkey_words::<Sch::PublicKey>(),
+                )
+            });
+            self.metrics
+                .schedule_duration
+                .observe(elapsed_secs(runtime_ctx, sched_start));
+            let ro_keys = plan.read_only_accounts.len() + plan.read_only_storage.len();
+            let rw_keys = plan.writable_accounts.len() + plan.writable_storage.len();
+            let prewarm_start = runtime_ctx.current();
+            let prewarmed =
+                PrewarmedBatches::prewarm_with_runtime(&self.strategy, runtime_ctx, batches, &plan)
+                    .instrument(info_span!(
+                        "evm.prewarm",
+                        height = height_u64,
+                        ro_keys = ro_keys,
+                        rw_keys = rw_keys
+                    ))
+                    .await
+                    .expect("QMDB prewarm failed");
+            self.metrics
+                .prewarm_duration
+                .observe(elapsed_secs(runtime_ctx, prewarm_start));
+            self.metrics.prewarm_ro_keys.inc_by(ro_keys as u64);
+            self.metrics.prewarm_rw_staged_keys.inc_by(rw_keys as u64);
+            self.metrics
+                .prewarm_bytecodes
+                .inc_by(prewarmed.snapshot.bytecodes.len() as u64);
+            (plan, schedule, prewarmed)
+        };
         let block_ctx = self.make_block_ctx(
             block.header.context.round.epoch(),
             block.height(),
@@ -347,7 +323,7 @@ where
                 mode = "verify_fast_eoa"
             )
             .in_scope(|| {
-                execute_block_verify_fast_eoa::<H, TxP, S>(
+                execute_block_verify_fast_eoa::<H, S>(
                     &self.strategy,
                     &block_ctx,
                     rw_acc_vals,
@@ -368,16 +344,6 @@ where
         } else {
             None
         };
-
-        // Collect any not-yet-finalized inline public keys for deterministic CodeQmdb registration.
-        let new_sender_pks =
-            self.collect_new_sender_pks(verified_txs.iter().map(|v| (v.sender, v.signed)));
-        if !new_sender_pks.is_empty() {
-            prewarmed = prewarmed
-                .register_code_entries(&new_sender_pks)
-                .await
-                .expect("QMDB sender key registration failed");
-        }
 
         if let Some(fast) = fast_result {
             let merk_start = runtime_ctx.current();
@@ -460,7 +426,7 @@ where
             mode = verify_mode
         )
         .in_scope(|| {
-            execute_block_verify_refs::<H, Sch::PublicKey, TxP, S>(
+            execute_block_verify_refs::<H, Sch::PublicKey, S>(
                 &self.strategy,
                 &block_ctx,
                 &prewarmed.snapshot,
@@ -543,21 +509,20 @@ where
     }
 }
 
-impl<E, H, Sch, CS, S, TxP> Application<E> for EvmApplication<E, H, Sch, CS, S, TxP>
+impl<E, H, Sch, CS, S> Application<E> for EvmApplication<E, H, Sch, CS, S>
 where
-    E: Spawner + StorageContext + CryptoRng,
+    E: Spawner + StorageContext,
     H: Hasher,
     Sch: CertificateScheme,
     CS: CodingScheme,
     S: Strategy,
-    TxP: TxVerifier,
 {
     type SigningScheme = Sch;
-    type Context = Context<Commitment<Block<H, Sch::PublicKey, CS, TxP>, CS, H>, Sch::PublicKey>;
-    type Block = Block<H, Sch::PublicKey, CS, TxP>;
+    type Context = Context<Commitment<Block<H, Sch::PublicKey, CS>, CS, H>, Sch::PublicKey>;
+    type Block = Block<H, Sch::PublicKey, CS>;
     type Databases = EvmDatabases<E, H, S>;
     type Captured = Option<CachedExecution<H>>;
-    type Provider = Mempool<H, TxP>;
+    type Provider = Mempool<H>;
     type Input = ();
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
@@ -626,82 +591,6 @@ where
                     &min_nonce_layers,
                 )
             });
-        }
-        // Ensure every compact `0x7f` Registered transaction in the proposal either
-        // refers to a finalized key in `sender_registry`, an earlier inline `0x7e`
-        // tx in this block, or an unfinalized key already in `batches.2` (`CodeQmdb`).
-        // If not yet on-chain, promote it back to `0x7e` using the cached raw key.
-        if !candidate_arcs.is_empty() {
-            let mut in_block_pks: AHashSet<Address> = AHashSet::new();
-            let mut unconfirmed_addrs: Vec<Address> = Vec::new();
-            let mut unconfirmed_seen: AHashSet<Address> = AHashSet::new();
-            for tx in &candidate_arcs {
-                match &tx.signed.auth {
-                    TxSenderAuth::PublicKey(_) => {
-                        in_block_pks.insert(tx.sender);
-                    }
-                    TxSenderAuth::Registered(addr) => {
-                        if !self.sender_registry.is_committed(addr)
-                            && !in_block_pks.contains(addr)
-                            && unconfirmed_seen.insert(*addr)
-                        {
-                            unconfirmed_addrs.push(*addr);
-                        }
-                    }
-                }
-            }
-            if !unconfirmed_addrs.is_empty() {
-                let keys: Vec<CodeHashKey> = unconfirmed_addrs
-                    .iter()
-                    .copied()
-                    .map(sender_pubkey_code_key::<H>)
-                    .collect();
-                let found = batches
-                    .2
-                    .get_many(&keys)
-                    .await
-                    .expect("QMDB sender key lookup failed");
-                let mut missing_on_chain: AHashSet<Address> = AHashSet::new();
-                for (addr, opt) in unconfirmed_addrs.into_iter().zip(found) {
-                    if opt.is_none() {
-                        missing_on_chain.insert(addr);
-                    }
-                }
-                if !missing_on_chain.is_empty() {
-                    let mut promoted_in_block: AHashSet<Address> = AHashSet::new();
-                    let mut body_bytes = 0usize;
-                    let mut adjusted: Vec<Arc<VerifiedTx<H, TxP>>> =
-                        Vec::with_capacity(candidate_arcs.len());
-                    let mut scratch = Vec::with_capacity(256 + TxP::SIZE);
-                    for tx in candidate_arcs {
-                        if let TxSenderAuth::Registered(addr) = tx.signed.auth
-                            && missing_on_chain.contains(&addr)
-                            && !promoted_in_block.contains(&addr)
-                        {
-                            let Some(raw_pk) = self.sender_registry.get_raw(&addr) else {
-                                continue;
-                            };
-                            let promoted = tx.signed.promote_with_public_key(raw_pk);
-                            let (new_hash, sz) = promoted.hash_with_scratch::<H>(&mut scratch);
-                            if body_bytes.saturating_add(sz) > MAX_BLOCK_BODY_BYTES {
-                                continue;
-                            }
-                            body_bytes += sz;
-                            promoted_in_block.insert(addr);
-                            adjusted
-                                .push(Arc::new(VerifiedTx::from_parts(promoted, addr, new_hash)));
-                        } else {
-                            let sz = tx.signed.encode_size();
-                            if body_bytes.saturating_add(sz) > MAX_BLOCK_BODY_BYTES {
-                                continue;
-                            }
-                            body_bytes += sz;
-                            adjusted.push(tx);
-                        }
-                    }
-                    candidate_arcs = adjusted;
-                }
-            }
         }
         let tx_count = candidate_arcs.len();
 
@@ -784,7 +673,7 @@ where
                 mode = "propose_fast_eoa"
             )
             .in_scope(|| {
-                execute_block_propose_fast_eoa::<H, TxP, S>(
+                execute_block_propose_fast_eoa::<H, S>(
                     &self.strategy,
                     &block_ctx,
                     rw_acc_vals,
@@ -846,7 +735,7 @@ where
                 mode = propose_mode
             )
             .in_scope(|| {
-                execute_block_propose_arcs::<H, Sch::PublicKey, TxP, S>(
+                execute_block_propose_arcs::<H, Sch::PublicKey, S>(
                     &self.strategy,
                     &block_ctx,
                     &prewarmed.snapshot,
@@ -887,18 +776,6 @@ where
             input.provider.evict(&rejected_txs);
         }
 
-        let new_sender_pks = self.collect_new_sender_pks(
-            accepted_indices
-                .iter()
-                .map(|&i| (candidate_arcs[i].sender, &candidate_arcs[i].signed)),
-        );
-        if !new_sender_pks.is_empty() {
-            prewarmed = prewarmed
-                .register_code_entries(&new_sender_pks)
-                .await
-                .expect("QMDB sender key registration failed");
-        }
-
         let merk_start = runtime_ctx.current();
         let accepted_count = accepted_indices.len();
         let comm_strategy = self.strategy.clone();
@@ -930,7 +807,7 @@ where
                             receipts_root_parallel::<H, S>(&comm_strategy, &receipts)
                         };
                         let (signed_txs, preencoded_bytes) =
-                            Block::<H, Sch::PublicKey, CS, TxP>::clone_and_encode_txs_parallel(
+                            Block::<H, Sch::PublicKey, CS>::clone_and_encode_txs_parallel(
                                 &comm_strategy,
                                 &candidate_arcs,
                                 &accepted_indices,
@@ -1065,7 +942,7 @@ where
 
     async fn process(
         &mut self,
-        mut context: (E, Self::Context),
+        context: (E, Self::Context),
         mut ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
@@ -1122,105 +999,239 @@ where
         let height_u64 = block.height().get();
         let tx_count = block.transactions.len();
 
-        // For Candidate blocks containing compact `0x7f` Registered transactions whose
-        // senders are not yet marked finalized in `sender_registry`, resolve their
-        // public keys deterministically from earlier inline `0x7e` txs in the same
-        // block or from parent `CodeQmdb` (`batches.2`).
-        let mut extra_registered: Option<AHashMap<Address, TxP>> = None;
-        if finality == Finality::Candidate {
-            let mut in_block_raws: AHashMap<Address, &RawPublicKey<TxP>> = AHashMap::new();
-            let mut missing_addrs: Vec<Address> = Vec::new();
-            let mut missing_seen: AHashSet<Address> = AHashSet::new();
-            let mut has_in_block_reg_hit = false;
-            for tx in &block.transactions {
-                match &tx.auth {
-                    TxSenderAuth::PublicKey(raw_pk) => {
-                        let sender = tx.sender::<H>();
-                        in_block_raws.entry(sender).or_insert(raw_pk);
-                    }
-                    TxSenderAuth::Registered(addr) => {
-                        if !self.sender_registry.is_committed(addr) {
-                            if in_block_raws.contains_key(addr) {
-                                has_in_block_reg_hit = true;
-                            } else if missing_seen.insert(*addr) {
-                                missing_addrs.push(*addr);
+        let mut expected_hc: Option<Vec<([u8; 16], [u8; 16])>> = None;
+        let mut batches_opt = Some(batches);
+        let mut precomputed_verify: Option<(
+            crate::state::BlockAccessPlan,
+            WaveSchedule,
+            PrewarmedBatches<E, H, S>,
+        )> = None;
+        if finality == Finality::Candidate && !block.transactions.is_empty() {
+            // Fuse QMDB prewarm with WOTS+C expected-key resolution so all sender
+            // accounts are fetched from AccountsQmdb ONCE instead of twice per block.
+            let (_, seed_accs, seed_stos) = self.initial_seed_for_height(block.height());
+            let sched_start = context.0.current();
+            let (plan, schedule) = info_span!(
+                "evm.plan_and_schedule",
+                height = height_u64,
+                tx_count = tx_count
+            )
+            .in_scope(|| {
+                let sched_inputs: Vec<(Address, &crate::types::UnsignedTx)> = block
+                    .transactions
+                    .iter()
+                    .map(|tx| (tx.sender(), &tx.tx))
+                    .collect();
+                WaveSchedule::plan_and_schedule_parallel(
+                    &self.strategy,
+                    &sched_inputs,
+                    seed_accs,
+                    seed_stos,
+                    MAX_PARTICIPANTS.get() as usize,
+                    pubkey_words::<Sch::PublicKey>(),
+                )
+            });
+            self.metrics
+                .schedule_duration
+                .observe(elapsed_secs(&context.0, sched_start));
+            let ro_keys = plan.read_only_accounts.len() + plan.read_only_storage.len();
+            let rw_keys = plan.writable_accounts.len() + plan.writable_storage.len();
+            let prewarm_start = context.0.current();
+            let prewarmed = PrewarmedBatches::prewarm_with_runtime(
+                &self.strategy,
+                &context.0,
+                batches_opt.take().expect("batches present"),
+                &plan,
+            )
+            .instrument(info_span!(
+                "evm.prewarm",
+                height = height_u64,
+                ro_keys = ro_keys,
+                rw_keys = rw_keys
+            ))
+            .await
+            .expect("QMDB prewarm failed");
+            self.metrics
+                .prewarm_duration
+                .observe(elapsed_secs(&context.0, prewarm_start));
+            self.metrics.prewarm_ro_keys.inc_by(ro_keys as u64);
+            self.metrics.prewarm_rw_staged_keys.inc_by(rw_keys as u64);
+            self.metrics
+                .prewarm_bytecodes
+                .inc_by(prewarmed.snapshot.bytecodes.len() as u64);
+
+            let fast_accs = prewarmed.fast_eoa_accounts();
+            let fast_slots = plan.eoa_fast_slots.as_deref();
+            let exp = if schedule.num_waves() <= 1 {
+                // Single-wave blocks have zero sender WAW conflicts, so every sender
+                // is unique and expected keys resolve in parallel with zero HashMap ops.
+                let n = block.transactions.len();
+                let chunk_sz = n.div_ceil(24).max(256);
+                let ranges: Vec<std::ops::Range<usize>> = (0..n)
+                    .step_by(chunk_sz)
+                    .map(|s| s..(s + chunk_sz).min(n))
+                    .collect();
+                let snapshot_ref = &prewarmed.snapshot;
+                let txs_ref = &block.transactions;
+                let resolve_range = |range: &std::ops::Range<usize>| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for idx in range.clone() {
+                        let tx = &txs_ref[idx];
+                        match tx.auth {
+                            TxSenderAuth::HashChainInit {
+                                label,
+                                initial_key_hash,
+                                ..
+                            } => {
+                                if tx.tx.nonce != 0 || label == [0u8; 16] {
+                                    return Err(());
+                                }
+                                let acc = if let (Some(accs), Some(slots)) = (fast_accs, fast_slots)
+                                {
+                                    accs[slots[idx].0 as usize].unwrap_or_default()
+                                } else {
+                                    let sender = tx.sender();
+                                    snapshot_ref
+                                        .get_account(&sender)
+                                        .flatten()
+                                        .unwrap_or_default()
+                                };
+                                if acc.nonce != 0 || acc.hc_label != [0u8; 16] {
+                                    return Err(());
+                                }
+                                out.push((label, initial_key_hash));
+                            }
+                            TxSenderAuth::HashChain { sender, .. } => {
+                                if tx.tx.nonce == 0 {
+                                    return Err(());
+                                }
+                                let acc = if let (Some(accs), Some(slots)) = (fast_accs, fast_slots)
+                                {
+                                    accs[slots[idx].0 as usize].unwrap_or_default()
+                                } else {
+                                    snapshot_ref
+                                        .get_account(&sender)
+                                        .flatten()
+                                        .unwrap_or_default()
+                                };
+                                if acc.hc_label == [0u8; 16] || acc.nonce != tx.tx.nonce {
+                                    return Err(());
+                                }
+                                out.push((acc.hc_label, acc.hc_key));
                             }
                         }
                     }
-                }
-            }
-            if has_in_block_reg_hit || !missing_addrs.is_empty() {
-                let resolver = RawPublicKey::<TxP>::resolver();
-                let mut map: AHashMap<Address, TxP> = AHashMap::with_capacity(
-                    missing_addrs.len() + usize::from(has_in_block_reg_hit) * 16,
-                );
-                if has_in_block_reg_hit {
-                    for (addr, raw_pk) in &in_block_raws {
-                        if let Some(pk) = resolver.resolve(raw_pk) {
-                            map.insert(*addr, pk);
-                        }
-                    }
-                }
-                if !missing_addrs.is_empty() {
-                    let keys: Vec<CodeHashKey> = missing_addrs
+                    Ok::<_, ()>(out)
+                };
+                let parts = if ranges.len() <= 1 {
+                    ranges
                         .iter()
-                        .copied()
-                        .map(sender_pubkey_code_key::<H>)
-                        .collect();
-                    let loaded = batches
-                        .2
-                        .get_many(&keys)
-                        .await
-                        .expect("QMDB sender key lookup failed");
-                    for (addr, opt_code) in missing_addrs.into_iter().zip(loaded) {
-                        let Some(code_bytes) = opt_code else {
-                            debug!(
-                                ?addr,
-                                "rejecting candidate block: unregistered sender address"
-                            );
-                            return None;
-                        };
-                        let Some(pk) = resolver.resolve_bytes(code_bytes.as_slice()) else {
-                            debug!(
-                                ?addr,
-                                "rejecting candidate block: corrupt registered public key"
-                            );
-                            return None;
-                        };
-                        if derive_address::<H, TxP>(&pk) != addr {
-                            debug!(
-                                ?addr,
-                                "rejecting candidate block: registered key address mismatch"
-                            );
-                            return None;
+                        .map(resolve_range)
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()?
+                } else {
+                    self.strategy
+                        .try_map_collect_vec(&ranges, resolve_range)
+                        .ok()?
+                };
+                let mut exp = Vec::with_capacity(n);
+                for part in parts {
+                    exp.extend(part);
+                }
+                exp
+            } else {
+                let mut hc_overrides: AHashMap<Address, (u64, [u8; 16], [u8; 16])> =
+                    AHashMap::with_capacity(block.transactions.len());
+                let mut exp = Vec::with_capacity(block.transactions.len());
+                for tx in &block.transactions {
+                    match tx.auth {
+                        TxSenderAuth::HashChainInit {
+                            label,
+                            initial_key_hash,
+                            next_key_hash,
+                        } => {
+                            if tx.tx.nonce != 0 || label == [0u8; 16] {
+                                debug!("rejecting candidate block: invalid hash-chain init tx");
+                                return None;
+                            }
+                            let sender = tx.sender();
+                            let (cur_nonce, cur_label, _) =
+                                if let Some(&ov) = hc_overrides.get(&sender) {
+                                    ov
+                                } else {
+                                    let acc = prewarmed
+                                        .snapshot
+                                        .get_account(&sender)
+                                        .flatten()
+                                        .unwrap_or_default();
+                                    (acc.nonce, acc.hc_label, acc.hc_key)
+                                };
+                            if cur_nonce != 0 || cur_label != [0u8; 16] {
+                                debug!(
+                                    ?sender,
+                                    cur_nonce,
+                                    "rejecting candidate block: hash-chain account already initialized"
+                                );
+                                return None;
+                            }
+                            exp.push((label, initial_key_hash));
+                            hc_overrides.insert(sender, (1, label, next_key_hash));
                         }
-                        self.sender_registry.insert_pending(
-                            addr,
-                            pk.clone(),
-                            RawPublicKey::from_slice(code_bytes.as_slice()),
-                        );
-                        map.insert(addr, pk);
+                        TxSenderAuth::HashChain {
+                            sender,
+                            next_key_hash,
+                        } => {
+                            if tx.tx.nonce == 0 {
+                                debug!("rejecting candidate block: hash-chain tx with nonce 0");
+                                return None;
+                            }
+                            let (cur_nonce, cur_label, cur_key) =
+                                if let Some(&ov) = hc_overrides.get(&sender) {
+                                    ov
+                                } else {
+                                    let acc = prewarmed
+                                        .snapshot
+                                        .get_account(&sender)
+                                        .flatten()
+                                        .unwrap_or_default();
+                                    (acc.nonce, acc.hc_label, acc.hc_key)
+                                };
+                            if cur_label == [0u8; 16] || cur_nonce != tx.tx.nonce {
+                                debug!(
+                                    ?sender,
+                                    cur_nonce,
+                                    got = tx.tx.nonce,
+                                    "rejecting candidate block: hash-chain nonce or state mismatch"
+                                );
+                                return None;
+                            }
+                            exp.push((cur_label, cur_key));
+                            hc_overrides.insert(
+                                sender,
+                                (cur_nonce.saturating_add(1), cur_label, next_key_hash),
+                            );
+                        }
                     }
                 }
-                extra_registered = Some(map);
-            }
+                exp
+            };
+            expected_hc = Some(exp);
+            precomputed_verify = Some((plan, schedule, prewarmed));
         }
 
-        let verified_txs: Vec<VerifiedTxRef<'_, H, TxP>> =
+        let verified_txs: Vec<VerifiedTxRef<'_, H>> =
             match info_span!("evm.tx_verify", height = height_u64, tx_count = tx_count).in_scope(
                 || {
                     if finality == Finality::Candidate {
-                        validate_block_txs_batch_refs_with_registry::<H, TxP, _, _>(
-                            &mut context.0,
+                        validate_block_txs_batch_refs_with_expected::<H, _>(
                             &self.strategy,
                             &block.transactions,
                             &validation_cfg,
                             Some(&self.sig_cache),
-                            Some(&self.sender_registry),
-                            extra_registered.as_ref(),
+                            expected_hc.as_deref(),
                         )
                     } else {
-                        Ok(build_unchecked_block_tx_refs::<H, TxP, _>(
+                        Ok(build_unchecked_block_tx_refs::<H, _>(
                             &self.strategy,
                             &block.transactions,
                         ))
@@ -1242,7 +1253,13 @@ where
         }
 
         let (merkleized, computed_receipts_root, cached, gas_used) = self
-            .execute_and_merkleize_verify(&context.0, block, batches, &verified_txs)
+            .execute_and_merkleize_verify(
+                &context.0,
+                block,
+                batches_opt,
+                precomputed_verify,
+                &verified_txs,
+            )
             .await?;
 
         // Verify canonical roots of both qmdb::current instances plus execution commitments.
@@ -1309,27 +1326,31 @@ where
             .block_encoded_bytes
             .inc_by(block.encode_size() as u64);
 
-        if !block.transactions.is_empty() {
-            let resolver = RawPublicKey::<TxP>::resolver();
-            for tx in &block.transactions {
-                match &tx.auth {
-                    TxSenderAuth::PublicKey(raw_pk) => {
-                        let sender = tx.sender::<H>();
-                        if !self.sender_registry.is_committed(&sender)
-                            && let Some(pk) = resolver.resolve(raw_pk)
-                        {
-                            self.sender_registry
-                                .insert_committed(sender, pk, raw_pk.clone());
-                        }
-                    }
-                    TxSenderAuth::Registered(addr) => {
-                        if !self.sender_registry.is_committed(addr) {
-                            self.sender_registry.promote_to_committed(*addr);
-                        }
-                    }
-                }
-            }
-        }
+        let hc_rotations: Vec<crate::types::HashChainRotation> =
+            if self.mempool.is_some() && !block.transactions.is_empty() {
+                block
+                    .transactions
+                    .iter()
+                    .map(|tx| match tx.auth {
+                        TxSenderAuth::HashChainInit {
+                            label,
+                            next_key_hash,
+                            ..
+                        } => (
+                            tx.sender(),
+                            Some(label),
+                            tx.tx.nonce.saturating_add(1),
+                            next_key_hash,
+                        ),
+                        TxSenderAuth::HashChain {
+                            sender,
+                            next_key_hash,
+                        } => (sender, None, tx.tx.nonce.saturating_add(1), next_key_hash),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         if let Some(entry) = &captured {
             self.metrics.txs_succeeded.inc_by(entry.ok_count);
@@ -1341,10 +1362,17 @@ where
 
         if let Some(mempool) = &self.mempool
             && !block.transactions.is_empty()
-            && !mempool.is_empty()
+            && (!mempool.is_empty() || !hc_rotations.is_empty())
         {
-            self.execution_cache.begin_async_prune(height);
-            let committed: Vec<(Address, u64)> = if let Some(entry) = &captured
+            let do_prune = !mempool.is_empty();
+            if do_prune {
+                self.execution_cache.begin_async_prune(height);
+            } else {
+                self.execution_cache.prune_through(height);
+            }
+            let committed: Vec<(Address, u64)> = if !do_prune {
+                Vec::new()
+            } else if let Some(entry) = &captured
                 && !entry.committed_nonces.is_empty()
             {
                 entry.committed_nonces.clone()
@@ -1352,20 +1380,26 @@ where
                 block
                     .transactions
                     .iter()
-                    .map(|tx| (tx.sender::<H>(), tx.tx.nonce))
+                    .map(|tx| (tx.sender(), tx.tx.nonce))
                     .collect()
             };
             let mp = mempool.clone();
             let strategy = self.strategy.clone();
             let exec_cache = self.execution_cache.clone();
+            let hc_reg = self.hc_registry.clone();
             let tx_len = block.transactions.len() as u64;
             context
                 .0
                 .child("mempool_prune")
                 .shared(true)
                 .spawn(move |_| async move {
-                    mp.prune_sender_nonces_parallel(&strategy, &committed, tx_len);
-                    exec_cache.finish_async_prune(height);
+                    if !hc_rotations.is_empty() {
+                        hc_reg.commit_rotations_sharded(&hc_rotations);
+                    }
+                    if do_prune {
+                        mp.prune_sender_nonces_parallel(&strategy, &committed, tx_len);
+                        exec_cache.finish_async_prune(height);
+                    }
                 });
         } else {
             self.execution_cache.prune_through(height);
