@@ -65,7 +65,7 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, Round, TermLength, View, ViewDelta, coding::Commitment},
 };
 use commonware_cryptography::{
-    Digest as _, Digested, Digestible as _, Hasher, PublicKey, Sha256, Signer,
+    Blake3, Digest as _, Digested, Digestible as _, Hasher, PublicKey, Signer,
     certificate::{Scheme as CertificateScheme, Verifier as CertificateVerifier},
     falcon::{self, Falcon512},
 };
@@ -111,6 +111,10 @@ pub const RESOLVER_CHANNEL: u64 = 2;
 pub const BACKFILL_CHANNEL: u64 = 3;
 pub const SHARDS_CHANNEL: u64 = 4;
 pub const QMDB_CHANNEL: u64 = 5;
+
+/// Default hash function used by the node stack for blocks, transactions,
+/// Reed-Solomon shards, and the three QMDB state trees.
+pub type NodeHasher = Blake3;
 
 /// Smallest valid coding configuration used to commit to the genesis block.
 pub const GENESIS_CODING_CONFIG: CodingConfig = CodingConfig {
@@ -170,6 +174,7 @@ where
         },
         transactions: Vec::new(),
         preencoded_txs: None,
+        encoded_txs_len: Some((0, commonware_codec::EncodeSize::encode_size(&0usize))),
     }
 }
 
@@ -284,27 +289,47 @@ async fn handle_submit_txs_batch<H: Hasher>(
     State(state): State<IngressState<H>>,
     body: AxumBytes,
 ) -> impl IntoResponse {
-    // Fast capacity gate before acquiring a worker permit or decoding.
-    if !state.mempool.has_capacity(1, body.len()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "mempool is full").into_response();
+    // Peek the varint tx count and atomically reserve capacity BEFORE acquiring a
+    // blocking permit or decoding any SignedTx so 429s cost ~50 ns and zero CPU.
+    let mut header_view = Copying(body.as_ref());
+    let expected_count: usize =
+        match usize::read_cfg(&mut header_view, &RangeCfg::from(0..=MAX_BLOCK_TXS)) {
+            Ok(v) => v,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, format!("invalid batch codec: {err}"))
+                    .into_response();
+            }
+        };
+    if expected_count == 0 {
+        return (
+            StatusCode::OK,
+            Json(SubmitTxsBatchResponse {
+                accepted: 0,
+                rejected: 0,
+                first_tx_hash: None,
+            }),
+        )
+            .into_response();
     }
+    let body_len = body.len();
+    let Some(reservation) = state.mempool.try_reserve(expected_count, body_len) else {
+        return (StatusCode::TOO_MANY_REQUESTS, "mempool is full").into_response();
+    };
 
     let Ok(_permit) = state.verify_permits.clone().acquire_owned().await else {
+        drop(reservation);
         return (StatusCode::SERVICE_UNAVAILABLE, "ingress shutting down").into_response();
     };
-    if !state.mempool.has_capacity(1, body.len()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "mempool is full").into_response();
-    }
 
     let mempool = state.mempool.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let body_len = body.len();
         let signed_txs = match Vec::<SignedTx>::decode_cfg(
             Copying(body.as_ref()),
             &(RangeCfg::from(0..=MAX_BLOCK_TXS), ()),
         ) {
             Ok(txs) => txs,
             Err(err) => {
+                drop(reservation);
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!("invalid batch codec: {err}"),
@@ -312,14 +337,12 @@ async fn handle_submit_txs_batch<H: Hasher>(
             }
         };
         if signed_txs.is_empty() {
+            drop(reservation);
             return Ok(SubmitTxsBatchResponse {
                 accepted: 0,
                 rejected: 0,
                 first_tx_hash: None,
             });
-        }
-        if !mempool.has_capacity(signed_txs.len(), body_len) {
-            return Err((StatusCode::TOO_MANY_REQUESTS, "mempool is full".to_string()));
         }
 
         let validation_cfg = *mempool.validation_config();
@@ -337,6 +360,7 @@ async fn handle_submit_txs_batch<H: Hasher>(
                 )
             });
         if verified.is_empty() {
+            drop(reservation);
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("all {static_rejected} transactions failed validation"),
@@ -344,7 +368,7 @@ async fn handle_submit_txs_batch<H: Hasher>(
         }
 
         let insert_res = info_span!("evm.mempool.insert_batch", tx_count = verified.len())
-            .in_scope(|| mempool.insert_verified_batch(verified));
+            .in_scope(|| mempool.insert_verified_batch_reserved(verified, reservation));
         match insert_res {
             Ok((accepted, pool_rejected, first_hash)) => {
                 let first_tx_hash = first_hash.map(|h| crate::indexer::digest_to_b256(h.as_ref()));
@@ -513,23 +537,24 @@ where
     pub strategy: S,
     pub page_size: NonZeroU16,
     pub page_cache_size: NonZeroUsize,
-    pub mempool: Mempool<Sha256>,
+    pub mempool: Mempool<NodeHasher>,
     pub indexer_tx: Option<EvmIndexerSender<C::PublicKey>>,
     pub leader_timeout: Duration,
     pub certification_timeout: Duration,
     pub empty_block_delay: Duration,
 }
 
-/// Finalized-block channel sender type for the default SHA-256 + Reed-Solomon node stack.
-pub type EvmIndexerSender<P> = mpsc::Sender<IndexerDelivery<Sha256, P, ReedSolomon<Sha256>>>;
+/// Finalized-block channel sender type for the default BLAKE3 + Reed-Solomon node stack.
+pub type EvmIndexerSender<P> =
+    mpsc::Sender<IndexerDelivery<NodeHasher, P, ReedSolomon<NodeHasher>>>;
 
-/// Marshal mailbox type for the default SHA-256 + Reed-Solomon node stack.
+/// Marshal mailbox type for the default BLAKE3 + Reed-Solomon node stack.
 pub type EvmMarshalMailbox<Sch> = commonware_consensus::marshal::core::Mailbox<
     Sch,
     Coding<
-        Block<Sha256, <Sch as CertificateVerifier>::PublicKey, ReedSolomon<Sha256>>,
-        ReedSolomon<Sha256>,
-        Sha256,
+        Block<NodeHasher, <Sch as CertificateVerifier>::PublicKey, ReedSolomon<NodeHasher>>,
+        ReedSolomon<NodeHasher>,
+        NodeHasher,
         <Sch as CertificateVerifier>::PublicKey,
     >,
 >;
@@ -571,7 +596,11 @@ where
     C: Signer,
     SB: SchemeBuilder<PublicKey = C::PublicKey>,
     SB::Scheme: SimplexScheme<
-        Commitment<Block<Sha256, C::PublicKey, ReedSolomon<Sha256>>, ReedSolomon<Sha256>, Sha256>,
+        Commitment<
+            Block<NodeHasher, C::PublicKey, ReedSolomon<NodeHasher>>,
+            ReedSolomon<NodeHasher>,
+            NodeHasher,
+        >,
     >,
     <<SB::Scheme as CertificateVerifier>::Certificate as CodecRead>::Cfg:
         Clone + Send + Sync + 'static,
@@ -582,12 +611,12 @@ where
     NR: Receiver<PublicKey = C::PublicKey>,
     Rep: commonware_consensus::Reporter<
             Activity = commonware_consensus::marshal::Update<
-                Block<Sha256, C::PublicKey, ReedSolomon<Sha256>>,
+                Block<NodeHasher, C::PublicKey, ReedSolomon<NodeHasher>>,
             >,
         >,
 {
-    type B<P> = Block<Sha256, P, ReedSolomon<Sha256>>;
-    type MV<P> = Coding<B<P>, ReedSolomon<Sha256>, Sha256, P>;
+    type B<P> = Block<NodeHasher, P, ReedSolomon<NodeHasher>>;
+    type MV<P> = Coding<B<P>, ReedSolomon<NodeHasher>, NodeHasher, P>;
 
     let pk = params.signer.public_key();
     let page_cache = CacheRef::new(params.page_size, params.page_cache_size);
@@ -684,8 +713,10 @@ where
         .next()
         .cloned()
         .unwrap_or_else(|| pk.clone());
-    let genesis_block =
-        build_genesis_block::<E, Sha256, C::PublicKey, S>(genesis_leader, &params.genesis_state);
+    let genesis_block = build_genesis_block::<E, NodeHasher, C::PublicKey, S>(
+        genesis_leader,
+        &params.genesis_state,
+    );
     let coded_genesis = genesis_coded_block(genesis_block.clone());
 
     let sync_plan = SyncPlan::init(
@@ -712,7 +743,11 @@ where
                 key_write_buffer: io_buf,
                 value_write_buffer: io_buf,
                 block_codec_config: (),
-                max_repair: NZUsize!(32),
+                max_repair: if params.role == NodeRole::SecondaryIndexer {
+                    NZUsize!(4)
+                } else {
+                    NZUsize!(32)
+                },
                 max_pending_acks: NZUsize!(16),
                 strategy: params.strategy.clone(),
             },
@@ -789,7 +824,8 @@ where
     let finalized_tracker = FinalizedHeightTracker::default();
     let evm_ctx = context.child("evm");
     let evm_metrics = crate::metrics::EvmAppMetrics::register(&evm_ctx);
-    let evm_app = EvmApplication::<E, Sha256, SB::Scheme, ReedSolomon<Sha256>, S>::with_metrics(
+    let evm_app =
+        EvmApplication::<E, NodeHasher, SB::Scheme, ReedSolomon<NodeHasher>, S>::with_metrics(
         genesis_block,
         params.genesis_state.clone(),
         params.blocks_per_epoch,
@@ -828,7 +864,7 @@ where
 
     // 6. On-chain committee provider + erasure-coded Marshaled + generic fixed-epoch orchestrator.
     let sub_mb = stateful_mailbox.clone();
-    let committee_provider = OnChainCommitteeProvider::<E, Sha256, C::PublicKey, S>::new(
+    let committee_provider = OnChainCommitteeProvider::<E, NodeHasher, C::PublicKey, S>::new(
         params.genesis_state.validators,
         params.blocks_per_epoch,
         finalized_tracker.clone(),
@@ -864,15 +900,13 @@ where
             strategy: params.strategy,
             simplex: orchestrator::SimplexConfig {
                 elector: if params.term_length == TermLength::ONE {
-                    commonware_consensus::simplex::elector::RoundRobin::<Sha256>::default()
+                    commonware_consensus::simplex::elector::RoundRobin::<NodeHasher>::default()
                 } else {
-                    stable_leader_elector::<Sha256>(
+                    stable_leader_elector::<NodeHasher>(
                         params.term_length,
                         DEFAULT_STALL_TIMEOUT,
-                        if params.term_length.get() >= 16 {
-                            ViewDelta::new(8)
-                        } else if params.term_length.get() >= 8 {
-                            ViewDelta::new(4)
+                        if params.term_length.get() >= 8 {
+                            ViewDelta::new(3)
                         } else {
                             DEFAULT_OPTIMISTIC_VIEWS
                         },
@@ -1095,7 +1129,8 @@ impl<P: PublicKey> Clone for NoopMarshalReporter<P> {
 }
 
 impl<P: PublicKey> commonware_consensus::Reporter for NoopMarshalReporter<P> {
-    type Activity = commonware_consensus::marshal::Update<Block<Sha256, P, ReedSolomon<Sha256>>>;
+    type Activity =
+        commonware_consensus::marshal::Update<Block<NodeHasher, P, ReedSolomon<NodeHasher>>>;
 
     fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
         use commonware_utils::Acknowledgement as _;
@@ -1122,21 +1157,25 @@ pub fn p2p_max_message_size<P, Sch>() -> u32
 where
     P: PublicKey,
     Sch: SimplexScheme<
-            Commitment<Block<Sha256, P, ReedSolomon<Sha256>>, ReedSolomon<Sha256>, Sha256>,
+            Commitment<
+                Block<NodeHasher, P, ReedSolomon<NodeHasher>>,
+                ReedSolomon<NodeHasher>,
+                NodeHasher,
+            >,
             PublicKey = P,
         >,
 {
-    type B<P> = Block<Sha256, P, ReedSolomon<Sha256>>;
-    type MV<P> = Coding<B<P>, ReedSolomon<Sha256>, Sha256, P>;
+    type B<P> = Block<NodeHasher, P, ReedSolomon<NodeHasher>>;
+    type MV<P> = Coding<B<P>, ReedSolomon<NodeHasher>, NodeHasher, P>;
 
     let participants = MAX_PARTICIPANTS.get();
     let qmdb = qmdb_resolver::max_payload_size::<
         commonware_storage::mmr::Family,
-        commonware_cryptography::sha256::Digest,
+        <NodeHasher as Hasher>::Digest,
     >(NZU64!(16), 32 * 1024);
     let simplex_payload = simplex::max_payload_size::<
         Sch,
-        Commitment<B<P>, ReedSolomon<Sha256>, Sha256>,
+        Commitment<B<P>, ReedSolomon<NodeHasher>, NodeHasher>,
     >(participants);
     commonware_p2p::max_message_size([
         commonware_p2p::utils::mux::prefixed(simplex_payload),
@@ -1393,6 +1432,7 @@ fn run_p2p_node(
     );
     genesis_state.chain_id = cfg.chain_id;
     genesis_state.block_gas_limit = cfg.block_gas_limit;
+    genesis_state.max_block_body_bytes = cfg.max_block_body_bytes;
 
     let blocks_per_epoch = NonZeroU64::new(cfg.blocks_per_epoch)
         .ok_or_else(|| anyhow::anyhow!("blocks_per_epoch must be non-zero"))?;
@@ -1483,7 +1523,7 @@ fn run_p2p_node(
 
         let mempool_ctx = context.child("mempool");
         let mempool_metrics = crate::metrics::MempoolMetrics::register(&mempool_ctx);
-        let mempool = Mempool::<Sha256>::with_metrics(
+        let mempool = Mempool::<NodeHasher>::with_metrics(
             MempoolConfig::default_for_chain(
                 genesis_state.chain_id,
                 genesis_state.base_fee,
@@ -1499,7 +1539,9 @@ fn run_p2p_node(
         {
             let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), http_port);
             let mp = mempool.clone();
-            let ingress_concurrency = (rayon_threads.get() / 2).clamp(6, 10);
+            // Cap HTTP ingress workers so ingress sustains 600k+ tx/s without
+            // excessive leader Rayon barrier preemption on 32-vCPU validators.
+            let ingress_concurrency = (rayon_threads.get() / 2).clamp(8, 12);
             context.child("mempool_http").spawn(move |_| async move {
                 if let Err(err) =
                     serve_mempool_ingress_with_concurrency(bind, mp, ingress_concurrency).await
@@ -1548,7 +1590,7 @@ fn run_p2p_node(
                 blocker: oracle,
                 strategy,
                 page_size: crate::types::PAGE_SIZE,
-                page_cache_size: NZUsize!(131_072),
+                page_cache_size: NZUsize!(524_288),
                 mempool,
                 indexer_tx,
                 leader_timeout: Duration::from_secs(2),

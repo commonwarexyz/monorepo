@@ -9,7 +9,9 @@ use crate::{
     evm::{BlockContext, VALIDATOR_PRECOMPILE_ADDRESS, pubkey_words},
     mempool::{
         Mempool, ShardedNonceMap, VerifiedSigCache, mempool_shard_index,
-        validate::{build_unchecked_block_tx_refs, validate_block_txs_batch_refs_with_expected},
+        validate::{
+            build_unchecked_block_tx_refs, prepare_block_txs_batch_refs_chunked_with_expected,
+        },
     },
     metrics::EvmAppMetrics,
     parallel::{
@@ -21,7 +23,7 @@ use crate::{
         Block, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_TERM_LENGTH, HashChainKeyRegistry, Header,
         MAX_BLOCK_BODY_BYTES, MAX_BLOCK_TXS, MAX_PARTICIPANTS, MAX_TIMESTAMP_STEP_SECS,
         TxSenderAuth, VerifiedTxRef, derive_address, receipts_root_compact_eoa_chunks_parallel,
-        receipts_root_parallel, txs_root_from_hashes,
+        receipts_root_parallel, txs_root_from_hashes_parallel, verify_hash_chain_owned_chunks_parallel,
     },
 };
 use ahash::AHashMap;
@@ -570,7 +572,7 @@ where
                     &self.strategy,
                     self.genesis_state.block_gas_limit,
                     MAX_BLOCK_TXS,
-                    MAX_BLOCK_BODY_BYTES,
+                    self.genesis_state.max_block_body_bytes.clamp(1, MAX_BLOCK_BODY_BYTES),
                     &min_nonce_layers,
                 )
             });
@@ -587,7 +589,7 @@ where
                     &self.strategy,
                     self.genesis_state.block_gas_limit,
                     MAX_BLOCK_TXS,
-                    MAX_BLOCK_BODY_BYTES,
+                    self.genesis_state.max_block_body_bytes.clamp(1, MAX_BLOCK_BODY_BYTES),
                     &min_nonce_layers,
                 )
             });
@@ -793,7 +795,8 @@ where
                         tx_count = accepted_count
                     )
                     .in_scope(|| {
-                        let computed_txs_root = txs_root_from_hashes::<H>(
+                        let computed_txs_root = txs_root_from_hashes_parallel::<H, S>(
+                            &comm_strategy,
                             accepted_indices.iter().map(|&i| candidate_arcs[i].hash),
                         );
                         let use_compact = !need_full && compact_receipt_count > 0;
@@ -814,19 +817,49 @@ where
                             );
                         let preencoded_txs = Some(preencoded_bytes);
                         let per_shard_hint = accepted_count.div_ceil(64).max(4);
-                        let mut next_nonces: ShardedNonceMap =
-                            std::array::from_fn(|_| AHashMap::with_capacity(per_shard_hint));
-                        let mut committed_nonces = Vec::with_capacity(accepted_count);
-                        for &i in &accepted_indices {
-                            let v = &candidate_arcs[i];
-                            let nonce = v.tx().nonce;
-                            committed_nonces.push((v.sender, nonce));
-                            let next_nonce = nonce.saturating_add(1);
-                            next_nonces[mempool_shard_index(&v.sender)]
-                                .entry(v.sender)
-                                .and_modify(|cur: &mut u64| *cur = (*cur).max(next_nonce))
-                                .or_insert(next_nonce);
-                        }
+                        let (next_nonces, committed_nonces) = if accepted_count <= 256 {
+                            let mut next_nonces: ShardedNonceMap = std::array::from_fn(|_| {
+                                AHashMap::with_capacity(per_shard_hint)
+                            });
+                            let mut committed_nonces = Vec::with_capacity(accepted_count);
+                            for &i in &accepted_indices {
+                                let v = &candidate_arcs[i];
+                                let nonce = v.tx().nonce;
+                                committed_nonces.push((v.sender, nonce));
+                                let next_nonce = nonce.saturating_add(1);
+                                next_nonces[mempool_shard_index(&v.sender)]
+                                    .entry(v.sender)
+                                    .and_modify(|cur: &mut u64| *cur = (*cur).max(next_nonce))
+                                    .or_insert(next_nonce);
+                            }
+                            (next_nonces, committed_nonces)
+                        } else {
+                            let mut shard_buckets: [Vec<(Address, u64)>; 64] =
+                                std::array::from_fn(|_| Vec::with_capacity(per_shard_hint));
+                            let mut committed_nonces = Vec::with_capacity(accepted_count);
+                            for &i in &accepted_indices {
+                                let v = &candidate_arcs[i];
+                                let nonce = v.tx().nonce;
+                                committed_nonces.push((v.sender, nonce));
+                                shard_buckets[mempool_shard_index(&v.sender)]
+                                    .push((v.sender, nonce.saturating_add(1)));
+                            }
+                            let maps: Vec<AHashMap<Address, u64>> = comm_strategy
+                                .map_collect_vec(&shard_buckets, |bucket| {
+                                    let mut map = AHashMap::with_capacity(bucket.len());
+                                    for &(sender, next_nonce) in bucket {
+                                        map.entry(sender)
+                                            .and_modify(|cur: &mut u64| {
+                                                *cur = (*cur).max(next_nonce)
+                                            })
+                                            .or_insert(next_nonce);
+                                    }
+                                    map
+                                });
+                            let next_nonces: ShardedNonceMap =
+                                maps.try_into().expect("64 mempool shards");
+                            (next_nonces, committed_nonces)
+                        };
                         let (ok_count, reverted_count) = if use_compact {
                             (compact_receipt_count as u64, 0u64)
                         } else {
@@ -858,26 +891,30 @@ where
         let (merk_res, comm_res) = if let Some(acc_slots) = direct_acc_slots {
             let slot_count = acc_slots.len();
             futures::join!(
-                prewarmed
-                    .merkleize_direct_account_slots(acc_slots)
-                    .instrument(info_span!(
-                        "evm.merkleize",
-                        height = height_u64,
-                        accounts = slot_count,
-                        storage = 0usize
-                    )),
+                Box::pin(
+                    prewarmed
+                        .merkleize_direct_account_slots(acc_slots)
+                        .instrument(info_span!(
+                            "evm.merkleize",
+                            height = height_u64,
+                            accounts = slot_count,
+                            storage = 0usize
+                        ))
+                ),
                 comm_handle
             )
         } else {
             futures::join!(
-                prewarmed
-                    .merkleize_with_runtime(&self.strategy, &runtime_ctx, &state_diff)
-                    .instrument(info_span!(
-                        "evm.merkleize",
-                        height = height_u64,
-                        accounts = state_diff.accounts.len(),
-                        storage = state_diff.storage.len()
-                    )),
+                Box::pin(
+                    prewarmed
+                        .merkleize_with_runtime(&self.strategy, &runtime_ctx, &state_diff)
+                        .instrument(info_span!(
+                            "evm.merkleize",
+                            height = height_u64,
+                            accounts = state_diff.accounts.len(),
+                            storage = state_diff.storage.len()
+                        ))
+                ),
                 comm_handle
             )
         };
@@ -916,6 +953,7 @@ where
                 txs_root: computed_txs_root,
                 receipts_root: computed_receipts_root,
             },
+            encoded_txs_len: preencoded_txs.as_ref().map(|b| (signed_txs.len(), b.len())),
             transactions: signed_txs,
             preencoded_txs,
         };
@@ -1219,48 +1257,90 @@ where
             precomputed_verify = Some((plan, schedule, prewarmed));
         }
 
-        let verified_txs: Vec<VerifiedTxRef<'_, H>> =
-            match info_span!("evm.tx_verify", height = height_u64, tx_count = tx_count).in_scope(
-                || {
-                    if finality == Finality::Candidate {
-                        validate_block_txs_batch_refs_with_expected::<H, _>(
-                            &self.strategy,
-                            &block.transactions,
-                            &validation_cfg,
-                            Some(&self.sig_cache),
-                            expected_hc.as_deref(),
-                        )
-                    } else {
-                        Ok(build_unchecked_block_tx_refs::<H, _>(
-                            &self.strategy,
-                            &block.transactions,
-                        ))
-                    }
-                },
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    debug!(?err, "rejecting candidate block: invalid transaction");
-                    return None;
+        let (verified_txs, hc_uncached_chunks): (
+            Vec<VerifiedTxRef<'_, H>>,
+            Vec<Vec<crate::types::OwnedHashChainVerifyItem>>,
+        ) = match info_span!("evm.tx_prepare", height = height_u64, tx_count = tx_count).in_scope(
+            || {
+                if finality == Finality::Candidate {
+                    prepare_block_txs_batch_refs_chunked_with_expected::<H, _>(
+                        &self.strategy,
+                        &block.transactions,
+                        &validation_cfg,
+                        Some(&self.sig_cache),
+                        expected_hc.as_deref(),
+                    )
+                } else {
+                    Ok((
+                        build_unchecked_block_tx_refs::<H, _>(&self.strategy, &block.transactions),
+                        Vec::new(),
+                    ))
                 }
-            };
-        if finality == Finality::Candidate
-            && txs_root_from_hashes::<H>(verified_txs.iter().map(|v| v.hash))
-                != block.header.txs_root
-        {
-            debug!("rejecting block: txs_root mismatch");
+            },
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                debug!(?err, "rejecting candidate block: invalid transaction");
+                return None;
+            }
+        };
+
+        // Overlap parallel WOTS+C signature verification + txs_root check on the
+        // shared CPU pool (backed by Rayon) concurrently with EVM execution and
+        // 3-QMDB merkleization. Candidate acceptance requires BOTH to succeed.
+        let sig_verify_handle = if finality == Finality::Candidate {
+            let verify_strategy = self.strategy.clone();
+            let tx_hashes: Vec<H::Digest> = verified_txs.iter().map(|v| v.hash).collect();
+            let expected_txs_root = block.header.txs_root;
+            Some(
+                context
+                    .0
+                    .child("tx_sig_verify")
+                    .shared(true)
+                    .spawn(move |_| async move {
+                        info_span!(
+                            "evm.tx_verify",
+                            height = height_u64,
+                            tx_count = tx_count
+                        )
+                        .in_scope(|| {
+                            if txs_root_from_hashes_parallel::<H, S>(
+                                &verify_strategy,
+                                tx_hashes.into_iter(),
+                            ) != expected_txs_root
+                            {
+                                return false;
+                            }
+                            hc_uncached_chunks.is_empty()
+                                || verify_hash_chain_owned_chunks_parallel(
+                                    &hc_uncached_chunks,
+                                    &verify_strategy,
+                                )
+                        })
+                    }),
+            )
+        } else {
+            None
+        };
+
+        let exec_fut = Box::pin(self.execute_and_merkleize_verify(
+            &context.0,
+            block,
+            batches_opt,
+            precomputed_verify,
+            &verified_txs,
+        ));
+        let (exec_out, sig_ok) = if let Some(handle) = sig_verify_handle {
+            let (e, s) = futures::join!(exec_fut, handle);
+            (e, s.expect("tx_sig_verify task panicked"))
+        } else {
+            (exec_fut.await, true)
+        };
+        if !sig_ok {
+            debug!("rejecting candidate block: invalid WOTS+C signature or txs_root mismatch");
             return None;
         }
-
-        let (merkleized, computed_receipts_root, cached, gas_used) = self
-            .execute_and_merkleize_verify(
-                &context.0,
-                block,
-                batches_opt,
-                precomputed_verify,
-                &verified_txs,
-            )
-            .await?;
+        let (merkleized, computed_receipts_root, cached, gas_used) = exec_out?;
 
         // Verify canonical roots of both qmdb::current instances plus execution commitments.
         let (m_accounts, m_storage, m_code) = &merkleized;

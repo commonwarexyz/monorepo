@@ -41,4 +41,11 @@ pub mod state;
 pub mod types;
 
 #[cfg(test)]
+#[global_allocator]
+static TEST_GLOBAL: commonware_allocator::mimalloc::MiMalloc =
+    commonware_allocator::mimalloc::MiMalloc::new(
+        commonware_allocator::mimalloc::Config::DEFAULT,
+    );
+
+#[cfg(test)]
 mod simulate;

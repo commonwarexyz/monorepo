@@ -1,6 +1,10 @@
 //! High-throughput batched load generator and JSON-RPC latency benchmark for commonware-evm.
 
 use alloy_primitives::{Address, Bytes, U256};
+use commonware_allocator::mimalloc::{Config as MiMallocConfig, MiMalloc};
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc::new(MiMallocConfig::DEFAULT);
 use clap::Parser;
 use commonware_codec::Encode as _;
 use commonware_cryptography::{Hasher as _, Sha256};
@@ -34,7 +38,7 @@ fn hc_account_from_seed(seed: u64) -> HashChainAccount {
 }
 
 fn sign_hc_tx(unsigned: UnsignedTx, acct: &HashChainAccount, next_key_hash: [u8; 16]) -> SignedTx {
-    unsigned.sign_hash_chain_auto::<Sha256>(acct, next_key_hash)
+    unsigned.sign_hash_chain_auto::<commonware_evm::node::NodeHasher>(acct, next_key_hash)
 }
 
 fn deterministic_address(seed: u64) -> Address {
@@ -599,12 +603,28 @@ async fn submit_batch_until_accepted(
     payload: bytes::Bytes,
     stop_at: Option<Instant>,
 ) -> Result<(usize, usize, Option<String>), String> {
-    let mut backoff_ms: u64 = 25;
+    use std::sync::OnceLock;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static BACKPRESSURE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    let epoch = *EPOCH.get_or_init(Instant::now);
+
+    let mut backoff_ms: u64 = 15;
     loop {
         if let Some(deadline) = stop_at
             && Instant::now() >= deadline
         {
             return Ok((0, 0, None));
+        }
+        let now_ms = epoch.elapsed().as_millis() as u64;
+        let pause_until = BACKPRESSURE_UNTIL_MS.load(Ordering::Relaxed);
+        if pause_until > now_ms {
+            let wait_ms = (pause_until - now_ms).min(50);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if let Some(deadline) = stop_at
+                && Instant::now() >= deadline
+            {
+                return Ok((0, 0, None));
+            }
         }
         let resp = client
             .post(txs_url)
@@ -615,9 +635,11 @@ async fn submit_batch_until_accepted(
             .map_err(|e| format!("http error: {e}"))?;
         let status = resp.status();
         if status.as_u16() == 429 {
-            let jitter = (payload.len() as u64 + backoff_ms) % 17;
+            let now_ms = epoch.elapsed().as_millis() as u64;
+            BACKPRESSURE_UNTIL_MS.fetch_max(now_ms + 10, Ordering::Relaxed);
+            let jitter = (payload.len() as u64 + backoff_ms + now_ms) % 10;
             tokio::time::sleep(Duration::from_millis(backoff_ms + jitter)).await;
-            backoff_ms = (backoff_ms * 2).min(200);
+            backoff_ms = (backoff_ms * 2).min(60);
             continue;
         }
         if !status.is_success() {
@@ -892,7 +914,11 @@ async fn async_main() -> anyhow::Result<()> {
         admin_key_cursor += 1;
         let deploy_hash = format!(
             "{:#x}",
-            commonware_evm::indexer::digest_to_b256(deploy_tx.hash::<Sha256>().as_ref())
+            commonware_evm::indexer::digest_to_b256(
+                deploy_tx
+                    .hash::<commonware_evm::node::NodeHasher>()
+                    .as_ref(),
+            )
         );
         stage1_batch.push(deploy_tx);
         admin_nonce += 1;

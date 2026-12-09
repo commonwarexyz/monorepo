@@ -19,8 +19,9 @@ use commonware_utils::{NZU16, NZU32, NZU64, NZUsize};
 pub use hash_chain::{
     HASH_CHAIN_AUTH_SIZE, HASH_CHAIN_CHAINS, HASH_CHAIN_LEN, HASH_CHAIN_SIG_SIZE, HASH_CHAIN_STEPS,
     HASH_CHAIN_TARGET_SUM, HashChainAccount, HashChainKeyRegistry, HashChainRotation, HashChainSig,
-    HashChainVerifyItem, derive_hash_chain_address, verify_hash_chain_all_parallel,
-    verify_hash_chain_batch_parallel, verify_hash_chain_one,
+    HashChainVerifyItem, OwnedHashChainVerifyItem, derive_hash_chain_address,
+    verify_hash_chain_all_parallel, verify_hash_chain_batch_parallel, verify_hash_chain_one,
+    verify_hash_chain_owned_all_parallel, verify_hash_chain_owned_chunks_parallel,
 };
 pub use header::{Block, Header, MAX_BLOCK_BODY_BYTES};
 pub use receipt::{
@@ -41,7 +42,7 @@ pub use tx::{
     AccessListEntry, AccessMode, MAX_ACCESS_LIST_ACCOUNTS, MAX_ACCESS_LIST_STORAGE_KEYS,
     MAX_INITCODE_SIZE, MAX_TX_CALLDATA_SIZE, MAX_TX_ENCODED_SIZE, SignedTx, TX_TYPE_BYTE,
     TX_TYPE_INIT_BYTE, TxSenderAuth, UnsignedTx, VerifiedTx, VerifiedTxRef, txs_root,
-    txs_root_from_hashes,
+    txs_root_from_hashes, txs_root_from_hashes_parallel,
 };
 
 /// Globally unique namespace for consensus votes and certificates.

@@ -870,11 +870,45 @@ pub fn txs_root_from_hashes<H: Hasher>(
     hashes: impl ExactSizeIterator<Item = H::Digest>,
 ) -> H::Digest {
     let mut hasher = H::default();
-    hasher.update(&(hashes.len() as u64).to_be_bytes());
+    let mut buf = [0u8; 4096];
+    let len_bytes = (hashes.len() as u64).to_be_bytes();
+    buf[..8].copy_from_slice(&len_bytes);
+    let mut pos = 8usize;
     for digest in hashes {
-        hasher.update(digest.as_ref());
+        let bytes = digest.as_ref();
+        if pos + bytes.len() > buf.len() {
+            hasher.update(&buf[..pos]);
+            pos = 0;
+        }
+        if bytes.len() > buf.len() {
+            hasher.update(bytes);
+        } else {
+            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+            pos += bytes.len();
+        }
+    }
+    if pos > 0 {
+        hasher.update(&buf[..pos]);
     }
     hasher.finalize().1
+}
+
+/// Parallel counterpart of [`txs_root_from_hashes`] using [`Hasher::hash_across`].
+pub fn txs_root_from_hashes_parallel<H: Hasher, S: commonware_parallel::Strategy>(
+    strategy: &S,
+    hashes: impl ExactSizeIterator<Item = H::Digest>,
+) -> H::Digest {
+    let n = hashes.len();
+    if n <= 64 {
+        return txs_root_from_hashes::<H>(hashes);
+    }
+    let digest_len = <H::Digest as FixedSize>::SIZE;
+    let mut flat = Vec::with_capacity(8 + n.saturating_mul(digest_len));
+    flat.extend_from_slice(&(n as u64).to_be_bytes());
+    for digest in hashes {
+        flat.extend_from_slice(digest.as_ref());
+    }
+    H::hash_across(&[flat.as_slice()], strategy)
 }
 
 /// Computes a deterministic commitment over an ordered slice of transactions.

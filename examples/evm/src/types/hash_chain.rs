@@ -1,22 +1,22 @@
-//! Stateful one-time WOTS+C hash-chain account signatures (128-bit truncated SHA-256).
+//! Stateful one-time WOTS+C hash-chain account signatures (128-bit truncated BLAKE3).
 //!
 //! Scheme overview:
-//! - 16 hash chains of 255 steps each, 16-byte (128-bit) truncated SHA-256 values.
-//! - Target-sum Winternitz (WOTS+C): `H(label || counter || salt || next_key_hash || tx_digest)[..16]`
+//! - 16 hash chains of 255 steps each, 16-byte (128-bit) truncated BLAKE3 values.
+//! - Target-sum Winternitz (WOTS+C): `H(label || counter_le || salt || next_key_hash || tx_digest)[..16]`
 //!   must have byte-sum equal to 2,040 (16 * 255 / 2), eliminating checksum chains and
 //!   making verification work constant (2,040 step hashes per signature).
-//! - Per-step domain separation (RFC 8554 LMS style):
-//!   `H(label[16] || counter_be[8] || chain_idx[1] || pos[1] || val[16])[..16]` (42 bytes,
-//!   single 64-byte SHA-256 compression block).
+//! - Per-step domain separation (RFC 8554 LMS style, little-endian word-aligned):
+//!   `H(label[16] || counter_le[8] || val[16] || chain_idx[1] || pos[1])[..16]` (42 bytes,
+//!   single 64-byte BLAKE3 compression block).
 //! - Steady-state per-transaction auth payload: 288 bytes (16 B `next_key_hash` + 256 B chains + 16 B salt).
 //! - Batch verification pools chains across signatures to drive Commonware's 16-lane
-//!   AVX-512 `Sha256::step_wots_x16` kernel at near-100% lane utilization.
+//!   AVX-512 `Blake3::step_wots_x16` kernel at near-100% lane utilization.
 
 use ahash::AHashMap;
 use alloy_primitives::Address;
 use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, ReadExt as _, Write};
-use commonware_cryptography::{Hasher as _, Sha256, sha256::WotsLanesX16};
+use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, Write};
+use commonware_cryptography::{Blake3, Hasher as _, blake3::WotsLanesX16};
 use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::sync::RwLock;
 use std::collections::BTreeMap;
@@ -68,17 +68,24 @@ impl Read for HashChainSig {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
-        let mut chains = [[0u8; HASH_CHAIN_LEN]; HASH_CHAIN_CHAINS];
-        for chain in &mut chains {
-            *chain = <[u8; HASH_CHAIN_LEN]>::read(buf)?;
+        if buf.remaining() < HASH_CHAIN_SIG_SIZE {
+            return Err(CodecError::EndOfBuffer);
         }
-        let salt = <[u8; HASH_CHAIN_LEN]>::read(buf)?;
+        let mut raw = [0u8; HASH_CHAIN_SIG_SIZE];
+        buf.copy_to_slice(&mut raw);
+        let mut chains = [[0u8; HASH_CHAIN_LEN]; HASH_CHAIN_CHAINS];
+        for (i, chain) in chains.iter_mut().enumerate() {
+            let off = i * HASH_CHAIN_LEN;
+            chain.copy_from_slice(&raw[off..off + HASH_CHAIN_LEN]);
+        }
+        let mut salt = [0u8; HASH_CHAIN_LEN];
+        salt.copy_from_slice(&raw[HASH_CHAIN_CHAINS * HASH_CHAIN_LEN..HASH_CHAIN_SIG_SIZE]);
         Ok(Self { chains, salt })
     }
 }
 
 /// Derives the 20-byte EVM address of a hash-chain account from its immutable
-/// (label, K_0) pair: SHA256(label || K_0)[12..32].
+/// (label, K_0) pair: BLAKE3(label || K_0)[12..32].
 #[inline]
 pub fn derive_hash_chain_address(
     label: &[u8; HASH_CHAIN_LEN],
@@ -87,7 +94,7 @@ pub fn derive_hash_chain_address(
     let mut buf = [0u8; 32];
     buf[..16].copy_from_slice(label);
     buf[16..32].copy_from_slice(initial_key_hash);
-    let digest = Sha256::hash(&[&buf]);
+    let digest = Blake3::hash(&[&buf]);
     Address::from_slice(&digest.as_ref()[12..32])
 }
 
@@ -101,7 +108,7 @@ fn build_msg_input(
 ) -> [u8; MSG_INPUT_LEN] {
     let mut buf = [0u8; MSG_INPUT_LEN];
     buf[0..16].copy_from_slice(label);
-    buf[16..24].copy_from_slice(&counter.to_be_bytes());
+    buf[16..24].copy_from_slice(&counter.to_le_bytes());
     buf[24..40].copy_from_slice(salt);
     buf[40..56].copy_from_slice(next_key_hash);
     let copy_len = tx_digest.len().min(32);
@@ -111,65 +118,72 @@ fn build_msg_input(
 
 #[inline]
 const fn prefix_words(label: &[u8; 16], counter: u64) -> [u32; 6] {
-    let c = counter.to_be_bytes();
+    let c = counter.to_le_bytes();
     [
-        u32::from_be_bytes([label[0], label[1], label[2], label[3]]),
-        u32::from_be_bytes([label[4], label[5], label[6], label[7]]),
-        u32::from_be_bytes([label[8], label[9], label[10], label[11]]),
-        u32::from_be_bytes([label[12], label[13], label[14], label[15]]),
-        u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
-        u32::from_be_bytes([c[4], c[5], c[6], c[7]]),
+        u32::from_le_bytes([label[0], label[1], label[2], label[3]]),
+        u32::from_le_bytes([label[4], label[5], label[6], label[7]]),
+        u32::from_le_bytes([label[8], label[9], label[10], label[11]]),
+        u32::from_le_bytes([label[12], label[13], label[14], label[15]]),
+        u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+        u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
     ]
 }
 
 #[inline]
-const fn set_wots_lane(
+const fn set_wots_lane_from_keys(
     lanes: &mut WotsLanesX16,
     lane: usize,
-    prefix: &[u32; 6],
-    chain_idx: u8,
+    sig_keys: &[[u32; 16]; 8],
+    chain_idx: usize,
     pos: u8,
     val: &[u8; 16],
 ) {
-    lanes.prefix[0][lane] = prefix[0];
-    lanes.prefix[1][lane] = prefix[1];
-    lanes.prefix[2][lane] = prefix[2];
-    lanes.prefix[3][lane] = prefix[3];
-    lanes.prefix[4][lane] = prefix[4];
-    lanes.prefix[5][lane] = prefix[5];
-    lanes.w6_hi[lane] = ((chain_idx as u32) << 24) | ((pos as u32) << 16);
-    lanes.val[0][lane] = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
-    lanes.val[1][lane] = u32::from_be_bytes([val[4], val[5], val[6], val[7]]);
-    lanes.val[2][lane] = u32::from_be_bytes([val[8], val[9], val[10], val[11]]);
-    lanes.val[3][lane] = u32::from_be_bytes([val[12], val[13], val[14], val[15]]);
+    lanes.key[0][lane] = sig_keys[0][chain_idx];
+    lanes.key[1][lane] = sig_keys[1][chain_idx];
+    lanes.key[2][lane] = sig_keys[2][chain_idx];
+    lanes.key[3][lane] = sig_keys[3][chain_idx];
+    lanes.key[4][lane] = sig_keys[4][chain_idx];
+    lanes.key[5][lane] = sig_keys[5][chain_idx];
+    lanes.key[6][lane] = sig_keys[6][chain_idx];
+    lanes.key[7][lane] = sig_keys[7][chain_idx];
+    lanes.val[0][lane] = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+    lanes.val[1][lane] = u32::from_le_bytes([val[4], val[5], val[6], val[7]]);
+    lanes.val[2][lane] = u32::from_le_bytes([val[8], val[9], val[10], val[11]]);
+    lanes.val[3][lane] = u32::from_le_bytes([val[12], val[13], val[14], val[15]]);
+    lanes.pos[lane] = pos as u32;
+}
+
+#[inline]
+const fn set_wots_val_pos(lanes: &mut WotsLanesX16, lane: usize, pos: u8, val: &[u8; 16]) {
+    lanes.val[0][lane] = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+    lanes.val[1][lane] = u32::from_le_bytes([val[4], val[5], val[6], val[7]]);
+    lanes.val[2][lane] = u32::from_le_bytes([val[8], val[9], val[10], val[11]]);
+    lanes.val[3][lane] = u32::from_le_bytes([val[12], val[13], val[14], val[15]]);
+    lanes.pos[lane] = pos as u32;
 }
 
 #[inline]
 fn extract_wots_lane(lanes: &WotsLanesX16, lane: usize, out: &mut [u8; 16]) {
-    out[0..4].copy_from_slice(&lanes.val[0][lane].to_be_bytes());
-    out[4..8].copy_from_slice(&lanes.val[1][lane].to_be_bytes());
-    out[8..12].copy_from_slice(&lanes.val[2][lane].to_be_bytes());
-    out[12..16].copy_from_slice(&lanes.val[3][lane].to_be_bytes());
+    out[0..4].copy_from_slice(&lanes.val[0][lane].to_le_bytes());
+    out[4..8].copy_from_slice(&lanes.val[1][lane].to_le_bytes());
+    out[8..12].copy_from_slice(&lanes.val[2][lane].to_le_bytes());
+    out[12..16].copy_from_slice(&lanes.val[3][lane].to_le_bytes());
 }
 
 #[inline]
-fn build_step_block(
-    label: &[u8; 16],
-    counter_be: &[u8; 8],
-    chain_idx: u8,
-    pos: u8,
-    val: &[u8; 16],
-) -> [u8; 64] {
+fn extract_wots_key(lanes: &WotsLanesX16, lane: usize) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for w in 0..8 {
+        key[w * 4..w * 4 + 4].copy_from_slice(&lanes.key[w][lane].to_le_bytes());
+    }
+    key
+}
+
+#[inline]
+fn build_step_buf(pos: u32, val: &[u8; 16]) -> [u8; 64] {
     let mut buf = [0u8; 64];
-    buf[0..16].copy_from_slice(label);
-    buf[16..24].copy_from_slice(counter_be);
-    buf[24] = chain_idx;
-    buf[25] = pos;
-    buf[26..42].copy_from_slice(val);
-    buf[42] = 0x80;
-    // 42 bytes * 8 = 336 bits = 0x0150 big-endian in bytes 56..64.
-    buf[62] = 0x01;
-    buf[63] = 0x50;
+    buf[44..60].copy_from_slice(val);
+    buf[60..64].copy_from_slice(&pos.to_le_bytes());
     buf
 }
 
@@ -181,7 +195,7 @@ fn build_pk_input(
 ) -> [u8; PK_INPUT_LEN] {
     let mut buf = [0u8; PK_INPUT_LEN];
     buf[0..16].copy_from_slice(label);
-    buf[16..24].copy_from_slice(&counter.to_be_bytes());
+    buf[16..24].copy_from_slice(&counter.to_le_bytes());
     for (i, end) in ends.iter().enumerate() {
         let off = 24 + i * 16;
         buf[off..off + 16].copy_from_slice(end);
@@ -210,7 +224,7 @@ pub struct HashChainAccount {
 impl HashChainAccount {
     /// Derives a deterministic hash-chain account from a 64-bit seed.
     pub fn from_seed(seed: u64) -> Self {
-        let master = Sha256::hash(&[b"_COMMONWARE_EVM_HC_MASTER_V1", &seed.to_le_bytes()]);
+        let master = Blake3::hash(&[b"_COMMONWARE_EVM_HC_MASTER_V1", &seed.to_le_bytes()]);
         let mut master_seed = [0u8; 32];
         master_seed.copy_from_slice(master.as_ref());
         Self::from_master_seed(master_seed)
@@ -218,7 +232,7 @@ impl HashChainAccount {
 
     /// Derives a deterministic hash-chain account from a 32-byte master seed.
     pub fn from_master_seed(master_seed: [u8; 32]) -> Self {
-        let lbl_digest = Sha256::hash(&[b"_COMMONWARE_EVM_HC_LABEL_V1", &master_seed]);
+        let lbl_digest = Blake3::hash(&[b"_COMMONWARE_EVM_HC_LABEL_V1", &master_seed]);
         let mut label = [0u8; 16];
         label.copy_from_slice(&lbl_digest.as_ref()[..16]);
         let initial_key_hash = Self::derive_key_hash_raw(&master_seed, &label, 0);
@@ -250,17 +264,15 @@ impl HashChainAccount {
     }
 
     fn secret_starts_for(master_seed: &[u8; 32], counter: u64) -> [[u8; 16]; HASH_CHAIN_CHAINS] {
-        let counter_be = counter.to_be_bytes();
-        let mut inputs = [[0u8; 41]; HASH_CHAIN_CHAINS];
-        for (i, inp) in inputs.iter_mut().enumerate() {
-            inp[0..32].copy_from_slice(master_seed);
-            inp[32..40].copy_from_slice(&counter_be);
-            inp[40] = i as u8;
-        }
-        let digests = Sha256::hash_many(&inputs, &Sequential);
+        let counter_le = counter.to_le_bytes();
+        let mut inp = [0u8; 41];
+        inp[0..32].copy_from_slice(master_seed);
+        inp[32..40].copy_from_slice(&counter_le);
         let mut starts = [[0u8; 16]; HASH_CHAIN_CHAINS];
-        for (i, d) in digests.iter().enumerate() {
-            starts[i].copy_from_slice(&d.as_ref()[..16]);
+        for (i, start) in starts.iter_mut().enumerate() {
+            inp[40] = i as u8;
+            let d = Blake3::hash(&[&inp]);
+            start.copy_from_slice(&d.as_ref()[..16]);
         }
         starts
     }
@@ -269,22 +281,23 @@ impl HashChainAccount {
         let pfx = prefix_words(label, counter);
         let starts = Self::secret_starts_for(master_seed, counter);
         let mut lanes = WotsLanesX16::default();
+        Blake3::derive_chain_keys_x16(&pfx, &mut lanes.key);
         for (i, start) in starts.iter().enumerate() {
-            set_wots_lane(&mut lanes, i, &pfx, i as u8, 0, start);
+            set_wots_val_pos(&mut lanes, i, 0, start);
         }
-        Sha256::step_wots_x16(&mut lanes, HASH_CHAIN_STEPS as usize);
+        Blake3::step_wots_x16(&mut lanes, HASH_CHAIN_STEPS as usize);
         let mut ends = [[0u8; 16]; HASH_CHAIN_CHAINS];
         for (i, end) in ends.iter_mut().enumerate() {
             extract_wots_lane(&lanes, i, end);
         }
         let pk_in = build_pk_input(label, counter, &ends);
-        let pk_d = Sha256::hash(&[&pk_in]);
+        let pk_d = Blake3::hash(&[&pk_in]);
         let mut out = [0u8; 16];
         out.copy_from_slice(&pk_d.as_ref()[..16]);
         out
     }
 
-    /// Computes key hash K_counter using 16-lane AVX-512 Sha256::step_chain_x16.
+    /// Computes key hash K_counter using 16-lane AVX-512 Blake3::step_wots_x16.
     pub fn key_hash(&self, counter: u64) -> [u8; HASH_CHAIN_LEN] {
         if counter == 0 {
             return self.initial_key_hash;
@@ -292,127 +305,73 @@ impl HashChainAccount {
         Self::derive_key_hash_raw(&self.master_seed, &self.label, counter)
     }
 
-    /// Computes K_{start} .. K_{start + count - 1} in a zero-alloc AVX-512 x16 pass.
+    /// Computes K_{start} .. K_{start + count - 1} using 16-lane AVX-512 Blake3::step_wots_x16.
     pub fn key_hashes_range(&self, start_counter: u64, count: usize) -> Vec<[u8; HASH_CHAIN_LEN]> {
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut out = vec![[0u8; 16]; count];
-        const CHUNK: usize = 16;
-        for chunk_start in (0..count).step_by(CHUNK) {
-            let chunk_len = (count - chunk_start).min(CHUNK);
-            let mut seed_inputs = Vec::with_capacity(chunk_len * HASH_CHAIN_CHAINS);
-            for k in 0..chunk_len {
-                let c = start_counter + (chunk_start + k) as u64;
-                let c_be = c.to_be_bytes();
-                for i in 0..HASH_CHAIN_CHAINS {
-                    let mut inp = [0u8; 41];
-                    inp[0..32].copy_from_slice(&self.master_seed);
-                    inp[32..40].copy_from_slice(&c_be);
-                    inp[40] = i as u8;
-                    seed_inputs.push(inp);
-                }
-            }
-            let seed_digests = Sha256::hash_many(&seed_inputs, &Sequential);
-            let mut pk_inputs = Vec::with_capacity(chunk_len);
-            for k in 0..chunk_len {
-                let c = start_counter + (chunk_start + k) as u64;
-                let pfx = prefix_words(&self.label, c);
-                let mut lanes = WotsLanesX16::default();
-                for i in 0..HASH_CHAIN_CHAINS {
-                    let mut v = [0u8; 16];
-                    v.copy_from_slice(&seed_digests[k * HASH_CHAIN_CHAINS + i].as_ref()[..16]);
-                    set_wots_lane(&mut lanes, i, &pfx, i as u8, 0, &v);
-                }
-                Sha256::step_wots_x16(&mut lanes, HASH_CHAIN_STEPS as usize);
-                let mut ends = [[0u8; 16]; HASH_CHAIN_CHAINS];
-                for (i, end) in ends.iter_mut().enumerate() {
-                    extract_wots_lane(&lanes, i, end);
-                }
-                pk_inputs.push(build_pk_input(&self.label, c, &ends));
-            }
-            let pk_digests = Sha256::hash_many(&pk_inputs, &Sequential);
-            for (k, d) in pk_digests.iter().enumerate() {
-                out[chunk_start + k].copy_from_slice(&d.as_ref()[..16]);
-            }
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            out.push(self.key_hash(start_counter + k as u64));
         }
         out
     }
 
     /// Signs (counter, next_key_hash, tx_digest) using WOTS+C (fixed target sum = 2,040),
-    /// using AVX-512 x16 for both deterministic salt grinding and secret chain walking.
+    /// using AVX-512 x16 BLAKE3 chain walking.
     pub fn sign(
         &self,
         counter: u64,
         next_key_hash: [u8; HASH_CHAIN_LEN],
         tx_digest: &[u8],
     ) -> HashChainSig {
-        let base_salt_d = Sha256::hash(&[
+        let base_salt_d = Blake3::hash(&[
             b"_COMMONWARE_EVM_HC_SALT_V1",
             &self.master_seed,
-            &counter.to_be_bytes(),
+            &counter.to_le_bytes(),
             &next_key_hash,
             tx_digest,
         ]);
         let mut salt_base = [0u8; 16];
         salt_base.copy_from_slice(&base_salt_d.as_ref()[..16]);
 
-        let mut msg_bufs = [[0u8; MSG_INPUT_LEN]; 16];
-        for buf in &mut msg_bufs {
-            *buf = build_msg_input(&self.label, counter, &salt_base, &next_key_hash, tx_digest);
-        }
-
+        let mut msg_buf = build_msg_input(&self.label, counter, &salt_base, &next_key_hash, tx_digest);
         let mut attempt: u64 = 0;
         let (winning_salt, winning_digits) = loop {
-            for (lane, buf) in msg_bufs.iter_mut().enumerate() {
-                let n = attempt + lane as u64;
-                let mut s = salt_base;
-                let n_le = n.to_le_bytes();
-                for j in 0..8 {
-                    s[j] ^= n_le[j];
-                }
-                buf[24..40].copy_from_slice(&s);
+            let mut s = salt_base;
+            let n_le = attempt.to_le_bytes();
+            for j in 0..8 {
+                s[j] ^= n_le[j];
             }
-            let digests = Sha256::hash_many(&msg_bufs, &Sequential);
-            let mut found = None;
-            for (lane, d) in digests.iter().enumerate() {
-                let mut digits = [0u8; 16];
-                digits.copy_from_slice(&d.as_ref()[..16]);
-                if digit_sum(&digits) == HASH_CHAIN_TARGET_SUM {
-                    let mut s = [0u8; 16];
-                    s.copy_from_slice(&msg_bufs[lane][24..40]);
-                    found = Some((s, digits));
-                    break;
-                }
+            msg_buf[24..40].copy_from_slice(&s);
+            let d = Blake3::hash(&[&msg_buf]);
+            let mut digits = [0u8; 16];
+            digits.copy_from_slice(&d.as_ref()[..16]);
+            if digit_sum(&digits) == HASH_CHAIN_TARGET_SUM {
+                break (s, digits);
             }
-            if let Some(res) = found {
-                break res;
-            }
-            attempt += 16;
+            attempt += 1;
         };
 
         let pfx = prefix_words(&self.label, counter);
-        let counter_be = counter.to_be_bytes();
         let starts = Self::secret_starts_for(&self.master_seed, counter);
         let mut chains = starts;
         let mut lanes = WotsLanesX16::default();
+        Blake3::derive_chain_keys_x16(&pfx, &mut lanes.key);
         let mut rem = [0u16; HASH_CHAIN_CHAINS];
         let mut active = 0usize;
         for (i, &target) in winning_digits.iter().enumerate() {
-            set_wots_lane(&mut lanes, i, &pfx, i as u8, 0, &starts[i]);
+            set_wots_val_pos(&mut lanes, i, 0, &starts[i]);
             rem[i] = target as u16;
             if target > 0 {
                 active += 1;
             }
         }
-        while active >= 7 {
+        while active >= 2 {
             let mut min_step = u16::MAX;
             for &r in &rem {
                 if r > 0 && r < min_step {
                     min_step = r;
                 }
             }
-            Sha256::step_wots_x16(&mut lanes, min_step as usize);
+            Blake3::step_wots_x16(&mut lanes, min_step as usize);
             for i in 0..HASH_CHAIN_CHAINS {
                 if rem[i] > 0 {
                     rem[i] -= min_step;
@@ -427,10 +386,10 @@ impl HashChainAccount {
             if rem[i] > 0 {
                 let mut cur = [0u8; 16];
                 extract_wots_lane(&lanes, i, &mut cur);
-                let cur_pos = (lanes.w6_hi[i] >> 16) as u8;
-                let mut blk = build_step_block(&self.label, &counter_be, i as u8, cur_pos, &cur);
-                Sha256::step_chain_single(&mut blk, 25, 26, rem[i] as usize);
-                chains[i].copy_from_slice(&blk[26..42]);
+                let key = extract_wots_key(&lanes, i);
+                let mut buf = build_step_buf(lanes.pos[i], &cur);
+                Blake3::step_chain_single(&key, &mut buf, rem[i] as usize);
+                chains[i].copy_from_slice(&buf[44..60]);
             }
         }
 
@@ -451,6 +410,31 @@ pub struct HashChainVerifyItem<'a> {
     pub sig: &'a HashChainSig,
 }
 
+/// Owned inputs for verifying one WOTS+C hash-chain signature on a background worker.
+#[derive(Clone, Debug)]
+pub struct OwnedHashChainVerifyItem {
+    pub label: [u8; HASH_CHAIN_LEN],
+    pub counter: u64,
+    pub next_key_hash: [u8; HASH_CHAIN_LEN],
+    pub expected_key_hash: [u8; HASH_CHAIN_LEN],
+    pub tx_digest: [u8; 32],
+    pub sig: HashChainSig,
+}
+
+impl OwnedHashChainVerifyItem {
+    #[inline]
+    pub const fn as_borrowed(&self) -> HashChainVerifyItem<'_> {
+        HashChainVerifyItem {
+            label: self.label,
+            counter: self.counter,
+            next_key_hash: self.next_key_hash,
+            expected_key_hash: self.expected_key_hash,
+            tx_digest: &self.tx_digest,
+            sig: &self.sig,
+        }
+    }
+}
+
 /// Verifies a single WOTS+C hash-chain signature against expected_key_hash.
 pub fn verify_hash_chain_one(item: &HashChainVerifyItem<'_>) -> bool {
     let msg_in = build_msg_input(
@@ -460,39 +444,40 @@ pub fn verify_hash_chain_one(item: &HashChainVerifyItem<'_>) -> bool {
         &item.next_key_hash,
         item.tx_digest,
     );
-    let msg_d = Sha256::hash(&[&msg_in]);
+    let msg_d = Blake3::hash(&[&msg_in]);
     let mut digits = [0u8; 16];
     digits.copy_from_slice(&msg_d.as_ref()[..16]);
     if digit_sum(&digits) != HASH_CHAIN_TARGET_SUM {
         return false;
     }
 
-    let counter_be = item.counter.to_be_bytes();
+    let pfx = prefix_words(&item.label, item.counter);
     let mut ends = item.sig.chains;
-    let mut blocks = [[0u8; 64]; HASH_CHAIN_CHAINS];
+    let mut lanes = WotsLanesX16::default();
+    Blake3::derive_chain_keys_x16(&pfx, &mut lanes.key);
     let mut rem = [0u16; HASH_CHAIN_CHAINS];
     let mut active = 0usize;
     for (i, &d) in digits.iter().enumerate() {
         let r = (HASH_CHAIN_STEPS - d) as u16;
-        blocks[i] = build_step_block(&item.label, &counter_be, i as u8, d, &item.sig.chains[i]);
+        set_wots_val_pos(&mut lanes, i, d, &item.sig.chains[i]);
         rem[i] = r;
         if r > 0 {
             active += 1;
         }
     }
-    while active >= 7 {
+    while active >= 2 {
         let mut min_step = u16::MAX;
         for &r in &rem {
             if r > 0 && r < min_step {
                 min_step = r;
             }
         }
-        Sha256::step_chain_x16(&mut blocks, 25, 26, min_step as usize);
+        Blake3::step_wots_x16(&mut lanes, min_step as usize);
         for i in 0..HASH_CHAIN_CHAINS {
             if rem[i] > 0 {
                 rem[i] -= min_step;
                 if rem[i] == 0 {
-                    ends[i].copy_from_slice(&blocks[i][26..42]);
+                    extract_wots_lane(&lanes, i, &mut ends[i]);
                     active -= 1;
                 }
             }
@@ -500,17 +485,21 @@ pub fn verify_hash_chain_one(item: &HashChainVerifyItem<'_>) -> bool {
     }
     for i in 0..HASH_CHAIN_CHAINS {
         if rem[i] > 0 {
-            Sha256::step_chain_single(&mut blocks[i], 25, 26, rem[i] as usize);
-            ends[i].copy_from_slice(&blocks[i][26..42]);
+            let mut cur = [0u8; 16];
+            extract_wots_lane(&lanes, i, &mut cur);
+            let key = extract_wots_key(&lanes, i);
+            let mut buf = build_step_buf(lanes.pos[i], &cur);
+            Blake3::step_chain_single(&key, &mut buf, rem[i] as usize);
+            ends[i].copy_from_slice(&buf[44..60]);
         }
     }
 
     let pk_in = build_pk_input(&item.label, item.counter, &ends);
-    let pk_d = Sha256::hash(&[&pk_in]);
+    let pk_d = Blake3::hash(&[&pk_in]);
     pk_d.as_ref()[..16] == item.expected_key_hash
 }
 
-const VERIFY_CHUNK_SIZE: usize = 32;
+const VERIFY_CHUNK_SIZE: usize = 64;
 
 /// Zero-allocation, lane-refilling 16-wide AVX-512 WOTS+C chunk verifier.
 ///
@@ -527,21 +516,33 @@ fn verify_hash_chain_chunk(chunk: &[HashChainVerifyItem<'_>]) -> Vec<bool> {
     }
     debug_assert!(n <= VERIFY_CHUNK_SIZE);
 
-    let mut msg_bufs = [[0u8; MSG_INPUT_LEN]; VERIFY_CHUNK_SIZE];
-    for (i, item) in chunk.iter().enumerate() {
-        msg_bufs[i] = build_msg_input(
-            &item.label,
-            item.counter,
-            &item.sig.salt,
-            &item.next_key_hash,
-            item.tx_digest,
-        );
+    let mut msg_digests = [[0u8; 16]; VERIFY_CHUNK_SIZE];
+    {
+        let mut msg_bufs = [[0u8; MSG_INPUT_LEN]; 16];
+        let mut base = 0usize;
+        while base < n {
+            let take = (n - base).min(16);
+            for j in 0..take {
+                let item = &chunk[base + j];
+                msg_bufs[j] = build_msg_input(
+                    &item.label,
+                    item.counter,
+                    &item.sig.salt,
+                    &item.next_key_hash,
+                    item.tx_digest,
+                );
+            }
+            let digests = Blake3::hash_many(&msg_bufs[..take], &Sequential);
+            for j in 0..take {
+                msg_digests[base + j].copy_from_slice(&digests[j].as_ref()[..16]);
+            }
+            base += take;
+        }
     }
-    let msg_digests = Sha256::hash_many(&msg_bufs[..n], &Sequential);
 
     let mut sum_ok = [false; VERIFY_CHUNK_SIZE];
     let mut ends = [[[0u8; 16]; HASH_CHAIN_CHAINS]; VERIFY_CHUNK_SIZE];
-    let mut prefixes = [[0u32; 6]; VERIFY_CHUNK_SIZE];
+    let mut sig_keys = [[[0u32; 16]; 8]; VERIFY_CHUNK_SIZE];
 
     // Exact 256-bucket counting sort by `start_pos` (ascending pos = descending remaining steps)
     // so all 16 active SIMD lanes run together for ~100-250 steps per refill.
@@ -556,15 +557,14 @@ fn verify_hash_chain_chunk(chunk: &[HashChainVerifyItem<'_>]) -> Vec<bool> {
     let mut bucket_counts = [0u16; 256];
     let mut total_jobs = 0usize;
 
-    for (idx, (item, d)) in chunk.iter().zip(&msg_digests).enumerate() {
-        let mut digits = [0u8; 16];
-        digits.copy_from_slice(&d.as_ref()[..16]);
+    for (idx, (item, digits)) in chunk.iter().zip(&msg_digests[..n]).enumerate() {
         ends[idx] = item.sig.chains;
-        prefixes[idx] = prefix_words(&item.label, item.counter);
-        if digit_sum(&digits) != HASH_CHAIN_TARGET_SUM {
+        if digit_sum(digits) != HASH_CHAIN_TARGET_SUM {
             continue;
         }
         sum_ok[idx] = true;
+        let pfx = prefix_words(&item.label, item.counter);
+        Blake3::derive_chain_keys_x16(&pfx, &mut sig_keys[idx]);
         for (c_idx, &pos) in digits.iter().enumerate() {
             if pos < HASH_CHAIN_STEPS {
                 raw_jobs[total_jobs] = ChainJob {
@@ -592,7 +592,7 @@ fn verify_hash_chain_chunk(chunk: &[HashChainVerifyItem<'_>]) -> Vec<bool> {
         bucket_offsets[b] += 1;
     }
 
-    // 16-lane word-major AVX-512 refill-in-place state (704 bytes, 100% L1D hot).
+    // 16-lane word-major AVX-512 refill-in-place state (832 bytes, 100% L1D hot).
     let mut lanes = WotsLanesX16::default();
     let mut lane_rem = [0u16; 16];
     let mut lane_item = [0u16; 16];
@@ -606,11 +606,11 @@ fn verify_hash_chain_chunk(chunk: &[HashChainVerifyItem<'_>]) -> Vec<bool> {
             next_job += 1;
             let ii = job.item_idx as usize;
             let ci = job.chain_idx as usize;
-            set_wots_lane(
+            set_wots_lane_from_keys(
                 &mut lanes,
                 lane,
-                &prefixes[ii],
-                job.chain_idx,
+                &sig_keys[ii],
+                ci,
                 job.start_pos,
                 &chunk[ii].sig.chains[ci],
             );
@@ -621,14 +621,14 @@ fn verify_hash_chain_chunk(chunk: &[HashChainVerifyItem<'_>]) -> Vec<bool> {
         }
     }
 
-    while active_lanes >= 7 {
+    while active_lanes >= 2 {
         let mut min_step = u16::MAX;
         for &r in &lane_rem {
             if r > 0 && r < min_step {
                 min_step = r;
             }
         }
-        Sha256::step_wots_x16(&mut lanes, min_step as usize);
+        Blake3::step_wots_x16(&mut lanes, min_step as usize);
         for lane in 0..16 {
             let r = lane_rem[lane];
             if r > 0 {
@@ -644,11 +644,11 @@ fn verify_hash_chain_chunk(chunk: &[HashChainVerifyItem<'_>]) -> Vec<bool> {
                         next_job += 1;
                         let ii = job.item_idx as usize;
                         let ci = job.chain_idx as usize;
-                        set_wots_lane(
+                        set_wots_lane_from_keys(
                             &mut lanes,
                             lane,
-                            &prefixes[ii],
-                            job.chain_idx,
+                            &sig_keys[ii],
+                            ci,
                             job.start_pos,
                             &chunk[ii].sig.chains[ci],
                         );
@@ -666,7 +666,6 @@ fn verify_hash_chain_chunk(chunk: &[HashChainVerifyItem<'_>]) -> Vec<bool> {
         }
     }
 
-    // Finish the tiny remaining tail (< 7 short lanes) via hardware SHA-NI single-block compression.
     for lane in 0..16 {
         let r = lane_rem[lane];
         if r > 0 {
@@ -674,29 +673,38 @@ fn verify_hash_chain_chunk(chunk: &[HashChainVerifyItem<'_>]) -> Vec<bool> {
             let ci = lane_chain[lane] as usize;
             let mut cur = [0u8; 16];
             extract_wots_lane(&lanes, lane, &mut cur);
-            let cur_pos = (lanes.w6_hi[lane] >> 16) as u8;
-            let counter_be = chunk[ii].counter.to_be_bytes();
-            let mut blk = build_step_block(&chunk[ii].label, &counter_be, ci as u8, cur_pos, &cur);
-            Sha256::step_chain_single(&mut blk, 25, 26, r as usize);
-            ends[ii][ci].copy_from_slice(&blk[26..42]);
+            let key = extract_wots_key(&lanes, lane);
+            let mut buf = build_step_buf(lanes.pos[lane], &cur);
+            Blake3::step_chain_single(&key, &mut buf, r as usize);
+            ends[ii][ci].copy_from_slice(&buf[44..60]);
         }
     }
-
-    let mut valid_indices = [0usize; VERIFY_CHUNK_SIZE];
-    let mut pk_bufs = [[0u8; PK_INPUT_LEN]; VERIFY_CHUNK_SIZE];
-    let mut valid_count = 0usize;
-    for (idx, item) in chunk.iter().enumerate() {
-        if sum_ok[idx] {
-            valid_indices[valid_count] = idx;
-            pk_bufs[valid_count] = build_pk_input(&item.label, item.counter, &ends[idx]);
-            valid_count += 1;
-        }
-    }
-    let pk_digests = Sha256::hash_many(&pk_bufs[..valid_count], &Sequential);
 
     let mut out = vec![false; n];
-    for (&idx, pk_d) in valid_indices[..valid_count].iter().zip(&pk_digests) {
-        out[idx] = pk_d.as_ref()[..16] == chunk[idx].expected_key_hash;
+    let mut pk_bufs = [[0u8; PK_INPUT_LEN]; 16];
+    let mut pk_idxs = [0usize; 16];
+    let mut pending = 0usize;
+    for (idx, item) in chunk.iter().enumerate() {
+        if sum_ok[idx] {
+            pk_bufs[pending] = build_pk_input(&item.label, item.counter, &ends[idx]);
+            pk_idxs[pending] = idx;
+            pending += 1;
+            if pending == 16 {
+                let digests = Blake3::hash_many(&pk_bufs[..16], &Sequential);
+                for j in 0..16 {
+                    let i = pk_idxs[j];
+                    out[i] = digests[j].as_ref()[..16] == chunk[i].expected_key_hash;
+                }
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 {
+        let digests = Blake3::hash_many(&pk_bufs[..pending], &Sequential);
+        for j in 0..pending {
+            let i = pk_idxs[j];
+            out[i] = digests[j].as_ref()[..16] == chunk[i].expected_key_hash;
+        }
     }
     out
 }
@@ -733,20 +741,32 @@ fn verify_hash_chain_chunk_all(chunk: &[HashChainVerifyItem<'_>]) -> bool {
     }
     debug_assert!(n <= VERIFY_CHUNK_SIZE);
 
-    let mut msg_bufs = [[0u8; MSG_INPUT_LEN]; VERIFY_CHUNK_SIZE];
-    for (i, item) in chunk.iter().enumerate() {
-        msg_bufs[i] = build_msg_input(
-            &item.label,
-            item.counter,
-            &item.sig.salt,
-            &item.next_key_hash,
-            item.tx_digest,
-        );
+    let mut msg_digests = [[0u8; 16]; VERIFY_CHUNK_SIZE];
+    {
+        let mut msg_bufs = [[0u8; MSG_INPUT_LEN]; 16];
+        let mut base = 0usize;
+        while base < n {
+            let take = (n - base).min(16);
+            for j in 0..take {
+                let item = &chunk[base + j];
+                msg_bufs[j] = build_msg_input(
+                    &item.label,
+                    item.counter,
+                    &item.sig.salt,
+                    &item.next_key_hash,
+                    item.tx_digest,
+                );
+            }
+            let digests = Blake3::hash_many(&msg_bufs[..take], &Sequential);
+            for j in 0..take {
+                msg_digests[base + j].copy_from_slice(&digests[j].as_ref()[..16]);
+            }
+            base += take;
+        }
     }
-    let msg_digests = Sha256::hash_many(&msg_bufs[..n], &Sequential);
 
     let mut ends = [[[0u8; 16]; HASH_CHAIN_CHAINS]; VERIFY_CHUNK_SIZE];
-    let mut prefixes = [[0u32; 6]; VERIFY_CHUNK_SIZE];
+    let mut sig_keys = [[[0u32; 16]; 8]; VERIFY_CHUNK_SIZE];
 
     #[derive(Clone, Copy, Default)]
     struct ChainJob {
@@ -759,14 +779,13 @@ fn verify_hash_chain_chunk_all(chunk: &[HashChainVerifyItem<'_>]) -> bool {
     let mut bucket_counts = [0u16; 256];
     let mut total_jobs = 0usize;
 
-    for (idx, (item, d)) in chunk.iter().zip(&msg_digests).enumerate() {
-        let mut digits = [0u8; 16];
-        digits.copy_from_slice(&d.as_ref()[..16]);
-        if digit_sum(&digits) != HASH_CHAIN_TARGET_SUM {
+    for (idx, (item, digits)) in chunk.iter().zip(&msg_digests[..n]).enumerate() {
+        if digit_sum(digits) != HASH_CHAIN_TARGET_SUM {
             return false;
         }
         ends[idx] = item.sig.chains;
-        prefixes[idx] = prefix_words(&item.label, item.counter);
+        let pfx = prefix_words(&item.label, item.counter);
+        Blake3::derive_chain_keys_x16(&pfx, &mut sig_keys[idx]);
         for (c_idx, &pos) in digits.iter().enumerate() {
             if pos < HASH_CHAIN_STEPS {
                 raw_jobs[total_jobs] = ChainJob {
@@ -807,11 +826,11 @@ fn verify_hash_chain_chunk_all(chunk: &[HashChainVerifyItem<'_>]) -> bool {
             next_job += 1;
             let ii = job.item_idx as usize;
             let ci = job.chain_idx as usize;
-            set_wots_lane(
+            set_wots_lane_from_keys(
                 &mut lanes,
                 lane,
-                &prefixes[ii],
-                job.chain_idx,
+                &sig_keys[ii],
+                ci,
                 job.start_pos,
                 &chunk[ii].sig.chains[ci],
             );
@@ -822,14 +841,14 @@ fn verify_hash_chain_chunk_all(chunk: &[HashChainVerifyItem<'_>]) -> bool {
         }
     }
 
-    while active_lanes >= 7 {
+    while active_lanes >= 2 {
         let mut min_step = u16::MAX;
         for &r in &lane_rem {
             if r > 0 && r < min_step {
                 min_step = r;
             }
         }
-        Sha256::step_wots_x16(&mut lanes, min_step as usize);
+        Blake3::step_wots_x16(&mut lanes, min_step as usize);
         for lane in 0..16 {
             let r = lane_rem[lane];
             if r > 0 {
@@ -845,11 +864,11 @@ fn verify_hash_chain_chunk_all(chunk: &[HashChainVerifyItem<'_>]) -> bool {
                         next_job += 1;
                         let ii = job.item_idx as usize;
                         let ci = job.chain_idx as usize;
-                        set_wots_lane(
+                        set_wots_lane_from_keys(
                             &mut lanes,
                             lane,
-                            &prefixes[ii],
-                            job.chain_idx,
+                            &sig_keys[ii],
+                            ci,
                             job.start_pos,
                             &chunk[ii].sig.chains[ci],
                         );
@@ -874,23 +893,30 @@ fn verify_hash_chain_chunk_all(chunk: &[HashChainVerifyItem<'_>]) -> bool {
             let ci = lane_chain[lane] as usize;
             let mut cur = [0u8; 16];
             extract_wots_lane(&lanes, lane, &mut cur);
-            let cur_pos = (lanes.w6_hi[lane] >> 16) as u8;
-            let counter_be = chunk[ii].counter.to_be_bytes();
-            let mut blk = build_step_block(&chunk[ii].label, &counter_be, ci as u8, cur_pos, &cur);
-            Sha256::step_chain_single(&mut blk, 25, 26, r as usize);
-            ends[ii][ci].copy_from_slice(&blk[26..42]);
+            let key = extract_wots_key(&lanes, lane);
+            let mut buf = build_step_buf(lanes.pos[lane], &cur);
+            Blake3::step_chain_single(&key, &mut buf, r as usize);
+            ends[ii][ci].copy_from_slice(&buf[44..60]);
         }
     }
 
-    let mut pk_bufs = [[0u8; PK_INPUT_LEN]; VERIFY_CHUNK_SIZE];
-    for (idx, item) in chunk.iter().enumerate() {
-        pk_bufs[idx] = build_pk_input(&item.label, item.counter, &ends[idx]);
+    let mut pk_bufs = [[0u8; PK_INPUT_LEN]; 16];
+    let mut base = 0usize;
+    while base < n {
+        let take = (n - base).min(16);
+        for j in 0..take {
+            let item = &chunk[base + j];
+            pk_bufs[j] = build_pk_input(&item.label, item.counter, &ends[base + j]);
+        }
+        let digests = Blake3::hash_many(&pk_bufs[..take], &Sequential);
+        for j in 0..take {
+            if digests[j].as_ref()[..16] != chunk[base + j].expected_key_hash {
+                return false;
+            }
+        }
+        base += take;
     }
-    let pk_digests = Sha256::hash_many(&pk_bufs[..n], &Sequential);
-    pk_digests
-        .iter()
-        .enumerate()
-        .all(|(idx, pk_d)| pk_d.as_ref()[..16] == chunk[idx].expected_key_hash)
+    true
 }
 
 /// Returns true iff every WOTS+C signature in items is valid.
@@ -906,6 +932,51 @@ pub fn verify_hash_chain_all_parallel<S: Strategy>(
     }
     let chunks: Vec<&[HashChainVerifyItem<'_>]> = items.chunks(VERIFY_CHUNK_SIZE).collect();
     let results = strategy.map_collect_vec(&chunks, |chunk| verify_hash_chain_chunk_all(chunk));
+    results.into_iter().all(|ok| ok)
+}
+
+/// Returns true iff every owned WOTS+C signature item is valid (for background parallel verification).
+pub fn verify_hash_chain_owned_all_parallel<S: Strategy>(
+    items: &[OwnedHashChainVerifyItem],
+    strategy: &S,
+) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    let chunks: Vec<&[OwnedHashChainVerifyItem]> = items.chunks(VERIFY_CHUNK_SIZE).collect();
+    let verify_chunk = |chunk: &&[OwnedHashChainVerifyItem]| {
+        let borrowed: Vec<HashChainVerifyItem<'_>> = chunk.iter().map(|i| i.as_borrowed()).collect();
+        verify_hash_chain_chunk_all(&borrowed)
+    };
+    if chunks.len() <= 1 {
+        return verify_chunk(&chunks[0]);
+    }
+    let results = strategy.map_collect_vec(&chunks, verify_chunk);
+    results.into_iter().all(|ok| ok)
+}
+
+/// Parallel all-valid verification over pre-chunked owned WOTS+C items without flattening.
+pub fn verify_hash_chain_owned_chunks_parallel<S: Strategy>(
+    groups: &[Vec<OwnedHashChainVerifyItem>],
+    strategy: &S,
+) -> bool {
+    let chunks: Vec<&[OwnedHashChainVerifyItem]> = groups
+        .iter()
+        .flat_map(|g| g.chunks(VERIFY_CHUNK_SIZE))
+        .filter(|c| !c.is_empty())
+        .collect();
+    if chunks.is_empty() {
+        return true;
+    }
+    let verify_chunk = |chunk: &&[OwnedHashChainVerifyItem]| {
+        let borrowed: Vec<HashChainVerifyItem<'_>> =
+            chunk.iter().map(OwnedHashChainVerifyItem::as_borrowed).collect();
+        verify_hash_chain_chunk_all(&borrowed)
+    };
+    if chunks.len() <= 1 {
+        return verify_chunk(&chunks[0]);
+    }
+    let results = strategy.map_collect_vec(&chunks, verify_chunk);
     results.into_iter().all(|ok| ok)
 }
 
@@ -1114,6 +1185,8 @@ impl HashChainKeyRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_cryptography::Sha256;
+    use commonware_parallel::Sequential;
     use commonware_codec::{Copying, DecodeExt as _, Encode as _};
     use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
     use std::num::NonZeroUsize;

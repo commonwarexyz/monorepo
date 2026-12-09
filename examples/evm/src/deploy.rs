@@ -19,6 +19,7 @@ use crate::{
     consensus::FalconValidatorKey,
     types::{
         DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_CHAIN_ID, DEFAULT_TERM_LENGTH,
+        MAX_BLOCK_BODY_BYTES,
     },
 };
 use alloy_primitives::Address;
@@ -143,6 +144,10 @@ const fn default_block_gas_limit() -> u64 {
     DEFAULT_BLOCK_GAS_LIMIT
 }
 
+const fn default_max_block_body_bytes() -> usize {
+    MAX_BLOCK_BODY_BYTES
+}
+
 /// Complete YAML configuration loaded by `commonware-evm --config <file>`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
@@ -158,6 +163,9 @@ pub struct NodeConfig {
     /// Block gas limit enforced during block building and verification.
     #[serde(default = "default_block_gas_limit")]
     pub block_gas_limit: u64,
+    /// Maximum encoded transaction body bytes per block (clamped to `MAX_BLOCK_BODY_BYTES`).
+    #[serde(default = "default_max_block_body_bytes")]
+    pub max_block_body_bytes: usize,
     /// Genesis Validator Set precompile administrator address.
     pub admin_address: Address,
     /// Primary consensus validators (identical across every node).
@@ -499,6 +507,7 @@ pub fn generate_local_bundle(
             blocks_per_epoch: spec.blocks_per_epoch,
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             admin_address: keys.admin_address,
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
@@ -538,6 +547,7 @@ pub fn generate_local_bundle(
             blocks_per_epoch: spec.blocks_per_epoch,
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             admin_address: keys.admin_address,
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
@@ -577,6 +587,7 @@ pub fn generate_local_bundle(
             blocks_per_epoch: spec.blocks_per_epoch,
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             admin_address: keys.admin_address,
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
@@ -614,6 +625,7 @@ pub fn generate_local_bundle(
             blocks_per_epoch: spec.blocks_per_epoch,
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             admin_address: keys.admin_address,
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
@@ -716,6 +728,7 @@ pub fn generate_remote_bundle(
             blocks_per_epoch: spec.blocks_per_epoch,
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             admin_address: keys.admin_address,
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
@@ -746,6 +759,7 @@ pub fn generate_remote_bundle(
             blocks_per_epoch: spec.blocks_per_epoch,
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             admin_address: keys.admin_address,
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
@@ -780,6 +794,7 @@ pub fn generate_remote_bundle(
             blocks_per_epoch: spec.blocks_per_epoch,
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             admin_address: keys.admin_address,
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
@@ -810,6 +825,7 @@ pub fn generate_remote_bundle(
             blocks_per_epoch: spec.blocks_per_epoch,
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             admin_address: keys.admin_address,
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
