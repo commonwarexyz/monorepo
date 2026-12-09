@@ -2201,6 +2201,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-cryptography-ml-kem"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "aws-lc-sys",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "rstest",
+ "zeroize",
+]
+
+[[package]]
 name = "commonware-deployer"
 version = "2026.11.0"
 dependencies = [
