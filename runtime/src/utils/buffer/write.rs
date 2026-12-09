@@ -123,7 +123,8 @@ impl<B: Blob> Snapshot<B> {
     }
 
     /// Reads exactly `len` bytes at `offset`, failing with [Error::BlobInsufficientLength] if
-    /// any of them lies past the view.
+    /// any of them lies past the view. A zero-length read succeeds past the view unless the
+    /// underlying blob rejects `offset` with [Error::OffsetOverflow].
     pub async fn read_at(
         &self,
         offset: u64,
@@ -133,7 +134,7 @@ impl<B: Blob> Snapshot<B> {
         let end = offset
             .checked_add(len as u64)
             .ok_or(Error::OffsetOverflow)?;
-        if end > self.size {
+        if len != 0 && end > self.size {
             return Err(Error::BlobInsufficientLength);
         }
         self.blob.read_at(offset, len, options).await

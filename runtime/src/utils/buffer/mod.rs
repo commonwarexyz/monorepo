@@ -1323,7 +1323,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (blob, size) = context.open("partition", b"zero_len_probe").await.unwrap();
-            let mut writer = Write::new(blob, size, NZUsize!(8));
+            let mut writer = Write::new(Arc::new(blob), size, NZUsize!(8));
             writer = writer.write_at(0, b"abc").await.unwrap();
 
             // A zero-length read succeeds at every offset, including past the end.
@@ -1334,6 +1334,27 @@ mod tests {
 
             // A nonempty read past the end still fails.
             let err = writer.read_at(3, 1).await.unwrap_err();
+            assert!(matches!(err, Error::BlobInsufficientLength));
+
+            // A snapshot over the synced prefix follows the same rule.
+            writer = writer.sync().await.unwrap();
+            let snapshot = writer.try_snapshot().unwrap();
+            for offset in [0, 3, 4, i64::MAX as u64 + 1] {
+                let empty = snapshot
+                    .read_at(offset, 0, ReadOptions::default())
+                    .await
+                    .unwrap();
+                assert!(empty.is_empty(), "snapshot offset={offset}");
+            }
+            let err = snapshot
+                .read_at(u64::MAX, 0, ReadOptions::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::OffsetOverflow));
+            let err = snapshot
+                .read_at(3, 1, ReadOptions::default())
+                .await
+                .unwrap_err();
             assert!(matches!(err, Error::BlobInsufficientLength));
         });
     }

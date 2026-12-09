@@ -147,7 +147,8 @@ impl<B: Blob> Sealed<B> {
     /// Reads up to `len` bytes starting at `offset`, but only as many as are available.
     ///
     /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns
-    /// an error if no bytes are available at the given offset.
+    /// an error if `len` is non-zero and no bytes are available at the given offset. A zero-length
+    /// read succeeds at any offset.
     ///
     /// # Panics
     ///

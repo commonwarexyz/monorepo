@@ -736,8 +736,10 @@ stability_scope!(BETA {
     /// # Names
     ///
     /// Partition names must be non-empty and contain only ASCII alphanumeric
-    /// characters, dashes (`-`), or underscores (`_`). Names containing other
-    /// characters (e.g., `/`, `.`, spaces) will return an error. On case-insensitive
+    /// characters, dashes (`-`), or underscores (`_`). An empty partition name or one
+    /// containing other characters (e.g., `/`, `.`, spaces) returns
+    /// [Error::PartitionNameInvalid], which takes precedence over the length and
+    /// empty-blob-name checks below when a request violates both. On case-insensitive
     /// filesystems, partition names that differ only by letter case must not both
     /// be used.
     ///

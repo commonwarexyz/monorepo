@@ -228,7 +228,8 @@ impl<B: Blob> View<'_, B> {
     /// Reads up to `len` bytes starting at `offset`, but only as many as are available.
     ///
     /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns an
-    /// error if no bytes are available at the given offset.
+    /// error if `len` is non-zero and no bytes are available at the given offset. A zero-length
+    /// read succeeds at any offset.
     ///
     /// # Panics
     ///
@@ -514,7 +515,7 @@ mod tests {
     #[test]
     fn test_zero_length_reads_succeed_past_end() {
         deterministic::Runner::default().start(|context| async move {
-            let cache = super::CacheRef::new(PAGE_SIZE, NZUsize!(1));
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(1));
             let (blob, size) = context
                 .open("test_partition", b"zero_length")
                 .await

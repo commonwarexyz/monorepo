@@ -118,10 +118,13 @@ pub struct Config {
     /// Failure rate for `open_versioned` operations.
     pub open_rate: Option<Probability>,
 
-    /// Failure rate for non-empty reads. An empty read, or one that ends past the largest file
-    /// offset, is never faulted and draws nothing from the fault RNG, so the inner blob still
-    /// returns [Error::OffsetOverflow] for such a range. A faulted read returns the injected error
-    /// even if its range ends past the end of the blob.
+    /// Failure rate for non-empty reads. An empty read, or a read whose logical end exceeds the
+    /// largest file offset (`i64::MAX`), is never faulted and draws nothing from the fault RNG.
+    /// Non-empty reads past that offset still return [Error::OffsetOverflow] from the inner blob,
+    /// while empty reads succeed unless adding the header overflows `u64`. On backends whose header
+    /// size is opaque to the injector, a non-empty read ending within a header's length below
+    /// `i64::MAX` can still draw a fault. A faulted read returns the injected error even if its
+    /// range ends past the end of the blob.
     pub read_rate: Option<Probability>,
 
     /// Failure and byte-retention configuration for `write_at` operations.
@@ -420,9 +423,9 @@ impl Oracle {
 
 /// A storage wrapper that injects deterministic faults based on configuration.
 ///
-/// Uses a shared RNG for determinism. An injected fault can take precedence over the inner
-/// storage's validation of names, and of a range that ends within a header's length below the
-/// largest file offset.
+/// Uses a shared RNG for determinism. Names are validated before sampling faults. An injected
+/// fault can still take precedence over the inner storage's validation of a range that ends within
+/// a header's length below the largest file offset.
 #[derive(Clone)]
 pub struct Storage<S: crate::Storage> {
     inner: S,
@@ -500,6 +503,7 @@ impl<S: crate::Storage> Storage<S> {
         partition: &str,
         name: Option<&[u8]>,
     ) -> Result<Retired<S::Blob>, Error> {
+        super::validate_names(partition, name)?;
         if self.ctx.should_fail(Op::Remove) {
             return Err(injected_io_error().into());
         }
@@ -604,6 +608,7 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        super::validate_names(partition, Some(name))?;
         if self.ctx.should_fail(Op::Open) {
             return Err(injected_io_error().into());
         }
@@ -622,6 +627,7 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
+        super::validate_names(partition, None)?;
         if self.ctx.should_fail(Op::Scan) {
             return Err(injected_io_error().into());
         }
@@ -2980,5 +2986,42 @@ mod tests {
 
         let (_, size) = h.inner.open("partition", b"test").await.unwrap();
         assert_eq!(size, 0);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_names_reject_before_namespace_faults() {
+        let h = Harness::new(
+            Config::default()
+                .open(probability!(1.0))
+                .remove(probability!(1.0))
+                .scan(probability!(1.0)),
+        );
+        let long_partition = "p".repeat(256);
+        let long_name = [0xab; 128];
+
+        assert!(matches!(
+            h.storage.open("bad/partition", b"").await,
+            Err(Error::PartitionNameInvalid(_))
+        ));
+        assert!(matches!(
+            h.storage.open("partition", b"").await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            h.storage.open(&long_partition, b"blob").await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            h.storage.remove("partition", Some(b"")).await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            h.storage.remove("partition", Some(&long_name)).await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            h.storage.scan(&long_partition).await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
     }
 }
