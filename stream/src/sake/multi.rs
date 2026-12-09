@@ -134,7 +134,7 @@ impl Suite {
     ) -> Result<(Arc<dyn Any + Send + Sync>, Version), Error> {
         Ok((
             self.peer_key(mode, peer)?,
-            self.kind.version(|| mode.keyed(local), mode.version()),
+            self.kind.version(|| mode.keyed(local), mode.version())?,
         ))
     }
 
@@ -755,10 +755,10 @@ mod tests {
         assert_connected(outcome, &name(0), &labeled(0, kind));
     }
 
-    /// Checks that a peer named by a label and a peer named by its key connect whatever version
-    /// the keyed suite names, whichever dials. The label makes both run V2.
+    /// Checks that a peer named by a label connects to a peer named by its key under an explicit
+    /// V2 suite and rejects V0 or V1 instead of inventing a scheme byte.
     #[rstest]
-    fn test_a_label_overrides_the_registered_version(
+    fn test_labeled_peer_requires_v2_for_keyed_peer(
         #[values(None, Some(Version::V0), Some(Version::V1), Some(Version::V2(0)))] version: Option<
             Version,
         >,
@@ -767,6 +767,7 @@ mod tests {
         let kinds = [Kind::Ed25519];
         let by_label = multi(label(0), 0, &kinds);
         let by_key = multi(key(1), 1, &kinds);
+        let expects_ok = matches!(version, Some(Version::V2(_)));
         if label_dials {
             let outcome = handshake(
                 by_label,
@@ -775,7 +776,11 @@ mod tests {
                 by_key,
                 vec![labeled(0, Kind::Ed25519)],
             );
-            assert_connected(outcome, &label(0), &labeled(0, Kind::Ed25519));
+            if expects_ok {
+                assert_connected(outcome, &label(0), &labeled(0, Kind::Ed25519));
+            } else {
+                assert!(matches!(outcome.0, Err(Error::UnableToDecode(_))));
+            }
         } else {
             let outcome = handshake(
                 by_key,
@@ -784,7 +789,11 @@ mod tests {
                 by_label,
                 vec![keyed(version)],
             );
-            assert_connected(outcome, &key(1), &keyed(version));
+            if expects_ok {
+                assert_connected(outcome, &key(1), &keyed(version));
+            } else {
+                assert!(matches!(outcome.1, Err(Error::UnableToDecode(_))));
+            }
         }
     }
 
@@ -1358,9 +1367,8 @@ mod tests {
 
     /// Checks that a handshake relayed between two names that share a key is rejected at the
     /// listener's first check. The first relay fails only if the listener's name is committed,
-    /// the second only if the dialer's is, and the third only if a peer named by a label runs
-    /// V2 whatever version it registered. The V1 dialer of the third claims no scheme, so the
-    /// listener refuses it before it reads the `Syn`.
+    /// the second only if the dialer's is, and the third only if a peer named by a label refuses
+    /// V1 before it reads the `Syn`.
     #[rstest]
     fn test_a_relay_between_names_is_rejected(
         #[values(false, true)] stacked: bool,
@@ -1369,7 +1377,7 @@ mod tests {
         let outcome = relay(stacked, kind);
         if matches!(kind, Relay::Squatted) {
             assert!(outcome.0.is_err());
-            assert!(matches!(outcome.1, Err(Error::UnacceptedScheme(None))));
+            assert!(matches!(outcome.1, Err(Error::UnableToDecode(_))));
         } else {
             assert_rejected(outcome);
         }
@@ -1377,8 +1385,8 @@ mod tests {
 
     /// Checks that a peer is named by its key per configuration. Two secp256r1 schemes encode
     /// keys alike, so a name can be the key of either. A peer named by its standard key that
-    /// holds another recoverable key is named by a label under the recoverable configuration.
-    /// It runs V2 there, even with a dialer it registers at V1.
+    /// holds another recoverable key is named by a label under the recoverable configuration,
+    /// so it rejects V1 there and connects only under an explicit V2 scheme.
     #[test]
     fn test_a_peer_is_keyed_per_configuration() {
         // Names are standard keys. A recoverable key has the same encoding.
@@ -1411,20 +1419,30 @@ mod tests {
         );
         assert_eq!(dialed.unwrap().summarize(), listened.unwrap().2.summarize());
 
-        // A listener named by its standard key holds another recoverable key. The dialer
-        // registers that key under the listener's name and so runs V2. The listener registers
-        // the dialer at V1 and runs V2 too, because its own name is not its recoverable key.
+        // A listener named by its standard key holds another recoverable key, so under the
+        // recoverable configuration it is named by a label: V1 is rejected, while V2 connects.
         let standard = secp256r1::PrivateKey::from_seed(2);
-        let listener: Multi<Wide> =
+        let make_listener = || -> Multi<Wide> {
             Multi::new(standard.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
                 .with(standard.clone(), X25519, Version::V1)
-                .with(signer(1), X25519, Version::V1);
+                .with(signer(1), X25519, Version::V1)
+        };
+        let (_, listened) = handshake(
+            dialer(),
+            standard.public_key(),
+            Suite::labeled(signer(1).public_key(), &X25519, 0),
+            make_listener(),
+            vec![suite],
+        );
+        assert!(matches!(listened, Err(Error::UnableToDecode(_))));
+
+        let v2_suite = Suite::keyed::<recoverable::PublicKey, _>(&X25519, Some(Version::V2(0)));
         let (dialed, listened) = handshake(
             dialer(),
             standard.public_key(),
             Suite::labeled(signer(1).public_key(), &X25519, 0),
-            listener,
-            vec![suite],
+            make_listener(),
+            vec![v2_suite],
         );
         assert_eq!(dialed.unwrap().summarize(), listened.unwrap().2.summarize());
     }
