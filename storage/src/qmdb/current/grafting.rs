@@ -67,10 +67,11 @@ use crate::{
     },
     qmdb,
 };
-use commonware_cryptography::Hasher;
-use commonware_parallel::Strategy;
+use commonware_codec::FixedSize;
+use commonware_cryptography::{Digest, Hasher};
+use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::bitmap::BitMap;
-use core::{cmp::Ordering, marker::PhantomData};
+use core::{cmp::Ordering, marker::PhantomData, num::NonZeroUsize};
 use tracing::debug;
 
 /// Get the grafting height for a bitmap with chunk size determined by N.
@@ -119,18 +120,136 @@ fn grafted_leaf_digest<H: Hasher>(
     }
 }
 
+#[inline(never)]
+fn grafted_leaf_digests_64<H: Hasher, const N: usize>(
+    slice: &[(usize, H::Digest, [u8; N])],
+) -> alloc::vec::Vec<(usize, H::Digest)> {
+    let mut out = alloc::vec::Vec::with_capacity(slice.len());
+    let mut bufs = [[0u8; 64]; 16];
+    let mut slot_pos = [0usize; 16];
+    let mut pending = 0usize;
+    for &(chunk_idx, ops_root, chunk) in slice {
+        if chunk.iter().all(|&b| b == 0) {
+            out.push((chunk_idx, ops_root));
+            continue;
+        }
+        let pos = out.len();
+        out.push((chunk_idx, H::Digest::EMPTY));
+        bufs[pending][..32].copy_from_slice(&chunk);
+        bufs[pending][32..64].copy_from_slice(ops_root.as_ref());
+        slot_pos[pending] = pos;
+        pending += 1;
+        if pending == 16 {
+            let digests = H::hash_many(&bufs[..16], &Sequential);
+            for i in 0..16 {
+                out[slot_pos[i]].1 = digests[i];
+            }
+            pending = 0;
+        }
+    }
+    if pending >= 4 {
+        let digests = H::hash_many(&bufs[..pending], &Sequential);
+        for i in 0..pending {
+            out[slot_pos[i]].1 = digests[i];
+        }
+    } else if pending > 0 {
+        let hasher = qmdb::hasher::<H>();
+        for i in 0..pending {
+            out[slot_pos[i]].1 = hasher.digest(&bufs[i]);
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn grafted_leaf_digests_generic<H: Hasher, const N: usize>(
+    slice: &[(usize, H::Digest, [u8; N])],
+) -> alloc::vec::Vec<(usize, H::Digest)> {
+    let digest_size = <H::Digest as FixedSize>::SIZE;
+    let msg_len = N + digest_size;
+    let mut out = alloc::vec::Vec::with_capacity(slice.len());
+    let mut scratch = alloc::vec::Vec::with_capacity(msg_len * 16);
+    let mut slot_pos = [0usize; 16];
+    let mut pending = 0usize;
+    for &(chunk_idx, ops_root, chunk) in slice {
+        if chunk.iter().all(|&b| b == 0) {
+            out.push((chunk_idx, ops_root));
+            continue;
+        }
+        let pos = out.len();
+        out.push((chunk_idx, H::Digest::EMPTY));
+        scratch.extend_from_slice(&chunk);
+        scratch.extend_from_slice(ops_root.as_ref());
+        slot_pos[pending] = pos;
+        pending += 1;
+        if pending == 16 {
+            let mut slices: [&[u8]; 16] = [&[]; 16];
+            for (i, slot) in slices.iter_mut().enumerate() {
+                *slot = &scratch[i * msg_len..(i + 1) * msg_len];
+            }
+            let digests = H::hash_many(&slices, &Sequential);
+            for i in 0..16 {
+                out[slot_pos[i]].1 = digests[i];
+            }
+            scratch.clear();
+            pending = 0;
+        }
+    }
+    if pending >= 4 {
+        let mut slices: [&[u8]; 16] = [&[]; 16];
+        for (i, slot) in slices[..pending].iter_mut().enumerate() {
+            *slot = &scratch[i * msg_len..(i + 1) * msg_len];
+        }
+        let digests = H::hash_many(&slices[..pending], &Sequential);
+        for i in 0..pending {
+            out[slot_pos[i]].1 = digests[i];
+        }
+    } else if pending > 0 {
+        let hasher = qmdb::hasher::<H>();
+        for i in 0..pending {
+            out[slot_pos[i]].1 = hasher.digest(&scratch[i * msg_len..(i + 1) * msg_len]);
+        }
+    }
+    out
+}
+
 /// Compute the grafted leaf digest of each resolved `(chunk_idx, chunk_ops_digest, chunk)` triple.
 pub(super) fn grafted_leaf_digests<H: Hasher, S: Strategy, const N: usize>(
     strategy: &S,
     inputs: Vec<(usize, H::Digest, [u8; N])>,
 ) -> Vec<(usize, H::Digest)> {
-    strategy.map_init_collect_vec(
-        inputs,
-        || qmdb::hasher::<H>(),
-        |h, (chunk_idx, chunk_ops_digest, chunk)| {
-            (chunk_idx, grafted_leaf_digest(h, &chunk, chunk_ops_digest))
-        },
-    )
+    if inputs.len() < 4 {
+        let hasher = qmdb::hasher::<H>();
+        return inputs
+            .into_iter()
+            .map(|(chunk_idx, ops_root, chunk)| {
+                (chunk_idx, grafted_leaf_digest(&hasher, &chunk, ops_root))
+            })
+            .collect();
+    }
+    let use_64 = N == 32 && <H::Digest as FixedSize>::SIZE == 32;
+    let parts = strategy.run_batches(inputs.len(), NonZeroUsize::MIN, 1, |batches| {
+        batches.map_collect_vec(
+            |ranges| ranges,
+            |range| {
+                let slice = &inputs[range];
+                if use_64 {
+                    grafted_leaf_digests_64::<H, N>(slice)
+                } else {
+                    grafted_leaf_digests_generic::<H, N>(slice)
+                }
+            },
+        )
+    });
+    let mut iter = parts.into_iter();
+    let Some(mut first) = iter.next() else {
+        return alloc::vec::Vec::new();
+    };
+    first.reserve(inputs.len().saturating_sub(first.len()));
+    for part in iter {
+        first.extend(part);
+    }
+    first
 }
 
 /// Return the number of root peaks whose covered leaves end on or before `inactivity_floor`, while
@@ -241,6 +360,35 @@ impl<F: Graftable, H: HasherTrait<F>> GraftedHasher<F, H> {
             _family: PhantomData,
         }
     }
+
+    #[inline(never)]
+    fn node_digest_many_batched(
+        &self,
+        nodes: &[(Position<F>, H::Digest, H::Digest)],
+        out: &mut [H::Digest],
+    ) {
+        if nodes.len() <= 16 {
+            let mut mapped = [(Position::new(0), H::Digest::EMPTY, H::Digest::EMPTY); 16];
+            for (dst, &(pos, left, right)) in mapped.iter_mut().zip(nodes) {
+                *dst = (
+                    grafted_to_ops_pos::<F>(pos, self.grafting_height),
+                    left,
+                    right,
+                );
+            }
+            self.inner.node_digest_many(&mapped[..nodes.len()], out);
+            return;
+        }
+        let mut mapped = alloc::vec::Vec::with_capacity(nodes.len());
+        for &(pos, left, right) in nodes {
+            mapped.push((
+                grafted_to_ops_pos::<F>(pos, self.grafting_height),
+                left,
+                right,
+            ));
+        }
+        self.inner.node_digest_many(&mapped, out);
+    }
 }
 
 impl<F: Graftable, H: HasherTrait<F>> HasherTrait<F> for GraftedHasher<F, H> {
@@ -284,6 +432,30 @@ impl<F: Graftable, H: HasherTrait<F>> HasherTrait<F> for GraftedHasher<F, H> {
                 right_right,
             ),
         ])
+    }
+
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        assert_eq!(nodes.len(), out.len());
+        if nodes.len() < 4 {
+            let (pairs, rem) = nodes.as_chunks::<2>();
+            let (out_pairs, out_rem) = out.as_chunks_mut::<2>();
+            for (pair, dst) in pairs.iter().zip(out_pairs) {
+                let (l, r) = self.node_digest_pair([
+                    (pair[0].0, &pair[0].1, &pair[0].2),
+                    (pair[1].0, &pair[1].1, &pair[1].2),
+                ]);
+                *dst = [l, r];
+            }
+            if let ([(pos, left, right)], [dst]) = (rem, out_rem) {
+                *dst = self.node_digest(*pos, left, right);
+            }
+            return;
+        }
+        self.node_digest_many_batched(nodes, out);
     }
 }
 

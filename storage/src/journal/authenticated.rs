@@ -728,7 +728,10 @@ where
             batches.push(&batch.items);
         }
         if !batches.is_empty() {
-            (self.journal, _) = self.journal.append_many(Many::Nested(&batches)).await?;
+            (self.journal, _) = self
+                .journal
+                .append_many_with_strategy(Many::Nested(&batches), self.merkle.strategy())
+                .await?;
         }
 
         self.merkle = self.merkle.apply_batch(&batch.inner)?;

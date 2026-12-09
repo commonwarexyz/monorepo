@@ -34,7 +34,7 @@ use commonware_utils::{
     Widen,
     bitmap::{self, Readable as _},
 };
-use core::{borrow::Borrow, ops::Range};
+use core::{borrow::Borrow, num::NonZeroUsize, ops::Range};
 use std::sync::Arc;
 
 /// Speculative chunk-level bitmap overlay: materialized bytes for every chunk that differs from
@@ -736,46 +736,161 @@ where
 /// search back through ancestors to find the most recent active location, and if none exists, we
 /// clear the key's database location (`base_old_loc`).
 #[allow(clippy::type_complexity)]
-fn build_chunk_overlay<F: Graftable, K: Ord, B: bitmap::Readable<N>, const N: usize>(
+fn build_chunk_overlay<
+    F: Graftable,
+    K: Ord + Send + Sync,
+    B: bitmap::Readable<N> + Sync,
+    S: Strategy,
+    const N: usize,
+>(
     base: &B,
     batch_len: usize,
     batch_base: u64,
     diff: &[(K, DiffEntry<F>)],
     ancestor_diffs: &[Arc<Vec<(K, DiffEntry<F>)>>],
+    strategy: &S,
 ) -> ChunkOverlay<N> {
     let total_bits = base.len() + batch_len as u64;
-    let appended_chunks = (batch_len as u64).div_ceil(ChunkOverlay::<N>::CHUNK_BITS) as usize;
+    let chunk_bits = ChunkOverlay::<N>::CHUNK_BITS;
+    let appended_chunks = (batch_len as u64).div_ceil(chunk_bits) as usize;
     let mut overlay = ChunkOverlay::new(base, total_bits, diff.len() + appended_chunks + 1);
 
-    // 1. Commit (last op) is always active.
     let commit_loc = batch_base + batch_len as u64 - 1;
-    overlay.set_bit(base, commit_loc);
 
-    // 2. Inactivate previous Commit.
-    overlay.clear_bit(base, batch_base - 1);
+    // 1. Set active bits + clear superseded locations from the diff.
+    // Every set bit lies in [batch_base, batch_base + batch_len) while every cleared bit lies
+    // strictly below batch_base, so bit operations across disjoint key-sorted partitions of diff
+    // commute and produce identical chunk bytes.
+    const PARALLEL_DIFF_THRESHOLD: usize = 2048;
+    if diff.len() < PARALLEL_DIFF_THRESHOLD {
+        let mut ancestors = DiffCursors::new(ancestor_diffs.iter().map(|d| d.as_slice()));
+        for (key, entry) in diff {
+            if let Some(loc) = entry.loc()
+                && *loc >= batch_base
+                && *loc < batch_base + batch_len as u64
+            {
+                overlay.set_bit(base, *loc);
+            }
 
-    // 3. Set active bits + clear superseded locations from the diff. The diff is key-sorted,
-    // so ancestor resolution streams (one cursor per ancestor diff).
-    let mut ancestors = DiffCursors::new(ancestor_diffs.iter().map(|d| d.as_slice()));
-    for (key, entry) in diff {
-        // Set the active bit for this key's final location.
-        if let Some(loc) = entry.loc()
-            && *loc >= batch_base
-            && *loc < batch_base + batch_len as u64
-        {
-            overlay.set_bit(base, *loc);
+            let mut prev_loc = entry.base_old_loc();
+            if let Some(ancestor_entry) = ancestors.resolve(key) {
+                prev_loc = ancestor_entry.loc();
+            }
+            if let Some(old) = prev_loc {
+                overlay.clear_bit(base, *old);
+            }
         }
+    } else {
+        let batch_end = batch_base + batch_len as u64;
+        let first_set_chunk = bitmap::Prunable::<N>::to_chunk_index(batch_base);
+        let last_set_chunk = bitmap::Prunable::<N>::to_chunk_index(commit_loc);
+        let set_chunk_span = last_set_chunk - first_set_chunk + 1;
+        let pruned_chunks = overlay.parent.pruned_chunks;
 
-        // Clear the most recent superseded location. Older locations were already cleared by the
-        // ancestor batch that superseded them.
-        let mut prev_loc = entry.base_old_loc();
-        if let Some(ancestor_entry) = ancestors.resolve(key) {
-            prev_loc = ancestor_entry.loc();
+        const CLEAR_BUCKETS: usize = 32;
+        let partials: Vec<(Vec<[u8; N]>, [Vec<(usize, u8, u8)>; CLEAR_BUCKETS])> =
+            strategy.run_batches(diff.len(), NonZeroUsize::MIN, 1, |batches| {
+                batches.map_collect_vec(
+                    |ranges| ranges,
+                    |range| {
+                        let sub = &diff[range];
+                        let mut set_masks = vec![[0u8; N]; set_chunk_span];
+                        let per_bucket = (sub.len() / CLEAR_BUCKETS).max(8);
+                        let mut clear_buckets: [Vec<(usize, u8, u8)>; CLEAR_BUCKETS] =
+                            core::array::from_fn(|_| Vec::with_capacity(per_bucket));
+                        let mut ancestors = DiffCursors::new_from(
+                            ancestor_diffs.iter().map(|d| d.as_slice()),
+                            &sub[0].0,
+                        );
+                        for (key, entry) in sub {
+                            if let Some(loc) = entry.loc()
+                                && *loc >= batch_base
+                                && *loc < batch_end
+                            {
+                                let idx = bitmap::Prunable::<N>::to_chunk_index(*loc);
+                                let rel = (*loc % chunk_bits) as usize;
+                                set_masks[idx - first_set_chunk][rel / 8] |= 1 << (rel % 8);
+                            }
+
+                            let mut prev_loc = entry.base_old_loc();
+                            if let Some(ancestor_entry) = ancestors.resolve(key) {
+                                prev_loc = ancestor_entry.loc();
+                            }
+                            if let Some(old) = prev_loc {
+                                let idx = bitmap::Prunable::<N>::to_chunk_index(*old);
+                                if idx >= pruned_chunks {
+                                    let rel = (*old % chunk_bits) as usize;
+                                    clear_buckets[idx & (CLEAR_BUCKETS - 1)].push((
+                                        idx,
+                                        (rel / 8) as u8,
+                                        1u8 << (rel % 8),
+                                    ));
+                                }
+                            }
+                        }
+                        (set_masks, clear_buckets)
+                    },
+                )
+            });
+
+        // Merge dense set masks across workers, then reduce each disjoint clear bucket in parallel.
+        let mut combined_set = vec![[0u8; N]; set_chunk_span];
+        for (set_masks, _) in &partials {
+            for (dst, src) in combined_set.iter_mut().zip(set_masks.iter()) {
+                for b in 0..N {
+                    dst[b] |= src[b];
+                }
+            }
         }
-        if let Some(old) = prev_loc {
-            overlay.clear_bit(base, *old);
+        let parent_dims = overlay.parent;
+        let base_has_partial = !parent_dims.len.is_multiple_of(chunk_bits);
+        let bucket_indices: [usize; CLEAR_BUCKETS] = core::array::from_fn(|i| i);
+        let cleared_buckets: Vec<Vec<(usize, [u8; N])>> =
+            strategy.map_collect_vec(&bucket_indices, |&b_idx| {
+                let est: usize = partials.iter().map(|(_, cb)| cb[b_idx].len()).sum();
+                let mut local: AHashMap<usize, [u8; N]> = AHashMap::with_capacity(est);
+                for (_, cb) in &partials {
+                    for &(idx, byte_off, bit_mask) in &cb[b_idx] {
+                        let mask = local.entry(idx).or_insert([0u8; N]);
+                        mask[byte_off as usize] |= bit_mask;
+                    }
+                }
+                let mut resolved = Vec::with_capacity(local.len());
+                for (idx, mask) in local {
+                    let mut chunk = if idx < parent_dims.complete_chunks {
+                        base.get_chunk(idx)
+                    } else if idx == parent_dims.complete_chunks && base_has_partial {
+                        base.last_chunk().0
+                    } else {
+                        bitmap::BitMap::<N>::EMPTY_CHUNK
+                    };
+                    for b in 0..N {
+                        chunk[b] &= !mask[b];
+                    }
+                    resolved.push((idx, chunk));
+                }
+                resolved
+            });
+        let total_cleared: usize = cleared_buckets.iter().map(Vec::len).sum();
+        overlay.chunks.reserve(total_cleared);
+        for bucket in cleared_buckets {
+            for (idx, chunk) in bucket {
+                overlay.chunks.insert(idx, chunk);
+            }
+        }
+        for (offset, mask) in combined_set.into_iter().enumerate() {
+            if mask.iter().any(|&b| b != 0) {
+                let chunk = overlay.chunk_mut(base, first_set_chunk + offset);
+                for b in 0..N {
+                    chunk[b] |= mask[b];
+                }
+            }
         }
     }
+
+    // 2. Commit (last op) is always active; inactivate previous Commit.
+    overlay.set_bit(base, commit_loc);
+    overlay.clear_bit(base, batch_base - 1);
 
     // Ensure all new complete chunks beyond the parent are materialized, so downstream consumers
     // don't read from the parent and panic on out-of-range indices. Uses chunk_mut to inherit the
@@ -860,6 +975,7 @@ where
         batch_base,
         &inner.diff,
         &inner.ancestor_diffs,
+        &db.strategy,
     );
 
     let grafting_height = grafting::height::<N>();
@@ -908,20 +1024,53 @@ where
             .copied()
             .filter(|&idx| idx < graftable_parent && idx >= pruned_chunks),
     );
-    chunk_indices_to_update.sort_unstable();
+    db.strategy
+        .sort_unstable_by(&mut chunk_indices_to_update, Ord::cmp);
 
     // Newly graftable chunks come last, in ascending order, so they append to the grafted tree as
     // its next leaves.
     let new_chunks = graftable_parent..graftable_overlay;
-    let mut graft_inputs = Vec::with_capacity(chunk_indices_to_update.len() + new_chunks.len());
-    for idx in chunk_indices_to_update.into_iter().chain(new_chunks) {
-        let chunk = overlay
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| bitmap.get_chunk(idx));
-        let digest = db.graft_roots.get_or_read::<F, N>(idx, &ops_tree)?;
-        graft_inputs.push((idx, digest, chunk));
-    }
+    chunk_indices_to_update.extend(new_chunks);
+    let graft_inputs = if chunk_indices_to_update.len() < 1024 {
+        let mut inputs = Vec::with_capacity(chunk_indices_to_update.len());
+        for idx in chunk_indices_to_update {
+            let chunk = overlay
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| bitmap.get_chunk(idx));
+            let digest = db.graft_roots.get_or_read::<F, N>(idx, &ops_tree)?;
+            inputs.push((idx, digest, chunk));
+        }
+        inputs
+    } else {
+        let parts = db.strategy.run_batches(
+            chunk_indices_to_update.len(),
+            NonZeroUsize::MIN,
+            1,
+            |batches| {
+                batches.map_collect_vec(
+                    |ranges| ranges,
+                    |range| {
+                        let mut out = Vec::with_capacity(range.len());
+                        for &idx in &chunk_indices_to_update[range] {
+                            let chunk = overlay
+                                .get(idx)
+                                .copied()
+                                .unwrap_or_else(|| bitmap.get_chunk(idx));
+                            let digest = db.graft_roots.get_or_read::<F, N>(idx, &ops_tree)?;
+                            out.push((idx, digest, chunk));
+                        }
+                        Ok::<_, Error<F>>(out)
+                    },
+                )
+            },
+        );
+        let mut inputs = Vec::with_capacity(chunk_indices_to_update.len());
+        for part in parts {
+            inputs.extend(part?);
+        }
+        inputs
+    };
 
     // Run graft hashing and the grafted batch's build and merkleization as one strategy job,
     // against a view of the DB's grafted tree. An empty graft set hashes nothing, so it
@@ -1509,7 +1658,8 @@ mod tests {
         ];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 4, 4, &diff, &[]);
+        let overlay =
+            build_chunk_overlay::<mmr::Family, K, _, _, N>(&base, 4, 4, &diff, &[], &Sequential);
 
         // Chunk 0 should have: bits 0-3 from base (all set), bit 4 set (key1), bits 5-6 false
         // (inactive), bit 7 set (Commit at loc 7). Also bit 3 cleared (previous commit).
@@ -1559,7 +1709,8 @@ mod tests {
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
         // Segment of 8 ops starting at 64; previous commit at loc 63.
-        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 8, 64, &diff, &[]);
+        let overlay =
+            build_chunk_overlay::<mmr::Family, K, _, _, N>(&base, 8, 64, &diff, &[], &Sequential);
 
         // Verify bits 5 and 10 are cleared in chunk 0.
         let c0 = overlay.get(0).expect("chunk 0 should be dirty");
@@ -1597,7 +1748,14 @@ mod tests {
         )];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 20, 20, &diff, &[]);
+        let overlay = build_chunk_overlay::<mmr::Family, K, _, _, N>(
+            &base,
+            20,
+            20,
+            &diff,
+            &[],
+            &Sequential,
+        );
 
         // Chunk 0 should be materialized and preserve the parent's first 20 bits.
         let c0 = overlay.get(0).expect("chunk 0 should be in overlay");

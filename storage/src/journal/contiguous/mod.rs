@@ -12,6 +12,7 @@
 //! recoverable.
 
 use super::Error;
+use commonware_parallel::Strategy;
 use commonware_runtime::{Handle, ReadOptions};
 use futures::{Stream, stream};
 use std::{future::Future, num::NonZeroUsize, ops::Range};
@@ -309,6 +310,17 @@ pub trait Mutable: Contiguous + Sized {
         self,
         items: Many<'_, Self::Item>,
     ) -> impl std::future::Future<Output = Result<(Self, u64), Error>> + Send;
+
+    /// Append items to the journal using `strategy` to parallelize encoding when supported.
+    ///
+    /// Returns [Error::EmptyAppend] if items is empty.
+    fn append_many_with_strategy<S: Strategy>(
+        self,
+        items: Many<'_, Self::Item>,
+        _strategy: &S,
+    ) -> impl std::future::Future<Output = Result<(Self, u64), Error>> + Send {
+        self.append_many(items)
+    }
 
     /// Prune items at positions strictly less than `min_position`.
     ///
