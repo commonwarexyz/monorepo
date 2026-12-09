@@ -8,8 +8,9 @@
 //! summary batch bounds, and durability ordering after every step, plus notarized/nullified
 //! convergence, view alignment, and tip finality after a fair suffix.
 //! Every step also checks that each candidate with `Q - f` honest `Finalize` votes lies on one
-//! chain with every honest decision, and that each honest floor above genesis has its record in the
-//! node's surviving journal. Under the signed-finalize variant, that record carries a certificate
+//! chain with every honest decision and has no fast rival in its view at any node, and that each
+//! honest floor above genesis has its record in the node's surviving journal. Under the
+//! signed-finalize variant, that record carries a certificate
 //! that verifies for the exact floor candidate, each certificate that faulty nodes hold privately
 //! verifies and lies on that chain too, and a node answers each peer at most once between two of
 //! its periodic ticks.
@@ -218,6 +219,8 @@ struct HonestNode<F: Finalizer> {
     answered: BTreeSet<Participant>,
     finalized: BTreeMap<View, Candidate<Sha256Digest>>,
     notarized: BTreeMap<View, BTreeSet<Id>>,
+    /// Candidates of every `Fast` record the node journaled.
+    fast: BTreeMap<View, BTreeSet<Id>>,
     nullified: BTreeSet<View>,
     /// Every activity the node reported in a completed turn.
     reports: Vec<Activity<Scheme<PublicKey, F>, Sha256Digest>>,
@@ -248,6 +251,7 @@ impl<F: Finalizer> HonestNode<F> {
             answered: BTreeSet::new(),
             finalized: BTreeMap::new(),
             notarized: BTreeMap::new(),
+            fast: BTreeMap::new(),
             nullified: BTreeSet::new(),
             reports: Vec::new(),
             blocked: BTreeMap::new(),
@@ -327,6 +331,8 @@ struct Sim<F: SimFinalizer = Unsigned> {
     tear: bool,
     /// Number of torn syncs.
     torn_syncs: usize,
+    /// Number of torn syncs of a turn with a `Fast` record.
+    torn_syncs_with_fast: usize,
     /// Honest nodes that cast or replayed an own `Finalize` vote, by candidate. These votes
     /// are never pruned from this record.
     lockers: BTreeMap<(View, Id), BTreeSet<usize>>,
@@ -413,6 +419,7 @@ impl<F: SimFinalizer> Sim<F> {
             tear_rng: ChaCha8Rng::seed_from_u64(seed ^ TORN_SYNC_SEED),
             tear: false,
             torn_syncs: 0,
+            torn_syncs_with_fast: 0,
             lockers: BTreeMap::new(),
             private_certs: Vec::new(),
             invalid_signature_blocks: 0,
@@ -491,6 +498,11 @@ impl<F: SimFinalizer> Sim<F> {
             // The node crashes during the sync of this turn and restarts. The checks of a
             // completed turn do not run for the crashed one.
             self.torn_syncs += 1;
+            self.torn_syncs_with_fast += usize::from(
+                outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::Record(Record::Fast { .. }))),
+            );
             let finalized = outputs
                 .iter()
                 .any(|o| matches!(o, Output::Record(Record::Finalized { .. })));
@@ -610,6 +622,15 @@ impl<F: SimFinalizer> Sim<F> {
                             }
                         }
                         Record::Certified { .. } => {}
+                        Record::Fast { candidate, .. } => {
+                            self.known_candidates
+                                .insert(candidate.id(), candidate.clone());
+                            self.nodes[idx]
+                                .fast
+                                .entry(candidate.view())
+                                .or_default()
+                                .insert(candidate.id());
+                        }
                         Record::Floor(candidate) => {
                             if F::TRANSFER.finalizations() {
                                 self.fail(&format!(
@@ -1024,10 +1045,11 @@ impl<F: SimFinalizer> Sim<F> {
         }
 
         // 4. Locks: a candidate c with Q - f honest Finalize(c) votes can reach a quorum with
-        //    the votes of f faulty nodes, also privately. No honest node nullifies its view or
-        //    notarizes another candidate there, and c lies on one chain with every honest
-        //    decision. Under the signed-finalize variant, the same holds for each certificate
-        //    that faulty nodes hold privately, and each of them verifies.
+        //    the votes of f faulty nodes, also privately. No honest node nullifies its view,
+        //    notarizes another candidate there, or latches another candidate as fast there, and
+        //    c lies on one chain with every honest decision. Under the signed-finalize variant,
+        //    the same holds for each certificate that faulty nodes hold privately, and each of
+        //    them verifies.
         let min_honest_lockers = self.nodes[0].state.quorum().saturating_sub(self.f);
         let mut locked: Vec<&Candidate<Sha256Digest>> = self
             .lockers
@@ -1048,6 +1070,16 @@ impl<F: SimFinalizer> Sim<F> {
             let v = c.view();
             let id = c.id();
             for node in &self.nodes {
+                if node
+                    .fast
+                    .get(&v)
+                    .is_some_and(|ids| ids.iter().any(|other| *other != id))
+                {
+                    self.fail(&format!(
+                        "VIEW SAFETY VIOLATION in v{v}: node {} latched fast beside locked {id}",
+                        node.id
+                    ));
+                }
                 if node.nullified.contains(&v) || node.state.is_nullified(v) {
                     self.fail(&format!(
                         "VIEW SAFETY VIOLATION in v{}: node {} nullified a locked view",
@@ -3450,10 +3482,11 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
 
 /// General lossy adversarial simulation across n = 4, 5, 6, 7, 10 with `seeds_per_n` seeds for
 /// each size: 2,000 seeds in total for the pure variant and 300 for the signed one. It requires
-/// at least one torn sync and returns the number of blocks for a `Finalize` signature that failed
-/// verification.
+/// at least one torn sync, and for the pure variant one of a turn with a `Fast` record. It
+/// returns the number of blocks for a `Finalize` signature that failed verification.
 fn run_lossy_adversarial<F: SimFinalizer>(seeds_per_n: u64) -> usize {
     let mut torn_syncs = 0;
+    let mut torn_syncs_with_fast = 0;
     let mut invalid_signature_blocks = 0;
     for n in [4usize, 5, 6, 7, 10] {
         let f = N3f1::max_faults(n) as usize;
@@ -3468,12 +3501,14 @@ fn run_lossy_adversarial<F: SimFinalizer>(seeds_per_n: u64) -> usize {
             );
             sim.run_adversarial_phase(120, 0.35);
             torn_syncs += sim.torn_syncs;
+            torn_syncs_with_fast += sim.torn_syncs_with_fast;
             sim.run_fair_suffix(2);
             check_reports(&sim, 0..sim.honest_count);
             invalid_signature_blocks += sim.invalid_signature_blocks;
         }
     }
     assert!(torn_syncs > 0);
+    assert!(F::TRANSFER.finalizations() || torn_syncs_with_fast > 0);
     invalid_signature_blocks
 }
 
@@ -3518,6 +3553,8 @@ fn sim_signed_certify_false_and_never_answers_lossy() {
 }
 
 /// Exercises a returning node and three nodes locked in one view (n = 7, f = 2, Q = 5, W = 3):
+/// - Honest A, C, D, E nullify view 1 with Z1 while honest L is offline, so the candidate p of
+///   view u = 2 does not sit directly on the floor and gives no private exit.
 /// - Honest A, C, D, E vote p in view u while honest L is offline.
 /// - Z1 sends Notarize(p) to A, C, D, E so all four reach Q1(p), certify p, and lock (Finalize(p)),
 ///   holding N(p) = 4 < Q = 5.
@@ -3544,7 +3581,8 @@ fn run_returning_node_closes_view<F: SimFinalizer>() {
         );
         seed += 1;
 
-        let u = View::new(1);
+        let u = View::new(2);
+        let next = View::new(3);
         let leader_idx = sim.nodes[0].state.leader(u).get() as usize;
         if leader_idx >= 5 {
             // Require an honest leader for view u (A).
@@ -3559,14 +3597,26 @@ fn run_returning_node_closes_view<F: SimFinalizer>() {
         let z1 = Participant::new(5);
         let z2 = Participant::new(6);
 
-        // L is offline during view u.
+        // L is offline during views 1 and u.
         sim.nodes[l_idx].online = false;
+
+        // A, C, D, E and Z1 nullify view 1.
+        let round1 = Round::new(sim.epoch, View::new(1));
+        for &idx in &acde {
+            sim.fire_timeout(idx, TimeoutReason::Certification);
+            sim.enqueue(z1, idx, WireMsg::Single(Statement::Nullify(round1)));
+            sim.enqueue(z1, idx, WireMsg::Single(Statement::Nullified(round1)));
+        }
+        sim.drain_messages_only(500);
+        for &idx in &acde {
+            assert_eq!(sim.nodes[idx].state.current_view(), u);
+        }
 
         // A proposes p in view u.
         let ctx = sim.nodes[a_idx]
             .pending_propose
             .take()
-            .expect("honest leader A must have pending_propose in view 1");
+            .expect("honest leader A must have pending_propose in view u");
         let payload = sim.next_digest();
         let p = Candidate::new(ctx.round, View::zero(), sim.genesis.id(), payload);
         let out = sim.propose(a_idx, &ctx, payload);
@@ -3607,7 +3657,7 @@ fn run_returning_node_closes_view<F: SimFinalizer>() {
         // Drain any remaining in-flight messages among A, C, D, E without answering view-2 proposals.
         sim.drain_messages_only(500);
         assert_eq!(sim.nodes[a_idx].state.highest_finalized(), &p);
-        assert_eq!(sim.nodes[a_idx].state.current_view(), View::new(2));
+        assert_eq!(sim.nodes[a_idx].state.current_view(), next);
         for &idx in &cde {
             assert_eq!(sim.nodes[idx].state.current_view(), u);
             assert_eq!(
@@ -3626,7 +3676,7 @@ fn run_returning_node_closes_view<F: SimFinalizer>() {
             sim.drain_messages_only(500);
             for &idx in &cde {
                 assert_eq!(sim.nodes[idx].state.highest_finalized(), &p);
-                assert_eq!(sim.nodes[idx].state.current_view(), View::new(2));
+                assert_eq!(sim.nodes[idx].state.current_view(), next);
                 assert!(!sim.nodes[idx].journal.iter().any(|r| matches!(
                     r,
                     Record::Vote(Vote::Nullify(round)) if round.view() == u
@@ -3665,7 +3715,7 @@ fn run_returning_node_closes_view<F: SimFinalizer>() {
         sim.check_invariants();
 
         assert_eq!(sim.nodes[l_idx].state.highest_finalized(), &p);
-        assert_eq!(sim.nodes[l_idx].state.current_view(), View::new(2));
+        assert_eq!(sim.nodes[l_idx].state.current_view(), next);
         assert!(
             sim.nodes[l_idx].state.own_votes(u).is_empty(),
             "seed={}: L must have no own votes in view u right after adopting floor p",
@@ -6116,4 +6166,1660 @@ fn sim_ancestry_walk_checks_the_parent_view_of_each_edge() {
     }
     assert!(sim.are_comparable(&low, &linked));
     assert!(!sim.are_comparable(&low, &skewed));
+}
+
+/// One step of a run on a clock.
+#[derive(Clone, Debug)]
+enum Step<F: Finalizer> {
+    Deliver {
+        from: Participant,
+        to: usize,
+        msg: WireMsg<F>,
+    },
+    Propose {
+        node: usize,
+        view: View,
+    },
+    Verify {
+        node: usize,
+        view: View,
+        id: Id,
+    },
+    Certify {
+        node: usize,
+        round: Round,
+        payload: Sha256Digest,
+    },
+    Timeout {
+        node: usize,
+        view: View,
+        reason: TimeoutReason,
+    },
+    Tick {
+        node: usize,
+    },
+}
+
+/// Time that a message from a sender takes to a receiver.
+type Delay<F> = Box<dyn Fn(Participant, usize, &WireMsg<F>) -> u64>;
+
+/// Settings of a run on a clock.
+struct Setup<F: Finalizer> {
+    /// Time that each message takes.
+    delay: Delay<F>,
+    /// Views whose leader proposes nothing.
+    silent: BTreeSet<View>,
+    /// Nodes that never run. A test sends their messages with `Clock::inject`.
+    crashed: BTreeSet<usize>,
+    /// Leader and certification timeouts.
+    timeouts: (u64, u64),
+    /// Latency of `propose`, and of `verify` and `certify`.
+    costs: (u64, u64),
+    /// Interval of the periodic summary ticks, if any.
+    tick: Option<u64>,
+}
+
+/// Honest nodes on a clock. The application accepts every request after the latency of
+/// `Setup::costs`.
+struct Clock<F: SimFinalizer> {
+    states: Vec<SimState<F>>,
+    setup: Setup<F>,
+    now: u64,
+    steps: BTreeMap<(u64, u64), Step<F>>,
+    seq: u64,
+    turn: u64,
+    /// Time and turn of each entry of each node into a view.
+    entered: Vec<BTreeMap<View, (u64, u64)>>,
+    /// Time and turn of each decision of each node.
+    decided: Vec<BTreeMap<View, (u64, u64)>>,
+    /// Time of each own `Nullify` vote of each node, by view.
+    nullify_cast: Vec<BTreeMap<View, u64>>,
+    /// Time of each leader's proposal.
+    proposed: BTreeMap<View, u64>,
+}
+
+impl<F: SimFinalizer> Clock<F> {
+    fn new(
+        seed: u64,
+        n: usize,
+        delay: Delay<F>,
+        silent: BTreeSet<View>,
+        timeouts: (u64, u64),
+    ) -> Self {
+        let setup = Setup {
+            delay,
+            silent,
+            crashed: BTreeSet::new(),
+            timeouts,
+            costs: (0, 0),
+            tick: None,
+        };
+        Self::with_setup(seed, n, setup)
+    }
+
+    fn with_setup(seed: u64, n: usize, setup: Setup<F>) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (schemes, _) = F::committee(&mut rng, n as u32);
+        let genesis = Candidate::genesis(Epoch::new(0), Sha256Digest::from([0u8; 32]));
+        let states = schemes
+            .into_iter()
+            .map(|scheme| {
+                let elector = RoundRobin::<Sha256>::default().build(scheme.participants());
+                State::with_floor(
+                    Epoch::new(0),
+                    scheme,
+                    elector,
+                    Floor::Genesis(genesis.payload),
+                )
+            })
+            .collect();
+        let mut clock = Self {
+            states,
+            setup,
+            now: 0,
+            steps: BTreeMap::new(),
+            seq: 0,
+            turn: 0,
+            entered: vec![BTreeMap::new(); n],
+            decided: vec![BTreeMap::new(); n],
+            nullify_cast: vec![BTreeMap::new(); n],
+            proposed: BTreeMap::new(),
+        };
+        for node in clock.running() {
+            let out = clock.states[node].end_replay();
+            clock.dispatch(node, out);
+            if let Some(tick) = clock.setup.tick {
+                clock.push(tick, Step::Tick { node });
+            }
+        }
+        clock
+    }
+
+    /// Returns the nodes that run.
+    fn running(&self) -> Vec<usize> {
+        (0..self.states.len())
+            .filter(|i| !self.setup.crashed.contains(i))
+            .collect()
+    }
+
+    fn push(&mut self, at: u64, step: Step<F>) {
+        self.seq += 1;
+        self.steps.insert((at, self.seq), step);
+    }
+
+    /// Delivers `msg` from `from` to `to` at time `at`.
+    fn inject(&mut self, at: u64, from: Participant, to: usize, msg: WireMsg<F>) {
+        self.push(at, Step::Deliver { from, to, msg });
+    }
+
+    fn send(&mut self, from: usize, to: usize, msg: WireMsg<F>) {
+        if self.setup.crashed.contains(&to) {
+            return;
+        }
+        let sender = Participant::from_usize(from);
+        let at = self.now + (self.setup.delay)(sender, to, &msg);
+        self.inject(at, sender, to, msg);
+    }
+
+    fn broadcast(&mut self, from: usize, msg: WireMsg<F>) {
+        for to in 0..self.states.len() {
+            if to != from {
+                self.send(from, to, msg.clone());
+            }
+        }
+    }
+
+    fn dispatch(&mut self, idx: usize, outputs: Vec<Output<PublicKey, Sha256Digest, F>>) {
+        self.turn += 1;
+        let (propose_cost, check_cost) = self.setup.costs;
+        for output in outputs {
+            match output {
+                Output::Broadcast(vote) => {
+                    if let Vote::Nullify(round) = &vote {
+                        self.nullify_cast[idx]
+                            .entry(round.view())
+                            .or_insert(self.now);
+                    }
+                    self.broadcast(idx, WireMsg::Single(Statement::from(vote)));
+                }
+                Output::BroadcastFinalized(c) => {
+                    self.broadcast(idx, WireMsg::Single(Statement::Finalized(c)));
+                }
+                Output::BroadcastBatch(batch) => self.broadcast(idx, WireMsg::Batch(batch)),
+                Output::BroadcastHave(round) => self.broadcast(idx, WireMsg::Have(round)),
+                Output::SendFinalization { to, finalization } => {
+                    self.send(idx, to.get() as usize, WireMsg::Finalization(finalization));
+                }
+                Output::Propose(ctx) => {
+                    let view = ctx.round.view();
+                    self.push(self.now + propose_cost, Step::Propose { node: idx, view });
+                }
+                Output::Verify {
+                    context,
+                    candidate_id,
+                    ..
+                } => {
+                    let view = context.round.view();
+                    let id = candidate_id;
+                    self.push(
+                        self.now + check_cost,
+                        Step::Verify {
+                            node: idx,
+                            view,
+                            id,
+                        },
+                    );
+                }
+                Output::Certify { round, payload } => {
+                    self.push(
+                        self.now + check_cost,
+                        Step::Certify {
+                            node: idx,
+                            round,
+                            payload,
+                        },
+                    );
+                }
+                Output::Entered { view, .. } => {
+                    self.entered[idx]
+                        .entry(view)
+                        .or_insert((self.now, self.turn));
+                    let (leader_timeout, certification_timeout) = self.setup.timeouts;
+                    for (after, reason) in [
+                        (leader_timeout, TimeoutReason::Leader),
+                        (certification_timeout, TimeoutReason::Certification),
+                    ] {
+                        let step = Step::Timeout {
+                            node: idx,
+                            view,
+                            reason,
+                        };
+                        self.push(self.now + after, step);
+                    }
+                }
+                Output::Record(Record::Finalized { candidate, .. }) => {
+                    self.decided[idx]
+                        .entry(candidate.view())
+                        .or_insert((self.now, self.turn));
+                }
+                Output::Block { sender, reason } => {
+                    panic!("node {idx} blocked {sender}: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Runs the next step. Returns false when no step is left.
+    fn step(&mut self) -> bool {
+        let Some(((at, _), step)) = self.steps.pop_first() else {
+            return false;
+        };
+        self.now = at;
+        let (idx, out) = match step {
+            Step::Deliver { from, to, msg } => {
+                let state = &mut self.states[to];
+                let out = match msg {
+                    WireMsg::Single(s) => state.statement(from, s),
+                    WireMsg::Batch(b) => state.batch(from, b),
+                    WireMsg::Have(r) => state.have(from, r),
+                    WireMsg::Finalization(f) => state.finalization(from, f),
+                };
+                (to, out)
+            }
+            Step::Propose { node, view } => {
+                if self.setup.silent.contains(&view) {
+                    return true;
+                }
+                self.proposed.entry(view).or_insert(at);
+                let mut payload = [0u8; 32];
+                payload[..8].copy_from_slice(&view.get().to_be_bytes());
+                let out = self.states[node].proposed(view, Some(Sha256Digest::from(payload)));
+                (node, out)
+            }
+            Step::Verify { node, view, id } => (node, self.states[node].verified(view, id, true)),
+            Step::Certify {
+                node,
+                round,
+                payload,
+            } => (node, self.states[node].certified(round, payload, true)),
+            Step::Timeout { node, view, reason } => (node, self.states[node].timeout(view, reason)),
+            Step::Tick { node } => {
+                let next = at + self.setup.tick.expect("ticks are set");
+                self.push(next, Step::Tick { node });
+                (node, self.states[node].summary_tick())
+            }
+        };
+        self.dispatch(idx, out);
+        true
+    }
+
+    /// Runs every step up to time `until`.
+    fn run(&mut self, until: u64) {
+        while self
+            .steps
+            .first_key_value()
+            .is_some_and(|((at, _), _)| *at <= until)
+        {
+            self.step();
+        }
+    }
+
+    /// Runs steps until `done` holds.
+    fn run_until(&mut self, done: impl Fn(&Self) -> bool) {
+        while !done(self) {
+            assert!(self.step(), "no step left");
+        }
+    }
+}
+
+/// Returns whether `msg` is a `Finalize` vote or a `Finalized` statement for view `view`.
+fn is_finality_of(msg: &WireMsg<impl Finalizer>, view: View) -> bool {
+    matches!(
+        msg,
+        WireMsg::Single(Statement::Finalize(c, _) | Statement::Finalized(c)) if c.view() == view
+    )
+}
+
+/// Steady state on a clock (n honest nodes, every message takes `DELTA`, prompt answers): each
+/// view is entered `2 * DELTA` after the proposal of the view before it, and each block is final
+/// `3 * DELTA` after its proposal. Node `x` gets the `Finalize` votes and decision statements of
+/// view `V - 1` `3 * DELTA / 2` late, so it holds the quorum of view `V` and its certification
+/// before its floor reaches the parent. It enters `V + 1` in the turn that decides `V - 1`.
+fn run_steady_state<F: SimFinalizer>(n: usize) {
+    const DELTA: u64 = 100;
+    const VIEWS: u64 = 8;
+    const V: u64 = 4;
+    let x = (V as usize + 2) % n;
+    let delay: Delay<F> = Box::new(move |_, to, msg| {
+        if to == x && is_finality_of(msg, View::new(V - 1)) {
+            DELTA + 3 * DELTA / 2
+        } else {
+            DELTA
+        }
+    });
+    let mut clock = Clock::<F>::new(n as u64, n, delay, BTreeSet::new(), (100_000, 150_000));
+    clock.run((VIEWS + 1) * 2 * DELTA);
+
+    for v in 1..=VIEWS {
+        let view = View::new(v);
+        let proposal = (v - 1) * 2 * DELTA;
+        assert_eq!(clock.proposed[&view], proposal, "n={n} v={v}");
+        for i in 0..n {
+            let late = i == x && v == V + 1;
+            let expected = if late { proposal + DELTA / 2 } else { proposal };
+            assert_eq!(
+                clock.entered[i][&view].0, expected,
+                "n={n} node={i} entry of v{v}"
+            );
+            let late = i == x && v == V - 1;
+            let expected = if late {
+                proposal + 3 * DELTA + 3 * DELTA / 2
+            } else {
+                proposal + 3 * DELTA
+            };
+            assert_eq!(
+                clock.decided[i][&view].0, expected,
+                "n={n} node={i} decision of v{v}"
+            );
+        }
+    }
+    // Node x leaves view V in the turn that installs the floor at its parent.
+    assert_eq!(
+        clock.entered[x][&View::new(V + 1)].1,
+        clock.decided[x][&View::new(V - 1)].1
+    );
+}
+
+#[test]
+fn sim_fast_steady_state_two_hops_per_view() {
+    run_steady_state::<Unsigned>(4);
+    run_steady_state::<Unsigned>(7);
+    run_steady_state::<SignedEd>(4);
+    run_steady_state::<SignedEd>(7);
+}
+
+/// A view without a proposal on a clock (every message takes `DELTA`, prompt answers): view
+/// `v` is nullified, view `v + 1` is built on the floor in `v - 1`, gives no private exit, and
+/// is left `3 * DELTA` after its proposal, when `notarized` and the decision arrive together.
+/// View `v + 2` is left `2 * DELTA` after its proposal again.
+fn run_skipped_view<F: SimFinalizer>(n: usize) {
+    const DELTA: u64 = 100;
+    let v = 4u64;
+    let delay: Delay<F> = Box::new(|_, _, _| DELTA);
+    let silent = BTreeSet::from([View::new(v)]);
+    let mut clock = Clock::<F>::new(n as u64, n, delay, silent, (1_000, 1_500));
+    clock.run(3_000);
+
+    let next = clock.proposed[&View::new(v + 1)];
+    let after = clock.proposed[&View::new(v + 2)];
+    for i in 0..n {
+        assert!(!clock.decided[i].contains_key(&View::new(v)));
+        assert!(
+            clock.entered[i].contains_key(&View::new(v + 1)),
+            "n={n} node={i}"
+        );
+        assert_eq!(
+            clock.entered[i][&View::new(v + 2)].0,
+            next + 3 * DELTA,
+            "n={n} node={i}"
+        );
+        assert_eq!(
+            clock.decided[i][&View::new(v + 1)].0,
+            next + 3 * DELTA,
+            "n={n} node={i}"
+        );
+        assert_eq!(
+            clock.entered[i][&View::new(v + 3)].0,
+            after + 2 * DELTA,
+            "n={n} node={i}"
+        );
+        assert_eq!(
+            clock.decided[i][&View::new(v + 2)].0,
+            after + 3 * DELTA,
+            "n={n} node={i}"
+        );
+    }
+}
+
+#[test]
+fn sim_fast_skipped_view_takes_three_hops_once() {
+    run_skipped_view::<Unsigned>(4);
+    run_skipped_view::<Unsigned>(7);
+    run_skipped_view::<SignedEd>(4);
+    run_skipped_view::<SignedEd>(7);
+}
+
+/// Steady state on a clock with `f` nodes that never run (every message takes `DELTA`, prompt
+/// answers): every quorum needs each honest node, and the honest-led views before the first
+/// silent leader still enter the next view `2 * DELTA` after the proposal and decide
+/// `3 * DELTA` after it.
+fn run_steady_state_with_silent_nodes<F: SimFinalizer>(n: usize) {
+    const DELTA: u64 = 100;
+    let f = N3f1::max_faults(n) as usize;
+    let setup = Setup {
+        delay: Box::new(|_, _, _| DELTA),
+        silent: BTreeSet::new(),
+        crashed: (n - f..n).collect(),
+        timeouts: (100_000, 150_000),
+        costs: (0, 0),
+        tick: None,
+    };
+    let mut clock = Clock::<F>::with_setup(n as u64, n, setup);
+    let last = (n - f - 1) as u64;
+    clock.run((last + 1) * 2 * DELTA);
+    for v in 1..=last {
+        let proposal = (v - 1) * 2 * DELTA;
+        assert_eq!(clock.proposed[&View::new(v)], proposal, "n={n} v={v}");
+        for i in clock.running() {
+            assert_eq!(
+                clock.entered[i][&View::new(v)].0,
+                proposal,
+                "n={n} node={i} v={v}"
+            );
+            assert_eq!(
+                clock.entered[i][&View::new(v + 1)].0,
+                proposal + 2 * DELTA,
+                "n={n} node={i} v={v}"
+            );
+            assert_eq!(
+                clock.decided[i][&View::new(v)].0,
+                proposal + 3 * DELTA,
+                "n={n} node={i} v={v}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sim_fast_steady_state_with_f_silent_nodes_two_hops_per_view() {
+    run_steady_state_with_silent_nodes::<Unsigned>(4);
+    run_steady_state_with_silent_nodes::<Unsigned>(7);
+    run_steady_state_with_silent_nodes::<SignedEd>(4);
+    run_steady_state_with_silent_nodes::<SignedEd>(7);
+}
+
+/// Timing of the late-entrant schedule.
+const LATE_DELTA: u64 = 100;
+const LATE_PROPOSE: u64 = 10;
+const LATE_CHECK: u64 = 20;
+const LATE_TICK: u64 = 50;
+/// The recipe's minimums with `V = 0`: `5 * Delta + C + P + t_s` and
+/// `6 * Delta + 3 * C + P + t_s`.
+const LATE_LEADER_TIMEOUT: u64 = 5 * LATE_DELTA + LATE_CHECK + LATE_PROPOSE + LATE_TICK;
+const LATE_CERTIFICATION_TIMEOUT: u64 = 6 * LATE_DELTA + 3 * LATE_CHECK + LATE_PROPOSE + LATE_TICK;
+
+/// Late entrants on a clock (n = 7; faulty 5 and 6 never run; every message takes `DELTA`,
+/// `propose` takes `P`, `verify` and `certify` take `C`, and every node ticks every `t_s`):
+/// - Views 1 to 4 decide. Once every honest node decided view 4, faulty 5 proposes p on it in
+///   view 5 to every honest node, and p is final at every honest node.
+/// - Once every honest node decided p, faulty 6 proposes c on p in view 6 to A = 1, B1 = 2 and
+///   B2 = 3, and faulty 5 votes for c at A. Votes of view 6 among A, B1 and B2 take no time.
+///   A holds a quorum for c on its floor p and leaves view 6 after verify and certify. L = 0,
+///   the leader of view 7, and M = 4 get the first votes after `DELTA`, echo, and leave view 6
+///   on `notarized(c)`, `3 * DELTA` after A.
+///
+/// Returns the clock after view 7 decided or after a time limit.
+fn run_late_entrants<F: SimFinalizer>(timeouts: (u64, u64)) -> Clock<F> {
+    let early = [1usize, 2, 3];
+    let delay: Delay<F> = Box::new(move |from, to, msg| {
+        let in_view_six = matches!(
+            msg,
+            WireMsg::Single(
+                Statement::Notarize(c)
+                    | Statement::Echo(c)
+                    | Statement::Notarized(c)
+                    | Statement::Finalize(c, _)
+            ) if c.view() == View::new(6)
+        );
+        if in_view_six && early.contains(&(from.get() as usize)) && early.contains(&to) {
+            0
+        } else {
+            LATE_DELTA
+        }
+    });
+    let setup = Setup {
+        delay,
+        silent: BTreeSet::new(),
+        crashed: BTreeSet::from([5, 6]),
+        timeouts,
+        costs: (LATE_PROPOSE, LATE_CHECK),
+        tick: Some(LATE_TICK),
+    };
+    let mut clock = Clock::<F>::with_setup(7, 7, setup);
+    let honest = clock.running();
+    let decided = |clock: &Clock<F>, view: u64| {
+        honest
+            .iter()
+            .all(|&i| clock.decided[i].contains_key(&View::new(view)))
+    };
+    let wait = |clock: &mut Clock<F>, view: u64| {
+        let limit = clock.now + 3_000;
+        clock.run_until(|clock| decided(clock, view) || clock.now > limit);
+        let views: Vec<View> = clock.states.iter().map(|s| s.current_view()).collect();
+        assert!(
+            decided(clock, view),
+            "view {view} undecided at {}: views {views:?}",
+            clock.now
+        );
+    };
+
+    wait(&mut clock, 4);
+    let tip = clock.states[0].highest_finalized().clone();
+    assert_eq!(tip.view(), View::new(4));
+    let p = Candidate::new(
+        Round::new(Epoch::new(0), View::new(5)),
+        tip.view(),
+        tip.id(),
+        Sha256Digest::from([0x55; 32]),
+    );
+    for &i in &honest {
+        let msg = WireMsg::Single(Statement::Notarize(p.clone()));
+        clock.inject(clock.now, Participant::new(5), i, msg);
+    }
+
+    wait(&mut clock, 5);
+    let c = Candidate::new(
+        Round::new(Epoch::new(0), View::new(6)),
+        View::new(5),
+        p.id(),
+        Sha256Digest::from([0x66; 32]),
+    );
+    for i in early {
+        let msg = WireMsg::Single(Statement::Notarize(c.clone()));
+        clock.inject(clock.now, Participant::new(6), i, msg);
+    }
+    let msg = WireMsg::Single(Statement::Notarize(c));
+    clock.inject(clock.now, Participant::new(5), early[0], msg);
+    let limit = clock.now + 3_000;
+    clock.run_until(|clock| decided(clock, 7) || clock.now > limit);
+    clock
+}
+
+#[test]
+fn sim_fast_late_entrants_with_advised_timers_decide() {
+    fn check<F: SimFinalizer>() {
+        let (a, l) = (1usize, 0usize);
+        let clock = run_late_entrants::<F>((LATE_LEADER_TIMEOUT, LATE_CERTIFICATION_TIMEOUT));
+        let view = View::new(7);
+        let spread = clock.entered[l][&view].0 - clock.entered[a][&view].0;
+        assert_eq!(spread, 3 * LATE_DELTA);
+        for i in clock.running() {
+            assert!(clock.decided[i].contains_key(&view), "node {i}");
+            assert!(!clock.nullify_cast[i].contains_key(&view), "node {i}");
+        }
+
+        // A leader timer one below the measured spread, P, and DELTA fires at A before L's
+        // proposal arrives.
+        let leader_timeout = spread + LATE_PROPOSE + LATE_DELTA - 1;
+        let clock = run_late_entrants::<F>((leader_timeout, LATE_CERTIFICATION_TIMEOUT));
+        assert_eq!(
+            clock.nullify_cast[a].get(&view),
+            Some(&(clock.entered[a][&view].0 + leader_timeout))
+        );
+
+        // An advance timer one below the time A needs to lock (the proposal, verify, the
+        // Notarize votes, and certify) fires at A before its Finalize vote. The leader timer
+        // fires just after the proposal arrives.
+        let certification_timeout = spread + LATE_PROPOSE + 2 * LATE_DELTA + 2 * LATE_CHECK - 1;
+        let clock = run_late_entrants::<F>((leader_timeout + 2, certification_timeout));
+        assert_eq!(
+            clock.nullify_cast[a].get(&view),
+            Some(&(clock.entered[a][&view].0 + certification_timeout))
+        );
+    }
+    check::<Unsigned>();
+    check::<SignedEd>();
+}
+
+/// Returns whether `m` carries a single `Nullify` or `Nullified` vote for `view`.
+fn carries_nullification<F: Finalizer>(m: &InFlight<F>, view: View) -> bool {
+    matches!(
+        &m.msg,
+        WireMsg::Single(Statement::Nullify(r) | Statement::Nullified(r)) if r.view() == view
+    )
+}
+
+/// Returns whether `m` carries a single `Nullified` vote for `view`.
+fn carries_nullified<F: Finalizer>(m: &InFlight<F>, view: View) -> bool {
+    matches!(&m.msg, WireMsg::Single(Statement::Nullified(r)) if r.view() == view)
+}
+
+/// Returns whether the journal of node `idx` holds `Record::Fast` and the own `Finalize` vote
+/// for `c`.
+fn journaled_fast_and_finalize<F: SimFinalizer>(
+    sim: &Sim<F>,
+    idx: usize,
+    c: &Candidate<Sha256Digest>,
+) -> bool {
+    let journal = &sim.nodes[idx].journal;
+    journal
+        .iter()
+        .any(|r| matches!(r, Record::Fast { candidate, .. } if candidate == c))
+        && journal
+            .iter()
+            .any(|r| matches!(r, Record::Vote(Vote::Finalize(x, _)) if x == c))
+}
+
+/// Lets views 1 and 2 decide with the faulty node silent, so all honest nodes of a sim at
+/// `n = 4` share the floor in view 2 and enter view 3, which the faulty node 3 leads. Returns the
+/// floor.
+fn decide_views_one_and_two<F: SimFinalizer>(sim: &mut Sim<F>) -> Candidate<Sha256Digest> {
+    sim.drain_steps(2_000);
+    let g = sim.nodes[0].state.highest_finalized().clone();
+    assert_eq!(g.view(), View::new(2));
+    assert_eq!(sim.nodes[0].state.leader(View::new(3)), Participant::new(3));
+    for node in &sim.nodes {
+        assert_eq!(node.state.highest_finalized(), &g);
+        assert_eq!(node.state.current_view(), View::new(3));
+    }
+    g
+}
+
+/// Two handovers after a faulty leader (n = 4, honest A, B, C and faulty Z lead views g + 1,
+/// g + 2, g + 3, g + 4 in the order Z, A, B, C on the common floor g):
+/// 1. In g + 1, A holds a quorum for Z's x on g, leaves, and builds y on x. B and C nullify
+///    g + 1 with Z.
+/// 2. In g + 2, Z gives B notarized(x) and Notarize(y). B latches fast(y), certifies it, and
+///    sends Finalize(y), but y does not sit on the floor, so B stays until A, C, and Z nullify
+///    g + 2.
+/// 3. B builds z on x over the nullified g + 2, and z is final in g + 3 at A, B, and C.
+fn run_two_handovers<F: SimFinalizer>() {
+    let mut sim = Sim::<F>::new(
+        320_000,
+        4,
+        1,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let z = Participant::new(3);
+    let (a, b, c) = (0usize, 1usize, 2usize);
+    let g = decide_views_one_and_two(&mut sim);
+    let (v1, v2, v3) = (View::new(3), View::new(4), View::new(5));
+    let round = |v: View| Round::new(Epoch::new(0), v);
+
+    // Step 1: Z proposes x on g to A and B, and A's Notarize(x) reaches neither B nor C.
+    let x = Candidate::new(round(v1), g.view(), g.id(), sim.next_digest());
+    sim.known_candidates.insert(x.id(), x.clone());
+    sim.publish(&x, [a, b]);
+    for i in [a, b] {
+        let out = sim.nodes[i].state.vote(z, Vote::Notarize(x.clone()));
+        sim.process_outputs(i, out);
+        sim.answer_node(i);
+    }
+    let from_a = Participant::from_usize(a);
+    sim.pool
+        .retain(|m| !(m.from == from_a && carries_notarize(m, &x)));
+    sim.deliver_selected(|m| m.to == a);
+    sim.answer_node(a);
+    assert!(sim.nodes[a].state.is_fast(v1, &x.id()));
+    assert_eq!(sim.nodes[a].state.current_view(), v2);
+    let y = sim.propose_at(a);
+    assert_eq!(y.parent_id, x.id());
+
+    // B and C miss the quorum and nullify g + 1 with Z.
+    sim.deliver_selected(|m| m.to != a);
+    sim.fire_timeout(b, TimeoutReason::Certification);
+    sim.fire_timeout(c, TimeoutReason::Leader);
+    for i in [b, c] {
+        sim.enqueue(z, i, WireMsg::Single(Statement::Nullify(round(v1))));
+        sim.enqueue(z, i, WireMsg::Single(Statement::Nullified(round(v1))));
+    }
+    sim.deliver_selected(|_| true);
+    for i in [a, b, c] {
+        assert_eq!(sim.nodes[i].state.current_view(), v2);
+    }
+    assert!(sim.nodes[b].pending_verify.is_none());
+
+    // Step 2: Z gives B notarized(x) and Notarize(y). B votes for y, latches fast(y), certifies
+    // it, and sends Finalize(y), but stays in g + 2.
+    let out = sim.nodes[b].state.vote(z, Vote::Notarized(x.clone()));
+    sim.process_outputs(b, out);
+    sim.answer_node(b);
+    let out = sim.nodes[b].state.vote(z, Vote::Notarize(y.clone()));
+    sim.process_outputs(b, out);
+    sim.answer_node(b);
+    assert!(sim.nodes[b].state.is_notarized(v1, &x.id()));
+    assert!(journaled_fast_and_finalize(&sim, b, &y));
+    assert_eq!(sim.nodes[b].state.current_view(), v2);
+
+    // A, C, and Z nullify g + 2 before B's votes reach A or C. B enters g + 3 only then.
+    sim.fire_timeout(a, TimeoutReason::Certification);
+    sim.fire_timeout(c, TimeoutReason::Certification);
+    for i in [a, b, c] {
+        sim.enqueue(z, i, WireMsg::Single(Statement::Nullify(round(v2))));
+        sim.enqueue(z, i, WireMsg::Single(Statement::Nullified(round(v2))));
+    }
+    assert_eq!(sim.nodes[b].state.current_view(), v2);
+    sim.deliver_selected(|m| carries_nullification(m, v2));
+    assert!(sim.nodes[b].state.is_nullified(v2));
+    assert_eq!(sim.nodes[b].state.current_view(), v3);
+
+    // Step 3: B builds z on x over the nullified g + 2, not on y and not on g.
+    let ctx = sim.nodes[b].pending_propose.clone().expect("B leads g + 3");
+    assert_eq!(ctx.parent, (v1, x.payload));
+    let zc = sim.propose_at(b);
+    sim.drain_steps(2_000);
+    for i in [a, b, c] {
+        assert_eq!(sim.nodes[i].finalized.get(&v3), Some(&zc), "node {i}");
+    }
+}
+
+#[test]
+fn sim_fast_two_handovers_decide_the_second_honest_view() {
+    run_two_handovers::<Unsigned>();
+    run_two_handovers::<SignedEd>();
+}
+
+/// Recovery schedule (n = 4, all honest, floors at genesis, A leads view 2 and B leads view 3):
+/// 1. A, C, D nullify view 1 while B is cut off. A proposes y on genesis, and D votes for it.
+///    C nullifies view 2 before the proposal reaches it and holds fewer than W Notarize(y). A,
+///    C, D nullify view 2 and enter view 3.
+/// 2. B gets the first votes of A and D for y while it is in view 1, and then the three single
+///    Nullified(1) votes. The entry into view 2 echoes y and asks to verify it. B votes for y,
+///    latches fast(y), certifies it, and sends Finalize(y). y does not sit on the floor, so B
+///    stays in view 2 and proposes nothing while nullified(2) is held back.
+/// 3. With nullified(2), B enters view 3, builds on genesis, and view 3 decides.
+fn run_recovery_schedule<F: SimFinalizer>() {
+    let mut sim = Sim::<F>::new(
+        330_000,
+        4,
+        0,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let (c, d, a, b) = (0usize, 1usize, 2usize, 3usize);
+    let (v1, v2, v3) = (View::new(1), View::new(2), View::new(3));
+    assert_eq!(sim.nodes[0].state.leader(v2), Participant::from_usize(a));
+    assert_eq!(sim.nodes[0].state.leader(v3), Participant::from_usize(b));
+
+    // Step 1: D, the leader of view 1, fails to build. A, C, D nullify view 1. Summaries are
+    // lost before stabilization.
+    sim.nodes[d].pending_propose = None;
+    let out = sim.nodes[d].state.proposed(v1, None);
+    sim.process_outputs(d, out);
+    sim.fire_timeout(a, TimeoutReason::Leader);
+    sim.fire_timeout(c, TimeoutReason::Leader);
+    sim.pool.retain(|m| !matches!(m.msg, WireMsg::Batch(_)));
+    sim.deliver_selected(|m| m.to != b);
+    for i in [a, c, d] {
+        assert_eq!(sim.nodes[i].state.current_view(), v2);
+    }
+
+    // A proposes y. C nullifies view 2 before y reaches it, and D's vote does not reach C.
+    sim.fire_timeout(c, TimeoutReason::Leader);
+    let y = sim.propose_at(a);
+    sim.pool.retain(|m| !matches!(m.msg, WireMsg::Batch(_)));
+    sim.deliver_selected(|m| m.to == d);
+    sim.answer_node(d);
+    let from_d = Participant::from_usize(d);
+    sim.pool
+        .retain(|m| !(m.from == from_d && m.to == c && carries_notarize(m, &y)));
+    sim.deliver_selected(|m| m.to != b);
+    sim.fire_timeout(a, TimeoutReason::Certification);
+    sim.fire_timeout(d, TimeoutReason::Certification);
+    sim.pool.retain(|m| !matches!(m.msg, WireMsg::Batch(_)));
+    sim.deliver_selected(|m| m.to != b);
+    for i in [a, c, d] {
+        assert_eq!(sim.nodes[i].state.current_view(), v3);
+    }
+    assert!(
+        sim.nodes[c]
+            .state
+            .own_votes(v2)
+            .iter()
+            .all(|v| !matches!(v, Vote::Echo(_)))
+    );
+
+    // Step 2: B gets the Notarize(y) votes of A and D in view 1, and then the Nullified(1)
+    // votes. Entry into view 2 echoes y and asks to verify it.
+    sim.deliver_selected(|m| {
+        m.to == b && matches!(&m.msg, WireMsg::Single(Statement::Notarize(_)))
+    });
+    assert_eq!(sim.nodes[b].state.current_view(), v1);
+    sim.deliver_selected(|m| m.to == b && carries_nullified(m, v1));
+    assert_eq!(sim.nodes[b].state.current_view(), v2);
+    assert!(sim.nodes[b].journal.iter().any(|r| matches!(
+        r,
+        Record::Echo { candidate, .. } if *candidate == y
+    )));
+    assert!(
+        sim.nodes[b]
+            .pending_verify
+            .is_some_and(|(v, id, _)| v == v2 && id == y.id())
+    );
+
+    // B's verify and certify answers complete Q1(y) and R7. A propose request, which only a
+    // private exit of view 2 would give, would return before nullified(2) is released.
+    sim.answer_node(b);
+    assert!(journaled_fast_and_finalize(&sim, b, &y));
+    if sim.nodes[b].pending_propose.is_some() {
+        let _ = sim.propose_at(b);
+    }
+    assert_eq!(sim.nodes[b].state.current_view(), v2);
+
+    // Step 3: nullified(2) reaches B. B enters view 3 and builds on genesis.
+    sim.deliver_selected(|m| m.to == b && carries_nullified(m, v2));
+    assert_eq!(sim.nodes[b].state.current_view(), v3);
+    let ctx = sim.nodes[b]
+        .pending_propose
+        .clone()
+        .expect("B leads view 3");
+    assert_eq!(ctx.parent, (View::zero(), sim.genesis.payload));
+    let zc = sim.propose_at(b);
+    sim.drain_steps(2_000);
+    for (i, node) in sim.nodes.iter().enumerate() {
+        assert_eq!(node.finalized.get(&v3), Some(&zc), "node {i}");
+    }
+}
+
+#[test]
+fn sim_fast_recovery_waits_for_nullification_after_an_off_floor_quorum() {
+    run_recovery_schedule::<Unsigned>();
+    run_recovery_schedule::<SignedEd>();
+}
+
+/// Starts a child of a parent that only one node ever holds as fast (n = 4, honest H0, H1, H2
+/// and faulty Z, which leads view g + 1 on the common floor g). Z proposes p to H0 and H1. H0
+/// holds a quorum for p, leaves g + 1, and builds c on p in g + 2. H1 and H2 nullify g + 1 with
+/// Z and never hold p as notarized. Z votes for c. Returns p and c.
+fn start_child_of_unreported_parent<F: SimFinalizer>(
+    sim: &mut Sim<F>,
+) -> (Candidate<Sha256Digest>, Candidate<Sha256Digest>) {
+    let z = Participant::new(3);
+    let (h0, h1, h2) = (0usize, 1usize, 2usize);
+    let g = decide_views_one_and_two(sim);
+    let (v1, v2) = (View::new(3), View::new(4));
+    let round = |v: View| Round::new(Epoch::new(0), v);
+
+    let p = Candidate::new(round(v1), g.view(), g.id(), sim.next_digest());
+    sim.known_candidates.insert(p.id(), p.clone());
+    sim.publish(&p, [h0, h1]);
+    for i in [h0, h1] {
+        let out = sim.nodes[i].state.vote(z, Vote::Notarize(p.clone()));
+        sim.process_outputs(i, out);
+        sim.answer_node(i);
+    }
+    let from_h0 = Participant::from_usize(h0);
+    sim.pool
+        .retain(|m| !(m.from == from_h0 && carries_notarize(m, &p)));
+    sim.deliver_selected(|m| m.to == h0);
+    sim.answer_node(h0);
+    assert_eq!(sim.nodes[h0].state.current_view(), v2);
+    let c = sim.propose_at(h0);
+
+    sim.deliver_selected(|m| m.to != h0);
+    sim.fire_timeout(h1, TimeoutReason::Certification);
+    sim.fire_timeout(h2, TimeoutReason::Leader);
+    for i in [h1, h2] {
+        sim.enqueue(z, i, WireMsg::Single(Statement::Nullify(round(v1))));
+        sim.enqueue(z, i, WireMsg::Single(Statement::Nullified(round(v1))));
+    }
+    sim.deliver_selected(|_| true);
+    for i in [h0, h1, h2] {
+        assert_eq!(sim.nodes[i].state.current_view(), v2);
+        sim.enqueue(z, i, WireMsg::Single(Statement::Notarize(c.clone())));
+    }
+    (p, c)
+}
+
+/// A child of a parent that only one node ever holds as fast, started by
+/// [`start_child_of_unreported_parent`]. H1 and H2 echo c, every node holds notarized(c), and
+/// every application certifies c from the blocks it fetches, so g + 2 decides c.
+fn run_child_of_unreported_parent<F: SimFinalizer>() {
+    let mut sim = Sim::<F>::new(
+        340_000,
+        4,
+        1,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let (h0, h1, h2) = (0usize, 1usize, 2usize);
+    let (p, c) = start_child_of_unreported_parent(&mut sim);
+    let v2 = c.view();
+    assert_eq!(c.parent_id, p.id());
+    sim.drain_steps(2_000);
+
+    for i in [h0, h1, h2] {
+        assert_eq!(sim.nodes[i].finalized.get(&v2), Some(&c), "node {i}");
+        assert!(
+            !sim.nodes[i].reports.iter().any(|act| matches!(
+                act,
+                Activity::Notarization(n) if n.proposal.payload == p.payload
+            )),
+            "node {i}"
+        );
+    }
+    for i in [h1, h2] {
+        assert!(sim.nodes[i].journal.iter().any(|r| matches!(
+            r,
+            Record::Certified { round, payload, success: true }
+                if round.view() == v2 && *payload == c.payload
+        )));
+    }
+}
+
+#[test]
+fn sim_fast_child_of_unreported_parent_decides() {
+    run_child_of_unreported_parent::<Unsigned>();
+    run_child_of_unreported_parent::<SignedEd>();
+}
+
+/// Under the pure variant, statements decide a parent in a view that the deciding node reported
+/// nullified. In the run of [`start_child_of_unreported_parent`], H0 decides c. Before H1 holds a
+/// quorum for c, it holds the statement of H0 for c and that of Z for p. These `W` statements
+/// decide p, the parent of c, in the view that H1 and H2 nullified.
+#[test]
+fn sim_fast_statements_decide_a_parent_in_a_nullified_view() {
+    let mut sim = Sim::<Unsigned>::new(
+        340_000,
+        4,
+        1,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let z = Participant::new(3);
+    let (h0, h1, h2) = (0usize, 1usize, 2usize);
+    let (p, c) = start_child_of_unreported_parent(&mut sim);
+    let (v1, v2) = (p.view(), c.view());
+    assert_eq!(c.parent_id, p.id());
+
+    // H2 sends nothing about the decision of c to H1 yet.
+    let from_h2 = Participant::from_usize(h2);
+    let held = |m: &InFlight| {
+        m.from == from_h2
+            && m.to == h1
+            && matches!(
+                &m.msg,
+                WireMsg::Single(Statement::Finalize(..) | Statement::Finalized(_))
+            )
+    };
+    for _ in 0..10 {
+        sim.deliver_selected(|m| !held(m));
+        for i in [h0, h1, h2] {
+            sim.answer_node(i);
+        }
+    }
+    assert_eq!(sim.nodes[h0].finalized.get(&v2), Some(&c));
+    assert_eq!(sim.nodes[h1].finalized.get(&v2), None);
+    assert!(sim.nodes[h1].nullified.contains(&v1));
+
+    sim.enqueue(z, h1, WireMsg::Single(Statement::Finalized(p.clone())));
+    sim.deliver_selected(|m| !held(m));
+    assert_eq!(sim.nodes[h1].finalized.get(&v1), Some(&p));
+    sim.deliver_selected(|_| true);
+    for i in [h0, h1, h2] {
+        assert_eq!(sim.nodes[i].finalized.get(&v2), Some(&c), "node {i}");
+    }
+
+    // The reporter oracle of the end-to-end tests accepts these reports.
+    check_reports(&sim, [h0, h1, h2]);
+}
+
+/// A node locked without an exit (n = 4 with faulty Z, n = 7 with faulty Z1, Z2). View 1 is
+/// nullified, so the candidate c of view 2 on genesis does not sit on the floor:
+/// - Before stabilization, only B gets the first votes for c. It latches fast(c), certifies c,
+///   and holds its Finalize vote without an exit. The faulty nodes are silent after that.
+/// - At n = 7, W Nullified votes make B send Nullified, which does not end the view.
+/// - In the fair suffix, restated Notarize votes, Echo, Q2, and Notarized end the view on
+///   notarized(c), and every honest node decides above view 2.
+fn run_locked_without_exit<F: SimFinalizer>(n: usize) {
+    let f = N3f1::max_faults(n) as usize;
+    let h = n - f;
+    let mut sim = Sim::<F>::new(
+        350_000 + n as u64,
+        n,
+        f,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let faulty: Vec<Participant> = (h..n).map(Participant::from_usize).collect();
+    let v2 = View::new(2);
+    for i in 0..h {
+        sim.nodes[i].pending_propose = None;
+        sim.fire_timeout(i, TimeoutReason::Leader);
+    }
+    sim.deliver_selected(|_| true);
+    for node in &sim.nodes {
+        assert_eq!(node.state.current_view(), v2);
+    }
+
+    let l = sim.nodes[0].state.leader(v2).get() as usize;
+    let b = usize::from(l == 0);
+    let c = sim.propose_at(l);
+    let from_l = Participant::from_usize(l);
+    sim.deliver_selected(|m| m.from == from_l && matches!(m.msg, WireMsg::Single(_)));
+    for i in 0..h {
+        sim.answer_node(i);
+    }
+    // Only B gets the first votes of the others.
+    sim.pool.retain(|m| !(m.to != b && carries_notarize(m, &c)));
+    for &z in &faulty {
+        let out = sim.nodes[b].state.vote(z, Vote::Notarize(c.clone()));
+        sim.process_outputs(b, out);
+    }
+    sim.deliver_selected(|m| m.to == b);
+    sim.answer_node(b);
+    assert!(journaled_fast_and_finalize(&sim, b, &c));
+    assert_eq!(sim.nodes[b].state.current_view(), v2);
+    for i in (0..h).filter(|&i| i != b) {
+        assert!(!sim.nodes[i].state.is_fast(v2, &c.id()));
+    }
+
+    if n == 7 {
+        // A gets a quorum of Nullify votes with the faulty ones and sends Nullified(2). With
+        // the faulty Nullified votes, B holds W of them and sends Nullified(2), which does not
+        // end the view.
+        let a = (0..h)
+            .find(|&i| i != b && i != l)
+            .expect("third honest node");
+        let round2 = Round::new(Epoch::new(0), v2);
+        for i in (0..h).filter(|&i| i != b) {
+            sim.fire_timeout(i, TimeoutReason::Certification);
+        }
+        for &z in &faulty {
+            let out = sim.nodes[a].state.vote(z, Vote::Nullify(round2));
+            sim.process_outputs(a, out);
+        }
+        sim.deliver_selected(|m| m.to == a && carries_nullification(m, v2));
+        let from_a = Participant::from_usize(a);
+        sim.deliver_selected(|m| m.from == from_a && m.to == b && carries_nullified(m, v2));
+        for &z in &faulty {
+            let out = sim.nodes[b].state.vote(z, Vote::Nullified(round2));
+            sim.process_outputs(b, out);
+        }
+        assert!(
+            sim.nodes[b]
+                .state
+                .own_votes(v2)
+                .contains(&Vote::Nullified(round2))
+        );
+        assert!(!sim.nodes[b].state.is_nullified(v2));
+        assert_eq!(sim.nodes[b].state.current_view(), v2);
+    }
+
+    // The remaining pre-stabilization traffic is lost, and the faulty nodes stay silent.
+    sim.pool.clear();
+    sim.run_fair_suffix(2);
+    for (i, node) in sim.nodes.iter().enumerate() {
+        assert!(
+            node.notarized
+                .get(&v2)
+                .is_some_and(|ids| ids.contains(&c.id())),
+            "node {i}"
+        );
+        assert!(!node.nullified.contains(&v2), "node {i}");
+        assert!(node.state.highest_finalized().view() > v2, "node {i}");
+    }
+}
+
+#[test]
+fn sim_fast_locked_node_without_exit_leaves_on_restated_votes() {
+    run_locked_without_exit::<Unsigned>(4);
+    run_locked_without_exit::<Unsigned>(7);
+    run_locked_without_exit::<SignedEd>(4);
+    run_locked_without_exit::<SignedEd>(7);
+}
+
+/// Fewer than W honest nodes leave view 1 on a private candidate (n = 4: one node, n = 7: two
+/// nodes). The other honest nodes miss the live Notarize votes of the leavers while the faulty
+/// nodes stay silent. The leavers restate the open view 1 from their next view, so Echo, Q2,
+/// and Notarized end view 1 everywhere and every honest node decides above it.
+fn run_open_view_restated<F: SimFinalizer>(n: usize) {
+    let f = N3f1::max_faults(n) as usize;
+    let h = n - f;
+    let w = f + 1;
+    let mut tested = 0;
+    let mut seed = 0;
+    while tested < 3 {
+        let mut sim = Sim::<F>::new(
+            360_000 + 1_000 * n as u64 + seed,
+            n,
+            f,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
+        seed += 1;
+        let u = View::new(1);
+        let l = sim.nodes[0].state.leader(u).get() as usize;
+        if l >= h {
+            continue;
+        }
+        tested += 1;
+        let mut ordered = vec![l];
+        ordered.extend((0..h).filter(|&i| i != l));
+        let leavers = ordered[..w - 1].to_vec();
+        let voters = ordered[..w].to_vec();
+        let extra = ordered[w - 1];
+        let late = ordered[w..].to_vec();
+
+        // The leader's proposal reaches only W honest nodes, which vote.
+        let p = sim.propose_at(l);
+        sim.pool.clear();
+        for &i in &voters[1..] {
+            let out = sim.nodes[i]
+                .state
+                .vote(Participant::from_usize(l), Vote::Notarize(p.clone()));
+            sim.process_outputs(i, out);
+            sim.answer_node(i);
+        }
+        sim.pool.clear();
+
+        // Only the leavers get every vote (W honest and f faulty, Q in all), and they leave.
+        for &i in &leavers {
+            for src in voters.iter().copied().chain(h..n) {
+                if src != i {
+                    let out = sim.nodes[i]
+                        .state
+                        .vote(Participant::from_usize(src), Vote::Notarize(p.clone()));
+                    sim.process_outputs(i, out);
+                }
+            }
+            sim.answer_node(i);
+        }
+        sim.pool.clear();
+        // The late nodes get the vote of one voter, fewer than W.
+        for &i in &late {
+            let out = sim.nodes[i]
+                .state
+                .vote(Participant::from_usize(extra), Vote::Notarize(p.clone()));
+            sim.process_outputs(i, out);
+        }
+        sim.pool.clear();
+        for &i in &leavers {
+            assert_eq!(sim.nodes[i].state.current_view(), View::new(2));
+            assert!(!sim.nodes[i].state.is_notarized(u, &p.id()));
+        }
+        for &i in &ordered[w - 1..] {
+            assert_eq!(sim.nodes[i].state.current_view(), u);
+        }
+
+        sim.run_fair_suffix(2);
+        for (i, node) in sim.nodes.iter().enumerate() {
+            assert!(node.state.highest_finalized().view() > u, "node {i}");
+        }
+    }
+}
+
+#[test]
+fn sim_fast_open_view_restated_by_fewer_than_w_leavers() {
+    run_open_view_restated::<Unsigned>(4);
+    run_open_view_restated::<Unsigned>(7);
+    run_open_view_restated::<SignedEd>(4);
+    run_open_view_restated::<SignedEd>(7);
+}
+
+/// Three views on genesis, each with a fast and certified candidate at one honest node, all
+/// nullified (n = 4 with faulty Z silent after its votes). The holder of view 1 leaves it at once
+/// because its candidate sits on the genesis floor. The holders of views 2 and 3 stay until the
+/// nullification arrives, because their candidates do not. The leader of view 4 builds on
+/// genesis, and every honest node decides above view 3.
+fn run_fast_candidates_on_genesis<F: SimFinalizer>() {
+    let mut sim = Sim::<F>::new(
+        370_000,
+        4,
+        1,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let z = Participant::new(3);
+    for v in 1..=3u64 {
+        let view = View::new(v);
+        let round = Round::new(sim.epoch, view);
+        let holder = (v - 1) as usize;
+        let helper = (holder + 1) % 3;
+        let other = (holder + 2) % 3;
+        let cand = Candidate::new(round, View::zero(), sim.genesis.id(), sim.next_digest());
+        sim.known_candidates.insert(cand.id(), cand.clone());
+        sim.publish(&cand, [holder]);
+        for src in [
+            Participant::from_usize(helper),
+            Participant::from_usize(other),
+            z,
+        ] {
+            let out = sim.nodes[holder]
+                .state
+                .vote(src, Vote::Notarize(cand.clone()));
+            sim.process_outputs(holder, out);
+        }
+        sim.answer_node(holder);
+        sim.pool.clear();
+        assert!(sim.nodes[holder].state.is_fast(view, &cand.id()));
+        let expected = if v == 1 { View::new(2) } else { view };
+        assert_eq!(sim.nodes[holder].state.current_view(), expected);
+
+        for target in 0..3usize {
+            for src in [helper, other, holder] {
+                if src != target {
+                    let from = Participant::from_usize(src);
+                    let out = sim.nodes[target].state.vote(from, Vote::Nullified(round));
+                    sim.process_outputs(target, out);
+                }
+            }
+            let out = sim.nodes[target].state.vote(z, Vote::Nullified(round));
+            sim.process_outputs(target, out);
+        }
+        sim.pool.clear();
+        for node in sim.nodes.iter() {
+            assert!(node.state.is_nullified(view));
+            assert_eq!(node.state.current_view(), View::new(v + 1));
+        }
+    }
+
+    let leader = sim.nodes[0].state.leader(View::new(4)).get() as usize;
+    let ctx = sim.nodes[leader]
+        .pending_propose
+        .clone()
+        .expect("an honest node leads view 4");
+    assert_eq!(ctx.parent, (View::zero(), sim.genesis.payload));
+    sim.run_fair_suffix(2);
+    for (i, node) in sim.nodes.iter().enumerate() {
+        assert!(
+            node.state.highest_finalized().view() > View::new(3),
+            "node {i}"
+        );
+    }
+}
+
+#[test]
+fn sim_fast_candidates_on_genesis_after_view_one_wait_for_nullification() {
+    run_fast_candidates_on_genesis::<Unsigned>();
+    run_fast_candidates_on_genesis::<SignedEd>();
+}
+
+/// Two handovers after a leader that proposes two candidates (n = 7, honest A, B, C, D, E and
+/// faulty Z1, Z2). Z1 leads the view of the common floor g, and Z2, A, B, C lead g + 1 to g + 4:
+/// 1. In g + 1, Z2 proposes x to A, B, D and x' to C, E. A holds a quorum for x with Z1, leaves,
+///    and builds y on x. The others nullify g + 1 with Z1.
+/// 2. In g + 2, Z1 and Z2 give B and D notarized(x), and B gets Notarize(y) from both. B latches
+///    fast(y), certifies it, and sends Finalize(y), but y does not sit on the floor, so B stays
+///    until A, C, D, E, and Z1 nullify g + 2.
+/// 3. B builds z on x over the nullified g + 2, and z is final in g + 3 at every honest node.
+fn run_two_handovers_two_candidates<F: SimFinalizer>() {
+    let mut sim = Sim::<F>::new(
+        321_000,
+        7,
+        2,
+        CertifyPolicy::AlwaysTrue,
+        ByzantinePolicy::Silent,
+    );
+    let (z1, z2) = (Participant::new(5), Participant::new(6));
+    let (a, b, c, d, e) = (0usize, 1usize, 2usize, 3usize, 4usize);
+    let round = |v: View| Round::new(Epoch::new(0), v);
+
+    // Views 1 to 4 decide. Z1 leads view 5 and proposes g on the floor like an honest leader.
+    sim.drain_steps(4_000);
+    let f4 = sim.nodes[0].state.highest_finalized().clone();
+    assert_eq!(f4.view(), View::new(4));
+    let g = Candidate::new(round(View::new(5)), f4.view(), f4.id(), sim.next_digest());
+    sim.known_candidates.insert(g.id(), g.clone());
+    sim.publish(&g, 0..5);
+    for i in 0..5 {
+        sim.enqueue(z1, i, WireMsg::Single(Statement::Notarize(g.clone())));
+    }
+    sim.drain_steps(4_000);
+    let (v1, v2, v3) = (View::new(6), View::new(7), View::new(8));
+    for node in &sim.nodes {
+        assert_eq!(node.state.highest_finalized(), &g);
+        assert_eq!(node.state.current_view(), v1);
+    }
+
+    // Step 1: Z2 proposes x to A, B, D and x' to C, E. Z1 votes for x at A only. A's
+    // Notarize(x) reaches nobody, so only A holds a quorum for x.
+    let x = Candidate::new(round(v1), g.view(), g.id(), sim.next_digest());
+    let x2 = Candidate::new(round(v1), g.view(), g.id(), sim.next_digest());
+    for (cand, holders) in [(&x, vec![a, b, d]), (&x2, vec![c, e])] {
+        sim.known_candidates.insert(cand.id(), cand.clone());
+        sim.publish(cand, holders.iter().copied());
+        for &i in &holders {
+            let out = sim.nodes[i].state.vote(z2, Vote::Notarize(cand.clone()));
+            sim.process_outputs(i, out);
+            sim.answer_node(i);
+        }
+    }
+    let from_a = Participant::from_usize(a);
+    sim.pool
+        .retain(|m| !(m.from == from_a && carries_notarize(m, &x)));
+    let out = sim.nodes[a].state.vote(z1, Vote::Notarize(x.clone()));
+    sim.process_outputs(a, out);
+    sim.deliver_selected(|m| m.to == a);
+    sim.answer_node(a);
+    assert!(sim.nodes[a].state.is_fast(v1, &x.id()));
+    assert_eq!(sim.nodes[a].state.current_view(), v2);
+    let y = sim.propose_at(a);
+
+    // B, C, D, E miss the quorum and nullify g + 1 with Z1.
+    sim.deliver_selected(|m| m.to != a);
+    for i in [b, c, d, e] {
+        assert_eq!(sim.nodes[i].state.current_view(), v1);
+        sim.fire_timeout(i, TimeoutReason::Certification);
+        sim.enqueue(z1, i, WireMsg::Single(Statement::Nullify(round(v1))));
+        sim.enqueue(z1, i, WireMsg::Single(Statement::Nullified(round(v1))));
+    }
+    sim.deliver_selected(|_| true);
+    for node in &sim.nodes {
+        assert_eq!(node.state.current_view(), v2);
+    }
+
+    // Step 2: Z1 and Z2 give B and D notarized(x), and B gets Notarize(y) from both. B latches
+    // fast(y), certifies it, and sends Finalize(y), but stays in g + 2.
+    for i in [b, d] {
+        for z in [z1, z2] {
+            sim.enqueue(z, i, WireMsg::Single(Statement::Notarized(x.clone())));
+        }
+    }
+    sim.deliver_selected(|m| m.to == b || m.to == d);
+    for i in [b, d] {
+        sim.answer_node(i);
+    }
+    sim.deliver_selected(|m| m.to == b || m.to == d);
+    for z in [z1, z2] {
+        let out = sim.nodes[b].state.vote(z, Vote::Notarize(y.clone()));
+        sim.process_outputs(b, out);
+    }
+    sim.answer_node(b);
+    assert!(sim.nodes[b].state.is_notarized(v1, &x.id()));
+    assert!(journaled_fast_and_finalize(&sim, b, &y));
+    assert_eq!(sim.nodes[b].state.current_view(), v2);
+
+    // A, C, D, E, and Z1 nullify g + 2 before B's votes reach anyone. B enters g + 3 only then.
+    for i in [a, c, d, e] {
+        sim.fire_timeout(i, TimeoutReason::Certification);
+    }
+    for i in 0..5 {
+        sim.enqueue(z1, i, WireMsg::Single(Statement::Nullify(round(v2))));
+        sim.enqueue(z1, i, WireMsg::Single(Statement::Nullified(round(v2))));
+    }
+    assert_eq!(sim.nodes[b].state.current_view(), v2);
+    sim.deliver_selected(|m| carries_nullification(m, v2));
+    assert!(sim.nodes[b].state.is_nullified(v2));
+    assert_eq!(sim.nodes[b].state.current_view(), v3);
+
+    // Step 3: B builds z on x over the nullified g + 2, and z is final at every honest node.
+    let ctx = sim.nodes[b].pending_propose.clone().expect("B leads g + 3");
+    assert_eq!(ctx.parent, (v1, x.payload));
+    let zc = sim.propose_at(b);
+    sim.drain_steps(4_000);
+    for (i, node) in sim.nodes.iter().enumerate() {
+        assert_eq!(node.finalized.get(&v3), Some(&zc), "node {i}");
+    }
+}
+
+#[test]
+fn sim_fast_two_handovers_with_two_candidates_decide_the_second_honest_view() {
+    run_two_handovers_two_candidates::<Unsigned>();
+    run_two_handovers_two_candidates::<SignedEd>();
+}
+
+/// Alternating faulty leaders on one floor (n = 7, f = 2). A shuffled leader order gives views 1
+/// to 4 to faulty X1, honest h1, faulty X2 and honest h2. o1, o2 and o3 are the other honest
+/// nodes, and the floor is genesis g:
+/// 1. In view 1, X1 proposes c1 to h1, o1 and o2, which verify and vote. Only h1 receives a
+///    quorum, with the votes of X1 and X2. h1 leaves view 1 privately and builds y on c1 in view
+///    2. The others nullify view 1 and then view 2, where y has no eligible parent for them.
+/// 2. In view 3, X2 proposes c3 on g over the nullified views 1 and 2 to h2, o1 and o2, which
+///    verify and vote. Only h2 receives a quorum. c3 is not in view 1, so h2 stays in view 3
+///    after its certification and any propose request, until nullified(3) arrives.
+/// 3. h2 leads view 4 on the public parent g, and view 4 decides.
+fn run_alternating_faulty_leaders<F: SimFinalizer>() {
+    let is_faulty = |p: Participant| p.get() >= 5;
+    let (mut sim, leaders) = (0u64..1_000)
+        .find_map(|s| {
+            let sim = Sim::<F>::with_elector(
+                380_000,
+                7,
+                2,
+                CertifyPolicy::AlwaysTrue,
+                ByzantinePolicy::Silent,
+                RoundRobin::shuffled(&s.to_be_bytes()),
+            );
+            let leaders: Vec<Participant> = (1..=4)
+                .map(|v| sim.nodes[0].state.leader(View::new(v)))
+                .collect();
+            let order = is_faulty(leaders[0])
+                && !is_faulty(leaders[1])
+                && is_faulty(leaders[2])
+                && leaders[2] != leaders[0]
+                && !is_faulty(leaders[3]);
+            order.then_some((sim, leaders))
+        })
+        .expect("a leader order X1, h1, X2, h2");
+    let (x1, x2) = (leaders[0], leaders[2]);
+    let (h1, h2) = (leaders[1].get() as usize, leaders[3].get() as usize);
+    let others: Vec<usize> = (0..5).filter(|&i| i != h1 && i != h2).collect();
+    let (o1, o2, o3) = (others[0], others[1], others[2]);
+    let round = |v: u64| Round::new(Epoch::new(0), View::new(v));
+    let g = sim.genesis.clone();
+
+    // Step 1: only h1 holds a quorum for c1, and it leads view 2 on c1.
+    let c1 = Candidate::new(round(1), g.view(), g.id(), sim.next_digest());
+    sim.known_candidates.insert(c1.id(), c1.clone());
+    sim.publish(&c1, [h1, o1, o2]);
+    for i in [h1, o1, o2] {
+        sim.enqueue(x1, i, WireMsg::Single(Statement::Notarize(c1.clone())));
+    }
+    sim.enqueue(x2, h1, WireMsg::Single(Statement::Notarize(c1.clone())));
+    sim.deliver_selected(|_| true);
+    for i in [h1, o1, o2] {
+        sim.answer_node(i);
+    }
+    sim.pool.retain(|m| m.to == h1 || !carries_notarize(m, &c1));
+    sim.deliver_selected(|m| m.to == h1);
+    sim.answer_node(h1);
+    assert!(sim.nodes[h1].state.is_fast(View::new(1), &c1.id()));
+    assert_eq!(sim.nodes[h1].state.current_view(), View::new(2));
+    let y = sim.propose_at(h1);
+    assert_eq!(y.parent_id, c1.id());
+
+    // The others nullify views 1 and 2. Summaries are lost.
+    for (v, nullifiers) in [(1, vec![o1, o2, o3, h2]), (2, vec![o1, o2, o3, h2, h1])] {
+        for &i in &nullifiers {
+            assert_eq!(sim.nodes[i].state.current_view(), View::new(v));
+            sim.fire_timeout(i, TimeoutReason::Certification);
+        }
+        for i in 0..5 {
+            sim.enqueue(x1, i, WireMsg::Single(Statement::Nullify(round(v))));
+        }
+        sim.pool.retain(|m| !matches!(m.msg, WireMsg::Batch(_)));
+        sim.deliver_selected(|_| true);
+        for (i, node) in sim.nodes.iter().enumerate() {
+            assert!(node.state.is_nullified(View::new(v)), "node {i} v{v}");
+        }
+    }
+    for node in &sim.nodes {
+        assert_eq!(node.state.current_view(), View::new(3));
+    }
+
+    // Step 2: only h2 holds a quorum for c3 on g. It latches, certifies and locks, and stays.
+    let c3 = Candidate::new(round(3), g.view(), g.id(), sim.next_digest());
+    sim.known_candidates.insert(c3.id(), c3.clone());
+    sim.publish(&c3, [h2, o1, o2]);
+    for i in [h2, o1, o2] {
+        sim.enqueue(x2, i, WireMsg::Single(Statement::Notarize(c3.clone())));
+    }
+    sim.enqueue(x1, h2, WireMsg::Single(Statement::Notarize(c3.clone())));
+    sim.deliver_selected(|_| true);
+    for i in [h2, o1, o2] {
+        sim.answer_node(i);
+    }
+    sim.pool.retain(|m| m.to == h2 || !carries_notarize(m, &c3));
+    sim.deliver_selected(|m| m.to == h2);
+    sim.answer_node(h2);
+    assert!(journaled_fast_and_finalize(&sim, h2, &c3));
+    if sim.nodes[h2].pending_propose.is_some() {
+        let _ = sim.propose_at(h2);
+    }
+    assert_eq!(sim.nodes[h2].state.current_view(), View::new(3));
+
+    // The others nullify view 3. h2 gets nullified(3) last.
+    for i in [o1, o2, o3, h1] {
+        sim.fire_timeout(i, TimeoutReason::Certification);
+    }
+    for i in 0..5 {
+        sim.enqueue(x1, i, WireMsg::Single(Statement::Nullify(round(3))));
+    }
+    sim.pool.retain(|m| !matches!(m.msg, WireMsg::Batch(_)));
+    sim.deliver_selected(|m| m.to != h2 || !carries_nullification(m, View::new(3)));
+    assert_eq!(sim.nodes[h2].state.current_view(), View::new(3));
+    sim.deliver_selected(|_| true);
+
+    // Step 3: h2 leads view 4 on g, and view 4 decides.
+    assert_eq!(sim.nodes[h2].state.current_view(), View::new(4));
+    let ctx = sim.nodes[h2]
+        .pending_propose
+        .clone()
+        .expect("h2 leads view 4");
+    assert_eq!(ctx.parent, (g.view(), g.payload));
+    let c4 = sim.propose_at(h2);
+    sim.drain_steps(4_000);
+    for (i, node) in sim.nodes.iter().enumerate() {
+        assert_eq!(node.finalized.get(&View::new(4)), Some(&c4), "node {i}");
+    }
+}
+
+#[test]
+fn sim_fast_alternating_faulty_leaders_keep_the_second_honest_view_public() {
+    run_alternating_faulty_leaders::<Unsigned>();
+    run_alternating_faulty_leaders::<SignedEd>();
+}
+
+/// Returns the view of a single statement in flight, if `m` carries one.
+fn single_view<F: Finalizer>(m: &InFlight<F>) -> Option<View> {
+    match &m.msg {
+        WireMsg::Single(
+            Statement::Notarize(c)
+            | Statement::Echo(c)
+            | Statement::Notarized(c)
+            | Statement::Finalize(c, _)
+            | Statement::Finalized(c),
+        ) => Some(c.view()),
+        WireMsg::Single(Statement::Nullify(r) | Statement::Nullified(r)) => Some(r.view()),
+        _ => None,
+    }
+}
+
+/// A rival of a fast candidate becomes final through statements (n = 7, f = 2, pure variant). A
+/// shuffled leader order gives view 1 to faulty Z1 and view 2 to honest L1. Honest A, B1, B2,
+/// L1, L2, faulty Z1, Z2, genesis floor:
+/// 1. Z1 proposes p to A, B1, B2 and r to L1, L2, and all five vote. Z2 votes for p at A only, so
+///    A holds a quorum for p, latches fast(p), certifies p and leaves view 1.
+/// 2. Z2 votes for r at B1, B2, L1, L2. With the votes of L1 and L2, B1 and B2 echo r, and r is
+///    notarized and certified at every honest node. L1 and L2 send Finalize(r).
+/// 3. L1 builds d on r in view 2. A, B1, L1, L2 and Z1 vote for d and send Finalize(d), while B2
+///    gets nothing of view 2. A decides d and states Finalized(d).
+/// 4. B2 gets Finalized(d) from A and Finalized(r) from Z1 and Z2: F(r) reaches W and B2 decides
+///    r in view 1, beside A's fast(p). r is an ancestor of d, so agreement holds, and p and its
+///    children are never decided.
+#[test]
+fn sim_fast_rival_of_fast_candidate_becomes_final_through_statements() {
+    let is_faulty = |p: Participant| p.get() >= 5;
+    let (mut sim, z1, l1) = (0u64..1_000)
+        .find_map(|s| {
+            let sim = Sim::<Unsigned>::with_elector(
+                390_000,
+                7,
+                2,
+                CertifyPolicy::AlwaysTrue,
+                ByzantinePolicy::Silent,
+                RoundRobin::shuffled(&s.to_be_bytes()),
+            );
+            let z1 = sim.nodes[0].state.leader(View::new(1));
+            let l1 = sim.nodes[0].state.leader(View::new(2));
+            (is_faulty(z1) && !is_faulty(l1)).then_some((sim, z1, l1))
+        })
+        .expect("a faulty leader of view 1 and an honest leader of view 2");
+    let z2 = Participant::new(if z1.get() == 5 { 6 } else { 5 });
+    let l1 = l1.get() as usize;
+    let others: Vec<usize> = (0..5).filter(|&i| i != l1).collect();
+    let (a, b1, b2, l2) = (others[0], others[1], others[2], others[3]);
+    let (v1, v2) = (View::new(1), View::new(2));
+    let round1 = Round::new(Epoch::new(0), v1);
+    let g = sim.genesis.clone();
+
+    // Step 1: A alone holds a quorum for p.
+    let p = Candidate::new(round1, g.view(), g.id(), sim.next_digest());
+    let r = Candidate::new(round1, g.view(), g.id(), sim.next_digest());
+    for (c, voters) in [(&p, [a, b1, b2].to_vec()), (&r, [l1, l2].to_vec())] {
+        sim.known_candidates.insert(c.id(), c.clone());
+        sim.publish(c, voters.iter().copied());
+        for &i in &voters {
+            sim.enqueue(z1, i, WireMsg::Single(Statement::Notarize(c.clone())));
+        }
+    }
+    sim.deliver_selected(|_| true);
+    for i in [a, b1, b2, l1, l2] {
+        sim.answer_node(i);
+    }
+    // First votes for p stay among A, B1, B2, and first votes for r do not reach A.
+    let p_voters = [a, b1, b2].map(Participant::from_usize);
+    sim.pool.retain(|m| {
+        !(carries_notarize(m, &p) && !p_voters.contains(&Participant::from_usize(m.to)))
+            && !(carries_notarize(m, &r) && m.to == a)
+    });
+    sim.deliver_selected(|_| true);
+    sim.enqueue(z2, a, WireMsg::Single(Statement::Notarize(p.clone())));
+    sim.deliver_selected(|m| m.to == a);
+    sim.answer_node(a);
+    assert!(sim.nodes[a].state.is_fast(v1, &p.id()));
+    assert_eq!(sim.nodes[a].state.current_view(), v2);
+
+    // Step 2: r becomes notarized and certified at every honest node.
+    for i in [b1, b2, l1, l2] {
+        sim.enqueue(z2, i, WireMsg::Single(Statement::Notarize(r.clone())));
+    }
+    sim.deliver_selected(|m| m.to != b2 || single_view(m) != Some(v2));
+    for i in 0..5 {
+        sim.answer_node(i);
+    }
+    sim.deliver_selected(|m| m.to != b2 || single_view(m) != Some(v2));
+    for (i, node) in sim.nodes.iter().enumerate() {
+        assert!(node.state.is_notarized(v1, &r.id()), "node {i}");
+        assert_eq!(node.state.current_view(), v2, "node {i}");
+    }
+    assert_eq!(sim.lockers.get(&(v1, r.id())).map(BTreeSet::len), Some(2));
+
+    // Step 3: L1 builds d on r, and view 2 decides at A without B2.
+    let d = sim.propose_at(l1);
+    assert_eq!(d.parent_id, r.id());
+    for i in [a, b1, l1, l2] {
+        sim.enqueue(z1, i, WireMsg::Single(Statement::Notarize(d.clone())));
+    }
+    for _ in 0..4 {
+        sim.deliver_selected(|m| m.to != b2);
+        for i in [a, b1, l1, l2] {
+            sim.answer_node(i);
+        }
+    }
+    let sig = Signature;
+    sim.enqueue(z1, a, WireMsg::Single(Statement::Finalize(d.clone(), sig)));
+    sim.deliver_selected(|m| m.to != b2);
+    assert_eq!(sim.nodes[a].finalized.get(&v2), Some(&d));
+
+    // Step 4: B2 gets A's decision statement for d, but no other message of view 2, and the
+    // statements of Z1 and Z2 for r. It decides r through statements, beside A's fast(p).
+    let from_a = Participant::from_usize(a);
+    sim.pool.retain(|m| {
+        m.to != b2
+            || (m.from == from_a
+                && matches!(&m.msg, WireMsg::Single(Statement::Finalized(c)) if *c == d))
+    });
+    assert!(sim.pool.iter().any(|m| m.to == b2));
+    for z in [z1, z2] {
+        sim.enqueue(z, b2, WireMsg::Single(Statement::Finalized(r.clone())));
+    }
+    sim.deliver_selected(|m| m.to == b2);
+    assert_eq!(sim.nodes[b2].finalized.get(&v1), Some(&r));
+    assert!(
+        sim.nodes[a]
+            .fast
+            .get(&v1)
+            .is_some_and(|ids| ids.contains(&p.id()))
+    );
+
+    // The decisions r and d lie on one chain, and every honest node decides above view 2.
+    assert_eq!(d.parent_id, r.id());
+    sim.run_fair_suffix(2);
+    for (i, node) in sim.nodes.iter().enumerate() {
+        assert!(node.state.highest_finalized().view() > v2, "node {i}");
+    }
 }

@@ -152,7 +152,7 @@ hash = "befd0eaafaff69577b853bb7d3babf49cccf0349ad4168a5fe8bfc71c54b9df7"
 
 ["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<Record<Sha256Digest>>"]
 n_cases = 65536
-hash = "9fa766a03e6ec12e7b986b19ada0c3ef0892984ee0ba95c609d097c2b0ab6b7a"
+hash = "17d4f3eaefeba8d86db8a818e4b13500d720534e9c50fbf6e694a6afe5baf724"
 
 ["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedBatch>"]
 n_cases = 65536
@@ -164,7 +164,7 @@ hash = "db24c131b44a41c9ab73ae1de33171bf3ed8004b6e9d934dcea7bef9a6f2292e"
 
 ["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedRecord>"]
 n_cases = 65536
-hash = "41b36d87b385441336ee87aec7db6228c6c7543226b9f7e317365494f98b1a0a"
+hash = "0b5c7ca61e104d7bb0a128e31a10b553923bb930449b3a1a72dfe10e87c0b623"
 
 ["commonware_consensus::simplex::unsigned::types::tests::conformance::CodecConformance<SignedStatement>"]
 n_cases = 65536

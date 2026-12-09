@@ -70,7 +70,9 @@ use std::{num::NonZeroUsize, time::Duration};
 /// # Timer Sizing Recipe
 ///
 /// Define the deployment bounds in plain terms:
-/// - `Delta`: post-GST one-way network message delay bound between honest participants.
+/// - `Delta`: upper bound, after stabilization, on the time from a live send between honest
+///   participants to its processing at the receiver, including the sender's journal sync before
+///   it sends.
 /// - `P`: upper bound on application `propose` latency.
 /// - `C`: upper bound on application `verify` or `certify` latency (including payload fetch).
 /// - `V`: upper bound on syncing the journal in one view, plus under `F = Signed<I>` signing one
@@ -83,11 +85,39 @@ use std::{num::NonZeroUsize, time::Duration};
 ///   [`certification_timeout`](Self::certification_timeout).
 ///
 /// Choose `t_s > 0` first (fast enough for prompt recovery without exceeding the p2p quota).
-/// Set `t_l >= 3 * Delta + C + P + V + t_s` so it covers up to `2 * Delta` of view-entry
-/// spread, `Delta` for the leader's proposal to arrive, `P` to propose, `C` to verify, `V`, and
-/// one `t_s` summary tick. Set `t_a >= 4 * Delta + 3 * C + P + V + t_s` so an honest leader's view
-/// can complete certification and finalization before `Nullify` fires. Configuration validation
-/// enforces `0 < t_s < t_l < t_a`.
+/// The values below are advice for a view `u + 1` with an honest leader, not bounds for every
+/// run. They count one path of fresh evidence under these premises: stabilization; every honest
+/// node up and in the previous view `u` when the first of them leaves it; every vote that ends
+/// `u` or serves `u + 1` cast after stabilization and delivered within `Delta`; an
+/// application that answers `certify` alike at every honest node; and honest followers that
+/// hold the leader's parent as eligible, hold every view between that parent and `u + 1` as
+/// nullified, and verify the proposal. With `f` faulty nodes that cast no `Notarize` in `u`, a
+/// first exit on a quorum of `Notarize` votes needs the vote of every honest node, so every
+/// honest node is then in `u`.
+///
+/// - Entry spread `S = 4 * Delta + C + V`, from the entry of the first honest node into `u + 1`
+///   to that of the last. After a first exit on a quorum of `Notarize(c)` votes on the floor,
+///   its `W` honest first votes reach every honest node in `u` within `Delta`, which then sends
+///   `Echo(c)` unless it sent `Notarize(c)`. If all honest nodes send their first vote or `Echo`
+///   before they leave, the nodes still in `u` hold `Q2(c)` within `2 * Delta` and send
+///   `Notarized(c)`, hold `notarized(c)` within `3 * Delta`, and leave after `C` to certify and
+///   `V` for their `Finalize` votes. If a public exit (a nullification, a notarized and
+///   certified candidate, or a decision at or above `u`) interrupts this path before all send
+///   `Notarized(c)`, the first such exit occurs within `2 * Delta`. From that exit the public
+///   path takes another `2 * Delta + C + V`: its `W` honest votes reach the others within
+///   `Delta`, and their own votes complete `Q` within `2 * Delta`.
+/// - `t_l >= S + P + Delta + t_s = 5 * Delta + C + P + V + t_s`: the leader can enter `S` after
+///   a follower, builds its proposal in `P`, and the proposal arrives within `Delta`. The leader
+///   timer casts nothing once the proposal is held. It does not wait for verification.
+/// - `t_a >= S + P + 2 * Delta + 2 * C + V + t_s = 6 * Delta + 3 * C + P + 2 * V + t_s`: after
+///   the proposal arrives, verification takes `C`, the `Notarize` votes `Delta`,
+///   certification `C`, and the own `Finalize` vote `V`. That vote locks the node, and R5
+///   casts no `Nullify` after it.
+/// - `t_s` adds one summary interval of margin. It does not bound the repair of evidence lost
+///   before stabilization: that repair can take several summary intervals, and the timers of a
+///   view that waits for it can fire first.
+///
+/// Configuration validation enforces `0 < t_s < t_l < t_a`.
 pub struct Config<P, L, B, D, A, R, Rep, F = Unsigned>
 where
     P: PublicKey,
@@ -151,15 +181,15 @@ where
     /// Leader timeout (`t_l`): time to wait in a view before a missing leader proposal triggers
     /// `Nullify` and an immediate summary.
     ///
-    /// Must satisfy `t_l >= 3 * Delta + C + P + V + t_s` (with the bounds defined in the timer
-    /// sizing recipe above) and `summary_interval < leader_timeout < certification_timeout`.
+    /// Advised: `t_l >= 5 * Delta + C + P + V + t_s` under the premises of the timer sizing
+    /// recipe above. Must satisfy `summary_interval < leader_timeout < certification_timeout`.
     pub leader_timeout: Duration,
 
     /// Certification timeout (`t_a`): time to wait in a view before an unlocked participant sends
     /// `Nullify` and an immediate summary. Never cancelled by a proposal or `Finalize`.
     ///
-    /// Must satisfy `t_a >= 4 * Delta + 3 * C + P + V + t_s` (with the bounds defined in the timer
-    /// sizing recipe above) and `certification_timeout > leader_timeout`.
+    /// Advised: `t_a >= 6 * Delta + 3 * C + P + 2 * V + t_s` under the premises of the timer
+    /// sizing recipe above. Must satisfy `certification_timeout > leader_timeout`.
     pub certification_timeout: Duration,
 
     /// Periodic summary interval (`t_s`): cadence for stubborn re-broadcast of owned statements

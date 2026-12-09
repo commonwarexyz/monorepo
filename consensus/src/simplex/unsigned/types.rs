@@ -29,8 +29,8 @@ use core::fmt::{self, Display, Formatter};
 const CANDIDATE_ID_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_SIMPLEX_UNSIGNED_CANDIDATE_ID";
 
 /// Maximum number of future views above the current view in which a peer's volatile votes are
-/// tracked. First `Notarize` votes that replay restored from own `Echo` records are kept
-/// outside this budget.
+/// tracked. First `Notarize` votes that replay restored from own `Echo` and `Fast` records are
+/// kept outside this budget.
 pub const FUTURE_VIEW_BUDGET: usize = 16;
 
 /// Maximum number of statements carried in a single wire [`Batch`].
@@ -281,7 +281,7 @@ pub enum Vote<D: Digest, S = Signature> {
     Nullify(Round),
     /// Grade-3 bottom vote confirming a view reached nullification support.
     Nullified(Round),
-    /// Finality lock vote for a certified candidate with `Q1` or `notarized` support.
+    /// Finality lock vote for a certified candidate with `fast` or `notarized` support.
     Finalize(Candidate<D>, S),
 }
 
@@ -650,7 +650,7 @@ pub enum Statement<D: Digest, S = Signature> {
     Nullify(Round),
     /// Grade-3 bottom vote confirming a view reached nullification support.
     Nullified(Round),
-    /// Finality lock vote for a certified candidate with `Q1` or `notarized` support.
+    /// Finality lock vote for a certified candidate with `fast` or `notarized` support.
     Finalize(Candidate<D>, S),
     /// Statement that the sender knows `c` is final (supports `c` and every ancestor reachable
     /// via held `parent_id` links).
@@ -1186,6 +1186,21 @@ pub enum Record<D: Digest, S = Signature, C = Never> {
     /// restart cannot roll back. Written only by the pure variant and never reported as a
     /// finalization.
     Floor(Candidate<D>),
+    /// Local receipt that a candidate reached `Q1(c)` (`|Notarize(c)| >= Q`) while its view was
+    /// the current view.
+    ///
+    /// Replay restores the latch and the first `Notarize` of each sender, with the leader
+    /// proposal when the leader is a sender. Eviction from a future view keeps these restored
+    /// votes until the view is compacted below the current view, as for the triggers of
+    /// [`Record::Echo`], so a restored sender cannot replace that vote after a restart. The
+    /// record alone is not an exit: the node leaves the view on it only while the candidate is
+    /// certified and sits directly on the node's finalized floor.
+    Fast {
+        /// Candidate that reached `Q1` in the current view.
+        candidate: Candidate<D>,
+        /// Bitmap of distinct senders counted for `Q1`.
+        signers: Certificate<Never>,
+    },
 }
 
 impl<D: Digest> Record<D, Signature, Never> {
@@ -1219,7 +1234,8 @@ impl<D: Digest, S, C> Record<D, S, C> {
             Self::Notarized { candidate, .. }
             | Self::Finalized { candidate, .. }
             | Self::Echo { candidate, .. }
-            | Self::Floor(candidate) => candidate.round,
+            | Self::Floor(candidate)
+            | Self::Fast { candidate, .. } => candidate.round,
             Self::Nullified { round, .. } | Self::Certified { round, .. } => *round,
         }
     }
@@ -1281,6 +1297,11 @@ impl<D: Digest, S: Write, C: Write + 'static> Write for Record<D, S, C> {
                 6u8.write(writer);
                 candidate.write(writer);
             }
+            Self::Fast { candidate, signers } => {
+                7u8.write(writer);
+                candidate.write(writer);
+                signers.write(writer);
+            }
         }
     }
 }
@@ -1294,7 +1315,10 @@ impl<D: Digest, S: EncodeSize, C: EncodeSize + 'static> EncodeSize for Record<D,
                 | Self::Echo {
                     candidate,
                     triggers: signers,
-                } => candidate.encode_size() + signers.encode_size(),
+                }
+                | Self::Fast { candidate, signers } => {
+                    candidate.encode_size() + signers.encode_size()
+                }
                 Self::Finalized { candidate, signers } => {
                     candidate.encode_size() + signers.encode_size()
                 }
@@ -1373,6 +1397,17 @@ impl<D: Digest, S: Read<Cfg = ()>, C: Read + 'static> Read for Record<D, S, C> {
                 }
                 Ok(Self::Floor(candidate))
             }
+            7 => {
+                let candidate = Candidate::read(reader)?;
+                if candidate.view().is_zero() {
+                    return Err(Error::Invalid(
+                        "consensus::simplex::unsigned::types::Record",
+                        "fast record view must be non-zero",
+                    ));
+                }
+                let signers = Certificate::<Never>::read_cfg(reader, &receipt_cfg)?;
+                Ok(Self::Fast { candidate, signers })
+            }
             _ => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -1386,7 +1421,7 @@ where
     C: for<'a> arbitrary::Arbitrary<'a> + 'static,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        match u.int_in_range(0u8..=6)? {
+        match u.int_in_range(0u8..=7)? {
             0 => Ok(Self::Vote(Vote::arbitrary(u)?)),
             1 => Ok(Self::Notarized {
                 candidate: Candidate::arbitrary(u)?,
@@ -1409,12 +1444,22 @@ where
                 candidate: Candidate::arbitrary(u)?,
                 triggers: Certificate::<Never>::arbitrary(u)?,
             }),
-            _ => {
+            6 => {
                 let mut cand = Candidate::arbitrary(u)?;
                 if cand.view().is_zero() {
                     cand.round = Round::new(cand.epoch(), View::new(1));
                 }
                 Ok(Self::Floor(cand))
+            }
+            _ => {
+                let mut cand = Candidate::arbitrary(u)?;
+                if cand.view().is_zero() {
+                    cand.round = Round::new(cand.epoch(), View::new(1));
+                }
+                Ok(Self::Fast {
+                    candidate: cand,
+                    signers: Certificate::<Never>::arbitrary(u)?,
+                })
             }
         }
     }
@@ -1840,9 +1885,13 @@ mod tests {
             },
             Record::Echo {
                 candidate: cand.clone(),
-                triggers: cert,
+                triggers: cert.clone(),
             },
-            Record::Floor(cand),
+            Record::Floor(cand.clone()),
+            Record::Fast {
+                candidate: cand.clone(),
+                signers: cert.clone(),
+            },
         ];
 
         let max_size = Record::<Sha256Digest>::max_encode_size(5);
@@ -1859,12 +1908,21 @@ mod tests {
                     | Record::Nullified { .. }
                     | Record::Finalized { .. }
                     | Record::Echo { .. }
+                    | Record::Fast { .. }
             ) {
                 assert!(Record::<Sha256Digest>::decode_cfg(bytes, &(4, ())).is_err());
             }
         }
 
-        assert!(Record::<Sha256Digest>::decode_cfg(Bytes::from_static(&[7u8]), &(5, ())).is_err());
+        let zero_fast: Record<Sha256Digest> = Record::Fast {
+            candidate: Candidate::genesis(cand.epoch(), cand.payload),
+            signers: cert,
+        };
+        assert!(Record::<Sha256Digest>::decode_cfg(zero_fast.encode(), &(5, ())).is_err());
+        assert!(matches!(
+            Record::<Sha256Digest>::decode_cfg(Bytes::from_static(&[8u8]), &(5, ())),
+            Err(Error::InvalidEnum(8))
+        ));
     }
 
     #[test]
@@ -1924,9 +1982,13 @@ mod tests {
                 },
                 Record::Echo {
                     candidate: cand.clone(),
-                    triggers: receipt_never,
+                    triggers: receipt_never.clone(),
                 },
                 Record::Floor(cand.clone()),
+                Record::Fast {
+                    candidate: cand.clone(),
+                    signers: receipt_never,
+                },
             ];
 
             let max_rec =

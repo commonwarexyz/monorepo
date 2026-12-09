@@ -64,10 +64,10 @@
 //! `Notarized`, `Finalize`, and bitmap `Nullified` votes. Above `cv`, a node admits each peer's
 //! volatile votes (votes that no journal record restores) in its `K = 16` highest future views.
 //! Eviction removes those votes. It preserves the first `Notarize` votes and leader proposals
-//! restored from the node's own `Echo` records until compaction below `cv`. Below `cv`, only
-//! `N(c)`, `Nullified`, `Finalize`, and `Finalized` are counted. `Notarize`, `Echo`, and
-//! `Nullify` below `cv` are dropped. Each peer's 4 highest `Finalized` statements (by view) are
-//! retained.
+//! restored from the node's own `Echo` and `Fast` records until compaction below `cv`. Below
+//! `cv`, only `N(c)`, `Nullified`, `Finalize`, and `Finalized` are counted. `Notarize`,
+//! `Echo`, and `Nullify` below `cv` are dropped. Each peer's 4 highest `Finalized` statements
+//! (by view) are retained.
 //!
 //! Per-sender bounds count at most 3 distinct `Echo` and 8 distinct `Notarized` candidates
 //! per view and silently drop the rest. Statements for another epoch are also dropped silently.
@@ -77,12 +77,15 @@
 //! finalization certificate.
 //!
 //! The node retains its own votes and journaled facts while it tracks a view. `Q1` and `Q2` use
-//! the votes it currently holds. `F(c)` is computed over each peer's retained `Finalized`
-//! statements and held tuples (with supporters retained on surviving held tuples):
+//! the votes it currently holds. `private(c)` turns false once the floor `g` reaches `view(c)`,
+//! and a view at or below the floor counts as left, so `exit(v)` stays true. `F(c)` is computed
+//! over each peer's retained `Finalized` statements and held tuples (with supporters retained on
+//! surviving held tuples):
 //!
 //! ```text
 //! Q1(c)        := |Notarize(c)| >= Q
 //! Q2(c)        := |Notarize(c) U Echo(c)| >= Q
+//! fast(c)      := Q1(c) held while view(c) = cv (latched, journaled as Record::Fast)
 //! F(c)         := senders stating Finalized(d) where d = c or c is reachable from d via
 //!                 parent_id links across held candidate tuples above the floor
 //! N(c)         := Notarized(c) U Finalize(c) U F(c)
@@ -92,14 +95,23 @@
 //! finalized(c) := |FV(c)| >= Q  OR  (|F(c)| >= W and c's tuple is held)  (Unsigned)
 //! finalized(c) := the node holds a certificate for c                  (Signed)
 //! certified(c) := application answered certify(round, payload) = true
+//! on_floor(c)  := view(c) = view(g) + 1 AND parent(c) = g by view and id   (g = floor)
+//! private(c)   := fast(c) AND certified(c) AND on_floor(c)
 //! exit(v)      := nullified(v) OR exists c: (notarized(c) AND certified(c)) OR finalized(c)
+//!                 OR private(c)
 //! ```
+//!
+//! A public exit of `v` is `nullified(v)`, or a candidate of `v` that is finalized, or notarized
+//! and certified. A candidate `c` is a public parent if it is finalized, or notarized and
+//! certified, and a private parent if `private(c)` holds. A view is open while a private
+//! candidate is its only exit.
 //!
 //! Voting and recovery flow:
 //!
 //! ```text
 //!   Leader R1 -> Notarize(c) --[R2 verify]--> Q1(c) --[certify]--> R7 Finalize(c) -> R8 Decide
 //!                     |                         |                                        ^
+//!                     |                         +--[cv FAST, certified, on_floor]-> exit |
 //!                     +--[cv, W Notarize: R3]--> Echo(c)                                 |
 //!                     |                          |                                       |
 //!                     +--[cv Q2 or any W N: R4]-> Notarized(c) -> exit(v)                |
@@ -119,17 +131,24 @@
 //!   and evaluates R1 and R2 on state already held for `cv`. `t_a` is never cancelled by a
 //!   proposal or `Finalize`. A node enters view `u64::MAX` like any other view but starts no
 //!   proposal, verification, or timeout vote in it, so it journals and sends nothing for that
-//!   view while it still decides lower views and sends summaries.
+//!   view while it still decides lower views and sends summaries. Every floor move (a decision,
+//!   a statement adoption under [`Unsigned`], an installed certificate under [`Signed`], or
+//!   replay) runs the exit scan until no view advances and then R1 and R2 for `cv` in the same
+//!   turn, even when `cv` does not change.
 //! - **R1 PROPOSE**: Leader of `cv` with no own `Notarize` or `Nullify` in `cv` picks the
-//!   highest `w < cv` with an eligible parent (finalized, notarized and certified, or floor)
-//!   where every `w < y < cv` is nullified, requiring the finalized candidate if `w` is the
-//!   highest finalized view. It asks the application for a payload, re-checks guards, relays the
-//!   payload, and casts `Notarize(c)`.
+//!   highest `w < cv` with an eligible parent (public, or floor) where every `w < y < cv` is
+//!   nullified, requiring the finalized candidate if `w` is the highest finalized view. A private
+//!   parent is eligible only in `w = cv - 1` while `w` has no public exit. It asks the
+//!   application for a payload and, when the payload returns, re-checks guards and the parent:
+//!   the floor by view and id, a public parent above the floor, or still the private parent of
+//!   `cv`. If the parent holds, the leader relays the payload and casts `Notarize(c)`. Otherwise
+//!   the build is spent: the leader sends `Nullify(cv)` and asks for no second payload in `cv`.
 //! - **R2 NOTARIZE**: Follower in `cv` takes the leader's first `Notarize(c)`, checks no own
 //!   `Notarize` or `Nullify` in `cv`, `my_finalize(cv)` is unset or `c`, certification has not
 //!   been requested or recorded for any payload of `cv`, `highest_finalized.view <= w < cv`,
 //!   requires `highest_finalized` if `w` equals that view, checks eligible parent
-//!   `(w, parent_id)`, intermediate nullifications, and application `verify = true`, then casts
+//!   `(w, parent_id)` (public, or private with `w = cv - 1` whether or not `w` has a public
+//!   exit), intermediate nullifications, and application `verify = true`, then casts
 //!   `Notarize(c)`. A `verify` request made before certification may still complete. Missing
 //!   ancestry waits for summaries.
 //! - **R3 ECHO [current view only]**: Upon `|Notarize(c)| >= W`, send `Echo(c)` if not already
@@ -139,16 +158,21 @@
 //! - **R4 NOTARIZED**: Upon `Q2(c)` in `cv`, or `|N(c)| >= W` in any tracked view, send
 //!   `Notarized(c)` (no lock check).
 //! - **R5 NULLIFY [current view only]**: Upon a local timeout trigger in `cv` (`t_l` with no
-//!   leader proposal, `t_a`, dropped or failed `propose`, leader proposal failing R2 static checks
-//!   or `verify`, or `certify` returning `false` in `cv`), send `Nullify(v)` if unlocked and not
-//!   already sent. Peer votes never trigger `Nullify`.
+//!   leader proposal, `t_a`, dropped or failed `propose`, a spent build (R1), leader proposal
+//!   failing R2 static checks or `verify`, or `certify` returning `false` in `cv`), send
+//!   `Nullify(v)` if unlocked and not already sent. Peer votes never trigger `Nullify`.
 //! - **R6 NULLIFIED**: Upon `|Nullify(v)| >= Q` in `cv`, or `|Nullified(v)| >= W` in any
 //!   tracked view, send `Nullified(v)` (no lock check).
-//! - **R7 FINALIZE [any tracked view <= cv]**: Upon `(Q1(c) OR notarized(c))` and
+//! - **FAST [current view only]**: Upon `Q1(c)` in `cv`, after the own votes of R3 and R4 and
+//!   before R7, latch `fast(c)` and journal `Record::Fast(c, senders)`. The latch does not read
+//!   the floor and reports nothing. Replay restores the latch and the senders, and the exit is
+//!   computed again from the latch, certification, and the floor.
+//! - **R7 FINALIZE [any tracked view <= cv]**: Upon `(fast(c) OR notarized(c))` and
 //!   `certified(c)`, if own `Notarize` is unset or `c`, unlocked, neither `Nullify` nor
 //!   `Nullified` was sent, and own `Echo` and `Notarized` contain no candidate other than `c`,
 //!   set lock and send `Finalize(c)`. Under [`Signed`], the vote carries a signature over
-//!   `id(c)`, which is journaled before it is sent.
+//!   `id(c)`, which is journaled before it is sent. A node can hold a `Finalize` vote on a
+//!   latch that gives it no exit.
 //! - **R8 DECIDE [any view]**: Upon `finalized(c)` above `highest_finalized.view()`, journal
 //!   `Finalized(c)` and report it. Under [`Unsigned`], `finalized(c)` holds by `|FV(c)| >= Q` or
 //!   `|F(c)| >= W` and the record carries a local receipt. Under [`Signed`], only a certificate
@@ -175,9 +199,10 @@
 //!   emission (at most `3 * B = 12` batches within one `t_s` window if `t_s`, `t_l`, and `t_a` all
 //!   fire in one view). Batch 0 begins with a fixed-order priority prefix (`Finalized(c*)` when
 //!   `c*` is above genesis, newest `NullifiedBitmap` chunk, own votes of `w*`, own votes of `cv`
-//!   when stuck or restarted, and own votes of `cv - 1`, capped at 61 items). All remaining own
-//!   statements rotate in one order (other views `>= w*` highest-view-first, older
-//!   `NullifiedBitmap` chunks, and views below `w*`). Each own chunk spans at most 2048 views
+//!   when stuck or restarted, and of `cv - 1` the own `Notarized` and `Finalize` votes, or every
+//!   own vote except `Nullify` while a private candidate is its only exit, capped at 61 items).
+//!   All remaining own statements rotate in one order (other views `>= w*` highest-view-first,
+//!   older `NullifiedBitmap` chunks, and views below `w*`). Each own chunk spans at most 2048 views
 //!   and a batch carries at most two chunks, so the newest chunk and any older chunk fit in batch 0
 //!   together. Each emission sends the eligible rotating statements that follow those of the
 //!   previous emission. When an emission holds the first rotating statement at or after the
@@ -195,12 +220,14 @@
 //!   identified participant also broadcasts `Have` with its floor view (see below).
 //! - **CERTIFY**: Request `certify(round, payload)` the first time `Q1(c)` or `notarized(c)`
 //!   holds for a non-finalized candidate. After a restart, request certification again when the
-//!   node restores or receives the required evidence and has no recorded verdict.
+//!   node restores or receives the required evidence, a restored `fast(c)` included, and has no
+//!   recorded verdict.
 //!
 //! # Deviations from IT-Kuplex and Safety Rationale
 //!
 //! - **No aged quorums**: Plain quorums avoid synchronized clocks. Safety does not rely on
-//!   ageing, and leader timeouts absorb the `2*delta` view-entry spread.
+//!   ageing, and leader timeouts absorb the view-entry spread (see the timer recipe of
+//!   `Config`).
 //! - **Application certification**: `certify` gates R7, notarized exit, and parent eligibility.
 //!   These are extra preconditions on honest actions, preserving safety.
 //! - **Direct `Nullify` on timeout (no `Bot1`/`W1`)**: Prevents a view whose payload cannot be
@@ -223,11 +250,81 @@
 //! - **`Echo` counts only `Notarize` in `cv`**: Bounds honest nodes to at most 3 `Echo` and 8
 //!   `Notarized` candidates per view independent of `n`, preserved across restarts by journaling
 //!   triggering `Notarize` senders with each own `Echo`.
+//! - **Fast exits and private parents**: A node can leave its view on a candidate `p` that it
+//!   holds as fast and certified, and the next view can build on `p`. A candidate that a quorum
+//!   of `Finalize` votes decides has no fast rival in its view: that quorum and a quorum of
+//!   `Notarize(r)` for a rival `r` intersect in an honest node (`2Q - n = n - 2f > f`), and no
+//!   honest node casts `Notarize` for one candidate and `Finalize` for another in one view (the
+//!   lock check of R2, the own-vote checks of R7). So every fast candidate in the view of such a
+//!   decision is the decided one, and the ancestry argument for notarized parents covers private
+//!   ones. Under both variants a rival of a fast candidate `p` can still be final as an
+//!   ancestor of a later decision. Then `p` and its children are never decided. Under
+//!   [`Unsigned`] a node can also record that rival as its own decision, through `Finalized`
+//!   statements about a descendant. Under [`Signed`] every recorded decision is a quorum of
+//!   `Finalize` votes, carried by its certificate. The floor rule restricts private exits and
+//!   private parent selection to the immediate child of the local finalized floor. It does not
+//!   restrict the public exits.
 //! - **Transitive `Finalized(c)` statements count as votes**: Every sender in `F(c)` for a held
 //!   candidate above the floor counts in `N(c)` without occupying per-sender `Finalize` vote
 //!   slots or raising faults. Under [`Unsigned`], it also counts in `FV(c)`, and either
 //!   `|F(c)| >= W` or `|FV(c)| >= Q` decides `c`, letting lagging or withheld nodes reach
 //!   `notarized(c)` and adopt common finality safely. Under [`Signed`], statements never decide.
+//!
+//! # Fast Views
+//!
+//! A node leaves its current view on `private(c)`: a first-hand quorum of `Notarize` votes for a
+//! certified candidate directly on the node's own finalized floor. The leader of the next view
+//! may build on `c`, and a voter of that view accepts `c` as the parent while it holds
+//! `private(c)`. The floor test runs again on every floor move and at every use, including when a
+//! `propose` or `verify` request returns. Safety rests on the quorum argument under "Fast exits
+//! and private parents" above.
+//!
+//! Progress, with a stable network, an application within its bounds that answers from blocks,
+//! summaries that repair old evidence, and the property that a current view with an honest
+//! leader and a common public parent decides:
+//!
+//! - **P1**: At a fixed floor `g`, a node takes a private exit only in view `g + 1`, leads on a
+//!   private parent only in view `g + 2`, and casts a first vote on a private parent only in
+//!   view `g + 2`.
+//! - **P2**: A second private step on a child of `p` needs the floor to be exactly `p`. A rival
+//!   of `p` cannot enable it.
+//! - **P3**: At a fixed floor, only view `g + 2` can be led on private evidence. After a faulty
+//!   leader in `g + 1`, or from votes buffered before stabilization, the leader of `g + 2` can
+//!   build on a parent that the other honest nodes hold neither as private nor as public, so they
+//!   cast no first vote for its proposal. They can still echo it on `W` `Notarize` votes, so the
+//!   view can decide or time out. This is not a bound on all lost honest-led views: the public
+//!   rules can also lose views while old gaps are not repaired. A block on the final chain can
+//!   have an ancestor that no node reports as notarized and whose view most nodes report as
+//!   nullified, so a reporter consumer must not read the final chain from `Notarization` and
+//!   `Nullification` reports.
+//! - **P4**: If all honest floors stay at or below `H`, private exits end above `H + 1` and first
+//!   votes on private parents end above `H + 2`. A signed floor that lags at one node disables
+//!   private steps at that node only. Its public exit remains.
+//! - **P5**: A node locked by its `Finalize` vote without an exit is not stuck. `W` `Nullified`
+//!   votes make it send its own `Nullified`, and `Q` of them close the view. A public exit or a
+//!   higher floor can release the node first. Otherwise the honest first voters restate their
+//!   votes, from `cv` while stuck and from the open `cv - 1` while one view ahead, enabling
+//!   `Echo`, `Q2`, and `notarized(c)`.
+//! - **P6**: R1 needs nullified gaps only above its public parent, so a leader can build on a
+//!   newer public parent while an older view has no public exit. A leader waits only while its
+//!   highest public parent lies below a view with no public exit.
+//!
+//! Speed, with a uniform delay and prompt callbacks, in network hops from the proposal of a view
+//! to the entry into the next view:
+//!
+//! | Situation | Hops |
+//! |---|---|
+//! | Floor at the parent, with up to `f` silent nodes | 2 |
+//! | First view above genesis or a configured floor | 2 |
+//! | First successful view after a skipped view | 3, then 2 again |
+//! | Latch and certification held before the floor reaches the parent | 2 to 3 |
+//! | Pure variant: statements install the parent or a descendant | exit in that turn |
+//!
+//! In the fourth row the node leaves at the first of two events: the floor reaches the parent,
+//! or a public exit holds. In the aligned good case a block is final one hop after its view is
+//! left on a quorum. A node whose floor reaches the parent late leaves later. If its decision
+//! still arrives at hop three, the late floor shortens the time from its exit to its decision.
+//! Two hops are reached, not promised for every delivery order.
 //!
 //! # Signed-Finalize Variant
 //!
@@ -278,8 +375,9 @@
 //!
 //! # Differences from the [simplex](crate::simplex) Engine
 //!
-//! - Three hops to advance a view in the good case (`Notarize`, `Notarized`, enter) instead of
-//!   two, and three votes per node (`Notarize`, `Notarized`, `Finalize`). Under [`Unsigned`] no
+//! - Two hops to advance a view in the good case while the parent is the floor (`Notarize`,
+//!   enter), three hops after a skipped view, and three votes per node (`Notarize`,
+//!   `Notarized`, `Finalize`). Finality takes three hops. Under [`Unsigned`] no
 //!   certificate travels on the wire. Under [`Signed`], a finalization certificate travels only
 //!   from a holder to a peer that states a lower floor.
 //! - One p2p channel carrying bounded statement batches and periodic summaries (and, under
@@ -302,9 +400,10 @@
 //!   decided tip (not skipped ancestor views), `Proposal` carries `(round, parent_view, payload)`
 //!   without `parent_id`, and `CertifiableAutomaton::prepare` is never called. Applications needing
 //!   every block walk payload parent links (as Marshal does).
-//! - Lost `Notarize`, `Echo`, and `Nullify` votes are re-broadcast in summaries only while the
-//!   sender remains stuck in `cv`. `Scheme::member` and `Scheme::verifier` instances track
-//!   quorums and emit reports without casting votes or sending summaries.
+//! - While stuck in `cv`, a node restates eligible `Notarize`, `Echo` and `Nullify` votes for
+//!   `cv`. It also restates eligible `Notarize` and `Echo` votes for `cv - 1` while that view is
+//!   open. `Scheme::member` and `Scheme::verifier` instances track quorums and emit reports
+//!   without casting votes or sending summaries.
 //!
 //! # Epoch Boundaries
 //!
@@ -316,9 +415,9 @@
 //! payload without pruning it) for as long as peers may still need to cross that boundary, so at
 //! least `W` honest nodes reach finality at or above it and keep advertising it in periodic
 //! summaries. A node keeps each peer's volatile votes in at most 16 future views. It also keeps
-//! first `Notarize` votes and leader proposals restored from its own `Echo` records. When the
-//! advertised candidates differ, the returning node must also hold the parent links from those
-//! candidates to the boundary candidate.
+//! first `Notarize` votes and leader proposals restored from its own `Echo` and `Fast`
+//! records. When the advertised candidates differ, the returning node must also hold the parent
+//! links from those candidates to the boundary candidate.
 //!
 //! What is not covered: fewer than `W` honest finalizers cannot convince lagging peers through
 //! `Finalized` statements alone when fewer than `Q` distinct `Finalize` votes and `Finalized`

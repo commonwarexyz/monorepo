@@ -1514,6 +1514,21 @@ impl FakeSender {
     }
 }
 
+/// Names the kind and view of `statement` for the event log, for example `Notarized@2`.
+fn describe(statement: &Statement<Sha256Digest>) -> String {
+    let (kind, view) = match statement {
+        Statement::Notarize(c) => ("Notarize", c.view()),
+        Statement::Echo(c) => ("Echo", c.view()),
+        Statement::Notarized(c) => ("Notarized", c.view()),
+        Statement::Finalize(c, _) => ("Finalize", c.view()),
+        Statement::Finalized(c) => ("Finalized", c.view()),
+        Statement::Nullify(r) => ("Nullify", r.view()),
+        Statement::Nullified(r) => ("Nullified", r.view()),
+        Statement::NullifiedBitmap(bm) => ("NullifiedBitmap", bm.base()),
+    };
+    format!("{kind}@{view}")
+}
+
 struct FakeChecked {
     sent: SentLog,
     log: Option<Arc<Mutex<Vec<String>>>>,
@@ -1531,8 +1546,9 @@ impl CheckedSender for FakeChecked {
         let batch = Batch::<Sha256Digest>::decode_cfg(bytes, &MAX_BATCH_SIZE)
             .expect("actor emitted valid batch");
         if let Some(log) = &self.log {
+            let statements: Vec<String> = batch.statements().iter().map(describe).collect();
             log.lock()
-                .push(format!("send:prio={priority}:len={}", batch.len()));
+                .push(format!("send:prio={priority}:{}", statements.join(",")));
         }
         self.sent.lock().push((batch.into_statements(), priority));
         Unreliable::new(Feedback::Ok)
@@ -1790,12 +1806,12 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
         let elector: RoundRobinElector<Scheme<PublicKey>> =
             RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
-        // Pick a participant that is NOT the leader of view 1.
-        let leader1 = elector.elect(Round::new(TEST_EPOCH, View::new(1)), ());
+        // Pick a participant that is NOT the leader of view 2.
+        let leader2 = elector.elect(Round::new(TEST_EPOCH, View::new(2)), ());
         let me_idx = (0..4usize)
-            .find(|&i| Participant::from_usize(i) != leader1)
+            .find(|&i| Participant::from_usize(i) != leader2)
             .unwrap();
-        let leader_idx = leader1.get() as usize;
+        let leader_idx = leader2.get() as usize;
 
         let log = Arc::new(Mutex::new(Vec::new()));
         let (in_tx, in_rx) = commonware_utils::channel::mpsc::unbounded_channel();
@@ -1829,15 +1845,29 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         let _handle = engine.start((fake_tx.clone(), FakeReceiver { rx: in_rx }));
         context.sleep(Duration::from_millis(10)).await;
 
-        // Deliver Q = 3 Notarize votes (leader + 2 peers) so Q1 forms, node certifies and locks
-        // Finalize(c1), while staying in view 1 (no Q Notarized and no Q Finalize yet).
-        let c1 = Candidate::new(
+        // Two peers' Nullified(1) votes end view 1, so the node enters view 2, where a candidate
+        // on genesis does not sit directly on the floor and its lock gives no exit.
+        let nullified = Batch::<Sha256Digest, Signature>::new(vec![Statement::Nullified(
             Round::new(TEST_EPOCH, View::new(1)),
+        )])
+        .unwrap()
+        .encode();
+        for (idx, pk) in fx.participants.iter().enumerate().take(3) {
+            if idx != me_idx {
+                let _ = in_tx.send((pk.clone(), nullified.clone().into()));
+            }
+        }
+        context.sleep(Duration::from_millis(10)).await;
+
+        // Deliver Q = 3 Notarize votes (leader + 2 peers) so Q1 forms, node certifies and locks
+        // Finalize(c2), while staying in view 2 (no Q Notarized and no Q Finalize yet).
+        let c2 = Candidate::new(
+            Round::new(TEST_EPOCH, View::new(2)),
             View::zero(),
             genesis.id(),
             Sha256Digest::from([7u8; 32]),
         );
-        let b = Batch::<_, Signature>::new(vec![Statement::Notarize(c1.clone())])
+        let b = Batch::<_, Signature>::new(vec![Statement::Notarize(c2.clone())])
             .unwrap()
             .encode();
         let _ = in_tx.send((fx.participants[leader_idx].clone(), b.clone().into()));
@@ -1848,24 +1878,28 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         }
         context.sleep(Duration::from_millis(50)).await;
 
-        // Verify Finalize(c1) was sent and sends happened before app:certify.
+        // Verify Finalize(c2) was sent and sends happened before app:certify.
         let sent_before_ta = fake_tx.sent_statements();
         assert!(
             sent_before_ta.iter().any(|(stmts, prio)| {
                 *prio
                     && stmts
                         .iter()
-                        .any(|s| matches!(s, Statement::Finalize(c, _) if c == &c1))
+                        .any(|s| matches!(s, Statement::Finalize(c, _) if c == &c2))
             }),
             "expected priority Finalize vote after Q1 + certify"
         );
         {
+            // The live send of Notarized(c2) in view 2, which unblocks peers, precedes the
+            // request to certify c2.
             let events = log.lock();
-            let first_send = events.iter().position(|e| e.starts_with("send:prio=true"));
-            let first_certify = events.iter().position(|e| e == "app:certify:1");
-            assert!(first_send.is_some() && first_certify.is_some());
+            let notarized_send = events
+                .iter()
+                .position(|e| e.starts_with("send:prio=true") && e.contains("Notarized@2"));
+            let certify = events.iter().position(|e| e == "app:certify:2");
+            assert!(notarized_send.is_some() && certify.is_some(), "{events:?}");
             assert!(
-                first_send.unwrap() < first_certify.unwrap(),
+                notarized_send < certify,
                 "live vote send must precede await on automaton.certify: {events:?}"
             );
         }
@@ -1874,7 +1908,7 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         context.sleep(Duration::from_millis(4440)).await;
         let count_before_ta = fake_tx.sent_statements().len();
         // Advance across t_a = 5s: t_a must still fire after proposal and Finalize, emitting a
-        // non-priority summary with Finalize(c1) and NO Nullify(1) because locked.
+        // non-priority summary with Finalize(c2) and no Nullify(2) because locked.
         context.sleep(Duration::from_secs(1)).await;
         let sent_after_ta = fake_tx.sent_statements();
         assert!(
@@ -1887,8 +1921,8 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
                 .any(|(stmts, prio)| !*prio
                     && stmts
                         .iter()
-                        .any(|s| matches!(s, Statement::Finalize(c, _) if c == &c1))),
-            "t_a summary must include own Finalize(c1)"
+                        .any(|s| matches!(s, Statement::Finalize(c, _) if c == &c2))),
+            "t_a summary must include own Finalize(c2)"
         );
         assert!(
             !sent_after_ta

@@ -75,6 +75,10 @@ struct Node<F: Finalizer> {
     echo: BTreeMap<View, BTreeSet<Id>>,
     notarized: BTreeMap<View, BTreeSet<Id>>,
     finalized: BTreeMap<View, Candidate<D>>,
+    /// Every `Fast` record the node journaled, keyed by view.
+    fast: BTreeMap<View, Id>,
+    /// View of the node's last `Entered` output.
+    entered: View,
     /// Senders that the node blocked since its last start.
     blocked: BTreeSet<Participant>,
     restarts: usize,
@@ -148,6 +152,8 @@ impl<F: SimFinalizer> Harness<F> {
                 echo: BTreeMap::new(),
                 notarized: BTreeMap::new(),
                 finalized: BTreeMap::new(),
+                fast: BTreeMap::new(),
+                entered: View::zero(),
                 blocked: BTreeSet::new(),
                 restarts: 0,
             });
@@ -230,6 +236,31 @@ impl<F: SimFinalizer> Harness<F> {
         !id.digest().0[0].is_multiple_of(16)
     }
 
+    /// Returns the floor of node `i` that its journal shows: the highest `Finalized` or `Floor`
+    /// record over the configured floor.
+    fn journal_floor(&self, i: usize) -> Candidate<D> {
+        let mut floor = self.genesis.clone();
+        for r in &self.nodes[i].journal {
+            if let Record::Finalized { candidate, .. } | Record::Floor(candidate) = r
+                && candidate.view() > floor.view()
+            {
+                floor = candidate.clone();
+            }
+        }
+        floor
+    }
+
+    /// Returns whether the journal of node `i` holds `Certified(true)` for `c`.
+    fn journal_certified(&self, i: usize, c: &Candidate<D>) -> bool {
+        self.nodes[i].journal.iter().any(|r| {
+            matches!(
+                r,
+                Record::Certified { round, payload, success: true }
+                    if round.view() == c.view() && *payload == c.payload
+            )
+        })
+    }
+
     // Checks journal-derived parent and nullification evidence before an own Notarize is accepted.
     fn check_notarize_evidence(&self, i: usize, c: &Candidate<D>) {
         let j = &self.nodes[i].journal;
@@ -240,14 +271,7 @@ impl<F: SimFinalizer> Harness<F> {
                 "node {i} notarized candidate with parent_view >= view"
             ));
         }
-        let mut floor = self.genesis.clone();
-        for r in j {
-            if let Record::Finalized { candidate, .. } = r
-                && candidate.view() > floor.view()
-            {
-                floor = candidate.clone();
-            }
-        }
+        let floor = self.journal_floor(i);
         if w < floor.view() {
             self.fail(format!(
                 "node {i} notarized v{v} with parent v{w} below floor v{}",
@@ -286,10 +310,46 @@ impl<F: SimFinalizer> Harness<F> {
                 })
             });
             if !fin && !cert {
-                self.fail(format!(
-                    "node {i} notarized v{v} without parent evidence at v{w} (notarized={} certified={cert})",
-                    not.is_some()
-                ));
+                // A parent known only by Fast and Certified must sit directly on the floor and
+                // serve the next view.
+                let fast = j.iter().find_map(|r| match r {
+                    Record::Fast { candidate, .. }
+                        if candidate.view() == w && candidate.id() == c.parent_id =>
+                    {
+                        Some(candidate.clone())
+                    }
+                    _ => None,
+                });
+                let Some(p) = fast.filter(|p| self.journal_certified(i, p)) else {
+                    self.fail(format!(
+                        "node {i} notarized v{v} without parent evidence at v{w} (notarized={} certified={cert})",
+                        not.is_some()
+                    ));
+                };
+                let on_floor = w.get() == floor.view().get() + 1
+                    && p.parent_view == floor.view()
+                    && p.parent_id == floor.id();
+                if v.get() != w.get() + 1 || !on_floor {
+                    self.fail(format!(
+                        "node {i} notarized v{v} on fast parent v{w} off its floor v{}",
+                        floor.view()
+                    ));
+                }
+                // The leader builds on a private parent only while its view has no public exit.
+                if Participant::from_usize(i) == self.nodes[i].state.leader(v) {
+                    let nullified = j
+                        .iter()
+                        .any(|r| matches!(r, Record::Nullified { round, .. } if round.view() == w));
+                    let public = j.iter().any(|r| {
+                        matches!(r, Record::Notarized { candidate, .. }
+                            if candidate.view() == w && self.journal_certified(i, candidate))
+                    });
+                    if nullified || public {
+                        self.fail(format!(
+                            "node {i} led v{v} on private parent v{w} after a public exit of v{w}"
+                        ));
+                    }
+                }
             }
         }
         for y in (w.get() + 1)..v.get() {
@@ -301,6 +361,47 @@ impl<F: SimFinalizer> Harness<F> {
                     "node {i} notarized v{v} parent v{w} without nullified(v{y})"
                 ));
             }
+        }
+    }
+
+    /// Checks that the journal of node `i` holds an exit of view `k - 1` when it enters `k`:
+    /// the floor view, a nullification, a notarized and certified candidate, or a fast and
+    /// certified candidate directly on the floor.
+    fn check_entered(&self, i: usize, k: View) {
+        let floor = self.journal_floor(i);
+        let Some(u) = k.get().checked_sub(1) else {
+            self.fail(format!("node {i} entered v{k}"));
+        };
+        if u < floor.view().get() {
+            self.fail(format!(
+                "node {i} entered v{k} below its floor v{}",
+                floor.view()
+            ));
+        }
+        if u == floor.view().get() {
+            return;
+        }
+        let j = &self.nodes[i].journal;
+        let nullified = j
+            .iter()
+            .any(|r| matches!(r, Record::Nullified { round, .. } if round.view().get() == u));
+        let public = j.iter().any(|r| {
+            matches!(r, Record::Notarized { candidate, .. }
+                if candidate.view().get() == u && self.journal_certified(i, candidate))
+        });
+        let private = u == floor.view().get() + 1
+            && j.iter().any(|r| {
+                matches!(r, Record::Fast { candidate, .. }
+                    if candidate.view().get() == u
+                        && candidate.parent_view == floor.view()
+                        && candidate.parent_id == floor.id()
+                        && self.journal_certified(i, candidate))
+            });
+        if !nullified && !public && !private {
+            self.fail(format!(
+                "node {i} entered v{k} without an exit of v{u} in its journal (floor v{})",
+                floor.view()
+            ));
         }
     }
 
@@ -498,10 +599,30 @@ impl<F: SimFinalizer> Harness<F> {
             self.nodes[i].state.current_view()
         ));
         self.stat("restarts");
+        self.check_latch_views(i, &out);
         self.apply_inner(i, out);
     }
 
+    /// Checks that each `Fast` record of a turn at node `i` names the view that the node is in
+    /// when it emits the record, including outputs that a crash loses.
+    fn check_latch_views(&self, i: usize, outs: &[Out<F>]) {
+        let mut entered = self.nodes[i].entered;
+        for o in outs {
+            match o {
+                Output::Entered { view, .. } => entered = *view,
+                Output::Record(Record::Fast { candidate, .. }) if candidate.view() != entered => {
+                    self.fail(format!(
+                        "node {i} latched fast in v{} while in v{entered}",
+                        candidate.view()
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn apply(&mut self, i: usize, outs: Vec<Out<F>>) {
+        self.check_latch_views(i, &outs);
         let cut = if self.chaos && !outs.is_empty() && self.rng.random_bool(0.02) {
             Some(self.rng.random_range(0..outs.len()))
         } else {
@@ -548,6 +669,12 @@ impl<F: SimFinalizer> Harness<F> {
             {
                 self.stat("torn_syncs_with_finalized");
             }
+            if outs
+                .iter()
+                .any(|o| matches!(o, Output::Record(Record::Fast { .. })))
+            {
+                self.stat("torn_syncs_with_fast");
+            }
             self.log
                 .push(format!("node {i} TORN SYNC kept {} outputs", kept.len()));
             self.apply_effects(i, kept);
@@ -592,6 +719,26 @@ impl<F: SimFinalizer> Harness<F> {
                             self.fail(format!(
                                 "node {i} journaled a Floor record under signed finalize"
                             ));
+                        }
+                        Record::Fast { candidate, .. } => {
+                            self.learn(candidate);
+                            let (v, id) = (candidate.view(), candidate.id());
+                            let nd = &self.nodes[i];
+                            // The latch fires once for each view.
+                            if nd.fast.contains_key(&v) {
+                                self.fail(format!("node {i} latched fast twice in v{v}"));
+                            }
+                            // Its own Notarized(c), and its Notarize(c) or Echo(c), come first.
+                            let notarized = nd.notarized.get(&v).is_some_and(|s| s.contains(&id));
+                            let first = nd.notarize.get(&v) == Some(&id)
+                                || nd.echo.get(&v).is_some_and(|s| s.contains(&id));
+                            if !notarized || !first {
+                                self.fail(format!(
+                                    "node {i} latched fast in v{v} before its own votes \
+                                     (notarized={notarized}, notarize or echo={first})"
+                                ));
+                            }
+                            self.nodes[i].fast.insert(v, id);
                         }
                         Record::Finalized { candidate, signers } => {
                             self.learn(candidate);
@@ -733,6 +880,8 @@ impl<F: SimFinalizer> Harness<F> {
                     }
                 }
                 Output::Entered { view, .. } => {
+                    self.check_entered(i, view);
+                    self.nodes[i].entered = view;
                     self.nodes[i].propose = None;
                     self.nodes[i].verify = None;
                     self.log.push(format!("node {i} entered v{view}"));
@@ -1332,6 +1481,7 @@ fn fuzz_n4_coordinated_byz_restarts_and_crash_cuts() {
     assert!(*stats.get("d12_finalize_without_own_notarize").unwrap_or(&0) > 0);
     assert!(*stats.get("crash_cuts").unwrap_or(&0) > 0);
     assert!(*stats.get("torn_syncs").unwrap_or(&0) > 0);
+    assert!(*stats.get("torn_syncs_with_fast").unwrap_or(&0) > 0);
     assert!(*stats.get("restarts").unwrap_or(&0) > 0);
     assert!(*stats.get("byz_forks").unwrap_or(&0) > 0);
     assert!(*stats.get("certify_above_cv").unwrap_or(&0) > 0);
