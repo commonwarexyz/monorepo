@@ -113,7 +113,7 @@ impl<E: Copy + Eq + Debug + Send + Sync + 'static> Schedule<E> {
 /// A [`simplex::scheme::Scheme`](crate::simplex::scheme::Scheme) binds its subject for one digest
 /// type at a time. Multi-era schemes are generic over the digest in each verification call and
 /// convert the subject through this trait.
-pub trait Native: certificate::Scheme {
+pub trait Native: certificate::Scheme<Faults = commonware_utils::N3f1> {
     /// Returns `subject` as the subject of this scheme.
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D>;
 }
