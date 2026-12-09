@@ -1591,9 +1591,9 @@ impl CacheRef {
     /// resident pages are left for later inserts to remove (see [Cache::reclaim]), so the cost
     /// of the call does not depend on how many pages the blob has resident.
     fn retire(&self, blob_id: u64) {
-        // No handle can prune the blob or cache one of its pages again, so a blob with neither a
-        // bound nor a resident page needs nothing more. Only a blob that has one takes the write
-        // lock.
+        // A blob with no pruning bound and no cached page has nothing to retire, so return without
+        // taking the write lock. The check cannot go stale after the read lock is released, since
+        // no handle is left to prune the blob or cache one of its pages.
         let tracked = {
             let cache = self.cache.read();
             cache.pruned.contains_key(&blob_id) || cache.residency.head(blob_id).is_some()
