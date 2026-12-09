@@ -334,12 +334,16 @@ impl Registry {
         }
     }
 
-    /// Whether at least one worker in any group of this registry is idle, sleepy, or asleep.
+    /// Whether at least one worker in a group without queued incoming work is idle, sleepy, or
+    /// asleep while the shared Wide queue is also empty.
     #[inline]
     pub(super) fn has_idle_workers(&self) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.sleep.has_idle_workers())
+        self.injector.is_empty(self.injector.wide())
+            && self
+                .groups
+                .iter()
+                .enumerate()
+                .any(|(i, group)| self.injector.is_empty(i) && group.sleep.has_idle_workers())
     }
 
     /// Queues a job under `placement`. An eligible worker of this registry pushes it onto its

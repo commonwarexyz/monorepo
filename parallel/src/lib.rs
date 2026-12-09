@@ -1888,7 +1888,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     /// poll or drop so unpolled synchronous burst submissions detect overlap on the second call.
     struct SpawnReady<T> {
         output: Option<T>,
-        _in_flight: Option<policy::InFlightGuard>,
+        in_flight: Option<policy::InFlightGuard>,
     }
 
     impl<T> Unpin for SpawnReady<T> {}
@@ -1901,7 +1901,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             _cx: &mut core::task::Context<'_>,
         ) -> Poll<Self::Output> {
             let this = self.get_mut();
-            this._in_flight = None;
+            this.in_flight = None;
             Poll::Ready(
                 this.output
                     .take()
@@ -1936,9 +1936,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             // workers, a strategy without a policy always offloads. An adaptive strategy compares
             // the job's estimated cost with the overhead of offloading it, and outside callers
             // share a per-thread leaky inline burst budget.
-            let (mut plan, policy, outside_entered, outside_guard) = if threads <= 1 {
+            let (mut plan, seeding, policy, outside_entered, outside_guard) = if threads <= 1 {
                 (
                     policy::SpawnPlan::fixed(policy::SpawnExecution::Inline),
+                    false,
                     None,
                     None,
                     None,
@@ -1947,21 +1948,32 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 self.policy.as_ref().map_or(
                     (
                         policy::SpawnPlan::fixed(policy::SpawnExecution::Offload),
+                        false,
                         None,
                         None,
                         None,
                     ),
                     |policy| {
                         if own.is_some() {
-                            let plan =
-                                policy.choose_spawn(caller, len, threads, policy::Spawner::Worker);
-                            (plan, Some(policy), None, None)
+                            let (plan, seeding) = policy.choose_spawn_with_seed(
+                                caller,
+                                len,
+                                threads,
+                                policy::Spawner::Worker,
+                            );
+                            (plan, seeding, Some(policy), None, None)
                         } else {
-                            let (plan, entered, guard) =
+                            let (plan, seeding, entered, guard) =
                                 policy.choose_outside_spawn(caller, len, threads, || {
                                     self.groups.pool().has_idle_workers()
                                 });
-                            (plan, Some(policy), entered, guard)
+                            (
+                                plan,
+                                seeding,
+                                Some(policy),
+                                entered.map(|at| (policy, at)),
+                                guard,
+                            )
                         }
                     },
                 )
@@ -1970,18 +1982,16 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             match plan.execution {
                 policy::SpawnExecution::Inline => {
                     // Inline: run on the calling task and hand back a ready future.
-                    if let Some(entered) = outside_entered {
+                    if let Some((policy, entered)) = outside_entered {
                         let guard = policy::enter_outside_inline(entered, outside_guard);
                         let result = f(self.clone());
                         let (elapsed, in_flight) = guard.finish();
-                        if plan.measure
-                            && let Some(policy) = policy
-                        {
+                        if plan.measure {
                             policy.record_spawn_inline(caller, len, threads, plan, elapsed);
                         }
                         return Either::Left(SpawnReady {
                             output: Some(result),
-                            _in_flight: in_flight,
+                            in_flight,
                         });
                     }
                     let start = plan.measure.then(Instant::now);
@@ -1991,7 +2001,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     }
                     Either::Left(SpawnReady {
                         output: Some(result),
-                        _in_flight: None,
+                        in_flight: None,
                     })
                 }
                 policy::SpawnExecution::Offload => {
@@ -2012,6 +2022,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     //                                       |
                     //           admitted, Local, full width +--> Local(H)
                     //                             otherwise +--> Wide
+                    //
+                    // Capture round-trip measurement before descendant placement so placement
+                    // probes on unmeasured cold-burst followers time only worker job execution.
                     let measure_round_trip = plan.measure;
                     let (queued, placement, lease) = match own {
                         Some(placement @ rayon::Placement::Local(group)) => {
@@ -2050,12 +2063,14 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         None
                     };
                     let recorder = if measure_round_trip {
-                        policy.map(|policy| policy.spawn_recorder(caller, len, threads, plan))
+                        policy.map(|policy| {
+                            policy.spawn_recorder(caller, len, threads, plan, seeding)
+                        })
                     } else {
                         None
                     };
                     let job = move || {
-                        let _in_flight = outside_guard;
+                        let in_flight = outside_guard;
                         let job_start = worker_recorder.is_some().then(Instant::now);
 
                         // Local descendants stay in the group of the worker that claimed the root.
@@ -2099,7 +2114,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         {
                             policy.record_spawn_job(caller, len, threads, plan, job);
                         }
-                        drop(_in_flight);
+                        drop(in_flight);
                         let _ = tx.send((result, job, busy));
                     };
                     self.groups.pool().spawn_in(queued, move || {
@@ -2346,8 +2361,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             R: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            let work = items.len().saturating_mul(multiplier);
-            self.execute(items.len(), work, Body::Placed, |execution, placement| match execution {
+            self.execute(items.len(), items.len().saturating_mul(multiplier), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.map_init_collect_vec(items, init, map_op),
                 policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
                     rayon::map_init_collect_vec(items, &init, &map_op)
@@ -3960,9 +3974,11 @@ mod test {
             ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap(),
         ));
 
-        // Run a first overlapped burst to train the adaptive entry, then run a second burst on a
-        // fresh thread and count how many jobs ran on pool workers.
+        // Collect a first burst and delay polling so the single cold seed records inflated
+        // round-trip overhead (> 1ms), then verify a second burst on a fresh thread still drains
+        // its ~1ms inline budget and offloads the remainder across pool workers.
         let first: Vec<_> = (0..32).map(|_| submit_medium(&strategy)).collect();
+        std::thread::sleep(Duration::from_millis(2));
         let _ = futures::executor::block_on(futures::future::join_all(first));
 
         let strategy_burst = strategy.clone();
@@ -4066,132 +4082,171 @@ mod test {
         );
     }
 
-    /// Dropping the in-flight site token before `tx.send` ensures a sequential awaiter waking on
-    /// completion never races its own prior worker bookkeeping, while an unpolled burst after a
-    /// quiet seed still trips overlap on its second item and offloads across workers.
+    /// Recording worker job timing and dropping the site token before `tx.send` ensures a
+    /// busy-spinning sequential awaiter never races its own prior offload, while `SpawnReady`
+    /// holds inline site tokens until first poll so an unpolled burst after a quiet high-overhead
+    /// seed trips overlap on item 2 and offloads past the 1ms budget.
     #[test]
     fn spawn_offload_guard_drops_before_wakeup_and_unpolled_burst_offloads() {
         fn submit_seq(
             strategy: &Rayon,
         ) -> impl core::future::Future<Output = bool> + Send + 'static {
-            strategy.spawn(64, |_| {
-                rayon::spin(Duration::from_micros(120));
-                crate::rayon::current_thread_index().is_some()
-            })
+            strategy.spawn(64, |_| crate::rayon::current_thread_index().is_some())
         }
 
-        let run_trial = |sleep_after_offload: bool| -> bool {
-            let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap());
-            let strategy = Rayon::with_pool(pool.clone());
-
-            let ready = Arc::new(std::sync::Barrier::new(3));
-            for _ in 0..2 {
-                let ready = Arc::clone(&ready);
-                pool.spawn(move || {
-                    ready.wait();
-                    rayon::spin(Duration::from_millis(3));
-                });
+        let spin_await = |mut fut: core::pin::Pin<
+            &mut (dyn core::future::Future<Output = bool> + Send),
+        >|
+         -> bool {
+            let mut cx = core::task::Context::from_waker(futures::task::noop_waker_ref());
+            loop {
+                if let core::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::hint::spin_loop();
             }
-            ready.wait();
+        };
+
+        // Busy-spin directly on the completion oneshot across 20 trials so wakeup races the
+        // worker's post-job bookkeeping as tightly as possible without timer windows.
+        for _ in 0..20 {
+            let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap());
+            let strategy = Rayon::with_pool(pool);
+            let policy = strategy.policy.as_ref().unwrap();
 
             let fut1 = submit_seq(&strategy);
-            for _ in 0..2 {
-                pool.spawn(|| rayon::spin(Duration::from_millis(3)));
-            }
-
-            let spin_await = |mut fut: core::pin::Pin<
-                &mut (dyn core::future::Future<Output = bool> + Send),
-            >|
-             -> bool {
-                let mut cx = core::task::Context::from_waker(futures::task::noop_waker_ref());
-                loop {
-                    if let core::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
-                        return v;
-                    }
-                    std::hint::spin_loop();
-                }
-            };
-
-            let _ = spin_await(core::pin::pin!(fut1));
-            if sleep_after_offload {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            assert!(spin_await(core::pin::pin!(fut1)));
+            let (job_seeded, in_flight, streak) = policy.single_outside_spawn_state();
+            assert!(job_seeded, "worker must record job_ns before waking caller");
+            assert!(
+                !in_flight,
+                "worker must drop site token before waking caller"
+            );
+            assert_eq!(streak, 7);
 
             let fut2 = submit_seq(&strategy);
-            let stop = Arc::new(AtomicBool::new(false));
-            for _ in 0..2 {
-                let stop = Arc::clone(&stop);
+            let _ = spin_await(core::pin::pin!(fut2));
+            let (_, in_flight_after, streak_after) = policy.single_outside_spawn_state();
+            assert!(!in_flight_after);
+            assert_eq!(
+                streak_after, 8,
+                "immediate sequential awaiter must reach SEQUENTIAL_STREAK"
+            );
+        }
+
+        // Seed and confirm a site with high hand-off overhead (> 3ms) and sub-budget job time
+        // (~60us) so inline is preferred and sequential_streak == 8, then collect a 32-item burst
+        // on a saturated pool without polling between submissions.
+        let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap());
+        let strategy = Rayon::with_pool(pool.clone());
+        let submit_burst_item = |s: &Rayon, spin_dur: Duration| {
+            s.spawn(4096, move |_| {
+                rayon::spin(spin_dur);
+                crate::rayon::current_thread_index().is_some()
+            })
+        };
+
+        let hold_workers = |pool: &rayon::ThreadPool| -> Arc<AtomicBool> {
+            let release = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            for _ in 0..4 {
+                let release = Arc::clone(&release);
+                let barrier = Arc::clone(&barrier);
                 pool.spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
+                    barrier.wait();
+                    while !release.load(Ordering::Acquire) {
                         std::hint::spin_loop();
                     }
                 });
             }
-            let _ = spin_await(core::pin::pin!(fut2));
-            if sleep_after_offload {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-
-            while pool.has_idle_workers() {
-                std::thread::yield_now();
-            }
-            let mut offloaded = false;
-            for _ in 0..16 {
-                let fut = submit_seq(&strategy);
-                let mut cx = core::task::Context::from_waker(futures::task::noop_waker_ref());
-                let mut fut = core::pin::pin!(fut);
-                if fut.as_mut().poll(&mut cx).is_pending() {
-                    offloaded = true;
-                    stop.store(true, Ordering::Relaxed);
-                    let _ = futures::executor::block_on(fut);
-                    break;
-                }
-            }
-            stop.store(true, Ordering::Relaxed);
-            offloaded
+            barrier.wait();
+            release
         };
 
-        let control_offloaded = (0..10).filter(|_| run_trial(true)).count();
-        let race_offloaded = (0..30).filter(|_| run_trial(false)).count();
-        assert_eq!(control_offloaded, 0);
+        for _ in 0..2 {
+            let release = hold_workers(&pool);
+            let fut = submit_burst_item(&strategy, Duration::from_micros(60));
+            assert!(
+                !pool.has_idle_workers(),
+                "queued injector work behind busy workers must not report idle capacity"
+            );
+            std::thread::sleep(Duration::from_millis(3));
+            release.store(true, Ordering::Release);
+            assert!(futures::executor::block_on(fut));
+        }
+
+        // Refill the thread's inline budget completely, occupy all workers, and verify item 0 runs
+        // inline (holding its token in SpawnReady) while item 1 trips overlap and items past ~1ms
+        // offload onto the pool.
+        std::thread::sleep(Duration::from_millis(5));
+        let stop = hold_workers(&pool);
+        let burst: Vec<_> = (0..32)
+            .map(|_| submit_burst_item(&strategy, Duration::from_micros(300)))
+            .collect();
+        let (_, _, streak_during_burst) = strategy
+            .policy
+            .as_ref()
+            .unwrap()
+            .single_outside_spawn_state();
         assert_eq!(
-            race_offloaded, 0,
-            "sequential awaiter lost sequential_streak in {race_offloaded}/30 trials"
+            streak_during_burst, 0,
+            "unpolled SpawnReady token on item 0 must trip overlap on item 1"
+        );
+        stop.store(true, Ordering::Release);
+        let outcomes = futures::executor::block_on(futures::future::join_all(burst));
+        assert!(
+            !outcomes[0],
+            "lead burst item must run inline under high seeded overhead"
+        );
+        let pooled = outcomes.into_iter().filter(|&on_pool| on_pool).count();
+        assert!(
+            pooled >= 24,
+            "burst after quiet high-overhead seed must offload past 1ms budget: pooled {pooled}/32"
         );
 
-        // Even after a single quiet cold seed on a busy pool, collecting a 32-job burst without
-        // polling between submissions trips overlap on item 2 and offloads past the 1ms budget.
-        let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap());
-        let strategy = Rayon::with_pool(pool.clone());
-        let submit_burst_item = |s: &Rayon| {
-            s.spawn(4096, |_| {
-                rayon::spin(Duration::from_micros(300));
+        // An unwinding inline outside closure must restore budget depth and release its site token.
+        let unwind_strategy = Rayon::with_pool(Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap(),
+        ));
+        let submit_panic_or_ok = |s: &Rayon, should_panic: bool| {
+            s.spawn(16, move |_| {
+                assert!(!should_panic, "expected inline panic");
                 crate::rayon::current_thread_index().is_some()
             })
         };
-        assert!(futures::executor::block_on(submit_burst_item(&strategy)));
-        let stop = Arc::new(AtomicBool::new(false));
-        for _ in 0..4 {
-            let stop = Arc::clone(&stop);
-            pool.spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+        let release_two = Arc::new(AtomicBool::new(false));
+        let barrier_two = Arc::new(std::sync::Barrier::new(3));
+        for _ in 0..2 {
+            let release_two = Arc::clone(&release_two);
+            let barrier_two = Arc::clone(&barrier_two);
+            unwind_strategy.groups.pool().spawn(move || {
+                barrier_two.wait();
+                while !release_two.load(Ordering::Acquire) {
                     std::hint::spin_loop();
                 }
             });
         }
-        while pool.has_idle_workers() {
-            std::thread::yield_now();
-        }
-        let burst: Vec<_> = (0..32).map(|_| submit_burst_item(&strategy)).collect();
-        stop.store(true, Ordering::Relaxed);
-        let pooled = futures::executor::block_on(futures::future::join_all(burst))
-            .into_iter()
-            .filter(|&on_pool| on_pool)
-            .count();
-        assert!(
-            pooled >= 28,
-            "first burst after a quiet seed on a busy pool must still offload: pooled {pooled}/32"
-        );
+        barrier_two.wait();
+        let seed_fut = submit_panic_or_ok(&unwind_strategy, false);
+        std::thread::sleep(Duration::from_millis(2));
+        release_two.store(true, Ordering::Release);
+        assert!(futures::executor::block_on(seed_fut));
+        let _ = futures::executor::block_on(submit_panic_or_ok(&unwind_strategy, false));
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(submit_panic_or_ok(&unwind_strategy, true));
+        }));
+        assert!(unwound.is_err());
+        let (_, panic_in_flight, _) = unwind_strategy
+            .policy
+            .as_ref()
+            .unwrap()
+            .single_outside_spawn_state();
+        assert!(!panic_in_flight);
+        assert!(!futures::executor::block_on(submit_panic_or_ok(
+            &unwind_strategy,
+            false
+        )));
     }
 
     fn policy_len(strategy: &Rayon) -> usize {

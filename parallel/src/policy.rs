@@ -323,13 +323,8 @@ impl Policy {
         }
     }
 
-    /// Plans a spawned job, including whether the caller should time it and report the samples to
-    /// [`Self::record_spawn_inline`], [`Self::record_spawn_job`], and
-    /// [`Self::record_spawn_round_trip`].
-    ///
-    /// A [`Spawner::Worker`] keeps its job in the strategy's pool, under the placement of the job
-    /// it runs, and decides on the cadence and overhead estimate kept for workers. A
-    /// [`Spawner::Outside`] decides on the hand-off overhead and its own cadence.
+    /// Plans a spawned job without returning its cold-seed flag.
+    #[cfg(test)]
     pub(super) fn choose_spawn(
         &self,
         caller: &'static Location<'static>,
@@ -337,47 +332,71 @@ impl Policy {
         parallelism: usize,
         spawner: Spawner,
     ) -> SpawnPlan {
+        self.choose_spawn_with_seed(caller, len, parallelism, spawner)
+            .0
+    }
+
+    /// Plans a spawned job, including whether the caller should time it and report the samples to
+    /// [`Self::record_spawn_inline`], [`Self::record_spawn_job`], and
+    /// [`Self::record_spawn_round_trip`], and whether the call claimed an unseeded cold-seed slot.
+    ///
+    /// A [`Spawner::Worker`] keeps its job in the strategy's pool, under the placement of the job
+    /// it runs, and decides on the cadence and overhead estimate kept for workers. A
+    /// [`Spawner::Outside`] decides on the hand-off overhead and its own cadence.
+    pub(super) fn choose_spawn_with_seed(
+        &self,
+        caller: &'static Location<'static>,
+        len: usize,
+        parallelism: usize,
+        spawner: Spawner,
+    ) -> (SpawnPlan, bool) {
         // A single worker cannot overlap a hand-off, so always inline (nothing to measure).
         let mut plan = SpawnPlan::fixed(SpawnExecution::Inline);
         if parallelism <= 1 {
-            return plan;
+            return (plan, false);
         }
         let key = Key::new(caller, len, len, parallelism);
         plan.spawner = spawner;
         let mut entry = self.spawn_entries.entry(key).or_default();
-        (plan.execution, plan.measure) = entry.choose(plan.spawner, SPAWN_INLINE_BUDGET_NS);
-        plan
+        let seeding;
+        (plan.execution, plan.measure, seeding) =
+            entry.choose_with_seed(plan.spawner, SPAWN_INLINE_BUDGET_NS);
+        (plan, seeding)
     }
 
     /// Plans a job spawned from outside the pool using the calling thread's cooperative inline
-    /// burst budget. Returns the plan and, when inline wall timing is needed for budget accounting
-    /// or policy sampling, the arrival timestamp.
+    /// burst budget. Returns the plan, whether the call claimed an unseeded cold-seed slot, the
+    /// arrival timestamp when inline wall timing is needed, and any site concurrency token.
     pub(super) fn choose_outside_spawn(
         &self,
         caller: &'static Location<'static>,
         len: usize,
         parallelism: usize,
         pool_has_idle: impl FnOnce() -> bool,
-    ) -> (SpawnPlan, Option<Instant>, Option<InFlightGuard>) {
+    ) -> (SpawnPlan, bool, Option<Instant>, Option<InFlightGuard>) {
         let mut plan = SpawnPlan::fixed(SpawnExecution::Inline);
         if parallelism <= 1 {
-            return (plan, None, None);
+            return (plan, false, None, None);
         }
         let key = Key::new(caller, len, len, parallelism);
         plan.spawner = Spawner::Outside;
         let mut entry = self.spawn_entries.entry(key).or_default();
         entry.observe_outside_arrival();
         if let Some(bound) = entry.micro_bound() {
-            (plan.execution, plan.measure) = entry.choose(Spawner::Outside, SPAWN_INLINE_BUDGET_NS);
+            let seeding;
+            (plan.execution, plan.measure, seeding) =
+                entry.choose_with_seed(Spawner::Outside, SPAWN_INLINE_BUDGET_NS);
             if plan.execution == SpawnExecution::Inline && !plan.measure {
                 OUTSIDE_BUDGET.with_borrow_mut(|budget| budget.drain_estimated(bound));
-                return (plan, None, None);
+                return (plan, false, None, None);
             }
             let now = Instant::now();
             OUTSIDE_BUDGET.with_borrow_mut(|budget| budget.advance_to(now));
             return match plan.execution {
-                SpawnExecution::Inline => (plan, Some(now), None),
-                SpawnExecution::Offload => (plan, None, Some(entry.begin_outside_offload())),
+                SpawnExecution::Inline => (plan, seeding, Some(now), None),
+                SpawnExecution::Offload => {
+                    (plan, seeding, None, Some(entry.begin_outside_offload()))
+                }
             };
         }
         let now = Instant::now();
@@ -386,15 +405,17 @@ impl Policy {
             budget.remaining_ns
         });
         let budget_ns = entry.outside_budget(remaining_ns, pool_has_idle);
-        (plan.execution, plan.measure) = entry.choose(Spawner::Outside, budget_ns);
+        let seeding;
+        (plan.execution, plan.measure, seeding) =
+            entry.choose_with_seed(Spawner::Outside, budget_ns);
         match plan.execution {
             SpawnExecution::Inline => {
                 let guard = entry.begin_outside_inline();
-                (plan, Some(now), Some(guard))
+                (plan, seeding, Some(now), Some(guard))
             }
             SpawnExecution::Offload => {
                 let guard = entry.begin_outside_offload();
-                (plan, None, Some(guard))
+                (plan, seeding, None, Some(guard))
             }
         }
     }
@@ -427,33 +448,28 @@ impl Policy {
     }
 
     /// Builds a guard that records a measured offloaded spawn's round trip, or releases its
-    /// in-flight cold-seed slot if the future is dropped or unwinds before completion.
+    /// in-flight cold-seed slot when `seeding` holds and the future is dropped or unwinds.
     pub(super) fn spawn_recorder(
         &self,
         caller: &'static Location<'static>,
         len: usize,
         parallelism: usize,
         plan: SpawnPlan,
+        seeding: bool,
     ) -> SpawnRecorder {
-        let armed = parallelism > 1 && {
-            let key = Key::new(caller, len, len, parallelism);
-            self.spawn_entries
-                .get(&key)
-                .is_some_and(|entry| !entry.is_seeded(plan.spawner))
-        };
         SpawnRecorder {
             policy: self.clone(),
             caller,
             len,
             parallelism,
             plan,
-            armed,
+            armed: parallelism > 1 && seeding,
         }
     }
 
     /// Releases an in-flight cold-seed slot when a measured spawn fails or is cancelled before its
     /// round trip is recorded.
-    pub(super) fn cancel_spawn_seed(
+    fn cancel_spawn_seed(
         &self,
         caller: &'static Location<'static>,
         len: usize,
@@ -540,6 +556,22 @@ impl Policy {
     #[cfg(test)]
     pub(super) fn spawn_len(&self) -> usize {
         self.spawn_entries.len()
+    }
+
+    /// Snapshot of the sole recorded spawn entry's `(job_seeded, has_outside_in_flight,
+    /// sequential_streak)` state for tests with one active spawn site.
+    #[cfg(test)]
+    pub(super) fn single_outside_spawn_state(&self) -> (bool, bool, u8) {
+        let entry = self
+            .spawn_entries
+            .iter()
+            .next()
+            .expect("expected one spawn entry");
+        (
+            entry.job_ns.get().is_some(),
+            entry.has_outside_in_flight(),
+            entry.sequential_streak,
+        )
     }
 
     /// Whether the spawn entry for this call site has recorded a sample of an offloaded job: a
@@ -1127,18 +1159,21 @@ pub(super) struct InFlightGuard {
 /// Timing state for one spawn [`Key`].
 ///
 /// Since the policy cannot observe work the caller overlaps with an offloaded job, it prefers
-/// inline only when the job's estimated wall time is no greater than both the caller's round-trip
-/// overhead EWMA and [`SPAWN_INLINE_BUDGET_NS`]. The overhead includes channel setup, queueing,
-/// worker wake, result send, task wake, and the observing poll.
+/// inline only when the job's estimated wall time fits within both the caller's round-trip overhead
+/// estimate and active inline budget ([`SPAWN_INLINE_BUDGET_NS`] for workers, or the thread's
+/// remaining [`OutsideBudget`] allowance for outside callers). The overhead includes channel setup,
+/// queueing, worker wake, result send, task wake, and the observing poll, and drops immediately to
+/// a faster competing sample when offload is losing.
 ///
 /// A caller that polls late includes the delay between job completion and polling in its overhead
-/// samples. That biases the decision toward inline. The budget limits the estimated cost admitted
-/// onto the calling task.
+/// samples, biasing the estimate toward inline while the budget bounds the inline work admitted
+/// onto the calling thread.
 ///
 /// The job's wall time is tracked per execution path. The worker's execution time can include the
 /// cost of accessing data from another core, so the decision uses the inline wall-time estimate
 /// once one exists. While offload is preferred, its probe boundary runs inline whenever the worker
-/// wall-time estimate fits the budget, so an entry seeded into offload can still sample inline.
+/// wall-time estimate fits the active budget, so an entry seeded into offload can still sample
+/// inline.
 #[derive(Debug)]
 struct SpawnEntry {
     /// Descendant placement, chosen and trained only by admitted external roots on grouped pools.
@@ -1191,15 +1226,6 @@ impl Default for SpawnEntry {
 }
 
 impl SpawnEntry {
-    /// Whether both offload estimates needed for `spawner` have been recorded.
-    const fn is_seeded(&self, spawner: Spawner) -> bool {
-        let overhead = match spawner {
-            Spawner::Worker => self.own_overhead_ns.get(),
-            Spawner::Outside => self.overhead_ns.get(),
-        };
-        overhead.is_some() && self.job_ns.get().is_some()
-    }
-
     /// Whether another outside call at this entry is still executing or unpolled.
     fn has_outside_in_flight(&self) -> bool {
         Arc::strong_count(&self.site_in_flight) > 1
@@ -1248,14 +1274,15 @@ impl SpawnEntry {
         }
     }
 
-    /// Records an inline sample, dropping immediately when inline is currently losing.
+    /// Records an inline sample, lowering the estimate immediately when inline is currently losing.
     fn record_inline(&mut self, spawner: Spawner, sample_ns: u64) {
         let loser =
             self.preferred(spawner, SPAWN_INLINE_BUDGET_NS) == Some(SpawnExecution::Offload);
         self.inline_ns.record_competing(sample_ns, loser);
     }
 
-    /// Records an offload overhead sample, dropping immediately when offload is currently losing.
+    /// Records an offload overhead sample, lowering the estimate immediately when offload is
+    /// currently losing.
     fn record_overhead(&mut self, spawner: Spawner, overhead_ns: u64) {
         self.seed_in_flight[spawner as usize] = 0;
         let loser = self.preferred(spawner, SPAWN_INLINE_BUDGET_NS) == Some(SpawnExecution::Inline);
@@ -1266,10 +1293,18 @@ impl SpawnEntry {
     }
 
     /// Decides, on `spawner`'s cadence, whether its call runs inline or offloaded and whether the
-    /// caller should time it. A worker compares inline against the overhead kept for workers, and a
-    /// caller outside the pool against the hand-off overhead. `budget` caps the job wall eligible
-    /// for inlining.
+    /// caller should time it.
+    #[cfg(test)]
     fn choose(&mut self, spawner: Spawner, budget: u64) -> (SpawnExecution, bool) {
+        let (execution, measure, _) = self.choose_with_seed(spawner, budget);
+        (execution, measure)
+    }
+
+    /// Decides, on `spawner`'s cadence, whether its call runs inline or offloaded, whether the
+    /// caller should time it, and whether the call claimed an unseeded cold-seed slot. A worker
+    /// compares inline against the overhead kept for workers, and a caller outside the pool
+    /// against the hand-off overhead. `budget` caps the job wall eligible for inlining.
+    fn choose_with_seed(&mut self, spawner: Spawner, budget: u64) -> (SpawnExecution, bool, bool) {
         let spawner_idx = spawner as usize;
         let overhead_ns = match spawner {
             Spawner::Worker => self.own_overhead_ns,
@@ -1284,7 +1319,7 @@ impl SpawnEntry {
             let in_flight = &mut self.seed_in_flight[spawner_idx];
             let measure = *in_flight == 0;
             *in_flight = (*in_flight + 1) % RESAMPLE_INTERVAL;
-            return (SpawnExecution::Offload, measure);
+            return (SpawnExecution::Offload, measure, measure);
         };
         self.seed_in_flight[spawner_idx] = 0;
 
@@ -1310,7 +1345,9 @@ impl SpawnEntry {
                 true,
             )
         };
-        cadence.arbitrate(preferred, loser, winner_ns, loser_ns, probe_allowed)
+        let (execution, measure) =
+            cadence.arbitrate(preferred, loser, winner_ns, loser_ns, probe_allowed);
+        (execution, measure, false)
     }
 
     /// Updates sequential-versus-overlapped state when an outside call arrives at this entry.
@@ -1325,7 +1362,7 @@ impl SpawnEntry {
         }
     }
 
-    /// Computes the inline budget for an outside call given the thread's `remaining_ns`.
+    /// Selects the inline budget for an outside call and updates the sequential-bypass counter.
     fn outside_budget(&mut self, remaining_ns: u64, pool_has_idle: impl FnOnce() -> bool) -> u64 {
         let high_pool_overhead = self
             .overhead_ns
@@ -1375,16 +1412,28 @@ impl SpawnEntry {
 /// Time spent running inline spawns drains `remaining_ns` down to [`SPAWN_INLINE_FLOOR_NS`], and
 /// time spent outside `Strategy::spawn` refills it up to [`SPAWN_INLINE_BUDGET_NS`]. A tight
 /// burst of medium jobs therefore offloads its remainder across pool workers after ~1ms of inline
-/// work, while single sequential awaiters on a pool with no idle workers retain the full budget.
+/// work, while `SpawnEntry::outside_budget` grants confirmed sequential awaiters on a saturated
+/// pool the full cap without disabling bucket accounting.
 struct OutsideBudget {
+    /// Remaining inline allowance in nanoseconds, clamped to `[SPAWN_INLINE_FLOOR_NS,
+    /// SPAWN_INLINE_BUDGET_NS]`.
     remaining_ns: u64,
+    /// Timestamp of the latest budget update or top-level offload submission on this thread.
     last_mark: Option<Instant>,
+    /// Estimated nanoseconds spent in top-level clock-free micro-jobs since `last_mark`.
     unmeasured_inline_ns: u64,
+    /// Nesting depth of active timed inline outside `spawn` calls on this thread.
     inline_depth: u32,
 }
 
 impl Default for OutsideBudget {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutsideBudget {
+    const fn new() -> Self {
         Self {
             remaining_ns: SPAWN_INLINE_BUDGET_NS,
             last_mark: None,
@@ -1392,9 +1441,7 @@ impl Default for OutsideBudget {
             inline_depth: 0,
         }
     }
-}
 
-impl OutsideBudget {
     /// Advances the leaky bucket to `now`, refilling for time spent outside `spawn` or draining
     /// for time spent inside an enclosing inline `spawn`.
     fn advance_to(&mut self, now: Instant) {
@@ -1451,13 +1498,13 @@ impl OutsideBudget {
 }
 
 thread_local! {
-    static OUTSIDE_BUDGET: RefCell<OutsideBudget> = RefCell::new(OutsideBudget::default());
+    static OUTSIDE_BUDGET: RefCell<OutsideBudget> = const { RefCell::new(OutsideBudget::new()) };
 }
 
 /// Guard tracking an outside caller's inline `Strategy::spawn` execution.
 pub(super) struct OutsideInlineGuard {
     start: Instant,
-    _site: Option<InFlightGuard>,
+    site: Option<InFlightGuard>,
     finished: bool,
 }
 
@@ -1466,7 +1513,7 @@ impl OutsideInlineGuard {
     /// any site token to hold until the returned future is polled or dropped.
     pub(super) fn finish(mut self) -> (Duration, Option<InFlightGuard>) {
         self.finished = true;
-        let site = self._site.take();
+        let site = self.site.take();
         let end = Instant::now();
         OUTSIDE_BUDGET.with_borrow_mut(|budget| budget.exit_inline(end));
         (end.saturating_duration_since(self.start), site)
@@ -1489,7 +1536,7 @@ pub(super) fn enter_outside_inline(
     OUTSIDE_BUDGET.with_borrow_mut(OutsideBudget::enter_inline);
     OutsideInlineGuard {
         start,
-        _site: site,
+        site,
         finished: false,
     }
 }
@@ -1497,7 +1544,11 @@ pub(super) fn enter_outside_inline(
 /// Marks the end of offload submission setup so time spent inside `spawn` does not refill the
 /// calling thread's inline budget.
 pub(super) fn end_outside_offload_setup() {
-    OUTSIDE_BUDGET.with_borrow_mut(|budget| budget.end_offload_setup(Instant::now()));
+    OUTSIDE_BUDGET.with_borrow_mut(|budget| {
+        if budget.inline_depth == 0 {
+            budget.end_offload_setup(Instant::now());
+        }
+    });
 }
 
 fn update_ewma(current: u64, next: u64) -> u64 {
@@ -4633,7 +4684,7 @@ mod tests {
             SpawnExecution::Inline
         );
 
-        // Now inflate handoff overhead to 4ms across two samples against a 300us job so Inline wins.
+        // Inflate hand-off overhead to 4ms across two samples against a 300us job so Inline wins.
         let location_b = Location::caller();
         for _ in 0..2 {
             policy.record_spawn_job(
@@ -4761,7 +4812,8 @@ mod tests {
         now += Duration::from_millis(6);
         drop(seed_guard);
 
-        // Run 40 consecutive 120us inline jobs (4.8ms > 1ms) with 1us gaps while pool_has_idle is false.
+        // Run 40 consecutive 120us inline jobs (4.8ms > 1ms) with 1us gaps while pool_has_idle is
+        // false.
         for call in 0..40 {
             seq_entry.observe_outside_arrival();
             budget.advance_to(now);
@@ -4787,7 +4839,8 @@ mod tests {
         assert!(burst_entry.outside_budget(budget.remaining_ns, || false) < 120_000);
         drop(held);
 
-        // As soon as idle capacity appears or an overlapped offload stays in flight on seq_entry, clamping applies.
+        // Once idle capacity appears or an overlapped offload stays in flight on seq_entry,
+        // clamping applies.
         assert!(seq_entry.outside_budget(budget.remaining_ns, || true) < 120_000);
         let held_guard = seq_entry.begin_outside_offload();
         now += Duration::from_micros(3);
@@ -4807,7 +4860,8 @@ mod tests {
         let policy = Policy::default();
         let location = Location::caller();
 
-        // Only the first call in the interval measures for Outside, while Worker seeds independently.
+        // Only the first call in the interval measures for Outside, while Worker seeds
+        // independently.
         let first = policy.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
         assert_eq!(
             first,
@@ -4833,9 +4887,11 @@ mod tests {
 
         // Dropping an unrecorded seed recorder re-arms measurement for the very next call.
         let fresh = Policy::default();
-        let seeded = fresh.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
+        let (seeded, is_seed) =
+            fresh.choose_spawn_with_seed(location, 64, PARALLELISM, Spawner::Outside);
         assert!(seeded.measure);
-        let recorder = fresh.spawn_recorder(location, 64, PARALLELISM, seeded);
+        assert!(is_seed);
+        let recorder = fresh.spawn_recorder(location, 64, PARALLELISM, seeded, is_seed);
         assert!(
             !fresh
                 .choose_spawn(location, 64, PARALLELISM, Spawner::Outside)
@@ -4850,8 +4906,10 @@ mod tests {
 
         // Warm measured offloads do not arm cold-seed cancellation.
         let warm_policy = Policy::default();
-        let seed_plan = warm_policy.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
-        let seed_recorder = warm_policy.spawn_recorder(location, 64, PARALLELISM, seed_plan);
+        let (seed_plan, is_seed) =
+            warm_policy.choose_spawn_with_seed(location, 64, PARALLELISM, Spawner::Outside);
+        let seed_recorder =
+            warm_policy.spawn_recorder(location, 64, PARALLELISM, seed_plan, is_seed);
         assert!(seed_recorder.armed);
         warm_policy.record_spawn_job(
             location,
@@ -4864,12 +4922,92 @@ mod tests {
             Duration::from_millis(2) + Duration::from_micros(50),
             Duration::from_millis(2),
         );
-        let warm_boundary = warm_policy.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
+        let (warm_boundary, warm_is_seed) =
+            warm_policy.choose_spawn_with_seed(location, 64, PARALLELISM, Spawner::Outside);
         assert_eq!(warm_boundary.execution, SpawnExecution::Offload);
         assert!(warm_boundary.measure);
-        let warm_recorder = warm_policy.spawn_recorder(location, 64, PARALLELISM, warm_boundary);
+        assert!(!warm_is_seed);
+        let warm_recorder =
+            warm_policy.spawn_recorder(location, 64, PARALLELISM, warm_boundary, warm_is_seed);
         assert!(!warm_recorder.armed);
         drop(warm_recorder);
+    }
+
+    /// Exercises `Policy::choose_outside_spawn` across single-worker, micro-job inline/probe, and
+    /// nested offload-setup paths.
+    #[test]
+    fn choose_outside_spawn_covers_serial_micro_and_nested_setup() {
+        let policy = Policy::default();
+        let location = Location::caller();
+
+        // Single-worker pools take the untimed inline fast path.
+        let (serial_plan, seeding, entered, guard) =
+            policy.choose_outside_spawn(location, 64, 1, || false);
+        assert_eq!(serial_plan.execution, SpawnExecution::Inline);
+        assert!(!serial_plan.measure);
+        assert!(!seeding);
+        assert!(entered.is_none());
+        assert!(guard.is_none());
+
+        // Seed a micro-job (10us <= SPAWN_INLINE_FLOOR_NS) with 80us hand-off overhead.
+        let (seed_plan, seeding, entered, seed_guard) =
+            policy.choose_outside_spawn(location, 64, PARALLELISM, || true);
+        assert_eq!(seed_plan.execution, SpawnExecution::Offload);
+        assert!(seed_plan.measure);
+        assert!(seeding);
+        assert!(entered.is_none());
+        assert!(seed_guard.is_some());
+        drop(seed_guard);
+        policy.record_spawn_job(
+            location,
+            64,
+            PARALLELISM,
+            seed_plan,
+            Duration::from_micros(10),
+        );
+        policy.record_spawn_round_trip(
+            location,
+            64,
+            PARALLELISM,
+            seed_plan,
+            Duration::from_micros(90),
+            Duration::from_micros(10),
+        );
+
+        // Post-seed saturated cadence probes offload once on the micro-bound branch, then runs
+        // untimed clock-free inline until the preferred-path measurement sample arrives.
+        let (probe_plan, probe_seed, probe_entered, probe_guard) =
+            policy.choose_outside_spawn(location, 64, PARALLELISM, || true);
+        assert_eq!(probe_plan.execution, SpawnExecution::Offload);
+        assert!(probe_plan.measure);
+        assert!(!probe_seed);
+        assert!(probe_entered.is_none());
+        assert!(probe_guard.is_some());
+        drop(probe_guard);
+
+        let mut saw_untimed_inline = false;
+        let mut saw_timed_inline = false;
+        for _ in 0..super::PREFERRED_SAMPLE_INTERVAL {
+            let (plan, seeding, entered, guard) =
+                policy.choose_outside_spawn(location, 64, PARALLELISM, || true);
+            assert_eq!(plan.execution, SpawnExecution::Inline);
+            assert!(!seeding);
+            assert!(guard.is_none());
+            if plan.measure {
+                assert!(entered.is_some());
+                saw_timed_inline = true;
+            } else {
+                assert!(entered.is_none());
+                saw_untimed_inline = true;
+            }
+        }
+        assert!(saw_untimed_inline && saw_timed_inline);
+
+        // Nested offload setup inside an active timed inline guard leaves outer marks intact.
+        let outer = super::enter_outside_inline(std::time::Instant::now(), None);
+        super::end_outside_offload_setup();
+        let (_, outer_token) = outer.finish();
+        assert!(outer_token.is_none());
     }
 
     /// Periodic bursts after a single quiet cold seed still hit the depleted-budget offload
@@ -4961,6 +5099,7 @@ mod tests {
             budget.drain_estimated(30_000);
             now += Duration::from_micros(30);
         }
+        budget.end_offload_setup(now);
         now += Duration::from_micros(110);
         budget.exit_inline(now);
         assert_eq!(budget.remaining_ns, SPAWN_INLINE_BUDGET_NS - 200_000);

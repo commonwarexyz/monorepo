@@ -177,7 +177,8 @@ impl ThreadPool {
         }
     }
 
-    /// Whether at least one worker in this pool is currently idle, sleepy, or asleep.
+    /// Whether at least one worker in this pool is idle, sleepy, or asleep with no queued
+    /// incoming work ahead of it.
     #[inline]
     pub(crate) fn has_idle_workers(&self) -> bool {
         self.registry.has_idle_workers()
