@@ -1135,7 +1135,7 @@ impl CacheRef {
     async fn read_uncached<B: Blob>(
         &self,
         blob: &B,
-        ranges: Vec<(&mut [u8], u64)>,
+        ranges: impl IntoIterator<Item = (&mut [u8], u64)>,
     ) -> Result<(), Error> {
         // Split every range at page boundaries.
         let mut pieces = Vec::new();
@@ -1500,7 +1500,8 @@ impl CacheRef {
     /// that walks the resident pages removes every one below its bound.
     ///
     /// A call looks up each page its bound newly covers when those are fewer than the blob's
-    /// resident pages, and otherwise walks the resident pages. Its cost follows the smaller count.
+    /// resident pages, and otherwise walks the resident pages. Its cost follows the smaller count
+    /// unless other threads disturb the walk (see [Self::evict_resident]).
     fn evict(&self, blob_id: u64, below: u64) {
         let page_size: u64 = self.page_size.widen();
         let bound = below / page_size;
@@ -1957,7 +1958,7 @@ impl PageLease {
             .pruning_bound()
             .saturating_mul(page_size)
             .saturating_sub(offset);
-        usize::try_from(below).map_or(len, |below| below.min(len))
+        below.min(Widen::widen(len)) as usize
     }
 
     /// [CacheRef::read_after_miss] for this blob, read from `blob`. The bytes below the pruning
@@ -1979,7 +1980,7 @@ impl PageLease {
         let cacheable: u64 = Widen::widen(pruned.len());
         futures::try_join!(
             self.cache_ref
-                .read_uncached(blob.as_ref(), vec![(pruned, offset)]),
+                .read_uncached(blob.as_ref(), [(pruned, offset)]),
             self.cache_ref
                 .read_after_miss(blob, self.id, buf, offset + cacheable),
         )?;
