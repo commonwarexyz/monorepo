@@ -121,19 +121,19 @@ impl Resolver for IgnoreResolver {
 }
 
 impl TargetedResolver for IgnoreResolver {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
     fn fetch_targeted(
         &mut self,
         _fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-        _targets: NonEmptyVec<Self::PublicKey>,
+        _targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
         Feedback::Ok
     }
 
     fn fetch_all_targeted<F>(
         &mut self,
-        _keys: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+        _keys: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
     ) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,

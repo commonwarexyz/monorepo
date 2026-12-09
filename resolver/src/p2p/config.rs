@@ -1,15 +1,14 @@
 use crate::{Consumer, p2p::Producer};
 use bytes::Bytes;
-use commonware_cryptography::PublicKey;
 use commonware_p2p::{Blocker, Provider};
-use commonware_utils::{NonZeroDuration, Span};
+use commonware_utils::{Array, NonZeroDuration, Span};
 use std::{num::NonZeroUsize, time::Duration};
 
 /// Configuration for the peer actor.
 pub struct Config<
-    P: PublicKey,
-    D: Provider<Name = P>,
-    B: Blocker<Name = P>,
+    N: Array,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     Key: Span,
     Con: Consumer<Key = Key, Value = Bytes>,
     Pro: Producer<Key = Key>,
@@ -33,7 +32,7 @@ pub struct Config<
     pub mailbox_size: NonZeroUsize,
 
     /// Local identity of the participant (if any).
-    pub me: Option<P>,
+    pub me: Option<N>,
 
     /// Maximum wait for a response.
     pub fetch_timeout: NonZeroDuration,

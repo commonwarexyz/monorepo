@@ -1015,7 +1015,7 @@ impl EngineDefinition for ReshareEngine {
         );
 
         let broadcast_config = buffered::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             mailbox_size: NZUsize!(100),
             deque_size: 10,
             priority: false,
