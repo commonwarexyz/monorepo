@@ -3,7 +3,10 @@
 //! A polynomial encodes as its 256 coefficients in a fixed number of bits each, the first
 //! coefficient in the lowest bits of the first byte.
 
-use super::{field::Q, poly::Poly};
+use super::{
+    field::Q,
+    poly::{N, Poly},
+};
 
 /// Returns the residue below `q` of `bound - value`, for a `bound` below `2^31` and a `value`
 /// at most `q`. The time taken does not depend on either.
@@ -14,51 +17,68 @@ const fn mirror(bound: u32, value: u32) -> u32 {
     difference.wrapping_add(Q & (difference >> 31).wrapping_neg())
 }
 
-/// Writes the low `bits` bits of each of the `values` to `bytes`.
-///
-/// # Panics
-///
-/// Panics if the values do not fill `bytes` exactly.
-fn pack_bits(values: impl Iterator<Item = u32>, bits: u32, bytes: &mut [u8]) {
-    let mut bytes = bytes.iter_mut();
-    let (mut buffer, mut buffered) = (0u64, 0);
-    for value in values {
-        buffer |= u64::from(value) << buffered;
-        buffered += bits;
-        while buffered >= 8 {
-            *bytes.next().expect("the values must fit in the bytes") = buffer as u8;
-            buffer >>= 8;
-            buffered -= 8;
-        }
-    }
-    assert!(
-        buffered == 0 && bytes.next().is_none(),
-        "the values must fill the bytes"
-    );
+/// Returns how many coefficients of `bits` bits each fill a whole number of bytes, and that
+/// number of bytes.
+const fn group(bits: u32) -> (usize, usize) {
+    let coefficients = 8
+        >> if bits.trailing_zeros() < 3 {
+            bits.trailing_zeros()
+        } else {
+            3
+        };
+    (coefficients, coefficients * bits as usize / 8)
 }
 
-/// Reads one value of `bits` bits from `bytes` into each of the `values`.
+/// Writes the low `bits` bits of `map` of each of the `values` to `bytes`.
+///
+/// A caller that passes a constant for `bits` gets a loop of constant shifts.
 ///
 /// # Panics
 ///
-/// Panics if the values do not use `bytes` exactly.
-fn unpack_bits<'a>(bytes: &[u8], bits: u32, values: impl Iterator<Item = &'a mut u32>) {
-    let mut bytes = bytes.iter();
-    let (mut buffer, mut buffered) = (0u64, 0);
-    for value in values {
-        while buffered < bits {
-            let byte = bytes.next().expect("the bytes must hold every value");
-            buffer |= u64::from(*byte) << buffered;
-            buffered += 8;
+/// Panics if `bytes` does not hold `32 * bits` bytes.
+#[inline(always)]
+fn pack_bits(values: &[u32; N], bits: u32, bytes: &mut [u8], map: impl Fn(u32) -> u32) {
+    assert_eq!(bytes.len(), N * bits as usize / 8);
+    let (coefficients, len) = group(bits);
+    let mask = (1 << bits) - 1;
+
+    // A group of coefficients fills a whole number of bytes, at most thirteen.
+    for (values, bytes) in values
+        .chunks_exact(coefficients)
+        .zip(bytes.chunks_exact_mut(len))
+    {
+        let mut bits_of_group = 0u128;
+        for (value, shift) in values.iter().zip((0..).step_by(bits as usize)) {
+            bits_of_group |= u128::from(map(*value) & mask) << shift;
         }
-        *value = (buffer & ((1 << bits) - 1)) as u32;
-        buffer >>= bits;
-        buffered -= bits;
+        bytes.copy_from_slice(&bits_of_group.to_le_bytes()[..len]);
     }
-    assert!(
-        buffered == 0 && bytes.next().is_none(),
-        "the values must use every byte"
-    );
+}
+
+/// Reads one value of `bits` bits from `bytes` into each of the `values`, and replaces it with
+/// `map` of it.
+///
+/// A caller that passes a constant for `bits` gets a loop of constant shifts.
+///
+/// # Panics
+///
+/// Panics if `bytes` does not hold `32 * bits` bytes.
+#[inline(always)]
+fn unpack_bits(bytes: &[u8], bits: u32, values: &mut [u32; N], map: impl Fn(u32) -> u32) {
+    assert_eq!(bytes.len(), N * bits as usize / 8);
+    let (coefficients, len) = group(bits);
+    let mask = (1 << bits) - 1;
+    for (bytes, values) in bytes
+        .chunks_exact(len)
+        .zip(values.chunks_exact_mut(coefficients))
+    {
+        let mut bits_of_group = [0; 16];
+        bits_of_group[..len].copy_from_slice(bytes);
+        let bits_of_group = u128::from_le_bytes(bits_of_group);
+        for (value, shift) in values.iter_mut().zip((0..).step_by(bits as usize)) {
+            *value = map((bits_of_group >> shift) as u32 & mask);
+        }
+    }
 }
 
 /// Encodes a polynomial whose coefficients are below `2^bits` (FIPS 204, Algorithm 16).
@@ -66,8 +86,9 @@ fn unpack_bits<'a>(bytes: &[u8], bits: u32, values: impl Iterator<Item = &'a mut
 /// # Panics
 ///
 /// Panics if `bytes` does not hold `32 * bits` bytes.
+#[inline(always)]
 pub fn pack(poly: &Poly, bits: u32, bytes: &mut [u8]) {
-    pack_bits(poly.0.iter().copied(), bits, bytes);
+    pack_bits(&poly.0, bits, bytes, |value| value);
 }
 
 /// Decodes a polynomial with coefficients of `bits` bits (FIPS 204, Algorithm 18).
@@ -75,8 +96,9 @@ pub fn pack(poly: &Poly, bits: u32, bytes: &mut [u8]) {
 /// # Panics
 ///
 /// Panics if `bytes` does not hold `32 * bits` bytes.
+#[inline(always)]
 pub fn unpack(bytes: &[u8], bits: u32, poly: &mut Poly) {
-    unpack_bits(bytes, bits, poly.0.iter_mut());
+    unpack_bits(bytes, bits, &mut poly.0, |value| value);
 }
 
 /// Encodes a polynomial whose coefficients are at most `bound` and above `bound - 2^bits`, as
@@ -87,12 +109,9 @@ pub fn unpack(bytes: &[u8], bits: u32, poly: &mut Poly) {
 /// # Panics
 ///
 /// Panics if `bytes` does not hold `32 * bits` bytes.
+#[inline(always)]
 pub fn pack_signed(poly: &Poly, bound: u32, bits: u32, bytes: &mut [u8]) {
-    pack_bits(
-        poly.0.iter().map(|&value| mirror(bound, value)),
-        bits,
-        bytes,
-    );
+    pack_bits(&poly.0, bits, bytes, |value| mirror(bound, value));
 }
 
 /// Decodes a polynomial that [pack_signed] encoded (FIPS 204, Algorithm 19).
@@ -103,11 +122,9 @@ pub fn pack_signed(poly: &Poly, bound: u32, bits: u32, bytes: &mut [u8]) {
 /// # Panics
 ///
 /// Panics if `bytes` does not hold `32 * bits` bytes.
+#[inline(always)]
 pub fn unpack_signed(bytes: &[u8], bound: u32, bits: u32, poly: &mut Poly) {
-    unpack_bits(bytes, bits, poly.0.iter_mut());
-    for value in &mut poly.0 {
-        *value = mirror(bound, *value);
-    }
+    unpack_bits(bytes, bits, &mut poly.0, |value| mirror(bound, value));
 }
 
 /// Encodes a hint that marks at most `omega` coefficients (FIPS 204, Algorithm 20).
@@ -169,7 +186,6 @@ pub mod fuzz {
     //! Checks of the encodings against the bit strings of FIPS 204.
 
     use super::*;
-    use crate::native::poly::N;
     use arbitrary::{Arbitrary, Unstructured};
 
     /// The pairs of `bound` and `bits` that ML-DSA encodes signed coefficients with: `s1` and
