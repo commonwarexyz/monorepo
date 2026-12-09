@@ -179,7 +179,7 @@ mod tests {
                 .recv()
                 .await
                 .expect("release should be enqueued");
-            let tracker::Message::Release { metadata } = release else {
+            let tracker::Message::Release { metadata, .. } = release else {
                 panic!("unexpected tracker message");
             };
             assert_eq!(metadata.public_key(), &peer_2);

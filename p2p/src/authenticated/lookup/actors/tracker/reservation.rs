@@ -2,8 +2,9 @@ use super::Metadata;
 use crate::authenticated::lookup::actors::tracker::ingress::Releaser;
 use commonware_utils::Array;
 
-/// Reservation for a peer in the network. This is used to ensure that the peer is reserved only
-/// once, and that the reservation is released when the peer connection fails or is closed.
+/// Reservation for a connection with a peer in the network. This is used to ensure that the peer
+/// holds one connection, and one more while that connection is replaced, and that the reservation
+/// is released when the peer connection fails or is closed.
 #[derive(Debug)]
 pub struct Reservation<N: Array> {
     /// Metadata about the reservation.
@@ -45,6 +46,6 @@ impl<N: Array> Drop for Reservation<N> {
             .releaser
             .take()
             .expect("Reservation::drop called twice");
-        releaser.release(self.metadata.clone());
+        releaser.release(self.metadata.clone(), self.id);
     }
 }

@@ -322,7 +322,7 @@ mod tests {
                 message = releases.recv() => message.expect("Releaser mailbox closed"),
                 _ = context.sleep_until(deadline) => panic!("Dial reservation was not released"),
             };
-            let tracker::Message::Release { metadata } = message else {
+            let tracker::Message::Release { metadata, .. } = message else {
                 panic!("Unexpected releaser message");
             };
 

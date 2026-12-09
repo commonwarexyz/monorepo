@@ -7,7 +7,7 @@ use crate::{
     PeerSetUpdate,
     authenticated::{
         Suite,
-        dialing::ConnectResult,
+        dialing::{ConnectResult, Slot},
         lookup::actors::{listener, peer, tracker::ingress::Releaser},
     },
 };
@@ -45,6 +45,10 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S> {
     /// Set when a peer connects and cleared when it is killed or released.
     mailboxes: HashMap<N, peer::Mailbox>,
 
+    /// Maps a peer's public key to the mailbox of a connection that replaces its current one.
+    /// Moved to `mailboxes` when the current connection is released.
+    replacements: HashMap<N, peer::Mailbox>,
+
     /// Subscribers to peer set updates.
     subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<N>>>,
 
@@ -81,6 +85,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Actor<E, N, 
                 directory,
                 listener: cfg.listener,
                 mailboxes: HashMap::new(),
+                replacements: HashMap::new(),
                 subscribers: Vec::new(),
                 blocked_subscribers: Vec::new(),
             },
@@ -135,7 +140,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Actor<E, N, 
                 // Kill active peers no longer in any tracked peer set, whose addresses changed, or
                 // whose suite was evicted.
                 for peer in kill_peers {
-                    self.kill_peer(&peer);
+                    self.teardown(&peer);
                 }
 
                 // Send the updated listenable IPs to the listener.
@@ -199,8 +204,27 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Actor<E, N, 
                     ConnectResult::Session => {
                         self.mailboxes.insert(public_key, peer);
                     }
+                    ConnectResult::Replacement => {
+                        // The tracker asks the old connection to close once this end's router has
+                        // installed the replacement (Routed). The replacement takes over when the
+                        // old connection is released.
+                        self.replacements.insert(public_key, peer);
+                    }
                 }
                 let _ = responder.send(());
+            }
+            Message::Routed { public_key, id } => {
+                // Close the old connection, whichever end dialed, once this end's router has
+                // installed its replacement. Only a replacement still pending retires it, not a
+                // session nor a replacement the tracker withdrew or promoted.
+                if self.directory.slot(&public_key, id) != Some(Slot::Replacement)
+                    || !self.replacements.contains_key(&public_key)
+                {
+                    return;
+                }
+                if let Some(replaced) = self.mailboxes.remove(&public_key) {
+                    replaced.kill();
+                }
             }
             Message::Dialable { responder } => {
                 let _ = responder.send(self.directory.dialable());
@@ -245,19 +269,44 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Actor<E, N, 
                     self.blocked_subscribers.push(sender);
                 }
             }
-            Message::Release { metadata } => {
-                // Clear the peer handle if it exists
-                self.mailboxes.remove(metadata.public_key());
+            Message::Release { metadata, id } => {
+                let peer = metadata.public_key().clone();
+                if !self.directory.release(metadata, id) {
+                    // A replacement was released. The peer keeps its connection.
+                    self.replacements.remove(&peer);
+                    return;
+                }
 
-                // Release the peer
-                self.directory.release(metadata);
+                // The peer's connection was released. A connected replacement takes its place.
+                self.mailboxes.remove(&peer);
+                if let Some(replacement) = self.replacements.remove(&peer) {
+                    self.mailboxes.insert(peer, replacement);
+                }
             }
         }
     }
 
-    fn kill_peer(&mut self, public_key: &N) {
-        if let Some(peer) = self.mailboxes.remove(public_key) {
+    /// Closes the connections of a peer that the directory no longer allows.
+    fn teardown(&mut self, public_key: &N) {
+        let teardown = self.directory.teardown(public_key);
+        if teardown.session
+            && let Some(peer) = self.mailboxes.remove(public_key)
+        {
             peer.kill();
+        }
+        if teardown.replacement
+            && let Some(peer) = self.replacements.remove(public_key)
+        {
+            peer.kill();
+        }
+    }
+
+    /// Closes every connection of a peer.
+    fn kill_peer(&mut self, public_key: &N) {
+        for mailboxes in [&mut self.mailboxes, &mut self.replacements] {
+            if let Some(peer) = mailboxes.remove(public_key) {
+                peer.kill();
+            }
         }
     }
 }
@@ -266,7 +315,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Actor<E, N, 
 mod tests {
     use super::*;
     use crate::{
-        AddressableManager, Ingress, Provider, TrackedPeers, authenticated::lookup::actors::peer,
+        AddressableManager, Ingress, Provider, TrackedPeers,
+        authenticated::lookup::actors::{peer, tracker::Reservation},
     };
     use commonware_cryptography::{
         Signer,
@@ -281,6 +331,7 @@ mod tests {
         ordered::{Map, Set},
     };
     use futures::{FutureExt, StreamExt};
+    use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
         time::Duration,
@@ -1735,6 +1786,582 @@ mod tests {
 
             assert!(mailbox.acceptable(pk.clone(), addr_a.ip()).await.is_empty());
             assert_eq!(mailbox.acceptable(pk, addr_b.ip()).await, [7]);
+        });
+    }
+
+    /// Connects to `pk` under suite 1, then registers suite 2 for it in a second peer set and
+    /// waits out the reservation cooldown. Returns the reservation and the peer mailbox receiver
+    /// of the connection.
+    async fn connect_then_prefer(
+        context: &deterministic::Context,
+        mailbox: &Mailbox<PublicKey, u8>,
+        oracle: &mut Oracle<PublicKey, u8>,
+        listener_receiver: &mut listener::Updates,
+        pk: &PublicKey,
+        addr: SocketAddr,
+    ) -> (Reservation<PublicKey>, ring::Receiver<peer::Message>) {
+        oracle.track_suites(0, suited(pk, addr, 1));
+        listener_receiver.next().await.unwrap();
+        let reservation = mailbox
+            .listen(pk.clone(), addr.ip(), 1)
+            .await
+            .expect("peer must reserve");
+        let (peer_mailbox, peer_rx) = peer::Mailbox::new(NZUsize!(1));
+        assert!(mailbox.connect(pk.clone(), peer_mailbox).await);
+        assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+        oracle.track_suites(1, suited(pk, addr, 2));
+        listener_receiver.next().await.unwrap();
+        context.sleep(Duration::from_millis(400)).await;
+        (reservation, peer_rx)
+    }
+
+    /// Connects the replacement reserved for `pk`. Returns the peer mailbox receiver of the
+    /// replacement.
+    async fn connect_replacement(
+        mailbox: &Mailbox<PublicKey, u8>,
+        pk: &PublicKey,
+    ) -> ring::Receiver<peer::Message> {
+        let (peer_mailbox, peer_rx) = peer::Mailbox::new(NZUsize!(1));
+        assert!(
+            mailbox.connect(pk.clone(), peer_mailbox).await,
+            "replacement must connect"
+        );
+        peer_rx
+    }
+
+    /// Checks that `peer_rx` has no pending message, then that it receives `Kill` once peer sets
+    /// `index` and `index + 1` register suite 3 alone for `pk` at `addr`. Those sets evict every
+    /// suite registered before while the peer stays eligible.
+    async fn assert_current(
+        mailbox: &Mailbox<PublicKey, u8>,
+        oracle: &mut Oracle<PublicKey, u8>,
+        pk: &PublicKey,
+        addr: SocketAddr,
+        index: u64,
+        peer_rx: &mut ring::Receiver<peer::Message>,
+    ) {
+        assert!(
+            peer_rx.next().now_or_never().is_none(),
+            "the connection must be open"
+        );
+
+        // Evict the suite of the connection. A request on the same queue returns only after the
+        // tracker has processed both peer sets.
+        oracle.track_suites(index, suited(pk, addr, 3));
+        oracle.track_suites(index + 1, suited(pk, addr, 3));
+        let _ = mailbox.acceptable(pk.clone(), addr.ip()).await;
+        assert!(
+            matches!(
+                peer_rx.next().now_or_never(),
+                Some(Some(peer::Message::Kill))
+            ),
+            "evicting the connection's suite must send Kill to its mailbox"
+        );
+    }
+
+    /// Checks that a peer connected under a suite other than its latest is dialable and
+    /// acceptable under the latest. Whichever end dials the replacement, the tracker leaves the
+    /// old connection open when the replacement connects and closes it once this end's router
+    /// has installed the replacement. The new one takes over when the old one is released.
+    #[rstest]
+    // We dial the replacement.
+    #[case::dialer(true)]
+    // The peer dials the replacement.
+    #[case::listener(false)]
+    fn test_routed_replacement_closes_old_connection(#[case] dialer: bool) {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+
+            // The peer may connect again under the latest suite alone.
+            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [2]);
+            assert_eq!(mailbox.dialable().await.peers, vec![pk.clone()]);
+            assert!(mailbox.listen(pk.clone(), addr.ip(), 1).await.is_none());
+            let replacement = if dialer {
+                let (replacement, _, suite) =
+                    mailbox.dial(pk.clone()).await.expect("peer must reserve");
+                assert_eq!(suite, 2);
+                replacement
+            } else {
+                mailbox
+                    .listen(pk.clone(), addr.ip(), 2)
+                    .await
+                    .expect("peer must reserve")
+            };
+
+            // One replacement runs at a time, and the old connection stays open meanwhile.
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert!(mailbox.dialable().await.peers.is_empty());
+            assert!(old_rx.next().now_or_never().is_none());
+
+            // The replacement connects, and the old connection stays open.
+            let mut new_rx = connect_replacement(&mailbox, &pk).await;
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert!(
+                old_rx.next().now_or_never().is_none(),
+                "the tracker must leave the old connection open"
+            );
+
+            // Once the router has installed the replacement, the tracker closes the old
+            // connection. A request on the same queue returns only after the tracker has
+            // handled the report.
+            let _ = mailbox.routed(pk.clone(), replacement.id());
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert!(matches!(
+                old_rx.next().now_or_never(),
+                Some(Some(peer::Message::Kill))
+            ));
+
+            // Once the old connection is released, the new one is the peer's connection under
+            // the latest suite.
+            drop(old);
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert_current(&mailbox, &mut oracle, &pk, addr, 2, &mut new_rx).await;
+        });
+    }
+
+    /// Checks that a replacement released after the tracker closed the old connection lets the
+    /// peer connect again under the latest suite after the cooldown, and that connection is the
+    /// peer's once the old one is released.
+    #[test]
+    fn test_released_replacement_lets_peer_reconnect() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+
+            // Dial a replacement and connect it. Once the router has installed it, the tracker
+            // closes the old connection.
+            let (replacement, _, suite) =
+                mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            assert_eq!(suite, 2);
+            let _new_rx = connect_replacement(&mailbox, &pk).await;
+            let _ = mailbox.routed(pk.clone(), replacement.id());
+            assert!(matches!(old_rx.next().await, Some(peer::Message::Kill)));
+
+            // The peer closes the replacement before the old connection is released. After the
+            // cooldown the peer connects again under the latest suite.
+            drop(replacement);
+            context.sleep(Duration::from_millis(400)).await;
+            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [2]);
+            let (_again, _, suite) = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            assert_eq!(suite, 2);
+            let mut again_rx = connect_replacement(&mailbox, &pk).await;
+
+            // Once the old connection is released, the new one is the peer's connection.
+            drop(old);
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert_current(&mailbox, &mut oracle, &pk, addr, 2, &mut again_rx).await;
+        });
+    }
+
+    /// Checks that evicting the suite of a connected replacement closes it and leaves the old
+    /// connection open while the suite of that connection stays registered.
+    #[test]
+    fn test_evicted_suite_closes_connected_replacement() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (_old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+
+            // Dial a replacement and connect it.
+            let _replacement = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            let mut new_rx = connect_replacement(&mailbox, &pk).await;
+
+            // A peer set that registers the old suite alone leaves the suite of the replacement
+            // registered in the set before it. A request on the same queue returns only after the
+            // tracker has processed the set.
+            oracle.track_suites(2, suited(&pk, addr, 1));
+            let _ = mailbox.acceptable(pk.clone(), addr.ip()).await;
+            assert!(
+                new_rx.next().now_or_never().is_none(),
+                "the replacement must stay open while its suite is registered"
+            );
+
+            // A second such set evicts the suite of the replacement, which closes it.
+            oracle.track_suites(3, suited(&pk, addr, 1));
+            let _ = mailbox.acceptable(pk.clone(), addr.ip()).await;
+            assert!(
+                matches!(
+                    new_rx.next().now_or_never(),
+                    Some(Some(peer::Message::Kill))
+                ),
+                "evicting the suite of a connected replacement must close it"
+            );
+            assert!(
+                old_rx.next().now_or_never().is_none(),
+                "the old connection must stay open"
+            );
+        });
+    }
+
+    /// Checks that blocking a peer whose replacement connected, before its router installed the
+    /// replacement, closes both connections.
+    #[test]
+    fn test_block_closes_both_connections_of_a_replacement() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (_old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+
+            // Dial a replacement and connect it. The old connection stays open.
+            let _replacement = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            let mut new_rx = connect_replacement(&mailbox, &pk).await;
+            assert!(old_rx.next().now_or_never().is_none());
+
+            // Blocking the peer closes both connections.
+            crate::block_peer(&mut oracle, pk);
+            assert!(matches!(old_rx.next().await, Some(peer::Message::Kill)));
+            assert!(matches!(new_rx.next().await, Some(peer::Message::Kill)));
+        });
+    }
+
+    /// Checks that a replacement whose suite is evicted while it is only reserved is refused when
+    /// it connects, and that the old connection stays open.
+    #[test]
+    fn test_stale_replacement_is_refused_at_connect() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (_old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+            let _replacement = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+
+            // Two peer sets that register the old suite alone evict the suite of the replacement.
+            oracle.track_suites(2, suited(&pk, addr, 1));
+            oracle.track_suites(3, suited(&pk, addr, 1));
+
+            // The replacement is refused when it connects.
+            let (peer_mailbox, _) = peer::Mailbox::new(NZUsize!(1));
+            assert!(!mailbox.connect(pk.clone(), peer_mailbox).await);
+            assert!(
+                old_rx.next().now_or_never().is_none(),
+                "a rejected replacement must leave the old connection open"
+            );
+        });
+    }
+
+    /// Checks that the tracker drops the mailbox of a connected replacement, without sending it
+    /// `Kill`, once the replacement is released while the old reservation is still held.
+    #[test]
+    fn test_released_replacement_is_forgotten() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (_old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+
+            // Dial a replacement and connect it.
+            let replacement = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            let mut new_rx = connect_replacement(&mailbox, &pk).await;
+            assert!(new_rx.next().now_or_never().is_none());
+
+            // Release the replacement. A request on the same queue returns only after the tracker
+            // has processed the release, and by then it has dropped the mailbox.
+            drop(replacement);
+            let _ = mailbox.acceptable(pk.clone(), addr.ip()).await;
+            assert!(
+                matches!(new_rx.next().now_or_never(), Some(None)),
+                "a released replacement must be forgotten without Kill"
+            );
+            assert!(
+                old_rx.next().now_or_never().is_none(),
+                "the old connection must stay open"
+            );
+        });
+    }
+
+    /// Checks that a replacement that does not connect leaves the old connection open, that a
+    /// reservation within the cooldown is turned down and counted as rate limited, and that the
+    /// peer may then be replaced again.
+    #[test]
+    fn test_failed_replacement_keeps_connection() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (_old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+
+            // Reserve a replacement and release it without connecting.
+            let replacement = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            drop(replacement);
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert!(old_rx.next().now_or_never().is_none());
+
+            // A reservation requested within the cooldown is turned down and counted as rate
+            // limited.
+            let limits = || {
+                let line = format!("actor_directory_limits_total{{peer=\"{pk}\"}} 1");
+                context.encode().lines().any(|metric| metric == line)
+            };
+            assert!(!limits());
+            assert!(mailbox.listen(pk.clone(), addr.ip(), 2).await.is_none());
+            assert!(limits(), "{}", context.encode());
+
+            // After the cooldown the peer may replace the connection.
+            context.sleep(Duration::from_millis(400)).await;
+            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [2]);
+            assert!(mailbox.listen(pk, addr.ip(), 2).await.is_some());
+            assert!(old_rx.next().now_or_never().is_none());
+        });
+    }
+
+    /// Checks that a replacement reserved before the old connection closes on its own connects
+    /// as the peer's only connection.
+    #[test]
+    fn test_replacement_outlives_closed_connection() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (old, _old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+
+            // The old connection closes while the replacement is reserved.
+            let _replacement = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            drop(old);
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+
+            // The replacement connects as the peer's connection.
+            let mut new_rx = connect_replacement(&mailbox, &pk).await;
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert_current(&mailbox, &mut oracle, &pk, addr, 2, &mut new_rx).await;
+        });
+    }
+
+    /// Checks that evicting the suite of the old connection after its replacement connected
+    /// closes the old connection, which the tracker still holds, and leaves the replacement open.
+    #[test]
+    fn test_evicted_old_suite_leaves_replacement_open() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+
+            // Dial a replacement and connect it.
+            let _replacement = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            let mut new_rx = connect_replacement(&mailbox, &pk).await;
+
+            // Evict the suite of the old connection before it is released. The tracker closes it.
+            oracle.track_suites(2, suited(&pk, addr, 2));
+            assert!(matches!(old_rx.next().await, Some(peer::Message::Kill)));
+            drop(old);
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert_current(&mailbox, &mut oracle, &pk, addr, 3, &mut new_rx).await;
+        });
+    }
+
+    /// What happens before the tracker hears that the router installed a connection.
+    #[derive(Clone, Copy, Debug)]
+    enum Before {
+        /// Nothing, and the report names the old connection.
+        Session,
+        /// The old connection is released, so the replacement takes its place.
+        Promoted,
+        /// Peer sets evict the suite of the replacement and keep the suite of the old one.
+        Revoked,
+        /// The replacement is released.
+        Released,
+    }
+
+    /// Checks that a report that the router installed a connection closes nothing unless the
+    /// connection is a replacement the tracker still holds.
+    #[rstest]
+    fn test_routed_closes_only_for_a_held_replacement(
+        #[values(Before::Session, Before::Promoted, Before::Revoked, Before::Released)]
+        before: Before,
+    ) {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let (old, mut old_rx) = connect_then_prefer(
+                &context,
+                &mailbox,
+                &mut oracle,
+                &mut listener_receiver,
+                &pk,
+                addr,
+            )
+            .await;
+            let (replacement, _, _) = mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            let mut new_rx = connect_replacement(&mailbox, &pk).await;
+
+            // Bring the replacement into the state the case names, then report a connection as
+            // installed. A request on the same queue returns only after the tracker has handled
+            // the report.
+            let (mut old, mut replacement) = (Some(old), Some(replacement));
+            let id = match before {
+                Before::Session => old.as_ref().unwrap().id(),
+                Before::Promoted => {
+                    drop(old.take());
+                    replacement.as_ref().unwrap().id()
+                }
+                Before::Revoked => {
+                    oracle.track_suites(2, suited(&pk, addr, 1));
+                    oracle.track_suites(3, suited(&pk, addr, 1));
+                    assert!(matches!(new_rx.next().await, Some(peer::Message::Kill)));
+                    replacement.as_ref().unwrap().id()
+                }
+                Before::Released => replacement.take().unwrap().id(),
+            };
+            let _ = mailbox.routed(pk.clone(), id);
+            let _ = mailbox.acceptable(pk.clone(), addr.ip()).await;
+
+            // The report sends no Kill. A connection the tracker still holds has nothing pending,
+            // and one it released or withdrew before the report has ended.
+            let ended = match before {
+                Before::Session => [false, false],
+                Before::Promoted => [true, false],
+                Before::Revoked | Before::Released => [false, true],
+            };
+            for (rx, ended, name) in [
+                (&mut old_rx, ended[0], "old connection"),
+                (&mut new_rx, ended[1], "replacement"),
+            ] {
+                let polled = rx.next().now_or_never();
+                if ended {
+                    assert!(
+                        matches!(polled, Some(None)),
+                        "the {name} must end without Kill"
+                    );
+                } else {
+                    assert!(polled.is_none(), "the {name} must stay open");
+                }
+            }
+            drop((old, replacement));
+        });
+    }
+
+    /// Checks that a connection under an older suite does not make the latest suite wait for
+    /// the reservation cooldown. Right after the older suite connects, the peer is dialable and
+    /// is accepted and reserved under the latest suite. The latest suite then waits for its own
+    /// cooldown, and so does the older one.
+    #[test]
+    fn test_older_suite_does_not_hold_the_cooldown() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            oracle.track_suites(0, suited(&pk, addr, 1));
+            listener_receiver.next().await.unwrap();
+            oracle.track_suites(1, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+
+            // A connection under the older suite starts the cooldown.
+            let old = mailbox
+                .listen(pk.clone(), addr.ip(), 1)
+                .await
+                .expect("older suite must reserve");
+            let (peer_mailbox, _old_rx) = peer::Mailbox::new(NZUsize!(1));
+            assert!(mailbox.connect(pk.clone(), peer_mailbox).await);
+
+            // Within that cooldown the latest suite is dialable, accepted and reserved.
+            assert_eq!(mailbox.dialable().await.peers, vec![pk.clone()]);
+            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [2]);
+            let new = mailbox
+                .listen(pk.clone(), addr.ip(), 2)
+                .await
+                .expect("latest suite must reserve");
+
+            // With both connections released, each suite waits for the cooldown that the
+            // latest suite started.
+            drop(old);
+            drop(new);
+            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [2, 1]);
+            assert!(mailbox.dialable().await.peers.is_empty());
+            assert!(mailbox.listen(pk.clone(), addr.ip(), 1).await.is_none());
+            assert!(mailbox.listen(pk.clone(), addr.ip(), 2).await.is_none());
+            context.sleep(Duration::from_millis(200)).await;
+            assert!(mailbox.listen(pk, addr.ip(), 2).await.is_some());
         });
     }
 }
