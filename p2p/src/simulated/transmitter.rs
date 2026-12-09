@@ -1560,6 +1560,14 @@ mod tests {
         assert!(state.disconnect(at(1_000), &origin, &cut).is_empty());
         let second = send(&mut state, at(2_000), &cut, 1, Duration::ZERO);
         assert_eq!(second[0].deliver_at, Some(at(2_000)));
+
+        // A byte sent at 0s under 1 B/s finishes at 1s, so a disconnect at 2s settles it first
+        let mut state = State::new();
+        assert!(state.limit(at(0), &origin, Some(1), None).is_empty());
+        assert!(send(&mut state, at(0), &cut, 1, Duration::ZERO).is_empty());
+        let completions = state.disconnect(at(2_000), &origin, &cut);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].deliver_at, Some(at(1_000)));
     }
 
     /// A transfer that would finish after the last instant the clock can hold schedules no
