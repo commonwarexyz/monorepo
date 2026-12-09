@@ -27,9 +27,9 @@
 //! takes its lock before any batch's lock, and holds batches weakly so a finished or dropped
 //! batch never needs the cache lock.
 //!
-//! Pages below a blob's pruning bound are never cached, so a reader of one has nothing to share.
-//! It reads the page from the blob by itself ([CacheRef::read_uncached]) without taking the
-//! cache's lock.
+//! Pages below a blob's pruning bound stay out of the cache, so a reader that misses one has
+//! nothing to share. It fetches the page from the blob by itself ([CacheRef::read_uncached]), and
+//! that fetch takes no cache lock.
 //!
 //! # Retired Blobs
 //!
@@ -1506,8 +1506,7 @@ impl CacheRef {
         let page_size: u64 = self.page_size.widen();
         let bound = below / page_size;
 
-        // Pruning at a blob boundary evicts below offset zero of the oldest retained blob. No page
-        // lies below the first, so skip the lock.
+        // A bound of zero covers no page, so skip the lock.
         if bound == 0 {
             return;
         }
@@ -1951,13 +1950,10 @@ impl PageLease {
         self.cache_ref.read_cached_many(self.id, ranges);
     }
 
-    /// How many of the `len` bytes at logical `offset` lie below the pruning bound.
-    fn pruned_prefix(&self, offset: u64, len: usize) -> usize {
+    /// How many of the `len` bytes at logical `offset` lie below page `bound`.
+    fn pruned_prefix(&self, bound: u64, offset: u64, len: usize) -> usize {
         let page_size: u64 = self.cache_ref.page_size.widen();
-        let below = self
-            .pruning_bound()
-            .saturating_mul(page_size)
-            .saturating_sub(offset);
+        let below = bound.saturating_mul(page_size).saturating_sub(offset);
         below.min(Widen::widen(len)) as usize
     }
 
@@ -1970,19 +1966,20 @@ impl PageLease {
         buf: &mut [u8],
         offset: u64,
     ) -> Result<(), Error> {
-        let (pruned, buf) = buf.split_at_mut(self.pruned_prefix(offset, buf.len()));
+        let len = self.pruned_prefix(self.pruning_bound(), offset, buf.len());
+        let (pruned, buf) = buf.split_at_mut(len);
         if pruned.is_empty() {
             return self
                 .cache_ref
                 .read_after_miss(blob, self.id, buf, offset)
                 .await;
         }
-        let cacheable: u64 = Widen::widen(pruned.len());
+        let pruned_len: u64 = Widen::widen(pruned.len());
         futures::try_join!(
             self.cache_ref
                 .read_uncached(blob.as_ref(), [(pruned, offset)]),
             self.cache_ref
-                .read_after_miss(blob, self.id, buf, offset + cacheable),
+                .read_after_miss(blob, self.id, buf, offset + pruned_len),
         )?;
         Ok(())
     }
@@ -1995,10 +1992,12 @@ impl PageLease {
         blob: &Arc<B>,
         mut ranges: Vec<(&mut [u8], u64)>,
     ) -> Result<(), Error> {
-        // The ranges ascend, so those reaching below the bound come first.
+        // Split every range at the same bound, so no page is read both ways. The ranges ascend,
+        // so those reaching below the bound come first.
+        let bound = self.pruning_bound();
         let mut pruned = Vec::new();
         for (buf, offset) in &mut ranges {
-            let len = self.pruned_prefix(*offset, buf.len());
+            let len = self.pruned_prefix(bound, *offset, buf.len());
             if len == 0 {
                 break;
             }
@@ -2050,7 +2049,7 @@ impl PageLease {
 
     /// [CacheRef::evict] for this blob.
     pub(super) fn evict(&self, below: u64) {
-        // Record the bound first, so a warm or a missed read that starts during the eviction
+        // Record the bound first, so a warm or a missed read that sees it during the eviction
         // already treats the pages it covers as pruned.
         let page_size: u64 = self.cache_ref.page_size.widen();
         self.bound.fetch_max(below / page_size, Ordering::Relaxed);

@@ -85,11 +85,15 @@ impl<B: Blob> Sealed<B> {
 
     /// Prune the bytes below logical `offset`, at most [Self::size], when the caller will not read
     /// them again. The pages lying entirely below the offset leave the page cache and do not return
-    /// to it. The bytes stay readable through clones of this handle.
+    /// to it. The bytes stay readable through this handle and its clones.
     ///
     /// A prune can return while an earlier prune of the same blob, made through this or another
     /// handle, is still removing lower pages. A prune that covers no page beyond an earlier one
     /// evicts nothing.
+    ///
+    /// A prune does its work on the caller and performs no I/O. It visits the pages the offset
+    /// newly covers, or the blob's cached pages when those are fewer, and more only when other
+    /// threads change the blob's cached pages while it runs.
     pub fn prune(&self, offset: u64) {
         let offset = offset.min(self.inner.size);
         self.inner.lease.evict(offset);

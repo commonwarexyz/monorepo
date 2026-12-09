@@ -593,6 +593,10 @@ impl<B: Blob> Writer<B> {
     /// sealed handle taken from it, is still removing lower pages. A prune that covers no page
     /// beyond an earlier one evicts nothing.
     ///
+    /// A prune does its work on the caller and performs no I/O. It visits the pages the offset
+    /// newly covers, or the blob's cached pages when those are fewer, and more only when other
+    /// threads change the blob's cached pages while it runs.
+    ///
     /// A [Recovery] may still truncate and rewrite pages below the offset, and a prune would keep
     /// the rewritten pages out of the cache. Only the appending writer prunes, so pruning a
     /// [Recovery] does not compile:
