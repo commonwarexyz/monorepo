@@ -4,6 +4,7 @@
 //! AVX-512, AVX2, NEON, and scalar words.
 
 mod field;
+pub mod keccak;
 pub mod ntt;
 mod poly;
 

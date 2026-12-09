@@ -25,6 +25,7 @@ commonware-math.workspace = true
 commonware-simd.workspace = true
 commonware-utils.workspace = true
 rand_core.workspace = true
+sha3 = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
@@ -65,7 +66,7 @@ arbitrary = [
 	"dep:arbitrary",
 	"std",
 ]
-fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "std" ]
+fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "dep:sha3", "std" ]
 std = [
 	"bytes/std",
 	"commonware-codec/std",
