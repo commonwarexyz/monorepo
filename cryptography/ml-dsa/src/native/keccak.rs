@@ -59,8 +59,10 @@ fn round<S: Simd>(simd: S, a: &mut [S::U64; LANES], constant: u64) {
         let low = simd.u64_xor3(a[x], a[x + 5], a[x + 10]);
         c[x] = simd.u64_xor3(low, a[x + 15], a[x + 20]);
     }
+    // The order frees a parity after its second use, which keeps the state and both sets of
+    // sums within the 32 registers of AVX-512.
     let mut d = c;
-    for x in 0..5 {
+    for x in [0, 2, 4, 1, 3] {
         d[x] = simd.u64_xor(c[(x + 4) % 5], simd.u64_rotate_left::<1>(c[(x + 1) % 5]));
     }
 
