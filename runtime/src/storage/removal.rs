@@ -1,6 +1,6 @@
 //! The completion of removal batches.
 
-use crate::{Error, Handle};
+use crate::Error;
 use commonware_utils::futures::Shared;
 use futures::{FutureExt as _, future::BoxFuture};
 use std::{
@@ -20,6 +20,7 @@ use std::{
 /// Clones observe the same completion, and dropping one does not cancel its batch. A finished
 /// removal reports its result to every holder, however often it is polled, peeked, or cloned.
 #[derive(Clone)]
+#[must_use = "dropping a removal discards its batch's result"]
 pub struct Removal(Shared<BoxFuture<'static, Result<(), Error>>>);
 
 impl Removal {
@@ -28,13 +29,13 @@ impl Removal {
         Self(Shared::new(futures::future::ready(result).boxed()))
     }
 
-    /// The completion of a batch, reported by `handle`.
+    /// The completion of a batch, reported by `completion`.
     ///
-    /// The caller must have already submitted the batch, so `handle` resolves without further
+    /// The caller must have already submitted the batch, so `completion` resolves without further
     /// action from it. This is meant for [crate::Storage] implementations. The type does not
-    /// check it, and a `handle` that never resolves stalls every batch that follows it.
-    pub fn submitted(handle: Handle<()>) -> Self {
-        Self(Shared::new(handle.boxed()))
+    /// check it, and a `completion` that never resolves stalls every batch that follows it.
+    pub fn submitted(completion: impl Future<Output = Result<(), Error>> + Send + 'static) -> Self {
+        Self(Shared::new(completion.boxed()))
     }
 
     /// The result, if the removal has finished, without waiting. Returns `None` while another
@@ -65,7 +66,7 @@ impl fmt::Debug for Removal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Storage as _, storage::memory::Storage as MemoryStorage};
+    use crate::{Handle, Storage as _, storage::memory::Storage as MemoryStorage};
     use commonware_utils::channel::oneshot;
     use futures::executor::block_on;
     use std::{

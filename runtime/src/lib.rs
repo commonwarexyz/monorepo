@@ -850,9 +850,8 @@ stability_scope!(BETA {
         /// The `(partition, name)` pairs of a batch must be distinct. A repeated pair normally
         /// fails the batch with [Error::BlobMissing] at its second removal, but if the blob is
         /// created again in between, that removal deletes the new blob. An empty batch names no
-        /// partition and
-        /// removes nothing. It completes with `after`'s result, so it acts as a barrier for that
-        /// lineage.
+        /// partition and removes nothing. It completes with `after`'s result, so it acts as a
+        /// barrier for that lineage.
         ///
         /// A batch naming an invalid partition (see Partition Names) fails at submission. Its
         /// [Removal] reports [Error::PartitionNameInvalid] without waiting for `after`, and no
@@ -1991,7 +1990,8 @@ mod tests {
             assert_eq!(blobs, vec![b"blob_b".to_vec()]);
             if counts_batches {
                 let encoded = context.encode();
-                assert!(encoded.contains("removals_completed_total 1"), "{encoded}");
+                let completed = "storage_removals_completed_total 1";
+                assert!(encoded.contains(completed), "{encoded}");
             }
 
             // Remove the partition

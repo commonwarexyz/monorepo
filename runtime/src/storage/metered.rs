@@ -24,10 +24,10 @@ pub struct Metrics {
     /// A batch is counted as finished once its result is observed, at submission or at the next
     /// poll of its completion. A pending batch whose completion is never polled again stays
     /// counted as pending.
-    pub removals_submitted: Counter,
-    pub removals_completed: Counter,
-    pub removals_failed: Counter,
-    pub removals_pending: Gauge,
+    pub storage_removals_submitted: Counter,
+    pub storage_removals_completed: Counter,
+    pub storage_removals_failed: Counter,
+    pub storage_removals_pending: Gauge,
 }
 
 impl Metrics {
@@ -69,23 +69,23 @@ impl Metrics {
                 "Total number of storage resizes",
                 raw::Counter::default(),
             ),
-            removals_submitted: registry.register(
-                "removals_submitted",
+            storage_removals_submitted: registry.register(
+                "storage_removals_submitted",
                 "Total number of removal batches submitted",
                 raw::Counter::default(),
             ),
-            removals_completed: registry.register(
-                "removals_completed",
+            storage_removals_completed: registry.register(
+                "storage_removals_completed",
                 "Total number of removal batches that removed every blob",
                 raw::Counter::default(),
             ),
-            removals_failed: registry.register(
-                "removals_failed",
+            storage_removals_failed: registry.register(
+                "storage_removals_failed",
                 "Total number of removal batches that failed",
                 raw::Counter::default(),
             ),
-            removals_pending: registry.register(
-                "removals_pending",
+            storage_removals_pending: registry.register(
+                "storage_removals_pending",
                 "Number of removal batches submitted but not finished",
                 raw::Gauge::default(),
             ),
@@ -95,8 +95,8 @@ impl Metrics {
     /// Count a finished removal batch.
     fn finish_removals(&self, result: &Result<(), Error>) {
         match result {
-            Ok(()) => self.removals_completed.inc(),
-            Err(_) => self.removals_failed.inc(),
+            Ok(()) => self.storage_removals_completed.inc(),
+            Err(_) => self.storage_removals_failed.inc(),
         };
     }
 }
@@ -155,21 +155,21 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
         after: Option<Removal>,
     ) -> Removal {
         let removal = self.inner.start_remove_many(removals, after).await;
-        self.metrics.removals_submitted.inc();
+        self.metrics.storage_removals_submitted.inc();
         if let Some(result) = removal.peek() {
             self.metrics.finish_removals(&result);
             return removal;
         }
 
         // A batch still running is counted as finished once its completion is next polled.
-        self.metrics.removals_pending.inc();
+        self.metrics.storage_removals_pending.inc();
         let metrics = self.metrics.clone();
-        Removal::submitted(Handle::from_future(async move {
+        Removal::submitted(async move {
             let result = removal.await;
-            metrics.removals_pending.dec();
+            metrics.storage_removals_pending.dec();
             metrics.finish_removals(&result);
             result
-        }))
+        })
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -386,10 +386,10 @@ mod tests {
         let succeeding = storage.start_remove_many(removal(b"blob"), None).await;
         let failing = storage.start_remove_many(removal(b"missing"), None).await;
         let metrics = &storage.metrics;
-        assert_eq!(metrics.removals_submitted.get(), 2);
-        assert_eq!(metrics.removals_pending.get(), 2);
-        assert_eq!(metrics.removals_completed.get(), 0);
-        assert_eq!(metrics.removals_failed.get(), 0);
+        assert_eq!(metrics.storage_removals_submitted.get(), 2);
+        assert_eq!(metrics.storage_removals_pending.get(), 2);
+        assert_eq!(metrics.storage_removals_completed.get(), 0);
+        assert_eq!(metrics.storage_removals_failed.get(), 0);
 
         // Releasing and observing each batch through several clones settles it once.
         removes.release(&memory).await;
@@ -398,10 +398,10 @@ mod tests {
             assert!(failing.clone().await.is_err());
         }
         assert!(matches!(succeeding.peek(), Some(Ok(()))));
-        assert_eq!(metrics.removals_submitted.get(), 2);
-        assert_eq!(metrics.removals_pending.get(), 0);
-        assert_eq!(metrics.removals_completed.get(), 1);
-        assert_eq!(metrics.removals_failed.get(), 1);
+        assert_eq!(metrics.storage_removals_submitted.get(), 2);
+        assert_eq!(metrics.storage_removals_pending.get(), 0);
+        assert_eq!(metrics.storage_removals_completed.get(), 1);
+        assert_eq!(metrics.storage_removals_failed.get(), 1);
     }
 
     /// Test that a failed open does not count an open blob.

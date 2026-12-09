@@ -813,17 +813,7 @@ impl crate::Storage for Context {
         removals: Vec<(String, Vec<u8>)>,
         after: Option<Removal>,
     ) -> Removal {
-        let removal = self.storage.start_remove_many(removals, after).await;
-
-        // Poll a running batch to completion so its result is recorded and its metrics settle
-        // even if no one awaits it.
-        if removal.peek().is_none() {
-            let driver = removal.clone();
-            self.executor.runtime.spawn(async move {
-                let _ = driver.await;
-            });
-        }
-        removal
+        self.storage.start_remove_many(removals, after).await
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
