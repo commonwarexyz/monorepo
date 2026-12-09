@@ -368,7 +368,7 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                PublicKey = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Scheme as Verifier>::PublicKey,
             >,
         Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
     {
@@ -386,7 +386,7 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                PublicKey = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Scheme as Verifier>::PublicKey,
             >,
     {
         self.start(
@@ -406,7 +406,7 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                PublicKey = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Scheme as Verifier>::PublicKey,
             >,
         Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
     {
@@ -643,7 +643,7 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                PublicKey = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Scheme as Verifier>::PublicKey,
             >,
     {
         if message.response_closed() {

@@ -9,7 +9,6 @@ use super::{
 use crate::{Consumer, Delivery, Outcome, Resolution, delivery::Completion, subscribers};
 use bytes::Bytes;
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_p2p::{
     Blocker, Provider, Receiver, Recipients, Sender,
@@ -19,26 +18,26 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{GaugeExt, histogram, status::Status},
 };
-use commonware_utils::{Span, channel::oneshot, futures::Pool as FuturesPool};
+use commonware_utils::{Array, Span, channel::oneshot, futures::Pool as FuturesPool};
 use futures::future::{self, Either};
 use rand_core::Rng;
 use tracing::{debug, error, trace, warn};
 
 /// Represents a pending serve operation.
-struct Serve<P: PublicKey> {
+struct Serve<N: Array> {
     timer: histogram::Timer,
-    peer: P,
+    peer: N,
     id: u64,
     result: Result<Bytes, oneshot::error::RecvError>,
 }
 
 /// Manages incoming and outgoing P2P requests, coordinating fetch and serve operations.
-pub struct Engine<E, P, D, B, Key, Con, Pro>
+pub struct Engine<E, N, D, B, Key, Con, Pro>
 where
     E: Clock + Spawner + Rng + Metrics,
-    P: PublicKey,
-    D: Provider<Name = P>,
-    B: Blocker<Name = P>,
+    N: Array,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     Key: Span,
     Con: Consumer<Key = Key, Value = Bytes>,
     Pro: Producer<Key = Key>,
@@ -59,13 +58,13 @@ where
     last_peer_set_id: Option<u64>,
 
     /// Mailbox that makes and prunes fetches
-    mailbox: mailbox::Receiver<Message<Key, P, Con::Subscriber>>,
+    mailbox: mailbox::Receiver<Message<Key, N, Con::Subscriber>>,
 
     /// Manages outgoing fetch requests
-    fetcher: Fetcher<E, P, Key>,
+    fetcher: Fetcher<E, N, Key>,
 
     /// Tracks all in-flight fetch state
-    inflight: Inflight<Con, P>,
+    inflight: Inflight<Con, N>,
 
     /// Subscribers that keep each fetch alive.
     subscribers: subscribers::Tracker<Key, Con::Subscriber>,
@@ -74,7 +73,7 @@ where
     /// Once the future is resolved, the data (or an error) is sent to the peer.
     /// Has unbounded size; the number of concurrent requests should be limited
     /// by the `Producer` which may drop requests.
-    serves: FuturesPool<'static, Serve<P>>,
+    serves: FuturesPool<'static, Serve<N>>,
 
     /// Whether responses are sent with priority over other network messages
     priority_responses: bool,
@@ -83,12 +82,12 @@ where
     metrics: metrics::Metrics,
 }
 
-impl<E, P, D, B, Key, Con, Pro> Engine<E, P, D, B, Key, Con, Pro>
+impl<E, N, D, B, Key, Con, Pro> Engine<E, N, D, B, Key, Con, Pro>
 where
     E: Clock + Spawner + Rng + Metrics,
-    P: PublicKey,
-    D: Provider<Name = P>,
-    B: Blocker<Name = P>,
+    N: Array,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     Key: Span,
     Con: Consumer<Key = Key, Value = Bytes>,
     Pro: Producer<Key = Key>,
@@ -99,8 +98,8 @@ where
     /// Returns the actor and a mailbox to send messages to it.
     pub fn new(
         context: E,
-        cfg: Config<P, D, B, Key, Con, Pro>,
-    ) -> (Self, Mailbox<Key, P, Con::Subscriber>) {
+        cfg: Config<N, D, B, Key, Con, Pro>,
+    ) -> (Self, Mailbox<Key, N, Con::Subscriber>) {
         let (sender, receiver) = mailbox::new(context.child("mailbox"), cfg.mailbox_size);
 
         let metrics = metrics::Metrics::init(&context);
@@ -137,7 +136,7 @@ where
     /// The actor will handle:
     /// - Fetching data from other peers and notifying the `Consumer`
     /// - Serving data to other peers by requesting it from the `Producer`
-    pub fn start<NetS: Sender<Name = P>, NetR: Receiver<Name = P>>(
+    pub fn start<NetS: Sender<Name = N>, NetR: Receiver<Name = N>>(
         mut self,
         network: (NetS, NetR),
     ) -> Handle<()> {
@@ -145,7 +144,7 @@ where
     }
 
     /// Inner run loop called by `start`.
-    async fn run<NetS: Sender<Name = P>, NetR: Receiver<Name = P>>(
+    async fn run<NetS: Sender<Name = N>, NetR: Receiver<Name = N>>(
         mut self,
         network: (NetS, NetR),
     ) {
@@ -315,7 +314,7 @@ where
     }
 
     /// Add subscribers for a key and start a fetch if none is in progress.
-    fn add_fetch(&mut self, fetch: FetchKey<Key, P, Con::Subscriber>) {
+    fn add_fetch(&mut self, fetch: FetchKey<Key, N, Con::Subscriber>) {
         let FetchKey {
             key,
             subscribers,
@@ -368,10 +367,10 @@ where
     }
 
     /// Handles the case where the application responds to a request from an external peer.
-    fn handle_serve<NetS: Sender<Name = P>>(
+    fn handle_serve<NetS: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
-        peer: P,
+        peer: N,
         id: u64,
         response: Result<Bytes, oneshot::error::RecvError>,
         priority: bool,
@@ -395,7 +394,7 @@ where
     }
 
     /// Handle a network request from a peer.
-    fn handle_network_request(&mut self, peer: P, id: u64, key: Key) {
+    fn handle_network_request(&mut self, peer: N, id: u64, key: Key) {
         // Serve the request
         trace!(?peer, ?id, "peer request");
         let mut producer = self.producer.clone();
@@ -413,7 +412,7 @@ where
     }
 
     /// Handle a network response from a peer.
-    fn handle_network_response(&mut self, peer: P, id: u64, response: Bytes) {
+    fn handle_network_response(&mut self, peer: N, id: u64, response: Bytes) {
         trace!(?peer, ?id, "peer response: data");
 
         // Get the key associated with the response, if any
@@ -436,7 +435,7 @@ where
     /// Handle completed delivery to the consumer.
     fn handle_delivery(
         &mut self,
-        completed: Completion<Key, Con::Subscriber, (P, std::time::Duration, usize)>,
+        completed: Completion<Key, Con::Subscriber, (N, std::time::Duration, usize)>,
     ) {
         let Completion {
             context: (peer, elapsed, bytes),
@@ -556,7 +555,7 @@ where
     }
 
     /// Handle a network response from a peer that did not have the data.
-    fn handle_network_error_response(&mut self, peer: P, id: u64) {
+    fn handle_network_error_response(&mut self, peer: N, id: u64) {
         trace!(?peer, ?id, "peer response: error");
 
         // Get the key associated with the response, if any

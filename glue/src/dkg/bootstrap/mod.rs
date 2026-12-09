@@ -515,7 +515,7 @@ where
         let (buffer, buffer_mailbox) = buffered::Engine::new(
             context.child("buffer"),
             buffered::Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 mailbox_size: self.config.mailbox_size,
                 deque_size: 16,
                 priority: false,

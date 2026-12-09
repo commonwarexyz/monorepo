@@ -164,7 +164,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let (broadcast_engine, buffer) = buffered::Engine::new(
         context.child("broadcast"),
         buffered::Config {
-            public_key: local.clone(),
+            name: local.clone(),
             mailbox_size: MAILBOX_SIZE,
             deque_size: 16,
             priority: false,

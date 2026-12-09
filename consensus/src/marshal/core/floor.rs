@@ -349,7 +349,7 @@ impl<S: Scheme, C: Digest> State<S, C> {
         &self,
         resolver: &mut R,
         fetch: Request<C>,
-        targets: NonEmptyVec<R::PublicKey>,
+        targets: NonEmptyVec<R::Name>,
     ) -> FetchAdmission
     where
         R: TargetedResolver<Key = Key<C>, Subscriber = Annotation>,
@@ -458,12 +458,12 @@ mod tests {
     }
 
     impl TargetedResolver for TestResolver {
-        type PublicKey = crypto_ed25519::PublicKey;
+        type Name = crypto_ed25519::PublicKey;
 
         fn fetch_targeted(
             &mut self,
             fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-            _targets: NonEmptyVec<Self::PublicKey>,
+            _targets: NonEmptyVec<Self::Name>,
         ) -> Feedback {
             self.targeted.lock().push(fetch.into().key);
             Feedback::Ok
@@ -471,7 +471,7 @@ mod tests {
 
         fn fetch_all_targeted<F>(
             &mut self,
-            fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+            fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
         ) -> Feedback
         where
             F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
