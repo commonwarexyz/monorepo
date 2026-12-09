@@ -80,7 +80,7 @@ use commonware_cryptography::{
             variant::Variant,
         },
     },
-    certificate::{ConstantProvider, StaticCodecConfig as _},
+    certificate::ConstantProvider,
     ed25519,
     sha256::{self, Digest as Sha256Digest},
 };

@@ -123,7 +123,7 @@ mod tests {
     };
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
-        certificate::{StaticCodecConfig, mocks::Fixture},
+        certificate::mocks::Fixture,
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
     };
@@ -236,9 +236,7 @@ mod tests {
     }
 
     /// Initialize a simulated network sized from [max_payload_size].
-    async fn initialize_simulation<
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
-    >(
+    async fn initialize_simulation<S: Scheme<Sha256Digest, Name = PublicKey>>(
         context: Context,
         fixture: &Fixture<S>,
         link: Link,
@@ -266,9 +264,7 @@ mod tests {
     }
 
     /// Spawn aggregation engines for all validators.
-    fn spawn_validator_engines<
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
-    >(
+    fn spawn_validator_engines<S: Scheme<Sha256Digest, Name = PublicKey>>(
         context: Context,
         fixture: &Fixture<S>,
         registrations: &mut Registrations<PublicKey>,
@@ -285,7 +281,7 @@ mod tests {
                 .with_attribute("public_key", participant);
 
             // Create Provider and register scheme for epoch
-            let provider = mocks::Provider::new();
+            let provider = mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
             assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
             // Create monitor
@@ -340,7 +336,7 @@ mod tests {
     }
 
     /// Wait for all reporters to reach the specified consensus threshold.
-    async fn await_reporters<S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig>(
+    async fn await_reporters<S: Scheme<Sha256Digest, Name = PublicKey>>(
         context: Context,
         reporters: &BTreeMap<PublicKey, mocks::ReporterMailbox<S, Sha256Digest>>,
         threshold_height: Height,
@@ -399,7 +395,7 @@ mod tests {
     /// Test aggregation consensus with all validators online.
     fn all_online<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -461,7 +457,8 @@ mod tests {
                 let context = context
                     .child("participant")
                     .with_attribute("public_key", participant);
-                let provider = mocks::Provider::new();
+                let provider =
+                    mocks::Provider::new(ed25519::Scheme::certificate_codec_config_unbounded());
                 if index == 4 {
                     provider.register(
                         epoch,
@@ -546,7 +543,7 @@ mod tests {
     /// Test consensus resilience to Byzantine behavior.
     fn byzantine_proposer<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -583,7 +580,7 @@ mod tests {
 
     fn unclean_byzantine_shutdown<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: Fn(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         // Test parameters
@@ -627,7 +624,8 @@ mod tests {
                             .with_attribute("public_key", participant);
 
                         // Create Provider and register scheme for epoch
-                        let provider = mocks::Provider::new();
+                        let provider =
+                            mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
                         assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
                         // Create monitor
@@ -731,7 +729,7 @@ mod tests {
 
     fn unclean_shutdown_with_unsigned_height<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: Fn(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         // Test parameters
@@ -767,7 +765,8 @@ mod tests {
                         .with_attribute("public_key", participant);
 
                     // Create Provider and register scheme for epoch
-                    let provider = mocks::Provider::new();
+                    let provider =
+                        mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
                     assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
                     // Create monitor
@@ -850,7 +849,8 @@ mod tests {
                         .with_attribute("public_key", participant);
 
                     // Create Provider and register scheme for epoch
-                    let provider = mocks::Provider::new();
+                    let provider =
+                        mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
                     assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
                     // Create monitor
@@ -915,7 +915,7 @@ mod tests {
 
     fn slow_and_lossy_links_seeded<S, F>(fixture: F, seed: u64) -> String
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let cfg = deterministic::Config::new()
@@ -962,7 +962,7 @@ mod tests {
 
     fn slow_and_lossy_links<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         slow_and_lossy_links_seeded(fixture, 0);
@@ -972,7 +972,7 @@ mod tests {
 
     fn determinism<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
     {
         // We use slow and lossy links as the deterministic test
@@ -1012,7 +1012,7 @@ mod tests {
 
     fn one_offline<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -1054,7 +1054,7 @@ mod tests {
     /// Test consensus recovery after a network partition.
     fn network_partition<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let runner = deterministic::Runner::timed(Duration::from_secs(60));
@@ -1116,7 +1116,7 @@ mod tests {
     /// Test insufficient validator participation (below quorum).
     fn insufficient_validators<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let runner = deterministic::Runner::timed(Duration::from_secs(15));
@@ -1140,7 +1140,7 @@ mod tests {
                 let context = context.child("participant").with_attribute("public_key", participant);
 
                 // Create Provider and register scheme for epoch
-                let provider = mocks::Provider::new();
+                let provider = mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
                 assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
                 // Create monitor
@@ -1219,7 +1219,7 @@ mod tests {
 
     fn run_1k<S, F>(fixture: F)
     where
-        S: Scheme<Sha256Digest, Name = PublicKey> + StaticCodecConfig,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnOnce(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let cfg = deterministic::Config::new();

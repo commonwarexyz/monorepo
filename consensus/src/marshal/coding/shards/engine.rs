@@ -1754,7 +1754,7 @@ mod tests {
     use commonware_coding::{Config as CodingConfig, ReedSolomon};
     use commonware_cryptography::{
         Committable, Digest, Sha256, Signer,
-        certificate::{Membership, Scoped, StaticCodecConfig as _, Subject, Verifier},
+        certificate::{Membership, Scoped, Subject, Verifier},
         ed25519::{PrivateKey, PublicKey},
         impl_certificate_ed25519,
         sha256::Digest as Sha256Digest,

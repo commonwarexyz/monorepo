@@ -1372,7 +1372,12 @@ fn out_of_order_certifications_complete_on_qmdb() {
             (resolver_receiver, fixtures::IgnoreResolver),
         );
 
-        let plan = SyncPlan::init(context.child("plan"), "certify-qmdb-stateful".to_string()).await;
+        let plan = SyncPlan::init(
+            context.child("plan"),
+            "certify-qmdb-stateful".to_string(),
+            (),
+        )
+        .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(
             context.child("stateful"),
             StatefulConfig {
@@ -1491,8 +1496,12 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             (resolver_receiver, fixtures::IgnoreResolver),
         );
 
-        let plan =
-            SyncPlan::init(context.child("plan"), "deferred-qmdb-stateful".to_string()).await;
+        let plan = SyncPlan::init(
+            context.child("plan"),
+            "deferred-qmdb-stateful".to_string(),
+            (),
+        )
+        .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(
             context.child("stateful"),
             StatefulConfig {
@@ -1694,7 +1703,7 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                 DelayedContext,
                 scheme_mocks::Scheme<ed25519::PublicKey>,
                 Standard<Block>,
-            >::init(delayed.child("metadata"), "stable-leader-qmdb-stateful"),
+            >::init(delayed.child("metadata"), "stable-leader-qmdb-stateful", ()),
         )
         .await;
         let mut db_config = qmdb_config("stable-leader-qmdb-stateful", page_cache);
@@ -1875,6 +1884,7 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "certify-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -2112,6 +2122,7 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "deferred-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -2346,6 +2357,7 @@ fn pruning_joins_verification_on_real_qmdbs() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "prune-overlap-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(

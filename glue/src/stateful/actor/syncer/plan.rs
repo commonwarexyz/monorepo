@@ -5,7 +5,7 @@ use commonware_consensus::{
     simplex::{scheme::EpochCfg, types::Finalization},
     types::Height,
 };
-use commonware_cryptography::certificate::{Scheme, StaticCodecConfig};
+use commonware_cryptography::certificate::Scheme;
 use commonware_storage::{
     Context,
     metadata::{self, Metadata},
@@ -40,21 +40,26 @@ where
 {
     /// Loads the state sync metadata stored under `partition_prefix`, creating it if needed.
     ///
+    /// `certificate_codec_config` must decode any persisted floor in local storage (for example
+    /// `provider.certificate_codec_config_unbounded()`). For multi-era schemes, the schedule must
+    /// already cover the persisted floor's epoch before calling `init`.
+    ///
     /// # Panics
     ///
     /// Panics if the metadata store cannot be opened. A node that cannot
     /// determine whether state sync already completed cannot safely choose a
     /// startup path.
-    pub async fn init(context: E, partition_prefix: impl AsRef<str>) -> Self
-    where
-        S: StaticCodecConfig,
-    {
+    pub async fn init(
+        context: E,
+        partition_prefix: impl AsRef<str>,
+        certificate_codec_config: <S::Certificate as Read>::Cfg,
+    ) -> Self {
         let partition_prefix = partition_prefix.as_ref();
         let metadata = Metadata::init(
             context.child("metadata"),
             metadata::Config {
                 partition: format!("{partition_prefix}{SYNC_METADATA_SUFFIX}"),
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: certificate_codec_config,
             },
         )
         .await
@@ -226,6 +231,7 @@ mod tests {
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                     context.child("plan"),
                     "selected_floor_before_actor_start",
+                    (),
                 )
                 .await;
                 if let Some(previous) = previous {
@@ -256,6 +262,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             assert!(plan.may_sync());
@@ -267,6 +274,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             assert!(!plan.may_sync());
@@ -289,6 +297,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             let plan = plan.set_completed(Height::new(7)).await;
@@ -305,6 +314,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             drop(plan.set_floor(stored.clone()).await);
@@ -312,6 +322,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             assert!(plan.may_sync());
@@ -334,6 +345,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             drop(plan.set_floor(stored.clone()).await);
@@ -341,6 +353,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             assert!(plan.should_sync(false));
@@ -357,6 +370,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             let plan = plan.set_floor(finalization(&fixture.schemes, 6, 6)).await;
@@ -371,6 +385,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
+                (),
             )
             .await;
             let plan = plan.set_floor(newer.clone()).await;
@@ -387,6 +402,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "set_floor_does_not_replace_newer_selection",
+                (),
             )
             .await;
             let plan = plan
@@ -410,6 +426,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "set_floor_ignores_selection_at_persisted_round",
+                (),
             )
             .await;
             let plan = plan.set_floor(stored.clone()).await;

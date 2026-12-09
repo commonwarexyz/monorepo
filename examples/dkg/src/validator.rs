@@ -201,7 +201,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     )
     .await;
     let stateful_startup = context.child("stateful_startup");
-    let mut plan = SyncPlan::init(stateful_startup.child("plan"), partition_prefix).await;
+    let mut plan = SyncPlan::init(stateful_startup.child("plan"), partition_prefix, ()).await;
     let (probe_actor, probe_mailbox) = probe::Actor::new(probe_config(
         context.child("dkg_probe"),
         oracle.clone(),
@@ -287,6 +287,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
             max_participants: MAX_PARTICIPANTS,
             max_supported_mode: MAX_SUPPORTED_MODE,
             block_codec_config: (),
+            certificate_codec_config: Scheme::certificate_codec_config_unbounded(),
         },
         state_sync,
     )
@@ -586,12 +587,13 @@ mod tests {
             };
 
             // Persist the floor, then reload the plan as a restarted node.
-            let plan = SyncPlan::<_, Scheme, Standard<Block>>::init(context.child("plan"), "probe")
-                .await
-                .set_floor(floor.clone())
-                .await;
+            let plan =
+                SyncPlan::<_, Scheme, Standard<Block>>::init(context.child("plan"), "probe", ())
+                    .await
+                    .set_floor(floor.clone())
+                    .await;
             drop(plan);
-            let plan = SyncPlan::init(context.child("restart"), "probe").await;
+            let plan = SyncPlan::init(context.child("restart"), "probe", ()).await;
 
             // The probe carries the persisted floor.
             let address = SocketAddr::from(([127, 0, 0, 1], 3000));

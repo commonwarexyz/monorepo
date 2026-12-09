@@ -479,6 +479,7 @@ impl EngineDefinition for SingleDbEngine {
         let mut plan = SyncPlan::init(
             stateful_startup_context.child("plan"),
             partition_prefix.clone(),
+            (),
         )
         .await;
         let requested = self.enable_state_sync && delayed;

@@ -125,9 +125,7 @@ mod tests {
     use commonware_codec::{Buf, DecodeExt as _, Encode, FixedSize, Read, Write};
     use commonware_cryptography::{
         Digested, Digestible, Hasher as _,
-        certificate::{
-            ConstantProvider, Provider, Scoped, StaticCodecConfig as _, Verifier, mocks::Fixture,
-        },
+        certificate::{ConstantProvider, Provider, Scoped, Verifier, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Sha256,
     };

@@ -40,7 +40,7 @@ use commonware_cryptography::bls12381::dkg::feldman_desmedt::Output;
 use commonware_cryptography::{
     Digest, PublicKey,
     bls12381::primitives::{sharing::ModeVersion, variant::Variant},
-    certificate::{StaticCodecConfig, Verifier},
+    certificate::Verifier,
 };
 use commonware_storage::{
     Context,
@@ -60,10 +60,11 @@ type EpochInfoCodecConfig = (NonZeroU32, ModeVersion);
 
 /// Storage settings for a DKG state-sync recovery plan.
 ///
-/// The participant and mode limits bound every [`EpochInfo`] in persisted state-sync material, and
-/// the block codec configuration bounds the boundary block of each checkpoint.
+/// The participant and mode limits bound every [`EpochInfo`] in persisted state-sync material,
+/// the block codec configuration bounds the boundary block of each checkpoint, and the certificate
+/// codec configuration decodes persisted certificates from trusted local storage.
 #[derive(Clone, Debug)]
-pub struct Config<B> {
+pub struct Config<B, C> {
     /// Stable node-wide partition prefix.
     pub partition_prefix: String,
 
@@ -76,6 +77,9 @@ pub struct Config<B> {
     /// Codec configuration for the application's blocks. Must match marshal's configuration
     /// so the plan can decode checkpointed boundary blocks on restart.
     pub block_codec_config: B,
+
+    /// Codec configuration for decoding persisted certificates from trusted local storage.
+    pub certificate_codec_config: C,
 }
 
 /// Public material needed to start DKG actors in a state-synced epoch.
@@ -619,21 +623,18 @@ where
     /// provided material violates the configured codec limits.
     pub async fn init<E: Context>(
         context: E,
-        config: Config<BlockCfg<MV>>,
+        config: Config<BlockCfg<MV>, <S::Certificate as Read>::Cfg>,
         provided: Option<Material<S, MV>>,
-    ) -> Self
-    where
-        S: StaticCodecConfig,
-    {
+    ) -> Self {
         let codec_config = (config.max_participants, config.max_supported_mode);
         if let Some(provided) = &provided {
-            assert_provided(provided, codec_config);
+            assert_provided(provided, codec_config, &config.certificate_codec_config);
         }
         let storage = Storage {
             partition_prefix: config.partition_prefix,
             codec_config,
             block_codec_config: config.block_codec_config,
-            certificate_codec_config: S::certificate_codec_config_unbounded(),
+            certificate_codec_config: config.certificate_codec_config,
         };
         let checkpoints_context = context.child("checkpoints");
         let mut store = open_state_sync::<E, S, MV>(context, &storage).await;
@@ -864,8 +865,9 @@ where
 fn assert_provided<S, D, V, Dir>(
     state_sync: &StateSync<S, D, V, Dir>,
     codec_config: EpochInfoCodecConfig,
+    certificate_codec_config: &<S::Certificate as Read>::Cfg,
 ) where
-    S: Scheme<D, Name: PublicKey> + StaticCodecConfig,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
     Dir: Directory<S::Name>,
@@ -873,7 +875,7 @@ fn assert_provided<S, D, V, Dir>(
     assert_epoch(state_sync);
     StateSync::<S, D, V, Dir>::decode_cfg(
         state_sync.encode(),
-        &(codec_config, S::certificate_codec_config_unbounded()),
+        &(codec_config, certificate_codec_config.clone()),
     )
     .expect("provided state sync material must satisfy codec config");
 }
@@ -961,12 +963,13 @@ mod tests {
 
     type TestPlan = Plan<mocks::TestScheme, mocks::TestMarshalVariant>;
 
-    fn config(partition: &str) -> Config<()> {
+    fn config(partition: &str) -> Config<(), ()> {
         Config {
             partition_prefix: partition.into(),
             max_participants: NZU32!(16),
             max_supported_mode: crate::dkg::tests::max_supported_mode(),
             block_codec_config: (),
+            certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(),
         }
     }
 

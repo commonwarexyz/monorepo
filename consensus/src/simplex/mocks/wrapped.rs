@@ -7,8 +7,8 @@ use commonware_codec::{Encode, Read, types::lazy::Lazy};
 use commonware_cryptography::{
     Digest, Hasher as _,
     certificate::{
-        self, AssemblyError, Attestation, Membership, Scheme as CertificateScheme,
-        StaticCodecConfig, Verification, Verifier,
+        self, AssemblyError, Attestation, Membership, Scheme as CertificateScheme, Verification,
+        Verifier,
     },
     sha256::Sha256,
 };
@@ -181,15 +181,6 @@ where
 
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
         self.inner.certificate_codec_config()
-    }
-}
-
-impl<S> StaticCodecConfig for Scheme<S>
-where
-    S: CertificateScheme + StaticCodecConfig,
-{
-    fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
-        S::certificate_codec_config_unbounded()
     }
 }
 

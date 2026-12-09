@@ -22,7 +22,7 @@ use commonware_cryptography::{
             variant::{MinSig, Variant},
         },
     },
-    certificate::{Provider as CertificateProvider, Scoped, StaticCodecConfig as _, Verifier},
+    certificate::{Provider as CertificateProvider, Scoped, Verifier},
     ed25519, sha256,
     transcript::Summary,
 };

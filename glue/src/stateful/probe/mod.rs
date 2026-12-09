@@ -203,8 +203,8 @@ mod test {
     use commonware_cryptography::{
         Digest as _, Digestible, Signer as _,
         certificate::{
-            self, Attestation, ConstantProvider, Provider, Scoped, StaticCodecConfig, Verification,
-            Verifier, mocks::Fixture,
+            self, Attestation, ConstantProvider, Provider, Scoped, Verification, Verifier,
+            mocks::Fixture,
         },
         ed25519,
         sha256::Digest as Sha256Digest,
@@ -399,6 +399,11 @@ mod test {
                 signature: attestation.signature,
             }
         }
+
+        const fn certificate_codec_config_unbounded()
+        -> <<Scheme as Verifier>::Certificate as Read>::Cfg {
+            Scheme::certificate_codec_config_unbounded()
+        }
     }
 
     impl Verifier for MaybeEnumerableScheme {
@@ -447,12 +452,6 @@ mod test {
 
         fn certificate_codec_config(&self) -> <Self::Certificate as commonware_codec::Read>::Cfg {
             self.inner.certificate_codec_config()
-        }
-    }
-
-    impl StaticCodecConfig for MaybeEnumerableScheme {
-        fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
-            Scheme::certificate_codec_config_unbounded()
         }
     }
 

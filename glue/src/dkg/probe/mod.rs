@@ -282,7 +282,7 @@ mod tests {
             dkg::feldman_desmedt::deal,
             primitives::sharing::{Mode, Sharing},
         },
-        certificate::{StaticCodecConfig as _, Verifier as _},
+        certificate::Verifier as _,
         sha256::Sha256,
     };
     use commonware_macros::select;
@@ -429,6 +429,8 @@ mod tests {
                     max_participants: NZU32!(16),
                     max_supported_mode: max_supported_mode(),
                     block_codec_config: (),
+                    certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(
+                    ),
                 },
                 None,
             )
@@ -1140,6 +1142,7 @@ mod tests {
             let plan = SyncPlan::<_, mocks::TestScheme, mocks::TestMarshalVariant>::init(
                 context.child("plan"),
                 "floor",
+                (),
             )
             .await
             .set_floor(persisted.clone())
@@ -1148,6 +1151,7 @@ mod tests {
             let plan = SyncPlan::<_, mocks::TestScheme, mocks::TestMarshalVariant>::init(
                 context.child("restart"),
                 "floor",
+                (),
             )
             .await;
             assert_eq!(plan.floor(), Some(&persisted));
@@ -1203,6 +1207,8 @@ mod tests {
                     max_participants: NZU32!(16),
                     max_supported_mode: max_supported_mode(),
                     block_codec_config: (),
+                    certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(
+                    ),
                 },
                 Some(StateSync {
                     info: artifact.info,

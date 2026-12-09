@@ -407,7 +407,7 @@ mod tests {
             true,
         )
         .await;
-        let plan = SyncPlan::init(context.child("plan"), "stateful-handoff-stateful").await;
+        let plan = SyncPlan::init(context.child("plan"), "stateful-handoff-stateful", ()).await;
         let (stateful, mailbox) = Stateful::new(
             context.child("stateful"),
             Config {
@@ -499,8 +499,12 @@ mod tests {
             )
             .await;
 
-            let plan =
-                SyncPlan::init(context.child("plan"), "pending-floor-stateful".to_string()).await;
+            let plan = SyncPlan::init(
+                context.child("plan"),
+                "pending-floor-stateful".to_string(),
+                (),
+            )
+            .await;
             let (stateful, mut mailbox) = Stateful::new(
                 context.child("stateful"),
                 Config {
@@ -558,7 +562,8 @@ mod tests {
             .await;
 
             let (resolver, startup_started, startup_release) = NoopResolver::gated();
-            let plan = SyncPlan::init(context.child("plan"), format!("{prefix}-stateful")).await;
+            let plan =
+                SyncPlan::init(context.child("plan"), format!("{prefix}-stateful"), ()).await;
             let (stateful, mut mailbox) = Stateful::new(
                 context.child("stateful"),
                 Config {

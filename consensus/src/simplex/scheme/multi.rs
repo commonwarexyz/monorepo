@@ -19,9 +19,8 @@
 //!                            +--> Config::for_epoch(epoch) --> Era variant cfg
 //! ```
 //!
-//! The generated `Scheme` intentionally does not implement
-//! [`StaticCodecConfig`](certificate::StaticCodecConfig), so callers must obtain storage codec
-//! configurations from the `Provider` rather than statically from the scheme type.
+//! Callers obtain storage codec configurations from the `Provider` via
+//! [`Provider::certificate_codec_config_unbounded`](certificate::Provider::certificate_codec_config_unbounded).
 
 use crate::{
     simplex::{
@@ -685,8 +684,7 @@ mod tests {
         Hasher as _, Sha256,
         bls12381::primitives::variant::MinPk,
         certificate::{
-            ConstantProvider, Provider as _, Scheme as _, StaticCodecConfig, Verifier as _,
-            mocks::Fixture,
+            ConstantProvider, Provider as _, Scheme as _, Verifier as _, mocks::Fixture,
         },
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
@@ -926,8 +924,5 @@ mod tests {
                 .max(bls12381_threshold_vrf::Scheme::<PublicKey, MinPk>::max_certificate_size(10))
         );
         assert!(Signature::decode(Bytes::new()).is_err());
-
-        // Single schemes implement StaticCodecConfig; multi-era schemes intentionally do not.
-        let _ = <ed25519::Scheme as StaticCodecConfig>::certificate_codec_config_unbounded();
     }
 }

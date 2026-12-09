@@ -43,8 +43,7 @@ use commonware_cryptography::{
     Committable, Digest as DigestTrait, Digested, Digestible, Hasher, Signer,
     bls12381::primitives::variant::MinPk,
     certificate::{
-        ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, StaticCodecConfig,
-        Verifier, mocks::Fixture,
+        ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, Verifier, mocks::Fixture,
     },
     ed25519::{PrivateKey, PublicKey},
     sha256::{Digest as Sha256Digest, Sha256},

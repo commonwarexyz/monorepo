@@ -578,6 +578,20 @@ macro_rules! impl_certificate_mock {
                     )?,
                 })
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded()
+            -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+            {
+                $crate::certificate::mocks::Generic::<
+                    P,
+                    $namespace,
+                    ATTRIBUTABLE,
+                    BATCHABLE,
+                    ALLOW_INVALID,
+                >::certificate_codec_config_unbounded()
+            }
         }
 
         impl<
@@ -638,26 +652,6 @@ macro_rules! impl_certificate_mock {
                 &self,
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
-            }
-        }
-
-        impl<
-            P: $crate::PublicKey,
-            const ATTRIBUTABLE: bool,
-            const BATCHABLE: bool,
-            const ALLOW_INVALID: bool,
-        > $crate::certificate::StaticCodecConfig
-            for Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
-        {
-            fn certificate_codec_config_unbounded()
-            -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::certificate::mocks::Generic::<
-                    N,
-                    $namespace,
-                    ATTRIBUTABLE,
-                    BATCHABLE,
-                    ALLOW_INVALID,
-                >::certificate_codec_config_unbounded()
             }
         }
 
@@ -763,10 +757,7 @@ macro_rules! impl_certificate_mock {
 mod tests {
     use super::{Certificates, Shared, Signatures};
     use crate::{
-        certificate::{
-            AssemblyError, Attestation, Lazy, Membership, Scheme as _, StaticCodecConfig as _,
-            Verifier as _,
-        },
+        certificate::{AssemblyError, Attestation, Lazy, Membership, Scheme as _, Verifier as _},
         ed25519::PublicKey as Ed25519PublicKey,
         sha256::Digest as Sha256Digest,
     };
