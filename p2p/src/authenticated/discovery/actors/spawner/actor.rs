@@ -677,6 +677,7 @@ mod tests {
             let (id, channels) = self.ready().await;
             let _ = channels.send(answer());
             self.register(1, 2);
+            self.context.sleep(COOLDOWN).await;
             id
         }
     }
