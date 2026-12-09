@@ -2,9 +2,10 @@
 //!
 //! Scheme overview:
 //! - 16 hash chains of 255 steps each, 16-byte (128-bit) truncated BLAKE3 values.
-//! - Target-sum Winternitz (WOTS+C): `H(label || counter_le || salt || next_key_hash || tx_digest)[..16]`
-//!   must have byte-sum equal to 2,040 (16 * 255 / 2), eliminating checksum chains and
-//!   making verification work constant (2,040 step hashes per signature).
+//! - Asymmetric target-sum Winternitz (WOTS+C): `H(label || counter_le || salt || next_key_hash || tx_digest)[..16]`
+//!   must have byte-sum equal to 2,585 (shifted toward chain ends from midpoint 2,040),
+//!   eliminating checksum chains and cutting verification work by 27% (1,495 step hashes per signature)
+//!   at full 128-bit security (~3,978 average salt tries).
 //! - Per-step domain separation (RFC 8554 LMS style, little-endian word-aligned):
 //!   `H(label[16] || counter_le[8] || val[16] || chain_idx[1] || pos[1])[..16]` (42 bytes,
 //!   single 64-byte BLAKE3 compression block).
@@ -27,8 +28,12 @@ pub const HASH_CHAIN_CHAINS: usize = 16;
 /// Maximum position (number of step hashes) along each chain (0..=255).
 pub const HASH_CHAIN_STEPS: u8 = 255;
 
-/// Fixed WOTS+C target sum across all 16 message digest bytes (16 * 255 / 2 = 2,040).
-pub const HASH_CHAIN_TARGET_SUM: u32 = 2_040;
+/// Fixed asymmetric WOTS+C target sum across all 16 message digest bytes.
+///
+/// Shifting the target sum above the midpoint (2,040 -> 2,585) moves chain
+/// steps from verifier to signer with no format change and identical 2^-128
+/// forgery security, cutting verifier work by 27% (1,495 step hashes).
+pub const HASH_CHAIN_TARGET_SUM: u32 = 2_585;
 
 /// Truncated hash width in bytes (128-bit security).
 pub const HASH_CHAIN_LEN: usize = 16;
@@ -47,7 +52,7 @@ const PK_INPUT_LEN: usize = 16 + 8 + HASH_CHAIN_CHAINS * HASH_CHAIN_LEN; // 280 
 pub struct HashChainSig {
     /// Intermediate chain values at positions d_0..d_15.
     pub chains: [[u8; HASH_CHAIN_LEN]; HASH_CHAIN_CHAINS],
-    /// 16-byte grinding salt achieving sum(digits) == 2,040.
+    /// 16-byte grinding salt achieving sum(digits) == HASH_CHAIN_TARGET_SUM (2,585).
     pub salt: [u8; HASH_CHAIN_LEN],
 }
 
@@ -332,22 +337,30 @@ impl HashChainAccount {
         let mut salt_base = [0u8; 16];
         salt_base.copy_from_slice(&base_salt_d.as_ref()[..16]);
 
-        let mut msg_buf = build_msg_input(&self.label, counter, &salt_base, &next_key_hash, tx_digest);
+        let base_msg = build_msg_input(&self.label, counter, &salt_base, &next_key_hash, tx_digest);
+        let mut msg_bufs = [base_msg; 16];
+        let mut salts = [salt_base; 16];
         let mut attempt: u64 = 0;
-        let (winning_salt, winning_digits) = loop {
-            let mut s = salt_base;
-            let n_le = attempt.to_le_bytes();
-            for j in 0..8 {
-                s[j] ^= n_le[j];
+        let (winning_salt, winning_digits) = 'grind: loop {
+            for lane in 0..16 {
+                let mut s = salt_base;
+                let n_le = (attempt + lane as u64).to_le_bytes();
+                for j in 0..8 {
+                    s[j] ^= n_le[j];
+                }
+                salts[lane] = s;
+                msg_bufs[lane][24..40].copy_from_slice(&s);
             }
-            msg_buf[24..40].copy_from_slice(&s);
-            let d = Blake3::hash(&[&msg_buf]);
-            let mut digits = [0u8; 16];
-            digits.copy_from_slice(&d.as_ref()[..16]);
-            if digit_sum(&digits) == HASH_CHAIN_TARGET_SUM {
-                break (s, digits);
+            let slices: [&[u8]; 16] = std::array::from_fn(|i| msg_bufs[i].as_slice());
+            let digests = Blake3::hash_many(&slices, &Sequential);
+            for (lane, d) in digests.iter().enumerate() {
+                let mut digits = [0u8; 16];
+                digits.copy_from_slice(&d.as_ref()[..16]);
+                if digit_sum(&digits) == HASH_CHAIN_TARGET_SUM {
+                    break 'grind (salts[lane], digits);
+                }
             }
-            attempt += 1;
+            attempt += 16;
         };
 
         let pfx = prefix_words(&self.label, counter);
@@ -945,7 +958,8 @@ pub fn verify_hash_chain_owned_all_parallel<S: Strategy>(
     }
     let chunks: Vec<&[OwnedHashChainVerifyItem]> = items.chunks(VERIFY_CHUNK_SIZE).collect();
     let verify_chunk = |chunk: &&[OwnedHashChainVerifyItem]| {
-        let borrowed: Vec<HashChainVerifyItem<'_>> = chunk.iter().map(|i| i.as_borrowed()).collect();
+        let borrowed: Vec<HashChainVerifyItem<'_>> =
+            chunk.iter().map(|i| i.as_borrowed()).collect();
         verify_hash_chain_chunk_all(&borrowed)
     };
     if chunks.len() <= 1 {
@@ -969,8 +983,10 @@ pub fn verify_hash_chain_owned_chunks_parallel<S: Strategy>(
         return true;
     }
     let verify_chunk = |chunk: &&[OwnedHashChainVerifyItem]| {
-        let borrowed: Vec<HashChainVerifyItem<'_>> =
-            chunk.iter().map(OwnedHashChainVerifyItem::as_borrowed).collect();
+        let borrowed: Vec<HashChainVerifyItem<'_>> = chunk
+            .iter()
+            .map(OwnedHashChainVerifyItem::as_borrowed)
+            .collect();
         verify_hash_chain_chunk_all(&borrowed)
     };
     if chunks.len() <= 1 {
@@ -1185,9 +1201,9 @@ impl HashChainKeyRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_codec::{Copying, DecodeExt as _, Encode as _};
     use commonware_cryptography::Sha256;
     use commonware_parallel::Sequential;
-    use commonware_codec::{Copying, DecodeExt as _, Encode as _};
     use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
     use std::num::NonZeroUsize;
 
