@@ -340,10 +340,7 @@ pub mod fuzz {
     //! the `sha3` crate.
 
     use super::*;
-    use crate::{
-        MlDsa44, MlDsa65, MlDsa87,
-        native::backends::{self, Kernel},
-    };
+    use crate::{MlDsa44, MlDsa65, MlDsa87, native::backends};
     use arbitrary::{Arbitrary, Unstructured};
     use core::marker::PhantomData;
     use sha3::{
@@ -476,10 +473,10 @@ pub mod fuzz {
         c: Poly,
     }
 
-    impl<P: Parameters, const K: usize, const L: usize> Kernel for Expand<P, K, L> {
+    impl<S: Simd, P: Parameters, const K: usize, const L: usize> Operation<S> for &Expand<P, K, L> {
         type Output = Expanded;
 
-        fn run<S: Simd>(&self, simd: S) -> Expanded {
+        fn portable(self, simd: S) -> Expanded {
             let mut a = vec![[Poly::ZERO; L]; K];
             expand_a(simd, &self.rho, &mut a);
             let mut s1 = vec![Poly::ZERO; L];
@@ -514,7 +511,7 @@ pub mod fuzz {
 
         /// Checks every expansion on every backend against FIPS 204.
         fn check(self) {
-            let expanded = backends::run(&self);
+            let expanded = backends::run!(&self);
             let s = |range: core::ops::Range<usize>| {
                 range
                     .map(|index| reference_bounded::<P>(&self.seed, index as u16))
@@ -562,10 +559,10 @@ pub mod fuzz {
         /// Runs [RejectUniform] on a block, into room for some number of coefficients.
         struct Reject([u8; SHAKE128], usize);
 
-        impl Kernel for Reject {
+        impl<S: Simd> Operation<S> for &Reject {
             type Output = Vec<u32>;
 
-            fn run<S: Simd>(&self, simd: S) -> Vec<u32> {
+            fn portable(self, simd: S) -> Vec<u32> {
                 let mut coefficients = vec![u32::MAX; self.1];
                 let accepted = simd.execute(RejectUniform {
                     block: &self.0,
@@ -604,7 +601,11 @@ pub mod fuzz {
             // of the x86v4c path.
             for room in [SHAKE128 / 3, 0, 1, 15, 16, 17, 23, 31, 32, 33] {
                 let expected = &kept[..room.min(kept.len())];
-                assert_eq!(backends::run(&Reject(block, room)), expected, "room {room}");
+                assert_eq!(
+                    backends::run!(&Reject(block, room)),
+                    expected,
+                    "room {room}"
+                );
             }
         }
 

@@ -140,8 +140,9 @@ pub mod fuzz {
     //! Draws of polynomials and checks of their arithmetic.
 
     use super::*;
-    use crate::native::backends::{self, Kernel};
+    use crate::native::backends;
     use arbitrary::{Arbitrary, Unstructured};
+    use commonware_simd::Operation;
 
     /// Draws a polynomial with every coefficient below `bound`.
     ///
@@ -185,10 +186,10 @@ pub mod fuzz {
     /// Runs [add], [sub], [sub_from], and [norm] on two vectors of polynomials.
     struct Arithmetic(Vec<Poly>, Vec<Poly>);
 
-    impl Kernel for Arithmetic {
+    impl<S: Simd> Operation<S> for &Arithmetic {
         type Output = (Vec<Poly>, Vec<Poly>, u32);
 
-        fn run<S: Simd>(&self, simd: S) -> Self::Output {
+        fn portable(self, simd: S) -> Self::Output {
             let mut sum = self.0.clone();
             add(simd, &mut sum, &self.1);
             let mut difference = self.0.clone();
@@ -215,7 +216,7 @@ pub mod fuzz {
                     let len = u.int_in_range(0..=2)?;
                     let (a, b) = (polys(u, len, Q)?, polys(u, len, Q)?);
                     let (sum, difference, largest) =
-                        backends::run(&Arithmetic(a.clone(), b.clone()));
+                        backends::run!(&Arithmetic(a.clone(), b.clone()));
                     for (((a, b), sum), difference) in a.iter().zip(&b).zip(&sum).zip(&difference) {
                         for i in 0..N {
                             assert_eq!(sum.0[i], (a.0[i] + b.0[i]) % Q);

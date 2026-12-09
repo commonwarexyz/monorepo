@@ -226,11 +226,12 @@ pub mod fuzz {
     use crate::{
         MlDsa44, MlDsa65,
         native::{
-            backends::{self, Kernel},
+            backends,
             poly::{N, fuzz::polys},
         },
     };
     use arbitrary::{Arbitrary, Unstructured};
+    use commonware_simd::Operation;
     use core::marker::PhantomData;
 
     /// FIPS 204, Algorithm 35. Returns `(r1, r0)`.
@@ -288,11 +289,11 @@ pub mod fuzz {
         used: Vec<Poly>,
     }
 
-    impl<P: Parameters> Kernel for Round<P> {
+    impl<S: Simd, P: Parameters> Operation<S> for &Round<P> {
         type Output = Rounded;
 
-        fn run<S: Simd>(&self, simd: S) -> Rounded {
-            let Self(r, z, _) = self;
+        fn portable(self, simd: S) -> Rounded {
+            let Round(r, z, _) = self;
             let mut t0 = r.clone();
             let mut t1 = r.clone();
             power2round(simd, &mut t0, &mut t1);
@@ -322,7 +323,7 @@ pub mod fuzz {
 
     /// Checks every kernel on `r` and `z` against the algorithms of FIPS 204.
     fn check<P: Parameters>(r: Vec<Poly>, z: Vec<Poly>) {
-        let rounded = backends::run(&Round::<P>(r.clone(), z.clone(), PhantomData));
+        let rounded = backends::run!(&Round::<P>(r.clone(), z.clone(), PhantomData));
         let mut count = 0;
         for (index, (r, z)) in r.iter().zip(&z).enumerate() {
             for i in 0..N {

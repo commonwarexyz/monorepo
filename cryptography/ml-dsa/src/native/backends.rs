@@ -1,39 +1,23 @@
-//! Runs a kernel on every backend, for tests.
+//! Runs an operation on every backend, for tests.
 
-use commonware_simd::{Operation, Simd, check_consistent, dispatch, test_dispatch};
-use core::fmt::Debug;
-
-/// A computation that runs on any backend.
+/// Runs the operation `$operation` on every emulated backend and on the backend that
+/// [commonware_simd::dispatch] selects for this CPU, checks that all of them agree, and returns
+/// their output.
 ///
-/// A closure cannot be generic over its backend, so a test captures its inputs in a type that
-/// implements this trait.
-pub trait Kernel {
-    /// Output of the computation, which every backend must compute alike.
-    type Output: PartialEq + Debug;
-
-    /// Runs the computation on `simd`.
-    fn run<S: Simd>(&self, simd: S) -> Self::Output;
+/// `$operation` is a reference to a value whose references implement [commonware_simd::Operation]
+/// for every backend, so each backend runs on the same input.
+macro_rules! run {
+    ($operation:expr) => {{
+        let operation = $operation;
+        commonware_simd::check_consistent(|| operation);
+        let output = commonware_simd::dispatch(operation);
+        assert_eq!(
+            output,
+            commonware_simd::test_dispatch(operation),
+            "the backend selected for this CPU must agree with the scalar backend"
+        );
+        output
+    }};
 }
 
-/// Runs `kernel` on every emulated backend and on the backend that [dispatch] selects for this CPU,
-/// checks that all of them agree, and returns their output.
-pub fn run<K: Kernel>(kernel: &K) -> K::Output {
-    struct OnBackend<'a, K>(&'a K);
-
-    impl<S: Simd, K: Kernel> Operation<S> for OnBackend<'_, K> {
-        type Output = K::Output;
-
-        fn portable(self, simd: S) -> K::Output {
-            self.0.run(simd)
-        }
-    }
-
-    check_consistent(|| OnBackend(kernel));
-    let output = dispatch(OnBackend(kernel));
-    assert_eq!(
-        output,
-        test_dispatch(OnBackend(kernel)),
-        "the backend selected for this CPU must agree with the scalar backend"
-    );
-    output
-}
+pub(crate) use run;

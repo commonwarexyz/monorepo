@@ -438,11 +438,9 @@ pub mod fuzz {
     //! operation.
 
     use super::*;
-    use crate::native::{
-        backends::{self, Kernel},
-        poly::fuzz::poly,
-    };
+    use crate::native::{backends, poly::fuzz::poly};
     use arbitrary::{Arbitrary, Unstructured};
+    use commonware_simd::Operation;
 
     /// Bound of the outputs of [forward].
     const FORWARD_BOUND: u32 = 17 * Q;
@@ -501,10 +499,10 @@ pub mod fuzz {
     /// Runs [forward] on one polynomial.
     struct Forward(Poly);
 
-    impl Kernel for Forward {
+    impl<S: Simd> Operation<S> for &Forward {
         type Output = Poly;
 
-        fn run<S: Simd>(&self, simd: S) -> Poly {
+        fn portable(self, simd: S) -> Poly {
             let mut poly = self.0.clone();
             forward(simd, core::slice::from_mut(&mut poly));
             poly
@@ -514,10 +512,10 @@ pub mod fuzz {
     /// Runs [inverse] on one polynomial.
     struct Inverse(Poly);
 
-    impl Kernel for Inverse {
+    impl<S: Simd> Operation<S> for &Inverse {
         type Output = Poly;
 
-        fn run<S: Simd>(&self, simd: S) -> Poly {
+        fn portable(self, simd: S) -> Poly {
             let mut poly = self.0.clone();
             inverse(simd, core::slice::from_mut(&mut poly));
             poly
@@ -527,10 +525,10 @@ pub mod fuzz {
     /// Runs [dot] on two vectors of polynomials.
     struct Dot(Vec<Poly>, Vec<Poly>);
 
-    impl Kernel for Dot {
+    impl<S: Simd> Operation<S> for &Dot {
         type Output = Poly;
 
-        fn run<S: Simd>(&self, simd: S) -> Poly {
+        fn portable(self, simd: S) -> Poly {
             let mut output = Poly::ZERO;
             dot(simd, &self.0, &self.1, &mut output);
             output
@@ -540,10 +538,10 @@ pub mod fuzz {
     /// Multiplies two polynomials through the domain of the NTT.
     struct Multiply(Poly, Poly);
 
-    impl Kernel for Multiply {
+    impl<S: Simd> Operation<S> for &Multiply {
         type Output = Poly;
 
-        fn run<S: Simd>(&self, simd: S) -> Poly {
+        fn portable(self, simd: S) -> Poly {
             let mut factors = [self.0.clone(), self.1.clone()];
             forward(simd, &mut factors);
             let mut product = Poly::ZERO;
@@ -555,7 +553,7 @@ pub mod fuzz {
 
     /// Checks [forward] on `input` against Algorithm 41 and its output bound.
     fn check_forward(input: Poly) {
-        let output = backends::run(&Forward(input.clone()));
+        let output = backends::run!(&Forward(input.clone()));
         assert!(output.0.iter().all(|&value| value < FORWARD_BOUND));
         let mut expected = input.0;
         reference_forward(&mut expected);
@@ -583,7 +581,7 @@ pub mod fuzz {
                 Self::Forward => check_forward(poly(u, Q)?),
                 Self::Inverse => {
                     let input = poly(u, Q)?;
-                    let output = backends::run(&Inverse(input.clone()));
+                    let output = backends::run!(&Inverse(input.clone()));
                     let mut expected = input.0;
                     reference_inverse(&mut expected);
                     assert_eq!(output.0, expected.map(|value| field::mul(value, field::R)));
@@ -602,7 +600,7 @@ pub mod fuzz {
                     let b = (0..terms)
                         .map(|_| poly(u, FORWARD_BOUND))
                         .collect::<arbitrary::Result<Vec<_>>>()?;
-                    let output = backends::run(&Dot(a.clone(), b.clone()));
+                    let output = backends::run!(&Dot(a.clone(), b.clone()));
                     let unscale = field::pow(field::R, Q - 2);
                     let expected: [u32; N] = core::array::from_fn(|i| {
                         let sum = a.iter().zip(&b).fold(0, |sum, (a, b)| {
@@ -614,7 +612,7 @@ pub mod fuzz {
                 }
                 Self::Multiply => {
                     let (a, b) = (poly(u, Q)?, poly(u, Q)?);
-                    let product = backends::run(&Multiply(a.clone(), b.clone()));
+                    let product = backends::run!(&Multiply(a.clone(), b.clone()));
                     assert_eq!(product.0, schoolbook(&a.0, &b.0));
                 }
             }

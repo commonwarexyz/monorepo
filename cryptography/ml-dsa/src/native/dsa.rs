@@ -476,11 +476,9 @@ pub mod fuzz {
     //! Checks that every backend generates the same keys and signatures and accepts them.
 
     use super::*;
-    use crate::{
-        MlDsa44, MlDsa65, MlDsa87,
-        native::backends::{self, Kernel},
-    };
+    use crate::{MlDsa44, MlDsa65, MlDsa87, native::backends};
     use arbitrary::{Arbitrary, Unstructured};
+    use commonware_simd::Operation;
     use core::marker::PhantomData;
 
     /// Generates a key from a seed, signs a message, and verifies the signature and the signature
@@ -496,12 +494,12 @@ pub mod fuzz {
         parameters: PhantomData<P>,
     }
 
-    impl<P: Parameters, const K: usize, const L: usize> Kernel for Scheme<P, K, L> {
+    impl<S: Simd, P: Parameters, const K: usize, const L: usize> Operation<S> for &Scheme<P, K, L> {
         /// The public key, the signature, and whether the signature and the signature with one bit
         /// flipped verify.
         type Output = (Vec<u8>, Vec<u8>, bool, bool);
 
-        fn run<S: Simd>(&self, simd: S) -> Self::Output {
+        fn portable(self, simd: S) -> Self::Output {
             let (key, public_key) = generate::<S, P, K, L>(simd, &self.seed);
             let signature = sign::<S, P, K, L>(simd, &key, &self.context, &self.message);
             let verify = |signature: &[u8]| {
@@ -536,7 +534,7 @@ pub mod fuzz {
         /// Checks that every backend agrees, accepts the signature, and rejects the signature with
         /// one bit flipped.
         fn check(self) {
-            let (public_key, signature, valid, changed) = backends::run(&self);
+            let (public_key, signature, valid, changed) = backends::run!(&self);
             assert_eq!(public_key.len(), P::PUBLIC_KEY);
             assert_eq!(signature.len(), P::SIGNATURE);
             assert!(valid, "a signature must verify under its key");
