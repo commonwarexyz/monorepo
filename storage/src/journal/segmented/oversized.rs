@@ -49,6 +49,8 @@
 //! value-verified in order, and the first invalid value truncates the section's remainder. Markers
 //! trail proven syncs, publishing once a section is durable and idle (or on an empty flush).
 
+#[commonware_macros::stability(ALPHA)]
+use super::glob::Reader;
 use super::{
     fixed::{Config as FixedConfig, Journal as FixedJournal, Recovery as FixedRecovery},
     glob::{Config as GlobConfig, Glob, Recovery as GlobRecovery},
@@ -612,6 +614,38 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// The offset should be the byte offset from `append()` or from the entry's `value_location()`.
     pub async fn get_value(&self, section: u64, offset: u64, size: u32) -> Result<V, Error> {
         self.values.get(section, offset, size).await
+    }
+
+    /// Capture an owned reader of the values currently appended to `section`.
+    ///
+    /// Syncs the values but not the index, and publishes no tracked recovery marker. See
+    /// [Reader] for the reader's bounds and lifetime.
+    #[commonware_macros::stability(ALPHA)]
+    pub async fn value_snapshot(
+        mut self,
+        section: u64,
+    ) -> Result<(Self, Reader<E::Blob, V>), Error> {
+        let reader;
+        (self.values, reader) = self.values.snapshot(section).await?;
+        Ok((self, reader))
+    }
+
+    /// Start syncing `section`, as [Oversized::start_sync] does, and capture an owned reader of
+    /// its values appended so far.
+    ///
+    /// The reader is usable before the sync completes. If the returned handle fails, discard the
+    /// reader along with the journal. See [Reader] for the reader's bounds and lifetime.
+    ///
+    /// Returns [Error::AlreadyPrunedToSection] for a pruned section and
+    /// [Error::SectionOutOfRange] for a section without values.
+    #[commonware_macros::stability(ALPHA)]
+    pub async fn start_snapshot(
+        self,
+        section: u64,
+    ) -> Result<(Self, Handle<()>, Reader<E::Blob, V>), Error> {
+        let (journal, handle) = self.start_sync(section).await?;
+        let reader = journal.values.capture(section)?;
+        Ok((journal, handle, reader))
     }
 
     /// Start a joint data sync and publish only previously completed tracked boundaries.
@@ -1256,6 +1290,139 @@ mod tests {
                 recordings.snapshot().writes.is_empty(),
                 "unchanged markers must not be rewritten"
             );
+        });
+    }
+
+    /// A snapshot reads its values before its sync completes and starts no sync beyond the joint
+    /// one.
+    #[test_traced]
+    fn test_start_snapshot_reads_before_the_sync_completes() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context.child("delayed"),
+                pending: pending.clone(),
+            };
+            let cfg = test_cfg();
+            let journal =
+                Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(delayed, cfg, (0, 0))
+                    .await
+                    .expect("failed to init");
+            let (journal, _, offset, size) = journal
+                .append(1, TestEntry::new(1, 0, 0), &[1; 16])
+                .await
+                .expect("failed to append");
+
+            let starts = pending.starts();
+            let (journal, handle, reader) = journal
+                .start_snapshot(1)
+                .await
+                .expect("failed to start snapshot");
+            assert_eq!(
+                pending.starts() - starts,
+                2,
+                "a snapshot must not start syncs beyond the joint cut"
+            );
+            assert_eq!(pending.completions(), 0);
+            assert_eq!(reader.get(offset, size).await.unwrap(), [1; 16]);
+
+            pending.unblock();
+            handle.await.expect("joint sync failed");
+            assert!(matches!(
+                journal.start_snapshot(2).await,
+                Err(Error::SectionOutOfRange(2))
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_snapshot_keeps_value_sync_failure() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = test_cfg();
+            let faulty = SyncFaultContext {
+                inner: context,
+                fail_partition: cfg.value_partition.clone(),
+            };
+            let journal =
+                Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(faulty, cfg, (0, 0))
+                    .await
+                    .expect("failed to init");
+            let (journal, _, _, _) = journal
+                .append(1, TestEntry::new(1, 0, 0), &[1; 16])
+                .await
+                .expect("failed to append");
+
+            let (_journal, handle, _reader) = journal
+                .start_snapshot(1)
+                .await
+                .expect("failed to start snapshot");
+            assert!(
+                matches!(handle.await, Err(RError::Io(_))),
+                "value sync failure must reach caller"
+            );
+        });
+    }
+
+    #[test_traced]
+    fn test_value_snapshot() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = test_cfg();
+            let journal =
+                Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(context, cfg, (0, 0))
+                    .await
+                    .unwrap();
+            let (journal, _, offset, size) = journal
+                .append(1, TestEntry::new(0, 0, 0), &[7; 16])
+                .await
+                .unwrap();
+            let (journal, reader) = journal.value_snapshot(1).await.unwrap();
+
+            // Later appends must stay outside the captured extent.
+            let (journal, _, next_offset, next_size) = journal
+                .append(1, TestEntry::new(1, 0, 0), &[9; 16])
+                .await
+                .unwrap();
+            let journal = journal.sync(1).await.unwrap();
+            assert_eq!(reader.get(offset, size).await.unwrap(), [7; 16]);
+            assert!(matches!(
+                reader.get(next_offset, next_size).await,
+                Err(Error::Runtime(RError::BlobInsufficientLength))
+            ));
+
+            // The reader must outlive the journal.
+            journal.destroy().await.unwrap();
+            assert_eq!(reader.get(offset, size).await.unwrap(), [7; 16]);
+        });
+    }
+
+    #[test_traced]
+    fn test_value_snapshot_leaves_index_unsynced() {
+        deterministic::Runner::default().start(|context| async move {
+            // Fail every index sync so any index sync would fail the snapshot.
+            let cfg = test_cfg();
+            let faulty = SyncFaultContext {
+                inner: context,
+                fail_partition: cfg.index_partition.clone(),
+            };
+            let journal =
+                Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(faulty, cfg, (0, 0))
+                    .await
+                    .unwrap();
+            let (journal, _, offset, size) = journal
+                .append(1, TestEntry::new(0, 0, 0), &[7; 16])
+                .await
+                .unwrap();
+
+            // The value snapshot must succeed without syncing the index.
+            let (journal, reader) = journal
+                .value_snapshot(1)
+                .await
+                .expect("value snapshot must not sync the index");
+            assert_eq!(reader.get(offset, size).await.unwrap(), [7; 16]);
+            assert!(matches!(
+                journal.sync(1).await,
+                Err(Error::Runtime(RError::Io(_)))
+            ));
         });
     }
 
