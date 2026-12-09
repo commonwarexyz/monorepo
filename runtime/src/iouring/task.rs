@@ -840,19 +840,17 @@ pub struct Runnable(
 );
 
 impl Runnable {
-    /// Deliver the runnable, a new task's first if `SPAWN` and a woken task's
-    /// otherwise. Each origin is a separate instance, so the origin is a
-    /// constant in it. When the current worker belongs to the task's pool and
-    /// is not closing, [`Pool::place`] offers the runnable to its run queue: a
-    /// woken runnable is always admitted, a new task's first only when nothing
-    /// else is queued there or the pool has one worker, and an admitted
-    /// runnable is handed to [`Pool::enqueue`], whose documentation says where
-    /// it ends up. Otherwise, or when refused, it goes to the pool's global
-    /// queue after the borrow, and the push wakes a parked worker. The caller
-    /// must hold no `Local` borrow, since delivery can borrow the current
-    /// worker.
+    /// Deliver the runnable for `origin`, a new task's first or a woken task's.
+    /// When the current worker belongs to the task's pool and is not closing,
+    /// [`Pool::place`] offers the runnable to its run queue: a woken runnable
+    /// is always admitted, a new task's first only when nothing else is queued
+    /// there or the pool has one worker, and an admitted runnable is handed to
+    /// [`Pool::enqueue`], whose documentation says where it ends up. Otherwise,
+    /// or when refused, it goes to the pool's global queue after the borrow,
+    /// and the push wakes a parked worker. The caller must hold no `Local`
+    /// borrow, since delivery can borrow the current worker.
     #[inline]
-    fn deliver<const SPAWN: bool>(self) {
+    fn deliver(self, origin: Origin) {
         // Polls and destructors run without the local borrow, so a wake from
         // inside one can take it here. A closing worker polls nothing more, so
         // its wakes go to the global queue. Another worker runs them from
@@ -861,10 +859,7 @@ impl Runnable {
         let refused =
             Local::with_current(
                 |local| match local.and_then(|local| local.seat_for(owner)) {
-                    Some((ready, pool)) => {
-                        let origin = if SPAWN { Origin::Spawn } else { Origin::Wake };
-                        pool.place(ready, origin, self).err()
-                    }
+                    Some((ready, pool)) => pool.place(ready, origin, self).err(),
                     None => Some(self),
                 },
             );
@@ -877,13 +872,13 @@ impl Runnable {
 
     /// Deliver a woken task's runnable. Both wakers call this one function.
     fn schedule(self) {
-        self.deliver::<false>();
+        self.deliver(Origin::Wake);
     }
 
     /// Deliver a new task's first runnable. Registration calls this one
     /// function.
     fn start(self) {
-        self.deliver::<true>();
+        self.deliver(Origin::Spawn);
     }
 
     /// Deliver a new task's first runnable, as registration does.
