@@ -209,7 +209,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// connection handles should disconnect them.
     ///
     /// Returns `None` if the index is invalid.
-    pub fn track(&mut self, index: u64, peers: TrackedPeers<C>) -> Option<OrderedSet<C>> {
+    pub fn track(
+        &mut self,
+        index: u64,
+        peers: TrackedPeers<OrderedSet<C>>,
+    ) -> Option<OrderedSet<C>> {
         // Check if peer set already exists
         if self.peer_sets.contains_key(&index) {
             warn!(index, "peer set already exists");
@@ -283,7 +287,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     }
 
     /// Gets the peer set (primary and secondary) at the given index.
-    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<C>> {
+    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<OrderedSet<C>>> {
         let entry = self.peer_sets.get(&index)?;
         Some(TrackedPeers::new(
             entry.primary.deref().clone(),
@@ -382,7 +386,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// Same overlap rule as each stored set and as [`crate::Provider::subscribe`] documents for
     /// [`PeerSetUpdate::all`]: a peer with any primary membership is listed only under `primary`,
     /// even if they also appear as secondary in another tracked set.
-    pub fn all(&self) -> TrackedPeers<C> {
+    pub fn all(&self) -> TrackedPeers<OrderedSet<C>> {
         let mut primary = Vec::new();
         let mut secondary = Vec::new();
         for (k, record) in &self.peers {

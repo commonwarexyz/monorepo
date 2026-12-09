@@ -1,16 +1,19 @@
 use super::{Metadata, Reservation, metrics::Metrics, record::Record};
 use crate::{
-    AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
+    Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
-        dialing::{DialStatus, Dialable, ReserveResult, earliest},
+        Suite,
+        dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, earliest},
         lookup::actors::tracker::ingress::Releaser,
     },
     types::Address,
     utils::PeerSetsAtIndex as PeerSetsAtIndexBase,
 };
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner, telemetry::metrics::GaugeExt};
-use commonware_utils::{IpAddrExt, PrioritySet, SystemTimeExt, ordered::Set};
+use commonware_utils::{
+    Array, IpAddrExt, PrioritySet, SystemTimeExt,
+    ordered::{Map, Set},
+};
 use rand_core::Rng;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
@@ -21,7 +24,7 @@ use std::{
 use tracing::{debug, warn};
 
 /// Primary and secondary [`Set`] at one peer set index.
-type PeerSetsAtIndex<C> = PeerSetsAtIndexBase<Set<C>, Set<C>>;
+type PeerSetsAtIndex<N> = PeerSetsAtIndexBase<Set<N>, Set<N>>;
 
 /// Configuration for the [Directory].
 pub struct Config {
@@ -45,7 +48,7 @@ pub struct Config {
 }
 
 /// Represents a collection of records for all peers.
-pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
+pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
     context: E,
 
     /// The maximum number of peer sets to track.
@@ -67,25 +70,25 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
     peer_connection_cooldown: Duration,
 
     /// The records of all peers.
-    peers: HashMap<C, Record>,
+    peers: HashMap<N, Record<S>>,
 
     /// Primary and secondary peer sets indexed by peer set ID.
-    peer_sets: BTreeMap<u64, PeerSetsAtIndex<C>>,
+    peer_sets: BTreeMap<u64, PeerSetsAtIndex<N>>,
 
     /// Tracks blocked peers and their unblock time. This is the source of truth for
     /// whether a peer is blocked, persisting even if the peer record is deleted.
-    blocked: PrioritySet<C, SystemTime>,
+    blocked: PrioritySet<N, SystemTime>,
 
     /// The releaser for the tracker actor.
-    releaser: Releaser<C>,
+    releaser: Releaser<N>,
 
     /// The metrics for the records.
-    metrics: Metrics<C>,
+    metrics: Metrics<N>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E, N, S> {
     /// Create a new set of records using the given local node information.
-    pub fn init(context: E, myself: C, cfg: Config, releaser: Releaser<C>) -> Self {
+    pub fn init(context: E, myself: N, cfg: Config, releaser: Releaser<N>) -> Self {
         // Create the list of peers and add myself.
         let mut peers = HashMap::new();
         peers.insert(myself, Record::myself());
@@ -110,7 +113,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     }
 
     /// Releases a peer.
-    pub fn release(&mut self, metadata: Metadata<C>) {
+    pub fn release(&mut self, metadata: Metadata<N>) {
         let peer = metadata.public_key();
         let Some(record) = self.peers.get_mut(peer) else {
             return;
@@ -121,34 +124,38 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         self.delete_if_needed(peer);
     }
 
-    /// Sets the status of a peer to `connected`.
+    /// Marks the reserved connection of a peer as connected.
     ///
-    /// Returns `false` if the reservation was invalidated by an address change.
+    /// Returns [ConnectResult::Rejected] if the reservation was invalidated.
     ///
     /// # Panics
     ///
-    /// Panics if the peer has no record or if the peer is not in the reserved state.
-    pub fn connect(&mut self, peer: &C) -> bool {
-        // Set the record as connected
+    /// Panics if the peer has no record or if the peer has no reserved connection.
+    pub fn connect(&mut self, peer: &N) -> ConnectResult {
         let record = self.peers.get_mut(peer).unwrap();
-        if !record.connect() {
-            return false;
+        let result = record.connect();
+        if result == ConnectResult::Session {
+            let _ = self
+                .metrics
+                .connected
+                .get_or_create_by(peer)
+                .try_set(self.context.current().epoch_millis());
         }
-        let _ = self
-            .metrics
-            .connected
-            .get_or_create_by(peer)
-            .try_set(self.context.current().epoch_millis());
-        true
+        result
     }
 
     /// Track new primary and secondary peer sets for the given index.
     ///
-    /// Returns peers whose connection state should be torn down because they were removed from all
-    /// tracked peer sets or had their address changed.
+    /// Returns peers whose connection state must be torn down because they were removed from all
+    /// tracked peer sets, had their address changed, or are connected under a suite that no tracked
+    /// peer set registers.
     ///
     /// Returns `None` if the index is invalid.
-    pub fn track(&mut self, index: u64, peers: AddressableTrackedPeers<C>) -> Option<Set<C>> {
+    pub fn track(
+        &mut self,
+        index: u64,
+        peers: TrackedPeers<Map<N, (Address, S)>>,
+    ) -> Option<Set<N>> {
         // Check if peer set already exists
         if self.peer_sets.contains_key(&index) {
             warn!(index, "peer set already exists");
@@ -166,7 +173,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         // Create and store new primary peer set (all peers are tracked regardless of address
         // validity).
         let mut kill_peers = Vec::new();
-        for (primary, addr) in &peers.primary {
+        for (primary, (addr, suite)) in &peers.primary {
             let record = match self.peers.entry(primary.clone()) {
                 Entry::Occupied(entry) => {
                     let entry = entry.into_mut();
@@ -183,11 +190,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
                     entry.insert(Record::known(addr.clone()))
                 }
             };
+            record.register(index, suite.clone());
             record.increment_primary();
         }
 
         // Peers in both primary and secondary are stored as primary only.
-        for (secondary, addr) in &peers.secondary {
+        for (secondary, (addr, suite)) in &peers.secondary {
             if peers.primary.position(secondary).is_some() {
                 continue;
             }
@@ -207,6 +215,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
                     entry.insert(Record::known(addr.clone()))
                 }
             };
+            record.register(index, suite.clone());
             record.increment_secondary();
         }
         let secondary_set = Set::from_iter_dedup(
@@ -231,14 +240,15 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             let (removed_index, sets) = self.peer_sets.pop_first().unwrap();
             debug!(index = removed_index, "removed oldest tracked peer sets");
             sets.primary.into_iter().for_each(|primary| {
-                self.peers.get_mut(&primary).unwrap().decrement_primary();
+                let record = self.peers.get_mut(&primary).unwrap();
+                record.decrement_primary();
+                record.unregister(removed_index);
                 self.queue_if_needs_teardown(&primary, &mut kill_peers);
             });
             sets.secondary.into_iter().for_each(|secondary| {
-                self.peers
-                    .get_mut(&secondary)
-                    .unwrap()
-                    .decrement_secondary();
+                let record = self.peers.get_mut(&secondary).unwrap();
+                record.decrement_secondary();
+                record.unregister(removed_index);
                 self.queue_if_needs_teardown(&secondary, &mut kill_peers);
             });
         }
@@ -246,7 +256,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         Some(Set::from_iter_dedup(kill_peers))
     }
 
-    /// Update a tracked peer's address.
+    /// Update a tracked peer's address, keeping its suites.
     ///
     /// Returns `true` if the peer exists and the address actually changed.
     /// The caller should sever any existing connection to this peer since it
@@ -254,7 +264,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     ///
     /// Returns `false` if the peer has no record, is ourselves, or the
     /// new address is identical to the existing one.
-    pub fn overwrite(&mut self, peer: &C, address: Address) -> bool {
+    pub fn overwrite(&mut self, peer: &N, address: Address) -> bool {
         let Some(record) = self.peers.get_mut(peer) else {
             return false;
         };
@@ -262,7 +272,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     }
 
     /// Gets the peer set (primary and secondary) at the given index.
-    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<C>> {
+    pub fn get_peer_set(&self, index: u64) -> Option<TrackedPeers<Set<N>>> {
         let entry = self.peer_sets.get(&index)?;
         Some(TrackedPeers::new(
             entry.primary.clone(),
@@ -276,7 +286,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     }
 
     /// Returns a [`PeerSetUpdate`] for the latest peer set (by id), if any.
-    pub fn latest_update(&self) -> Option<PeerSetUpdate<C>> {
+    pub fn latest_update(&self) -> Option<PeerSetUpdate<N>> {
         let index = self.latest_set_index()?;
         Some(PeerSetUpdate {
             index,
@@ -287,9 +297,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
 
     /// Attempt to reserve a peer for the dialer.
     ///
+    /// Returns the reservation with the address to dial and the suite to dial it under. The suite
+    /// is the one the peer's latest peer set registers.
     /// Returns `None` if the peer is no longer dialable or cannot be reserved. The dialer works
     /// from a [Self::dialable] snapshot that may predate changes to the peer's record.
-    pub fn dial(&mut self, peer: &C) -> Option<(Reservation<C>, Ingress)> {
+    pub fn dial(&mut self, peer: &N) -> Option<(Reservation<N>, Ingress, S)> {
         let record = self.peers.get(peer)?;
 
         // Only an unavailable peer is refused here because the reservation enforces the cooldown.
@@ -298,24 +310,28 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
             return None;
         }
         let ingress = record.ingress()?;
-        let reservation = self.reserve(Metadata::Dialer(peer.clone()))?;
-        Some((reservation, ingress))
+        let suite = record.suite()?.clone();
+        let reservation = self.reserve(Metadata::Dialer(peer.clone()), suite.clone())?;
+        Some((reservation, ingress, suite))
     }
 
-    /// Attempt to reserve a peer for the listener.
+    /// Attempt to reserve a peer for the listener after a handshake under `suite`.
     ///
     /// Returns `Some` on success, `None` otherwise.
-    pub fn listen(&mut self, peer: &C, source_ip: IpAddr) -> Option<Reservation<C>> {
-        // Re-check the source IP when reserving: the handshake's earlier
-        // acceptability check may be stale if the peer address changed.
-        if !self.acceptable(peer, source_ip) {
+    pub fn listen(&mut self, peer: &N, source_ip: IpAddr, suite: S) -> Option<Reservation<N>> {
+        // Re-check the source IP and suite when reserving. The handshake's earlier acceptability
+        // check may be stale if the peer's address changed or its suite was evicted. The
+        // reservation enforces the cooldown and counts a reservation it turns down for it.
+        let record = self.peers.get(peer)?;
+        if !record.acceptable(source_ip, self.bypass_ip_check) || !record.suites().contains(&suite)
+        {
             return None;
         }
-        self.reserve(Metadata::Listener(peer.clone()))
+        self.reserve(Metadata::Listener(peer.clone()), suite)
     }
 
     /// Returns `true` if the peer is actively blocked (entry exists and has not expired).
-    fn is_blocked(&self, peer: &C) -> bool {
+    fn is_blocked(&self, peer: &N) -> bool {
         self.blocked
             .get(peer)
             .is_some_and(|t| t > self.context.current())
@@ -327,7 +343,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// when they are later added to a peer set.
     ///
     /// Returns `true` if the peer was newly blocked.
-    pub fn block(&mut self, peer: &C) -> bool {
+    pub fn block(&mut self, peer: &N) -> bool {
         // Already blocked
         if self.is_blocked(peer) {
             return false;
@@ -358,7 +374,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// Same overlap rule as each stored set and as [`crate::Provider::subscribe`] documents for
     /// [`PeerSetUpdate::all`]: a peer with any primary membership is listed only under `primary`,
     /// even if they also appear as secondary in another tracked set.
-    pub fn all(&self) -> TrackedPeers<C> {
+    pub fn all(&self) -> TrackedPeers<Set<N>> {
         let mut primary = Vec::new();
         let mut secondary = Vec::new();
         for (k, record) in &self.peers {
@@ -379,12 +395,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// A peer is eligible if it is in a peer set, not blocked, and not ourselves.
     /// This does NOT check IP validity - that is done separately for dialing (ingress)
     /// and accepting (egress).
-    pub fn eligible(&self, peer: &C) -> bool {
+    pub fn eligible(&self, peer: &N) -> bool {
         !self.is_blocked(peer) && self.peers.get(peer).is_some_and(|r| r.eligible())
     }
 
     /// Returns dialable peers and the next time another peer may become dialable.
-    pub fn dialable(&self) -> Dialable<C> {
+    pub fn dialable(&self) -> Dialable<N> {
         let now = self.context.current();
         let mut next_query_at: Option<SystemTime> = None;
         let mut peers = Vec::new();
@@ -409,16 +425,20 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         }
     }
 
-    /// Returns true if this peer is acceptable (can accept an incoming connection from them).
+    /// Returns the suites to accept this peer under, from its latest peer set to its oldest, or
+    /// none if the peer is not acceptable (we cannot accept an incoming connection from them).
     ///
     /// Checks eligibility (peer set membership), blocked status, egress IP match (if not bypass_ip_check),
     /// and connection status.
-    pub fn acceptable(&self, peer: &C, source_ip: IpAddr) -> bool {
-        !self.is_blocked(peer)
-            && self
-                .peers
-                .get(peer)
-                .is_some_and(|record| record.acceptable(source_ip, self.bypass_ip_check))
+    pub fn acceptable(&self, peer: &N, source_ip: IpAddr) -> Vec<S> {
+        if self.is_blocked(peer) {
+            return Vec::new();
+        }
+        self.peers
+            .get(peer)
+            .filter(|record| record.acceptable(source_ip, self.bypass_ip_check))
+            .map(Record::suites)
+            .unwrap_or_default()
     }
 
     /// Return egress IPs we should listen for (accept incoming connections from).
@@ -436,7 +456,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     }
 
     /// Returns the peers that are currently blocked.
-    pub fn blocked_peers(&self) -> Set<C> {
+    pub fn blocked_peers(&self) -> Set<N> {
         let now = self.context.current();
         Set::from_iter_dedup(
             self.blocked
@@ -484,7 +504,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// Attempt to reserve a peer.
     ///
     /// Returns `Some(Reservation)` if the peer was successfully reserved, `None` otherwise.
-    fn reserve(&mut self, metadata: Metadata<C>) -> Option<Reservation<C>> {
+    fn reserve(&mut self, metadata: Metadata<N>, suite: S) -> Option<Reservation<N>> {
         let peer = metadata.public_key();
 
         // Not reservable (must be in a peer set)
@@ -494,7 +514,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
 
         // Reserve
         let record = self.peers.get_mut(peer).unwrap();
-        match record.reserve(&mut self.context, self.peer_connection_cooldown) {
+        match record.reserve(&mut self.context, self.peer_connection_cooldown, suite) {
             ReserveResult::Reserved => {
                 self.metrics.reserved.inc();
                 Some(Reservation::new(metadata, self.releaser.clone()))
@@ -512,7 +532,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// Active peers need a kill signal. Reserved peers may not have registered a mailbox yet; in
     /// that case the actor kill path is a no-op and later Connect rejection or reservation release
     /// completes cleanup.
-    fn queue_if_needs_teardown(&mut self, peer: &C, kill_peers: &mut Vec<C>) {
+    fn queue_if_needs_teardown(&mut self, peer: &N, kill_peers: &mut Vec<N>) {
         if self
             .peers
             .get(peer)
@@ -524,7 +544,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     }
 
     /// Attempt to delete a record.
-    fn delete_if_needed(&mut self, peer: &C) {
+    fn delete_if_needed(&mut self, peer: &N) {
         let Some(record) = self.peers.get(peer) else {
             return;
         };
@@ -543,8 +563,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        AddressableTrackedPeers, Ingress,
-        authenticated::lookup::actors::tracker::directory::Directory, types::Address,
+        Ingress, TrackedPeers,
+        authenticated::lookup::actors::tracker::{directory::Directory, ingress::Message},
+        types::Address,
     };
     use commonware_actor::mailbox;
     use commonware_cryptography::{Signer, ed25519};
@@ -564,8 +585,16 @@ mod tests {
 
     fn primary(
         map: Map<ed25519::PublicKey, Address>,
-    ) -> AddressableTrackedPeers<ed25519::PublicKey> {
-        AddressableTrackedPeers::from(map)
+    ) -> TrackedPeers<Map<ed25519::PublicKey, (Address, ())>> {
+        TrackedPeers::from(map).map(|_, address| (address, ()))
+    }
+
+    /// Returns peer sets that register every address under the unit suite.
+    fn tracked(
+        primary: Map<ed25519::PublicKey, Address>,
+        secondary: Map<ed25519::PublicKey, Address>,
+    ) -> TrackedPeers<Map<ed25519::PublicKey, (Address, ())>> {
+        TrackedPeers::new(primary, secondary).map(|_, address| (address, ()))
     }
 
     fn metric_value(metrics: &str, name: &str, peer: &str) -> Option<i64> {
@@ -579,7 +608,7 @@ mod tests {
     fn new_releaser<C: commonware_cryptography::PublicKey>(
         metrics: impl commonware_runtime::Metrics,
     ) -> super::Releaser<C> {
-        let (tx, _rx) = mailbox::new(metrics, NZUsize!(1024));
+        let (tx, _rx) = mailbox::new::<Message<C, ()>>(metrics, NZUsize!(1024));
         super::Releaser::new(tx)
     }
 
@@ -687,7 +716,7 @@ mod tests {
                 )
                 .unwrap();
             let reservation = directory
-                .listen(&pk_1, addr_1.ip())
+                .listen(&pk_1, addr_1.ip(), ())
                 .expect("peer should reserve");
             directory.connect(&pk_1);
 
@@ -739,7 +768,7 @@ mod tests {
                 directory
                     .track(
                         0,
-                        AddressableTrackedPeers::new(
+                        tracked(
                             [(primary_0, addr(primary_0_addr))].try_into().unwrap(),
                             [(secondary_0.clone(), addr(secondary_0_addr))]
                                 .try_into()
@@ -754,7 +783,7 @@ mod tests {
                 directory
                     .track(
                         1,
-                        AddressableTrackedPeers::new(
+                        tracked(
                             [(primary_1, addr(primary_1_addr))].try_into().unwrap(),
                             [(secondary_1.clone(), addr(secondary_1_addr))]
                                 .try_into()
@@ -930,7 +959,7 @@ mod tests {
             directory
                 .track(
                     0,
-                    AddressableTrackedPeers::new(
+                    tracked(
                         Map::default(),
                         [(pk_1.clone(), addr(addr_1))].try_into().unwrap(),
                     ),
@@ -948,7 +977,7 @@ mod tests {
             directory
                 .track(
                     1,
-                    AddressableTrackedPeers::new(
+                    tracked(
                         Map::default(),
                         [(pk_1.clone(), addr(addr_2))].try_into().unwrap(),
                     ),
@@ -990,7 +1019,7 @@ mod tests {
             let kill_peers = directory
                 .track(
                     0,
-                    AddressableTrackedPeers::new(
+                    tracked(
                         [(pk_1.clone(), addr(primary_addr))].try_into().unwrap(),
                         [(pk_1.clone(), addr(secondary_addr))].try_into().unwrap(),
                     ),
@@ -1045,7 +1074,7 @@ mod tests {
             directory
                 .track(
                     0,
-                    AddressableTrackedPeers::new(
+                    tracked(
                         [(pk_x.clone(), addr(addr_x))].try_into().unwrap(),
                         [(pk_y.clone(), addr(addr_y))].try_into().unwrap(),
                     ),
@@ -1060,7 +1089,7 @@ mod tests {
             directory
                 .track(
                     1,
-                    AddressableTrackedPeers::new(
+                    tracked(
                         [(pk_y.clone(), addr(addr_y))].try_into().unwrap(),
                         [(pk_x.clone(), addr(addr_x))].try_into().unwrap(),
                     ),
@@ -1085,7 +1114,7 @@ mod tests {
             directory
                 .track(
                     2,
-                    AddressableTrackedPeers::new(
+                    tracked(
                         [(pk_y.clone(), addr(addr_y))].try_into().unwrap(),
                         [(pk_x.clone(), addr(addr_x))].try_into().unwrap(),
                     ),
@@ -1138,14 +1167,14 @@ mod tests {
                 .unwrap();
             assert!(initial_kill.is_empty());
             let reservation = directory
-                .listen(&pk_1, old_addr.ip())
+                .listen(&pk_1, old_addr.ip(), ())
                 .expect("peer should reserve");
             directory.connect(&pk_1);
 
             let kill_peers = directory
                 .track(
                     1,
-                    AddressableTrackedPeers::new(
+                    tracked(
                         [(pk_1.clone(), addr(new_addr))].try_into().unwrap(),
                         [(pk_1.clone(), addr(old_addr))].try_into().unwrap(),
                     ),
@@ -1219,7 +1248,7 @@ mod tests {
                 directory
                     .track(
                         11,
-                        AddressableTrackedPeers::new(
+                        tracked(
                             [(pk_b.clone(), addr(addr_b))].try_into().unwrap(),
                             [
                                 (pk_overlap.clone(), addr(addr_overlap_s)),
@@ -1279,7 +1308,7 @@ mod tests {
                 .unwrap();
 
             let _reservation = directory
-                .listen(&pk_1, addr_1.ip())
+                .listen(&pk_1, addr_1.ip(), ())
                 .expect("peer should reserve");
             let connected_at: i64 = context.current().epoch_millis().try_into().unwrap();
             directory.connect(&pk_1);
@@ -1939,7 +1968,7 @@ mod tests {
         };
 
         runtime.start(|context| async move {
-            let mut directory = Directory::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 my_pk.clone(),
                 config,
@@ -2238,7 +2267,7 @@ mod tests {
             // After the jitter window (up to 2x interval), peer becomes dialable again.
             context.sleep(cooldown * 2).await;
             assert!(directory.dialable().peers.contains(&pk_1));
-            let (_reservation, ingress) = directory
+            let (_reservation, ingress, ()) = directory
                 .dial(&pk_1)
                 .expect("should succeed after interval");
             assert_eq!(ingress, Ingress::Socket(addr_1));
@@ -2304,7 +2333,7 @@ mod tests {
         };
 
         runtime.start(|context| async move {
-            let directory = Directory::init(
+            let directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 my_pk,
                 config,
@@ -2489,7 +2518,7 @@ mod tests {
 
             // Peer should be acceptable before blocking
             assert!(
-                directory.acceptable(&pk_1, addr_1.ip()),
+                !directory.acceptable(&pk_1, addr_1.ip()).is_empty(),
                 "Peer should be acceptable before blocking"
             );
 
@@ -2498,7 +2527,7 @@ mod tests {
 
             // Peer should NOT be acceptable while blocked
             assert!(
-                !directory.acceptable(&pk_1, addr_1.ip()),
+                directory.acceptable(&pk_1, addr_1.ip()).is_empty(),
                 "Blocked peer should not be acceptable"
             );
 
@@ -2508,7 +2537,7 @@ mod tests {
 
             // Peer should be acceptable again after unblock
             assert!(
-                directory.acceptable(&pk_1, addr_1.ip()),
+                !directory.acceptable(&pk_1, addr_1.ip()).is_empty(),
                 "Peer should be acceptable after unblock"
             );
         });
@@ -2686,7 +2715,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::<_, _, ()>::init(context, my_pk, config, releaser);
 
             let success = directory.overwrite(&pk_1, addr(addr_1));
             assert!(!success);
@@ -2797,7 +2826,8 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk.clone(), config, releaser);
+            let mut directory =
+                Directory::<_, _, ()>::init(context, my_pk.clone(), config, releaser);
 
             let success = directory.overwrite(&my_pk, addr(addr_1));
             assert!(!success);
@@ -2878,7 +2908,7 @@ mod tests {
             assert!(directory.dialable().peers.is_empty());
 
             // A reservation must not hand the dialer an ingress that DNS policy forbids.
-            let dialed = directory.dial(&pk).map(|(_, ingress)| ingress);
+            let dialed = directory.dial(&pk).map(|(_, ingress, ())| ingress);
             assert_eq!(dialed, None, "dial returned a disallowed DNS ingress");
         });
     }

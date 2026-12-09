@@ -1,6 +1,6 @@
 use super::{Config, ingress::Message};
 use crate::authenticated::{
-    Mailbox,
+    Mailbox, Suite,
     lookup::{
         actors::{peer, tracker},
         metrics,
@@ -8,18 +8,18 @@ use crate::authenticated::{
     router,
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::{Receiver, Sender};
+use commonware_utils::Array;
 use rand_core::CryptoRng;
 use std::num::NonZeroUsize;
 use tracing::debug;
 
-pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: PublicKey> {
+pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array> {
     context: ContextCell<E>,
 
     mailbox_size: NonZeroUsize,
@@ -27,17 +27,15 @@ pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receive
     ping_frequency: std::time::Duration,
     max_message_size: u32,
 
-    receiver: mailbox::UnreliableReceiver<Message<S, R, C>>,
+    receiver: mailbox::UnreliableReceiver<Message<S, R, N>>,
 
-    sent_messages: CounterFamily<metrics::Message<C>>,
-    received_messages: CounterFamily<metrics::Message<C>>,
-    rate_limited: CounterFamily<metrics::Message<C>>,
+    sent_messages: CounterFamily<metrics::Message<N>>,
+    received_messages: CounterFamily<metrics::Message<N>>,
+    rate_limited: CounterFamily<metrics::Message<N>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: PublicKey>
-    Actor<E, S, R, C>
-{
-    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<Message<S, R, C>>) {
+impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array> Actor<E, S, R, N> {
+    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<Message<S, R, N>>) {
         let sent_messages = context.family("messages_sent", "messages sent");
         let received_messages = context.family("messages_received", "messages received");
         let rate_limited = context.family("messages_rate_limited", "messages rate limited");
@@ -59,11 +57,15 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Public
         )
     }
 
-    pub fn start(mut self, tracker: tracker::Mailbox<C>, router: router::Mailbox<C>) -> Handle<()> {
+    pub fn start<T: Suite>(
+        mut self,
+        tracker: tracker::Mailbox<N, T>,
+        router: router::Mailbox<N>,
+    ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, router))
     }
 
-    async fn run(mut self, tracker: tracker::Mailbox<C>, router: router::Mailbox<C>) {
+    async fn run<T: Suite>(mut self, tracker: tracker::Mailbox<N, T>, router: router::Mailbox<N>) {
         select_loop! {
             self.context,
             on_stopped => {
@@ -139,7 +141,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Public
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Address, AddressableManager as _, authenticated::lookup::actors::listener};
+    use crate::{Address, authenticated::lookup::actors::listener};
     use commonware_actor::{Feedback, Unreliable};
     use commonware_cryptography::{
         Signer as _,
@@ -154,7 +156,7 @@ mod tests {
         time::Duration,
     };
 
-    /// Time a peer waits between two reservations.
+    /// Time a peer waits between two reservations under the same suite.
     const COOLDOWN: Duration = Duration::from_millis(200);
 
     /// Half of a connection that accepts every message and never receives one.
@@ -184,8 +186,8 @@ mod tests {
     struct Harness {
         peer: PublicKey,
         address: SocketAddr,
-        tracker: tracker::Mailbox<PublicKey>,
-        oracle: tracker::Oracle<PublicKey>,
+        tracker: tracker::Mailbox<PublicKey, u8>,
+        oracle: tracker::Oracle<PublicKey, u8>,
         spawner: Mailbox<Message<Silent, Silent, PublicKey>>,
         router: mailbox::UnreliableReceiver<router::Message<PublicKey>>,
     }
@@ -231,17 +233,17 @@ mod tests {
             }
         }
 
-        /// Registers the peer in peer set `index`.
-        fn register(&mut self, index: u64) {
-            let peers: Map<PublicKey, Address> =
-                Map::try_from([(self.peer.clone(), self.address.into())]).unwrap();
-            let _ = self.oracle.track(index, peers);
+        /// Registers the peer under `suite` in peer set `index`.
+        fn register(&mut self, index: u64, suite: u8) {
+            let peers: Map<PublicKey, (Address, u8)> =
+                Map::try_from([(self.peer.clone(), (self.address.into(), suite))]).unwrap();
+            let _ = self.oracle.track_suites(index, peers);
         }
 
-        /// Reserves a connection the peer dials.
-        async fn listen(&self) -> Option<tracker::Reservation<PublicKey>> {
+        /// Reserves a connection the peer dials under `suite`.
+        async fn listen(&self, suite: u8) -> Option<tracker::Reservation<PublicKey>> {
             let ip = self.address.ip();
-            self.tracker.listen(self.peer.clone(), ip).await
+            self.tracker.listen(self.peer.clone(), ip, suite).await
         }
     }
 
@@ -252,12 +254,12 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut harness = Harness::new(&context);
 
-            // Reserve, then register the peer at another port. The tracker refuses the connection
-            // once it connects.
-            harness.register(0);
-            let reservation = harness.listen().await.expect("peer must reserve");
-            harness.address.set_port(1002);
-            harness.register(1);
+            // Reserve under suite 1, then register two peer sets that evict it. The tracker
+            // refuses the connection once it connects.
+            harness.register(0, 1);
+            let reservation = harness.listen(1).await.expect("peer must reserve");
+            harness.register(1, 2);
+            harness.register(2, 2);
             assert_eq!(
                 harness.spawner.spawn((Silent, Silent), reservation),
                 Unreliable::new(Feedback::Ok)
@@ -269,7 +271,7 @@ mod tests {
                 harness.router.try_recv().is_err(),
                 "a refused connection must not be routed"
             );
-            assert!(harness.listen().await.is_some());
+            assert!(harness.listen(2).await.is_some());
         });
     }
 }

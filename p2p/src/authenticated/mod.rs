@@ -26,17 +26,29 @@ mod router;
 mod stream;
 mod throttle;
 
-/// The [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to a peer under.
+/// What a tracked peer set registers for each peer: the
+/// [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to that peer under.
+///
+/// A tracker compares suites to tell which ones a peer is accepted under and which connections
+/// an evicted peer set leaves without one.
 pub trait Suite: Clone + Debug + Eq + Send + Sync + 'static {}
 
 impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
 
-/// A [Suite] for peers identified directly by their keys.
+/// A [Suite] that follows from a peer's name, so a peer set may register the peer without one.
 ///
-/// Every peer is dialed and accepted under the suite its name gives. A suite that needs more than
-/// the name, such as a key the name does not contain, does not implement this.
+/// `track` registers this suite for every peer. A suite that needs more than the name, such as a
+/// key the name does not contain, does not implement this. Its peers are registered with
+/// `track_suites`.
+///
+/// For the suite of a bootstrapper that no tracked peer set names, see
+/// [discovery::Records::default_suite].
+///
+/// `track` derives the suite from the name in every peer set. A peer whose suite does not follow
+/// from its name must never be registered with `track`, or the node expects the wrong suite from
+/// it for as long as that set is tracked.
 pub trait Keyed<N>: Suite {
-    /// Returns the suite of the keyed peer `name`.
+    /// Returns the suite of the peer named `name`.
     fn keyed(name: &N) -> Self;
 }
 
@@ -45,12 +57,21 @@ impl<N> Keyed<N> for () {
     fn keyed(_: &N) -> Self {}
 }
 
-/// A peer is named by the key it holds, and its suite names no versions.
+/// A peer registered without a suite is named by the key it holds, and its suite names no
+/// versions.
 ///
-/// A name that is a label of the key's type is not told apart from a key, so every peer must be
-/// named by the key it holds.
+/// A name that is a label of the key's type is not told apart from a key, so a network whose
+/// names are labels registers its peers with `track_suites` only.
 impl<P: PublicKey> Keyed<P> for SakeCupsSuite {
     fn keyed(_: &P) -> Self {
         Self::keyed::<P, _>(sake::X25519)
+    }
+}
+
+/// Test suites are small integers that do not depend on the name.
+#[cfg(test)]
+impl<N> Keyed<N> for u8 {
+    fn keyed(_: &N) -> Self {
+        0
     }
 }

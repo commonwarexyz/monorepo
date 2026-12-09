@@ -18,8 +18,8 @@ use commonware_codec::{
 };
 use commonware_consensus::types::Epoch;
 use commonware_p2p::{
-    Address, AddressableManager as P2pAddressableManager, AddressableTrackedPeers,
-    Manager as P2pManager, Provider, TrackedPeers,
+    Address, AddressableManager as P2pAddressableManager, Manager as P2pManager, Provider,
+    TrackedPeers,
 };
 use commonware_utils::{
     Array,
@@ -151,7 +151,7 @@ pub trait Manager: Provider {
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::Name>,
+        peers: TrackedPeers<Set<Self::Name>>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error>;
 }
@@ -164,7 +164,7 @@ impl<M: P2pManager> Manager for M {
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::Name>,
+        peers: TrackedPeers<Set<Self::Name>>,
         _directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         let _ = P2pManager::track(self, epoch.get(), peers);
@@ -202,7 +202,7 @@ where
 {
     type Name = M::Name;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         self.manager.peer_set(id).await
     }
 
@@ -226,12 +226,12 @@ where
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::Name>,
+        peers: TrackedPeers<Set<Self::Name>>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         let primary = resolve(&peers.primary, directory)?;
         let secondary = resolve(&peers.secondary, directory)?;
-        let peers = AddressableTrackedPeers::new(primary, secondary);
+        let peers = TrackedPeers::new(primary, secondary);
 
         let _ = self.manager.track(epoch.get(), peers);
         Ok(())
@@ -279,8 +279,8 @@ mod tests {
     };
 
     type PublicKey = ed25519::PublicKey;
-    type Tracked = Arc<Mutex<Vec<(u64, TrackedPeers<PublicKey>)>>>;
-    type AddressableTracked = Arc<Mutex<Vec<(u64, AddressableTrackedPeers<PublicKey>)>>>;
+    type Tracked = Arc<Mutex<Vec<(u64, TrackedPeers<Set<PublicKey>>)>>>;
+    type AddressableTracked = Arc<Mutex<Vec<(u64, TrackedPeers<Map<PublicKey, Address>>)>>>;
 
     #[derive(Clone, Debug)]
     struct TestManager {
@@ -302,7 +302,7 @@ mod tests {
     impl Provider for TestManager {
         type Name = PublicKey;
 
-        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Self::Name>> {
+        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
             None
         }
 
@@ -315,7 +315,7 @@ mod tests {
     impl P2pManager for TestManager {
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Self::Name>> + Send,
+            R: Into<TrackedPeers<Set<Self::Name>>> + Send,
         {
             self.tracked.lock().push((id, peers.into()));
             self.feedback
@@ -328,7 +328,7 @@ mod tests {
     impl Provider for AddressableTestManager {
         type Name = PublicKey;
 
-        async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
+        async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
             self.0.peer_set(id).await
         }
 
@@ -340,7 +340,7 @@ mod tests {
     impl P2pAddressableManager for AddressableTestManager {
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<AddressableTrackedPeers<Self::Name>> + Send,
+            R: Into<TrackedPeers<Map<Self::Name, Address>>> + Send,
         {
             self.0.addressable.lock().push((id, peers.into()));
             self.0.feedback
@@ -359,7 +359,7 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port).into()
     }
 
-    fn peers() -> (TrackedPeers<PublicKey>, [PublicKey; 4]) {
+    fn peers() -> (TrackedPeers<Set<PublicKey>>, [PublicKey; 4]) {
         let keys = [key(1), key(2), key(3), key(4)];
         let peers = TrackedPeers::new(
             Set::from_iter_dedup([keys[0].clone(), keys[1].clone()]),

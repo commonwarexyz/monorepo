@@ -5,15 +5,19 @@ use super::{
 };
 use crate::{
     PeerSetUpdate,
-    authenticated::lookup::actors::{listener, peer, tracker::ingress::Releaser},
+    authenticated::{
+        Suite,
+        dialing::ConnectResult,
+        lookup::actors::{listener, peer, tracker::ingress::Releaser},
+    },
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics as RuntimeMetrics, Spawner, spawn_cell,
 };
 use commonware_utils::{
+    Array,
     channel::{fallible::FallibleExt, mpsc, ring},
     ordered::Set,
 };
@@ -22,35 +26,35 @@ use std::collections::HashMap;
 use tracing::debug;
 
 /// The tracker actor that manages peer discovery and connection reservations.
-pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> {
+pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S> {
     context: ContextCell<E>,
 
     /// The mailbox for the actor.
     ///
     /// We use this to support sending a [`Message::Release`] message to the actor
     /// during [`Drop`].
-    receiver: mailbox::Receiver<Message<C>>,
+    receiver: mailbox::Receiver<Message<N, S>>,
 
     /// The mailbox for the listener.
     listener: listener::Mailbox,
 
     /// Tracks peer sets and peer connectivity information.
-    directory: Directory<E, C>,
+    directory: Directory<E, N, S>,
 
     /// Maps a peer's public key to its mailbox.
-    /// Set when a peer connects and cleared when it is blocked or released.
-    mailboxes: HashMap<C, peer::Mailbox>,
+    /// Set when a peer connects and cleared when it is killed or released.
+    mailboxes: HashMap<N, peer::Mailbox>,
 
     /// Subscribers to peer set updates.
-    subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<C>>>,
+    subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<N>>>,
 
     /// Subscribers to the set of blocked peers.
-    blocked_subscribers: Vec<ring::Sender<Set<C>>>,
+    blocked_subscribers: Vec<ring::Sender<Set<N>>>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Actor<E, N, S> {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
-    pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C>, Oracle<C>) {
+    pub fn new(context: E, cfg: Config<N>) -> (Self, Mailbox<N, S>, Oracle<N, S>) {
         // General initialization
         let directory_cfg = directory::Config {
             max_sets: cfg.tracked_peer_sets,
@@ -120,7 +124,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
     }
 
     /// Handle a [`Message`].
-    fn handle_msg(&mut self, msg: Message<C>) {
+    fn handle_msg(&mut self, msg: Message<N, S>) {
         match msg {
             Message::Register { index, peers } => {
                 // Identify peers whose connection state should be torn down.
@@ -128,7 +132,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
                     return;
                 };
 
-                // Kill active peers no longer in any tracked peer set or whose addresses changed.
+                // Kill active peers no longer in any tracked peer set, whose addresses changed, or
+                // whose suite was evicted.
                 for peer in kill_peers {
                     self.kill_peer(&peer);
                 }
@@ -189,10 +194,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
                 }
 
                 // Promote the reservation unless it was invalidated before Connect arrived.
-                if !self.directory.connect(&public_key) {
-                    return;
+                match self.directory.connect(&public_key) {
+                    ConnectResult::Rejected => return,
+                    ConnectResult::Session => {
+                        self.mailboxes.insert(public_key, peer);
+                    }
                 }
-                self.mailboxes.insert(public_key, peer);
                 let _ = responder.send(());
             }
             Message::Dialable { responder } => {
@@ -214,9 +221,10 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
             Message::Listen {
                 public_key,
                 source_ip,
+                suite,
                 reservation,
             } => {
-                let _ = reservation.send(self.directory.listen(&public_key, source_ip));
+                let _ = reservation.send(self.directory.listen(&public_key, source_ip, suite));
             }
             Message::Block { public_key } => {
                 // Block the peer
@@ -247,7 +255,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
         }
     }
 
-    fn kill_peer(&mut self, public_key: &C) {
+    fn kill_peer(&mut self, public_key: &N) {
         if let Some(peer) = self.mailboxes.remove(public_key) {
             peer.kill();
         }
@@ -258,8 +266,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
 mod tests {
     use super::*;
     use crate::{
-        AddressableManager, AddressableTrackedPeers, Ingress, Provider,
-        authenticated::lookup::actors::peer,
+        AddressableManager, Ingress, Provider, TrackedPeers, authenticated::lookup::actors::peer,
     };
     use commonware_cryptography::{
         Signer,
@@ -311,8 +318,8 @@ mod tests {
 
     // Test Harness
     struct TestHarness {
-        mailbox: Mailbox<PublicKey>,
-        oracle: Oracle<PublicKey>,
+        mailbox: Mailbox<PublicKey, ()>,
+        oracle: Oracle<PublicKey, ()>,
     }
 
     fn setup_actor(
@@ -496,9 +503,24 @@ mod tests {
             } = setup_actor(context.child("actor"), cfg_initial);
 
             // None acceptable because not registered
-            assert!(!mailbox.acceptable(peer_pk.clone(), peer_addr.ip()).await);
-            assert!(!mailbox.acceptable(peer_pk2.clone(), peer_addr2.ip()).await);
-            assert!(!mailbox.acceptable(peer_pk3.clone(), peer_addr3.ip()).await);
+            assert!(
+                mailbox
+                    .acceptable(peer_pk.clone(), peer_addr.ip())
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                mailbox
+                    .acceptable(peer_pk2.clone(), peer_addr2.ip())
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                mailbox
+                    .acceptable(peer_pk3.clone(), peer_addr3.ip())
+                    .await
+                    .is_empty()
+            );
 
             oracle.track(
                 0,
@@ -511,13 +533,28 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             // Not acceptable because self
-            assert!(!mailbox.acceptable(peer_pk, peer_addr.ip()).await);
+            assert!(mailbox.acceptable(peer_pk, peer_addr.ip()).await.is_empty());
             // Acceptable because registered with correct IP
-            assert!(mailbox.acceptable(peer_pk2.clone(), peer_addr2.ip()).await);
+            assert!(
+                !mailbox
+                    .acceptable(peer_pk2.clone(), peer_addr2.ip())
+                    .await
+                    .is_empty()
+            );
             // Not acceptable with wrong IP
-            assert!(!mailbox.acceptable(peer_pk2, peer_addr.ip()).await);
+            assert!(
+                mailbox
+                    .acceptable(peer_pk2, peer_addr.ip())
+                    .await
+                    .is_empty()
+            );
             // Not acceptable because not registered
-            assert!(!mailbox.acceptable(peer_pk3, peer_addr3.ip()).await);
+            assert!(
+                mailbox
+                    .acceptable(peer_pk3, peer_addr3.ip())
+                    .await
+                    .is_empty()
+            );
         });
     }
 
@@ -542,7 +579,10 @@ mod tests {
 
             // Unknown peer is NOT acceptable (bypass_ip_check only skips IP check)
             assert!(
-                !mailbox.acceptable(peer_pk3.clone(), peer_addr3.ip()).await,
+                mailbox
+                    .acceptable(peer_pk3.clone(), peer_addr3.ip())
+                    .await
+                    .is_empty(),
                 "Unknown peer should not be acceptable"
             );
 
@@ -558,13 +598,19 @@ mod tests {
 
             // With bypass_ip_check=true, tracked peer with wrong IP is acceptable
             assert!(
-                mailbox.acceptable(peer_pk2.clone(), peer_addr.ip()).await,
+                !mailbox
+                    .acceptable(peer_pk2.clone(), peer_addr.ip())
+                    .await
+                    .is_empty(),
                 "Registered peer with wrong IP should be acceptable with bypass_ip_check=true"
             );
 
             // Self is still not acceptable
             assert!(
-                !mailbox.acceptable(peer_pk.clone(), peer_addr.ip()).await,
+                mailbox
+                    .acceptable(peer_pk.clone(), peer_addr.ip())
+                    .await
+                    .is_empty(),
                 "Self should not be acceptable"
             );
 
@@ -573,7 +619,10 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             assert!(
-                !mailbox.acceptable(peer_pk2.clone(), peer_addr2.ip()).await,
+                mailbox
+                    .acceptable(peer_pk2.clone(), peer_addr2.ip())
+                    .await
+                    .is_empty(),
                 "Blocked peer should not be acceptable"
             );
         });
@@ -593,7 +642,7 @@ mod tests {
             let (_peer_signer, peer_pk) = new_signer_and_pk(1);
             let peer_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080);
 
-            let reservation = mailbox.listen(peer_pk.clone(), peer_addr.ip()).await;
+            let reservation = mailbox.listen(peer_pk.clone(), peer_addr.ip(), ()).await;
             assert!(reservation.is_none());
 
             oracle.track(
@@ -602,20 +651,31 @@ mod tests {
             );
             context.sleep(Duration::from_millis(10)).await; // Allow register to process
 
-            assert!(mailbox.acceptable(peer_pk.clone(), peer_addr.ip()).await);
+            assert!(
+                !mailbox
+                    .acceptable(peer_pk.clone(), peer_addr.ip())
+                    .await
+                    .is_empty()
+            );
 
-            let reservation = mailbox.listen(peer_pk.clone(), peer_addr.ip()).await;
+            let reservation = mailbox.listen(peer_pk.clone(), peer_addr.ip(), ()).await;
             assert!(reservation.is_some());
 
-            assert!(!mailbox.acceptable(peer_pk.clone(), peer_addr.ip()).await);
+            assert!(
+                mailbox
+                    .acceptable(peer_pk.clone(), peer_addr.ip())
+                    .await
+                    .is_empty()
+            );
 
-            let failed_reservation = mailbox.listen(peer_pk.clone(), peer_addr.ip()).await;
+            let failed_reservation = mailbox.listen(peer_pk.clone(), peer_addr.ip(), ()).await;
             assert!(failed_reservation.is_none());
 
             drop(reservation.unwrap());
             context.sleep(Duration::from_millis(1_010)).await; // Allow release and rate limit to pass
 
-            let reservation_after_release = mailbox.listen(peer_pk.clone(), peer_addr.ip()).await;
+            let reservation_after_release =
+                mailbox.listen(peer_pk.clone(), peer_addr.ip(), ()).await;
             assert!(reservation_after_release.is_some());
         });
     }
@@ -664,7 +724,7 @@ mod tests {
 
             let result = mailbox.dial(boot_pk.clone()).await;
             assert!(result.is_some());
-            if let Some((res, ingress)) = result {
+            if let Some((res, ingress, ())) = result {
                 match res.metadata() {
                     crate::authenticated::lookup::actors::tracker::Metadata::Dialer(pk) => {
                         assert_eq!(pk, &boot_pk);
@@ -700,7 +760,7 @@ mod tests {
 
             oracle.track(
                 0,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, crate::Address>::try_from([(primary_pk.clone(), primary_addr.into())])
                         .unwrap(),
                     Map::<_, crate::Address>::try_from([(
@@ -730,7 +790,12 @@ mod tests {
             assert!(dialable.peers.iter().any(|peer| peer == &primary_pk));
             assert!(!dialable.peers.iter().any(|peer| peer == &secondary_pk));
             assert!(mailbox.dial(secondary_pk.clone()).await.is_none());
-            assert!(mailbox.acceptable(secondary_pk, secondary_addr.ip()).await);
+            assert!(
+                !mailbox
+                    .acceptable(secondary_pk, secondary_addr.ip())
+                    .await
+                    .is_empty()
+            );
         });
     }
 
@@ -752,7 +817,7 @@ mod tests {
             let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9001);
             oracle.track(
                 0,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, crate::Address>::try_from([(pk.clone(), addr.into())]).unwrap(),
                     Map::<_, crate::Address>::try_from([(pk.clone(), addr.into())]).unwrap(),
                 ),
@@ -774,7 +839,7 @@ mod tests {
 
             let dialable = mailbox.dialable().await;
             assert!(dialable.peers.iter().any(|peer| peer == &pk));
-            assert!(mailbox.acceptable(pk, addr.ip()).await);
+            assert!(!mailbox.acceptable(pk, addr.ip()).await.is_empty());
         });
     }
 
@@ -800,7 +865,7 @@ mod tests {
             // let the register take effect
             context.sleep(Duration::from_millis(10)).await;
 
-            let reservation = mailbox.listen(peer_pk.clone(), peer_addr.ip()).await;
+            let reservation = mailbox.listen(peer_pk.clone(), peer_addr.ip(), ()).await;
             assert!(reservation.is_some());
 
             let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
@@ -868,7 +933,7 @@ mod tests {
             assert!(!registered_ips.contains(&addr_2.ip()));
 
             // Mark peer as connected
-            let reservation = mailbox.listen(pk_1.clone(), addr_1.ip()).await;
+            let reservation = mailbox.listen(pk_1.clone(), addr_1.ip(), ()).await;
             assert!(reservation.is_some());
 
             let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
@@ -919,7 +984,7 @@ mod tests {
             assert!(!registered_ips.contains(&addr_2.ip()));
 
             let reservation = mailbox
-                .listen(pk_1.clone(), addr_1.ip())
+                .listen(pk_1.clone(), addr_1.ip(), ())
                 .await
                 .expect("peer should reserve");
             let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
@@ -972,7 +1037,7 @@ mod tests {
             assert!(!registered_ips.contains(&addr_2.ip()));
 
             let reservation = mailbox
-                .listen(pk_1.clone(), addr_1.ip())
+                .listen(pk_1.clone(), addr_1.ip(), ())
                 .await
                 .expect("peer should reserve");
             assert_eq!(reservation.metadata().public_key(), &pk_1);
@@ -1017,7 +1082,7 @@ mod tests {
             let registered_ips = listener_receiver.next().await.unwrap();
             assert!(registered_ips.contains(&addr_a.ip()));
 
-            let (reservation, ingress) =
+            let (reservation, ingress, ()) =
                 mailbox.dial(pk.clone()).await.expect("peer should reserve");
             assert_eq!(reservation.metadata().public_key(), &pk);
             assert_eq!(ingress, Ingress::Socket(addr_a));
@@ -1061,7 +1126,7 @@ mod tests {
             let registered_ips = listener_receiver.next().await.unwrap();
             assert!(registered_ips.contains(&addr_a.ip()));
 
-            let (reservation, ingress) =
+            let (reservation, ingress, ()) =
                 mailbox.dial(pk.clone()).await.expect("peer should reserve");
             assert_eq!(reservation.metadata().public_key(), &pk);
             assert_eq!(ingress, Ingress::Socket(addr_a));
@@ -1101,20 +1166,20 @@ mod tests {
             );
             let registered_ips = listener_receiver.next().await.unwrap();
             assert!(registered_ips.contains(&addr_a.ip()));
-            assert!(mailbox.acceptable(pk.clone(), addr_a.ip()).await);
+            assert!(!mailbox.acceptable(pk.clone(), addr_a.ip()).await.is_empty());
 
             oracle.overwrite([(pk.clone(), addr_b.into())].try_into().unwrap());
             let registered_ips = listener_receiver.next().await.unwrap();
             assert!(!registered_ips.contains(&addr_a.ip()));
             assert!(registered_ips.contains(&addr_b.ip()));
 
-            let reservation = mailbox.listen(pk.clone(), addr_a.ip()).await;
+            let reservation = mailbox.listen(pk.clone(), addr_a.ip(), ()).await;
             assert!(
                 reservation.is_none(),
                 "inbound handshake from the old source IP must be rejected"
             );
 
-            let reservation = mailbox.listen(pk.clone(), addr_b.ip()).await;
+            let reservation = mailbox.listen(pk.clone(), addr_b.ip(), ()).await;
             assert!(reservation.is_some());
         });
     }
@@ -1177,7 +1242,7 @@ mod tests {
 
             let result = mailbox.dial(pk.clone()).await;
             assert!(result.is_some());
-            let (_, ingress) = result.unwrap();
+            let (_, ingress, ()) = result.unwrap();
             assert_eq!(ingress, Ingress::Socket(addr_1));
 
             oracle.overwrite([(pk.clone(), addr_2.into())].try_into().unwrap());
@@ -1186,7 +1251,7 @@ mod tests {
 
             let result = mailbox.dial(pk.clone()).await;
             assert!(result.is_some());
-            let (_, ingress) = result.unwrap();
+            let (_, ingress, ()) = result.unwrap();
             assert_eq!(ingress, Ingress::Socket(addr_2));
         });
     }
@@ -1265,13 +1330,33 @@ mod tests {
             );
             context.sleep(Duration::from_millis(10)).await;
 
-            assert!(mailbox.acceptable(pk_1.clone(), addr_1.ip()).await);
-            assert!(!mailbox.acceptable(pk_1.clone(), addr_2.ip()).await);
+            assert!(
+                !mailbox
+                    .acceptable(pk_1.clone(), addr_1.ip())
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                mailbox
+                    .acceptable(pk_1.clone(), addr_2.ip())
+                    .await
+                    .is_empty()
+            );
 
             oracle.overwrite([(pk_1.clone(), addr_2.into())].try_into().unwrap());
 
-            assert!(!mailbox.acceptable(pk_1.clone(), addr_1.ip()).await);
-            assert!(mailbox.acceptable(pk_1.clone(), addr_2.ip()).await);
+            assert!(
+                mailbox
+                    .acceptable(pk_1.clone(), addr_1.ip())
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                !mailbox
+                    .acceptable(pk_1.clone(), addr_2.ip())
+                    .await
+                    .is_empty()
+            );
         });
     }
 
@@ -1297,7 +1382,7 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             // Establish connection
-            let reservation = mailbox.listen(pk.clone(), addr_1.ip()).await;
+            let reservation = mailbox.listen(pk.clone(), addr_1.ip(), ()).await;
             assert!(reservation.is_some());
 
             let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
@@ -1335,7 +1420,7 @@ mod tests {
             assert!(registered_ips.contains(&addr_a.ip()));
 
             // Establish connection to peer
-            let reservation = mailbox.listen(pk.clone(), addr_a.ip()).await;
+            let reservation = mailbox.listen(pk.clone(), addr_a.ip(), ()).await;
             assert!(reservation.is_some());
 
             let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
@@ -1388,14 +1473,14 @@ mod tests {
             let _ = listener_receiver.next().await.unwrap();
 
             // Establish connection to pk_tracked
-            let reservation = mailbox.listen(pk_tracked.clone(), addr_1.ip()).await;
+            let reservation = mailbox.listen(pk_tracked.clone(), addr_1.ip(), ()).await;
             assert!(reservation.is_some());
             let (tracked_mailbox, mut tracked_rx) = peer::Mailbox::new(NZUsize!(1));
             assert!(mailbox.connect(pk_tracked.clone(), tracked_mailbox).await);
 
             // Establish connection to pk_unchanged
             let reservation = mailbox
-                .listen(pk_unchanged.clone(), addr_unchanged.ip())
+                .listen(pk_unchanged.clone(), addr_unchanged.ip(), ())
                 .await;
             assert!(reservation.is_some());
             let (unchanged_mailbox, mut unchanged_rx) = peer::Mailbox::new(NZUsize!(1));
@@ -1427,6 +1512,229 @@ mod tests {
                 ),
                 "Unchanged peer should not receive kill"
             );
+        });
+    }
+
+    /// Starts a tracker whose peers each carry a `u8` suite and that tracks two peer sets.
+    fn setup_suites(
+        context: deterministic::Context,
+    ) -> (
+        Mailbox<PublicKey, u8>,
+        Oracle<PublicKey, u8>,
+        listener::Updates,
+    ) {
+        let (mut cfg, updates) = test_config(PrivateKey::from_seed(0), false);
+        cfg.tracked_peer_sets = NZUsize!(2);
+        let (actor, mailbox, oracle) = Actor::new(context, cfg);
+        actor.start();
+        (mailbox, oracle, updates)
+    }
+
+    /// Returns a peer set that registers `peer` at `address` under `suite`.
+    fn suited(
+        peer: &PublicKey,
+        address: SocketAddr,
+        suite: u8,
+    ) -> Map<PublicKey, (crate::Address, u8)> {
+        Map::try_from([(peer.clone(), (address.into(), suite))]).unwrap()
+    }
+
+    /// Checks that the dialer and the listener each receive the suite registered for a peer, and
+    /// that an address registered alone carries the suite that follows from the peer's name.
+    #[test]
+    fn test_tracked_suite_reaches_dial_and_acceptable() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk_1 = new_signer_and_pk(1).1;
+            let pk_2 = new_signer_and_pk(2).1;
+            let addr_1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let addr_2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 1002);
+
+            // Register one peer with a suite and one with an address alone.
+            oracle.track_suites(0, suited(&pk_1, addr_1, 7));
+            listener_receiver.next().await.unwrap();
+            oracle.track(
+                1,
+                Map::<_, crate::Address>::try_from([(pk_2.clone(), addr_2.into())]).unwrap(),
+            );
+            listener_receiver.next().await.unwrap();
+
+            assert_eq!(mailbox.acceptable(pk_1.clone(), addr_1.ip()).await, [7]);
+            let (_reservation, _, suite) = mailbox.dial(pk_1).await.expect("peer must reserve");
+            assert_eq!(suite, 7);
+            assert_eq!(mailbox.acceptable(pk_2, addr_2.ip()).await, [0]);
+        });
+    }
+
+    /// Checks that a peer registered under different suites by two tracked peer sets is dialed
+    /// under the latest and accepted under either, and that a suite two sets repeat is listed
+    /// once.
+    #[test]
+    fn test_dial_uses_latest_suite_and_listen_accepts_every_tracked_suite() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+
+            // Two sets that repeat a suite list it once.
+            oracle.track_suites(0, suited(&pk, addr, 1));
+            listener_receiver.next().await.unwrap();
+            oracle.track_suites(1, suited(&pk, addr, 1));
+            listener_receiver.next().await.unwrap();
+            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [1]);
+
+            // A set with a new suite evicts the first set and leaves both suites registered.
+            oracle.track_suites(2, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [2, 1]);
+
+            // The older suite is still accepted, and a dial uses the latest.
+            let reservation = mailbox.listen(pk.clone(), addr.ip(), 1).await;
+            assert!(reservation.is_some());
+            drop(reservation);
+            context.sleep(Duration::from_millis(400)).await;
+            let (_reservation, _, suite) = mailbox.dial(pk).await.expect("peer must reserve");
+            assert_eq!(suite, 2);
+        });
+    }
+
+    /// Checks that a connection survives a new peer set that registers a different suite, and
+    /// closes once the set that registered its own suite is evicted.
+    #[test]
+    fn test_connection_closes_when_its_suite_is_evicted() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+
+            // Connect to the peer under its first suite.
+            oracle.track_suites(0, suited(&pk, addr, 1));
+            listener_receiver.next().await.unwrap();
+            let reservation = mailbox.listen(pk.clone(), addr.ip(), 1).await;
+            assert!(reservation.is_some());
+            let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
+            assert!(mailbox.connect(pk.clone(), peer_mailbox).await);
+
+            // A set that registers a new suite keeps the connection.
+            oracle.track_suites(1, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+            assert!(peer_rx.next().now_or_never().is_none());
+
+            // The next set evicts the one that registered the connection's suite.
+            oracle.track_suites(2, suited(&pk, addr, 2));
+            assert!(matches!(peer_rx.next().await, Some(peer::Message::Kill)));
+
+            // The peer is next accepted under the remaining suite alone.
+            drop(reservation);
+            assert_eq!(mailbox.acceptable(pk, addr.ip()).await, [2]);
+        });
+    }
+
+    /// Checks that a connection under a suite that later peer sets keep registering stays open
+    /// when an older set with another suite is evicted.
+    #[test]
+    fn test_connection_survives_eviction_of_another_suite() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+
+            // Connect to the peer under the suite of its latest set.
+            oracle.track_suites(0, suited(&pk, addr, 1));
+            listener_receiver.next().await.unwrap();
+            oracle.track_suites(1, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+            let reservation = mailbox.listen(pk.clone(), addr.ip(), 2).await;
+            assert!(reservation.is_some());
+            let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
+            assert!(mailbox.connect(pk.clone(), peer_mailbox).await);
+
+            // Evict the set that registered the other suite.
+            oracle.track_suites(2, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+            assert!(peer_rx.next().now_or_never().is_none());
+        });
+    }
+
+    /// Checks that a reservation made under a suite cannot connect once the peer set that
+    /// registered the suite is evicted.
+    #[test]
+    fn test_reserved_peer_refused_on_connect_after_suite_evicted() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+
+            // Reserve a dial under the first suite.
+            oracle.track_suites(0, suited(&pk, addr, 1));
+            listener_receiver.next().await.unwrap();
+            let (_reservation, _, suite) =
+                mailbox.dial(pk.clone()).await.expect("peer must reserve");
+            assert_eq!(suite, 1);
+
+            // Evict the suite before the dial connects.
+            oracle.track_suites(1, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+            oracle.track_suites(2, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+            let (peer_mailbox, _) = peer::Mailbox::new(NZUsize!(1));
+            assert!(
+                !mailbox.connect(pk, peer_mailbox).await,
+                "connect rejection is signaled by dropping the reply"
+            );
+        });
+    }
+
+    /// Checks that an inbound handshake admitted under a suite cannot reserve the peer once the
+    /// peer set that registered the suite is evicted.
+    #[test]
+    fn test_inbound_suite_rejected_after_eviction() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+
+            // Admit the peer under the first suite.
+            oracle.track_suites(0, suited(&pk, addr, 1));
+            listener_receiver.next().await.unwrap();
+            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [1]);
+
+            // Evict the suite while the handshake runs.
+            oracle.track_suites(1, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+            oracle.track_suites(2, suited(&pk, addr, 2));
+            listener_receiver.next().await.unwrap();
+            assert!(
+                mailbox.listen(pk.clone(), addr.ip(), 1).await.is_none(),
+                "inbound handshake under an evicted suite must be rejected"
+            );
+            assert!(mailbox.listen(pk, addr.ip(), 2).await.is_some());
+        });
+    }
+
+    /// Checks that overwriting a peer's address keeps its suites.
+    #[test]
+    fn test_overwrite_keeps_suites() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
+            let pk = new_signer_and_pk(1).1;
+            let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
+            let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 1002);
+
+            oracle.track_suites(0, suited(&pk, addr_a, 7));
+            listener_receiver.next().await.unwrap();
+            oracle.overwrite([(pk.clone(), addr_b.into())].try_into().unwrap());
+            listener_receiver.next().await.unwrap();
+
+            assert!(mailbox.acceptable(pk.clone(), addr_a.ip()).await.is_empty());
+            assert_eq!(mailbox.acceptable(pk, addr_b.ip()).await, [7]);
         });
     }
 }

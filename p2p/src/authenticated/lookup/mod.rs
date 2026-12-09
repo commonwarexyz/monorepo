@@ -1,7 +1,7 @@
 //! Communicate with a fixed set of authenticated peers with known addresses.
 //!
 //! `lookup` provides multiplexed communication between fully-connected peers
-//! identified by a developer-specified cryptographic identity (i.e. BLS, ed25519, etc.).
+//! identified by a developer-specified name, usually a public key (i.e. BLS, ed25519, etc.).
 //! Unlike `discovery`, peers in `lookup` don't use a discovery mechanism to find each other;
 //! each peer's address is supplied by the application layer.
 //!
@@ -18,24 +18,90 @@
 //! authenticates peers and supplies their message streams. The upgrader defines the
 //! type that names a peer and supplies the local identity.
 //!
+//! A name is how the application addresses a peer, what a peer set maps to an address and a
+//! suite, and what a dialer claims before it authenticates:
+//!
+//! ```text
+//!   name --(tracked peer sets)--> address, suites --(upgrader)--> authenticated connection
+//! ```
+//!
+//! `lookup` only compares, orders, and encodes a name, so any fixed-size byte string
+//! ([`Array`](commonware_utils::Array)) can be one. With
+//! [`SakeCups`](commonware_stream::SakeCups) the suite says which key the peer must hold. The
+//! name is that key, or it is a label and the suite carries the key, so a peer can keep its name
+//! while its key changes:
+//!
+//! ```text
+//!   name    address          suite
+//!   K       1.2.3.4:9000     keyed, versions
+//!   N       1.2.3.4:9001     labeled, key K'
+//! ```
+//!
+//! The peer sets are the only source of the key for a label, so every peer must register the
+//! same one. A listener accepts a dialer only under a key that one of its tracked peer sets
+//! gives the name the dialer claims. With `SakeCups`,
+//! [`AddressableManager::track`](crate::AddressableManager::track) registers each peer as named
+//! by its key.
+//!
+//! SAKE V0 and V1 leave names out of the handshake, so a connection completes under them only
+//! between two peers that each hold the key they are named by. A connection with a label on either
+//! side runs SAKE V2 and commits both names ([`sake::Suite`](commonware_stream::sake::Suite)). Two
+//! peers connect only if both derive the same version, so every peer registers a given peer's kind
+//! of suite alike.
+//!
 //! ## Discovery
 //!
 //! This module operates under the assumption that all peers are aware of and synchronized on
-//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps to a
-//! list of peer `PublicKey`/`SocketAddr` pairs (`(u64, Vec<(PublicKey, SocketAddr)>)`).
+//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps peer
+//! names (`Array`) to addresses (`Address`).
 //!
-//! On startup, the application supplies the initial set of peers. The [`Oracle`] implements
+//! On startup, the application supplies the initial set of peers. When the suite follows from a
+//! peer's name (`S: Named<N>`), the [`Oracle`] implements
 //! [`AddressableManager`](crate::AddressableManager) which provides two ways to update peer addresses:
 //!
 //! - [`AddressableManager::track`](crate::AddressableManager::track): Track a new peer set at a
 //!   monotonically increasing index. Use this when the peer set composition changes (peers added/removed).
-//!   This accepts either a list of primary peers or an
-//!   [`AddressableTrackedPeers`](crate::AddressableTrackedPeers) value containing both primary and
+//!   This accepts either a list of primary peers or a
+//!   [`TrackedPeers`](crate::TrackedPeers) value containing both primary and
 //!   secondary peers.
 //! - [`AddressableManager::overwrite`](crate::AddressableManager::overwrite): Update multiple
 //!   peers' addresses in-place without creating a new peer set. Use this when only peer IPs change but
 //!   the peer set composition stays the same. Peers not in the directory (or unchanged) are silently skipped (so the application doesn't
 //!   need to remember what their last submitted peer set was).
+//!
+//! An upgrader with more than one way to connect names a
+//! [`Suite`](commonware_stream::Upgrader::Suite) for each peer. [`Oracle::track_suites`]
+//! registers it with the peer's address, so two peers agree on how to connect without negotiating:
+//!
+//! ```text
+//!   dialer                                   listener
+//!     | suite = latest set[listener]            |
+//!     |-- claimed name ----------------------->| suites = tracked sets[claimed name]
+//!     |<------- handshake under the suite ---->| finds the suite the dialer used
+//! ```
+//!
+//! A peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
+//! under the suite of the latest set that names it and accepted under the suite of any tracked
+//! set, so two peers that register a new suite at different times stay connected. Addresses
+//! registered through [`AddressableManager::track`](crate::AddressableManager::track) carry the
+//! suite that follows from each peer's name ([`Named`]).
+//!
+//! A connection keeps running under an older suite while a tracked set registers that suite for
+//! the peer. Once the last such set is evicted, the connection closes. The next dial to the peer
+//! runs under the latest suite, and the peer may connect again under any suite that a tracked set
+//! still registers:
+//!
+//! ```text
+//!   tracked sets      set 5: P -> A      set 6: P -> B
+//!   connected to P    under A
+//!   set 5 evicted     A closed, then dial P under B, or accept P under B
+//! ```
+//!
+//! A connection under a suite preferred over the suite last reserved does not wait for
+//! `peer_connection_cooldown` once the peer has no connection. While a connection under an older
+//! suite is held, the peer is neither dialed nor offered a newer suite, even when both suites are
+//! registered. While the tracked sets stay the same, a peer accepted under `n` suites is reserved
+//! at most `n` times within one cooldown.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -44,6 +110,50 @@
 //!
 //! Any inbound connection attempts from an IP address that is not in the union of all registered
 //! primary or secondary peers will be rejected.
+//!
+//! ## Suite Overlap
+//!
+//! A suite stays accepted for a peer while a tracked set registers it, whatever suites newer
+//! sets register, and no timer ends this overlap. With `tracked_peer_sets = n`, a set is
+//! evicted when the `n`-th set after it is tracked:
+//!
+//! ```text
+//!   n = 2      tracked sets              accepted from P while P has no connection
+//!   track 5    5: P -> A                 A
+//!   track 6    5: P -> A    6: P -> B    B, A
+//!   track 7    6: P -> B    7: P -> B    B
+//! ```
+//!
+//! During the overlap:
+//!
+//! - A peer without a connection is accepted under every suite a tracked set registers for it,
+//!   so its name is as strong as the weakest of those suites. Whoever can complete the
+//!   handshake of the old suite from an address the peer is accepted from can connect under the
+//!   name while the peer has no connection.
+//! - A peer that is behind dials the old suite, which the peers ahead of it refuse once they
+//!   evict the old sets. They reach it only if it already accepts the suite they dial under.
+//!   They do not reach a peer they never dial, which stays cut off until it tracks the newer
+//!   sets: a secondary peer or a peer whose address cannot be reached.
+//!   So register the next suite before the change, in a set older than the one that carries the
+//!   current suite, and track enough sets to keep both. After a restart, register a set that
+//!   gives the peer the next suite again.
+//!
+//! A suite also carries what the two ends of a connection must run alike. With `SakeCups`
+//! that is the SAKE version and the CUPS version. The two ends must also run the same KEM, which
+//! `SakeCups` fixes in its type. Each end uses the suites it registers for the other:
+//!
+//! ```text
+//!   X dials Y      X runs the suite X registers for Y
+//!                  Y accepts under a suite Y registers for X
+//! ```
+//!
+//! A peer set that every node registers alike must therefore give all peers that connect to
+//! each other the same versions. To move one peer at a time, each node registers its
+//! own sets, with the new suite for the peers it runs that suite with. A mismatch fails the
+//! handshake, often with the error a wrong key gives. Two ends that differ only in CUPS version
+//! complete the handshake and then fail to open each other's records. The listener logs a failed
+//! handshake with the claimed name and the suites it offered, and the dialer with the suite it
+//! ran, both at debug level.
 //!
 //! ## Messages
 //!
@@ -83,6 +193,7 @@
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
+//!   A reservation under a suite preferred over the suite last reserved does not wait for it.
 //! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
 //!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
 //!   with the number of connected peers.
@@ -225,8 +336,8 @@ pub use network::Network;
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, AddressableTrackedPeers, CheckedSender as _, Ingress,
-        LimitedSender as _, Provider, Receiver, Recipients, Sender,
+        Address, AddressableManager, CheckedSender as _, Ingress, LimitedSender as _, Provider,
+        Receiver, Recipients, Sender, TrackedPeers,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
             relay::Relay,
@@ -1568,7 +1679,7 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<_, _>>> = (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -1789,7 +1900,7 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<_, _>>> = (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -2618,7 +2729,7 @@ mod tests {
 
         listener_oracle.track(
             0,
-            AddressableTrackedPeers::new(
+            TrackedPeers::new(
                 Map::<_, Address>::try_from([(listener_key.clone(), listener_address.into())])
                     .unwrap(),
                 Map::<_, Address>::try_from([(dialer_key.clone(), dialer_address.into())]).unwrap(),
@@ -2794,7 +2905,7 @@ mod tests {
         local: (ed25519::PublicKey, SocketAddr),
         peers: impl IntoIterator<Item = (ed25519::PublicKey, SocketAddr)>,
         dial_peers: bool,
-    ) -> AddressableTrackedPeers<ed25519::PublicKey> {
+    ) -> TrackedPeers<Map<ed25519::PublicKey, Address>> {
         let peers = peers
             .into_iter()
             .map(|(key, address)| (key, address.into()))
@@ -2806,7 +2917,7 @@ mod tests {
         } else {
             peers
         };
-        AddressableTrackedPeers::new(
+        TrackedPeers::new(
             Map::try_from(primary).unwrap(),
             Map::try_from(secondary).unwrap(),
         )
