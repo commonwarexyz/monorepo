@@ -7,7 +7,7 @@ use crate::{
     state::StateDiff,
     types::{
         AccountRecord, Block, CONSENSUS_NAMESPACE, DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT,
-        DEFAULT_CHAIN_ID, Receipt,
+        DEFAULT_CHAIN_ID, MAX_BLOCK_BODY_BYTES, Receipt,
     },
 };
 use ahash::AHashMap;
@@ -110,6 +110,8 @@ pub struct GenesisState<P: PublicKey> {
     pub chain_id: u64,
     /// Block gas limit.
     pub block_gas_limit: u64,
+    /// Maximum encoded transaction body bytes selected per block.
+    pub max_block_body_bytes: usize,
     /// Minimum base fee (in wei).
     pub base_fee: u128,
     /// Genesis timestamp in Unix seconds.
@@ -128,6 +130,7 @@ impl<P: PublicKey> GenesisState<P> {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
             block_gas_limit: DEFAULT_BLOCK_GAS_LIMIT,
+            max_block_body_bytes: MAX_BLOCK_BODY_BYTES,
             base_fee: DEFAULT_BASE_FEE,
             timestamp: 0,
             admin,

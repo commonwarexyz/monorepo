@@ -14,7 +14,7 @@ pub mod validate;
 
 use crate::{
     metrics::MempoolMetrics,
-    types::{HashChainKeyRegistry, SignedTx, VerifiedTx},
+    types::{HASH_CHAIN_SIG_SIZE, HashChainKeyRegistry, SignedTx, VerifiedTx},
 };
 use ahash::{AHashMap, AHashSet};
 use alloy_primitives::Address;
@@ -125,9 +125,9 @@ impl MempoolConfig {
                 },
                 block_gas_limit,
             },
-            max_txs: 1_048_576,
+            max_txs: 524_288,
             max_txs_per_sender: 16_384,
-            max_bytes: 512 * 1024 * 1024,
+            max_bytes: 256 * 1024 * 1024,
             replacement_bump_percent: 10,
         }
     }
@@ -176,6 +176,28 @@ struct MempoolShared<H: Hasher> {
     total_senders: AtomicUsize,
     fee_state: AtomicU64,
     select_cursor: AtomicUsize,
+}
+
+/// RAII capacity reservation acquired before signature verification so
+/// backpressured HTTP batches reject in microseconds without wasting CPU.
+pub struct MempoolReservation<H: Hasher> {
+    shared: Arc<MempoolShared<H>>,
+    txs: usize,
+    bytes: usize,
+    active: bool,
+}
+
+impl<H: Hasher> Drop for MempoolReservation<H> {
+    fn drop(&mut self) {
+        if self.active {
+            self.shared
+                .total_txs
+                .fetch_sub(self.txs, AtomicOrdering::Release);
+            self.shared
+                .total_bytes
+                .fetch_sub(self.bytes, AtomicOrdering::Release);
+        }
+    }
 }
 
 /// Thread-safe handle to the sharded closed local transaction mempool.
@@ -460,6 +482,48 @@ impl<H: Hasher> Mempool<H> {
                 <= self.config.max_bytes
     }
 
+    /// Atomically reserves mempool capacity for an incoming batch before
+    /// signature verification. Dropping the returned guard releases capacity.
+    pub fn try_reserve(&self, tx_count: usize, bytes: usize) -> Option<MempoolReservation<H>> {
+        if tx_count == 0 {
+            return Some(MempoolReservation {
+                shared: Arc::clone(&self.shared),
+                txs: 0,
+                bytes: 0,
+                active: false,
+            });
+        }
+        if self
+            .shared
+            .total_txs
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
+                (cur.saturating_add(tx_count) <= self.config.max_txs).then(|| cur + tx_count)
+            })
+            .is_err()
+        {
+            return None;
+        }
+        if self
+            .shared
+            .total_bytes
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
+                (cur.saturating_add(bytes) <= self.config.max_bytes).then(|| cur + bytes)
+            })
+            .is_err()
+        {
+            self.shared
+                .total_txs
+                .fetch_sub(tx_count, AtomicOrdering::Release);
+            return None;
+        }
+        Some(MempoolReservation {
+            shared: Arc::clone(&self.shared),
+            txs: tx_count,
+            bytes,
+            active: true,
+        })
+    }
+
     /// Inserts a batch of already-verified transactions grouped by sender shard
     /// so concurrent HTTP ingress workers avoid global mutex contention.
     pub fn insert_verified_batch(
@@ -471,35 +535,35 @@ impl<H: Hasher> Mempool<H> {
         }
         let batch_len = verified.len();
         let batch_bytes: usize = verified.iter().map(|(_, sz)| *sz).sum();
+        let Some(reservation) = self.try_reserve(batch_len, batch_bytes) else {
+            self.metrics.rejected_total.inc_by(batch_len as u64);
+            return Err(MempoolError::PoolFull);
+        };
+        self.insert_verified_batch_reserved(verified, reservation)
+    }
 
-        // Atomically reserve full batch capacity up front so concurrent HTTP
-        // ingress threads either admit the whole batch or return PoolFull (429),
-        // never partially admitting a batch and creating sender nonce gaps.
-        if self
-            .shared
-            .total_txs
-            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
-                (cur.saturating_add(batch_len) <= self.config.max_txs).then(|| cur + batch_len)
-            })
-            .is_err()
-        {
-            self.metrics.rejected_total.inc_by(batch_len as u64);
-            return Err(MempoolError::PoolFull);
-        }
-        if self
-            .shared
-            .total_bytes
-            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
-                (cur.saturating_add(batch_bytes) <= self.config.max_bytes)
-                    .then(|| cur + batch_bytes)
-            })
-            .is_err()
-        {
-            self.shared
-                .total_txs
-                .fetch_sub(batch_len, AtomicOrdering::Release);
-            self.metrics.rejected_total.inc_by(batch_len as u64);
-            return Err(MempoolError::PoolFull);
+    /// Inserts a batch using a pre-acquired [`MempoolReservation`], reconciling
+    /// the reserved counters with the exact accepted transaction count and bytes.
+    pub fn insert_verified_batch_reserved(
+        &self,
+        verified: Vec<(VerifiedTx<H>, usize)>,
+        mut reservation: MempoolReservation<H>,
+    ) -> Result<(usize, usize, Option<H::Digest>), MempoolError> {
+        let batch_len = reservation.txs;
+        let batch_bytes = reservation.bytes;
+        reservation.active = false;
+        if verified.is_empty() {
+            if batch_len > 0 {
+                self.shared
+                    .total_txs
+                    .fetch_sub(batch_len, AtomicOrdering::Release);
+            }
+            if batch_bytes > 0 {
+                self.shared
+                    .total_bytes
+                    .fetch_sub(batch_bytes, AtomicOrdering::Release);
+            }
+            return Ok((0, 0, None));
         }
 
         // Group entries by shard so each touched shard mutex is acquired once.
@@ -629,7 +693,7 @@ impl<H: Hasher> Mempool<H> {
 
         let fee_state = self.shared.fee_state.load(AtomicOrdering::Relaxed);
         if fee_state != FEE_UNSET && fee_state != FEE_MIXED {
-            const SELECT_WAVE_SHARDS: usize = 8;
+            const SELECT_WAVE_SHARDS: usize = 16;
             let start = self.shared.select_cursor.load(AtomicOrdering::Relaxed) & (NUM_SHARDS - 1);
             let ordered_shards: [usize; NUM_SHARDS] =
                 std::array::from_fn(|offset| (start + offset) & (NUM_SHARDS - 1));
@@ -638,6 +702,7 @@ impl<H: Hasher> Mempool<H> {
             let mut used_gas = 0u64;
             let mut used_bytes = 0usize;
             let mut min_gas_seen = u64::MAX;
+            let mut min_bytes_seen = usize::MAX;
             let mut consecutive_skips = 0usize;
             let mut shards_with_depth: Vec<(usize, Vec<(Address, u64)>)> = Vec::new();
             let mut full = false;
@@ -695,6 +760,7 @@ impl<H: Hasher> Mempool<H> {
                     }
                     for (tx, tx_gas, sz) in group.picked {
                         min_gas_seen = min_gas_seen.min(tx_gas);
+                        min_bytes_seen = min_bytes_seen.min(sz);
                         if used_gas.saturating_add(tx_gas) <= gas_limit
                             && used_bytes.saturating_add(sz) <= max_body_bytes
                         {
@@ -704,6 +770,7 @@ impl<H: Hasher> Mempool<H> {
                             consecutive_skips = 0;
                             if selected.len() >= max_txs
                                 || used_gas.saturating_add(21_000) > gas_limit
+                                || used_bytes.saturating_add(HASH_CHAIN_SIG_SIZE) > max_body_bytes
                             {
                                 next_cursor = (start + wave_base + pos + 1) & (NUM_SHARDS - 1);
                                 full = true;
@@ -712,7 +779,8 @@ impl<H: Hasher> Mempool<H> {
                         } else {
                             consecutive_skips += 1;
                             if consecutive_skips >= 64
-                                && used_gas.saturating_add(min_gas_seen) > gas_limit
+                                && (used_gas.saturating_add(min_gas_seen) > gas_limit
+                                    || used_bytes.saturating_add(min_bytes_seen) > max_body_bytes)
                             {
                                 next_cursor = (start + wave_base + pos + 1) & (NUM_SHARDS - 1);
                                 full = true;
@@ -740,17 +808,25 @@ impl<H: Hasher> Mempool<H> {
             } else {
                 min_gas_seen.max(21_000)
             };
+            let min_fit_bytes = if min_bytes_seen == usize::MAX {
+                HASH_CHAIN_SIG_SIZE
+            } else {
+                min_bytes_seen.max(HASH_CHAIN_SIG_SIZE)
+            };
             if !full
                 && selected.len() < max_txs
                 && used_gas.saturating_add(min_fit_gas) <= gas_limit
+                && used_bytes.saturating_add(min_fit_bytes) <= max_body_bytes
                 && !shards_with_depth.is_empty()
             {
                 let rem_txs = max_txs.saturating_sub(selected.len());
                 let rem_gas_txs = (gas_limit.saturating_sub(used_gas) / min_fit_gas) as usize;
+                let rem_byte_txs = max_body_bytes.saturating_sub(used_bytes) / min_fit_bytes;
                 let deeper_sender_count: usize =
                     shards_with_depth.iter().map(|(_, v)| v.len()).sum();
                 let max_per_sender = rem_txs
                     .min(rem_gas_txs)
+                    .min(rem_byte_txs)
                     .div_ceil(deeper_sender_count.max(1))
                     .saturating_add(2)
                     .clamp(1, 64);
@@ -785,6 +861,7 @@ impl<H: Hasher> Mempool<H> {
                 while !full
                     && selected.len() < max_txs
                     && used_gas.saturating_add(min_fit_gas) <= gas_limit
+                    && used_bytes.saturating_add(min_fit_bytes) <= max_body_bytes
                 {
                     let mut progressed = false;
                     for q in &flat_queues {
@@ -801,13 +878,16 @@ impl<H: Hasher> Mempool<H> {
                             depth_skips = 0;
                             if selected.len() >= max_txs
                                 || used_gas.saturating_add(21_000) > gas_limit
+                                || used_bytes.saturating_add(HASH_CHAIN_SIG_SIZE) > max_body_bytes
                             {
                                 full = true;
                                 break;
                             }
                         } else {
                             depth_skips += 1;
-                            if depth_skips >= 64 && used_gas.saturating_add(min_fit_gas) > gas_limit
+                            if depth_skips >= 64
+                                && (used_gas.saturating_add(min_fit_gas) > gas_limit
+                                    || used_bytes.saturating_add(min_fit_bytes) > max_body_bytes)
                             {
                                 full = true;
                                 break;

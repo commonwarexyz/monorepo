@@ -14,6 +14,7 @@
 //! degrade substantially (each conflicting key may contain the desired value).
 
 use crate::translator::Translator;
+use commonware_parallel::Strategy;
 use commonware_runtime::Metrics;
 
 mod storage;
@@ -185,6 +186,40 @@ pub trait Unordered: Send + Sync {
 
     /// Remove all values associated with a translated key.
     fn remove(&mut self, key: &[u8]);
+
+    /// Applies a batch of `(key, old_value, new_value)` updates using `strategy` to parallelize
+    /// across disjoint internal partitions when supported.
+    #[allow(clippy::type_complexity)]
+    fn apply_batch_updates<S: Strategy>(
+        &mut self,
+        updates: &[(&[u8], Option<Self::Value>, Option<Self::Value>)],
+        _strategy: &S,
+    ) where
+        Self::Value: Copy + PartialEq,
+    {
+        for &(key, old_val, new_val) in updates {
+            match (old_val, new_val) {
+                (Some(old), Some(new)) => {
+                    let mut cursor = self.get_mut(key).expect("key should be known to exist");
+                    assert!(
+                        cursor.find(|&val| val == old),
+                        "known key with given old_loc should have been found"
+                    );
+                    cursor.update(new);
+                }
+                (None, Some(new)) => self.insert(key, new),
+                (Some(old), None) => {
+                    let mut cursor = self.get_mut(key).expect("key should be known to exist");
+                    assert!(
+                        cursor.find(|&val| val == old),
+                        "known key with given old_loc should have been found"
+                    );
+                    cursor.delete();
+                }
+                (None, None) => {}
+            }
+        }
+    }
 
     /// Returns the number of translated keys in the index.
     #[cfg(test)]

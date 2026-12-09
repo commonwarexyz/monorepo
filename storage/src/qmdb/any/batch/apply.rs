@@ -87,18 +87,34 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
         index: &mut I,
         bitmap: &mut bitmap::Prunable<N>,
         db_size: u64,
+        strategy: &S,
     ) {
+        const PARALLEL_THRESHOLD: usize = 512;
         let tip = *self.bounds.tip.size;
         bitmap.extend_to(tip);
 
         if self.ancestor_diffs.is_empty() {
-            // With no ancestors there is nothing to merge and no fixups to look up, so each chunk
-            // of the diff is probed and then applied.
-            for chunk in self.diff.chunks(PROBE_CHUNK) {
-                probe_index(index, chunk.iter().map(|(key, _)| key));
-                for (key, entry) in chunk {
-                    apply_diff(index, bitmap, key.as_ref(), entry, entry.base_old_loc());
+            if self.diff.len() < PARALLEL_THRESHOLD {
+                for chunk in self.diff.chunks(PROBE_CHUNK) {
+                    probe_index(index, chunk.iter().map(|(key, _)| key));
+                    for (key, entry) in chunk {
+                        apply_diff(index, bitmap, key.as_ref(), entry, entry.base_old_loc());
+                    }
                 }
+            } else {
+                let mut updates = Vec::with_capacity(self.diff.len());
+                for (key, entry) in self.diff.iter() {
+                    let old_loc = entry.base_old_loc();
+                    let new_loc = entry.loc();
+                    if let Some(loc) = new_loc {
+                        bitmap.set_bit(*loc, true);
+                    }
+                    if let Some(loc) = old_loc {
+                        bitmap.set_bit(*loc, false);
+                    }
+                    updates.push((key.as_ref(), old_loc, new_loc));
+                }
+                index.apply_batch_updates(&updates, strategy);
             }
         } else {
             // Already-applied ancestors supply prior locations, and unapplied ones merge with this
@@ -109,49 +125,108 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
                 .ancestors
                 .partition_point(|ancestor| ancestor.size > db_size);
             let (pending, applied) = self.ancestor_diffs.split_at(split);
-            let mut resolver = DiffCursors::new(applied.iter().map(|diff| diff.as_slice()));
-            let mut base_locs = self.ancestor_base_locs.iter().peekable();
-            let mut merge = DiffMerge::new(
-                iter::once(self.diff.as_slice()).chain(pending.iter().map(|diff| diff.as_slice())),
-            )
-            .map(|(key, entry)| {
-                // Merged keys ascend, so the boundary cursor only moves forward.
-                while base_locs
-                    .peek()
-                    .is_some_and(|(candidate, _)| candidate < key)
-                {
-                    base_locs.next();
-                }
 
-                // This entry replaces the key's current location in the index, which is, in order:
-                // - the newest write of an ancestor the database has applied, from `resolver`,
-                // - else the location saved in `ancestor_base_locs` if that ancestor was dropped,
-                // - else `base_old_loc`, where the key was when the chain began.
-                let old = resolver
-                    .resolve(key)
-                    .map(DiffEntry::loc)
-                    .or_else(|| {
-                        base_locs
-                            .next_if(|(candidate, _)| candidate == key)
-                            .map(|(_, loc)| *loc)
-                    })
-                    .unwrap_or_else(|| entry.base_old_loc());
-                (key, entry, old)
-            });
+            if pending.is_empty() && self.diff.len() >= PARALLEL_THRESHOLD {
+                let diff_slice = self.diff.as_slice();
+                let base_locs_slice = self.ancestor_base_locs.as_slice();
+                #[allow(clippy::type_complexity)]
+                let parts: Vec<Vec<(&[u8], Option<Location<F>>, Option<Location<F>>)>> = strategy
+                    .run_batches(
+                        diff_slice.len(),
+                        commonware_utils::NZUsize!(256),
+                        64,
+                        |batches| {
+                            batches.map_collect_vec(
+                                |ranges| ranges,
+                                |range| {
+                                    let sub = &diff_slice[range];
+                                    let first_key = &sub[0].0;
+                                    let mut resolver = DiffCursors::new_from(
+                                        applied.iter().map(|d| d.as_slice()),
+                                        first_key,
+                                    );
+                                    let mut base_idx = base_locs_slice
+                                        .partition_point(|(candidate, _)| candidate < first_key);
+                                    let mut out = Vec::with_capacity(sub.len());
+                                    for (key, entry) in sub {
+                                        while base_idx < base_locs_slice.len()
+                                            && &base_locs_slice[base_idx].0 < key
+                                        {
+                                            base_idx += 1;
+                                        }
+                                        let old = resolver
+                                            .resolve(key)
+                                            .map(DiffEntry::loc)
+                                            .or_else(|| {
+                                                if base_idx < base_locs_slice.len()
+                                                    && &base_locs_slice[base_idx].0 == key
+                                                {
+                                                    let loc = base_locs_slice[base_idx].1;
+                                                    base_idx += 1;
+                                                    Some(loc)
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or_else(|| entry.base_old_loc());
+                                        out.push((key.as_ref(), old, entry.loc()));
+                                    }
+                                    out
+                                },
+                            )
+                        },
+                    );
+                let mut updates = Vec::with_capacity(self.diff.len());
+                for part in parts {
+                    for &(_key, old_loc, new_loc) in &part {
+                        if let Some(loc) = new_loc {
+                            bitmap.set_bit(*loc, true);
+                        }
+                        if let Some(loc) = old_loc {
+                            bitmap.set_bit(*loc, false);
+                        }
+                    }
+                    updates.extend(part);
+                }
+                index.apply_batch_updates(&updates, strategy);
+            } else {
+                let mut resolver = DiffCursors::new(applied.iter().map(|diff| diff.as_slice()));
+                let mut base_locs = self.ancestor_base_locs.iter().peekable();
+                let merge = DiffMerge::new(
+                    iter::once(self.diff.as_slice())
+                        .chain(pending.iter().map(|diff| diff.as_slice())),
+                )
+                .map(|(key, entry)| {
+                    while base_locs
+                        .peek()
+                        .is_some_and(|(candidate, _)| candidate < key)
+                    {
+                        base_locs.next();
+                    }
+                    let old = resolver
+                        .resolve(key)
+                        .map(DiffEntry::loc)
+                        .or_else(|| {
+                            base_locs
+                                .next_if(|(candidate, _)| candidate == key)
+                                .map(|(_, loc)| *loc)
+                        })
+                        .unwrap_or_else(|| entry.base_old_loc());
+                    (key, entry, old)
+                });
 
-            // Prior locations come from the diffs alone, so a chunk of merged entries is resolved
-            // and probed before any of it is applied, as the diff's chunks are above.
-            let mut chunk = Vec::with_capacity(PROBE_CHUNK);
-            loop {
-                chunk.clear();
-                chunk.extend(merge.by_ref().take(PROBE_CHUNK));
-                if chunk.is_empty() {
-                    break;
+                let mut updates = Vec::with_capacity(self.diff.len());
+                for (key, entry, old_loc) in merge {
+                    let new_loc = entry.loc();
+                    if let Some(loc) = new_loc {
+                        bitmap.set_bit(*loc, true);
+                    }
+                    if let Some(loc) = old_loc {
+                        bitmap.set_bit(*loc, false);
+                    }
+                    updates.push((key.as_ref(), old_loc, new_loc));
                 }
-                probe_index(index, chunk.iter().map(|(key, _, _)| *key));
-                for &(key, entry, old) in &chunk {
-                    apply_diff(index, bitmap, key.as_ref(), entry, old);
-                }
+                index.apply_batch_updates(&updates, strategy);
             }
         }
 
@@ -238,8 +313,8 @@ where
                 .iter()
                 .map(|diff| diff.len())
                 .sum::<usize>();
-        let index_job = strategy.spawn(work_hint, move |_| {
-            index_batch.apply_to_index(&mut index, &mut bitmap, db_size);
+        let index_job = strategy.spawn(work_hint, move |strategy| {
+            index_batch.apply_to_index(&mut index, &mut bitmap, db_size, &strategy);
             (index, bitmap)
         });
 

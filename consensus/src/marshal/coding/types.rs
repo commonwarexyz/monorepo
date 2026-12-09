@@ -181,11 +181,12 @@ impl<B: Block, C: Scheme, H: Hasher> CodedBlock<B, C, H> {
         config: CodingConfig,
         strategy: &impl Strategy,
     ) -> Result<(C::Commitment, Vec<C::Shard>), C::Error> {
-        let mut buf = Vec::with_capacity(inner.encode_size() + config.encode_size());
-        inner.write(&mut buf);
-        config.write(&mut buf);
+        let mut builder =
+            commonware_runtime::iobuf::Builder::new(inner.encode_inline_size() + config.encode_size());
+        inner.write_bufs(&mut builder);
+        config.write(&mut builder);
 
-        C::encode(&config, buf.as_slice(), strategy)
+        C::encode(&config, builder.finish(), strategy)
     }
 
     /// Creates a [`CodedBlock`] from a [`Block`] and its precomputed [`Commitment`].

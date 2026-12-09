@@ -729,12 +729,11 @@ where
                 self.execution.databases.readers(),
             )
             .await;
-        self.execution.databases.apply(batch).await;
-        let barrier = if start_barrier {
-            Some(self.execution.databases.finalize().await)
-        } else {
-            None
-        };
+        let barrier = self
+            .execution
+            .databases
+            .apply_and_finalize(batch, start_barrier)
+            .await;
         self.app
             .finalized(
                 (context.child("finalized"), block.context()),

@@ -12,6 +12,7 @@ use crate::types::{
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
+    BufsMut,
     Buf, Encode as _, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg, Read,
     ReadExt as _, Write,
 };
@@ -200,6 +201,9 @@ pub struct Block<H: Hasher, P: PublicKey, C: CodingScheme> {
     /// Optional pre-encoded bytes for transactions computed in parallel during
     /// proposal so Reed-Solomon coding avoids a serial re-encode pass.
     pub(crate) preencoded_txs: Option<Bytes>,
+    /// Cached encoded byte length of `transactions` so `encode_size()` stays O(1)
+    /// on decoded follower blocks without walking all transactions.
+    pub(crate) encoded_txs_len: Option<(usize, usize)>,
 }
 
 impl<H: Hasher, P: PublicKey, C: CodingScheme> Clone for Block<H, P, C> {
@@ -208,6 +212,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme> Clone for Block<H, P, C> {
             header: self.header.clone(),
             transactions: self.transactions.clone(),
             preencoded_txs: self.preencoded_txs.clone(),
+            encoded_txs_len: self.encoded_txs_len,
         }
     }
 }
@@ -275,6 +280,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme> Block<H, P, C> {
             },
             transactions: Vec::new(),
             preencoded_txs: None,
+            encoded_txs_len: Some((0, 0usize.encode_size())),
         }
     }
 
@@ -365,6 +371,15 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme> Write for Block<H, P, C> {
             self.transactions.write(buf);
         }
     }
+
+    fn write_bufs(&self, buf: &mut impl BufsMut) {
+        self.header.write_bufs(buf);
+        if let Some(ref preencoded) = self.preencoded_txs {
+            buf.push(preencoded.clone());
+        } else {
+            self.transactions.write_bufs(buf);
+        }
+    }
 }
 
 impl<H: Hasher, P: PublicKey, C: CodingScheme> EncodeSize for Block<H, P, C> {
@@ -372,8 +387,21 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme> EncodeSize for Block<H, P, C> {
         let txs_size = self
             .preencoded_txs
             .as_ref()
-            .map_or_else(|| self.transactions.encode_size(), Bytes::len);
+            .map(Bytes::len)
+            .or_else(|| {
+                self.encoded_txs_len
+                    .and_then(|(count, len)| (count == self.transactions.len()).then_some(len))
+            })
+            .unwrap_or_else(|| self.transactions.encode_size());
         self.header.encode_size() + txs_size
+    }
+
+    fn encode_inline_size(&self) -> usize {
+        if self.preencoded_txs.is_some() {
+            self.header.encode_inline_size()
+        } else {
+            self.header.encode_inline_size() + self.transactions.encode_inline_size()
+        }
     }
 }
 
@@ -382,12 +410,15 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme> Read for Block<H, P, C> {
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
         let header = Header::read(buf)?;
+        let before = buf.remaining();
         let transactions =
             Vec::<SignedTx>::read_cfg(buf, &(RangeCfg::from(0..=MAX_BLOCK_TXS), ()))?;
+        let encoded_txs_len = Some((transactions.len(), before.saturating_sub(buf.remaining())));
         Ok(Self {
             header,
             transactions,
             preencoded_txs: None,
+            encoded_txs_len,
         })
     }
 }

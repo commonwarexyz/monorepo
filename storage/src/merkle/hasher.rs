@@ -41,9 +41,42 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
         nodes: [(Position<F>, &Self::Digest, &Self::Digest); 2],
     ) -> (Self::Digest, Self::Digest);
 
+    /// Computes digests for a slice of nodes in order, writing each into `out`.
+    ///
+    /// Must be equivalent to calling [`node_digest`](Self::node_digest) for each entry.
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        assert_eq!(nodes.len(), out.len());
+        let (pairs, rem) = nodes.as_chunks::<2>();
+        let (out_pairs, out_rem) = out.as_chunks_mut::<2>();
+        for (pair, dst) in pairs.iter().zip(out_pairs) {
+            let (l, r) = self.node_digest_pair([
+                (pair[0].0, &pair[0].1, &pair[0].2),
+                (pair[1].0, &pair[1].1, &pair[1].2),
+            ]);
+            *dst = [l, r];
+        }
+        if let ([(pos, left, right)], [dst]) = (rem, out_rem) {
+            *dst = self.node_digest(*pos, left, right);
+        }
+    }
+
     /// Computes the digest for a leaf given its position and the element it represents.
     fn leaf_digest(&self, pos: Position<F>, element: &[u8]) -> Self::Digest {
         self.hash(&[&(*pos).to_be_bytes(), element])
+    }
+
+    /// Computes digests for a slice of leaves in order, writing each into `out`.
+    ///
+    /// Must be equivalent to calling [`leaf_digest`](Self::leaf_digest) for each entry.
+    fn leaf_digest_many(&self, leaves: &[(Position<F>, &[u8])], out: &mut [Self::Digest]) {
+        assert_eq!(leaves.len(), out.len());
+        for ((pos, elem), dst) in leaves.iter().zip(out.iter_mut()) {
+            *dst = self.leaf_digest(*pos, elem);
+        }
     }
 
     /// Compute the digest of a byte slice.
@@ -225,6 +258,101 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             &Sequential,
         )
     }
+
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        assert_eq!(nodes.len(), out.len());
+        if <H::Digest as commonware_codec::FixedSize>::SIZE != 32 || nodes.len() < 4 {
+            let (pairs, rem) = nodes.as_chunks::<2>();
+            let (out_pairs, out_rem) = out.as_chunks_mut::<2>();
+            for (pair, dst) in pairs.iter().zip(out_pairs) {
+                let (l, r) = self.node_digest_pair([
+                    (pair[0].0, &pair[0].1, &pair[0].2),
+                    (pair[1].0, &pair[1].1, &pair[1].2),
+                ]);
+                *dst = [l, r];
+            }
+            if let ([(pos, left, right)], [dst]) = (rem, out_rem) {
+                *dst = self.node_digest(*pos, left, right);
+            }
+            return;
+        }
+        let mut offset = 0usize;
+        while offset < nodes.len() {
+            let rem = nodes.len() - offset;
+            if rem < 4 {
+                let tail_nodes = &nodes[offset..];
+                let tail_out = &mut out[offset..];
+                let (pairs, single) = tail_nodes.as_chunks::<2>();
+                let (out_pairs, out_single) = tail_out.as_chunks_mut::<2>();
+                for (pair, dst) in pairs.iter().zip(out_pairs) {
+                    let (l, r) = self.node_digest_pair([
+                        (pair[0].0, &pair[0].1, &pair[0].2),
+                        (pair[1].0, &pair[1].1, &pair[1].2),
+                    ]);
+                    *dst = [l, r];
+                }
+                if let ([(pos, left, right)], [dst]) = (single, out_single) {
+                    *dst = self.node_digest(*pos, left, right);
+                }
+                break;
+            }
+            let take = rem.min(16);
+            let mut bufs = [[0u8; 72]; 16];
+            for i in 0..take {
+                let (pos, ref left, ref right) = nodes[offset + i];
+                bufs[i][..8].copy_from_slice(&(*pos).to_be_bytes());
+                bufs[i][8..40].copy_from_slice(left.as_ref());
+                bufs[i][40..72].copy_from_slice(right.as_ref());
+            }
+            let digests = H::hash_many(&bufs[..take], &Sequential);
+            out[offset..offset + take].copy_from_slice(&digests);
+            offset += take;
+        }
+    }
+
+    fn leaf_digest_many(&self, leaves: &[(Position<F>, &[u8])], out: &mut [Self::Digest]) {
+        assert_eq!(leaves.len(), out.len());
+        if leaves.len() < 4 {
+            for ((pos, elem), dst) in leaves.iter().zip(out.iter_mut()) {
+                *dst = self.leaf_digest(*pos, elem);
+            }
+            return;
+        }
+        let mut offset = 0usize;
+        let mut scratch = alloc::vec::Vec::new();
+        let mut ranges = [(0usize, 0usize); 16];
+        while offset < leaves.len() {
+            let take = (leaves.len() - offset).min(16);
+            if take < 4 {
+                for ((pos, elem), dst) in
+                    leaves[offset..].iter().zip(out[offset..].iter_mut())
+                {
+                    *dst = self.leaf_digest(*pos, elem);
+                }
+                break;
+            }
+            scratch.clear();
+            for i in 0..take {
+                let (pos, elem) = leaves[offset + i];
+                let start = scratch.len();
+                scratch.extend_from_slice(&(*pos).to_be_bytes());
+                scratch.extend_from_slice(elem);
+                ranges[i] = (start, scratch.len());
+            }
+            let mut slices: [&[u8]; 16] = [&[]; 16];
+            for i in 0..take {
+                let (s, e) = ranges[i];
+                slices[i] = &scratch[s..e];
+            }
+            let digests = H::hash_many(&slices[..take], &Sequential);
+            out[offset..offset + take].copy_from_slice(&digests);
+            offset += take;
+        }
+    }
 }
 
 impl<F: Family, T: Hasher<F>> Hasher<F> for &T {
@@ -247,8 +375,20 @@ impl<F: Family, T: Hasher<F>> Hasher<F> for &T {
         (**self).node_digest(pos, left, right)
     }
 
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        (**self).node_digest_many(nodes, out);
+    }
+
     fn leaf_digest(&self, pos: Position<F>, element: &[u8]) -> Self::Digest {
         (**self).leaf_digest(pos, element)
+    }
+
+    fn leaf_digest_many(&self, leaves: &[(Position<F>, &[u8])], out: &mut [Self::Digest]) {
+        (**self).leaf_digest_many(leaves, out);
     }
 
     fn digest(&self, data: &[u8]) -> Self::Digest {

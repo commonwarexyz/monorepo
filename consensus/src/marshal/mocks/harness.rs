@@ -6,61 +6,72 @@
 use crate::{
     BoundedBlock, CertifiableBlock, Heightable, Reporter,
     marshal::{
-        Identifier,
+        Identifier, Update,
         ancestry::BlockProvider,
         coding::{
             Coding, shards,
             types::{CodedBlock, coding_config_for_participants, hash_context},
         },
         config::{Config, Start},
-        core::{Actor, CommitmentFallback, DigestFallback, Mailbox, Processed},
-        mocks::{
-            application::Application,
-            block::{Block, encode_block, ready},
+        core::{
+            Actor, Buffer, CommitmentFallback, DigestFallback, Mailbox, Processed, Variant, cache,
         },
-        resolver::p2p as resolver,
+        mocks::{
+            application::{Application, ApplicationReporter},
+            block::{Block, encode_block, ready},
+            resolver::{FetchRecord, RecordingResolver},
+            store::{Op, PacedStore, ReadGate, Recording, WithheldSync},
+        },
+        resolver::{handler, p2p as resolver},
         standard::Standard,
+        store::{Blocks, Certificates},
     },
     simplex::{
-        scheme::{
-            Scheme, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519 as ed25519_scheme,
-            either,
-        },
+        scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
         types::{Activity, Context, Finalization, Finalize, Notarization, Notarize, Proposal},
     },
     types::{Epoch, Epocher, FixedEpocher, Height, Round, View, ViewDelta, coding::Commitment},
 };
-use bytes::{BufMut, Bytes};
+use bytes::BufMut;
 use commonware_broadcast::buffered;
-use commonware_codec::{Buf, Encode, EncodeSize, Error as CodecError, Read, Write};
+use commonware_codec::{Buf, Encode, EncodeSize, Error as CodecError, Read, Write, varint::UInt};
 use commonware_coding::ReedSolomon;
 use commonware_cryptography::{
     Committable, Digest as DigestTrait, Digested, Digestible, Hasher, Signer,
     bls12381::primitives::variant::MinPk,
-    certificate::{
-        ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, Verifier, mocks::Fixture,
-    },
+    certificate::{ConstantProvider, Provider, Scoped, Verifier as _, mocks::Fixture},
     ed25519::{PrivateKey, PublicKey},
     sha256::{Digest as Sha256Digest, Sha256},
 };
 use commonware_macros::select;
-use commonware_p2p::simulated::{self, Link, Network, Oracle};
+use commonware_p2p::{
+    Recipients,
+    simulated::{self, Link, Network, Oracle},
+};
 use commonware_parallel::Sequential;
+use commonware_resolver::{Delivery, Outcome, Resolution};
 use commonware_runtime::{
-    Clock, Metrics as _, Quota, Runner, Supervisor as _,
+    Clock, Handle, Metrics, Quota, Runner, Spawner, Storage, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
+    mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
     telemetry::metrics::{
         MetricsExt as _,
         histogram::{Buckets, Timed},
     },
 };
 use commonware_storage::{
-    archive::{immutable, prunable},
+    archive::{Identifier as ArchiveID, immutable, prunable},
+    metadata::{self, Metadata},
     translator::EightCap,
 };
 use commonware_utils::{
-    NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng, non_empty, probability, test_rng,
+    NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
+    channel::{mpsc, oneshot},
+    non_empty, probability,
+    sequence::U64,
+    sync::Mutex,
+    test_rng,
     vec::NonEmptyVec,
 };
 use futures::StreamExt;
@@ -68,11 +79,12 @@ use rand::{
     RngExt as _,
     seq::{IteratorRandom, SliceRandom},
 };
+use rand_core::CryptoRng;
 use std::{
     collections::BTreeMap,
     future::Future,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 use tracing::info;
@@ -280,27 +292,16 @@ pub async fn setup_network_links(
     }
 }
 
-/// A provider a harness can run marshal on.
-pub trait TestProvider<C: DigestTrait>:
-    Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<PublicKey = K>>
-{
-}
-
-impl<C: DigestTrait, Pr> TestProvider<C> for Pr where
-    Pr: Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<PublicKey = K>>
-{
-}
-
 /// Result of setting up a validator.
-pub struct ValidatorSetup<H: TestHarness, Sch: CertificateScheme = S> {
+pub struct ValidatorSetup<H: TestHarness> {
     pub application: Application<H::ApplicationBlock>,
-    pub mailbox: Mailbox<Sch, H::Variant>,
+    pub mailbox: Mailbox<S, H::Variant>,
     pub extra: H::ValidatorExtra,
     pub height: Option<Height>,
     pub actor_handle: commonware_runtime::Handle<()>,
 }
 
-impl<H: TestHarness, Sch: CertificateScheme> ValidatorSetup<H, Sch> {
+impl<H: TestHarness> ValidatorSetup<H> {
     /// Aborts the marshal actor and releases the validator's storage, as a crash would, so a
     /// later setup can reopen the same partition.
     pub async fn crash(self) {
@@ -310,12 +311,12 @@ impl<H: TestHarness, Sch: CertificateScheme> ValidatorSetup<H, Sch> {
 }
 
 /// Per-validator handle for test operations.
-pub struct ValidatorHandle<H: TestHarness, Sch: CertificateScheme = S> {
-    pub mailbox: Mailbox<Sch, H::Variant>,
+pub struct ValidatorHandle<H: TestHarness> {
+    pub mailbox: Mailbox<S, H::Variant>,
     pub extra: H::ValidatorExtra,
 }
 
-impl<H: TestHarness, Sch: CertificateScheme> Clone for ValidatorHandle<H, Sch> {
+impl<H: TestHarness> Clone for ValidatorHandle<H> {
     fn clone(&self) -> Self {
         Self {
             mailbox: self.mailbox.clone(),
@@ -349,22 +350,22 @@ pub trait TestHarness: 'static + Sized {
     type Commitment: DigestTrait;
 
     /// Setup a single validator with all necessary infrastructure.
-    fn setup_validator<Pr: TestProvider<Self::Commitment>>(
+    fn setup_validator(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
-    ) -> impl Future<Output = ValidatorSetup<Self, Pr::Scheme>> + Send;
+        provider: P,
+    ) -> impl Future<Output = ValidatorSetup<Self>> + Send;
 
     /// Setup a single validator with custom acknowledgement pipeline settings.
-    fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
+    fn setup_validator_with(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
+        provider: P,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> impl Future<Output = ValidatorSetup<Self, Pr::Scheme>> + Send;
+    ) -> impl Future<Output = ValidatorSetup<Self>> + Send;
 
     /// Create a test block from parent and height.
     fn genesis_parent_commitment(num_participants: u16) -> Self::Commitment;
@@ -403,8 +404,8 @@ pub trait TestHarness: 'static + Sized {
     /// certify-time flush of a staged proposal whose broadcast was never
     /// requested). Scenarios drive dissemination explicitly, so a proposal
     /// must not pre-seed peer buffers and mask delivery and backfill paths.
-    fn propose<Sch: CertificateScheme>(
-        handle: &mut ValidatorHandle<Self, Sch>,
+    fn propose(
+        handle: &mut ValidatorHandle<Self>,
         round: Round,
         block: &Self::TestBlock,
     ) -> impl Future<Output = ()> + Send {
@@ -1920,12 +1921,12 @@ impl TestHarness for StandardHarness {
     type ValidatorExtra = buffered::Mailbox<K, B>;
     type Commitment = D;
 
-    async fn setup_validator<Pr: TestProvider<Self::Commitment>>(
+    async fn setup_validator(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+        provider: P,
+    ) -> ValidatorSetup<Self> {
         Self::setup_validator_with(
             context,
             oracle,
@@ -1937,14 +1938,14 @@ impl TestHarness for StandardHarness {
         .await
     }
 
-    async fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
+    async fn setup_validator_with(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
+        provider: P,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self> {
         let config = Config {
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -2022,7 +2023,7 @@ impl TestHarness for StandardHarness {
                     config.partition_prefix
                 ),
                 items_per_section: NZU64!(10),
-                codec_config: config.provider.certificate_codec_config_unbounded(),
+                codec_config: S::certificate_codec_config_unbounded(),
                 replay_buffer: config.replay_buffer,
                 freezer_key_write_buffer: config.key_write_buffer,
                 freezer_value_write_buffer: config.value_write_buffer,
@@ -2241,7 +2242,7 @@ impl TestHarness for StandardHarness {
                 key_page_cache: page_cache.clone(),
                 value_partition: format!("{}-finalizations-by-height-value", partition_prefix),
                 compression: None,
-                codec_config: config.provider.certificate_codec_config_unbounded(),
+                codec_config: S::certificate_codec_config_unbounded(),
                 items_per_section: NZU64!(10),
                 key_write_buffer: config.key_write_buffer,
                 value_write_buffer: config.value_write_buffer,
@@ -2302,12 +2303,12 @@ impl TestHarness for InlineHarness {
     type ValidatorExtra = <StandardHarness as TestHarness>::ValidatorExtra;
     type Commitment = <StandardHarness as TestHarness>::Commitment;
 
-    async fn setup_validator<Pr: TestProvider<Self::Commitment>>(
+    async fn setup_validator(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+        provider: P,
+    ) -> ValidatorSetup<Self> {
         let setup = StandardHarness::setup_validator(context, oracle, validator, provider).await;
         ValidatorSetup {
             application: setup.application,
@@ -2318,14 +2319,14 @@ impl TestHarness for InlineHarness {
         }
     }
 
-    async fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
+    async fn setup_validator_with(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
+        provider: P,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self> {
         let setup = StandardHarness::setup_validator_with(
             context,
             oracle,
@@ -2494,12 +2495,12 @@ impl TestHarness for DeferredHarness {
     type ValidatorExtra = <InlineHarness as TestHarness>::ValidatorExtra;
     type Commitment = <InlineHarness as TestHarness>::Commitment;
 
-    async fn setup_validator<Pr: TestProvider<Self::Commitment>>(
+    async fn setup_validator(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+        provider: P,
+    ) -> ValidatorSetup<Self> {
         let setup = InlineHarness::setup_validator(context, oracle, validator, provider).await;
         ValidatorSetup {
             application: setup.application,
@@ -2510,14 +2511,14 @@ impl TestHarness for DeferredHarness {
         }
     }
 
-    async fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
+    async fn setup_validator_with(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
+        provider: P,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self> {
         let setup = InlineHarness::setup_validator_with(
             context,
             oracle,
@@ -2720,12 +2721,12 @@ impl TestHarness for CodingHarness {
     type ValidatorExtra = ShardsMailbox;
     type Commitment = TestCommitment;
 
-    async fn setup_validator<Pr: TestProvider<Self::Commitment>>(
+    async fn setup_validator(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+        provider: P,
+    ) -> ValidatorSetup<Self> {
         Self::setup_validator_with(
             context,
             oracle,
@@ -2737,14 +2738,14 @@ impl TestHarness for CodingHarness {
         .await
     }
 
-    async fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
+    async fn setup_validator_with(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: Pr,
+        provider: P,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self> {
         let config = Config {
             provider: provider.clone(),
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -2808,7 +2809,7 @@ impl TestHarness for CodingHarness {
                     config.partition_prefix
                 ),
                 items_per_section: NZU64!(10),
-                codec_config: config.provider.certificate_codec_config_unbounded(),
+                codec_config: S::certificate_codec_config_unbounded(),
                 replay_buffer: config.replay_buffer,
                 freezer_key_write_buffer: config.key_write_buffer,
                 freezer_value_write_buffer: config.value_write_buffer,
@@ -3073,7 +3074,7 @@ impl TestHarness for CodingHarness {
                 key_page_cache: page_cache.clone(),
                 value_partition: format!("{}-finalizations-by-height-value", partition_prefix),
                 compression: None,
-                codec_config: config.provider.certificate_codec_config_unbounded(),
+                codec_config: S::certificate_codec_config_unbounded(),
                 items_per_section: NZU64!(10),
                 key_write_buffer: config.key_write_buffer,
                 value_write_buffer: config.value_write_buffer,
@@ -5743,186 +5744,1598 @@ pub fn broadcast_caches_block<H: TestHarness>() {
     })
 }
 
-/// A second certificate scheme, for cases that change the scheme between epochs.
-pub type S2 = ed25519_scheme::Scheme;
+/// The working block type of a harness's marshal variant.
+pub type VariantBlock<H> = <<H as TestHarness>::Variant as Variant>::Block;
 
-/// Holds the certificates of [S] and [S2].
-pub type Both = either::Scheme<S, S2>;
+/// The stored block type of a harness's marshal variant.
+pub type StoredBlock<H> = <<H as TestHarness>::Variant as Variant>::StoredBlock;
 
-/// The chain a scheme change case builds.
-struct Chain<H: TestHarness> {
-    parent: D,
-    parent_commitment: H::Commitment,
+/// A block of a test chain and its finalization.
+pub type Finalized<H> = (
+    <H as TestHarness>::TestBlock,
+    Finalization<S, <H as TestHarness>::Commitment>,
+);
 
-    /// The block at each height, from height 1.
-    blocks: Vec<H::TestBlock>,
+/// The configuration of an actor started by [`start_actor`].
+pub type ActorConfig<H> = Config<
+    P,
+    FixedEpocher,
+    Sequential,
+    <H as TestHarness>::ApplicationBlock,
+    VariantBlock<H>,
+    <H as TestHarness>::Commitment,
+>;
 
-    /// The finalization of each block, as the scheme that certified it encodes it.
-    finalizations: Vec<Bytes>,
-}
+/// The archives behind the finalized stores of an actor started by [`start_actor`].
+///
+/// A case opens the stores, seeds them through [`Blocks`] and [`Certificates`], wraps them if
+/// it needs to hold or observe their calls, and passes them to [`start_actor`].
+pub trait Stores<H: TestHarness> {
+    /// The store of finalizations by height.
+    type Certificates: Certificates<BlockDigest = D, Commitment = H::Commitment, Scheme = S>;
 
-impl<H: TestHarness> Chain<H> {
-    /// Returns a chain that holds only genesis.
-    fn new() -> Self {
-        Self {
-            parent: Sha256::hash(&[b""]),
-            parent_commitment: H::genesis_parent_commitment(NUM_VALIDATORS as u16),
-            blocks: Vec::new(),
-            finalizations: Vec::new(),
-        }
-    }
+    /// The store of finalized blocks.
+    type Blocks: Blocks<Block = StoredBlock<H>>;
 
-    /// Returns the round that certifies the block at `height`.
-    fn round(height: u64) -> Round {
-        let epoch = FixedEpocher::new(BLOCKS_PER_EPOCH)
-            .containing(Height::new(height))
-            .unwrap()
-            .epoch();
-        Round::new(epoch, View::new(height))
-    }
-
-    /// Returns the block at `height`.
-    fn block(&self, height: u64) -> &H::TestBlock {
-        &self.blocks[height as usize - 1]
-    }
-
-    /// Proposes the next block to `handle`, then reports its notarization and its finalization
-    /// as `signers` certify them. `wrap` turns a certificate of the signers into one of the
-    /// scheme `handle` runs on.
-    async fn extend<Sch, N>(
-        &mut self,
-        handle: &mut ValidatorHandle<H, Sch>,
-        signers: &[N],
-        wrap: impl Fn(N::Certificate) -> Sch::Certificate,
-    ) where
-        Sch: CertificateScheme,
-        N: Scheme<H::Commitment>,
-    {
-        // Propose the next block.
-        let height = self.blocks.len() as u64 + 1;
-        let block = H::make_test_block(
-            self.parent,
-            self.parent_commitment,
-            Height::new(height),
-            height,
-            NUM_VALIDATORS as u16,
-        );
-        let round = Self::round(height);
-        H::propose(handle, round, &block).await;
-
-        // Certify it under the scheme of the signers.
-        let proposal = Proposal {
-            round,
-            parent: View::new(height - 1),
-            payload: H::commitment(&block),
-        };
-        let notarizes: Vec<_> = signers
-            .iter()
-            .take(QUORUM as usize)
-            .map(|signer| Notarize::sign(signer, proposal.clone()).unwrap())
-            .collect();
-        let notarization =
-            Notarization::from_notarizes(&signers[0], non_empty![@&notarizes], &Sequential)
-                .unwrap();
-        let finalizes: Vec<_> = signers
-            .iter()
-            .take(QUORUM as usize)
-            .map(|signer| Finalize::sign(signer, proposal.clone()).unwrap())
-            .collect();
-        let finalization =
-            Finalization::from_finalizes(&signers[0], non_empty![@&finalizes], &Sequential)
-                .unwrap();
-        self.finalizations.push(finalization.encode());
-
-        // Report both certificates.
-        handle.mailbox.report(Activity::Notarization(Notarization {
-            proposal: notarization.proposal,
-            certificate: wrap(notarization.certificate),
-        }));
-        handle.mailbox.report(Activity::Finalization(Finalization {
-            proposal: finalization.proposal,
-            certificate: wrap(finalization.certificate),
-        }));
-
-        self.parent = H::digest(&block);
-        self.parent_commitment = H::commitment(&block);
-        self.blocks.push(block);
-    }
-
-    /// Waits until `mailbox` holds the finalization of each of `heights`, then checks that it
-    /// is a certificate of `side` with the encoding its own scheme gave it.
-    async fn assert_finalized(
-        &self,
+    /// Opens both stores under `partition_prefix`.
+    fn open(
         context: &deterministic::Context,
-        mailbox: &Mailbox<Both, H::Variant>,
-        heights: impl IntoIterator<Item = u64>,
-        side: either::Side,
-    ) {
-        for height in heights {
-            let finalization = loop {
-                if let Some(finalization) = mailbox.get_finalization(Height::new(height)).await {
-                    break finalization;
-                }
-                context.sleep(Duration::from_millis(10)).await;
-            };
-            let held = match finalization.certificate {
-                either::Certificate::Left(_) => either::Side::Left,
-                either::Certificate::Right(_) => either::Side::Right,
-            };
-            assert_eq!(held, side, "side of the finalization at height {height}");
-            assert_eq!(
-                finalization.encode(),
-                self.finalizations[height as usize - 1],
-                "encoding of the finalization at height {height}"
-            );
+        partition_prefix: &str,
+    ) -> impl Future<Output = (Self::Certificates, Self::Blocks)> + Send;
+}
+
+/// Prunable archives with ten heights per section.
+pub struct Prunable;
+
+impl<H: TestHarness> Stores<H> for Prunable {
+    type Certificates =
+        prunable::Archive<EightCap, deterministic::Context, D, Finalization<S, H::Commitment>>;
+    type Blocks = prunable::Archive<EightCap, deterministic::Context, D, StoredBlock<H>>;
+
+    async fn open(
+        context: &deterministic::Context,
+        partition_prefix: &str,
+    ) -> (Self::Certificates, Self::Blocks) {
+        let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+        let certificates = prunable::Archive::init(
+            context.child("finalizations_by_height"),
+            prunable::Config {
+                translator: EightCap,
+                metadata_partition: format!("{partition_prefix}-fbh-metadata"),
+                key_partition: format!("{partition_prefix}-fbh-key"),
+                key_page_cache: page_cache.clone(),
+                value_partition: format!("{partition_prefix}-fbh-value"),
+                compression: None,
+                codec_config: S::certificate_codec_config_unbounded(),
+                items_per_section: NZU64!(10),
+                key_write_buffer: NZUsize!(1024),
+                value_write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            },
+        )
+        .await
+        .expect("failed to initialize finalizations archive");
+        let blocks = prunable::Archive::init(
+            context.child("finalized_blocks"),
+            prunable::Config {
+                translator: EightCap,
+                metadata_partition: format!("{partition_prefix}-fb-metadata"),
+                key_partition: format!("{partition_prefix}-fb-key"),
+                key_page_cache: page_cache,
+                value_partition: format!("{partition_prefix}-fb-value"),
+                compression: None,
+                codec_config: (),
+                items_per_section: NZU64!(10),
+                key_write_buffer: NZUsize!(1024),
+                value_write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            },
+        )
+        .await
+        .expect("failed to initialize finalized blocks archive");
+        (certificates, blocks)
+    }
+}
+
+/// Immutable archives in the partitions [`TestHarness::setup_validator_with`] opens for the same
+/// prefix, so a case can seed them and start a validator on them.
+pub struct Immutable;
+
+impl<H: TestHarness> Stores<H> for Immutable {
+    type Certificates =
+        immutable::Archive<deterministic::Context, D, Finalization<S, H::Commitment>>;
+    type Blocks = immutable::Archive<deterministic::Context, D, StoredBlock<H>>;
+
+    async fn open(
+        context: &deterministic::Context,
+        partition_prefix: &str,
+    ) -> (Self::Certificates, Self::Blocks) {
+        let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+        let certificates = immutable::Archive::init(
+            context.child("finalizations_by_height"),
+            immutable::Config {
+                metadata_partition: format!("{partition_prefix}-finalizations-by-height-metadata"),
+                freezer_table_partition: format!(
+                    "{partition_prefix}-finalizations-by-height-freezer-table"
+                ),
+                freezer_table_initial_size: 64,
+                freezer_table_resize_frequency: 10,
+                freezer_table_resize_chunk_size: 10,
+                freezer_key_partition: format!(
+                    "{partition_prefix}-finalizations-by-height-freezer-key"
+                ),
+                freezer_key_page_cache: page_cache.clone(),
+                freezer_value_partition: format!(
+                    "{partition_prefix}-finalizations-by-height-freezer-value"
+                ),
+                freezer_value_target_size: 1024,
+                freezer_value_compression: None,
+                ordinal_partition: format!("{partition_prefix}-finalizations-by-height-ordinal"),
+                items_per_section: NZU64!(10),
+                codec_config: S::certificate_codec_config_unbounded(),
+                replay_buffer: NZUsize!(1024),
+                freezer_key_write_buffer: NZUsize!(1024),
+                freezer_value_write_buffer: NZUsize!(1024),
+                ordinal_write_buffer: NZUsize!(1024),
+            },
+        )
+        .await
+        .expect("failed to initialize finalizations archive");
+        let blocks = immutable::Archive::init(
+            context.child("finalized_blocks"),
+            immutable::Config {
+                metadata_partition: format!("{partition_prefix}-finalized_blocks-metadata"),
+                freezer_table_partition: format!(
+                    "{partition_prefix}-finalized_blocks-freezer-table"
+                ),
+                freezer_table_initial_size: 64,
+                freezer_table_resize_frequency: 10,
+                freezer_table_resize_chunk_size: 10,
+                freezer_key_partition: format!("{partition_prefix}-finalized_blocks-freezer-key"),
+                freezer_key_page_cache: page_cache,
+                freezer_value_partition: format!(
+                    "{partition_prefix}-finalized_blocks-freezer-value"
+                ),
+                freezer_value_target_size: 1024,
+                freezer_value_compression: None,
+                ordinal_partition: format!("{partition_prefix}-finalized_blocks-ordinal"),
+                items_per_section: NZU64!(10),
+                codec_config: (),
+                replay_buffer: NZUsize!(1024),
+                freezer_key_write_buffer: NZUsize!(1024),
+                freezer_value_write_buffer: NZUsize!(1024),
+                ordinal_write_buffer: NZUsize!(1024),
+            },
+        )
+        .await
+        .expect("failed to initialize finalized blocks archive");
+        (certificates, blocks)
+    }
+}
+
+/// Builds the configuration [`start_actor`] takes, with the limits every harness uses.
+pub fn actor_config<H: TestHarness>(
+    partition_prefix: &str,
+    provider: P,
+    max_pending_acks: NonZeroUsize,
+) -> ActorConfig<H> {
+    Config {
+        provider,
+        epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+        start: Start::Genesis(H::genesis_block(NUM_VALIDATORS as u16).into()),
+        mailbox_size: NZUsize!(100),
+        view_retention: ViewDelta::new(10),
+        max_repair: NZUsize!(10),
+        max_pending_acks,
+        block_codec_config: (),
+        partition_prefix: partition_prefix.to_string(),
+        prunable_items_per_section: NZU64!(10),
+        replay_buffer: NZUsize!(1024),
+        key_write_buffer: NZUsize!(1024),
+        value_write_buffer: NZUsize!(1024),
+        page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+        strategy: Sequential,
+    }
+}
+
+/// A marshal actor started by [`start_actor`].
+pub struct Marshal<H: TestHarness> {
+    /// Mailbox of the running actor.
+    pub mailbox: Mailbox<S, H::Variant>,
+    /// Records the actor's requests and holds its handler channel, so a case can deliver
+    /// responses through it.
+    pub resolver: RecordingResolver<H::Commitment>,
+    /// Runs the actor until aborted.
+    pub handle: Handle<()>,
+}
+
+/// Starts marshal on the stores a case supplies, with a resolver that records requests without
+/// answering them.
+///
+/// The stores are the hook for a case that needs more than the archives. It opens them with
+/// [`Stores::open`], seeds them, wraps either one, for example in [`WithheldSync`],
+/// [`Recording`] or [`PacedStore`], keeps the handles the wrapper exposes, and passes the
+/// result here. A case that needs a buffer passes one, and the others pass `None`.
+///
+/// The actor runs under the `actor` child of `context` and the resolver under its `resolver`
+/// child.
+pub async fn start_actor<H, E, FC, FB>(
+    context: &E,
+    certificates: FC,
+    blocks: FB,
+    config: ActorConfig<H>,
+    application: impl Reporter<Activity = Update<H::ApplicationBlock>>,
+    buffer: Option<HeldBlocks<H>>,
+) -> Marshal<H>
+where
+    H: TestHarness,
+    E: CryptoRng + Spawner + Metrics + Clock + Storage,
+    FC: Certificates<BlockDigest = D, Commitment = H::Commitment, Scheme = S>,
+    FB: Blocks<Block = StoredBlock<H>>,
+{
+    let (actor, mailbox, _) = Actor::<_, H::Variant, _, _, _, _, _>::init(
+        context.child("actor"),
+        certificates,
+        blocks,
+        config,
+    )
+    .await;
+    let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+    let handle = match buffer {
+        Some(buffer) => actor.start(application, buffer, (resolver_rx, resolver.clone())),
+        None => actor.start_unbuffered(application, (resolver_rx, resolver.clone())),
+    };
+    Marshal {
+        mailbox,
+        resolver,
+        handle,
+    }
+}
+
+/// A buffer that serves the blocks a case inserted and never resolves a subscription.
+pub struct HeldBlocks<H: TestHarness> {
+    blocks: Arc<Mutex<Vec<VariantBlock<H>>>>,
+}
+
+impl<H: TestHarness> Clone for HeldBlocks<H> {
+    fn clone(&self) -> Self {
+        Self {
+            blocks: self.blocks.clone(),
         }
     }
 }
 
-/// Waits until `application` has processed the block at `height`.
-async fn wait_for_tip<B: crate::Block>(
+impl<H: TestHarness> Default for HeldBlocks<H> {
+    fn default() -> Self {
+        Self {
+            blocks: Arc::default(),
+        }
+    }
+}
+
+impl<H: TestHarness> HeldBlocks<H> {
+    /// Makes `block` available to marshal.
+    pub fn insert(&self, block: H::TestBlock) {
+        self.blocks.lock().push(block.into());
+    }
+}
+
+impl<H: TestHarness> Buffer<H::Variant> for HeldBlocks<H> {
+    type PublicKey = K;
+
+    async fn find_by_digest(&self, digest: D) -> Option<VariantBlock<H>> {
+        self.blocks
+            .lock()
+            .iter()
+            .find(|block| block.digest() == digest)
+            .cloned()
+    }
+
+    async fn find_by_commitment(&self, commitment: H::Commitment) -> Option<VariantBlock<H>> {
+        self.blocks
+            .lock()
+            .iter()
+            .find(|block| <H::Variant as Variant>::commitment(block) == commitment)
+            .cloned()
+    }
+
+    fn subscribe_by_digest(&self, _digest: D) -> Option<oneshot::Receiver<VariantBlock<H>>> {
+        None
+    }
+
+    fn subscribe_by_commitment(
+        &self,
+        _commitment: H::Commitment,
+    ) -> Option<oneshot::Receiver<VariantBlock<H>>> {
+        None
+    }
+
+    fn send(&self, _round: Round, _block: VariantBlock<H>, _recipients: Recipients<K>) {}
+}
+
+/// Encodes the application block that a working block carries, so two blocks can be compared in
+/// full and not by digest alone.
+pub fn application_encoding<H: TestHarness>(block: VariantBlock<H>) -> bytes::Bytes {
+    <H::Variant as Variant>::into_shared(block).inner().encode()
+}
+
+/// Converts a test block to the form the block store holds.
+pub fn stored_block<H: TestHarness>(block: &H::TestBlock) -> StoredBlock<H> {
+    let block: VariantBlock<H> = block.clone().into();
+    block.into()
+}
+
+/// Writes `blocks` and the finalizations of `finalized` straight into the stores under
+/// `partition_prefix`, syncs both and closes them. A block seeded this way has nothing in
+/// marshal's cache. No other handle to the stores may be open.
+pub async fn seed_stores<H: TestHarness, St: Stores<H>>(
     context: &deterministic::Context,
-    application: &Application<B>,
-    height: u64,
+    partition_prefix: &str,
+    blocks: &[&H::TestBlock],
+    finalized: &[&Finalized<H>],
 ) {
-    while application.tip().map(|(height, _)| height) != Some(Height::new(height)) {
+    let (mut certificates, mut archive) = St::open(context, partition_prefix).await;
+    for block in blocks {
+        archive = archive
+            .put(H::digest(block), &stored_block::<H>(block))
+            .await
+            .expect("seeded block must be stored");
+    }
+    let archive = archive.sync().await.expect("seeded blocks must sync");
+    for (block, finalization) in finalized {
+        certificates = certificates
+            .put(H::height(block), H::digest(block), finalization)
+            .await
+            .expect("seeded finalization must be stored");
+    }
+    let certificates = certificates
+        .sync()
+        .await
+        .expect("seeded finalizations must sync");
+
+    // Every seeded entry is readable before the stores close.
+    for block in blocks {
+        assert!(has_block(&archive, H::height(block)).await);
+    }
+    for (block, _) in finalized {
+        assert!(certificates.has(H::height(block)).await.unwrap());
+    }
+}
+
+/// Stores `block` straight into the prunable block archive with no finalization and nothing
+/// cached, as a block that marshal did not write. No other handle to the archive may be open.
+pub async fn seed_uncached_block<H: TestHarness>(
+    context: &deterministic::Context,
+    partition_prefix: &str,
+    block: &H::TestBlock,
+) {
+    seed_stores::<H, Prunable>(context, partition_prefix, &[block], &[]).await;
+}
+
+/// Returns whether `blocks` holds a readable block at `height`.
+pub async fn has_block<FB: Blocks>(blocks: &FB, height: Height) -> bool {
+    blocks
+        .get(ArchiveID::Index(height.get()))
+        .await
+        .expect("block lookup must succeed")
+        .is_some()
+}
+
+/// Replaces the application metadata with a store that holds `height` as the processed height
+/// and, when given, `round` as the round floor. The store holds no epoch cutoff, so a restart
+/// derives any higher floor from the archives and the epocher.
+pub async fn seed_processed_height(
+    context: deterministic::Context,
+    partition_prefix: &str,
+    height: Height,
+    round: Option<Round>,
+) {
+    let mut metadata: Metadata<deterministic::Context, U64, UInt<u64>> = Metadata::init(
+        context.child("seed_application_metadata"),
+        metadata::Config {
+            partition: format!("{partition_prefix}-application-metadata"),
+            codec_config: (),
+        },
+    )
+    .await
+    .expect("failed to initialize application metadata for seeded restart state");
+    metadata.clear();
+    metadata.put(U64::new(0xFF), UInt(height.get()));
+    if let Some(round) = round {
+        metadata.put(U64::new(0xFE), UInt(round.epoch().get()));
+        metadata.put(U64::new(0xFD), UInt(round.view().get()));
+    }
+    metadata
+        .sync()
+        .await
+        .expect("failed to sync seeded application metadata");
+}
+
+/// Opens marshal's cache under `partition_prefix`, so a case can seed it before the actor starts.
+pub(crate) async fn seed_cache<H: TestHarness>(
+    context: deterministic::Context,
+    partition_prefix: &str,
+) -> cache::Manager<deterministic::Context, H::Variant, S> {
+    cache::Manager::init(
+        context.child("seed_cache"),
+        cache::Config {
+            partition_prefix: format!("{partition_prefix}-cache"),
+            prunable_items_per_section: NZU64!(10),
+            replay_buffer: NZUsize!(1024),
+            key_write_buffer: NZUsize!(1024),
+            value_write_buffer: NZUsize!(1024),
+            key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+        },
+        (),
+        (),
+    )
+    .await
+}
+
+/// Puts the finalization of `finalized` into marshal's cache under `partition_prefix` and
+/// closes the cache. The actor must not be running.
+pub async fn seed_cached_finalization<H: TestHarness>(
+    context: deterministic::Context,
+    partition_prefix: &str,
+    (block, finalization): &Finalized<H>,
+) {
+    drop(
+        seed_cache::<H>(context, partition_prefix)
+            .await
+            .put_finalization(finalization.round(), H::digest(block), finalization)
+            .await,
+    );
+}
+
+/// Reopens marshal's cache under `partition_prefix` and checks that it holds the finalization of
+/// `finalized`. The actor must not be running.
+pub async fn assert_cached_finalization<H: TestHarness>(
+    context: deterministic::Context,
+    partition_prefix: &str,
+    (block, finalization): &Finalized<H>,
+) {
+    let cache = seed_cache::<H>(context, partition_prefix)
+        .await
+        .load_persisted_epochs()
+        .await;
+    assert_eq!(
+        cache.get_finalization_for(H::digest(block)).await.as_ref(),
+        Some(finalization),
+        "the finalization must be in the cache before marshal starts"
+    );
+}
+
+/// Poll `cond` on a 10ms tick until it returns true, panicking on timeout.
+pub async fn wait_until<F: FnMut() -> bool>(
+    context: &deterministic::Context,
+    deadline: Duration,
+    label: &str,
+    mut cond: F,
+) {
+    let start = context.current();
+    while !cond() {
+        if context.current().duration_since(start).unwrap_or_default() > deadline {
+            panic!("{label} did not hold within {deadline:?}");
+        }
         context.sleep(Duration::from_millis(10)).await;
     }
 }
 
-/// Test that one marshal finalizes, restarts, and serves a chain whose epochs use different
-/// certificate schemes, on stores a marshal of one scheme wrote.
+/// Parse the `processed_height` gauge value from a prometheus-encoded
+/// metrics dump produced by `Metrics::encode`. Looks for any line of the
+/// form `<prefix>processed_height <value>` or
+/// `<prefix>processed_height{labels} <value>`.
+pub fn parse_processed_height(metrics: &str) -> Option<u64> {
+    for line in metrics.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+
+        let Some(idx) = line.find("processed_height") else {
+            continue;
+        };
+        let mut rest = &line[idx + "processed_height".len()..];
+        if let Some(labeled) = rest.strip_prefix('{') {
+            let Some(labels_end) = labeled.find('}') else {
+                continue;
+            };
+            rest = &labeled[labels_end + 1..];
+        }
+        if rest.chars().next().is_some_and(char::is_whitespace) {
+            let value = rest.split_whitespace().next()?;
+            return value.parse().ok();
+        }
+    }
+    None
+}
+
+/// Builds a consecutive chain above genesis with one finalization per block.
+pub fn finalized_chain<H: TestHarness, const N: usize>(schemes: &[S]) -> [Finalized<H>; N] {
+    // Block one extends genesis and each later block extends the one before it. Each block is
+    // finalized in the view equal to its height.
+    let genesis = H::genesis_block(NUM_VALIDATORS as u16);
+    let mut parent = (H::digest(&genesis), H::commitment(&genesis));
+    std::array::from_fn(|index| {
+        let view = index as u64 + 1;
+        let round = Round::new(Epoch::zero(), View::new(view));
+        let block = H::make_test_block(
+            parent.0,
+            parent.1,
+            Height::new(view),
+            view * 100,
+            NUM_VALIDATORS as u16,
+        );
+        let finalization = H::make_finalization(
+            Proposal::new(round, View::new(view - 1), H::commitment(&block)),
+            schemes,
+            QUORUM,
+        );
+        parent = (H::digest(&block), H::commitment(&block));
+        (block, finalization)
+    })
+}
+
+/// Encodes the response a peer gives for the finalization at a height, which carries the
+/// finalization and its block.
+pub fn finalized_response<H: TestHarness>(
+    block: &H::TestBlock,
+    finalization: &Finalization<S, H::Commitment>,
+) -> bytes::Bytes {
+    let shared = <H::Variant as Variant>::into_shared(block.clone().into());
+    (finalization.clone(), shared).encode()
+}
+
+/// Hands marshal a peer's response to the fetch for `key` and returns marshal's verdict on it.
+pub async fn deliver<H: TestHarness>(
+    marshal: &Marshal<H>,
+    key: handler::Key<H::Commitment>,
+    subscriber: handler::Annotation,
+    value: bytes::Bytes,
+) -> Outcome {
+    let (response, response_rx) = oneshot::channel();
+    assert!(
+        marshal
+            .resolver
+            .enqueue(handler::Message::Deliver {
+                delivery: Delivery {
+                    key,
+                    subscribers: NonEmptyVec::new((subscriber, tracing::Span::none())),
+                },
+                value,
+                response,
+            })
+            .accepted()
+    );
+    response_rx.await.expect("marshal must answer the delivery")
+}
+
+/// How a block and its finalization reach marshal.
+#[derive(Clone, Copy)]
+pub enum Origin {
+    /// Consensus reports the finalization, so marshal caches it before it writes the block.
+    Reported,
+    /// The resolver delivers the finalization with its block after a hint. Marshal does not
+    /// cache it.
+    Delivered,
+    /// Marshal verifies the block and never receives its finalization. Gap repair stores the
+    /// block without one under the next finalization reported above it.
+    Repaired,
+    /// Neither consensus nor the resolver delivers this block or its finalization.
+    Missing,
+}
+
+/// Hints `height` to marshal with `peer` as the only target and returns the request marshal
+/// issues for it.
+pub async fn hint_finalized<H: TestHarness>(
+    context: &deterministic::Context,
+    marshal: &Marshal<H>,
+    peer: K,
+    height: Height,
+) -> FetchRecord<H::Commitment> {
+    // Marshal answers the hint with one targeted fetch.
+    let hinted = marshal.resolver.targeted().len();
+    marshal
+        .mailbox
+        .hint_finalized(height, NonEmptyVec::new(peer.clone()));
+    wait_until(context, Duration::from_secs(5), "hinted fetch", || {
+        marshal.resolver.targeted().len() > hinted
+    })
+    .await;
+    let mut recorded = marshal.resolver.targeted();
+    assert_eq!(recorded.len(), hinted + 1);
+
+    // The fetch asks for the finalization at that height and names the hinted peer alone.
+    let (fetch, targets) = recorded.pop().expect("the hint must record a fetch");
+    assert_eq!(fetch.key, handler::Key::Finalized { height });
+    assert_eq!(
+        fetch.subscriber,
+        handler::Annotation::Finalized(handler::Finalized::ByHeight { height })
+    );
+    assert_eq!(targets.into_vec(), vec![peer]);
+    fetch
+}
+
+/// Hints the height of `block` to marshal and answers the resulting fetch with the block and
+/// its finalization.
+pub async fn hint_and_deliver_finalization<H: TestHarness>(
+    context: &deterministic::Context,
+    marshal: &Marshal<H>,
+    peer: K,
+    (block, finalization): &Finalized<H>,
+) {
+    // Marshal answers the hint with a targeted fetch for the height.
+    let fetch = hint_finalized(context, marshal, peer, H::height(block)).await;
+
+    // The response to that fetch carries the finalization and its block, and marshal must
+    // resolve it.
+    let value = finalized_response::<H>(block, finalization);
+    assert_eq!(
+        deliver(marshal, fetch.key, fetch.subscriber, value).await,
+        Outcome::Resolved(Resolution::Complete)
+    );
+}
+
+/// Builds a block and finalization for each entry of `origins` and hands each one to marshal
+/// on the path its origin names. The block archive syncs while no certificate sync reaches the
+/// disk. A crash preserves the stored blocks and loses their archived finalizations.
+pub async fn interrupt_finalized_sync<H: TestHarness, St: Stores<H>, const N: usize>(
+    mut context: deterministic::Context,
+    partition_prefix: &str,
+    origins: [Origin; N],
+) -> (P, K, [Finalized<H>; N]) {
+    // Create the validator set. Hints name the second participant as the peer to fetch from.
+    let Fixture {
+        schemes,
+        participants,
+        ..
+    } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+    let provider = ConstantProvider::new(schemes[0].clone());
+    let peer = participants[1].clone();
+
+    // Marshal runs on a certificate archive whose syncs never reach the disk. A certificate
+    // write waits for the previous certificate sync, so a sync that never completes admits one
+    // write. With more, each sync reports that it finished. The application acknowledges
+    // genesis and nothing else, and marshal records genesis as processed before any
+    // finalization reaches it.
+    let chain = finalized_chain::<H, N>(&schemes);
+    let (certificates, blocks) = St::open(&context, partition_prefix).await;
+    let withheld = origins
+        .iter()
+        .filter(|origin| matches!(origin, Origin::Reported | Origin::Delivered))
+        .count()
+        <= 1;
+    let certificates = if withheld {
+        WithheldSync::new(certificates)
+    } else {
+        WithheldSync::finishing(certificates)
+    };
+    let application = Application::<H::ApplicationBlock>::manual_ack();
+    let mut marshal = start_actor::<H, _, _, _>(
+        &context,
+        certificates,
+        blocks,
+        actor_config::<H>(partition_prefix, provider.clone(), NZUsize!(1)),
+        application.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(application.acknowledged().await, Height::zero());
+    assert_eq!(
+        marshal.mailbox.get_processed().await,
+        Some(Processed::Block(Height::zero()))
+    );
+
+    // Each block reaches marshal on the path its origin names, and a missing one never reaches
+    // it.
+    let mut tip = None;
+    for (origin, finalized @ (block, finalization)) in origins.into_iter().zip(&chain) {
+        match origin {
+            Origin::Missing => continue,
+            Origin::Repaired => {
+                assert!(
+                    marshal
+                        .mailbox
+                        .verified(finalization.round(), block.clone().into())
+                        .await
+                );
+                continue;
+            }
+            Origin::Reported => {
+                assert!(
+                    marshal
+                        .mailbox
+                        .verified(finalization.round(), block.clone().into())
+                        .await
+                );
+                H::report_finalization(&mut marshal.mailbox, finalization.clone()).await;
+            }
+            Origin::Delivered => {
+                hint_and_deliver_finalization(&context, &marshal, peer.clone(), finalized).await;
+            }
+        }
+        tip = Some((H::height(block), H::digest(block)));
+    }
+
+    // The newest finalization is the tip although its write is only buffered. The block
+    // archive finishes its syncs. While the certificate archive never does, the running actor
+    // delivers none of the blocks.
+    assert_eq!(marshal.mailbox.get_info(Identifier::Latest).await, tip);
+    context.sleep(Duration::from_secs(1)).await;
+    if withheld {
+        assert_eq!(
+            application.blocks().len(),
+            1,
+            "block must not be delivered before a finalization at or above it is durable"
+        );
+        assert!(
+            application.pending_ack_heights().is_empty(),
+            "block must not be delivered before a finalization at or above it is durable"
+        );
+    }
+    (provider, peer, chain)
+}
+
+/// Reopens the stores after an interrupted sync. The supplied blocks must be durable and the
+/// certificate archive must be empty.
+pub async fn reopen_interrupted_sync<H: TestHarness, St: Stores<H>>(
+    context: &deterministic::Context,
+    partition_prefix: &str,
+    chain: &[Finalized<H>],
+) -> (St::Certificates, St::Blocks) {
+    // The block archive synced before the crash, so it still holds every height of `chain`.
+    let (certificates, blocks) = St::open(context, partition_prefix).await;
+    for (block, _) in chain {
+        assert!(
+            has_block(&blocks, H::height(block)).await,
+            "every block must survive the crash"
+        );
+    }
+
+    // The certificate archive never synced, so no finalization is stored by height.
+    assert_eq!(
+        certificates.last_index(),
+        None,
+        "every finalization must be lost in the crash"
+    );
+    (certificates, blocks)
+}
+
+/// Starts marshal after an interrupted sync with an application that acknowledges blocks
+/// manually.
+pub async fn restart_after_interrupted_sync<H: TestHarness, St: Stores<H>>(
+    context: &deterministic::Context,
+    partition_prefix: &str,
+    provider: P,
+    chain: &[Finalized<H>],
+    max_pending_acks: NonZeroUsize,
+) -> (Marshal<H>, Application<H::ApplicationBlock>) {
+    // Marshal starts on the stores the crash left. The resolver records requests without
+    // answering them, and the application acknowledges a block only when the test asks.
+    let (certificates, blocks) =
+        reopen_interrupted_sync::<H, St>(context, partition_prefix, chain).await;
+    let application = Application::<H::ApplicationBlock>::manual_ack();
+    let marshal = start_actor::<H, _, _, _>(
+        context,
+        certificates,
+        blocks,
+        actor_config::<H>(partition_prefix, provider, max_pending_acks),
+        application.clone(),
+        None,
+    )
+    .await;
+    (marshal, application)
+}
+
+/// Waits for the application to acknowledge the block at `height`, which marshal delivers
+/// under a finalization above it.
+pub async fn assert_block_is_delivered<B: crate::Block>(
+    context: &deterministic::Context,
+    application: &Application<B>,
+    height: Height,
+) {
+    select! {
+        acknowledged = application.acknowledged() => assert_eq!(acknowledged, height),
+        _ = context.sleep(Duration::from_secs(5)) => {
+            panic!("block must be delivered under the higher finalization");
+        },
+    }
+}
+
+/// Waits for the application to acknowledge `block` and checks that its finalization is
+/// stored and reported as the tip.
+pub async fn assert_processed_block_is_covered<H: TestHarness>(
+    context: &deterministic::Context,
+    marshal: &Marshal<H>,
+    application: &Application<H::ApplicationBlock>,
+    (block, finalization): &Finalized<H>,
+) {
+    // The application receives the block at this height and acknowledges it, and marshal
+    // records the new processed height.
+    let height = H::height(block);
+    let digest = H::digest(block);
+    select! {
+        acknowledged = application.acknowledged() => assert_eq!(acknowledged, height),
+        _ = context.sleep(Duration::from_secs(5)) => panic!("block must be delivered"),
+    }
+    while marshal.mailbox.get_processed().await != Some(Processed::Block(height)) {
+        context.sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        application
+            .blocks()
+            .get(&height)
+            .map(|delivered| delivered.digest()),
+        Some(digest)
+    );
+
+    // The block's own finalization is the highest one stored, is the tip the application saw,
+    // and is readable by height.
+    assert_eq!(
+        marshal.mailbox.get_info(Identifier::Latest).await,
+        Some((height, digest)),
+        "the highest stored finalization must cover the processed height"
+    );
+    assert_eq!(application.tip(), Some((height, digest)));
+    assert_eq!(
+        marshal.mailbox.get_finalization(height).await.as_ref(),
+        Some(finalization)
+    );
+}
+
+/// Checks that marshal neither delivers the next block nor issues any resolver request.
+pub async fn assert_next_block_is_held<H: TestHarness>(
+    context: &deterministic::Context,
+    marshal: &Marshal<H>,
+    application: &Application<H::ApplicationBlock>,
+) {
+    // Give marshal a second to dispatch the block or to request something. It must do neither.
+    context.sleep(Duration::from_secs(1)).await;
+    assert!(
+        application.pending_ack_heights().is_empty(),
+        "block must not be delivered before a finalization at or above it is durable"
+    );
+    assert!(
+        marshal.resolver.fetches().is_empty() && marshal.resolver.targeted_is_empty(),
+        "marshal must not issue a resolver request for a held block"
+    );
+}
+
+/// Returns the sync counts of marshal's cached finalizations, one metric line per open epoch.
+pub fn cache_finalization_syncs(metrics: &str) -> Vec<String> {
+    metrics
+        .lines()
+        .filter(|line| {
+            !line.starts_with('#')
+                && line.contains("cache_finalizations")
+                && line.contains("_syncs")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Runs the interrupted-sync restore for a finalization that consensus reported. The crash
+/// keeps block one and loses its finalization by height. Restart delivers the block under the
+/// finalization it restored from the cache. Nothing hints the height, and marshal asks no peer
+/// for anything.
+fn restores_finalization_after_interrupted_sync<H: TestHarness, St: Stores<H>>(
+    partition_prefix: &'static str,
+) {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, St, 1>(context, partition_prefix, [Origin::Reported])
+    });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        let (marshal, application) = restart_after_interrupted_sync::<H, St>(
+            &context,
+            partition_prefix,
+            provider,
+            &chain,
+            NZUsize!(1),
+        )
+        .await;
+        assert_processed_block_is_covered(&context, &marshal, &application, &chain[0]).await;
+        assert!(marshal.resolver.fetches().is_empty() && marshal.resolver.targeted_is_empty());
+    });
+}
+
+/// A crash between the two finalized-archive syncs leaves a block durable without its
+/// finalization. When consensus reported that finalization, restart stores it again from the
+/// cache before it delivers the block, and requests nothing.
+pub fn restart_restores_reported_finalization_after_interrupted_sync<H: TestHarness>() {
+    // Consensus reports the finalization of block one. The crash keeps the block and loses its
+    // finalization by height. The case runs on prunable and on immutable archives.
+    const PREFIX: &str = "interrupted-sync-reported";
+    restores_finalization_after_interrupted_sync::<H, Prunable>(PREFIX);
+    restores_finalization_after_interrupted_sync::<H, Immutable>(PREFIX);
+}
+
+/// A crash between the two finalized-archive syncs leaves a block durable without its
+/// finalization. When the resolver delivered that finalization, no local copy survives,
+/// because marshal does not cache a delivered finalization. Restart holds the block without
+/// requesting anything, and delivers it once its height is hinted again and the finalization
+/// is stored.
+pub fn restart_holds_block_until_delivered_finalization_is_stored<H: TestHarness>() {
+    // The resolver delivers block one with its finalization after a hint. The crash keeps the
+    // block and loses its finalization by height.
+    const PREFIX: &str = "interrupted-sync-delivered";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, peer, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, Prunable, 1>(context, PREFIX, [Origin::Delivered])
+    });
+
+    // Restart on those stores, and crash again afterwards.
+    let (_, checkpoint) =
+        deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
+            // Startup has no finalization to restore. The block is held, no finalization is
+            // readable for it, and marshal requests nothing.
+            let (marshal, application) = restart_after_interrupted_sync::<H, Prunable>(
+                &context,
+                PREFIX,
+                provider,
+                &chain,
+                NZUsize!(1),
+            )
+            .await;
+            let height = H::height(&chain[0].0);
+            assert_next_block_is_held(&context, &marshal, &application).await;
+            assert_eq!(marshal.mailbox.get_info(Identifier::Latest).await, None);
+            assert_eq!(marshal.mailbox.get_finalization(height).await, None);
+
+            // Hint the height again and answer the fetch. The block is delivered once its
+            // finalization is stored.
+            hint_and_deliver_finalization(&context, &marshal, peer, &chain[0]).await;
+            assert_processed_block_is_covered(&context, &marshal, &application, &chain[0]).await;
+        });
+
+    // The second crash shows that the delivered finalization became durable by height.
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let (certificates, _) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        assert!(
+            certificates.has(Height::new(1)).await.unwrap(),
+            "the delivered finalization must be archived"
+        );
+    });
+}
+
+/// A crash can leave blocks durable without their finalizations. Restart restores the highest
+/// cached finalization and can deliver all blocks through that height before any are
+/// acknowledged. The next block waits until the resolver delivers its finalization.
+pub fn restart_dispatches_through_highest_cached_finalization<H: TestHarness>() {
+    // Gap repair stores block one without a finalization, and consensus reports the
+    // finalizations of blocks two and three. The crash keeps the three blocks and no
+    // finalization by height, and only blocks two and three have a cached finalization.
+    const PREFIX: &str = "interrupted-sync-mixed";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, peer, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, Prunable, 4>(
+            context,
+            PREFIX,
+            [
+                Origin::Repaired,
+                Origin::Reported,
+                Origin::Reported,
+                Origin::Missing,
+            ],
+        )
+    });
+
+    // Restart on those stores with room to dispatch four blocks before any acknowledgement, and
+    // crash again afterwards.
+    let (_, checkpoint) =
+        deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
+            // Block four is stored above them with no finalization and nothing cached, as a
+            // block that marshal did not write.
+            let seed = context.child("seed");
+            seed_uncached_block::<H>(&seed, PREFIX, &chain[3].0).await;
+
+            // Startup restores the finalization of block three, the highest cached one, and
+            // dispatches blocks one through three before any acknowledgement.
+            let (marshal, application) = restart_after_interrupted_sync::<H, Prunable>(
+                &context,
+                PREFIX,
+                provider,
+                &chain,
+                NZUsize!(4),
+            )
+            .await;
+            let processed = marshal.mailbox.get_processed().await;
+            assert_eq!(processed, Some(Processed::Block(Height::zero())));
+            assert_eq!(
+                application.pending_ack_heights(),
+                chain[..3]
+                    .iter()
+                    .map(|(block, _)| H::height(block))
+                    .collect::<Vec<_>>()
+            );
+
+            // Blocks one through three are processed in order under the restored finalization
+            // of block three. That finalization is the tip.
+            for (block, _) in &chain[..2] {
+                assert_block_is_delivered(&context, &application, H::height(block)).await;
+            }
+            assert_processed_block_is_covered(&context, &marshal, &application, &chain[2]).await;
+
+            // Block four has no finalization at or above it. It waits, and marshal requests
+            // nothing for it.
+            assert_next_block_is_held(&context, &marshal, &application).await;
+
+            // Hint block four and answer the fetch. Its finalization becomes durable and
+            // releases the block.
+            hint_and_deliver_finalization(&context, &marshal, peer, &chain[3]).await;
+            assert_processed_block_is_covered(&context, &marshal, &application, &chain[3]).await;
+        });
+
+    // The second crash shows which finalizations became durable by height. They are the
+    // restored one at height three and the delivered one at height four. Block one has none,
+    // and the cached finalization of block two was not copied.
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let (certificates, _) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        for height in 1..=4 {
+            assert_eq!(
+                certificates.has(Height::new(height)).await.unwrap(),
+                height >= 3,
+                "only the highest cached finalization and the delivered one must be archived"
+            );
+        }
+    });
+}
+
+/// Restart restores the cached finalization of a block that sits below a block with none. It
+/// delivers the lower block without any new input and holds the block above it without
+/// requesting anything.
+///
+/// Marshal reaches this state by its own writes. Consensus reports block one, so its
+/// finalization is cached. The resolver delivers block two after a hint, and a delivered
+/// finalization is not cached. A stop then keeps both blocks and loses both finalizations by
+/// height.
+///
+/// The case also seeds the cached finalization of block three without storing its block.
+/// Startup must still restore the finalization of block one.
+pub fn restart_delivers_cached_block_below_uncached_block<H: TestHarness>() {
+    // Consensus reports block one, and the resolver delivers block two after a hint. The crash
+    // keeps both blocks and loses their finalizations by height. Only the finalization of
+    // block one is in the cache.
+    const PREFIX: &str = "interrupted-sync-uncached-above";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, Prunable, 3>(
+            context,
+            PREFIX,
+            [Origin::Reported, Origin::Delivered, Origin::Missing],
+        )
+    });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        // Block three is not stored, and its finalization is in the cache.
+        let [one, two, three] = chain;
+        seed_cached_finalization::<H>(context.child("cache"), PREFIX, &three).await;
+        assert_cached_finalization::<H>(context.child("reopened_cache"), PREFIX, &three).await;
+
+        // Restart on those stores. Startup passes block two, restores the finalization of
+        // block one and delivers block one.
+        let stored = [one, two];
+        let (marshal, application) = restart_after_interrupted_sync::<H, Prunable>(
+            &context,
+            PREFIX,
+            provider,
+            &stored,
+            NZUsize!(1),
+        )
+        .await;
+        assert!(
+            marshal
+                .mailbox
+                .get_block(H::height(&three.0))
+                .await
+                .is_none()
+        );
+        assert_processed_block_is_covered(&context, &marshal, &application, &stored[0]).await;
+
+        // Block two has no finalization at or above it. It waits, and marshal requests
+        // nothing for it.
+        assert_next_block_is_held(&context, &marshal, &application).await;
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_finalization(H::height(&stored[1].0))
+                .await,
+            None
+        );
+    });
+}
+
+/// A stop can leave a block stored below a block that was lost, with the cached finalization
+/// of the lost block and no finalization by height. Restart holds the stored block. The
+/// cached finalization releases nothing and triggers no request, and an answered hint for the
+/// held height releases the block.
+///
+/// Marshal can reach this state by its own writes. The resolver delivers block one after a
+/// hint, and a delivered finalization is not cached. Consensus then reports block two, so its
+/// finalization is cached. A stop keeps block one, whose section of the block archive synced,
+/// and loses block two and both finalizations by height.
 ///
 /// ```text
-///   heights    1..=10      11..=19     20..=39     40..=45
-///   epoch      0           0           1           2
-///   scheme     S           S           S2          S
-///   marshal    of S        of both     of both     of both
+///                          1      2
+///                       +------+------+
+///  store::Blocks        |  B   |      |  block 2 was lost in the stop
+///                       +------+------+
+///  cache                |      |  f   |  the finalization of block 1 was not cached
+///                       +------+------+
+///  store::Certificates  |      |      |
+///                       +------+------+
+///  held                 |<---->|         until a hint for height 1 is answered or a
+///                                        finalization at or above it is stored
 /// ```
-pub fn scheme_change<H: TestHarness>() {
-    let runner = deterministic::Runner::timed(Duration::from_secs(300));
-    runner.start(|context| async move {
-        // Create two schemes over the same participants.
+pub fn restart_holds_block_below_lost_finalized_block<H: TestHarness>() {
+    const PREFIX: &str = "held-below-lost-block";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Seed block one with no finalization, and the finalization of block two in the
+        // cache. Block two is not stored, and no finalization is stored by height.
+        let Fixture {
+            schemes,
+            participants,
+            ..
+        } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let [one, two] = finalized_chain::<H, 2>(&schemes);
+        let seed = context.child("seed");
+        seed_uncached_block::<H>(&seed, PREFIX, &one.0).await;
+        seed_cached_finalization::<H>(context.child("cache"), PREFIX, &two).await;
+        assert_cached_finalization::<H>(context.child("reopened_cache"), PREFIX, &two).await;
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        assert!(!has_block(&blocks, H::height(&two.0)).await);
+        assert_eq!(certificates.last_index(), None);
+
+        // Start marshal on those stores. The resolver records requests without answering
+        // them, and the application acknowledges a block only when the test asks.
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            ),
+            application.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(application.acknowledged().await, Height::zero());
+
+        // Block one is held. The cached finalization of block two does not release it, and
+        // marshal requests neither block two nor a finalization.
+        assert_next_block_is_held(&context, &marshal, &application).await;
+        assert_eq!(marshal.mailbox.get_info(Identifier::Latest).await, None);
+        assert_eq!(
+            marshal.mailbox.get_finalization(H::height(&one.0)).await,
+            None
+        );
+
+        // Hint block one and answer the fetch. Its finalization becomes durable and releases
+        // the block.
+        let peer = participants[1].clone();
+        hint_and_deliver_finalization(&context, &marshal, peer, &one).await;
+        assert_processed_block_is_covered(&context, &marshal, &application, &one).await;
+    });
+}
+
+/// Restart can find a reported finalization in the cache after a crash loses its archive
+/// copy. It holds the block while the restored copy is still syncing.
+pub fn restart_holds_block_while_restored_finalization_syncs<H: TestHarness>() {
+    // Consensus reports the finalization of block one. The crash keeps the block and loses its
+    // finalization by height.
+    const PREFIX: &str = "interrupted-restore-sync";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, Prunable, 1>(context, PREFIX, [Origin::Reported])
+    });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        // Restart on a certificate archive whose syncs never complete, so the restored
+        // finalization is written and never becomes durable.
+        let (certificates, blocks) =
+            reopen_interrupted_sync::<H, Prunable>(&context, PREFIX, &chain).await;
+        let certificates = WithheldSync::new(certificates);
+        let sync_started = certificates.sync_started();
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            actor_config::<H>(PREFIX, provider, NZUsize!(1)),
+            application.clone(),
+            None,
+        )
+        .await;
+
+        // Wait until startup reaches the sync of the restored finalization. A dispatch would
+        // end the wait as well and fail the checks below.
+        wait_until(
+            &context,
+            Duration::from_secs(5),
+            "restore reaches its sync or dispatch",
+            || sync_started.load(Ordering::Acquire) || !application.blocks().is_empty(),
+        )
+        .await;
+
+        // The block stays held while that sync is pending, and nothing is requested.
+        assert_next_block_is_held(&context, &marshal, &application).await;
+        assert!(
+            sync_started.load(Ordering::Acquire),
+            "the restored finalization must start syncing"
+        );
+    });
+}
+
+/// A store can already have processed a block whose finalization is only in the cache.
+/// Restart resumes at the processed height and leaves the older archived tip in place.
+/// A new report for the processed block then advances the tip without redelivering it.
+pub fn restart_keeps_processed_height_above_archived_tip<H: TestHarness>() {
+    const PREFIX: &str = "processed-above-archived-tip";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        // Create the validator set and a chain of three finalized blocks.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let [one, two, three] = finalized_chain::<H, 3>(&schemes);
+        let archived_round = one.1.round();
+
+        // Seed a store whose processed height is above its highest stored finalization. Blocks
+        // one and two are stored and processed, only block one has a finalization by height,
+        // and the finalization of block two is in the cache.
+        let archives = context.child("archives");
+        seed_stores::<H, Immutable>(&archives, PREFIX, &[&one.0, &two.0], &[&one]).await;
+        seed_processed_height(
+            context.child("metadata"),
+            PREFIX,
+            H::height(&two.0),
+            Some(archived_round),
+        )
+        .await;
+        seed_cached_finalization::<H>(context.child("cache"), PREFIX, &two).await;
+
+        // Restart keeps both positions. The cached finalization of block two is readable, but
+        // startup does not copy it into the archive for a processed block, so the tip stays at
+        // block one and nothing is delivered or requested.
+        let restart = context.child("restart");
+        let (certificates, blocks) = <Immutable as Stores<H>>::open(&restart, PREFIX).await;
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let mut marshal = start_actor::<H, _, _, _>(
+            &restart,
+            certificates,
+            blocks,
+            actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            ),
+            application.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(H::height(&two.0)))
+        );
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_finalization(H::height(&two.0))
+                .await
+                .as_ref(),
+            Some(&two.1)
+        );
+        let archived_tip = Some((H::height(&one.0), H::digest(&one.0)));
+        assert_eq!(
+            marshal.mailbox.get_info(Identifier::Latest).await,
+            archived_tip
+        );
+        assert_eq!(application.tip(), archived_tip);
+        assert_next_block_is_held(&context, &marshal, &application).await;
+
+        // Reporting the finalization of the processed block stores it and moves the tip to
+        // block two without delivering that block again.
+        H::report_finalization(&mut marshal.mailbox, two.1.clone()).await;
+        let new_tip = Some((H::height(&two.0), H::digest(&two.0)));
+        assert_eq!(marshal.mailbox.get_info(Identifier::Latest).await, new_tip);
+        assert_eq!(application.tip(), new_tip);
+        assert_next_block_is_held(&context, &marshal, &application).await;
+
+        // The next finalized block is delivered under its own finalization.
+        assert!(
+            marshal
+                .mailbox
+                .verified(three.1.round(), three.0.clone().into())
+                .await
+        );
+        H::report_finalization(&mut marshal.mailbox, three.1.clone()).await;
+        assert_processed_block_is_covered(&context, &marshal, &application, &three).await;
+    });
+}
+
+/// Restart restores a cached finalization even if a stored block above the gap has none.
+/// It delivers the covered block and requests only missing blocks.
+pub fn restart_delivers_covered_block_below_gap<H: TestHarness>() {
+    // Consensus reports block one, block two never reaches marshal, and the resolver delivers
+    // block three after a hint. The crash keeps blocks one and three with no finalization by
+    // height. Only the finalization of block one is in the cache.
+    const PREFIX: &str = "interrupted-sync-gap";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, Prunable, 3>(
+            context,
+            PREFIX,
+            [Origin::Reported, Origin::Missing, Origin::Delivered],
+        )
+    });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        // Restart on the two stored blocks. Block two is missing.
+        let [one, (two, _), three] = chain;
+        let stored = [one, three];
+        let (marshal, application) = restart_after_interrupted_sync::<H, Prunable>(
+            &context,
+            PREFIX,
+            provider,
+            &stored,
+            NZUsize!(1),
+        )
+        .await;
+        assert!(marshal.mailbox.get_block(H::height(&two)).await.is_none());
+
+        // Block three has no cached finalization, so startup passes it, crosses the gap and
+        // restores the finalization of block one. Block one is delivered and block three stays
+        // held.
+        assert_processed_block_is_covered(&context, &marshal, &application, &stored[0]).await;
+        assert!(application.pending_ack_heights().is_empty());
+
+        // Gap repair requests block two by its commitment, and every fetch is for block two or
+        // the finalization at its height. Marshal sends no targeted request.
+        let block_two = handler::Key::Block(H::commitment(&two));
+        let fetches = marshal.resolver.fetches();
+        assert!(fetches.iter().any(|fetch| fetch.key == block_two));
+        assert!(fetches.iter().all(|fetch| {
+            fetch.key == block_two
+                || fetch.key
+                    == handler::Key::Finalized {
+                        height: H::height(&two),
+                    }
+        }));
+        assert!(marshal.resolver.targeted_is_empty());
+    });
+}
+
+/// Restart restores the cached finalization of the highest stored block even if a gap separates
+/// that block from a lower one whose finalization is also cached. It delivers the lower block
+/// under the restored finalization and requests only the missing block.
+pub fn restart_restores_cached_finalization_above_gap<H: TestHarness>() {
+    // Consensus reports blocks one and three, and block two never reaches marshal. The crash
+    // keeps both blocks with no finalization by height. Both finalizations are still in the
+    // cache.
+    const PREFIX: &str = "interrupted-sync-cached-above-gap";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, Prunable, 3>(
+            context,
+            PREFIX,
+            [Origin::Reported, Origin::Missing, Origin::Reported],
+        )
+    });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        // Restart on the two stored blocks. Block two is missing.
+        let [one, (two, _), three] = chain;
+        let stored = [one, three];
+        let (marshal, application) = restart_after_interrupted_sync::<H, Prunable>(
+            &context,
+            PREFIX,
+            provider,
+            &stored,
+            NZUsize!(1),
+        )
+        .await;
+        assert!(marshal.mailbox.get_block(H::height(&two)).await.is_none());
+
+        // Startup visits the stored blocks from the top, so it reaches block three before it
+        // crosses the gap and restores that finalization, not the one cached for block one.
+        let (block, finalization) = &stored[1];
+        let tip = Some((H::height(block), H::digest(block)));
+        assert_eq!(
+            marshal.mailbox.get_info(Identifier::Latest).await,
+            tip,
+            "startup must restore the highest cached finalization"
+        );
+        assert_eq!(application.tip(), tip);
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_finalization(H::height(block))
+                .await
+                .as_ref(),
+            Some(finalization)
+        );
+
+        // The restored finalization covers block one, which is delivered. Block three waits
+        // for block two.
+        let height = H::height(&stored[0].0);
+        assert_block_is_delivered(&context, &application, height).await;
+        while marshal.mailbox.get_processed().await != Some(Processed::Block(height)) {
+            context.sleep(Duration::from_millis(10)).await;
+        }
+        assert!(application.pending_ack_heights().is_empty());
+
+        // Gap repair requests block two by its commitment, and every fetch is for block two or
+        // the finalization at its height. Marshal sends no targeted request.
+        let block_two = handler::Key::Block(H::commitment(&two));
+        let fetches = marshal.resolver.fetches();
+        assert!(fetches.iter().any(|fetch| fetch.key == block_two));
+        assert!(fetches.iter().all(|fetch| {
+            fetch.key == block_two
+                || fetch.key
+                    == handler::Key::Finalized {
+                        height: H::height(&two),
+                    }
+        }));
+        assert!(marshal.resolver.targeted_is_empty());
+    });
+}
+
+/// Restart can open an archive with a distant block and no finalization. The gap does not
+/// prevent it from answering requests, and the distant block stays held.
+pub fn restart_skips_empty_heights_above_tip<H: TestHarness>() {
+    const PREFIX: &str = "sparse-interrupted-sync";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Seed genesis and one block at a height far above it, with no finalization and nothing
+        // cached. A startup that visited every height in between would not finish.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let genesis = H::genesis_block(NUM_VALIDATORS as u16);
+        let height = Height::new(1 << 40);
+        let parent = H::make_test_block(
+            H::digest(&genesis),
+            H::commitment(&genesis),
+            height.previous().unwrap(),
+            100,
+            NUM_VALIDATORS as u16,
+        );
+        let distant = H::make_test_block(
+            H::digest(&parent),
+            H::commitment(&parent),
+            height,
+            200,
+            NUM_VALIDATORS as u16,
+        );
+        let digest = H::digest(&distant);
+        let archives = context.child("archives");
+        seed_stores::<H, Immutable>(&archives, PREFIX, &[&genesis, &distant], &[]).await;
+
+        // Start marshal with no finalization that could cover the distant block.
+        let restart = context.child("restart");
+        let (certificates, blocks) = <Immutable as Stores<H>>::open(&restart, PREFIX).await;
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &restart,
+            certificates,
+            blocks,
+            actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            ),
+            application.clone(),
+            None,
+        )
+        .await;
+
+        // Startup completes and marshal answers requests. The distant block is readable and has
+        // no finalization, so it stays held, and marshal requests neither the block nor its
+        // finalization.
+        assert_eq!(application.acknowledged().await, Height::zero());
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_block(height)
+                .await
+                .map(|block| block.digest()),
+            Some(digest)
+        );
+        assert_eq!(marshal.mailbox.get_info(Identifier::Latest).await, None);
+        assert_eq!(marshal.mailbox.get_finalization(height).await, None);
+        assert_eq!(application.blocks().len(), 1);
+        assert!(marshal.resolver.fetches().iter().all(|fetch| {
+            fetch.key != handler::Key::Finalized { height }
+                && fetch.key != handler::Key::Block(H::commitment(&distant))
+        }));
+        assert!(marshal.resolver.targeted_is_empty());
+    });
+}
+
+/// Restart restores a cached finalization below a gap before applying a configured floor.
+/// The floor block is the first block delivered even if an older finalization was restored.
+pub fn restart_restores_finalization_below_gap_before_floor<H: TestHarness>() {
+    // Consensus reports block one, and blocks two and three never reach marshal. The crash
+    // keeps block one with no finalization by height. The finalization of block one is still
+    // in the cache.
+    const PREFIX: &str = "interrupted-sync-gap-with-floor";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, Prunable, 3>(
+            context,
+            PREFIX,
+            [Origin::Reported, Origin::Missing, Origin::Missing],
+        )
+    });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        // Block three is stored above a gap with no finalization and nothing cached, as a
+        // block that marshal did not write. Reopen the stores. Block two is missing from the
+        // block archive.
+        let [one, two, three] = chain;
+        let seed = context.child("seed");
+        seed_uncached_block::<H>(&seed, PREFIX, &three.0).await;
+        let (certificates, blocks) =
+            reopen_interrupted_sync::<H, Prunable>(&context, PREFIX, &[one.clone(), three]).await;
+        assert!(!has_block(&blocks, H::height(&two.0)).await);
+
+        // Restart with the finalization of block two as the configured floor. The buffer holds
+        // block two, so the floor installs without a fetch, and the reporter forwards every
+        // update in order.
+        let config = Config {
+            start: Start::Floor(two.1.clone()),
+            ..actor_config::<H>(PREFIX, provider, NZUsize!(1))
+        };
+        let (updates, mut received) = mpsc::unbounded_channel();
+        let buffer = HeldBlocks::<H>::default();
+        buffer.insert(two.0.clone());
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            ApplicationReporter { updates },
+            Some(buffer),
+        )
+        .await;
+
+        // The restored finalization of block one is reported as the tip before the finalization
+        // of the floor is.
+        for (block, finalization) in [&one, &two] {
+            assert!(
+                matches!(
+                    received.recv().await,
+                    Some(Update::Tip(round, height, digest))
+                        if round == finalization.round()
+                            && height == H::height(block)
+                            && digest == H::digest(block)
+                ),
+                "tip at height {} must be reported before dispatch",
+                H::height(block)
+            );
+        }
+
+        // The floor block is the first block delivered. The processed height sits just below
+        // it, and nothing was requested.
+        let Some(Update::Block(block, _ack)) = received.recv().await else {
+            panic!("configured floor block must be delivered");
+        };
+        assert_eq!(block.digest(), H::digest(&two.0));
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(H::height(&one.0)))
+        );
+        assert!(marshal.resolver.fetches().is_empty() && marshal.resolver.targeted_is_empty());
+    });
+}
+
+/// A block persisted at a height beyond the last finalization is still surfaced via get_block,
+/// and it is dispatched to the application only once a finalization at or above its height is
+/// stored. This can happen if a crash occurs after persisting the block but before persisting
+/// its finalization.
+pub fn restart_surfaces_block_without_finalization<H: TestHarness>() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
         let Fixture {
             participants,
-            schemes: left,
-            verifier: left_verifier,
+            schemes,
             ..
-        } = bls12381_threshold_vrf::fixture::<V, _>(&mut test_rng(), NAMESPACE, NUM_VALIDATORS);
-        let Fixture {
-            participants: right_participants,
-            schemes: right,
-            verifier: right_verifier,
-            ..
-        } = ed25519_scheme::fixture(&mut test_rng(), NAMESPACE, NUM_VALIDATORS);
-        assert_eq!(participants, right_participants);
-        let provider = |schedule: &either::Schedule| {
-            either::Provider::new(
-                schedule.clone(),
-                ConstantProvider::<S, Epoch>::new(left_verifier.clone()),
-                ConstantProvider::<S2, Epoch>::new(right_verifier.clone()),
-            )
-        };
+        } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
         let mut oracle = setup_network_with_participants(
             context.child("network"),
             NZUsize!(3),
@@ -5930,148 +7343,646 @@ pub fn scheme_change<H: TestHarness>() {
             1024 * 1024,
         )
         .await;
-        setup_network_links(&mut oracle, &participants[..2], LINK).await;
-        let mut chain = Chain::<H>::new();
+        setup_network_links(&mut oracle, &participants, LINK).await;
 
-        // Finalize part of epoch 0 on a marshal that knows one scheme.
-        let setup = H::setup_validator(
-            context.child("single").with_attribute("index", 0),
-            &mut oracle,
-            participants[0].clone(),
-            ConstantProvider::<S, Epoch>::new(left_verifier.clone()),
+        let recovering_validator = participants[0].clone();
+
+        // Build chain: genesis -> block_one -> block_two
+        // Only block_one gets a finalization; block_two is an orphan.
+        let [one, two] = finalized_chain::<H, 2>(&schemes);
+        let (block_one, block_two) = (&one.0, &two.0);
+
+        // Seed state: both blocks persisted, but only block_one has a
+        // finalization. block_two is a block without a corresponding
+        // finalization row.
+        let partition_prefix = format!("validator-{recovering_validator}");
+        let storage = context.child("storage");
+        seed_stores::<H, Immutable>(
+            &storage,
+            &partition_prefix,
+            &[block_one, block_two],
+            &[&one],
         )
         .await;
-        let mut handle = ValidatorHandle {
-            mailbox: setup.mailbox.clone(),
-            extra: setup.extra.clone(),
-        };
-        for _ in 1..=10 {
-            chain
-                .extend(&mut handle, &left, |certificate| certificate)
-                .await;
-        }
-        wait_for_tip(&context, &setup.application, 10).await;
-        setup.crash().await;
 
-        // Reopen the same stores on a marshal that holds both schemes.
-        let schedule = either::Schedule::new();
-        schedule.set(Epoch::new(0), either::Side::Left);
-        let setup = H::setup_validator(
-            context.child("both").with_attribute("index", 0),
+        let mut recovering = H::setup_validator_with(
+            context.child("recovering_validator"),
             &mut oracle,
-            participants[0].clone(),
-            provider(&schedule),
+            recovering_validator,
+            ConstantProvider::new(schemes[0].clone()),
+            NZUsize!(1),
+            Application::manual_ack(),
         )
         .await;
-        let mut handle = ValidatorHandle {
-            mailbox: setup.mailbox.clone(),
-            extra: setup.extra.clone(),
-        };
-        chain
-            .assert_finalized(&context, &handle.mailbox, 1..=10, either::Side::Left)
-            .await;
 
-        // Finish epoch 0 on the first scheme.
-        for _ in 11..=19 {
-            chain
-                .extend(&mut handle, &left, either::Certificate::Left)
-                .await;
-        }
+        // The tip tracks the highest finalization, not the highest block.
+        assert_eq!(
+            recovering.mailbox.get_info(Identifier::Latest).await,
+            Some((Height::new(1), H::digest(block_one))),
+            "latest tip should be derived from the highest stored finalization"
+        );
+        assert_eq!(
+            recovering
+                .mailbox
+                .get_block(Height::new(2))
+                .await
+                .map(application_encoding::<H>),
+            Some(application_encoding::<H>(block_two.clone().into())),
+            "block without a finalization row should still be queryable by height"
+        );
+        assert_eq!(
+            recovering.mailbox.get_info(Height::new(2)).await,
+            Some((Height::new(2), H::digest(block_two))),
+            "block info should fall back to the finalized-block archive"
+        );
 
-        // Name the second scheme for epoch 1 once the network decides it, then finalize part of
-        // the epoch.
-        schedule.set(Epoch::new(1), either::Side::Right);
-        for _ in 20..=30 {
-            chain
-                .extend(&mut handle, &right, either::Certificate::Right)
-                .await;
-        }
-        wait_for_tip(&context, &setup.application, 30).await;
-        setup.crash().await;
-
-        // Restart with the schedule an application restores from its own state.
-        let schedule = either::Schedule::new();
-        schedule.set(Epoch::new(0), either::Side::Left);
-        schedule.set(Epoch::new(1), either::Side::Right);
-        let setup = H::setup_validator(
-            context.child("restarted").with_attribute("index", 0),
-            &mut oracle,
-            participants[0].clone(),
-            provider(&schedule),
-        )
-        .await;
-        let mut handle = ValidatorHandle {
-            mailbox: setup.mailbox.clone(),
-            extra: setup.extra.clone(),
-        };
-        chain
-            .assert_finalized(&context, &handle.mailbox, 1..=19, either::Side::Left)
-            .await;
-        chain
-            .assert_finalized(&context, &handle.mailbox, 20..=30, either::Side::Right)
-            .await;
-
-        // Start a peer that fetches a notarization of the second scheme. The first validator
-        // serves it from the cache it reopened.
-        let peer_schedule = either::Schedule::new();
-        peer_schedule.set(Epoch::new(0), either::Side::Left);
-        peer_schedule.set(Epoch::new(1), either::Side::Right);
-        let peer = H::setup_validator(
-            context.child("peer").with_attribute("index", 1),
-            &mut oracle,
-            participants[1].clone(),
-            provider(&peer_schedule),
-        )
-        .await;
-        let notarized = chain.block(30);
-        peer.mailbox
-            .hint_notarized(Chain::<H>::round(30), H::commitment(notarized));
-        while peer
-            .mailbox
-            .get_block(&H::digest(notarized))
-            .await
-            .is_none()
-        {
+        // Walk the application through sequential acks. The stored
+        // finalization covers block_one. block_two has no finalization at
+        // or above its height, so it is not dispatched.
+        assert_eq!(recovering.application.acknowledged().await, Height::zero());
+        assert_eq!(recovering.application.acknowledged().await, Height::new(1));
+        while recovering.mailbox.get_processed().await != Some(Processed::Block(Height::new(1))) {
             context.sleep(Duration::from_millis(10)).await;
         }
+        context.sleep(Duration::from_secs(1)).await;
+        assert!(
+            recovering.application.pending_ack_heights().is_empty(),
+            "block without a finalization at or above its height must not be dispatched"
+        );
 
-        // Finish epoch 1, name the first scheme again for epoch 2, then finalize part of it.
-        for _ in 31..=39 {
-            chain
-                .extend(&mut handle, &right, either::Certificate::Right)
-                .await;
-        }
-        schedule.set(Epoch::new(2), either::Side::Left);
-        peer_schedule.set(Epoch::new(2), either::Side::Left);
-        for _ in 40..=45 {
-            chain
-                .extend(&mut handle, &left, either::Certificate::Left)
-                .await;
-        }
-        wait_for_tip(&context, &setup.application, 45).await;
-        chain
-            .assert_finalized(&context, &handle.mailbox, 1..=19, either::Side::Left)
-            .await;
-        chain
-            .assert_finalized(&context, &handle.mailbox, 20..=39, either::Side::Right)
-            .await;
-        chain
-            .assert_finalized(&context, &handle.mailbox, 40..=45, either::Side::Left)
-            .await;
+        // Reporting the finalization again stores it and releases the block.
+        H::report_finalization(&mut recovering.mailbox, two.1.clone()).await;
+        assert_eq!(recovering.application.acknowledged().await, Height::new(2));
+        let stored = recovering
+            .mailbox
+            .get_finalization(Height::new(2))
+            .await
+            .expect("finalization reported for a stored block must be kept");
+        assert_eq!(stored.proposal, two.1.proposal);
+        assert_eq!(
+            recovering.mailbox.get_info(Identifier::Latest).await,
+            Some((Height::new(2), H::digest(block_two))),
+            "latest finalized height must follow the reported finalization"
+        );
+        assert_eq!(
+            recovering.application.tip(),
+            Some((Height::new(2), H::digest(block_two))),
+            "application tip must follow the reported finalization"
+        );
+    });
+}
 
-        // The peer fetches a finalization of each epoch and backfills the whole chain.
-        for height in [5, 25, 45] {
-            peer.mailbox.hint_finalized(
-                Height::new(height),
-                NonEmptyVec::new(participants[0].clone()),
+/// If a crash interrupts the sync of the height archives, the lookup recovers the finalization
+/// from the digest cache when the block was stored by height without its certificate. The
+/// block above it has a stored finalization, so startup leaves the cached one in the cache and
+/// the lookup must read it from there.
+pub fn restart_reads_cached_finalization<H: TestHarness>() {
+    const PARTITION_PREFIX: &str = "restart-reads-cached-finalization";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        // Create the validator set, block one and its finalization.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let genesis = H::genesis_block(NUM_VALIDATORS as u16);
+
+        // Block two sits above it with a finalization stored by height, so startup has nothing
+        // to restore and leaves the finalization of block one in the cache.
+        let [one, above] = finalized_chain::<H, 2>(&schemes);
+
+        // The digest cache sync and the block archive sync completed before the crash.
+        let storage = context.child("storage");
+        seed_cached_finalization::<H>(storage.child("cache"), PARTITION_PREFIX, &one).await;
+        seed_stores::<H, Immutable>(
+            &storage,
+            PARTITION_PREFIX,
+            &[&genesis, &one.0, &above.0],
+            &[&above],
+        )
+        .await;
+
+        // Restart without reporting anything, so only stored state can answer the lookup.
+        let restart = context.child("restart");
+        let (certificates, blocks) =
+            <Immutable as Stores<H>>::open(&restart, PARTITION_PREFIX).await;
+        let marshal = start_actor::<H, _, _, _>(
+            &restart,
+            certificates,
+            blocks,
+            actor_config::<H>(
+                PARTITION_PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            ),
+            Application::<H::ApplicationBlock>::manual_ack(),
+            None,
+        )
+        .await;
+
+        // The tip is block two, and the lookup for block one reads its finalization from the
+        // cache.
+        assert_eq!(
+            marshal.mailbox.get_info(Identifier::Latest).await,
+            Some((H::height(&above.0), H::digest(&above.0)))
+        );
+        assert_eq!(
+            marshal.mailbox.get_finalization(H::height(&one.0)).await,
+            Some(one.1)
+        );
+    });
+}
+
+/// Opens prunable stores whose syncs take `pace` of deterministic time.
+pub(crate) async fn paced_stores<H: TestHarness>(
+    context: &deterministic::Context,
+    partition_prefix: &str,
+    pace: Duration,
+) -> (
+    PacedStore<<Prunable as Stores<H>>::Certificates>,
+    PacedStore<<Prunable as Stores<H>>::Blocks>,
+) {
+    let (certificates, blocks) = <Prunable as Stores<H>>::open(context, partition_prefix).await;
+    (
+        PacedStore {
+            inner: certificates,
+            context: context.child("finalizations_pacer"),
+            pace,
+            read_pace: Duration::ZERO,
+            gate: ReadGate::default(),
+            fail_next_read: Default::default(),
+        },
+        PacedStore {
+            inner: blocks,
+            context: context.child("blocks_pacer"),
+            pace,
+            read_pace: Duration::ZERO,
+            gate: ReadGate::default(),
+            fail_next_read: Default::default(),
+        },
+    )
+}
+
+/// A repair at or below the archived tip adds a new block write. The preceding block's
+/// acknowledgement must not release the repaired block until its write is durable.
+///
+/// With `repair_at_tip` the archived tip is the finalization of the repaired block. Without it
+/// the archived tip is the finalization of block three, above the repaired block.
+pub fn repaired_block_waits_for_durability_at_or_below_tip<H: TestHarness>(repair_at_tip: bool) {
+    const PREFIX: &str = "repair-durability-at-or-below-tip";
+    const PACE: Duration = Duration::from_millis(400);
+    deterministic::Runner::timed(Duration::from_secs(30)).start(move |mut context| async move {
+        // Create the validator set and three finalized blocks. The archived tip is the
+        // finalization of block two or of block three, as the case selects.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let [one, two, three] = finalized_chain::<H, 3>(&schemes);
+        let tip = if repair_at_tip { &two } else { &three };
+
+        // Seed blocks one and three and the finalization of the tip, all durable. Block two is
+        // missing from the block archive, and its finalization is in the cache.
+        let seed = context.child("seed");
+        seed_stores::<H, Prunable>(&seed, PREFIX, &[&one.0, &three.0], &[tip]).await;
+        seed_cached_finalization::<H>(context.child("cache"), PREFIX, &two).await;
+
+        // Start marshal on stores whose syncs take one pace. It dispatches block one. Block two
+        // is missing at or below the tip, so marshal requests it.
+        let (certificates, blocks) = paced_stores::<H>(&context, PREFIX, PACE).await;
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            ),
+            application.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(application.acknowledged().await, Height::zero());
+        assert_eq!(
+            marshal.mailbox.get_info(Identifier::Latest).await,
+            Some((H::height(&tip.0), H::digest(&tip.0)))
+        );
+        assert!(marshal.mailbox.get_block(H::height(&two.0)).await.is_none());
+        assert_eq!(
+            marshal.mailbox.get_finalization(H::height(&two.0)).await,
+            repair_at_tip.then(|| two.1.clone())
+        );
+        assert_eq!(application.pending_ack_heights(), vec![H::height(&one.0)]);
+
+        // Answer the request for block two. Marshal stores the block with its cached
+        // finalization and has not yet seen the sync of that write complete.
+        let key = handler::Key::Block(H::commitment(&two.0));
+        let fetch = marshal
+            .resolver
+            .fetches()
+            .into_iter()
+            .find(|fetch| fetch.key == key)
+            .expect("marshal must request the missing block");
+        let block: VariantBlock<H> = two.0.clone().into();
+        assert_eq!(
+            deliver(&marshal, fetch.key, fetch.subscriber, block.encode()).await,
+            Outcome::Resolved(Resolution::Complete)
+        );
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_block(H::height(&two.0))
+                .await
+                .map(|stored| stored.digest()),
+            Some(H::digest(&two.0))
+        );
+
+        // Acknowledging block one retries dispatch before marshal sees the sync of the repair
+        // complete. Block two must stay held, although a finalization at or above it is
+        // already durable.
+        assert_eq!(application.acknowledge_next(), Some(H::height(&one.0)));
+        wait_until(
+            &context,
+            Duration::from_secs(5),
+            "first block processed",
+            || parse_processed_height(&context.encode()) == Some(H::height(&one.0).get()),
+        )
+        .await;
+        context.sleep(PACE / 8).await;
+        assert!(
+            application.pending_ack_heights().is_empty(),
+            "the repair must sync before its block is delivered at tip {}",
+            H::height(&tip.0)
+        );
+
+        // The sync releases block two. Block three is delivered after it only in the case
+        // whose tip covers block three.
+        assert_eq!(application.acknowledged().await, H::height(&two.0));
+        if repair_at_tip {
+            // Marshal retries dispatch before get_processed can report block two.
+            let processed = Some(Processed::Block(H::height(&two.0)));
+            while marshal.mailbox.get_processed().await != processed {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!application.blocks().contains_key(&H::height(&three.0)));
+        } else {
+            assert_eq!(application.acknowledged().await, H::height(&three.0));
+        }
+    });
+}
+
+/// A block stored above every finalization waits for a finalization at or above it to become
+/// durable. A finalization that is stored but still syncing does not release it when an
+/// earlier sync completes or when an acknowledgement retries dispatch, because a crash could
+/// lose that finalization after the application has processed the block.
+pub fn block_waits_for_durable_finalization_above_it<H: TestHarness>() {
+    const PREFIX: &str = "durable-finalization-above";
+    const PACE: Duration = Duration::from_millis(400);
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        // Create the validator set and three chained blocks. Each block is finalized in the
+        // view of its height.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let [one, two, three] = finalized_chain::<H, 3>(&schemes);
+
+        // Block two is stored and no finalization is.
+        seed_uncached_block::<H>(&context, PREFIX, &two.0).await;
+
+        // Marshal starts on stores whose syncs take one pace each.
+        let storage = context.child("paced");
+        let (certificates, finalized) = paced_stores::<H>(&storage, PREFIX, PACE).await;
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let mut marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            finalized,
+            actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(4),
+            ),
+            application.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(application.acknowledged().await, Height::zero());
+
+        // The finalization of block one starts a paced sync, and the finalization of block
+        // three starts a second one half a pace later.
+        for ((block, finalization), wait) in [(&one, PACE / 2), (&three, Duration::ZERO)] {
+            assert!(
+                marshal
+                    .mailbox
+                    .verified(finalization.round(), block.clone().into())
+                    .await
             );
+            H::report_finalization(&mut marshal.mailbox, finalization.clone()).await;
+            wait_until(
+                &context,
+                Duration::from_secs(5),
+                "finalization stored",
+                || application.tip() == Some((H::height(block), H::digest(block))),
+            )
+            .await;
+            context.sleep(wait).await;
         }
-        chain
-            .assert_finalized(&context, &peer.mailbox, [5, 45], either::Side::Left)
+
+        // The first sync completes and releases block one only.
+        wait_until(
+            &context,
+            Duration::from_secs(5),
+            "block one delivered",
+            || !application.pending_ack_heights().is_empty(),
+        )
+        .await;
+        assert_eq!(
+            application.pending_ack_heights(),
+            vec![Height::new(1)],
+            "block must not be delivered before a finalization at or above it is durable"
+        );
+
+        // Acknowledging block one retries dispatch while the second sync is still in flight.
+        assert_eq!(application.acknowledge_next(), Some(Height::new(1)));
+        wait_until(
+            &context,
+            Duration::from_secs(5),
+            "block one processed",
+            || parse_processed_height(&context.encode()) == Some(1),
+        )
+        .await;
+        context.sleep(PACE / 8).await;
+        assert!(
+            application.pending_ack_heights().is_empty(),
+            "block must not be delivered before a finalization at or above it is durable"
+        );
+
+        // The second sync releases blocks two and three.
+        wait_until(&context, Duration::from_secs(5), "blocks delivered", || {
+            application.pending_ack_heights() == vec![Height::new(2), Height::new(3)]
+        })
+        .await;
+    });
+}
+
+/// A marshal whose cache and metadata syncs a case can hold, started on a block archive that
+/// records its calls.
+struct HeldSyncRun<H: TestHarness> {
+    /// The running actor.
+    marshal: Marshal<H>,
+    /// Holds the dispatched blocks until the case acknowledges them.
+    application: Application<H::ApplicationBlock>,
+    /// The syncs of the storage that marshal opens itself.
+    pending: PendingSyncs,
+    /// The puts and gets the block archive received.
+    operations: Arc<Mutex<Vec<Op>>>,
+}
+
+impl<H: TestHarness> HeldSyncRun<H> {
+    /// Starts marshal on a context whose syncs can be held. Only the storage that marshal opens
+    /// itself, its cache and its metadata, goes through that context. The two finalized stores
+    /// sync freely.
+    async fn start(context: &deterministic::Context, partition_prefix: &str, provider: P) -> Self {
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(context, partition_prefix).await;
+        let blocks = Recording::new(blocks, |_| 0);
+        let operations = blocks.ops();
+        let pending = PendingSyncs::default();
+        pending.unblock();
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &DelayedSyncContext {
+                inner: context.child("held"),
+                pending: pending.clone(),
+            },
+            certificates,
+            blocks,
+            actor_config::<H>(partition_prefix, provider, NZUsize!(1)),
+            application.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(application.acknowledged().await, Height::zero());
+        Self {
+            marshal,
+            application,
+            pending,
+            operations,
+        }
+    }
+
+    /// Returns whether the block archive received a put at `height`.
+    fn wrote_block(&self, height: Height) -> bool {
+        self.operations
+            .lock()
+            .iter()
+            .any(|op| matches!(op, Op::Put(written, _) if *written == height))
+    }
+}
+
+/// A locally available block cannot reach the finalized archive while its reported
+/// finalization is still syncing in the cache.
+pub fn reported_finalization_sync_precedes_block_write<H: TestHarness>() {
+    const PREFIX: &str = "reported-finalization-sync";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Create the validator set and one finalized block, and start marshal on a block
+        // archive that records the puts and gets it receives.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let [finalized] = finalized_chain::<H, 1>(&schemes);
+        let (block, finalization) = &finalized;
+        let provider = ConstantProvider::new(schemes[0].clone());
+        let mut run = HeldSyncRun::<H>::start(&context, PREFIX, provider).await;
+
+        // Make the block available locally, so handling its finalization needs no fetch.
+        assert!(
+            run.marshal
+                .mailbox
+                .verified(finalization.round(), block.clone().into())
+                .await
+        );
+        assert_eq!(
+            run.marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::zero()))
+        );
+        assert_eq!(
+            run.marshal
+                .mailbox
+                .get_block(&H::digest(block))
+                .await
+                .map(|stored| stored.digest()),
+            Some(H::digest(block))
+        );
+
+        // Hold the next sync and report the finalization. Marshal starts syncing the
+        // finalization into its cache and must wait there before it writes the block.
+        run.pending.arm();
+        let sync = next_pending_sync(&run.pending);
+        H::report_finalization(&mut run.marshal.mailbox, finalization.clone()).await;
+        select! {
+            entered = sync.blocked => {
+                entered.expect("reported finalization must wait for its cache sync");
+            },
+            _ = run.application.acknowledged() => {
+                panic!("block must not be delivered while the cache sync is pending");
+            },
+            _ = context.sleep(Duration::from_secs(5)) => panic!("the cache sync must begin"),
+        }
+
+        // While that sync is held, the block has not reached the block archive.
+        assert!(
+            !run.wrote_block(H::height(block)),
+            "block must not be written while the cache sync is pending"
+        );
+
+        // Releasing the sync lets marshal write the block and deliver it.
+        sync.release
+            .send(Ok(()))
+            .expect("the cache sync must still be waiting");
+        assert_processed_block_is_covered(&context, &run.marshal, &run.application, &finalized)
             .await;
-        chain
-            .assert_finalized(&context, &peer.mailbox, [25], either::Side::Right)
-            .await;
-        wait_for_tip(&context, &peer.application, 45).await;
-    })
+        assert!(run.wrote_block(H::height(block)));
+    });
+}
+
+/// A finalization that the resolver delivers is not cached, whether it is below the tip, at
+/// the tip or above it. Neither a filled gap nor an answered hint adds a cache sync.
+pub fn delivered_finalization_skips_cache<H: TestHarness>() {
+    const PREFIX: &str = "delivered-finalization-uncached";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Create the validator set and three chained blocks with their finalizations, and start
+        // marshal with a resolver that records requests without answering them.
+        let Fixture {
+            schemes,
+            participants,
+            ..
+        } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let [(one, first), (two, second), three] = finalized_chain::<H, 3>(&schemes);
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::<H::ApplicationBlock>::default();
+        let mut marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            ),
+            application.clone(),
+            None,
+        )
+        .await;
+
+        // A hint for height two leaves a request for its finalization open.
+        let peer = participants[1].clone();
+        let hinted = hint_finalized(&context, &marshal, peer.clone(), H::height(&two)).await;
+
+        // Consensus reports the finalization of block two, which becomes the tip. Block one is
+        // missing, so gap repair requests the finalization at its height.
+        let tip = (H::height(&two), H::digest(&two));
+        assert!(
+            marshal
+                .mailbox
+                .verified(second.round(), two.clone().into())
+                .await
+        );
+        H::report_finalization(&mut marshal.mailbox, second).await;
+        let key = handler::Key::Finalized {
+            height: H::height(&one),
+        };
+        wait_until(&context, Duration::from_secs(5), "gap repair fetch", || {
+            marshal
+                .resolver
+                .fetches()
+                .iter()
+                .any(|fetch| fetch.key == key)
+        })
+        .await;
+        assert_eq!(
+            marshal.mailbox.get_info(Identifier::Latest).await,
+            Some(tip)
+        );
+
+        // Record the sync counts of the cached finalizations. The report above synced them
+        // once.
+        let before = cache_finalization_syncs(&context.encode());
+        assert!(
+            !before.is_empty(),
+            "sync metrics must cover the cached finalizations"
+        );
+
+        // The hinted peer answers with block two and a finalization from a later view, which is
+        // exactly at the tip. Marshal accepts it, and the cache does not sync.
+        let later = H::make_finalization(
+            Proposal::new(
+                Round::new(Epoch::zero(), View::new(3)),
+                View::new(1),
+                H::commitment(&two),
+            ),
+            &schemes,
+            QUORUM,
+        );
+        let value = finalized_response::<H>(&two, &later);
+        assert_eq!(
+            deliver(&marshal, hinted.key, hinted.subscriber, value).await,
+            Outcome::Resolved(Resolution::Complete)
+        );
+        assert_eq!(
+            marshal.mailbox.get_info(Identifier::Latest).await,
+            Some(tip)
+        );
+        assert_eq!(
+            cache_finalization_syncs(&context.encode()),
+            before,
+            "a finalization at the tip must not sync the cache"
+        );
+
+        // Answer the request with block one and its finalization, and wait until both blocks
+        // are processed.
+        let fetch = marshal
+            .resolver
+            .fetches()
+            .into_iter()
+            .find(|fetch| fetch.key == key)
+            .expect("marshal must request the missing finalization");
+        let value = finalized_response::<H>(&one, &first);
+        assert_eq!(
+            deliver(&marshal, fetch.key, fetch.subscriber, value).await,
+            Outcome::Resolved(Resolution::Complete)
+        );
+        wait_until(&context, Duration::from_secs(5), "blocks processed", || {
+            parse_processed_height(&context.encode()) == Some(tip.0.get())
+        })
+        .await;
+
+        // The delivered finalization is stored by height, and the cache did not sync again.
+        assert_eq!(
+            marshal.mailbox.get_finalization(H::height(&one)).await,
+            Some(first)
+        );
+        assert_eq!(
+            cache_finalization_syncs(&context.encode()),
+            before,
+            "a finalization at or below the tip must not sync the cache"
+        );
+
+        // Hint block three, which is above the tip, and answer the fetch. Marshal stores the
+        // finalization by height and delivers the block, and the cache still does not sync.
+        let height = H::height(&three.0);
+        hint_and_deliver_finalization(&context, &marshal, peer, &three).await;
+        wait_until(
+            &context,
+            Duration::from_secs(5),
+            "block three processed",
+            || parse_processed_height(&context.encode()) == Some(height.get()),
+        )
+        .await;
+        assert_eq!(
+            marshal.mailbox.get_finalization(height).await,
+            Some(three.1)
+        );
+        assert_eq!(
+            cache_finalization_syncs(&context.encode()),
+            before,
+            "a finalization above the tip must not sync the cache"
+        );
+    });
 }

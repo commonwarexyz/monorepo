@@ -584,6 +584,25 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn finalize(&self) -> impl Future<Output = Barrier> + Send;
 
+    /// Applies each batch to its database and, when `start_finalize` is `true`, starts
+    /// persisting the resulting checkpoints under the same exclusive access.
+    ///
+    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
+    fn apply_and_finalize(
+        &self,
+        batches: Self::Merkleized,
+        start_finalize: bool,
+    ) -> impl Future<Output = Option<Barrier>> + Send {
+        async move {
+            self.apply(batches).await;
+            if start_finalize {
+                Some(self.finalize().await)
+            } else {
+                None
+            }
+        }
+    }
+
     /// Prunes each database to its target in `targets`.
     ///
     /// The state represented by `targets` must already be durable, and no barrier may be pending.
@@ -823,6 +842,18 @@ impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
         Barrier {
             syncs: vec![(core::any::type_name::<T>(), None, handle)],
         }
+    }
+
+    async fn apply_and_finalize(
+        &self,
+        batches: Self::Merkleized,
+        start_finalize: bool,
+    ) -> Option<Barrier> {
+        apply_and_finalize_shared::<E, T>(self, batches, start_finalize, None)
+            .await
+            .map(|handle| Barrier {
+                syncs: vec![(core::any::type_name::<T>(), None, handle)],
+            })
     }
 
     async fn prune(&self, target: &Self::SyncTargets) {
@@ -1068,6 +1099,30 @@ macro_rules! impl_database_set {
                         Some($idx),
                         handles.$idx,
                     ),)+],
+                }
+            }
+
+            async fn apply_and_finalize(
+                &self,
+                batches: Self::Merkleized,
+                start_finalize: bool,
+            ) -> Option<Barrier> {
+                let handles = join!($(apply_and_finalize_shared::<E, $T>(
+                    &self.$idx,
+                    batches.$idx,
+                    start_finalize,
+                    Some($idx),
+                ),)+);
+                if start_finalize {
+                    Some(Barrier {
+                        syncs: vec![$((
+                            core::any::type_name::<$T>(),
+                            Some($idx),
+                            handles.$idx.expect("finalize handle present when start_finalize is true"),
+                        ),)+],
+                    })
+                } else {
+                    None
                 }
             }
 
@@ -1755,6 +1810,24 @@ async fn apply_shared<E, T: ManagedDb<E>>(
 ) {
     let (slot, database) = shared.write().await;
     slot.put(apply(database, batch, index).await);
+}
+
+async fn apply_and_finalize_shared<E, T: ManagedDb<E>>(
+    shared: &Shared<T>,
+    batch: T::Merkleized,
+    start_finalize: bool,
+    index: Option<usize>,
+) -> Option<Handle<()>> {
+    let (slot, database) = shared.write().await;
+    let database = apply(database, batch, index).await;
+    if start_finalize {
+        let (database, handle) = finalize(database, index).await;
+        slot.put(database);
+        Some(handle)
+    } else {
+        slot.put(database);
+        None
+    }
 }
 
 #[tracing::instrument(name = "stateful.db.finalize", level = "info", skip_all, fields(index = index))]

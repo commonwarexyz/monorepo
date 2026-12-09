@@ -201,7 +201,7 @@ impl WaveSchedule {
         txs: &[(Address, &UnsignedTx)],
     ) -> Option<(BlockAccessPlan, Self)> {
         let n = txs.len();
-        let chunk_size = n.div_ceil(16).max(128);
+        let chunk_size = n.div_ceil(24).max(128);
         let ranges: Vec<std::ops::Range<usize>> = (0..n)
             .step_by(chunk_size)
             .map(|s| s..(s + chunk_size).min(n))

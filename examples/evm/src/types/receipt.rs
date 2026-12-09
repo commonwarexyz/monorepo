@@ -206,6 +206,23 @@ pub fn receipts_root<H: Hasher>(receipts: &[Receipt<H::Digest>]) -> H::Digest {
 
 /// Computes the exact same [`receipts_root`] commitment using `strategy` to
 /// encode and hash receipt chunks in parallel with a single reusable buffer per chunk.
+#[inline]
+fn fold_receipt_digests<H: Hasher, S: commonware_parallel::Strategy>(
+    strategy: &S,
+    total_len: usize,
+    chunk_digests: Vec<Vec<H::Digest>>,
+) -> H::Digest {
+    let digest_len = <H::Digest as commonware_codec::FixedSize>::SIZE;
+    let mut flat = Vec::with_capacity(8 + total_len.saturating_mul(digest_len));
+    flat.extend_from_slice(&(total_len as u64).to_be_bytes());
+    for group in chunk_digests {
+        for digest in group {
+            flat.extend_from_slice(digest.as_ref());
+        }
+    }
+    H::hash_across(&[flat.as_slice()], strategy)
+}
+
 pub fn receipts_root_parallel<H: Hasher, S: commonware_parallel::Strategy>(
     strategy: &S,
     receipts: &[Receipt<H::Digest>],
@@ -213,26 +230,32 @@ pub fn receipts_root_parallel<H: Hasher, S: commonware_parallel::Strategy>(
     if receipts.len() <= 64 {
         return receipts_root::<H>(receipts);
     }
-    let chunk_size = receipts.len().div_ceil(32).max(32);
+    let chunk_size = receipts.len().div_ceil(24).max(32);
     let chunks: Vec<&[Receipt<H::Digest>]> = receipts.chunks(chunk_size).collect();
     let chunk_digests: Vec<Vec<H::Digest>> = strategy.map_collect_vec(&chunks, |chunk| {
-        let mut scratch = Vec::with_capacity(256);
+        let mut scratch = Vec::with_capacity(256 * 16);
         let mut out = Vec::with_capacity(chunk.len());
-        for receipt in *chunk {
+        let mut ranges = [(0usize, 0usize); 16];
+        let mut off = 0usize;
+        while off < chunk.len() {
+            let take = (chunk.len() - off).min(16);
             scratch.clear();
-            receipt.write(&mut scratch);
-            out.push(H::hash(&[scratch.as_slice()]));
+            for j in 0..take {
+                let start = scratch.len();
+                chunk[off + j].write(&mut scratch);
+                ranges[j] = (start, scratch.len());
+            }
+            let mut slices: [&[u8]; 16] = [&[]; 16];
+            for j in 0..take {
+                let (s, e) = ranges[j];
+                slices[j] = &scratch[s..e];
+            }
+            out.extend(H::hash_many(&slices[..take], &commonware_parallel::Sequential));
+            off += take;
         }
         out
     });
-    let mut hasher = H::default();
-    hasher.update(&(receipts.len() as u64).to_be_bytes());
-    for group in chunk_digests {
-        for digest in group {
-            hasher.update(digest.as_ref());
-        }
-    }
-    hasher.finalize().1
+    fold_receipt_digests::<H, S>(strategy, receipts.len(), chunk_digests)
 }
 
 /// Compact zero-drop receipt metadata for pure-EOA transfers on primary
@@ -282,26 +305,32 @@ pub fn receipts_root_compact_eoa_parallel<H: Hasher, S: commonware_parallel::Str
         }
         return hasher.finalize().1;
     }
-    let chunk_size = receipts.len().div_ceil(32).max(64);
+    let chunk_size = receipts.len().div_ceil(24).max(64);
     let chunks: Vec<&[CompactEoaReceipt<H::Digest>]> = receipts.chunks(chunk_size).collect();
     let chunk_digests: Vec<Vec<H::Digest>> = strategy.map_collect_vec(&chunks, |chunk| {
-        let mut scratch = Vec::with_capacity(128);
+        let mut scratch = Vec::with_capacity(128 * 16);
         let mut out = Vec::with_capacity(chunk.len());
-        for r in *chunk {
+        let mut ranges = [(0usize, 0usize); 16];
+        let mut off = 0usize;
+        while off < chunk.len() {
+            let take = (chunk.len() - off).min(16);
             scratch.clear();
-            r.write_as_receipt(&mut scratch);
-            out.push(H::hash(&[scratch.as_slice()]));
+            for j in 0..take {
+                let start = scratch.len();
+                chunk[off + j].write_as_receipt(&mut scratch);
+                ranges[j] = (start, scratch.len());
+            }
+            let mut slices: [&[u8]; 16] = [&[]; 16];
+            for j in 0..take {
+                let (s, e) = ranges[j];
+                slices[j] = &scratch[s..e];
+            }
+            out.extend(H::hash_many(&slices[..take], &commonware_parallel::Sequential));
+            off += take;
         }
         out
     });
-    let mut hasher = H::default();
-    hasher.update(&(receipts.len() as u64).to_be_bytes());
-    for group in chunk_digests {
-        for digest in group {
-            hasher.update(digest.as_ref());
-        }
-    }
-    hasher.finalize().1
+    fold_receipt_digests::<H, S>(strategy, receipts.len(), chunk_digests)
 }
 
 /// Computes the exact same [`receipts_root`] commitment directly from chunked
@@ -334,26 +363,32 @@ pub fn receipts_root_compact_eoa_chunks_parallel<H: Hasher, S: commonware_parall
     }
     let chunk_digests: Vec<Vec<H::Digest>> =
         strategy.map_collect_vec(chunks, |(base_tx_idx, base_cum_gas, chunk)| {
-            let mut scratch = Vec::with_capacity(128);
+            let mut scratch = Vec::with_capacity(128 * 16);
             let mut out = Vec::with_capacity(chunk.len());
-            for (local_i, r) in chunk.iter().enumerate() {
-                let mut adj = *r;
-                adj.tx_index = base_tx_idx + local_i as u32;
-                adj.cumulative_gas_used += base_cum_gas;
+            let mut ranges = [(0usize, 0usize); 16];
+            let mut off = 0usize;
+            while off < chunk.len() {
+                let take = (chunk.len() - off).min(16);
                 scratch.clear();
-                adj.write_as_receipt(&mut scratch);
-                out.push(H::hash(&[scratch.as_slice()]));
+                for j in 0..take {
+                    let mut adj = chunk[off + j];
+                    adj.tx_index = base_tx_idx + (off + j) as u32;
+                    adj.cumulative_gas_used += base_cum_gas;
+                    let start = scratch.len();
+                    adj.write_as_receipt(&mut scratch);
+                    ranges[j] = (start, scratch.len());
+                }
+                let mut slices: [&[u8]; 16] = [&[]; 16];
+                for j in 0..take {
+                    let (s, e) = ranges[j];
+                    slices[j] = &scratch[s..e];
+                }
+                out.extend(H::hash_many(&slices[..take], &commonware_parallel::Sequential));
+                off += take;
             }
             out
         });
-    let mut hasher = H::default();
-    hasher.update(&(total_len as u64).to_be_bytes());
-    for group in chunk_digests {
-        for digest in group {
-            hasher.update(digest.as_ref());
-        }
-    }
-    hasher.finalize().1
+    fold_receipt_digests::<H, S>(strategy, total_len, chunk_digests)
 }
 
 #[cfg(test)]

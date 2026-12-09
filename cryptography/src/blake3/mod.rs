@@ -31,6 +31,8 @@
 //! ```
 
 use crate::Hasher;
+#[cfg(all(not(feature = "std"), target_arch = "x86_64"))]
+use alloc::vec::Vec;
 use blake3::{
     CHUNK_LEN, Hash,
     hazmat::{ChainingValue, HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
@@ -49,8 +51,26 @@ use core::{
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
+#[commonware_macros::stability(ALPHA)]
+#[cfg(target_arch = "x86_64")]
+mod simd;
+
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
 pub type CoreBlake3 = blake3::Hasher;
+
+/// Word-major 16-lane state for keyed zero-prefix 64-byte WOTS+C BLAKE3 hash chains:
+/// `blake3::keyed_hash(key, [0u8; 44] || val[16] || pos_le[4])[..16]`.
+#[commonware_macros::stability(ALPHA)]
+#[repr(C, align(64))]
+#[derive(Clone, Debug, Default)]
+pub struct WotsLanesX16 {
+    /// Little-endian 32-byte per-chain key `K_chain` across 16 lanes.
+    pub key: [[u32; 16]; 8],
+    /// Little-endian `m[11..15]` (16-byte current chain value) across 16 lanes.
+    pub val: [[u32; 16]; 4],
+    /// Little-endian `m[15]` (step position counter) across 16 lanes.
+    pub pos: [u32; 16],
+}
 
 const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 
@@ -162,15 +182,235 @@ pub struct Blake3 {
     hasher: CoreBlake3,
 }
 
+impl Blake3 {
+    /// Derives all 16 per-chain 32-byte BLAKE3 keys
+    /// `K_chain[i] = BLAKE3(label[16] || counter_le[8] || i[1])` for `i = 0..16`
+    /// into word-major `out_keys` using AVX-512 (or AVX2 / scalar fallback).
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    pub fn derive_chain_keys_x16(prefix: &[u32; 6], out_keys: &mut [[u32; 16]; 8]) {
+        #[cfg(target_arch = "x86_64")]
+        if simd::derive_chain_keys_x16(prefix, out_keys) {
+            return;
+        }
+        let mut buf = [0u8; 25];
+        for w in 0..6 {
+            buf[w * 4..w * 4 + 4].copy_from_slice(&prefix[w].to_le_bytes());
+        }
+        for lane in 0..16 {
+            buf[24] = lane as u8;
+            let h = blake3::hash(&buf);
+            let bytes = h.as_bytes();
+            for (w, dst) in out_keys.iter_mut().enumerate() {
+                dst[lane] = u32::from_le_bytes([
+                    bytes[w * 4],
+                    bytes[w * 4 + 1],
+                    bytes[w * 4 + 2],
+                    bytes[w * 4 + 3],
+                ]);
+            }
+        }
+    }
+
+    /// Runs `steps` chained keyed zero-prefix 64-byte WOTS+C BLAKE3 hashes on one buffer
+    /// (`[0u8; 44] || val[16] || pos_le[4]`), writing the 16-byte truncated digest into
+    /// `buf[44..60]` and incrementing the little-endian `u32` at `buf[60..64]`.
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    pub fn step_chain_single(key: &[u8; 32], buf: &mut [u8; 64], steps: usize) {
+        let mut pos = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+        for _ in 0..steps {
+            let h = blake3::keyed_hash(key, buf);
+            buf[44..60].copy_from_slice(&h.as_bytes()[..16]);
+            pos = pos.wrapping_add(1);
+            buf[60..64].copy_from_slice(&pos.to_le_bytes());
+        }
+    }
+
+    /// Runs `steps` register-resident word-major keyed zero-prefix 64-byte WOTS+C BLAKE3
+    /// chain steps across 16 lanes using AVX-512 (or AVX2 / scalar fallback).
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    pub fn step_wots_x16(lanes: &mut WotsLanesX16, steps: usize) {
+        if steps == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if simd::step_wots_x16(lanes, steps) {
+            return;
+        }
+        for lane in 0..16 {
+            let mut key = [0u8; 32];
+            for w in 0..8 {
+                key[w * 4..w * 4 + 4].copy_from_slice(&lanes.key[w][lane].to_le_bytes());
+            }
+            let mut buf = [0u8; 64];
+            for w in 0..4 {
+                buf[44 + w * 4..48 + w * 4].copy_from_slice(&lanes.val[w][lane].to_le_bytes());
+            }
+            buf[60..64].copy_from_slice(&lanes.pos[lane].to_le_bytes());
+            Self::step_chain_single(&key, &mut buf, steps);
+            lanes.pos[lane] = lanes.pos[lane].wrapping_add(steps as u32);
+            for w in 0..4 {
+                lanes.val[w][lane] = u32::from_le_bytes([
+                    buf[44 + w * 4],
+                    buf[45 + w * 4],
+                    buf[46 + w * 4],
+                    buf[47 + w * 4],
+                ]);
+            }
+        }
+    }
+}
+
+/// Maximum multi-part message size copied into a stack buffer to bypass the
+/// 1,912-byte streaming `CoreBlake3` state. Covers MMR nodes (72 B), BMT nodes
+/// (64 B), AccountRecord leaves (133 B), and StorageSlot leaves (73 B).
+const MAX_STACK_PARTS_LEN: usize = 256;
+
+#[inline(always)]
+fn hash_parts_fast(parts: &[&[u8]]) -> Digest {
+    match parts {
+        [single] => blake3::hash(single).into(),
+        [p, l, r] if p.len() == 8 && l.len() == 32 && r.len() == 32 => {
+            let mut buf = [0u8; 72];
+            buf[..8].copy_from_slice(p);
+            buf[8..40].copy_from_slice(l);
+            buf[40..72].copy_from_slice(r);
+            blake3::hash(&buf).into()
+        }
+        [a, b] if a.len() == 32 && b.len() == 32 => {
+            let mut buf = [0u8; 64];
+            buf[..32].copy_from_slice(a);
+            buf[32..64].copy_from_slice(b);
+            blake3::hash(&buf).into()
+        }
+        [p, d] if p.len() == 8 && d.len() == 32 => {
+            let mut buf = [0u8; 40];
+            buf[..8].copy_from_slice(p);
+            buf[8..40].copy_from_slice(d);
+            blake3::hash(&buf).into()
+        }
+        [p, d] if p.len() == 4 && d.len() == 32 => {
+            let mut buf = [0u8; 36];
+            buf[..4].copy_from_slice(p);
+            buf[4..36].copy_from_slice(d);
+            blake3::hash(&buf).into()
+        }
+        _ => hash_parts_general(parts),
+    }
+}
+
+#[inline(never)]
+fn hash_parts_general(parts: &[&[u8]]) -> Digest {
+    let mut buf = [0u8; MAX_STACK_PARTS_LEN];
+    let mut len = 0usize;
+    let mut iter = parts.iter();
+    loop {
+        match iter.next() {
+            Some(part) if len + part.len() <= MAX_STACK_PARTS_LEN => {
+                buf[len..len + part.len()].copy_from_slice(part);
+                len += part.len();
+            }
+            Some(part) => {
+                let mut hasher = CoreBlake3::new();
+                hasher.update(&buf[..len]);
+                hasher.update(part);
+                for rest in iter {
+                    hasher.update(rest);
+                }
+                return hasher.finalize().into();
+            }
+            None => return blake3::hash(&buf[..len]).into(),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn hash_batch<M: AsRef<[u8]>>(messages: &[M]) -> Vec<Digest> {
+    let Some(minimum) = simd::minimum_x16_batch_len() else {
+        return messages
+            .iter()
+            .map(|m| blake3::hash(m.as_ref()).into())
+            .collect();
+    };
+    let mut out = Vec::with_capacity(messages.len());
+    let mut i = 0usize;
+    while i < messages.len() {
+        let len = messages[i].as_ref().len();
+        if len > simd::MAX_SHORT_LEN {
+            out.push(blake3::hash(messages[i].as_ref()).into());
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < messages.len() && messages[end].as_ref().len() == len {
+            end += 1;
+        }
+        let run = &messages[i..end];
+        if run.len() < minimum {
+            for m in run {
+                out.push(blake3::hash(m.as_ref()).into());
+            }
+        } else {
+            let mut pos = 0usize;
+            while pos < run.len() {
+                let rem = run.len() - pos;
+                if rem >= simd::X16_LANES {
+                    let batch: [&[u8]; simd::X16_LANES] =
+                        core::array::from_fn(|lane| run[pos + lane].as_ref());
+                    let digests = simd::hash_x16_short(batch).expect("equal length <= 1024");
+                    out.extend_from_slice(&digests);
+                    pos += simd::X16_LANES;
+                } else if rem >= minimum {
+                    let batch: [&[u8]; simd::X16_LANES] = core::array::from_fn(|lane| {
+                        if lane < rem {
+                            run[pos + lane].as_ref()
+                        } else {
+                            run[pos].as_ref()
+                        }
+                    });
+                    let digests = simd::hash_x16_short(batch).expect("equal length <= 1024");
+                    out.extend_from_slice(&digests[..rem]);
+                    pos += rem;
+                } else {
+                    for m in &run[pos..] {
+                        out.push(blake3::hash(m.as_ref()).into());
+                    }
+                    break;
+                }
+            }
+        }
+        i = end;
+    }
+    out
+}
+
 impl Hasher for Blake3 {
     type Digest = Digest;
 
+    #[inline]
     fn hash(parts: &[&[u8]]) -> Self::Digest {
-        let mut hasher = CoreBlake3::new();
-        for part in parts {
-            hasher.update(part);
-        }
-        hasher.finalize().into()
+        hash_parts_fast(parts)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn hash_many<M: AsRef<[u8]> + Sync>(
+        messages: &[M],
+        strategy: &impl Strategy,
+    ) -> Vec<Self::Digest> {
+        // Use 16-lane shares for short messages (<= 1024 B); large messages already
+        // saturate AVX-512 inside blake3::hash so split 1 message per share.
+        let lanes = if simd::minimum_x16_batch_len().is_some()
+            && messages
+                .first()
+                .is_some_and(|m| m.as_ref().len() <= simd::MAX_SHORT_LEN)
+        {
+            simd::X16_LANES
+        } else {
+            1
+        };
+        crate::hash_batches(messages, lanes, strategy, hash_batch)
     }
 
     fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
@@ -504,6 +744,59 @@ mod tests {
     }
 
     #[test]
+    fn test_step_wots_x16_matches_scalar() {
+        let label = [0x37u8; 16];
+        let counter = 0x0102_0304_0506_0708u64.to_le_bytes();
+        let prefix = [
+            u32::from_le_bytes(label[0..4].try_into().unwrap()),
+            u32::from_le_bytes(label[4..8].try_into().unwrap()),
+            u32::from_le_bytes(label[8..12].try_into().unwrap()),
+            u32::from_le_bytes(label[12..16].try_into().unwrap()),
+            u32::from_le_bytes(counter[0..4].try_into().unwrap()),
+            u32::from_le_bytes(counter[4..8].try_into().unwrap()),
+        ];
+
+        let mut lanes = WotsLanesX16::default();
+        Blake3::derive_chain_keys_x16(&prefix, &mut lanes.key);
+
+        let mut expected = [[0u8; 16]; 16];
+        for lane in 0..16 {
+            let mut k_in = [0u8; 25];
+            k_in[0..16].copy_from_slice(&label);
+            k_in[16..24].copy_from_slice(&counter);
+            k_in[24] = lane as u8;
+            let k_ref = *blake3::hash(&k_in).as_bytes();
+            let mut k_got = [0u8; 32];
+            for w in 0..8 {
+                k_got[w * 4..w * 4 + 4].copy_from_slice(&lanes.key[w][lane].to_le_bytes());
+            }
+            assert_eq!(k_got, k_ref, "derived chain key mismatch at lane {lane}");
+
+            let val = [(lane as u8).wrapping_mul(29).wrapping_add(7); 16];
+            for w in 0..4 {
+                lanes.val[w][lane] = u32::from_le_bytes(val[w * 4..w * 4 + 4].try_into().unwrap());
+            }
+            lanes.pos[lane] = 5 + lane as u32;
+
+            let mut buf = [0u8; 64];
+            buf[44..60].copy_from_slice(&val);
+            buf[60..64].copy_from_slice(&(5 + lane as u32).to_le_bytes());
+            Blake3::step_chain_single(&k_ref, &mut buf, 127);
+            expected[lane].copy_from_slice(&buf[44..60]);
+        }
+
+        Blake3::step_wots_x16(&mut lanes, 127);
+        for lane in 0..16 {
+            let mut got = [0u8; 16];
+            for w in 0..4 {
+                got[w * 4..w * 4 + 4].copy_from_slice(&lanes.val[w][lane].to_le_bytes());
+            }
+            assert_eq!(got, expected[lane], "lane {lane}");
+            assert_eq!(lanes.pos[lane], 5 + lane as u32 + 127);
+        }
+    }
+
+    #[test]
     fn test_blake3_len() {
         assert_eq!(Digest::SIZE, DIGEST_LENGTH);
     }
@@ -544,6 +837,54 @@ mod tests {
         ] {
             assert_eq!(a.cmp(&b), expected);
             assert_eq!(a.partial_cmp(&b), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_hash_many_and_parts_fast_match_reference() {
+        let lens = [
+            0usize, 1, 7, 36, 40, 63, 64, 65, 72, 127, 128, 133, 255, 256, 331, 512, 1023, 1024,
+            1025, 2048,
+        ];
+        for len in lens {
+            let msgs: Vec<Vec<u8>> = (0..37u64)
+                .map(|i| random(len, i.wrapping_mul(1009).wrapping_add(len as u64)))
+                .collect();
+            let got = Blake3::hash_many(&msgs, &Sequential);
+            assert_eq!(got.len(), msgs.len());
+            for (m, d) in msgs.iter().zip(&got) {
+                let expected: Digest = blake3::hash(m).into();
+                assert_eq!(*d, expected, "hash_many mismatch for len={len}");
+            }
+        }
+        // Mixed lengths in a single batch
+        let mixed: Vec<Vec<u8>> = (0..64)
+            .map(|i| random(if i % 7 == 0 { 1300 } else if i < 20 { 72 } else { 133 }, i as u64 + 7))
+            .collect();
+        let got_mixed = Blake3::hash_many(&mixed, &Sequential);
+        for (m, d) in mixed.iter().zip(&got_mixed) {
+            assert_eq!(*d, Digest::from(blake3::hash(m)));
+        }
+        // Multi-part specialized & general shapes
+        let p8 = [1u8; 8];
+        let p4 = [2u8; 4];
+        let a32 = [3u8; 32];
+        let b32 = [4u8; 32];
+        let big = vec![5u8; 300];
+        for parts in [
+            vec![p8.as_slice(), a32.as_slice(), b32.as_slice()],
+            vec![a32.as_slice(), b32.as_slice()],
+            vec![p8.as_slice(), a32.as_slice()],
+            vec![p4.as_slice(), a32.as_slice()],
+            vec![p8.as_slice(), &big[..125]],
+            vec![p8.as_slice(), big.as_slice()],
+        ] {
+            let mut h = CoreBlake3::new();
+            for p in &parts {
+                h.update(p);
+            }
+            let expected: Digest = h.finalize().into();
+            assert_eq!(Blake3::hash(&parts), expected);
         }
     }
 

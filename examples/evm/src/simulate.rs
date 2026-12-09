@@ -20,8 +20,8 @@ use crate::{
     },
     evm::{IValidatorManager, VALIDATOR_PRECOMPILE_ADDRESS},
     node::{
-        NodeChannels, NodeRole, ObserverAwareManager, StackParams, default_mempool_for_genesis,
-        init_node_stack, standard_channels,
+        NodeChannels, NodeHasher, NodeRole, ObserverAwareManager, StackParams,
+        default_mempool_for_genesis, init_node_stack, standard_channels,
     },
     types::{
         AccessListEntry, AccessMode, Block, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, HashChainAccount,
@@ -39,7 +39,7 @@ use commonware_consensus::{
     types::{Epoch, coding::Commitment},
 };
 use commonware_cryptography::{
-    Sha256, Signer as _,
+    Signer as _,
     certificate::{Provider as _, Scheme as _},
     falcon::{self, Falcon512},
 };
@@ -69,9 +69,9 @@ use std::{
     time::Duration,
 };
 
-type SimBlock = Block<Sha256, FalconValidatorKey, ReedSolomon<Sha256>>;
-type SimCoding = Coding<SimBlock, ReedSolomon<Sha256>, Sha256, FalconValidatorKey>;
-type SimEvent = FinalizedBlockEvent<Sha256, FalconValidatorKey, ReedSolomon<Sha256>>;
+type SimBlock = Block<NodeHasher, FalconValidatorKey, ReedSolomon<NodeHasher>>;
+type SimCoding = Coding<SimBlock, ReedSolomon<NodeHasher>, NodeHasher, FalconValidatorKey>;
+type SimEvent = FinalizedBlockEvent<NodeHasher, FalconValidatorKey, ReedSolomon<NodeHasher>>;
 
 const SIM_QUOTA: Quota = Quota::per_second(NZU32!(4_096));
 
@@ -123,8 +123,8 @@ struct SimNodeEngine {
 
 /// Deterministic multi-node simulation engine built on `glue::simulate::EngineDefinition`.
 type RootPair = (
-    commonware_cryptography::sha256::Digest,
-    commonware_cryptography::sha256::Digest,
+    <NodeHasher as commonware_cryptography::Hasher>::Digest,
+    <NodeHasher as commonware_cryptography::Hasher>::Digest,
 );
 
 #[derive(Clone)]
@@ -136,7 +136,7 @@ struct EvmSimEngine<S: Strategy> {
     observers: Set<FalconValidatorKey>,
     blocks_per_epoch: NonZeroU64,
     genesis_state: GenesisState<FalconValidatorKey>,
-    mempools: Arc<Mutex<BTreeMap<FalconValidatorKey, crate::mempool::Mempool<Sha256>>>>,
+    mempools: Arc<Mutex<BTreeMap<FalconValidatorKey, crate::mempool::Mempool<NodeHasher>>>>,
     /// Transactions pre-seeded into every voting validator's closed local mempool.
     initial_txs: Arc<Vec<SignedTx>>,
     /// Finalized blocks captured by the Secondary Indexer node.
@@ -214,11 +214,11 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
         let participants = MAX_PARTICIPANTS.get();
         let qmdb = qmdb_resolver::max_payload_size::<
             mmr::Family,
-            commonware_cryptography::sha256::Digest,
+            <NodeHasher as commonware_cryptography::Hasher>::Digest,
         >(NZU64!(16), 32 * 1024);
         let simplex_payload = simplex::max_payload_size::<
             FalconConsensusScheme,
-            Commitment<SimBlock, ReedSolomon<Sha256>, Sha256>,
+            Commitment<SimBlock, ReedSolomon<NodeHasher>, NodeHasher>,
         >(participants);
         max_message_size([
             prefixed(simplex_payload),
@@ -265,7 +265,7 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             match pools.entry(public_key.clone()) {
                 Entry::Occupied(e) => e.get().clone(),
                 Entry::Vacant(v) => {
-                    let pool = default_mempool_for_genesis::<Sha256, _>(&self.genesis_state);
+                    let pool = default_mempool_for_genesis::<NodeHasher, _>(&self.genesis_state);
                     if role == NodeRole::Validator {
                         for tx in self.initial_txs.iter() {
                             pool.insert(tx.clone())
@@ -280,9 +280,9 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<
             crate::consensus::application::IndexerDelivery<
-                Sha256,
+                NodeHasher,
                 FalconValidatorKey,
-                ReedSolomon<Sha256>,
+                ReedSolomon<NodeHasher>,
             >,
         >(32);
         let capture_indexer = role == NodeRole::SecondaryIndexer;
@@ -373,7 +373,7 @@ fn make_transfer_tx(acct: &HashChainAccount, nonce: u64, to: Address, value: U25
             AccessListEntry::write(to, Vec::new()),
         ],
     }
-    .sign_hash_chain_auto::<Sha256>(acct, acct.key_hash(nonce + 1))
+    .sign_hash_chain_auto::<NodeHasher>(acct, acct.key_hash(nonce + 1))
 }
 
 fn make_precompile_tx(acct: &HashChainAccount, nonce: u64, calldata: Vec<u8>) -> SignedTx {
@@ -391,7 +391,7 @@ fn make_precompile_tx(acct: &HashChainAccount, nonce: u64, calldata: Vec<u8>) ->
             AccessListEntry::write(VALIDATOR_PRECOMPILE_ADDRESS, Vec::new()),
         ],
     }
-    .sign_hash_chain_auto::<Sha256>(acct, acct.key_hash(nonce + 1))
+    .sign_hash_chain_auto::<NodeHasher>(acct, acct.key_hash(nonce + 1))
 }
 
 /// 1. End-to-end multi-epoch simulation with erasure-coded Falcon-512 Simplex,
@@ -434,7 +434,7 @@ fn sim_multi_epoch_parallel_evm_and_secondary_indexer() {
             AccessListEntry::write(created_addr, vec![(U256::ZERO, AccessMode::Write)]),
         ],
     }
-    .sign_hash_chain_init::<Sha256>(&admin, admin.key_hash(1));
+    .sign_hash_chain_init::<NodeHasher>(&admin, admin.key_hash(1));
     txs.push(deploy_tx);
 
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).expect("rayon pool");
@@ -698,7 +698,7 @@ fn sim_validator_crash_and_restart_recovery() {
             access_list: vec![AccessListEntry::write(recipient, Vec::new())],
         };
         initial_txs
-            .push(unsigned.sign_hash_chain_auto::<Sha256>(&admin, admin.key_hash(nonce + 1)));
+            .push(unsigned.sign_hash_chain_auto::<NodeHasher>(&admin, admin.key_hash(nonce + 1)));
     }
 
     let engine = EvmSimEngine::new(

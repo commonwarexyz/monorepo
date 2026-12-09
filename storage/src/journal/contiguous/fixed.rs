@@ -147,22 +147,49 @@ use crate::{
         durability::Barrier,
     },
 };
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, buf::UninitSlice};
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, ReadExt as _, Viewing};
+use commonware_parallel::Strategy;
 use commonware_runtime::{
     Blob as RBlob, Buf, Handle, IoBuf, ReadOptions,
     buffer::paged::{CacheRef, Recovery as PagedRecovery},
 };
-use commonware_utils::{Cached, futures::try_join_all};
+use commonware_utils::{Cached, NZUsize, futures::try_join_all};
 use futures::{FutureExt as _, Stream};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     future::Future,
     marker::PhantomData,
+    mem::MaybeUninit,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
     sync::Arc,
 };
+
+struct FixedUninitBuf<'a> {
+    dst: &'a mut [MaybeUninit<u8>],
+    pos: usize,
+}
+
+// SAFETY: `remaining_mut` returns the remaining uninitialized capacity, `chunk_mut` exposes that
+// exact tail as an `UninitSlice`, and `advance_mut` asserts bounds before advancing `self.pos`.
+unsafe impl BufMut for FixedUninitBuf<'_> {
+    #[inline]
+    fn remaining_mut(&self) -> usize {
+        self.dst.len() - self.pos
+    }
+
+    #[inline]
+    unsafe fn advance_mut(&mut self, cnt: usize) {
+        assert!(cnt <= self.remaining_mut(), "FixedUninitBuf overflow");
+        self.pos += cnt;
+    }
+
+    #[inline]
+    fn chunk_mut(&mut self) -> &mut UninitSlice {
+        UninitSlice::uninit(&mut self.dst[self.pos..])
+    }
+}
 use tracing::warn;
 
 // Reusable scratch for [`Reader::probe_items`], grown to the largest probe served on the thread.
@@ -1343,6 +1370,18 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         self.append_many_inner(items).await
     }
 
+    /// See [Journal::append_many_with_strategy].
+    pub(crate) async fn append_many_with_strategy<S: Strategy>(
+        self: Box<Self>,
+        items: Many<'_, A>,
+        strategy: &S,
+    ) -> Result<(Box<Self>, u64), Error> {
+        let _timer = self.metrics.append_many_timer();
+        self.metrics.append_many_calls.inc();
+        let prepared = self.prepare_append_with_strategy(items, strategy);
+        self.write_encoded(prepared).await
+    }
+
     // Shared implementation for `append` and `append_many`; public wrappers record metrics.
     async fn append_many_inner(
         self: Box<Self>,
@@ -1350,6 +1389,113 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     ) -> Result<(Box<Self>, u64), Error> {
         let prepared = self.prepare_append(items);
         self.write_encoded(prepared).await
+    }
+
+    /// Encode `items` in parallel across `strategy` into a single contiguous buffer.
+    pub(crate) fn prepare_append_with_strategy<S: Strategy>(
+        &self,
+        items: Many<'_, A>,
+        strategy: &S,
+    ) -> PreparedAppend<A> {
+        const PARALLEL_THRESHOLD: usize = 256;
+        let total = items.len();
+        if total < PARALLEL_THRESHOLD || A::SIZE == 0 {
+            return self.prepare_append(items);
+        }
+        let total_bytes = total
+            .checked_mul(A::SIZE)
+            .expect("fixed journal append buffer size overflow");
+        let mut buf = Vec::<u8>::with_capacity(total_bytes);
+
+        match items {
+            Many::Flat(slice) => {
+                strategy.run_batches(total, NZUsize!(PARALLEL_THRESHOLD), A::SIZE, |batches| {
+                    batches.map_collect_vec(
+                        |ranges| {
+                            let mut rest = &mut buf.spare_capacity_mut()[..total_bytes];
+                            let mut work = Vec::with_capacity(ranges.len());
+                            for range in ranges {
+                                let (chunk, tail) = rest.split_at_mut(range.len() * A::SIZE);
+                                rest = tail;
+                                work.push((range, chunk));
+                            }
+                            assert!(rest.is_empty(), "batch ranges must cover all items");
+                            work
+                        },
+                        |(range, dst)| {
+                            let expected = range.len() * A::SIZE;
+                            let mut out = FixedUninitBuf { dst, pos: 0 };
+                            for item in &slice[range] {
+                                item.write(&mut out);
+                            }
+                            assert_eq!(
+                                out.pos, expected,
+                                "FixedSize::write must write exactly A::SIZE bytes per item"
+                            );
+                        },
+                    )
+                });
+            }
+            Many::Nested(segments) => {
+                let mut starts = Vec::with_capacity(segments.len() + 1);
+                let mut acc = 0usize;
+                starts.push(0);
+                for seg in segments {
+                    acc += seg.len();
+                    starts.push(acc);
+                }
+                strategy.run_batches(total, NZUsize!(PARALLEL_THRESHOLD), A::SIZE, |batches| {
+                    batches.map_collect_vec(
+                        |ranges| {
+                            let mut rest = &mut buf.spare_capacity_mut()[..total_bytes];
+                            let mut work = Vec::with_capacity(ranges.len());
+                            for range in ranges {
+                                let (chunk, tail) = rest.split_at_mut(range.len() * A::SIZE);
+                                rest = tail;
+                                work.push((range, chunk));
+                            }
+                            assert!(rest.is_empty(), "batch ranges must cover all items");
+                            work
+                        },
+                        |(range, dst)| {
+                            let expected = range.len() * A::SIZE;
+                            let mut out = FixedUninitBuf { dst, pos: 0 };
+                            let mut cur = range.start;
+                            let mut seg_idx =
+                                starts.partition_point(|&s| s <= cur).saturating_sub(1);
+                            while cur < range.end {
+                                let seg = segments[seg_idx];
+                                let seg_start = starts[seg_idx];
+                                let seg_end = starts[seg_idx + 1];
+                                if cur < seg_end {
+                                    let lo = cur - seg_start;
+                                    let hi = range.end.min(seg_end) - seg_start;
+                                    for item in &seg[lo..hi] {
+                                        item.write(&mut out);
+                                    }
+                                    cur = range.end.min(seg_end);
+                                }
+                                seg_idx += 1;
+                            }
+                            assert_eq!(
+                                out.pos, expected,
+                                "FixedSize::write must write exactly A::SIZE bytes per item"
+                            );
+                        },
+                    )
+                });
+            }
+        }
+
+        // SAFETY: Every disjoint range covered `0..total` (verified by `rest.is_empty()`) and
+        // every worker verified that `FixedUninitBuf` initialized all `range.len() * A::SIZE` bytes.
+        unsafe {
+            buf.set_len(total_bytes);
+        }
+        PreparedAppend {
+            buf,
+            _marker: PhantomData,
+        }
     }
 
     /// See [Journal::prepare_append].
@@ -1755,12 +1901,35 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         Ok((self, position))
     }
 
+    /// Append items to the journal using `strategy` to parallelize encoding.
+    ///
+    /// Returns [Error::EmptyAppend] if items is empty.
+    pub async fn append_many_with_strategy<S: Strategy>(
+        mut self,
+        items: Many<'_, A>,
+        strategy: &S,
+    ) -> Result<(Self, u64), Error> {
+        let (inner, position) = self.0.append_many_with_strategy(items, strategy).await?;
+        self.0 = inner;
+        Ok((self, position))
+    }
+
     /// Encode `items` into a buffer that can be appended later with [`Self::append_prepared`].
     ///
     /// This lets callers serialize borrowed items synchronously, release those borrows, and
     /// perform the append without holding unrelated locks across journal I/O.
     pub fn prepare_append(&self, items: Many<'_, A>) -> PreparedAppend<A> {
         self.0.prepare_append(items)
+    }
+
+    /// Encode `items` in parallel using `strategy` for a deferred append via
+    /// [`Self::append_prepared`].
+    pub fn prepare_append_with_strategy<S: Strategy>(
+        &self,
+        items: Many<'_, A>,
+        strategy: &S,
+    ) -> PreparedAppend<A> {
+        self.0.prepare_append_with_strategy(items, strategy)
     }
 
     /// Append items encoded by [`Self::prepare_append`], returning the position of the last item
@@ -2107,6 +2276,14 @@ impl<E: Context, A: CodecFixedShared> Mutable for Journal<E, A> {
 
     async fn append_many(self, items: Many<'_, Self::Item>) -> Result<(Self, u64), Error> {
         Self::append_many(self, items).await
+    }
+
+    async fn append_many_with_strategy<S: Strategy>(
+        self,
+        items: Many<'_, Self::Item>,
+        strategy: &S,
+    ) -> Result<(Self, u64), Error> {
+        Self::append_many_with_strategy(self, items, strategy).await
     }
 
     async fn prune(self, min_position: u64) -> Result<(Self, bool), Error> {
@@ -8928,6 +9105,62 @@ mod tests {
             for i in 0..33u64 {
                 assert_eq!(journal.read(i).await.unwrap(), test_digest(i));
             }
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn prepare_append_with_strategy_matches_sequential() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "prepare_parallel_test".into(),
+                items_per_blob: NZU64!(1024),
+                write_buffer: NZUsize!(4096),
+                page_cache: CacheRef::new(commonware_utils::NZU16!(4096), NZUsize!(16)),
+                replay_buffer: NZUsize!(4096),
+            };
+            let journal = Journal::<_, Digest>::init(context.child("j"), cfg)
+                .await
+                .unwrap();
+
+            let items: Vec<Digest> = (0..1024u64).map(test_digest).collect();
+            let seq_flat = journal.prepare_append(Many::Flat(&items));
+            let par_flat_seq =
+                journal.prepare_append_with_strategy(Many::Flat(&items), &commonware_parallel::Sequential);
+            assert_eq!(seq_flat.buf, par_flat_seq.buf);
+
+            let empty: &[Digest] = &[];
+            let nested_slices: [&[Digest]; 6] = [
+                empty,
+                &items[..13],
+                empty,
+                &items[13..517],
+                &items[517..1024],
+                empty,
+            ];
+            let seq_nested = journal.prepare_append(Many::Nested(&nested_slices));
+            let par_nested_seq = journal.prepare_append_with_strategy(
+                Many::Nested(&nested_slices),
+                &commonware_parallel::Sequential,
+            );
+            assert_eq!(seq_nested.buf, par_nested_seq.buf);
+            assert_eq!(seq_flat.buf, par_nested_seq.buf);
+
+            #[cfg(not(miri))]
+            {
+                let rayon = commonware_parallel::Rayon::new(
+                    commonware_parallel::rayon::ThreadPoolBuilder::new(NZUsize!(4)),
+                )
+                .unwrap();
+                let par_flat = journal.prepare_append_with_strategy(Many::Flat(&items), &rayon);
+                let par_nested =
+                    journal.prepare_append_with_strategy(Many::Nested(&nested_slices), &rayon);
+                assert_eq!(seq_flat.buf, par_flat.buf);
+                assert_eq!(seq_nested.buf, par_nested.buf);
+            }
+
             journal.destroy().await.unwrap();
         });
     }

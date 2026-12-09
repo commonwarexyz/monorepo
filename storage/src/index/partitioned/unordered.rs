@@ -4,7 +4,7 @@ use crate::{
     index::{
         Unordered as UnorderedTrait,
         partitioned::{PartitionRange, Partitioned, partition_index_and_sub_key},
-        unordered::Index as UnorderedIndex,
+        unordered::SingleIndex as UnorderedIndex,
     },
     translator::Translator,
 };
@@ -94,7 +94,7 @@ pub(crate) struct RangeIndex<T: Translator, V: Send + Sync, const P: usize> {
 impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeIndex<T, V, P> {
     type Value = V;
     type Cursor<'a>
-        = <UnorderedIndex<T, V> as UnorderedTrait>::Cursor<'a>
+        = crate::index::unordered::Cursor<'a, T::Key, V, T>
     where
         Self: 'a;
 
@@ -126,7 +126,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> super::super::Factory for In
 impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, V, P> {
     type Value = V;
     type Cursor<'a>
-        = <UnorderedIndex<T, V> as UnorderedTrait>::Cursor<'a>
+        = crate::index::unordered::Cursor<'a, T::Key, V, T>
     where
         Self: 'a;
 
