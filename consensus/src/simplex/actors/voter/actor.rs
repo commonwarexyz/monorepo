@@ -146,9 +146,9 @@ pub struct Actor<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
 > {
@@ -183,10 +183,10 @@ impl<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::Name>>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
 > Actor<E, S, L, B, D, A, R, F>
 {
@@ -410,7 +410,7 @@ impl<
     }
 
     /// Blocks an equivocator.
-    fn block_equivocator(&mut self, equivocator: Option<S::PublicKey>) {
+    fn block_equivocator(&mut self, equivocator: Option<S::Name>) {
         let Some(equivocator) = equivocator else {
             return;
         };
@@ -432,7 +432,7 @@ impl<
     }
 
     /// Attempt to propose a new block.
-    async fn try_propose(&mut self) -> PendingProposal<D, S::PublicKey> {
+    async fn try_propose(&mut self) -> PendingProposal<D, S::Name> {
         // Check if we are ready to propose
         let request = self.state.try_propose()?;
         let context = request.context().clone();
@@ -504,7 +504,7 @@ impl<
     async fn reconcile_application_requests(
         &mut self,
         resolver: &mut resolver::Mailbox<S, D>,
-        pending_propose: &mut PendingProposal<D, S::PublicKey>,
+        pending_propose: &mut PendingProposal<D, S::Name>,
         pending_verify: &mut PendingVerification,
     ) {
         // Retain requests for the current and optimistic future views. Drop requests for exited
@@ -745,7 +745,7 @@ impl<
     /// Returns the view to notify if the proposal was recorded.
     fn process_proposed(
         &mut self,
-        request: ProposalRequest<D, S::PublicKey>,
+        request: ProposalRequest<D, S::Name>,
         proposed: Result<D, oneshot::error::RecvError>,
         released: bool,
     ) -> Option<View> {
@@ -1045,8 +1045,8 @@ impl<
         mut self,
         batcher: batcher::Mailbox<S, D>,
         resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<Name = S::PublicKey>,
-        certificate_sender: impl Sender<Name = S::PublicKey>,
+        vote_sender: impl Sender<Name = S::Name>,
+        certificate_sender: impl Sender<Name = S::Name>,
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -1059,8 +1059,8 @@ impl<
         mut self,
         mut batcher: batcher::Mailbox<S, D>,
         mut resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<Name = S::PublicKey>,
-        certificate_sender: impl Sender<Name = S::PublicKey>,
+        vote_sender: impl Sender<Name = S::Name>,
+        certificate_sender: impl Sender<Name = S::Name>,
     ) {
         // Wrap channels
         let mut vote_sender = WrappedSender::new(vote_sender);
@@ -1222,7 +1222,7 @@ impl<
         );
 
         // Process messages
-        let mut pending_propose: PendingProposal<D, S::PublicKey> = None;
+        let mut pending_propose: PendingProposal<D, S::Name> = None;
         let mut pending_verify: PendingVerification = None;
         let mut certify_pool = AbortablePool::default();
         select_loop! {

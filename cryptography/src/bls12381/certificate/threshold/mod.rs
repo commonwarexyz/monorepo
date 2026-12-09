@@ -24,7 +24,6 @@
 pub mod mocks;
 
 use crate::{
-    PublicKey,
     bls12381::primitives::{
         group::Share,
         ops::{self, batch, threshold},
@@ -39,7 +38,7 @@ use bytes::BufMut;
 use commonware_codec::{Buf, Error, FixedSize, Read, ReadExt, Write, types::lazy::Lazy};
 use commonware_parallel::Strategy;
 use commonware_utils::{
-    Faults, Participant,
+    Array, Faults, Participant,
     iter::NonEmpty,
     non_empty,
     ordered::{Quorum, Set},
@@ -59,7 +58,7 @@ use std::collections::BTreeSet;
 /// a verifier (with evaluated public polynomial), or an external verifier that
 /// only checks recovered certificates.
 #[derive(Clone, Debug)]
-pub enum Generic<P: PublicKey, V: Variant, N: Namespace> {
+pub enum Generic<P: Array, V: Variant, N: Namespace> {
     Signer {
         /// Participants in the committee.
         participants: Set<P>,
@@ -86,7 +85,7 @@ pub enum Generic<P: PublicKey, V: Variant, N: Namespace> {
     },
 }
 
-impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
+impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Constructs a signer instance with a private share and evaluated public polynomial
     /// compatible with the specified fault model.
     ///
@@ -563,17 +562,17 @@ macro_rules! impl_certificate_bls12381_threshold {
         /// BLS12-381 threshold signature scheme wrapper.
         #[derive(Clone, Debug)]
         pub struct Scheme<
-            P: $crate::PublicKey,
+            P: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > {
             /// Verification state, plus the signing material of a signer.
             generic: $crate::bls12381::certificate::threshold::Generic<P, V, $namespace>,
-            /// Index of the local identity key for an instance built with [`Self::member`].
+            /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
         }
 
         impl<
-            P: $crate::PublicKey,
+            P: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > Scheme<P, V> {
             /// Creates a new signer instance with a private share and evaluated public polynomial
@@ -619,12 +618,12 @@ macro_rules! impl_certificate_bls12381_threshold {
             /// its own place in the participant set.
             ///
             /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
-            /// the position of `public_key` in the participant set. Returns `None` if
-            /// `public_key` is not a participant.
+            /// the position of `name` in the participant set. Returns `None` if
+            /// `name` is not a participant.
             ///
             /// # Panics
             ///
-            /// Panics if `public_key` is a participant and the polynomial's participant count or
+            /// Panics if `name` is a participant and the polynomial's participant count or
             /// degree does not match the committee and the configured fault model.
             ///
             /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
@@ -633,9 +632,9 @@ macro_rules! impl_certificate_bls12381_threshold {
                 namespace: &[u8],
                 participants: commonware_utils::ordered::Set<P>,
                 polynomial: $crate::bls12381::primitives::sharing::Sharing<V>,
-                public_key: &P,
+                name: &P,
             ) -> Option<Self> {
-                let member = commonware_utils::ordered::Quorum::index(&participants, public_key)?;
+                let member = commonware_utils::ordered::Quorum::index(&participants, name)?;
                 Some(Self {
                     generic: $crate::bls12381::certificate::threshold::Generic::verifier::<$faults>(
                         namespace,
@@ -669,12 +668,12 @@ macro_rules! impl_certificate_bls12381_threshold {
         }
 
         impl<
-            P: $crate::PublicKey,
+            P: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > $crate::certificate::Verifier for Scheme<P, V> {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = P;
+            type Name = P;
             type Certificate = $crate::bls12381::certificate::threshold::Certificate<V>;
 
             fn verify_certificate<R, D>(
@@ -728,7 +727,7 @@ macro_rules! impl_certificate_bls12381_threshold {
         }
 
         impl<
-            P: $crate::PublicKey,
+            P: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > $crate::certificate::Scheme for Scheme<P, V> {
             type Signature = V::Signature;
@@ -740,7 +739,7 @@ macro_rules! impl_certificate_bls12381_threshold {
                     .or(self.member.map($crate::certificate::Membership::Member))
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
 

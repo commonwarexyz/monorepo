@@ -1,15 +1,14 @@
 //! Simulation action types for testing.
 
 use commonware_consensus::types::Round;
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::Link;
 use commonware_runtime::deterministic;
-use commonware_utils::vec::NonEmptyVec;
+use commonware_utils::{Array, vec::NonEmptyVec};
 use std::{ops::RangeInclusive, time::Duration};
 
 /// Crash strategy for a simulation run.
 #[derive(Clone)]
-pub enum Crash<P: PublicKey> {
+pub enum Crash<P: Array> {
     /// Periodically crash random validators and restart them after
     /// a downtime period.
     Random {
@@ -54,12 +53,12 @@ pub enum Crash<P: PublicKey> {
 
 /// A time-ordered sequence of simulation actions.
 #[derive(Clone)]
-pub struct Schedule<P: PublicKey> {
+pub struct Schedule<P: Array> {
     /// Time-indexed actions.
     pub events: Vec<(Duration, Action<P>)>,
 }
 
-impl<P: PublicKey> Schedule<P> {
+impl<P: Array> Schedule<P> {
     /// Create an empty schedule.
     pub const fn new() -> Self {
         Self { events: vec![] }
@@ -80,7 +79,7 @@ impl<P: PublicKey> Schedule<P> {
     }
 }
 
-impl<P: PublicKey> Default for Schedule<P> {
+impl<P: Array> Default for Schedule<P> {
     fn default() -> Self {
         Self::new()
     }
@@ -88,7 +87,7 @@ impl<P: PublicKey> Default for Schedule<P> {
 
 /// A single simulation action to apply at a specific time.
 #[derive(Clone)]
-pub enum Action<P: PublicKey> {
+pub enum Action<P: Array> {
     /// Update deterministic storage fault injection.
     SetStorageFault(deterministic::FaultConfig),
 

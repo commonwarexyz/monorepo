@@ -19,7 +19,7 @@ use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, Read, ReadRangeExt, Write, types::lazy::Lazy,
 };
 use commonware_utils::{
-    Participant, Widen,
+    Array, Participant, Widen,
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
 };
@@ -27,11 +27,11 @@ use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::collections::BTreeSet;
 
-/// Individual certificate scheme for a committee whose identity keys `P` order and index its
+/// Individual certificate scheme for a committee whose participant names `P` order and index its
 /// participants. Each participant signs with a key of type `K`, and its signing public key sits
-/// at the same index as its identity key.
+/// at the same index as its name.
 #[derive(Clone, Debug)]
-pub struct Generic<P: crate::PublicKey, K: Signer, N: Namespace> {
+pub struct Generic<P: Array, K: Signer, N: Namespace> {
     /// Participants in the committee.
     pub participants: BiMap<P, K::PublicKey>,
     /// Key used for generating signatures.
@@ -40,7 +40,7 @@ pub struct Generic<P: crate::PublicKey, K: Signer, N: Namespace> {
     pub namespace: N,
 }
 
-impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
+impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Creates a new scheme instance with the provided key material.
     ///
     /// Participants have both an identity key and a signing key. The identity key
@@ -393,14 +393,14 @@ macro_rules! impl_certificate_individual {
 
         #[doc = ::core::concat!($name, " signing scheme wrapper.")]
         #[derive(Clone, Debug)]
-        pub struct Scheme<P: $crate::PublicKey $(, $param: $bound)?> {
+        pub struct Scheme<P: commonware_utils::Array $(, $param: $bound)?> {
             /// Verification state, plus the signing material of a signer.
             generic: $crate::certificate::individual::Generic<P, $private_key, $namespace>,
-            /// Index of the local identity key for an instance built with [`Self::member`].
+            /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
         }
 
-        impl<P: $crate::PublicKey $(, $param: $bound)?> Scheme<P $(, $param)?> {
+        impl<P: commonware_utils::Array $(, $param: $bound)?> Scheme<P $(, $param)?> {
             /// Creates a new scheme instance with the provided key material.
             pub fn signer(
                 namespace: &[u8],
@@ -444,8 +444,8 @@ macro_rules! impl_certificate_individual {
             /// its own place in the participant set.
             ///
             /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
-            /// the position of the identity key `public_key` in the participant set. Returns
-            /// `None` if `public_key` is not a participant identity key.
+            /// the position of `name` in the participant set. Returns `None` if `name` is not a
+            /// participant.
             ///
             /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
@@ -455,10 +455,10 @@ macro_rules! impl_certificate_individual {
                     P,
                     <$private_key as $crate::Signer>::PublicKey,
                 >,
-                public_key: &P,
+                name: &P,
             ) -> Option<Self> {
                 let member =
-                    commonware_utils::ordered::Quorum::index(participants.keys(), public_key)?;
+                    commonware_utils::ordered::Quorum::index(participants.keys(), name)?;
                 Some(Self {
                     generic: $crate::certificate::individual::Generic::verifier(
                         namespace,
@@ -469,12 +469,12 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        impl<P: $crate::PublicKey $(, $param: $bound)?> $crate::certificate::Verifier
+        impl<P: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Verifier
             for Scheme<P $(, $param)?>
         {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = P;
+            type Name = P;
             type Certificate = $crate::certificate::individual::Certificate<
                 <$private_key as $crate::Signer>::Signature,
             >;
@@ -535,7 +535,7 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        impl<P: $crate::PublicKey $(, $param: $bound)?> $crate::certificate::Scheme
+        impl<P: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Scheme
             for Scheme<P $(, $param)?>
         {
             type Signature = <$private_key as $crate::Signer>::Signature;
@@ -547,7 +547,7 @@ macro_rules! impl_certificate_individual {
                     .or(self.member.map($crate::certificate::Membership::Member))
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
 

@@ -4,7 +4,6 @@ use super::{Mailbox, handler, mailbox, metrics::Metrics as ResolverMetrics};
 use crate::stateful::db::Shared;
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_codec::{Codec, Decode, Encode, Read};
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_resolver::{Delivery, Fetch, Resolver, p2p};
@@ -17,7 +16,7 @@ use commonware_storage::{
     qmdb::sync::{Request, Response, Source},
 };
 use commonware_utils::{
-    NonZeroDuration,
+    Array, NonZeroDuration,
     channel::{fallible::OneshotExt, oneshot},
     futures::Pool as FuturesPool,
 };
@@ -39,7 +38,7 @@ type Subscriber<F, DB> = handler::Subscriber<Response<F, Op<DB>, DatabaseRoot<DB
 /// Configuration for [`Actor`].
 pub struct Config<P, D, B, DB>
 where
-    P: PublicKey,
+    P: Array,
     D: Provider<Name = P>,
     B: Blocker<Name = P>,
     Shared<DB>: Source,
@@ -97,7 +96,7 @@ where
 pub struct Actor<E, P, D, B, F, DB>
 where
     E: Clock + Spawner + Rng + Metrics,
-    P: PublicKey,
+    P: Array,
     D: Provider<Name = P>,
     B: Blocker<Name = P>,
     F: Family,
@@ -119,7 +118,7 @@ where
 impl<E, P, D, B, F, DB> Actor<E, P, D, B, F, DB>
 where
     E: Clock + Spawner + Rng + Metrics,
-    P: PublicKey,
+    P: Array,
     D: Provider<Name = P>,
     B: Blocker<Name = P>,
     F: Family,

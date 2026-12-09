@@ -9,14 +9,13 @@ use super::{
     team::Team,
     tracker::{FinalizationUpdate, ProgressTracker},
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_p2p::{
     Manager as _,
     simulated::{self, Link, Network},
 };
 use commonware_runtime::{Clock, Runner as _, Spawner, Supervisor as _, deterministic};
-use commonware_utils::{NZUsize, TryCollect, channel::mpsc, ordered::Set, probability};
+use commonware_utils::{Array, NZUsize, TryCollect, channel::mpsc, ordered::Set, probability};
 use rand::seq::{IndexedRandom, SliceRandom};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -30,7 +29,7 @@ use std::{
 use tracing::{error, info};
 
 /// Command sent from the action scheduler to the select loop.
-enum ScheduleCmd<P: PublicKey> {
+enum ScheduleCmd<P: Array> {
     Crash(P),
     Restart(P),
 }
@@ -41,7 +40,7 @@ pub struct PlanResult<D: EngineDefinition> {
     pub state: String,
 
     /// Final progress tracker state.
-    pub tracker: ProgressTracker<D::PublicKey>,
+    pub tracker: ProgressTracker<D::Name>,
 
     /// Number of validator crashes that occurred during the simulation.
     pub crashes: u64,
@@ -62,7 +61,7 @@ pub struct Plan<D: EngineDefinition> {
 
     /// Participant public keys in order. The caller is responsible for
     /// generating these (e.g. via `PrivateKey::from_seed`).
-    pub participants: Vec<D::PublicKey>,
+    pub participants: Vec<D::Name>,
 
     /// Network link configuration.
     pub link: Link,
@@ -71,7 +70,7 @@ pub struct Plan<D: EngineDefinition> {
     pub engine: D,
 
     /// Crash/action injection strategies.
-    pub crashes: Vec<Crash<D::PublicKey>>,
+    pub crashes: Vec<Crash<D::Name>>,
 
     /// Number of finalizations required before the simulation stops.
     ///
@@ -79,7 +78,7 @@ pub struct Plan<D: EngineDefinition> {
     pub required_finalizations: u64,
 
     /// Exit condition that determines when the simulation should terminate.
-    pub exit_condition: Box<dyn ExitCondition<D::PublicKey, D::State>>,
+    pub exit_condition: Box<dyn ExitCondition<D::Name, D::State>>,
 
     /// Maximum simulation wall-clock time (deterministic time).
     pub timeout: Option<Duration>,
@@ -91,7 +90,7 @@ pub struct Plan<D: EngineDefinition> {
     pub finalization_property: Vec<Box<dyn FinalizationProperty<D::State>>>,
 
     /// Properties checked once at simulation end with state and tracker access.
-    pub property: Vec<Box<dyn Property<D::PublicKey, D::State>>>,
+    pub property: Vec<Box<dyn Property<D::Name, D::State>>>,
 }
 
 /// Builder for constructing a [`Plan`] with sensible defaults.
@@ -100,10 +99,10 @@ pub struct Plan<D: EngineDefinition> {
 /// for quick tests.
 pub struct PlanBuilder<D: EngineDefinition> {
     seeds: Vec<u64>,
-    participants: Vec<D::PublicKey>,
+    participants: Vec<D::Name>,
     link: Link,
     engine: D,
-    crashes: Vec<Crash<D::PublicKey>>,
+    crashes: Vec<Crash<D::Name>>,
     required_finalizations: u64,
     exit_condition: Option<ExitConditionFactory<D>>,
     timeout: Option<Duration>,
@@ -113,17 +112,15 @@ pub struct PlanBuilder<D: EngineDefinition> {
 }
 
 type ExitConditionFactory<D> = Box<
-    dyn Fn() -> Box<
-        dyn ExitCondition<<D as EngineDefinition>::PublicKey, <D as EngineDefinition>::State>,
-    >,
+    dyn Fn()
+        -> Box<dyn ExitCondition<<D as EngineDefinition>::Name, <D as EngineDefinition>::State>>,
 >;
 
 type FinalizationPropertyFactory<D> =
     Box<dyn Fn() -> Box<dyn FinalizationProperty<<D as EngineDefinition>::State>>>;
 
 type PropertyFactory<D> = Box<
-    dyn Fn()
-        -> Box<dyn Property<<D as EngineDefinition>::PublicKey, <D as EngineDefinition>::State>>,
+    dyn Fn() -> Box<dyn Property<<D as EngineDefinition>::Name, <D as EngineDefinition>::State>>,
 >;
 
 impl<D: EngineDefinition> PlanBuilder<D> {
@@ -175,7 +172,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
         self
     }
 
-    pub fn crash(mut self, crash: Crash<D::PublicKey>) -> Self {
+    pub fn crash(mut self, crash: Crash<D::Name>) -> Self {
         match crash {
             Crash::DelayRound { .. } => assert!(
                 !self
@@ -206,7 +203,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
     /// Override the default exit condition.
     pub fn exit_condition(
         mut self,
-        condition: impl ExitCondition<D::PublicKey, D::State> + Clone + 'static,
+        condition: impl ExitCondition<D::Name, D::State> + Clone + 'static,
     ) -> Self {
         self.exit_condition = Some(Box::new(move || Box::new(condition.clone())));
         self
@@ -234,7 +231,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
 
     pub fn property(
         mut self,
-        property: impl Property<D::PublicKey, D::State> + Clone + 'static,
+        property: impl Property<D::Name, D::State> + Clone + 'static,
     ) -> Self {
         self.property
             .push(Box::new(move || Box::new(property.clone())));
@@ -300,7 +297,7 @@ impl<D: EngineDefinition> Plan<D> {
             })
     }
 
-    fn delay_reached(&self, tracker: &ProgressTracker<D::PublicKey>) -> bool {
+    fn delay_reached(&self, tracker: &ProgressTracker<D::Name>) -> bool {
         self.crashes.iter().any(|crash| match crash {
             Crash::DelayRound { round, .. } => tracker.max_round().is_some_and(|max| max >= *round),
             _ => false,
@@ -324,7 +321,7 @@ impl<D: EngineDefinition> Plan<D> {
         })
     }
 
-    fn schedules(&self) -> impl Iterator<Item = &Schedule<D::PublicKey>> {
+    fn schedules(&self) -> impl Iterator<Item = &Schedule<D::Name>> {
         self.crashes.iter().filter_map(|crash| match crash {
             Crash::Schedule(schedule) => Some(schedule),
             _ => None,
@@ -333,7 +330,7 @@ impl<D: EngineDefinition> Plan<D> {
 
     fn processed_height_crashes(
         &self,
-    ) -> impl Iterator<Item = (usize, &[D::PublicKey], RangeInclusive<u64>, Duration)> {
+    ) -> impl Iterator<Item = (usize, &[D::Name], RangeInclusive<u64>, Duration)> {
         self.crashes
             .iter()
             .enumerate()
@@ -352,7 +349,7 @@ impl<D: EngineDefinition> Plan<D> {
         ctx: &deterministic::Context,
         team: &mut Team<D>,
         triggered: &mut HashSet<usize>,
-        restart_tx: &mpsc::Sender<D::PublicKey>,
+        restart_tx: &mpsc::Sender<D::Name>,
     ) -> u64 {
         let mut crashes = 0;
         for (index, participants, heights, downtime) in self.processed_height_crashes() {
@@ -400,7 +397,7 @@ impl<D: EngineDefinition> Plan<D> {
     }
 
     /// Determine which participants should be delayed at startup.
-    fn delayed_participants(&self) -> BTreeSet<D::PublicKey> {
+    fn delayed_participants(&self) -> BTreeSet<D::Name> {
         self.crashes
             .iter()
             .find_map(|crash| match crash {
@@ -444,8 +441,8 @@ impl<D: EngineDefinition> Plan<D> {
     /// Stop accepting reports and check the ones already queued.
     async fn drain(
         &self,
-        tracker: &mut ProgressTracker<D::PublicKey>,
-        monitor: &mut mpsc::UnboundedReceiver<FinalizationUpdate<D::PublicKey>>,
+        tracker: &mut ProgressTracker<D::Name>,
+        monitor: &mut mpsc::UnboundedReceiver<FinalizationUpdate<D::Name>>,
         team: &Team<D>,
     ) -> Result<(), String> {
         monitor.close();
@@ -460,7 +457,7 @@ impl<D: EngineDefinition> Plan<D> {
     async fn finish(
         &self,
         ctx: &deterministic::Context,
-        tracker: ProgressTracker<D::PublicKey>,
+        tracker: ProgressTracker<D::Name>,
         team: &Team<D>,
         crashes: u64,
         scheduled_actions: &AtomicU64,
@@ -511,7 +508,7 @@ impl<D: EngineDefinition> Plan<D> {
 
     /// Run the simulation. This is the main async entry point.
     async fn run_inner(&self, mut ctx: deterministic::Context) -> Result<PlanResult<D>, String> {
-        let (network, oracle) = Network::<_, D::PublicKey>::new(
+        let (network, oracle) = Network::<_, D::Name>::new(
             ctx.child("network"),
             simulated::Config {
                 max_size: self.engine.max_message_size(),
@@ -529,17 +526,16 @@ impl<D: EngineDefinition> Plan<D> {
             self.participants
                 .iter()
                 .cloned()
-                .try_collect::<Set<D::PublicKey>>()
+                .try_collect::<Set<D::Name>>()
                 .expect("participants must be unique"),
         );
 
         let total = self.participants.len();
         let mut team = Team::new(self.engine.clone(), self.participants.clone());
-        let (monitor_tx, mut monitor_rx) =
-            mpsc::unbounded_channel::<FinalizationUpdate<D::PublicKey>>();
-        let (restart_tx, mut restart_rx) = mpsc::channel::<D::PublicKey>(10);
+        let (monitor_tx, mut monitor_rx) = mpsc::unbounded_channel::<FinalizationUpdate<D::Name>>();
+        let (restart_tx, mut restart_rx) = mpsc::channel::<D::Name>(10);
         let (crash_tx, mut crash_rx) = mpsc::channel::<()>(1);
-        let (schedule_tx, mut schedule_rx) = mpsc::channel::<ScheduleCmd<D::PublicKey>>(10);
+        let (schedule_tx, mut schedule_rx) = mpsc::channel::<ScheduleCmd<D::Name>>(10);
         let scheduled_actions = Arc::new(AtomicU64::new(0));
 
         let delayed = self.delayed_participants();
@@ -635,7 +631,7 @@ impl<D: EngineDefinition> Plan<D> {
                 };
                 let active = team.active_keys();
                 let crash_count = count.min(active.len());
-                let to_crash: Vec<D::PublicKey> =
+                let to_crash: Vec<D::Name> =
                     active.sample(&mut ctx, crash_count).cloned().collect();
                 for pk in to_crash {
                     if !team.crash(&pk) {
@@ -789,10 +785,10 @@ impl<D: EngineDefinition> Plan<D> {
     async fn run_action_scheduler(
         ctx: deterministic::Context,
         fault_ctx: deterministic::Context,
-        schedule: Schedule<D::PublicKey>,
-        oracle: &simulated::Oracle<D::PublicKey, deterministic::Context>,
-        participants: &[D::PublicKey],
-        cmd_tx: mpsc::Sender<ScheduleCmd<D::PublicKey>>,
+        schedule: Schedule<D::Name>,
+        oracle: &simulated::Oracle<D::Name, deterministic::Context>,
+        participants: &[D::Name],
+        cmd_tx: mpsc::Sender<ScheduleCmd<D::Name>>,
         actions_applied: Arc<AtomicU64>,
     ) {
         let start = ctx.current();
@@ -1019,11 +1015,11 @@ mod tests {
     }
 
     impl EngineDefinition for FinalizingEngine {
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
         type Engine = FinalizingNode;
         type State = ();
 
-        fn participants(&self) -> Vec<Self::PublicKey> {
+        fn participants(&self) -> Vec<Self::Name> {
             self.participants.clone()
         }
 
@@ -1037,7 +1033,7 @@ mod tests {
 
         fn init(
             &self,
-            ctx: super::super::engine::InitContext<'_, Self::PublicKey>,
+            ctx: super::super::engine::InitContext<'_, Self::Name>,
         ) -> impl Future<Output = (Self::Engine, Self::State)> + Send {
             let finalize_after = self.finalize_after;
             let finalizations = self.finalizations;
@@ -1058,7 +1054,7 @@ mod tests {
                     FinalizingNode {
                         context: ctx.context,
                         monitor: ctx.monitor,
-                        pk: ctx.public_key.clone(),
+                        pk: ctx.name.clone(),
                         finalize_after,
                         finalizations,
                         period,
@@ -1113,11 +1109,11 @@ mod tests {
     }
 
     impl EngineDefinition for FaultObservingEngine {
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
         type Engine = FaultObservingNode;
         type State = bool;
 
-        fn participants(&self) -> Vec<Self::PublicKey> {
+        fn participants(&self) -> Vec<Self::Name> {
             self.participants.clone()
         }
 
@@ -1131,7 +1127,7 @@ mod tests {
 
         fn init(
             &self,
-            ctx: super::super::engine::InitContext<'_, Self::PublicKey>,
+            ctx: super::super::engine::InitContext<'_, Self::Name>,
         ) -> impl Future<Output = (Self::Engine, Self::State)> + Send {
             let saw_fault =
                 ctx.context.storage_fault_config().read().open_rate == Some(probability!(1.0));
@@ -1140,7 +1136,7 @@ mod tests {
                     FaultObservingNode {
                         context: ctx.context,
                         monitor: ctx.monitor,
-                        pk: ctx.public_key.clone(),
+                        pk: ctx.name.clone(),
                     },
                     saw_fault,
                 )
@@ -1163,11 +1159,11 @@ mod tests {
     }
 
     impl EngineDefinition for ProcessingEngine {
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
         type Engine = ProcessingNode;
         type State = Processed;
 
-        fn participants(&self) -> Vec<Self::PublicKey> {
+        fn participants(&self) -> Vec<Self::Name> {
             self.participants.clone()
         }
 
@@ -1181,7 +1177,7 @@ mod tests {
 
         fn init(
             &self,
-            ctx: super::super::engine::InitContext<'_, Self::PublicKey>,
+            ctx: super::super::engine::InitContext<'_, Self::Name>,
         ) -> impl Future<Output = (Self::Engine, Self::State)> + Send {
             let processed = self.processed[ctx.index].clone();
             let heights = self
@@ -1196,7 +1192,7 @@ mod tests {
             let node = ProcessingNode {
                 context: ctx.context,
                 monitor: ctx.monitor,
-                pk: ctx.public_key.clone(),
+                pk: ctx.name.clone(),
                 period: self.periods[ctx.index],
                 processed: processed.clone(),
             };

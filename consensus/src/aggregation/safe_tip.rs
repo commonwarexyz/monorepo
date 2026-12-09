@@ -1,7 +1,6 @@
 use crate::types::Height;
-use commonware_cryptography::PublicKey;
 use commonware_utils::{
-    N3f1,
+    Array, N3f1,
     ordered::{Quorum, Set},
 };
 use std::collections::{BTreeMap, HashMap, btree_map};
@@ -9,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, btree_map};
 /// A data structure that keeps track of the reported tip for each validator.
 /// It can efficiently query the `f`th highest tip, where `f` is the maximum number of faults
 /// that can be tolerated for the given set of validators.
-pub struct SafeTip<P: PublicKey> {
+pub struct SafeTip<P: Array> {
     /// For each validator, the maximum tip that it has reported.
     tips: HashMap<P, Height>,
 
@@ -25,7 +24,7 @@ pub struct SafeTip<P: PublicKey> {
     lo: BTreeMap<Height, usize>,
 }
 
-impl<P: PublicKey> Default for SafeTip<P> {
+impl<P: Array> Default for SafeTip<P> {
     fn default() -> Self {
         Self {
             tips: HashMap::new(),
@@ -35,7 +34,7 @@ impl<P: PublicKey> Default for SafeTip<P> {
     }
 }
 
-impl<P: PublicKey> SafeTip<P> {
+impl<P: Array> SafeTip<P> {
     /// Initializes an instance with the given validators.
     ///
     /// # Panics

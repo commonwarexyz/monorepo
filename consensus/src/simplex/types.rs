@@ -8,18 +8,18 @@ use crate::{
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use commonware_cryptography::{
-    Digest, PublicKey,
+    Digest,
     certificate::{AssemblyError, Attestation, Scheme},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{iter::NonEmpty, max, non_empty};
+use commonware_utils::{Array, iter::NonEmpty, max, non_empty};
 use rand_core::CryptoRng;
 use std::{fmt::Debug, hash::Hash};
 
 /// Context is a collection of metadata from consensus about a given payload.
 /// It provides information about the current epoch/view and the parent payload that new proposals are built on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Context<D: Digest, P: PublicKey> {
+pub struct Context<D: Digest, P: Array> {
     /// Current round of consensus.
     pub round: Round,
     /// Leader of the current round.
@@ -44,19 +44,19 @@ pub struct Context<D: Digest, P: PublicKey> {
     pub parent: (View, D),
 }
 
-impl<D: Digest, P: PublicKey> Epochable for Context<D, P> {
+impl<D: Digest, P: Array> Epochable for Context<D, P> {
     fn epoch(&self) -> Epoch {
         self.round.epoch()
     }
 }
 
-impl<D: Digest, P: PublicKey> Viewable for Context<D, P> {
+impl<D: Digest, P: Array> Viewable for Context<D, P> {
     fn view(&self) -> View {
         self.round.view()
     }
 }
 
-impl<D: Digest, P: PublicKey> Write for Context<D, P> {
+impl<D: Digest, P: Array> Write for Context<D, P> {
     fn write(&self, buf: &mut impl BufMut) {
         self.round.write(buf);
         self.leader.write(buf);
@@ -64,17 +64,17 @@ impl<D: Digest, P: PublicKey> Write for Context<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> EncodeSize for Context<D, P> {
+impl<D: Digest, P: Array> EncodeSize for Context<D, P> {
     fn encode_size(&self) -> usize {
         self.round.encode_size() + self.leader.encode_size() + self.parent.encode_size()
     }
 }
 
-impl<D: Digest, P: PublicKey> MaxEncodeSize for Context<D, P> {
+impl<D: Digest, P: Array> MaxEncodeSize for Context<D, P> {
     const MAX_ENCODE_SIZE: usize = Round::MAX_ENCODE_SIZE + P::SIZE + <(View, D)>::MAX_ENCODE_SIZE;
 }
 
-impl<D: Digest, P: PublicKey> Read for Context<D, P> {
+impl<D: Digest, P: Array> Read for Context<D, P> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -91,7 +91,7 @@ impl<D: Digest, P: PublicKey> Read for Context<D, P> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<D: Digest, P: PublicKey> arbitrary::Arbitrary<'_> for Context<D, P>
+impl<D: Digest, P: Array> arbitrary::Arbitrary<'_> for Context<D, P>
 where
     D: for<'a> arbitrary::Arbitrary<'a>,
     P: for<'a> arbitrary::Arbitrary<'a>,

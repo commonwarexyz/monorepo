@@ -1,19 +1,19 @@
 //! Simple in-memory broadcast relay for mock applications; not a network.
 
 use bytes::Bytes;
-use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography::Digest;
 use commonware_p2p::Recipients;
-use commonware_utils::{channel::mpsc, sync::Mutex};
+use commonware_utils::{Array, channel::mpsc, sync::Mutex};
 use std::collections::{BTreeMap, btree_map::Entry};
 use tracing::{error, warn};
 
 /// Relay is a mock for distributing artifacts between applications.
-pub struct Relay<D: Digest, P: PublicKey> {
+pub struct Relay<D: Digest, P: Array> {
     #[allow(clippy::type_complexity)]
     recipients: Mutex<BTreeMap<P, Vec<mpsc::UnboundedSender<(D, Bytes)>>>>,
 }
 
-impl<D: Digest, P: PublicKey> Relay<D, P> {
+impl<D: Digest, P: Array> Relay<D, P> {
     /// Creates a new relay.
     pub const fn new() -> Self {
         Self {
@@ -89,7 +89,7 @@ impl<D: Digest, P: PublicKey> Relay<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> Default for Relay<D, P> {
+impl<D: Digest, P: Array> Default for Relay<D, P> {
     fn default() -> Self {
         Self::new()
     }

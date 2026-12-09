@@ -149,7 +149,7 @@ type CodingResolved<B, C, H, A> =
 #[allow(clippy::type_complexity)]
 pub struct MarshaledConfig<A, B, C, H, Z, S, ES>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>>
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>>
         + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -160,7 +160,7 @@ where
     /// The underlying application to wrap.
     pub application: A,
     /// Mailbox for communicating with the marshal engine.
-    pub marshal: core::Mailbox<Z::Scheme, Coding<B, C, H, <Z::Scheme as Verifier>::PublicKey>>,
+    pub marshal: core::Mailbox<Z::Scheme, Coding<B, C, H, <Z::Scheme as Verifier>::Name>>,
     /// Mailbox for communicating with the shards engine.
     pub shards: shards::Mailbox<B, C, H>,
     /// Provider for signing schemes scoped by epoch.
@@ -180,7 +180,7 @@ where
 pub struct Marshaled<E, A, B, C, H, Z, S, ES>
 where
     A: Application<E>,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>>
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>>
         + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -190,7 +190,7 @@ where
 {
     context: Arc<E>,
     application: A,
-    marshal: core::Mailbox<Z::Scheme, Coding<B, C, H, <Z::Scheme as Verifier>::PublicKey>>,
+    marshal: core::Mailbox<Z::Scheme, Coding<B, C, H, <Z::Scheme as Verifier>::Name>>,
     shards: shards::Mailbox<B, C, H>,
     scheme_provider: Z,
     epocher: ES,
@@ -207,7 +207,7 @@ where
 impl<E, A, B, C, H, Z, S, ES> Clone for Marshaled<E, A, B, C, H, Z, S, ES>
 where
     A: Application<E>,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>>
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>>
         + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -241,7 +241,7 @@ where
             E,
             Block = B,
             SigningScheme = Z::Scheme,
-            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>,
+            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
@@ -338,7 +338,7 @@ where
     /// wait for the block is sent to marshal before this method returns.
     fn deferred_verify(
         &self,
-        consensus_context: Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>,
+        consensus_context: Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
         commitment: Commitment<B, C, H>,
         prefetched_block: Option<Arc<CodedBlock<B, C, H>>>,
         stage: Stage,
@@ -661,7 +661,7 @@ where
     /// or propose task.
     fn checks(
         &self,
-        consensus_context: Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>,
+        consensus_context: Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
         parent_fallback: core::CommitmentFallback,
     ) -> impl Future<Output = CodingResolved<B, C, H, impl Ancestry<B>>> + Send + 'static {
         let scheme_provider = self.scheme_provider.clone();
@@ -749,7 +749,7 @@ where
             E,
             Block = B,
             SigningScheme = Z::Scheme,
-            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>,
+            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
@@ -760,7 +760,7 @@ where
     ES: Epocher,
 {
     type Digest = Commitment<B, C, H>;
-    type Context = Context<Self::Digest, <Z::Scheme as Verifier>::PublicKey>;
+    type Context = Context<Self::Digest, <Z::Scheme as Verifier>::Name>;
 
     /// Proposes a new block or re-proposes the epoch boundary block.
     ///
@@ -779,7 +779,7 @@ where
     #[tracing::instrument(name = "marshal.coding.propose", level = "info", skip_all, fields(round = %consensus_context.round))]
     async fn propose(
         &mut self,
-        consensus_context: Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>,
+        consensus_context: Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
     ) -> oneshot::Receiver<Self::Digest> {
         let strategy = self.strategy.clone();
         let erasure_encode_duration = self.erasure_encode_duration.clone();
@@ -834,7 +834,7 @@ where
     #[tracing::instrument(name = "marshal.coding.verify", level = "info", skip_all, fields(round = %consensus_context.round, commitment = %payload))]
     async fn verify(
         &mut self,
-        consensus_context: Context<Self::Digest, <Z::Scheme as Verifier>::PublicKey>,
+        consensus_context: Context<Self::Digest, <Z::Scheme as Verifier>::Name>,
         payload: Self::Digest,
     ) -> oneshot::Receiver<bool> {
         // If there's no scheme for the current epoch, we cannot vote on the proposal.
@@ -1056,7 +1056,7 @@ where
             E,
             Block = B,
             SigningScheme = Z::Scheme,
-            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>,
+            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
@@ -1077,7 +1077,7 @@ where
     #[tracing::instrument(name = "marshal.coding.prepare", level = "info", skip_all, fields(round = %consensus_context.round))]
     async fn prepare(
         &mut self,
-        consensus_context: Context<Self::Digest, <Z::Scheme as Verifier>::PublicKey>,
+        consensus_context: Context<Self::Digest, <Z::Scheme as Verifier>::Name>,
     ) -> oneshot::Receiver<Handoff<Self::Digest>> {
         let strategy = self.strategy.clone();
         let erasure_encode_duration = self.erasure_encode_duration.clone();
@@ -1140,7 +1140,7 @@ where
     A: Application<
             E,
             Block = B,
-            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>,
+            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
@@ -1150,8 +1150,8 @@ where
     ES: Epocher,
 {
     type Digest = Commitment<B, C, H>;
-    type PublicKey = <Z::Scheme as Verifier>::PublicKey;
-    type Plan = Plan<Self::PublicKey>;
+    type Name = <Z::Scheme as Verifier>::Name;
+    type Plan = Plan<Self::Name>;
 
     fn broadcast(&mut self, commitment: Self::Digest, plan: Self::Plan) -> Feedback {
         // Coding variant does not support targeted forwarding. Peers reconstruct
@@ -1176,7 +1176,7 @@ where
     A: Application<
             E,
             Block = B,
-            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::PublicKey>,
+            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,

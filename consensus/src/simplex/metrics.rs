@@ -1,10 +1,9 @@
-use commonware_cryptography::PublicKey;
 use commonware_runtime::telemetry::metrics::{EncodeLabelSet, EncodeLabelValue, EncodeStruct};
 use commonware_utils::Array;
 
 /// Per-peer label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Peer<P: PublicKey> {
+pub struct Peer<P: Array> {
     pub peer: P,
 }
 
@@ -106,7 +105,7 @@ impl Timeout {
 
 /// Per-leader label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Leader<P: PublicKey> {
+pub struct Leader<P: Array> {
     pub leader: P,
 }
 

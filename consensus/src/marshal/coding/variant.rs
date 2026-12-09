@@ -13,13 +13,11 @@ use crate::{
 };
 use commonware_codec::{Codec, Decode as _, Error as CodecError, Input, Read};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
-use commonware_cryptography::{
-    Committable, Digested, Digestible, Hasher, PublicKey, certificate::Scheme,
-};
+use commonware_cryptography::{Committable, Digested, Digestible, Hasher, certificate::Scheme};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, telemetry::metrics::histogram::Timed};
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use std::{future::Future, sync::Arc};
 
 /// The coding variant of Marshal, which uses erasure coding for block dissemination.
@@ -32,14 +30,14 @@ where
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey;
+    P: Array;
 
 impl<B, C, H, P> Clone for Coding<B, C, H, P>
 where
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
     fn clone(&self) -> Self {
         *self
@@ -51,7 +49,7 @@ where
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
 }
 
@@ -60,7 +58,7 @@ where
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
     type ApplicationBlock = B;
     type Block = Arc<CodedBlock<B, C, H>>;
@@ -169,9 +167,9 @@ where
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
-    type PublicKey = P;
+    type Name = P;
 
     async fn find_by_digest(
         &self,
@@ -213,7 +211,7 @@ where
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
     type Block = B;
 
@@ -248,7 +246,7 @@ where
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
     /// Returns a stream over the ancestry of `initial` (see [`AncestorStream::new`]).
     ///

@@ -40,11 +40,11 @@ use crate::{
 };
 use commonware_codec::Encode;
 use commonware_cryptography::{
-    Hasher, PublicKey, Sha256,
+    Hasher, Sha256,
     bls12381::primitives::variant::Variant,
     certificate::{Scheme, Verifier},
 };
-use commonware_utils::{Widen, modulo, ordered::Set};
+use commonware_utils::{Array, Widen, modulo, ordered::Set};
 use std::{fmt, marker::PhantomData, time::Duration};
 
 /// Configuration for creating an [`Elector`].
@@ -71,7 +71,7 @@ pub trait Config<S: Scheme>: Clone + Send + 'static {
     /// # Panics
     ///
     /// Implementations should panic if `participants` is empty.
-    fn build(self, participants: &Set<S::PublicKey>) -> Self::Elector;
+    fn build(self, participants: &Set<S::Name>) -> Self::Elector;
 }
 
 /// Leadership term structure reported by an [`Elector`].
@@ -371,7 +371,7 @@ impl<H: Hasher> RoundRobin<H> {
 impl<S: Scheme, H: Hasher> Config<S> for RoundRobin<H> {
     type Elector = RoundRobinElector<S>;
 
-    fn build(self, participants: &Set<S::PublicKey>) -> RoundRobinElector<S> {
+    fn build(self, participants: &Set<S::Name>) -> RoundRobinElector<S> {
         assert!(!participants.is_empty(), "no participants");
 
         let mut permutation: Vec<Participant> = (0..participants.len())
@@ -503,7 +503,7 @@ impl<H: Hasher> fmt::Debug for Random<H> {
 
 impl<P, V, H> Config<bls12381_threshold_vrf::Scheme<P, V>> for Random<H>
 where
-    P: PublicKey,
+    P: Array,
     V: Variant,
     H: Hasher,
 {
@@ -553,7 +553,7 @@ impl<S: Scheme, H: Hasher> fmt::Debug for RandomElector<S, H> {
 impl<P, V, H> Elector<bls12381_threshold_vrf::Scheme<P, V>>
     for RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H>
 where
-    P: PublicKey,
+    P: Array,
     V: Variant,
     H: Hasher,
 {

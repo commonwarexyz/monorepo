@@ -10,13 +10,16 @@ use crate::{
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::{DecodeExt, Encode};
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::select_loop;
 use commonware_p2p::Recipients;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner, spawn_cell};
-use commonware_utils::channel::{
-    fallible::{FallibleExt, OneshotExt},
-    mpsc, oneshot,
+use commonware_utils::{
+    Array,
+    channel::{
+        fallible::{FallibleExt, OneshotExt},
+        mpsc, oneshot,
+    },
 };
 use rand::{Rng, RngExt as _};
 use rand_distr::{Distribution, Normal};
@@ -27,7 +30,7 @@ use std::{
 };
 use tracing::debug;
 
-pub enum Message<D: Digest, P: PublicKey> {
+pub enum Message<D: Digest, P: Array> {
     Prepare {
         context: Context<D, P>,
         response: oneshot::Sender<Handoff<D>>,
@@ -53,17 +56,17 @@ pub enum Message<D: Digest, P: PublicKey> {
 }
 
 #[derive(Clone)]
-pub struct Mailbox<D: Digest, P: PublicKey> {
+pub struct Mailbox<D: Digest, P: Array> {
     sender: mpsc::UnboundedSender<Message<D, P>>,
 }
 
-impl<D: Digest, P: PublicKey> Mailbox<D, P> {
+impl<D: Digest, P: Array> Mailbox<D, P> {
     pub(super) const fn new(sender: mpsc::UnboundedSender<Message<D, P>>) -> Self {
         Self { sender }
     }
 }
 
-impl<D: Digest, P: PublicKey> Au for Mailbox<D, P> {
+impl<D: Digest, P: Array> Au for Mailbox<D, P> {
     type Digest = D;
     type Context = Context<D, P>;
 
@@ -89,7 +92,7 @@ impl<D: Digest, P: PublicKey> Au for Mailbox<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> CAu for Mailbox<D, P> {
+impl<D: Digest, P: Array> CAu for Mailbox<D, P> {
     async fn prepare(
         &mut self,
         context: Self::Context,
@@ -111,9 +114,9 @@ impl<D: Digest, P: PublicKey> CAu for Mailbox<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> Re for Mailbox<D, P> {
+impl<D: Digest, P: Array> Re for Mailbox<D, P> {
     type Digest = D;
-    type PublicKey = P;
+    type Name = P;
     type Plan = Plan<P>;
 
     fn broadcast(&mut self, payload: Self::Digest, plan: Plan<P>) -> Feedback {
@@ -171,7 +174,7 @@ pub enum Certifier<D: Digest> {
     Pending,
 }
 
-pub struct Config<H: Hasher, P: PublicKey> {
+pub struct Config<H: Hasher, P: Array> {
     pub relay: Arc<Relay<H::Digest, P>>,
 
     /// The public key of the participant.
@@ -188,7 +191,7 @@ pub struct Config<H: Hasher, P: PublicKey> {
     pub should_certify: Certifier<H::Digest>,
 }
 
-pub struct Application<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> {
+pub struct Application<E: Clock + Rng + Spawner, H: Hasher, P: Array> {
     context: ContextCell<E>,
     me: P,
 
@@ -242,7 +245,7 @@ pub struct Application<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> {
     pending_certifications: Vec<oneshot::Sender<bool>>,
 }
 
-impl<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> Application<E, H, P> {
+impl<E: Clock + Rng + Spawner, H: Hasher, P: Array> Application<E, H, P> {
     pub fn new(context: E, cfg: Config<H, P>) -> (Self, Mailbox<H::Digest, P>) {
         // Register self on relay
         let broadcast = cfg.relay.register(cfg.me.clone());

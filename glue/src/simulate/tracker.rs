@@ -1,11 +1,11 @@
 //! Finalization progress tracking and agreement checking.
 
 use commonware_consensus::types::{Epoch, Height, Round, View};
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 use std::collections::{BTreeMap, HashSet};
 
 /// A finalization event from a validator.
-pub struct FinalizationUpdate<P: PublicKey> {
+pub struct FinalizationUpdate<P: Array> {
     /// Which validator reported this finalization.
     pub pk: P,
     /// The finalized round.
@@ -20,7 +20,7 @@ pub struct FinalizationUpdate<P: PublicKey> {
 ///
 /// Validates safety invariants (agreement / no forks) and tracks
 /// liveness (progress toward a finalization target).
-pub struct ProgressTracker<P: PublicKey> {
+pub struct ProgressTracker<P: Array> {
     /// Latest finalized round per validator.
     status: BTreeMap<P, Round>,
 
@@ -31,7 +31,7 @@ pub struct ProgressTracker<P: PublicKey> {
     digests_by_height: BTreeMap<Height, Vec<u8>>,
 }
 
-impl<P: PublicKey> Default for ProgressTracker<P> {
+impl<P: Array> Default for ProgressTracker<P> {
     fn default() -> Self {
         Self {
             status: BTreeMap::new(),
@@ -41,7 +41,7 @@ impl<P: PublicKey> Default for ProgressTracker<P> {
     }
 }
 
-impl<P: PublicKey> ProgressTracker<P> {
+impl<P: Array> ProgressTracker<P> {
     /// Record a finalization update from a validator.
     ///
     /// Returns an error if a different block digest was already seen at

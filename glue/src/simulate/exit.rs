@@ -1,14 +1,14 @@
 //! Exit conditions for simulation completion.
 
 use super::{processed::ProcessedHeight, tracker::ProgressTracker};
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 use std::{future::Future, pin::Pin};
 
 /// Simulation termination condition.
 ///
 /// The simulator evaluates this condition against the current tracker and
 /// active validator states. Returning `Ok(true)` ends the simulation.
-pub trait ExitCondition<P: PublicKey, S>: Send + Sync {
+pub trait ExitCondition<P: Array, S>: Send + Sync {
     /// Human-readable name for logging and errors.
     fn name(&self) -> &str;
 
@@ -47,7 +47,7 @@ impl MinimumFinalizations {
     }
 }
 
-impl<P: PublicKey, S> ExitCondition<P, S> for MinimumFinalizations {
+impl<P: Array, S> ExitCondition<P, S> for MinimumFinalizations {
     fn name(&self) -> &str {
         "minimum_finalizations"
     }
@@ -75,7 +75,7 @@ impl ProcessedHeightAtLeast {
     }
 }
 
-impl<P: PublicKey, S: ProcessedHeight> ExitCondition<P, S> for ProcessedHeightAtLeast {
+impl<P: Array, S: ProcessedHeight> ExitCondition<P, S> for ProcessedHeightAtLeast {
     fn name(&self) -> &str {
         "processed_height_at_least"
     }

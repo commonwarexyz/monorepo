@@ -11,16 +11,13 @@ use commonware_consensus::{
     },
     types::Epoch,
 };
-use commonware_cryptography::{
-    PublicKey,
-    certificate::{Provider, Verifier},
-};
+use commonware_cryptography::certificate::{Provider, Verifier};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Metrics, Spawner};
 use commonware_utils::{
-    NonZeroDuration,
+    Array, NonZeroDuration,
     channel::{fallible::OneshotExt, oneshot},
 };
 use futures::future::{self, Either};
@@ -35,11 +32,11 @@ use tracing::debug;
 pub(super) struct Discovery<E, S, D, V, T, P, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
+    S: Scheme<V::Commitment, Name = P>,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
-    P: PublicKey,
+    P: Array,
     B: Blocker<Name = P>,
 {
     pub(super) context: ContextCell<E>,
@@ -55,11 +52,11 @@ where
 impl<E, S, D, V, T, P, B> Discovery<E, S, D, V, T, P, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
+    S: Scheme<V::Commitment, Name = P>,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
-    P: PublicKey,
+    P: Array,
     B: Blocker<Name = P>,
 {
     /// Runs discovery until a marshal is attached and no subscriber awaits a floor, then runs

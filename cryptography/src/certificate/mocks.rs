@@ -1,13 +1,10 @@
 //! Mocks for certificate signing schemes.
 
 use super::{AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Verification};
-use crate::{
-    PublicKey,
-    ed25519::{PrivateKey, PublicKey as Ed25519PublicKey},
-};
+use crate::ed25519::{PrivateKey, PublicKey as Ed25519PublicKey};
 use bytes::Bytes;
 use commonware_utils::{
-    Participant,
+    Array, Participant,
     iter::NonEmpty,
     ordered::{Quorum, Set},
     sequence::U64,
@@ -109,7 +106,7 @@ pub struct Generic<
     const BATCHABLE: bool = true,
     const ALLOW_INVALID: bool = true,
 > where
-    P: PublicKey,
+    P: Array,
     N: super::Namespace,
 {
     me: Option<Membership>,
@@ -121,7 +118,7 @@ pub struct Generic<
 impl<P, N, const ATTRIBUTABLE: bool, const BATCHABLE: bool, const ALLOW_INVALID: bool> fmt::Debug
     for Generic<P, N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
 where
-    P: PublicKey,
+    P: Array,
     N: super::Namespace,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -135,7 +132,7 @@ where
 impl<P, N, const ATTRIBUTABLE: bool, const BATCHABLE: bool, const ALLOW_INVALID: bool> Clone
     for Generic<P, N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
 where
-    P: PublicKey,
+    P: Array,
     N: super::Namespace,
 {
     fn clone(&self) -> Self {
@@ -151,7 +148,7 @@ where
 impl<P, N, const ATTRIBUTABLE: bool, const BATCHABLE: bool, const ALLOW_INVALID: bool>
     Generic<P, N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
 where
-    P: PublicKey,
+    P: Array,
     N: super::Namespace,
 {
     fn invalid<T: Default>(reason: &str) -> T {
@@ -197,14 +194,14 @@ where
     }
 
     /// Creates a verifier that shares the provided state and reports the membership of
-    /// `public_key`, or returns `None` if `public_key` is not a participant.
+    /// `name`, or returns `None` if `name` is not a participant.
     pub fn member(
         namespace: &[u8],
         participants: Set<P>,
-        public_key: &P,
+        name: &P,
         shared: Shared,
     ) -> Option<Self> {
-        let index = participants.index(public_key)?;
+        let index = participants.index(name)?;
         Some(Self {
             me: Some(Membership::Member(index)),
             participants,
@@ -515,7 +512,7 @@ macro_rules! impl_certificate_mock {
         /// Ledger-backed mock signing scheme wrapper.
         #[derive(Clone, Debug)]
         pub struct Scheme<
-            P: $crate::PublicKey,
+            P: commonware_utils::Array,
             const ATTRIBUTABLE: bool = true,
             const BATCHABLE: bool = true,
             const ALLOW_INVALID: bool = true,
@@ -530,7 +527,7 @@ macro_rules! impl_certificate_mock {
         }
 
         impl<
-            P: $crate::PublicKey,
+            P: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
@@ -569,14 +566,14 @@ macro_rules! impl_certificate_mock {
             pub fn member(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::Set<P>,
-                public_key: &P,
+                name: &P,
                 shared: $crate::certificate::mocks::Shared,
             ) -> Option<Self> {
                 Some(Self {
                     generic: $crate::certificate::mocks::Generic::member(
                         namespace,
                         participants,
-                        public_key,
+                        name,
                         shared,
                     )?,
                 })
@@ -584,7 +581,7 @@ macro_rules! impl_certificate_mock {
         }
 
         impl<
-            P: $crate::PublicKey,
+            P: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
@@ -592,7 +589,7 @@ macro_rules! impl_certificate_mock {
         {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = P;
+            type Name = P;
             type Certificate = commonware_utils::sequence::U64;
 
             fn verify_certificate<R, D>(
@@ -656,7 +653,7 @@ macro_rules! impl_certificate_mock {
         }
 
         impl<
-            P: $crate::PublicKey,
+            P: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
@@ -668,7 +665,7 @@ macro_rules! impl_certificate_mock {
                 self.generic.me()
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
 

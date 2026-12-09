@@ -298,8 +298,8 @@ stability_scope!(BETA {
 
     /// Primary and secondary peers provided together to [`AddressableManager::track`].
     ///
-    /// The same public key may appear in both maps. [`AddressableManager::track`]
-    /// deduplicates overlapping keys, storing them as primary only.
+    /// The same peer name may appear in both maps. [`AddressableManager::track`]
+    /// deduplicates overlapping names, storing them as primary only.
     #[derive(Clone, Debug)]
     pub struct AddressableTrackedPeers<N: Array> {
         /// Addresses for peers eligible for primary-only policies.
@@ -340,7 +340,7 @@ stability_scope!(BETA {
         /// Returns a receiver of [`PeerSetUpdate`] notifications. Each update's
         /// `latest` reflects how [`Manager::track`] stored the set: a peer listed in
         /// both roles appears only under `latest.primary`. The `all` field aggregates
-        /// across tracked sets with the same rule (secondary excludes keys present as primary).
+        /// across tracked sets with the same rule (secondary excludes peers present as primary).
         fn subscribe(
             &mut self,
         ) -> impl Future<Output = PeerSetSubscription<Self::Name>> + Send;

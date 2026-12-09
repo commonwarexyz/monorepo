@@ -32,7 +32,7 @@ pub trait Simplex: 'static
 where
     <<Self::Scheme as certificate::Verifier>::Certificate as Read>::Cfg: Default,
 {
-    type Scheme: Scheme<Sha256Digest, PublicKey = Ed25519PublicKey>;
+    type Scheme: Scheme<Sha256Digest, Name = Ed25519PublicKey>;
     type Elector: elector::Config<Self::Scheme>;
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector;
     fn fixture(

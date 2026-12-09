@@ -201,7 +201,7 @@ mod tests {
     }
 
     impl core::Buffer<TestCodingVariant> for RecordingCodingBuffer {
-        type PublicKey = K;
+        type Name = K;
 
         async fn find_by_digest(&self, _digest: D) -> Option<Arc<TestCodedBlock>> {
             None

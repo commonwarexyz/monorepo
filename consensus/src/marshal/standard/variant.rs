@@ -14,10 +14,10 @@ use crate::{
 };
 use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{Digested, Digestible, PublicKey, certificate::Scheme};
+use commonware_cryptography::{Digested, Digestible, certificate::Scheme};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use std::{future::Future, sync::Arc};
 
 /// The standard variant of Marshal, which broadcasts complete blocks.
@@ -118,9 +118,9 @@ where
 impl<B, K> Buffer<Standard<B>> for buffered::Mailbox<K, B>
 where
     B: Block + Codec,
-    K: PublicKey,
+    K: Array,
 {
-    type PublicKey = K;
+    type Name = K;
 
     async fn find_by_digest(&self, digest: B::Digest) -> Option<Digested<B>> {
         self.get(digest).await

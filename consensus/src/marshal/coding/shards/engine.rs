@@ -188,7 +188,7 @@ use commonware_actor::mailbox;
 use commonware_codec::{Codec, Decode, EncodeSize, Error as CodecError};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
-    Committable, Digested, Digestible, Hasher, PublicKey,
+    Committable, Digested, Digestible, Hasher,
     certificate::{Provider, Scheme as CertificateScheme},
 };
 use commonware_macros::select_loop;
@@ -201,7 +201,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::metrics::HistogramExt,
 };
 use commonware_utils::{
-    Widen,
+    Array, Widen,
     channel::{fallible::OneshotExt, oneshot},
     futures::{AbortablePool, Aborter},
     iter::zip_eq,
@@ -272,7 +272,7 @@ fn reconstruct<P, B, C, H>(
     strategy: &impl Strategy,
 ) -> Reconstructed<P, B, C, H>
 where
-    P: PublicKey,
+    P: Array,
     B: CertifiableBlock + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -364,7 +364,7 @@ enum BlockSubscriptionKey<K, D> {
 /// Configuration for the [`Engine`].
 pub struct Config<P, S, X, D, B, T>
 where
-    P: PublicKey,
+    P: Array,
     S: Provider<Scope = Epoch>,
     X: Blocker<Name = P>,
     D: PeerProvider<Name = P>,
@@ -438,7 +438,7 @@ where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
     /// Shards are still being accumulated or validated.
     Reconstructing(ReconstructionState<P, B, C, H>),
@@ -460,7 +460,7 @@ where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
     round: Round,
     phase: CommitmentPhase<B, C, H, P>,
@@ -476,7 +476,7 @@ where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    P: Array,
 {
     /// Creates a record that is reconstructing a commitment observed at `round`.
     const fn reconstructing(round: Round, reconstruction: ReconstructionState<P, B, C, H>) -> Self {
@@ -605,13 +605,13 @@ pub struct Engine<E, S, X, D, C, H, B, P, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: CertificateScheme<PublicKey = P>,
+    S::Scheme: CertificateScheme<Name = P>,
     X: Blocker,
     D: PeerProvider<Name = P>,
     C: CodingScheme,
     H: Hasher,
     B: CertifiableBlock + Codec,
-    P: PublicKey,
+    P: Array,
     T: Strategy,
 {
     /// Context held by the actor.
@@ -689,13 +689,13 @@ impl<E, S, X, D, C, H, B, P, T> Engine<E, S, X, D, C, H, B, P, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: CertificateScheme<PublicKey = P>,
+    S::Scheme: CertificateScheme<Name = P>,
     X: Blocker<Name = P>,
     D: PeerProvider<Name = P>,
     C: CodingScheme,
     H: Hasher,
     B: CertifiableBlock + BoundedBlock + Codec,
-    P: PublicKey,
+    P: Array,
     T: Strategy,
 {
     /// Create a new [`Engine`] with the given configuration.
@@ -1435,7 +1435,7 @@ where
 /// Erasure coded block reconstruction state machine.
 enum ReconstructionState<P, B, C, H>
 where
-    P: PublicKey,
+    P: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
@@ -1480,7 +1480,7 @@ where
 /// `C::check`, regardless of which participant delivered it.
 struct AwaitingQuorumState<P, B, C, H>
 where
-    P: PublicKey,
+    P: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
@@ -1525,7 +1525,7 @@ where
 
 impl<P, B, C, H> ReconstructionState<P, B, C, H>
 where
-    P: PublicKey,
+    P: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
@@ -1667,7 +1667,7 @@ where
         strategy: &impl Strategy,
     ) -> bool
     where
-        Sch: CertificateScheme<PublicKey = P>,
+        Sch: CertificateScheme<Name = P>,
         X: Blocker<Name = P>,
     {
         let Some(sender_index) = scheme.participants().index(&sender) else {

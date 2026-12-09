@@ -189,11 +189,11 @@ impl DkgEngine {
 }
 
 impl EngineDefinition for DkgEngine {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Engine = StartedNode;
     type State = NodeState;
 
-    fn participants(&self) -> Vec<Self::PublicKey> {
+    fn participants(&self) -> Vec<Self::Name> {
         self.signers
             .iter()
             .map(|signer| signer.public_key())
@@ -218,11 +218,11 @@ impl EngineDefinition for DkgEngine {
         )])
     }
 
-    async fn init(&self, ctx: InitContext<'_, Self::PublicKey>) -> (Self::Engine, Self::State) {
+    async fn init(&self, ctx: InitContext<'_, Self::Name>) -> (Self::Engine, Self::State) {
         let InitContext {
             context,
             index,
-            public_key,
+            name: public_key,
             oracle,
             mut channels,
             ..

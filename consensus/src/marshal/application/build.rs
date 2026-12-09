@@ -12,10 +12,13 @@ use crate::{
     marshal::{ancestry::Ancestry, application::gates::Gates},
     simplex::types::Context,
 };
-use commonware_cryptography::{Digest, Digested, PublicKey};
+use commonware_cryptography::{Digest, Digested};
 use commonware_macros::select;
 use commonware_runtime::{Clock, Spawner, telemetry::metrics::histogram::Timer};
-use commonware_utils::channel::{fallible::OneshotExt, oneshot};
+use commonware_utils::{
+    Array,
+    channel::{fallible::OneshotExt, oneshot},
+};
 use std::future::Future;
 use tracing::{Instrument as _, Span, debug};
 
@@ -57,7 +60,7 @@ where
     E: Spawner + Clock,
     A: Application<E, Context = Context<D, P>, Input = ()>,
     D: Digest,
-    P: PublicKey,
+    P: Array,
     S: Clone + Send + Sync + 'static,
     N: Ancestry<A::Block>,
     M: Send + 'static,
@@ -176,7 +179,7 @@ where
     E: Spawner + Clock,
     A: Application<E, Context = Context<D, P>, Input = ()>,
     D: Digest,
-    P: PublicKey,
+    P: Array,
     S: Clone + Send + Sync + 'static,
     N: Ancestry<A::Block>,
     M: Send + 'static,

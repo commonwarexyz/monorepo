@@ -8,8 +8,7 @@
 use super::tracker::FinalizationUpdate;
 use commonware_actor::Feedback;
 use commonware_consensus::{Block, Reporter, marshal::Update};
-use commonware_cryptography::PublicKey;
-use commonware_utils::channel::mpsc;
+use commonware_utils::{Array, channel::mpsc};
 
 /// Wraps another [`Reporter`] and forwards marshal [`Update`]
 /// finalization events to the simulation harness via a monitor channel.
@@ -17,13 +16,13 @@ use commonware_utils::channel::mpsc;
 /// Place this in the marshal reporter chain so it intercepts
 /// [`Update::Tip`] events before delegation.
 #[derive(Clone)]
-pub struct MonitorReporter<P: PublicKey, R> {
+pub struct MonitorReporter<P: Array, R> {
     inner: R,
     monitor: mpsc::UnboundedSender<FinalizationUpdate<P>>,
     pk: P,
 }
 
-impl<P: PublicKey, R> MonitorReporter<P, R> {
+impl<P: Array, R> MonitorReporter<P, R> {
     /// Create a new monitor reporter.
     ///
     /// - `pk`: the public key of the validator this reporter belongs to.
@@ -40,7 +39,7 @@ impl<P: PublicKey, R> MonitorReporter<P, R> {
 
 impl<P, B, R> Reporter for MonitorReporter<P, R>
 where
-    P: PublicKey,
+    P: Array,
     B: Block,
     R: Reporter<Activity = Update<B>>,
 {

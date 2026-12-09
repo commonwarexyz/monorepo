@@ -607,12 +607,12 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
             }
             ingress::Message::Register {
                 channel,
-                public_key,
+                name,
                 quota,
                 result,
             } => {
                 // If peer does not exist, then create it.
-                self.ensure_peer_exists(&public_key).await;
+                self.ensure_peer_exists(&name).await;
 
                 // Report the capacity an authenticated network would give this channel.
                 let capacity = self
@@ -627,21 +627,21 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                     .context
                     .child("rate_limiter")
                     .with_attribute("channel", channel)
-                    .with_attribute("peer", &public_key);
+                    .with_attribute("peer", &name);
 
                 // Create a sender that allows sending messages to the network for a certain channel
                 let (sender, guard) = Sender::new(
-                    public_key.clone(),
+                    name.clone(),
                     channel,
                     self.max_size,
                     self.ingress_sender.clone(),
-                    self.connected_peers_for(&public_key),
+                    self.connected_peers_for(&name),
                     clock,
                     quota,
                 );
 
                 // Create a receiver that allows receiving messages from the network for a certain channel
-                let peer = self.peers.get_mut(&public_key).unwrap();
+                let peer = self.peers.get_mut(&name).unwrap();
                 let receiver = match peer.register(channel, guard).await {
                     Ok(receiver) => Receiver { receiver, capacity },
                     Err(err) => return send_result(result, Err(err)),
@@ -663,19 +663,17 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 self.subscribe_connected(exclude, sender);
             }
             ingress::Message::LimitBandwidth {
-                public_key,
+                name,
                 egress_cap,
                 ingress_cap,
                 result,
             } => {
                 // If peer does not exist, then create it.
-                self.ensure_peer_exists(&public_key).await;
+                self.ensure_peer_exists(&name).await;
 
                 // Update bandwidth limits
                 let now = self.context.current();
-                let completions = self
-                    .transmitter
-                    .limit(now, &public_key, egress_cap, ingress_cap);
+                let completions = self.transmitter.limit(now, &name, egress_cap, ingress_cap);
                 self.process_completions(completions);
 
                 // Notify the caller that the bandwidth update has been applied

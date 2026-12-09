@@ -237,10 +237,10 @@ pub(crate) type ActorArtifact<S, V> = Artifact<
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artifact<S, D, V, Dir = Unit>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: BlsVariant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     /// Finalization of the boundary block that carried the epoch info.
     ///
@@ -248,7 +248,7 @@ where
     pub finalization: Option<Finalization<S, D>>,
     /// Public epoch information for the epoch of [`Artifact::floor`] (the genesis
     /// information for epoch zero).
-    pub info: EpochInfo<V, S::PublicKey, Dir>,
+    pub info: EpochInfo<V, S::Name, Dir>,
     /// Highest finalization from the `f + 1` peer sample.
     ///
     /// This is the sampled state-sync floor, at least as recent as the freshest

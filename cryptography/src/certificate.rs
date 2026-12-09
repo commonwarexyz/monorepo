@@ -60,6 +60,7 @@
 )]
 //! Refer to [ed25519] for an example of a scheme that uses the same key for both purposes.
 
+use crate::Digest;
 #[cfg(feature = "bls12381")]
 pub use crate::bls12381::certificate::{
     multisig as bls12381_multisig, threshold as bls12381_threshold,
@@ -67,7 +68,6 @@ pub use crate::bls12381::certificate::{
 pub use crate::ed25519::certificate as ed25519;
 #[commonware_macros::stability(ALPHA)]
 pub use crate::secp256r1::certificate as secp256r1;
-use crate::{Digest, PublicKey};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
@@ -76,7 +76,9 @@ use commonware_codec::{
     ReadExt, Write, types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set};
+use commonware_utils::{
+    Array, Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set,
+};
 use core::{fmt::Debug, hash::Hash};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, SeedableRng};
@@ -250,8 +252,8 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     /// Fault model used to compute certificate quorums.
     type Faults: Faults;
 
-    /// Public key type for participant identity used to order and index the participant set.
-    type PublicKey: PublicKey;
+    /// Name type for participant identity used to order and index the participant set.
+    type Name: Array;
 
     /// Certificate assembled from a set of attestations.
     type Certificate: Clone + Debug + Eq + Hash + Send + Sync + Codec;
@@ -391,8 +393,8 @@ pub trait Scheme: Verifier {
     /// holds no participant identity.
     fn me(&self) -> Option<Membership>;
 
-    /// Returns the ordered set of participant public identity keys managed by the scheme.
-    fn participants(&self) -> &Set<Self::PublicKey>;
+    /// Returns the ordered set of participant names managed by the scheme.
+    fn participants(&self) -> &Set<Self::Name>;
 
     /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier or member
     /// instance).
@@ -643,7 +645,7 @@ impl<S: Scheme> Scoped<S> {
 impl<S: Scheme> Verifier for Scoped<S> {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Certificate = S::Certificate;
 
     fn verify_certificate<R, D>(
@@ -1665,7 +1667,7 @@ mod tests {
     impl<S: Scheme> Verifier for Recording<S> {
         type Subject<'a, D: Digest> = S::Subject<'a, D>;
         type Faults = S::Faults;
-        type PublicKey = S::PublicKey;
+        type Name = S::Name;
         type Certificate = S::Certificate;
 
         fn verify_certificate<R, D>(
@@ -1709,7 +1711,7 @@ mod tests {
             self.inner.me()
         }
 
-        fn participants(&self) -> &Set<Self::PublicKey> {
+        fn participants(&self) -> &Set<Self::Name> {
             self.inner.participants()
         }
 

@@ -1,10 +1,9 @@
 //! Engine definition trait and supporting types.
 
 use super::{processed::ProcessedHeight, tracker::FinalizationUpdate};
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::{self, Oracle};
 use commonware_runtime::{Handle, Quota, deterministic};
-use commonware_utils::channel::mpsc;
+use commonware_utils::{Array, channel::mpsc};
 use std::future::Future;
 
 /// A registered p2p channel pair (sender, receiver).
@@ -14,15 +13,15 @@ pub type ChannelPair<P> = (
 );
 
 /// Arguments passed to [`EngineDefinition::init`].
-pub struct InitContext<'a, P: PublicKey> {
+pub struct InitContext<'a, P: Array> {
     /// Labeled runtime context for this validator.
     pub context: deterministic::Context,
     /// Index of this validator in the participant list.
     pub index: usize,
     /// Whether this validator was configured as a delayed participant.
     pub delayed: bool,
-    /// This validator's public key.
-    pub public_key: &'a P,
+    /// This validator's name.
+    pub name: &'a P,
     /// Network oracle for peer management.
     pub oracle: &'a Oracle<P, deterministic::Context>,
     /// Registered p2p channel pairs (same order as `channels()`).
@@ -45,8 +44,8 @@ pub struct InitContext<'a, P: PublicKey> {
 /// with the same validator identity but a fresh runtime context (storage
 /// state is preserved by the deterministic runtime).
 pub trait EngineDefinition: Clone + Send + 'static {
-    /// The public key type used by this engine.
-    type PublicKey: PublicKey;
+    /// The name type used by this engine.
+    type Name: Array;
 
     /// The constructed engine, passed from `init` to `start`.
     type Engine: Send + 'static;
@@ -59,7 +58,7 @@ pub trait EngineDefinition: Clone + Send + 'static {
     /// Called once by the harness to determine the validator set. The engine
     /// is responsible for generating keys and any associated state (signing
     /// schemes, databases, etc.) during construction.
-    fn participants(&self) -> Vec<Self::PublicKey>;
+    fn participants(&self) -> Vec<Self::Name>;
 
     /// Which p2p channels to register for each validator.
     ///
@@ -75,7 +74,7 @@ pub trait EngineDefinition: Clone + Send + 'static {
     /// Construct the engine for a single validator.
     fn init(
         &self,
-        ctx: InitContext<'_, Self::PublicKey>,
+        ctx: InitContext<'_, Self::Name>,
     ) -> impl Future<Output = (Self::Engine, Self::State)> + Send;
 
     /// Start all actors in the engine. Returns a handle the harness

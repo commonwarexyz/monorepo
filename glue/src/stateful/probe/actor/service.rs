@@ -5,11 +5,10 @@ use commonware_consensus::{
     marshal::core::{Mailbox as MarshalMailbox, Variant},
     simplex::{scheme::Scheme, types::Finalization},
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, ContextCell, Metrics, Spawner};
-use commonware_utils::channel::fallible::OneshotExt;
+use commonware_utils::{Array, channel::fallible::OneshotExt};
 use futures::future::{self, Either};
 use rand_core::CryptoRng;
 use tracing::debug;
@@ -24,7 +23,7 @@ where
     E: Spawner + CryptoRng + Clock + Metrics,
     S: Scheme<V::Commitment>,
     V: Variant,
-    P: PublicKey,
+    P: Array,
     B: Blocker<Name = P>,
 {
     pub(super) context: ContextCell<E>,
@@ -39,7 +38,7 @@ where
     E: Spawner + CryptoRng + Clock + Metrics,
     S: Scheme<V::Commitment>,
     V: Variant,
-    P: PublicKey,
+    P: Array,
     B: Blocker<Name = P>,
 {
     /// Runs the service loop until the actor stops or the network receiver closes.

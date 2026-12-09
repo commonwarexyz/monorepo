@@ -122,7 +122,7 @@ where
 
     fn build(
         self,
-        participants: &commonware_utils::ordered::Set<<Scheme<S> as Verifier>::PublicKey>,
+        participants: &commonware_utils::ordered::Set<<Scheme<S> as Verifier>::Name>,
     ) -> Self::Elector {
         Elector {
             inner: self.0.build(participants),
@@ -153,7 +153,7 @@ where
 {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Certificate = S::Certificate;
 
     fn verify_certificate<R, D>(
@@ -198,7 +198,7 @@ where
         self.inner.me()
     }
 
-    fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+    fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
         self.inner.participants()
     }
 
