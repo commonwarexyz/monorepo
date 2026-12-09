@@ -30,8 +30,19 @@ pub enum Version {
     /// handshake then completes only between peers that agree on the scheme and on who dialed
     /// whom by name.
     ///
-    /// The scheme byte is chosen by the application. Both peers agree on it out of band, as they
-    /// do on the version.
+    /// The scheme byte names the cryptographic suite (signer, KEM, and record protocol):
+    ///
+    /// ```text
+    /// Context::namespace    separates applications or networks (arbitrary bytes)
+    /// Version::V2(scheme)   separates suites within one application (1 byte)
+    ///
+    /// Example suites under one namespace:
+    ///   0   Ed25519 + X25519 + record v1
+    ///   1   ML-DSA  + ML-KEM + record v1
+    /// ```
+    ///
+    /// _Assign each distinct combination of primitives its own byte, and never reuse a byte when
+    /// any primitive changes, even if two suites share a signing key or peer name._
     V2(u8),
 }
 
