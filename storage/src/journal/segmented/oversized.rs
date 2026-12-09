@@ -577,19 +577,62 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         // buffer and return quickly (only blocks when the buffer is full).
         let (offset, size);
         (self.values, offset, size) = self.values.append(section, value).await?;
-
-        // Update entry with actual location and write to index
-        let entry_with_location = entry.with_location(offset, size);
         let position;
-        (self.index, position) = self.index.append(section, &entry_with_location).await?;
+        (self, position) = self
+            .append_index(section, &[entry.with_location(offset, size)])
+            .await?;
+        Ok((self, position, offset, size))
+    }
+
+    /// Append multiple entry/value pairs to one section.
+    ///
+    /// Values are written before their located index entries. Returns the last index position and
+    /// the appended entries in input order, each carrying its value's location. All encoded value
+    /// frames are held in one temporary buffer, so callers should bound the total encoded input
+    /// size. Returns [Error::EmptyAppend] for no entries.
+    ///
+    /// A batch is not atomic across a crash. Its index entries are appended one at a time, so
+    /// recovery may keep any prefix of the batch, including none of it, and discard the values
+    /// past that prefix. A caller that needs all or nothing must compare the recovered section
+    /// length with the length it expects.
+    #[commonware_macros::stability(ALPHA)]
+    pub async fn append_many<'a>(
+        mut self,
+        section: u64,
+        entries: impl IntoIterator<Item = (I, &'a V)>,
+    ) -> Result<(Self, u64, Vec<I>), Error>
+    where
+        V: 'a,
+    {
+        // Awaited calls take owned collections: an iterator adapter borrowing a local, held
+        // across an await, makes callers' futures fail rustc's `Send` check.
+        let (entries, values): (Vec<I>, Vec<&V>) = entries.into_iter().unzip();
+        let locations;
+        (self.values, locations) = self.values.append_many(section, values).await?;
+        let located: Vec<I> = entries
+            .into_iter()
+            .zip(locations)
+            .map(|(entry, (offset, size))| entry.with_location(offset, size))
+            .collect();
+        let position;
+        (self, position) = self.append_index(section, &located).await?;
+        Ok((self, position, located))
+    }
+
+    /// Append index entries whose values are already written to `section`, returning the last
+    /// entry's position.
+    async fn append_index(mut self, section: u64, entries: &[I]) -> Result<(Self, u64), Error> {
+        let mut position = 0;
+        for entry in entries {
+            (self.index, position) = self.index.append(section, entry).await?;
+        }
 
         // Track this section so a later sync can prove and publish its new length. A fresh
         // barrier claims only the staged floor, never the unproven pre-append prefix.
         if let Some(tracking) = &mut self.tracking {
             tracking.barrier(section);
         }
-
-        Ok((self, position, offset, size))
+        Ok((self, position))
     }
 
     /// Get entry at position (index entry only, not value).
@@ -1003,11 +1046,12 @@ mod tests {
         deterministic,
         mocks::{
             DeferredSync, DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
-            ReadGateContext, SyncFaultContext, drive_pending_syncs, next_pending_sync,
+            ReadGateContext, SyncFaultContext, WriteFaultContext, WriteFaults, drive_pending_syncs,
+            next_pending_sync,
         },
     };
     use commonware_utils::{NZU16, NZUsize, Widen, probability};
-    use std::time::Duration;
+    use std::{future::Future, time::Duration};
 
     /// Convert offset + size to byte end position (for truncation tests).
     fn byte_end(offset: u64, size: u32) -> u64 {
@@ -1460,6 +1504,232 @@ mod tests {
             assert_eq!(retrieved_value, value);
 
             oversized.destroy().await.expect("Failed to destroy");
+        });
+    }
+
+    #[test_traced]
+    fn test_oversized_append_many_recovery() {
+        for compression in [None, Some(3)] {
+            deterministic::Runner::default().start(|context| async move {
+                let mut cfg = test_cfg();
+                cfg.compression = compression;
+                let entries = [
+                    (TestEntry::new(1, 0, 0), [1; 16]),
+                    (TestEntry::new(2, 0, 0), [2; 16]),
+                    (TestEntry::new(3, 0, 0), [3; 16]),
+                ];
+                // A singleton batch must behave like a single append.
+                let oversized = open_tracked(context.child("first"), cfg.clone())
+                    .await
+                    .unwrap();
+                let (oversized, first, first_located) = oversized
+                    .append_many(5, [(TestEntry::new(0, 0, 0), &[0; 16])])
+                    .await
+                    .unwrap();
+                assert_eq!(first, 0);
+                assert_eq!(first_located.len(), 1);
+                assert_eq!(first_located[0].id, 0);
+                let (offset, size) = first_located[0].value_location();
+                assert_eq!(oversized.get_value(5, offset, size).await.unwrap(), [0; 16]);
+                // A larger batch must place adjacent values behind matching index entries.
+                let (oversized, last, located) = oversized
+                    .append_many(
+                        5,
+                        entries.iter().map(|(entry, value)| (entry.clone(), value)),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(last, 3);
+                assert_eq!(located.len(), entries.len());
+                for (entry, (expected, _)) in located.iter().zip(&entries) {
+                    assert_eq!(entry.id, expected.id);
+                }
+                let locations: Vec<_> = located.iter().map(Record::value_location).collect();
+                for pair in locations.windows(2) {
+                    assert_eq!(pair[0].0 + u64::from(pair[0].1), pair[1].0);
+                }
+                for (position, ((expected, value), &(offset, size))) in
+                    entries.iter().zip(&locations).enumerate()
+                {
+                    let actual = oversized.get(5, position as u64 + 1).await.unwrap();
+                    assert_eq!(actual.id, expected.id);
+                    assert_eq!(actual.value_location(), (offset, size));
+                    assert_eq!(oversized.get_value(5, offset, size).await.unwrap(), *value);
+                }
+                drop(oversized.sync(5).await.unwrap());
+
+                // Reopening must recover every synced entry and value.
+                let oversized = open_tracked(context.child("second"), cfg).await.unwrap();
+                for (position, ((expected, value), &(offset, size))) in
+                    entries.iter().zip(&locations).enumerate()
+                {
+                    let actual = oversized.get(5, position as u64 + 1).await.unwrap();
+                    assert_eq!(actual.id, expected.id);
+                    assert_eq!(actual.value_location(), (offset, size));
+                    assert_eq!(oversized.get_value(5, offset, size).await.unwrap(), *value);
+                }
+                oversized.destroy().await.unwrap();
+            });
+        }
+    }
+
+    #[test_traced]
+    fn test_oversized_append_many_recovers_index_prefix() {
+        /// Number of entries in the interrupted batch.
+        const ENTRIES: u64 = 4;
+
+        let physical_page = TestEntry::SIZE as u64 + 12;
+        for compression in [None, Some(3)] {
+            for kept in 0..=ENTRIES {
+                deterministic::Runner::default().start(|context| async move {
+                    // Make a whole batch durable with one index entry per physical page.
+                    let mut cfg = entry_cfg();
+                    cfg.compression = compression;
+                    let oversized = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                        context.child("first"),
+                        cfg.clone(),
+                        (0, 0),
+                    )
+                    .await
+                    .unwrap();
+                    let values = (1..=ENTRIES).map(|id| [id as u8; 16]).collect::<Vec<_>>();
+                    let (oversized, _, located) = oversized
+                        .append_many(
+                            1,
+                            (1..=ENTRIES)
+                                .zip(&values)
+                                .map(|(id, value)| (TestEntry::new(id, 0, 0), value)),
+                        )
+                        .await
+                        .unwrap();
+                    let locations: Vec<_> = located.iter().map(Record::value_location).collect();
+                    drop(oversized.sync(1).await.unwrap());
+
+                    // Simulate a crash that kept every value but only a prefix of the index.
+                    let (index, _) = context
+                        .open(&cfg.index_partition, &1u64.to_be_bytes())
+                        .await
+                        .unwrap();
+                    index.resize(kept * physical_page).await.unwrap();
+                    index.sync().await.unwrap();
+                    drop(index);
+
+                    // Restoring the durable index prefix must keep its values.
+                    let oversized = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                        context.child("second"),
+                        cfg,
+                        (1, kept * TestEntry::SIZE as u64),
+                    )
+                    .await
+                    .unwrap();
+                    for position in 0..kept {
+                        let entry = oversized.get(1, position).await.unwrap();
+                        assert_eq!(entry.id, position + 1);
+                        assert_eq!(entry.value_location(), locations[position as usize]);
+                        let (offset, size) = entry.value_location();
+                        assert_eq!(
+                            oversized.get_value(1, offset, size).await.unwrap(),
+                            values[position as usize]
+                        );
+                    }
+
+                    // Values past the prefix must be removed, so the next append starts at the
+                    // end of the last kept value.
+                    let end = kept.checked_sub(1).map_or(0, |last| {
+                        let (offset, size) = locations[last as usize];
+                        byte_end(offset, size)
+                    });
+                    let id = kept + 1;
+                    let (oversized, position, offset, _) = oversized
+                        .append(1, TestEntry::new(id, 0, 0), &[id as u8; 16])
+                        .await
+                        .unwrap();
+                    assert_eq!(position, kept);
+                    assert_eq!(offset, end, "recovery must remove orphan values");
+                    oversized.destroy().await.unwrap();
+                });
+            }
+        }
+    }
+
+    /// Holds a borrowed batch across `append_many` the way callers do. The `Send` bound on the
+    /// returned future must hold for any context, so compiling proves the future stays `Send`.
+    #[allow(clippy::manual_async_fn)]
+    fn append_borrowed<E: Context>(
+        journal: Oversized<E, TestEntry, TestValue>,
+        batch: Vec<(TestEntry, TestValue)>,
+    ) -> impl Future<Output = Oversized<E, TestEntry, TestValue>> + Send {
+        async move {
+            let (journal, _, located) = journal
+                .append_many(0, batch.iter().map(|(entry, value)| (entry.clone(), value)))
+                .await
+                .unwrap();
+            assert_eq!(located.len(), batch.len());
+            journal
+        }
+    }
+
+    #[test_traced]
+    fn test_oversized_append_many_future_is_send() {
+        deterministic::Runner::default().start(|context| async move {
+            let oversized = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                context.child("send"),
+                test_cfg(),
+                (0, 0),
+            )
+            .await
+            .unwrap();
+            let batch = vec![
+                (TestEntry::new(0, 0, 0), [0; 16]),
+                (TestEntry::new(1, 0, 0), [1; 16]),
+            ];
+            let oversized = append_borrowed(oversized, batch).await;
+            oversized.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_oversized_append_many_rejects_empty() {
+        deterministic::Runner::default().start(|context| async move {
+            let oversized = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                context.child("empty"),
+                test_cfg(),
+                (0, 0),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                oversized.append_many(0, std::iter::empty()).await,
+                Err(Error::EmptyAppend)
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_oversized_append_many_index_failure_is_fatal() {
+        deterministic::Runner::default().start(|context| async move {
+            let faults = WriteFaults::default();
+            let faulty = WriteFaultContext {
+                inner: context,
+                faults: faults.clone(),
+            };
+            let mut cfg = test_cfg();
+            cfg.index_write_buffer = NZUsize!(1);
+            cfg.value_write_buffer = NZUsize!(4096);
+            let oversized = Oversized::init_with_checkpoint(faulty, cfg, (0, 0))
+                .await
+                .unwrap();
+            let values = (0..10).map(|id| [id as u8; 16]).collect::<Vec<_>>();
+            let entries = values
+                .iter()
+                .zip(0..)
+                .map(|(value, id)| (TestEntry::new(id, 0, 0), value));
+
+            faults.arm();
+            assert!(matches!(
+                oversized.append_many(0, entries).await,
+                Err(Error::Runtime(_))
+            ));
         });
     }
 
