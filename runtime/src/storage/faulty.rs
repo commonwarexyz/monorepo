@@ -974,41 +974,39 @@ impl<B: crate::Blob> Blob<B> {
     }
 
     /// Serve a nonempty read from the stages of the pending mutations it may see (see
-    /// [`Self::read_stages`]). Hands `bufs` back when none is pending or the wrapped storage
-    /// cannot stage a view.
+    /// [`Self::read_stages`]). Returns `None` without calling `bufs` when none is pending or
+    /// the wrapped storage cannot stage a view.
     fn read_staged(
         &self,
         offset: u64,
         len: usize,
-        bufs: IoBufsMut,
-    ) -> Result<Result<IoBufsMut, Error>, IoBufsMut> {
+        bufs: impl FnOnce() -> IoBufsMut,
+    ) -> Option<Result<IoBufsMut, Error>> {
         if len == 0 {
-            return Err(bufs);
+            return None;
         }
-        let Some(blob) = self.memory_blob() else {
-            return Err(bufs);
-        };
-        let Some(stages) = self.read_stages() else {
-            return Err(bufs);
-        };
-        Ok(blob.read_staged(offset, len, bufs, |content, data_offset| {
-            for stage in stages {
-                // Accepted mutations passed range validation, so their physical extents fit.
-                match stage {
-                    Stage::Write { offset, bytes } => {
-                        let start = (data_offset + offset) as usize;
-                        let end = start + bytes.len();
-                        if content.len() < end {
-                            memory::Blob::stage_resize(content, end);
+        let blob = self.memory_blob()?;
+        let stages = self.read_stages()?;
+        Some(
+            blob.read_staged(offset, len, bufs(), |content, data_offset| {
+                for stage in stages {
+                    // Accepted mutations passed range validation, so their physical extents fit.
+                    match stage {
+                        Stage::Write { offset, bytes } => {
+                            let start = (data_offset + offset) as usize;
+                            let end = start + bytes.len();
+                            if content.len() < end {
+                                memory::Blob::stage_resize(content, end);
+                            }
+                            content[start..end].copy_from_slice(bytes.as_ref());
                         }
-                        content[start..end].copy_from_slice(bytes.as_ref());
-                    }
-                    Stage::Resize { len } => {
-                        memory::Blob::stage_resize(content, (data_offset + len) as usize);
+                        Stage::Resize { len } => {
+                            memory::Blob::stage_resize(content, (data_offset + len) as usize);
+                        }
                     }
                 }
-            }
-        }))
+            }),
+        )
     }
 
     /// Apply `mutation` now, or accept it to take effect later when mutations are reordered
@@ -1370,7 +1368,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     ) -> Result<IoBufsMut, Error> {
         self.drive_pending();
         self.preflight_read(offset, len)?;
-        if let Ok(read) = self.read_staged(offset, len, IoBufMut::with_capacity(len).into()) {
+        if let Some(read) = self.read_staged(offset, len, || IoBufMut::with_capacity(len).into()) {
             return read;
         }
         self.inner.read_at(offset, len, options).await
@@ -1385,16 +1383,18 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     ) -> Result<IoBufsMut, Error> {
         let bufs = bufs.into();
         assert!(
-            len == 0 || len <= bufs.capacity(),
+            len <= bufs.capacity(),
             "read length exceeds buffer capacity"
         );
         self.drive_pending();
         self.preflight_read(offset, len)?;
-        let bufs = match self.read_staged(offset, len, bufs) {
-            Ok(read) => return read,
-            Err(bufs) => bufs,
-        };
-        self.inner.read_at_buf(offset, len, bufs, options).await
+        let mut slot = Some(bufs);
+        if let Some(read) = self.read_staged(offset, len, || slot.take().unwrap()) {
+            return read;
+        }
+        self.inner
+            .read_at_buf(offset, len, slot.unwrap(), options)
+            .await
     }
 
     async fn write_at(
