@@ -1,0 +1,47 @@
+[package]
+name = "commonware-upgrade"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+version.workspace = true
+license.workspace = true
+description = "Upgrade a running network to post-quantum cryptography at an epoch boundary."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/upgrade"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+commonware-actor.workspace = true
+commonware-broadcast.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-fn-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
+commonware-macros.workspace = true
+commonware-math.workspace = true
+commonware-p2p.workspace = true
+commonware-parallel = { workspace = true, features = ["std"] }
+commonware-runtime.workspace = true
+commonware-storage.workspace = true
+commonware-stream.workspace = true
+commonware-utils.workspace = true
+futures.workspace = true
+rand = { workspace = true, features = ["std_rng", "alloc"] }
+rand_core.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+
+[lib]
+bench = false
+
+[[bin]]
+name = "commonware-upgrade"
+bench = false
