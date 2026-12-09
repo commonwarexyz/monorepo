@@ -496,6 +496,7 @@ mod tests {
     /// FIPS 204 parameters that fix the layout of a private key and of a signature's hint.
     trait Layout: Variant {
         /// Most hint indices a signature holds (`omega`).
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
         const OMEGA: usize;
 
         /// Polynomials of the private vectors `s2` and `t0`, which a hint covers (`k`).
@@ -509,6 +510,7 @@ mod tests {
     }
 
     impl Layout for MlDsa44 {
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
         const OMEGA: usize = 80;
         const K: usize = 4;
         const L: usize = 4;
@@ -516,6 +518,7 @@ mod tests {
     }
 
     impl Layout for MlDsa65 {
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
         const OMEGA: usize = 55;
         const K: usize = 6;
         const L: usize = 5;
@@ -523,6 +526,7 @@ mod tests {
     }
 
     impl Layout for MlDsa87 {
+        #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
         const OMEGA: usize = 75;
         const K: usize = 8;
         const L: usize = 7;

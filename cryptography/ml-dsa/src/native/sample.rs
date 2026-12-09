@@ -11,6 +11,8 @@ use super::{
     params::Parameters,
     poly::{N, Poly},
 };
+#[cfg(not(feature = "std"))]
+use alloc::vec;
 use commonware_simd::{Operation, Simd, X86V4C};
 use zeroize::{Zeroize, Zeroizing};
 
