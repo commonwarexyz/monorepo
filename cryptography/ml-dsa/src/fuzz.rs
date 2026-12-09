@@ -5,6 +5,8 @@ use arbitrary::{Arbitrary, Unstructured};
 /// A fuzzing operation.
 #[derive(Debug, Arbitrary)]
 pub enum Plan {
+    /// Exercise key generation, signing, and verification.
+    Dsa(crate::native::dsa::fuzz::Plan),
     /// Exercise the encodings of polynomials and hints.
     Encode(crate::native::encode::fuzz::Plan),
     /// Exercise the SHAKE functions.
@@ -23,6 +25,7 @@ impl Plan {
     /// Runs the fuzzing operation using the remaining input.
     pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         match self {
+            Self::Dsa(plan) => plan.run(u),
             Self::Encode(plan) => plan.run(u),
             Self::Keccak(plan) => plan.run(u),
             Self::Ntt(plan) => plan.run(u),

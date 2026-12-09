@@ -1,0 +1,443 @@
+//! Key generation, signing, and verification (FIPS 204, Section 6).
+
+use super::{
+    encode,
+    keccak::{SHAKE256, Shake},
+    ntt,
+    params::{D, Parameters},
+    poly::{self, N, Poly},
+    round, sample,
+};
+#[cfg(not(feature = "std"))]
+use alloc::{boxed::Box, vec, vec::Vec};
+use commonware_simd::Simd;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Length in bytes of the seed `xi` that a key pair expands from.
+pub const SEED: usize = 32;
+
+/// Bits of an encoded coefficient of `t1`: a coefficient is below `q < 2^23`, and `t1` drops
+/// its low `d` bits.
+const T1_BITS: u32 = 23 - D;
+
+/// The signing randomness `rnd` of the deterministic variant.
+const RND: [u8; 32] = [0; 32];
+
+/// A private key, expanded once so that every signature starts from the matrix and from the
+/// transforms of the private vectors.
+///
+/// The key is zeroized on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SigningKey<const K: usize, const L: usize> {
+    /// The seed `K` of the masks.
+    key: [u8; 32],
+
+    /// The hash `tr` of the public key.
+    tr: [u8; 64],
+
+    /// The matrix `A`, in the domain of the NTT.
+    a: Box<[[Poly; L]]>,
+
+    /// The transforms of the private vectors `s1`, `s2`, and `t0`, as [ntt::forward] returns
+    /// them.
+    s1: [Poly; L],
+    s2: [Poly; K],
+    t0: [Poly; K],
+}
+
+/// Returns SHAKE256 of the concatenation of `parts`, the function `H` of FIPS 204.
+fn h<S: Simd, const LEN: usize>(simd: S, parts: &[&[u8]]) -> [u8; LEN] {
+    let mut shake = Shake::<SHAKE256>::new();
+    for part in parts {
+        shake.absorb(simd, part);
+    }
+    let mut output = [0; LEN];
+    shake.finish().squeeze(simd, &mut output);
+    output
+}
+
+/// Returns the message representative `mu`, the hash of `tr` and of the message that pure
+/// ML-DSA signs: a zero byte, the length of the context, the context, and the message (FIPS 204,
+/// Algorithm 2).
+///
+/// # Panics
+///
+/// Panics if `context` holds more than 255 bytes.
+fn representative<S: Simd>(simd: S, tr: &[u8; 64], context: &[u8], message: &[u8]) -> [u8; 64] {
+    let context_length =
+        u8::try_from(context.len()).expect("a context must hold at most 255 bytes");
+    h(simd, &[tr, &[0, context_length], context, message])
+}
+
+/// Returns the challenge hash `c~`, which commits to the message and to the high bits `w1`.
+fn commit<S: Simd, P: Parameters>(simd: S, mu: &[u8; 64], w1: &[Poly]) -> Vec<u8> {
+    let mut shake = Shake::<SHAKE256>::new();
+    shake.absorb(simd, mu);
+    let mut encoded = [0; N * 6 / 8];
+    let encoded = &mut encoded[..N * P::W1_BITS as usize / 8];
+    for w1 in w1 {
+        encode::pack(w1, P::W1_BITS, encoded);
+        shake.absorb(simd, encoded);
+    }
+    let mut challenge = vec![0; P::CHALLENGE];
+    shake.finish().squeeze(simd, &mut challenge);
+    challenge
+}
+
+/// Returns a matrix of `K` rows of zeros, which lives on the heap because it is too large for
+/// the stack of some targets.
+fn matrix<const K: usize, const L: usize>() -> Box<[[Poly; L]]> {
+    vec![[Poly::ZERO; L]; K].into_boxed_slice()
+}
+
+/// Sets each polynomial of `output` to `2^32` times the coefficients of the product of `c` and
+/// the polynomial of `vector` at the same position, all three in the domain of the NTT.
+fn multiply<S: Simd>(simd: S, c: &Poly, vector: &[Poly], output: &mut [Poly]) {
+    for (factor, output) in vector.iter().zip(output.iter_mut()) {
+        ntt::dot(
+            simd,
+            core::slice::from_ref(c),
+            core::slice::from_ref(factor),
+            output,
+        );
+    }
+    ntt::inverse(simd, output);
+}
+
+/// Expands the seed `xi` into a private key and an encoded public key (FIPS 204, Algorithm 6).
+pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
+    simd: S,
+    xi: &[u8; SEED],
+) -> (SigningKey<K, L>, Vec<u8>) {
+    const { assert!(K == P::K && L == P::L) };
+
+    // Split the hash of the seed into the seeds of the matrix, of the private vectors, and of
+    // the masks.
+    let seeds = Zeroizing::new(h::<S, 128>(simd, &[xi, &[K as u8, L as u8]]));
+    let (rho, seeds) = seeds
+        .split_first_chunk::<32>()
+        .expect("the hash holds 128 bytes");
+    let (rho_prime, key) = seeds
+        .split_first_chunk::<64>()
+        .expect("the hash holds 128 bytes");
+    let mut key = SigningKey {
+        key: key.try_into().expect("the hash holds 128 bytes"),
+        tr: [0; 64],
+        a: matrix::<K, L>(),
+        s1: [Poly::ZERO; L],
+        s2: [Poly::ZERO; K],
+        t0: [Poly::ZERO; K],
+    };
+    sample::expand_a(simd, rho, &mut key.a);
+    sample::expand_s::<S, P>(simd, rho_prime, &mut key.s1, &mut key.s2);
+
+    // t = A * s1 + s2. The public key holds its high bits t1 and the private key its low bits
+    // t0.
+    ntt::forward(simd, &mut key.s1);
+    for (row, t) in key.a.iter().zip(key.t0.iter_mut()) {
+        ntt::dot(simd, row, &key.s1, t);
+    }
+    ntt::inverse(simd, &mut key.t0);
+    poly::add(simd, &mut key.t0, &key.s2);
+    let mut t1 = [Poly::ZERO; K];
+    round::power2round(simd, &mut key.t0, &mut t1);
+    let mut public_key = vec![0; P::PUBLIC_KEY];
+    let (public_rho, encoded) = public_key.split_at_mut(32);
+    public_rho.copy_from_slice(rho);
+    for (t1, encoded) in t1.iter().zip(encoded.as_chunks_mut::<{ N * 10 / 8 }>().0) {
+        encode::pack(t1, T1_BITS, encoded);
+    }
+    key.tr = h(simd, &[&public_key]);
+
+    // Signing multiplies the private vectors in the domain of the NTT.
+    ntt::forward(simd, &mut key.s2);
+    ntt::forward(simd, &mut key.t0);
+    (key, public_key)
+}
+
+/// Signs `message` under `context` with the deterministic variant of pure ML-DSA and returns
+/// the encoded signature (FIPS 204, Algorithms 2 and 7).
+///
+/// The time taken depends on how many masks the rejection loop draws, which is independent of
+/// the private key, and not otherwise on secrets.
+///
+/// # Panics
+///
+/// Panics if `context` holds more than 255 bytes.
+pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
+    simd: S,
+    key: &SigningKey<K, L>,
+    context: &[u8],
+    message: &[u8],
+) -> Vec<u8> {
+    const { assert!(K == P::K && L == P::L) };
+    let mu = representative(simd, &key.tr, context, message);
+    let mask_seed = Zeroizing::new(h::<S, 64>(simd, &[&key.key, &RND, &mu]));
+
+    // Every value that depends on the mask is secret until its signature passes the checks.
+    let mut y = Zeroizing::new([Poly::ZERO; L]);
+    let mut z = Zeroizing::new([Poly::ZERO; L]);
+    let mut w = Zeroizing::new([Poly::ZERO; K]);
+    let mut w1 = Zeroizing::new([Poly::ZERO; K]);
+    let mut r = Zeroizing::new([Poly::ZERO; K]);
+    let mut r0 = Zeroizing::new([Poly::ZERO; K]);
+    let mut ct0 = Zeroizing::new([Poly::ZERO; K]);
+    let mut hint = Zeroizing::new([Poly::ZERO; K]);
+    let mut kappa = 0u16;
+    loop {
+        // Commit to a fresh mask y with the high bits of w = A * y.
+        sample::expand_mask::<S, P>(simd, &mask_seed, kappa, &mut *y);
+        kappa = kappa
+            .checked_add(L as u16)
+            .expect("a signature must pass the checks before the counter of masks overflows");
+        z.clone_from(&y);
+        ntt::forward(simd, &mut *z);
+        for (row, w) in key.a.iter().zip(w.iter_mut()) {
+            ntt::dot(simd, row, &*z, w);
+        }
+        ntt::inverse(simd, &mut *w);
+        round::high_bits::<S, P>(simd, &*w, &mut *w1);
+        let challenge = commit::<S, P>(simd, &mu, &*w1);
+        let mut c = sample::sample_in_ball::<S, P>(simd, &challenge);
+        ntt::forward(simd, core::slice::from_mut(&mut c));
+
+        // z = y + c * s1 must hide s1.
+        multiply(simd, &c, &key.s1, &mut *z);
+        poly::add(simd, &mut *z, &*y);
+        if poly::norm(simd, &*z) >= P::GAMMA1 - P::BETA {
+            continue;
+        }
+
+        // Subtracting c * s2 must not change the high bits of w.
+        multiply(simd, &c, &key.s2, &mut *r0);
+        r.clone_from(&w);
+        poly::sub(simd, &mut *r, &*r0);
+        round::low_bits::<S, P>(simd, &*r, &mut *r0);
+        if poly::norm(simd, &*r0) >= P::GAMMA2 - P::BETA {
+            continue;
+        }
+
+        // The hint lets a verifier, who lacks t0, recover those high bits.
+        multiply(simd, &c, &key.t0, &mut *ct0);
+        if poly::norm(simd, &*ct0) >= P::GAMMA2 {
+            continue;
+        }
+        if round::make_hint::<S, P>(simd, &*r, &*ct0, &mut *hint) > P::OMEGA {
+            continue;
+        }
+
+        let mut signature = vec![0; P::SIGNATURE];
+        let (encoded_challenge, encoded) = signature.split_at_mut(P::CHALLENGE);
+        encoded_challenge.copy_from_slice(&challenge);
+        let (encoded_z, encoded_hint) = encoded.split_at_mut(L * N * P::Z_BITS as usize / 8);
+        let chunks = encoded_z.chunks_exact_mut(N * P::Z_BITS as usize / 8);
+        for (z, encoded) in z.iter().zip(chunks) {
+            encode::pack_signed(z, P::GAMMA1, P::Z_BITS, encoded);
+        }
+        encode::pack_hint(&*hint, P::OMEGA, encoded_hint);
+        return signature;
+    }
+}
+
+/// Verifies `signature` over `message` under `context` with pure ML-DSA (FIPS 204, Algorithms 3
+/// and 8).
+///
+/// # Panics
+///
+/// Panics if `public_key` or `signature` does not have the length of the parameter set, or if
+/// `context` holds more than 255 bytes.
+pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
+    simd: S,
+    public_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    const { assert!(K == P::K && L == P::L) };
+    assert_eq!(public_key.len(), P::PUBLIC_KEY);
+    assert_eq!(signature.len(), P::SIGNATURE);
+
+    // Decode the signature. Any bytes decode to a challenge hash and a z, but not to a hint.
+    let (challenge, encoded) = signature.split_at(P::CHALLENGE);
+    let (encoded_z, encoded_hint) = encoded.split_at(L * N * P::Z_BITS as usize / 8);
+    let mut z = [Poly::ZERO; L];
+    let chunks = encoded_z.chunks_exact(N * P::Z_BITS as usize / 8);
+    for (z, encoded) in z.iter_mut().zip(chunks) {
+        encode::unpack_signed(encoded, P::GAMMA1, P::Z_BITS, z);
+    }
+    let mut hint = [Poly::ZERO; K];
+    if !encode::unpack_hint(encoded_hint, P::OMEGA, &mut hint) {
+        return false;
+    }
+    if poly::norm(simd, &z) >= P::GAMMA1 - P::BETA {
+        return false;
+    }
+
+    // Decode the public key, any bytes of which decode, and scale t1 back by 2^d.
+    let (rho, encoded) = public_key
+        .split_first_chunk::<32>()
+        .expect("a public key starts with its seed");
+    let mut t1 = [Poly::ZERO; K];
+    for (t1, encoded) in t1.iter_mut().zip(encoded.as_chunks::<{ N * 10 / 8 }>().0) {
+        encode::unpack(encoded, T1_BITS, t1);
+        for coefficient in &mut t1.0 {
+            *coefficient <<= D;
+        }
+    }
+    let mut a = matrix::<K, L>();
+    sample::expand_a(simd, rho, &mut a);
+
+    // Recover w1 from w' = A * z - c * t1 * 2^d and the hint.
+    let mut c = sample::sample_in_ball::<S, P>(simd, challenge);
+    ntt::forward(simd, core::slice::from_mut(&mut c));
+    ntt::forward(simd, &mut z);
+    ntt::forward(simd, &mut t1);
+    let mut w = [Poly::ZERO; K];
+    let mut product = Poly::ZERO;
+    for ((row, t1), w) in a.iter().zip(&t1).zip(w.iter_mut()) {
+        ntt::dot(simd, row, &z, w);
+        ntt::dot(
+            simd,
+            core::slice::from_ref(&c),
+            core::slice::from_ref(t1),
+            &mut product,
+        );
+        poly::sub(
+            simd,
+            core::slice::from_mut(w),
+            core::slice::from_ref(&product),
+        );
+    }
+    ntt::inverse(simd, &mut w);
+    round::use_hint::<S, P>(simd, &hint, &mut w);
+
+    // The signature is valid if the signer committed to the same w1.
+    let tr = h::<S, 64>(simd, &[public_key]);
+    let mu = representative(simd, &tr, context, message);
+    challenge == commit::<S, P>(simd, &mu, &w)
+}
+
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz {
+    //! Checks that every backend generates the same keys and signatures and accepts them.
+
+    use super::*;
+    use crate::{
+        MlDsa44, MlDsa65, MlDsa87,
+        native::backends::{self, Kernel},
+    };
+    use arbitrary::{Arbitrary, Unstructured};
+    use core::marker::PhantomData;
+
+    /// Generates a key from a seed, signs a message, and verifies the signature and a change
+    /// of it.
+    #[derive(Debug)]
+    struct Scheme<P, const K: usize, const L: usize> {
+        seed: [u8; SEED],
+        context: Vec<u8>,
+        message: Vec<u8>,
+
+        /// Bit to flip in the signature, modulo its length in bits.
+        flip: usize,
+        parameters: PhantomData<P>,
+    }
+
+    impl<P: Parameters, const K: usize, const L: usize> Kernel for Scheme<P, K, L> {
+        /// The public key, the signature, and whether the signature and its change verify.
+        type Output = (Vec<u8>, Vec<u8>, bool, bool);
+
+        fn run<S: Simd>(&self, simd: S) -> Self::Output {
+            let (key, public_key) = generate::<S, P, K, L>(simd, &self.seed);
+            let signature = sign::<S, P, K, L>(simd, &key, &self.context, &self.message);
+            let verify = |signature: &[u8]| {
+                verify::<S, P, K, L>(simd, &public_key, &self.context, &self.message, signature)
+            };
+            let mut changed = signature.clone();
+            let bit = self.flip % (8 * changed.len());
+            changed[bit / 8] ^= 1 << (bit % 8);
+            let (valid, changed) = (verify(&signature), verify(&changed));
+            (public_key, signature, valid, changed)
+        }
+    }
+
+    impl<P: Parameters, const K: usize, const L: usize> Scheme<P, K, L> {
+        /// Draws a seed, a context of any length FIPS 204 allows, and a message.
+        fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+            let seed = u.arbitrary()?;
+            let flip = u.arbitrary()?;
+            let context_length = u.int_in_range(0..=255)?;
+            let context = u.bytes(context_length)?.to_vec();
+            let message_length = u.int_in_range(0..=512)?;
+            let message = u.bytes(message_length)?.to_vec();
+            Ok(Self {
+                seed,
+                context,
+                message,
+                flip,
+                parameters: PhantomData,
+            })
+        }
+
+        /// Checks that every backend agrees, accepts the signature, and rejects its change.
+        fn check(self) {
+            let (public_key, signature, valid, changed) = backends::run(&self);
+            assert_eq!(public_key.len(), P::PUBLIC_KEY);
+            assert_eq!(signature.len(), P::SIGNATURE);
+            assert!(valid, "a signature must verify under its key");
+            assert!(!changed, "a signature with a flipped bit must not verify");
+        }
+    }
+
+    /// A check of the scheme on every backend.
+    #[derive(Debug, Arbitrary)]
+    pub enum Plan {
+        /// Check ML-DSA-44.
+        MlDsa44,
+        /// Check ML-DSA-65.
+        MlDsa65,
+        /// Check ML-DSA-87.
+        MlDsa87,
+    }
+
+    impl Plan {
+        /// Runs the check on inputs drawn from `u`.
+        pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+            match self {
+                Self::MlDsa44 => Scheme::<MlDsa44, 4, 4>::arbitrary(u)?.check(),
+                Self::MlDsa65 => Scheme::<MlDsa65, 6, 5>::arbitrary(u)?.check(),
+                Self::MlDsa87 => Scheme::<MlDsa87, 8, 7>::arbitrary(u)?.check(),
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Plan;
+        use commonware_invariants::minifuzz;
+
+        #[test]
+        fn minifuzz_ml_dsa_44() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(16)
+                .test(|u| Plan::MlDsa44.run(u));
+        }
+
+        #[test]
+        fn minifuzz_ml_dsa_65() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(16)
+                .test(|u| Plan::MlDsa65.run(u));
+        }
+
+        #[test]
+        fn minifuzz_ml_dsa_87() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(16)
+                .test(|u| Plan::MlDsa87.run(u));
+        }
+    }
+}
