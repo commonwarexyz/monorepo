@@ -115,11 +115,7 @@
 //! registered until the old connection is released. Messages queued on a connection when it
 //! closes may be dropped.
 //!
-//! A connection under a suite preferred over the suite last reserved does not wait for
-//! `peer_connection_cooldown`, so a party that keeps reconnecting under an older suite cannot
-//! hold off the latest one. While the tracked sets stay the same, a peer accepted under `n`
-//! suites is reserved at most `n` times within one cooldown.
-//!
+
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
 //! `Recipients::All` traffic on established connections, but outbound dialing
@@ -213,7 +209,6 @@
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
-//!   A reservation under a suite preferred over the suite last reserved does not wait for it.
 //! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
 //!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
 //!   with the number of connected peers.

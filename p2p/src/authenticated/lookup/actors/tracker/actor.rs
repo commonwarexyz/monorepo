@@ -2320,12 +2320,10 @@ mod tests {
         });
     }
 
-    /// Checks that a connection under an older suite does not make the latest suite wait for
-    /// the reservation cooldown. Right after the older suite connects, the peer is dialable and
-    /// is accepted and reserved under the latest suite. The latest suite then waits for its own
-    /// cooldown, and so does the older one.
+    /// Checks that a replacement under the latest suite waits for the reservation cooldown
+    /// started by the older suite, and succeeds once the cooldown elapses.
     #[test]
-    fn test_older_suite_does_not_hold_the_cooldown() {
+    fn test_replacement_waits_for_the_cooldown() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (mailbox, mut oracle, mut listener_receiver) = setup_suites(context.child("actor"));
@@ -2344,24 +2342,20 @@ mod tests {
             let (peer_mailbox, _old_rx) = peer::Mailbox::new(NZUsize!(1));
             assert!(mailbox.connect(pk.clone(), peer_mailbox).await);
 
-            // Within that cooldown the latest suite is dialable, accepted and reserved.
+            // Within that cooldown the latest suite waits before dialing, accepting, or reserving.
+            assert!(mailbox.dialable().await.peers.is_empty());
+            assert!(mailbox.acceptable(pk.clone(), addr.ip()).await.is_empty());
+            assert!(mailbox.listen(pk.clone(), addr.ip(), 2).await.is_none());
+
+            // Once the cooldown elapses, the latest suite is accepted and reserved.
+            context.sleep(Duration::from_millis(400)).await;
             assert_eq!(mailbox.dialable().await.peers, vec![pk.clone()]);
             assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [2]);
             let new = mailbox
                 .listen(pk.clone(), addr.ip(), 2)
                 .await
                 .expect("latest suite must reserve");
-
-            // With both connections released, each suite waits for the cooldown that the
-            // latest suite started.
-            drop(old);
-            drop(new);
-            assert_eq!(mailbox.acceptable(pk.clone(), addr.ip()).await, [2, 1]);
-            assert!(mailbox.dialable().await.peers.is_empty());
-            assert!(mailbox.listen(pk.clone(), addr.ip(), 1).await.is_none());
-            assert!(mailbox.listen(pk.clone(), addr.ip(), 2).await.is_none());
-            context.sleep(Duration::from_millis(200)).await;
-            assert!(mailbox.listen(pk, addr.ip(), 2).await.is_some());
+            drop((old, new));
         });
     }
 }

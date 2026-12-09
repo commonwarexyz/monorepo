@@ -147,27 +147,21 @@ impl<S: Clone + PartialEq> Record<S> {
     /// Return the suites to start a handshake with the peer under at `now`, most preferred
     /// first.
     ///
-    /// These are the suites [Self::open] lists. For a peer with a connection, a suite that
-    /// [Self::cooling] makes wait is left out: [Self::reserve] could turn the replacement down
+    /// These are the suites [Self::open] lists. For a peer with a connection, nothing is
+    /// admitted while [Self::cooling] is true: [Self::reserve] would turn the replacement down
     /// after the handshake, when its dialer may already have moved traffic to it.
     pub fn admitted(&self, now: SystemTime) -> Vec<S> {
         let suites = self.suites();
-        let open = self.sessions.open(&suites);
-        if matches!(self.status(), Status::Inert) || now >= self.next_reservable_at {
-            return open.to_vec();
+        if !matches!(self.status(), Status::Inert) && self.cooling(now) {
+            return Vec::new();
         }
-
-        // Both lists start at the most preferred suite, so the shorter one holds the suites
-        // that are in both.
-        let preferred = self.sessions.preferred(&suites);
-        open[..open.len().min(preferred.len())].to_vec()
+        self.sessions.open(&suites).to_vec()
     }
 
-    /// Returns `true` if a reservation under `suite` must wait at `now` for the cooldown of the
-    /// peer's last reservation. A suite preferred over the suite of that reservation does not
-    /// wait, as [Sessions::preferred] describes.
-    pub fn cooling(&self, now: SystemTime, suite: &S) -> bool {
-        now < self.next_reservable_at && !self.sessions.preferred(&self.suites()).contains(suite)
+    /// Returns `true` if a reservation must wait at `now` for the cooldown of the peer's last
+    /// reservation.
+    pub fn cooling(&self, now: SystemTime) -> bool {
+        now < self.next_reservable_at
     }
 
     /// Increase the count of primary peer sets this peer is part of.
@@ -209,7 +203,7 @@ impl<S: Clone + PartialEq> Record<S> {
             return ReserveResult::Unavailable;
         }
         let now = context.current();
-        if self.cooling(now, &suite) {
+        if self.cooling(now) {
             return ReserveResult::RateLimited;
         }
         self.sessions.reserve(id, suite);
@@ -305,9 +299,7 @@ impl<S: Clone + PartialEq> Record<S> {
             return DialStatus::Unavailable;
         }
 
-        // A dial runs under the first suite. It waits for the last reservation unless that
-        // suite is preferred over the suite of that reservation.
-        if self.next_dial_at > now && self.sessions.preferred(&self.suites()).is_empty() {
+        if self.next_dial_at > now {
             DialStatus::After(self.next_dial_at)
         } else {
             DialStatus::Now
@@ -732,12 +724,9 @@ mod tests {
         });
     }
 
-    /// Checks the rule of [Record::cooling]. After a reservation, a preferred suite reserves at
-    /// once and the peer is dialable under it. The reserved suite, every suite below it, and a
-    /// suite the peer is not accepted under wait. A suite the peer is no longer accepted under
-    /// holds no accepted suite back.
+    /// Checks that every reservation obeys [Record::cooling], including a preferred suite.
     #[test]
-    fn test_preferred_suite_skips_the_cooldown() {
+    fn test_replacement_waits_for_cooldown() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<u8>::known(test_address());
             record.increment_primary();
@@ -747,33 +736,16 @@ mod tests {
             let interval = Duration::from_secs(5);
             let now = context.current();
 
-            // A reservation under the middle suite holds back itself and the older suite.
+            // Any reservation starts the cooldown for every suite.
             assert_eq!(
                 record.reserve(&mut context, interval, 0, 2),
                 ReserveResult::Reserved
             );
             record.release(0);
-            assert!(record.cooling(now, &1));
-            assert!(record.cooling(now, &2));
-            assert!(!record.cooling(now, &3));
-            assert!(record.cooling(now, &4));
-            for suite in [1, 2] {
-                assert_eq!(
-                    record.reserve(&mut context, interval, 1, suite),
-                    ReserveResult::RateLimited
-                );
-            }
-            assert_eq!(record.dialable(now, true, true), DialStatus::Now);
-
-            // The latest suite reserves at once. Every suite then waits.
-            assert_eq!(
-                record.reserve(&mut context, interval, 1, 3),
-                ReserveResult::Reserved
-            );
-            record.release(1);
+            assert!(record.cooling(now));
             for suite in [1, 2, 3] {
                 assert_eq!(
-                    record.reserve(&mut context, interval, 2, suite),
+                    record.reserve(&mut context, interval, 1, suite),
                     ReserveResult::RateLimited
                 );
             }
@@ -782,20 +754,19 @@ mod tests {
                 DialStatus::After(_)
             ));
 
-            // Once the reserved suite is no longer accepted, the remaining suites reserve.
-            record.unregister(2);
-            assert!(!record.cooling(now, &1));
-            assert_eq!(record.dialable(now, true, true), DialStatus::Now);
+            // Once the cooldown elapses, the preferred suite can reserve.
+            context.sleep(interval).await;
+            assert!(!record.cooling(context.current()));
             assert_eq!(
-                record.reserve(&mut context, interval, 2, 2),
+                record.reserve(&mut context, interval, 1, 3),
                 ReserveResult::Reserved
             );
         });
     }
 
-    /// Checks which suites a peer with a connection is admitted under within the cooldown: none
-    /// while a replacement is reserved, and afterwards those preferred over both its connection
-    /// and its last reservation.
+    /// Checks which suites a peer with a connection is admitted under: none during the
+    /// cooldown or while a replacement is reserved, and preferred suites once the cooldown
+    /// ends.
     #[test]
     fn test_admitted_within_the_cooldown() {
         deterministic::Runner::default().start(|mut context| async move {
@@ -807,31 +778,28 @@ mod tests {
             let interval = Duration::from_secs(5);
             let now = context.current();
 
-            // Connect under the oldest suite. Both others are preferred over it.
+            // Connect under the oldest suite. Nothing is admitted during the cooldown.
             assert_eq!(
                 record.reserve(&mut context, interval, 0, 1),
                 ReserveResult::Reserved
             );
             assert_eq!(record.connect(), ConnectResult::Session);
-            assert_eq!(record.admitted(now), [3, 2]);
+            assert!(record.admitted(now).is_empty());
+            assert_eq!(record.admitted(now + interval), [3, 2]);
 
-            // A reserved replacement takes the only free slot.
+            // After the cooldown, a reserved replacement takes the only free slot.
+            context.sleep(interval).await;
+            let later = context.current();
             assert_eq!(
                 record.reserve(&mut context, interval, 1, 2),
                 ReserveResult::Reserved
             );
-            assert!(record.admitted(now).is_empty());
+            assert!(record.admitted(later).is_empty());
 
-            // Once it is released, only the suite preferred over it is admitted until the
-            // cooldown ends.
+            // Once it is released, replacement waits for the new cooldown to end.
             assert!(!record.release(1));
-            assert_eq!(record.admitted(now), [3]);
-            assert_eq!(record.admitted(now + interval), [3, 2]);
-
-            // Once the suite of the last reservation is evicted, every suite is preferred over
-            // it. The connection still admits only the suite preferred over its own.
-            record.unregister(1);
-            assert_eq!(record.admitted(now), [3]);
+            assert!(record.admitted(later).is_empty());
+            assert_eq!(record.admitted(later + interval), [3, 2]);
         });
     }
 

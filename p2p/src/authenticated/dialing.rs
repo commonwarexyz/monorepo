@@ -137,9 +137,6 @@ pub struct Sessions<S> {
 
     /// A connection reserved to replace an active session.
     replacement: Option<Session<S>>,
-
-    /// Suite of the last reservation, kept after the reservation is released.
-    last: Option<S>,
 }
 
 impl<S: Clone + PartialEq> Sessions<S> {
@@ -148,7 +145,6 @@ impl<S: Clone + PartialEq> Sessions<S> {
         Self {
             session: None,
             replacement: None,
-            last: None,
         }
     }
 
@@ -200,31 +196,6 @@ impl<S: Clone + PartialEq> Sessions<S> {
         self.session.is_none() || self.open(suites).contains(suite)
     }
 
-    /// Returns the suites preferred over the suite of the last reservation: those listed before
-    /// it, or all of `suites` if it is not among them.
-    ///
-    /// A reservation under one of these suites does not wait for the cooldown that the last
-    /// reservation started:
-    ///
-    /// ```text
-    ///   suites, most preferred first: [B, A]
-    ///
-    ///   last reservation   next under A   next under B
-    ///   A                  waits          proceeds
-    ///   B                  waits          waits
-    /// ```
-    ///
-    /// A party that keeps reconnecting under an older suite cannot hold off the holder of a
-    /// preferred one. While `suites` stays the same, a peer accepted under `n` suites is
-    /// reserved at most `n` times within one cooldown.
-    pub fn preferred<'a>(&self, suites: &'a [S]) -> &'a [S] {
-        let end = suites
-            .iter()
-            .position(|suite| Some(suite) == self.last.as_ref())
-            .unwrap_or(suites.len());
-        &suites[..end]
-    }
-
     /// Reserves a connection under `suite` for reservation `id`, as the session if the peer has
     /// none and as its replacement otherwise.
     ///
@@ -234,7 +205,6 @@ impl<S: Clone + PartialEq> Sessions<S> {
     ///
     /// Panics if the session has not connected or a replacement is already reserved.
     pub fn reserve(&mut self, id: u64, suite: S) {
-        self.last = Some(suite.clone());
         let reserved = Some(Session {
             id,
             suite,
