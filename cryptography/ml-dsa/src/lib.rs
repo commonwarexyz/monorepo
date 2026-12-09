@@ -1,18 +1,17 @@
 //! ML-DSA (FIPS 204) implementation of the [commonware_cryptography::Verifier] and
 //! [commonware_cryptography::Signer] traits.
 //!
-//! Two implementations of FIPS 204 back the crate, chosen by target. Both derive the same keys
-//! and signatures from the same inputs and accept the same signatures.
+//! The crate implements FIPS 204 on the vector instructions of `commonware-simd`. With the `std`
+//! feature it detects the CPU when it runs and uses AVX-512, AVX2, SVE2, or NEON, and scalar
+//! words on any other CPU. Without `std` it uses the instructions that the build enables. Every
+//! choice derives the same keys and signatures from the same inputs.
 //!
-//! ```text
-//!   target               backend                                      needs
-//!   ------------------   ------------------------------------------   -----
-//!   x86_64, aarch64      aws-lc                                       std
-//!   every other target   the pure Rust ml-dsa crate (RustCrypto)      alloc
-//! ```
+//! # Zeroization
 //!
-//! Both zeroize a private key when it drops. The pure Rust backend does not wipe the intermediate
-//! values of key generation and signing from the stack.
+//! A private key zeroizes its seed and its expansion when it drops. Key generation and signing
+//! keep the secrets they name, such as seeds, private vectors, masks, and the candidates that
+//! signing rejects, in buffers that are zeroized as well. Temporaries that the compiler spills
+//! on the stack and values left in vector registers are not cleared.
 //!
 //! Every type takes its parameter set as a [Variant]. Sizes are in bytes:
 //!
@@ -36,16 +35,13 @@
 //!
 //! # Example
 //! ```rust
-//! # #[cfg(all(
-//! #     any(feature = "std", not(any(target_arch = "x86_64", target_arch = "aarch64"))),
-//! #     not(any(
-//! #         commonware_stability_BETA,
-//! #         commonware_stability_GAMMA,
-//! #         commonware_stability_DELTA,
-//! #         commonware_stability_EPSILON,
-//! #         commonware_stability_RESERVED
-//! #     ))
-//! # ))] // ALPHA
+//! # #[cfg(not(any(
+//! #     commonware_stability_BETA,
+//! #     commonware_stability_GAMMA,
+//! #     commonware_stability_DELTA,
+//! #     commonware_stability_EPSILON,
+//! #     commonware_stability_RESERVED
+//! # )))] // ALPHA
 //! # {
 //! use commonware_cryptography::{Signer as _, Verifier as _};
 //! use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey};
@@ -75,133 +71,35 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-#[cfg(all(
-    not(feature = "std"),
-    any(test, not(any(target_arch = "x86_64", target_arch = "aarch64")))
-))]
+#[cfg(not(feature = "std"))]
 extern crate alloc;
 
 // Modules containing #[macro_export] macros must use verbose cfg.
 // See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
-#[cfg(all(
-    any(
-        feature = "std",
-        test,
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
-    ),
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
 pub mod certificate;
 
-#[cfg(all(
-    any(
-        feature = "std",
+commonware_macros::stability_scope!(ALPHA {
+    mod native;
+    mod scheme;
+    pub use scheme::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, PublicKey, Signature, Variant};
+
+    // Tests compare this crate's implementation with aws-lc and with the `ml-dsa` crate.
+    #[cfg(all(
         test,
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
-    ),
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
-mod scheme;
-
-#[cfg(all(
-    feature = "std",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
-mod aws_lc;
-
-#[cfg(all(
-    any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))),
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
-mod rustcrypto;
-
-#[cfg(all(
-    any(test, feature = "fuzz"),
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
-mod native;
-
-#[cfg(all(
-    feature = "fuzz",
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
-pub mod fuzz;
-
-#[cfg(all(
-    feature = "std",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
-use aws_lc::AwsLc as Selected;
-#[cfg(all(
-    any(
-        not(any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(test, not(feature = "std"))
-    ),
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
-use rustcrypto::RustCrypto as Selected;
-#[cfg(all(
-    any(
         feature = "std",
-        test,
-        not(any(target_arch = "x86_64", target_arch = "aarch64"))
-    ),
-    not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    ))
-))] // ALPHA
-pub use scheme::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, PublicKey, Signature, Variant};
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    mod aws_lc;
+    #[cfg(test)]
+    mod rustcrypto;
+
+    #[cfg(feature = "fuzz")]
+    pub mod fuzz;
+});

@@ -28,20 +28,6 @@ rand_core.workspace = true
 sha3 = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
-[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-# aws-lc-rs provides ML-DSA key expansion on x86_64 and aarch64.
-# aws-lc-sys links the six internal deterministic ML-DSA signers and raw-key verifiers whose
-# symbols embed the aws-lc-sys version and carry no public C ABI stability guarantee, so this
-# crate pins aws-lc-sys exactly until deterministic ML-DSA is exposed publicly (aws/aws-lc#3903).
-aws-lc-rs.workspace = true
-aws-lc-sys = { version = "=0.47.0", default-features = false }
-
-[target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
-# Pure-Rust FIPS 204 backend on targets without aws-lc. Its alloc feature keeps large values
-# on the heap so unoptimized WebAssembly builds stay within stack limits.
-workspace = true
-features = ["alloc", "zeroize"]
-
 [dev-dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
@@ -54,6 +40,14 @@ criterion.workspace = true
 ml-dsa = { workspace = true, features = ["alloc", "zeroize"] }
 rstest.workspace = true
 sha3.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+# Tests compare this crate with aws-lc where aws-lc builds. They call its internal deterministic
+# ML-DSA signers and raw-key verifiers, whose symbols embed the aws-lc-sys version and carry no
+# public C ABI stability guarantee, so aws-lc-sys is pinned exactly until deterministic ML-DSA is
+# exposed publicly (aws/aws-lc#3903).
+aws-lc-rs.workspace = true
+aws-lc-sys = { version = "=0.47.0", default-features = false }
 
 [lib]
 bench = false

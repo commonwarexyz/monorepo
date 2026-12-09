@@ -1,5 +1,7 @@
 //! Key generation, signing, and verification (FIPS 204, Section 6).
 
+#[cfg(test)]
+use super::field::Q;
 use super::{
     encode,
     keccak::{SHAKE256, Shake},
@@ -29,6 +31,10 @@ const RND: [u8; 32] = [0; 32];
 /// The key is zeroized on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SigningKey<const K: usize, const L: usize> {
+    /// The seed `rho` of the matrix, which only the encoding of the key in tests needs.
+    #[cfg(test)]
+    rho: [u8; 32],
+
     /// The seed `K` of the masks.
     key: [u8; 32],
 
@@ -121,6 +127,8 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
         .split_first_chunk::<64>()
         .expect("the hash holds 128 bytes");
     let mut key = SigningKey {
+        #[cfg(test)]
+        rho: *rho,
         key: key.try_into().expect("the hash holds 128 bytes"),
         tr: [0; 64],
         a: matrix::<K, L>(),
@@ -315,6 +323,90 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let tr = h::<S, 64>(simd, &[public_key]);
     let mu = representative(simd, &tr, context, message);
     challenge == commit::<S, P>(simd, &mu, &w)
+}
+
+#[cfg(test)]
+impl<const K: usize, const L: usize> SigningKey<K, L> {
+    /// Bits of an encoded coefficient of `t0`.
+    const T0_BITS: u32 = D;
+
+    /// Returns the bits of an encoded coefficient of `s1` or `s2`, which is at most `eta` from
+    /// zero.
+    const fn eta_bits<P: Parameters>() -> u32 {
+        (2 * P::ETA).ilog2() + 1
+    }
+
+    /// Decodes the private key `sk` of FIPS 204 (Algorithm 25).
+    pub fn decode<S: Simd, P: Parameters>(simd: S, bytes: &[u8]) -> Self {
+        let (rho, bytes) = bytes.split_first_chunk::<32>().unwrap();
+        let (key, bytes) = bytes.split_first_chunk::<32>().unwrap();
+        let (tr, bytes) = bytes.split_first_chunk::<64>().unwrap();
+        let (eta_bytes, t0_bytes) = (
+            N * Self::eta_bits::<P>() as usize / 8,
+            N * Self::T0_BITS as usize / 8,
+        );
+        let (s1_bytes, bytes) = bytes.split_at(L * eta_bytes);
+        let (s2_bytes, bytes) = bytes.split_at(K * eta_bytes);
+        assert_eq!(bytes.len(), K * t0_bytes);
+        let mut s1 = [Poly::ZERO; L];
+        for (s1, encoded) in s1.iter_mut().zip(s1_bytes.chunks_exact(eta_bytes)) {
+            encode::unpack_signed(encoded, P::ETA, Self::eta_bits::<P>(), s1);
+        }
+        let mut s2 = [Poly::ZERO; K];
+        for (s2, encoded) in s2.iter_mut().zip(s2_bytes.chunks_exact(eta_bytes)) {
+            encode::unpack_signed(encoded, P::ETA, Self::eta_bits::<P>(), s2);
+        }
+        let mut t0 = [Poly::ZERO; K];
+        for (t0, encoded) in t0.iter_mut().zip(bytes.chunks_exact(t0_bytes)) {
+            encode::unpack_signed(encoded, 1 << (D - 1), Self::T0_BITS, t0);
+        }
+        let mut a = matrix::<K, L>();
+        sample::expand_a(simd, rho, &mut a);
+        ntt::forward(simd, &mut s1);
+        ntt::forward(simd, &mut s2);
+        ntt::forward(simd, &mut t0);
+        Self {
+            rho: *rho,
+            key: *key,
+            tr: *tr,
+            a,
+            s1,
+            s2,
+            t0,
+        }
+    }
+
+    /// Encodes the key as the private key `sk` of FIPS 204 (Algorithm 24).
+    pub fn encode<P: Parameters>(&self) -> Vec<u8> {
+        // The key holds transforms, which the reference inverts one reduction at a time.
+        let coefficients = |poly: &Poly| {
+            let mut coefficients = poly.0.map(|value| value % Q);
+            ntt::fuzz::reference_inverse(&mut coefficients);
+            Poly(coefficients)
+        };
+        let mut bytes = [&self.rho[..], &self.key, &self.tr].concat();
+        for poly in self.s1.iter().chain(&self.s2) {
+            let mut encoded = vec![0; N * Self::eta_bits::<P>() as usize / 8];
+            encode::pack_signed(
+                &coefficients(poly),
+                P::ETA,
+                Self::eta_bits::<P>(),
+                &mut encoded,
+            );
+            bytes.extend(encoded);
+        }
+        for poly in &self.t0 {
+            let mut encoded = vec![0; N * Self::T0_BITS as usize / 8];
+            encode::pack_signed(
+                &coefficients(poly),
+                1 << (D - 1),
+                Self::T0_BITS,
+                &mut encoded,
+            );
+            bytes.extend(encoded);
+        }
+        bytes
+    }
 }
 
 #[cfg(any(test, feature = "fuzz"))]

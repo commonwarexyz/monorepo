@@ -40,9 +40,6 @@ const ZETAS: [u32; N] = {
     zetas
 };
 
-/// Bound of the outputs of [forward]: each of the eight levels adds `2q` to an input below `q`.
-pub const FORWARD_BOUND: u32 = 17 * Q;
-
 /// The factors that one level of a transform multiplies by, one per butterfly in memory order.
 ///
 /// A level pairs coefficients `len` apart in blocks of `2 * len`, and every butterfly of a block
@@ -290,7 +287,8 @@ impl<const LOG_LEN: u32> Butterfly for Inverse<LOG_LEN> {
 
 /// Replaces each polynomial with its values at the roots of unity (FIPS 204, Algorithm 41).
 ///
-/// Coefficients must be below `q`. The values are below [FORWARD_BOUND].
+/// Coefficients must be below `q`. The values are below `17q`: each of the eight levels adds
+/// `2q` to the bound of its inputs.
 pub fn forward<S: Simd>(simd: S, polys: &mut [Poly]) {
     simd.execute(
         #[inline(always)]
@@ -414,6 +412,9 @@ pub mod fuzz {
         poly::fuzz::poly,
     };
     use arbitrary::{Arbitrary, Unstructured};
+
+    /// Bound of the outputs of [forward].
+    const FORWARD_BOUND: u32 = 17 * Q;
 
     /// FIPS 204, Algorithm 41.
     pub fn reference_forward(w: &mut [u32; N]) {
