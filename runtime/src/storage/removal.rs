@@ -132,7 +132,7 @@ mod tests {
         let (paused, pausing) = mpsc::channel::<()>();
         let (resume, resuming) = mpsc::channel::<()>();
         let mut gate = Some((paused, resuming));
-        let removal = Removal::submitted(Handle::from_future(poll_fn(move |cx| {
+        let removal = Removal::submitted(poll_fn(move |cx| {
             let polled = Pin::new(&mut receiver).poll(cx);
             if polled.is_pending()
                 && let Some((paused, resuming)) = gate.take()
@@ -141,7 +141,7 @@ mod tests {
                 resuming.recv().unwrap();
             }
             polled.map(|result| result.unwrap_or(Err(Error::Closed)))
-        })));
+        }));
 
         // A peek on another thread pauses inside its poll, and the batch finishes meanwhile.
         let peeker = std::thread::spawn({
