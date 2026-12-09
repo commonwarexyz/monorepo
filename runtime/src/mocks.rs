@@ -577,6 +577,29 @@ macro_rules! forward_context {
     };
 }
 
+/// Forwards [crate::Storage::remove], [crate::Storage::start_remove_many], and
+/// [crate::Storage::scan] to the wrapped context, inside the [crate::Storage] impl of a test
+/// context wrapper.
+macro_rules! forward_remove_and_scan {
+    () => {
+        async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
+            self.inner.remove(partition, name).await
+        }
+
+        async fn start_remove_many(
+            &self,
+            removals: Vec<(String, Vec<u8>)>,
+            after: Option<crate::Removal>,
+        ) -> crate::Removal {
+            self.inner.start_remove_many(removals, after).await
+        }
+
+        async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
+            self.inner.scan(partition).await
+        }
+    };
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 mod read_gate;
 #[cfg(any(test, feature = "test-utils"))]
@@ -618,28 +641,6 @@ macro_rules! forward_spawner {
             fn stopped(&self) -> Signal {
                 self.inner.stopped()
             }
-        }
-    };
-}
-
-/// Forwards [crate::Storage::remove] and [crate::Storage::scan] to the wrapped context, inside the
-/// [crate::Storage] impl of a test context wrapper.
-macro_rules! forward_remove_and_scan {
-    () => {
-        async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-            self.inner.remove(partition, name).await
-        }
-
-        async fn start_remove_many(
-            &self,
-            removals: Vec<(String, Vec<u8>)>,
-            after: Option<crate::Removal>,
-        ) -> crate::Removal {
-            self.inner.start_remove_many(removals, after).await
-        }
-
-        async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-            self.inner.scan(partition).await
         }
     };
 }
@@ -1172,12 +1173,16 @@ impl DeferredRemoves {
     }
 
     /// Run every parked batch through `storage` in submission order, completing its removal.
+    ///
+    /// `storage` must be the context the [DeferredRemoveContext] wraps, or one beneath it. Given
+    /// the deferring context or a wrapper that forwards batches to it, the batch is parked again
+    /// and this call never returns.
     pub async fn release<S: crate::Storage>(&self, storage: &S) {
         while self.release_one(storage).await {}
     }
 
     /// Run the oldest parked batch through `storage`, completing its removal. Returns false if no
-    /// batch is parked.
+    /// batch is parked. `storage` is as in [Self::release].
     pub async fn release_one<S: crate::Storage>(&self, storage: &S) -> bool {
         let Some((removals, after, done)) = self.batches.lock().pop_front() else {
             return false;

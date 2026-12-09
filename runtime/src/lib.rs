@@ -876,11 +876,11 @@ stability_scope!(BETA {
         /// # Shutdown
         ///
         /// A batch still waiting for its turn when the runtime shuts down may be abandoned, leaving
-        /// its blobs in place as a crash would. A batch whose call has returned its [Removal] and
-        /// that has started completes before shutdown finishes. A call dropped before it returns,
-        /// such as one in a task aborted at shutdown, may leave a prefix of its batch removed and
-        /// the rest in place. A process that needs the removals before it exits awaits the
-        /// [Removal].
+        /// its blobs in place as a crash would. Its [Removal] then reports [Error::Closed]. A batch
+        /// whose call has returned its [Removal] and that has started completes before shutdown
+        /// finishes. A call dropped before it returns, such as one in a task aborted at shutdown,
+        /// may leave a prefix of its batch removed and the rest in place. A process that needs the
+        /// removals before it exits awaits the [Removal].
         ///
         /// # Lineage
         ///
