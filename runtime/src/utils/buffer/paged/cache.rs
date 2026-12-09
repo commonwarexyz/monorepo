@@ -728,7 +728,7 @@ struct List {
 struct Residency {
     /// One link per cache slot, indexed by slot number.
     links: Vec<Link>,
-    /// The list of each blob that has at least one resident page.
+    /// A list of cached pages for each blob that has at least one resident page.
     lists: AHashMap<u64, List>,
 }
 
