@@ -2,13 +2,16 @@
 
 use crate::{
     index::{
-        Unordered as UnorderedTrait,
+        Cursor as _, Unordered as UnorderedTrait,
         partitioned::{PartitionRange, Partitioned, partition_index_and_sub_key},
-        unordered::SingleIndex as UnorderedIndex,
+        unordered::Index as UnorderedIndex,
     },
     translator::Translator,
 };
+use alloc::{boxed::Box, vec::Vec};
+use commonware_parallel::Strategy;
 use commonware_runtime::Metrics;
+use commonware_utils::NZUsize;
 
 /// A partitioned index that maps translated keys to values. The first `P` bytes of the
 /// (untranslated) key are used to determine the partition, and the translator is used by the
@@ -94,7 +97,7 @@ pub(crate) struct RangeIndex<T: Translator, V: Send + Sync, const P: usize> {
 impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeIndex<T, V, P> {
     type Value = V;
     type Cursor<'a>
-        = crate::index::unordered::Cursor<'a, T::Key, V, T>
+        = <UnorderedIndex<T, V> as UnorderedTrait>::Cursor<'a>
     where
         Self: 'a;
 
@@ -126,7 +129,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> super::super::Factory for In
 impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, V, P> {
     type Value = V;
     type Cursor<'a>
-        = crate::index::unordered::Cursor<'a, T::Key, V, T>
+        = <UnorderedIndex<T, V> as UnorderedTrait>::Cursor<'a>
     where
         Self: 'a;
 
@@ -175,6 +178,120 @@ impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, 
         partition.remove(sub_key);
     }
 
+    #[allow(clippy::type_complexity)]
+    fn apply_batch_updates<S: Strategy>(
+        &mut self,
+        updates: &[(&[u8], Option<Self::Value>, Option<Self::Value>)],
+        strategy: &S,
+    ) where
+        Self::Value: Copy + PartialEq,
+    {
+        const PARALLEL_THRESHOLD: usize = 512;
+        const MAX_GROUPS: usize = 256;
+
+        if updates.is_empty() {
+            return;
+        }
+        let apply_one = |partition: &mut UnorderedIndex<T, V>,
+                         sub_key: &[u8],
+                         old_val: Option<V>,
+                         new_val: Option<V>| {
+            match (old_val, new_val) {
+                (Some(old), Some(new)) => {
+                    let mut cursor = partition
+                        .get_mut(sub_key)
+                        .expect("key should be known to exist");
+                    assert!(
+                        cursor.find(|&val| val == old),
+                        "known key with given old_loc should have been found"
+                    );
+                    cursor.update(new);
+                }
+                (None, Some(new)) => partition.insert(sub_key, new),
+                (Some(old), None) => {
+                    let mut cursor = partition
+                        .get_mut(sub_key)
+                        .expect("key should be known to exist");
+                    assert!(
+                        cursor.find(|&val| val == old),
+                        "known key with given old_loc should have been found"
+                    );
+                    cursor.delete();
+                }
+                (None, None) => {}
+            }
+        };
+
+        let num_partitions = self.partitions.len();
+        if updates.len() < PARALLEL_THRESHOLD || num_partitions <= 1 {
+            for &(key, old_val, new_val) in updates {
+                let (partition, sub_key) = self.get_partition_mut(key);
+                apply_one(partition, sub_key, old_val, new_val);
+            }
+            return;
+        }
+
+        // Partition updates into at most 256 disjoint partition groups (1:1 for P=1,
+        // 256-partition slabs for P>=2) and apply each group's slice in parallel.
+        let group_count = num_partitions.min(MAX_GROUPS);
+        let group_size = num_partitions / group_count;
+        let group_shift = group_size.trailing_zeros();
+
+        let grouped: Vec<Box<[Vec<(usize, &[u8], Option<V>, Option<V>)>; MAX_GROUPS]>> = strategy
+            .run_batches(updates.len(), NZUsize!(256), 64, |batches| {
+                batches.map_collect_vec(
+                    |ranges| ranges,
+                    |range| {
+                        let per_group = (range.len() / group_count).saturating_add(4);
+                        let mut local: Box<[Vec<(usize, &[u8], Option<V>, Option<V>)>; MAX_GROUPS]> =
+                            Box::new(core::array::from_fn(|i| {
+                                if i < group_count {
+                                    Vec::with_capacity(per_group)
+                                } else {
+                                    Vec::new()
+                                }
+                            }));
+                        for &(key, old_val, new_val) in &updates[range] {
+                            let (part_idx, sub_key) = partition_index_and_sub_key::<P>(key);
+                            local[part_idx >> group_shift].push((part_idx, sub_key, old_val, new_val));
+                        }
+                        local
+                    },
+                )
+            });
+
+        let partitions_slice: &mut [UnorderedIndex<T, V>] = &mut self.partitions[..];
+        strategy.run_batches(group_count, NZUsize!(1), 4096, |batches| {
+            batches.map_collect_vec(
+                |ranges| {
+                    let mut rest = partitions_slice;
+                    let mut work = Vec::with_capacity(ranges.len());
+                    for range in ranges {
+                        let (slice, tail) = rest.split_at_mut(range.len() * group_size);
+                        rest = tail;
+                        work.push((range, slice));
+                    }
+                    work
+                },
+                |(group_range, slice)| {
+                    let base_part = group_range.start * group_size;
+                    for g_idx in group_range {
+                        for chunk in &grouped {
+                            for &(part_idx, sub_key, old_val, new_val) in &chunk[g_idx] {
+                                apply_one(
+                                    &mut slice[part_idx - base_part],
+                                    sub_key,
+                                    old_val,
+                                    new_val,
+                                );
+                            }
+                        }
+                    }
+                },
+            );
+        });
+    }
+
     #[cfg(test)]
     fn keys(&self) -> usize {
         // Note: this is really inefficient, but it's only used for testing.
@@ -212,7 +329,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{index::Cursor as _, translator::OneCap};
+    use crate::translator::OneCap;
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Runner as _, Supervisor as _, deterministic, telemetry::metrics::metric_samples,

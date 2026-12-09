@@ -74,12 +74,20 @@ pub const CURRENT_CHUNK_SIZE: usize = 32;
 
 /// Accounts QMDB: fixed-size `qmdb::current::unordered::fixed::Db` using `FourCap`
 /// (4.29B buckets) to avoid index bucket collisions at tens of thousands of active accounts.
-pub type AccountsQmdb<E, H, S> =
-    current_fixed::Db<mmr::Family, E, AccountKey, AccountRecord, H, FourCap, CURRENT_CHUNK_SIZE, S>;
+pub type AccountsQmdb<E, H, S> = current_fixed::partitioned::p256::Db<
+    mmr::Family,
+    E,
+    AccountKey,
+    AccountRecord,
+    H,
+    FourCap,
+    CURRENT_CHUNK_SIZE,
+    S,
+>;
 
-/// Storage QMDB: fixed-size `qmdb::current::unordered::fixed::Db` keyed by
-/// `H::hash(address || slot_be)` with `FourCap` for collision-free index lookups.
-pub type StorageQmdb<E, H, S> = current_fixed::Db<
+/// Storage QMDB: partitioned (256-way) fixed-size `qmdb::current::unordered::fixed::partitioned::p256::Db`
+/// keyed by `H::hash(address || slot_be)` with `FourCap` for parallel batch index updates.
+pub type StorageQmdb<E, H, S> = current_fixed::partitioned::p256::Db<
     mmr::Family,
     E,
     <H as Hasher>::Digest,
@@ -337,7 +345,7 @@ type AccountsStaged<E, H, S> = CurrentStaged<
         E,
         current_fixed::Operation<mmr::Family, AccountKey, AccountRecord>,
     >,
-    commonware_storage::index::unordered::Index<FourCap, mmr::Location>,
+    commonware_storage::index::partitioned::unordered::Index<FourCap, mmr::Location, 1>,
     H,
     FixedUpdate<AccountKey, AccountRecord>,
     CURRENT_CHUNK_SIZE,
@@ -351,7 +359,7 @@ type StorageStaged<E, H, S> = CurrentStaged<
         E,
         current_fixed::Operation<mmr::Family, <H as Hasher>::Digest, StorageSlotValue>,
     >,
-    commonware_storage::index::unordered::Index<FourCap, mmr::Location>,
+    commonware_storage::index::partitioned::unordered::Index<FourCap, mmr::Location, 1>,
     H,
     FixedUpdate<<H as Hasher>::Digest, StorageSlotValue>,
     CURRENT_CHUNK_SIZE,
