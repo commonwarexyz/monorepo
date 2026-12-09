@@ -2,29 +2,35 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, Variant};
 use commonware_math::algebra::Random as _;
 use commonware_utils::test_rng;
-use criterion::{BatchSize, Criterion, criterion_group};
+use criterion::{Criterion, criterion_group};
 use rand_core::Rng as _;
 use std::hint::black_box;
 
 const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_ML_DSA_BENCH";
 
+/// Number of messages that the benchmark signs in turn.
+const MESSAGES: usize = 1024;
+
 /// Measures signing with one key.
 ///
-/// The number of masks a signature draws depends on the message, so each iteration signs a new
-/// 32-byte message and the mean covers the distribution.
+/// The number of masks a signature draws depends on the message, so the benchmark signs a fixed
+/// cycle of 32-byte messages. The mean then covers the same masks in every run.
 fn bench_signature_generation<V: Variant>(variant: &str, c: &mut Criterion) {
     let mut rng = test_rng();
     let signer = PrivateKey::<V>::random(&mut rng);
+    let messages: Vec<[u8; 32]> = (0..MESSAGES)
+        .map(|_| {
+            let mut message = [0u8; 32];
+            rng.fill_bytes(&mut message);
+            message
+        })
+        .collect();
+    let mut cycle = messages.iter().cycle();
     c.bench_function(&format!("{}/variant={variant}", module_path!()), |b| {
-        b.iter_batched(
-            || {
-                let mut message = [0u8; 32];
-                rng.fill_bytes(&mut message);
-                message
-            },
-            |message| black_box(signer.sign(NAMESPACE, &message)),
-            BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let message = cycle.next().expect("a cycle of messages never ends");
+            black_box(signer.sign(NAMESPACE, message))
+        });
     });
 }
 
