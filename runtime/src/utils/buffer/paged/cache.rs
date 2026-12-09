@@ -27,9 +27,10 @@
 //! takes its lock before any batch's lock, and holds batches weakly so a finished or dropped
 //! batch never needs the cache lock.
 //!
-//! Pages below a blob's pruning bound stay out of the cache, so a reader that misses one has
-//! nothing to share. It fetches the page from the blob by itself ([CacheRef::read_uncached]), and
-//! that fetch takes no cache lock.
+//! Pages below a blob's pruning bound are never cached, and reads of them are not shared. A
+//! reader that needs one fetches it from the blob on its own ([CacheRef::read_uncached]): it
+//! joins no read in flight and no other reader can join its fetch, so two readers that need the
+//! same pruned page each read it. That fetch takes no cache lock.
 //!
 //! # Retired Blobs
 //!
@@ -162,9 +163,11 @@ impl Drop for PageFetchGuard<'_> {
 /// before this read registers its batch, so overlapping reads can read such a page more than once.
 const MISSES_PER_LOCK: usize = 64;
 
-/// Resident pages an eviction visits before it yields the cache's write lock to any thread
-/// waiting for it, so pruning a blob with many cached pages does not keep cached reads waiting
-/// for the whole walk.
+/// The most pages or slots an eviction examines in one hold of the cache's write lock.
+///
+/// Pruning a blob can remove many cached pages, and it holds the write lock while it does. After
+/// this many it lets any thread waiting for the lock go first, so a reader waits for one such
+/// stretch at most and not for the whole eviction.
 const PAGES_PER_LOCK: usize = 4096;
 
 /// Ranges [CacheRef::read_cached_many] resolves before copying any of them. Their resolved pages
@@ -250,8 +253,8 @@ impl Batch {
         _retire: RetireGuard,
     ) -> Result<(), Error> {
         let result = async {
-            // CacheRef retains every page not below the blob's pruning bound, so the source pages
-            // need not remain in the OS page cache.
+            // Ask the OS not to keep these pages in its page cache. CacheRef keeps its own copy
+            // of every page at or above the blob's pruning bound.
             let mut stream = pin!(blob.read_many(&physical, ReadOptions::DONT_CACHE));
             while let Some((index, bufs)) = stream.try_next().await? {
                 // Each page is yielded exactly once (see Blob::read_many).
@@ -2069,8 +2072,8 @@ async fn fetch_cacheable_page(
     page_num: u64,
     page_size: NonZeroU16,
 ) -> Result<IoBuf, Error> {
-    // CacheRef retains the page unless it lies below the blob's pruning bound, so the source page
-    // need not remain in the OS page cache.
+    // Ask the OS not to keep this page in its page cache. CacheRef keeps its own copy unless the
+    // page lies below the blob's pruning bound.
     let width: u64 = page_size.widen();
     let (page, _) =
         get_page_with_checksum_from_blob(blob, page_num, width, ReadOptions::DONT_CACHE).await?;
