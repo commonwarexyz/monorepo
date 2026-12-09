@@ -164,6 +164,17 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     check!(u32_or(na, nb); (ea, eb));
     check!(u32_xor(na, nb); (ea, eb));
     check!(u32_select(n.u32_load(&mask), na, nb); (e.u32_load(&mask), ea, eb));
+    check!(u32_mul(na, nb); (ea, eb));
+    check!(u32_min(na, nb); (ea, eb));
+    check!(u32_max(na, nb); (ea, eb));
+    assert_eq!(
+        longs(n, n.u32_mul_even(na, nb)),
+        longs(e, e.u32_mul_even(ea, eb))
+    );
+    assert_eq!(
+        longs(n, n.u32_mul_odd(na, nb)),
+        longs(e, e.u32_mul_odd(ea, eb))
+    );
     check!(u32_shl::<0>(na); (ea));
     check!(u32_shl::<1>(na); (ea));
     check!(u32_shl::<31>(na); (ea));

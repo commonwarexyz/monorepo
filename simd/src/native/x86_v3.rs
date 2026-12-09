@@ -503,6 +503,37 @@ impl Simd for NativeX86V3 {
     }
 
     #[inline]
+    fn u32_mul(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mullo_epi32(a, b) }
+    }
+
+    #[inline]
+    fn u32_mul_even(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mul_epu32(a, b) }
+    }
+
+    #[inline]
+    fn u32_mul_odd(self, a: __m256i, b: __m256i) -> __m256i {
+        // VPMULUDQ multiplies the low word of each quadword, so shift the odd words down.
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mul_epu32(_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b)) }
+    }
+
+    #[inline]
+    fn u32_min(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_min_epu32(a, b) }
+    }
+
+    #[inline]
+    fn u32_max(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_max_epu32(a, b) }
+    }
+
+    #[inline]
     fn u32_permute(self, value: __m256i, indices: __m256i) -> __m256i {
         // VPERMD reads only the low 3 bits of each index lane, so it reduces the index
         // modulo 8.

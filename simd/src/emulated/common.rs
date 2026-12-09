@@ -312,6 +312,31 @@ macro_rules! impl_common {
             }
 
             #[inline]
+            fn u32_mul(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+                core::array::from_fn(|i| a[i].wrapping_mul(b[i]))
+            }
+
+            #[inline]
+            fn u32_mul_even(self, a: Self::U32, b: Self::U32) -> Self::U64 {
+                core::array::from_fn(|i| u64::from(a[2 * i]) * u64::from(b[2 * i]))
+            }
+
+            #[inline]
+            fn u32_mul_odd(self, a: Self::U32, b: Self::U32) -> Self::U64 {
+                core::array::from_fn(|i| u64::from(a[2 * i + 1]) * u64::from(b[2 * i + 1]))
+            }
+
+            #[inline]
+            fn u32_min(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+                core::array::from_fn(|i| a[i].min(b[i]))
+            }
+
+            #[inline]
+            fn u32_max(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+                core::array::from_fn(|i| a[i].max(b[i]))
+            }
+
+            #[inline]
             fn u32_permute(self, value: Self::U32, indices: Self::U32) -> Self::U32 {
                 core::array::from_fn(|i| value[indices[i] as usize % Self::U32_LANES])
             }

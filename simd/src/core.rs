@@ -337,6 +337,21 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// `r[i] = (mask[i] & a[i]) | (!mask[i] & b[i])` (bitwise selection).
     fn u32_select(self, mask: Self::U32, a: Self::U32, b: Self::U32) -> Self::U32;
 
+    /// `r[i] = (a[i] * b[i]) mod 2^32`.
+    fn u32_mul(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = a[2*i] * b[2*i]` (full 64-bit product of the even lanes).
+    fn u32_mul_even(self, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = a[2*i+1] * b[2*i+1]` (full 64-bit product of the odd lanes).
+    fn u32_mul_odd(self, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = min(a[i], b[i])`.
+    fn u32_min(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = max(a[i], b[i])`.
+    fn u32_max(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
     /// `r[i] = value[indices[i] mod Self::U32_LANES]`.
     ///
     /// Every index value is valid. Build the index vector once with [`Self::u32_load`] and
