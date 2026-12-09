@@ -607,7 +607,7 @@ impl Simd for NativeNeon {
 
     #[inline]
     fn u32_mul_even(self, a: uint32x4_t, b: uint32x4_t) -> uint64x2_t {
-        // XTN keeps the low word of each quadword, which is the even lane.
+        // XTN keeps the low half of each 64-bit lane, which is an even 32-bit lane.
         // SAFETY: Construction of this token established NEON support.
         unsafe {
             vmull_u32(
@@ -619,7 +619,7 @@ impl Simd for NativeNeon {
 
     #[inline]
     fn u32_mul_odd(self, a: uint32x4_t, b: uint32x4_t) -> uint64x2_t {
-        // SHRN by 32 keeps the high word of each quadword, which is the odd lane.
+        // SHRN by 32 keeps the high half of each 64-bit lane, which is an odd 32-bit lane.
         // SAFETY: Construction of this token established NEON support.
         unsafe {
             vmull_u32(

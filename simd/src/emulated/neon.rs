@@ -132,8 +132,8 @@ impl Neon for EmulatedNeon {
     #[inline]
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         core::array::from_fn(|i| {
-            // Only the product of the two most negative lanes overflows when doubled, and
-            // saturating it gives the saturated result of the instruction.
+            // Doubling overflows only for the product of two most negative lanes, and saturating
+            // that doubling gives the number that the instruction saturates to.
             let product = i64::from(a[i] as i32) * i64::from(b[i] as i32);
             (product.saturating_mul(2) >> 32) as u32
         })

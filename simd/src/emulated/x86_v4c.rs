@@ -589,7 +589,8 @@ mod tests {
             )
         };
 
-        // Only the top bit of a mask lane selects, and kept lanes stay in order.
+        // The top bit of a lane of the mask selects the lane of the value at the same index, and
+        // the selected lanes keep their order.
         for selection in [
             0u16,
             1,

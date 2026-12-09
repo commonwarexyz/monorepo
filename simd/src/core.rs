@@ -627,7 +627,7 @@ pub trait X86V4C: Simd {
     /// `r[4*g..4*g+4] = [a[4*g], a[4*g+1], b[4*g], b[4*g+1]]` for `0 <= g < 4`.
     fn u32_unpacklo64(self, a: Self::U32, b: Self::U32) -> Self::U32;
 
-    /// Let `k_0 < k_1 < ... < k_(n-1)` be the lanes `i` with `bit(mask[i], 31) = 1`.
+    /// Let `k_0 < k_1 < ... < k_(n-1)` be the indices `i` with `bit(mask[i], 31) = 1`.
     /// `r[j] = value[k_j]` for `j < n`, and `r[j] = 0` for `n <= j < 16` (VPCOMPRESSD).
     fn u32_compress(self, value: Self::U32, mask: Self::U32) -> Self::U32;
 }

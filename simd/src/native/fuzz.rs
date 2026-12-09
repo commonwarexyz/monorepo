@@ -341,8 +341,8 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
         longs(e, e.u32_widen_madd(e.u64_load(&acc), ea, eb))
     );
 
-    // One draw in four multiplies the most negative lane by itself, the one product that
-    // saturates.
+    // One draw in four gives lane 0 of both inputs the most negative number, the one pair whose
+    // product saturates.
     let mut a: [u32; 4] = u.arbitrary()?;
     let mut b: [u32; 4] = u.arbitrary()?;
     if u.ratio(1, 4)? {
