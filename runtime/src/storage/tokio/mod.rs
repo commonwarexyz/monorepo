@@ -680,6 +680,38 @@ mod tests {
             .coalesce();
         assert_eq!(read.as_ref(), b"hello world");
     }
+    /// A partition whose turn is held, as by a slow unlink, does not stall directory operations
+    /// on other partitions, and its own queued operation runs once the turn is released.
+    #[tokio::test]
+    async fn test_held_partition_does_not_stall_others() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let storage_directory =
+                env::temp_dir().join(format!("storage_tokio_queue_others_{}", random_suffix()));
+            let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
+            drop(storage.open("left", b"a").await.unwrap());
+
+            // Hold the left partition's turn, then queue a scan behind it.
+            let turn = storage.queue("left").lock_owned().await;
+            let mut scan = Box::pin(storage.scan("left"));
+            assert!((&mut scan).now_or_never().is_none());
+
+            // The right partition opens, scans, and removes meanwhile.
+            drop(storage.open("right", b"b").await.unwrap());
+            assert_eq!(storage.scan("right").await.unwrap(), vec![b"b".to_vec()]);
+            storage.remove("right", Some(b"b")).await.unwrap();
+            storage.remove("right", None).await.unwrap();
+
+            // The left scan still waits, and runs once the turn is released.
+            assert!((&mut scan).now_or_never().is_none());
+            drop(turn);
+            assert_eq!(scan.await.unwrap(), vec![b"a".to_vec()]);
+
+            drop(storage);
+            fs::remove_dir_all(storage_directory).unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn test_blob_header_handling() {
