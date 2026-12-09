@@ -78,7 +78,9 @@
 //!   honest peer files the connection under the wrong name. Under V2 the dialer signs its view
 //!   of both names, and a listener whose view differs rejects the [Syn] before it answers. The
 //!   caller chooses the bytes of a name and must give distinct names distinct bytes. A
-//!   disagreement on a name fails with the same error as a wrong key.
+//!   disagreement on a name fails with the same error as a wrong key. The scheme byte tags the
+//!   cryptographic suite (signer, KEM, and record protocol) so distinct suites within one
+//!   application cannot cross-authenticate (see [Version::V2]).
 //!
 //! # Security
 //!
@@ -92,8 +94,10 @@
 //! dialer rejects the listener's confirmation. Protecting application messages requires a record
 //! protocol using keys derived from the transcript.
 //!
-//! The construction does not hide identities or provide 0-RTT data or resumption. The transcript
-//! does not bind the KEM, a cipher, or a record format. Peers must agree on them out of band.
+//! The construction does not hide identities or provide 0-RTT data or resumption. SAKE does not
+//! encode identifiers for the KEM, cipher, or record format itself, so peers must agree on them
+//! out of band. V0 and V1 do not bind them in the transcript. Under [Version::V2], giving each
+//! suite a distinct scheme byte binds those choices to both signatures and the derived keys.
 //! Callers must enforce a handshake deadline separately from the accepted timestamp range.
 //!
 //! [EAP-SAKE]: https://www.rfc-editor.org/rfc/rfc4763
