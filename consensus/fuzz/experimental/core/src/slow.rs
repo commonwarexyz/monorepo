@@ -13,7 +13,9 @@
 //! [`attach`] once with its family's class table, and the harness passes every
 //! link it installs through [`link`]. At GST the harness calls [`gst`] before it
 //! heals: from then on [`link`] gives each pair its underlying link back, so the
-//! heal restores the links the run had before the classes, per pair. Without an
+//! heal restores the links the run had before the classes, per pair. A harness
+//! that calls [`gst_to_heal`] instead gets the heal's own link on every pair, so
+//! its heal also ends a lossy underlying link. Without an
 //! attached plan [`link`] returns the link it is given, so a target that does
 //! not use [`Slowed`] runs as before.
 //!
@@ -394,6 +396,8 @@ struct Active {
     /// before GST.
     underlying: [[Option<Link>; NODES]; NODES],
     after_gst: bool,
+    /// Whether [`link`] gives the heal's own link after GST ([`gst_to_heal`]).
+    heal_own: bool,
 }
 
 /// The spell task of the current run.
@@ -447,6 +451,7 @@ pub fn attach(table: &'static ClassTable) {
         table,
         underlying: Default::default(),
         after_gst: false,
+        heal_own: false,
     }));
     SPELLS.set(None);
 }
@@ -463,6 +468,7 @@ pub fn slowed_run() -> bool {
 /// Without an attached plan it is `base`. Before [`gst`] it is `base` slowed by
 /// the pair's class, and `base` becomes the pair's underlying link. After
 /// [`gst`] it is the pair's underlying link, or `base` for a pair that had none.
+/// After [`gst_to_heal`] it is `base`.
 pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
     ACTIVE.with_borrow_mut(|active| {
         let Some(active) = active else {
@@ -471,6 +477,7 @@ pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
         let underlying =
             (sender < NODES && receiver < NODES).then(|| &mut active.underlying[sender][receiver]);
         let link = match underlying {
+            Some(_) if active.after_gst && active.heal_own => base.clone(),
             Some(underlying) if active.after_gst => {
                 underlying.clone().unwrap_or_else(|| base.clone())
             }
@@ -621,6 +628,18 @@ pub async fn gst() {
     });
 }
 
+/// [`gst`], after which [`link`] gives each pair the heal's own link instead of
+/// its underlying link: a heal with a loss-free link then leaves no lossy pair,
+/// a degraded one included. Without an attached plan it does nothing.
+pub async fn gst_to_heal() {
+    gst().await;
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(active) = active {
+            active.heal_own = true;
+        }
+    });
+}
+
 /// The links [`link`] gave in the last slowed run on this thread, in order.
 /// Cleared when [`Slowed::run`] starts.
 pub fn log() -> Vec<LinkCall> {
@@ -642,6 +661,22 @@ pub fn check_log(
     plan: &SlowPlan,
     table: &ClassTable,
     underlying: impl Fn(usize, usize) -> Link,
+) {
+    check_log_healed(log, plan, table, &underlying, &underlying);
+}
+
+/// [`check_log`] for a run that ends the slow links with [`gst_to_heal`]: after
+/// GST each pair gets `healed(sender, receiver)` exactly once.
+///
+/// # Panics
+///
+/// Panics as [`check_log`] does.
+pub fn check_log_healed(
+    log: &[LinkCall],
+    plan: &SlowPlan,
+    table: &ClassTable,
+    underlying: impl Fn(usize, usize) -> Link,
+    healed: impl Fn(usize, usize) -> Link,
 ) {
     let speed = |link: &Link| (link.latency, link.jitter, link.success_rate);
     let logged = |call: &LinkCall| (call.latency, call.jitter, call.success_rate);
@@ -667,7 +702,7 @@ pub fn check_log(
             assert_eq!(restored.len(), 1, "{sender}->{receiver} after GST");
             assert_eq!(
                 logged(restored[0]),
-                speed(&base),
+                speed(&healed(sender, receiver)),
                 "{sender}->{receiver} after GST"
             );
         }

@@ -369,9 +369,17 @@ async fn run_liveness_phases<BL, KEY>(
         #[cfg(test)]
         seams::raise_phase2_targets(&mut watch_targets);
 
-        // GST heals the network topology and ends the slow links. The byzantine
+        // GST heals the network topology and ends the slow links. A run that
+        // checks progress gives every pair the loss-free `LINK`, a degraded edge
+        // included: post-GST progress is promised only when no honest message is
+        // dropped. A safety-only run gives each pair its underlying link back, so
+        // its safety is still checked over a lossy link after GST. The byzantine
         // `Disrupter` stays active (its process faults are not gated by GST).
-        slow::gst().await;
+        if liveness == Liveness::SafetyOnly {
+            slow::gst().await;
+        } else {
+            slow::gst_to_heal().await;
+        }
         apply_partition(oracle, participants, None, &LINK).await;
         clog::release_all().await;
 
@@ -3307,9 +3315,9 @@ mod tests {
 
     /// A connected degraded run with slow links, on either wrapper: until GST
     /// each pair runs its class over its own link, the degraded link with its
-    /// success rate on the last node's six edges. The run lasts until GST, which
-    /// gives every pair its link back, the degraded ones included, and every
-    /// honest node then progresses.
+    /// success rate on the last node's six edges. The run checks progress and
+    /// lasts until GST, which gives every pair the loss-free `LINK`, the
+    /// degraded ones included, and every honest node then progresses.
     #[test]
     fn slow_classes_compose_with_degraded_links_and_end_at_gst() {
         // `(sender + receiver) % 4` on each pair: classes 0, 1 and 3 on the last
@@ -3331,19 +3339,27 @@ mod tests {
             };
             let (end, log) = slow_run(inline, input, plan.clone());
             assert!(end > FAULT_PHASE, "inline={inline} ends at {end:?}");
-            slow::check_log(&log, &plan, &slow::MARSHAL_CLASSES, |sender, receiver| {
-                if sender == last || receiver == last {
-                    degraded_link()
-                } else {
-                    LINK.clone()
-                }
-            });
+            slow::check_log_healed(
+                &log,
+                &plan,
+                &slow::MARSHAL_CLASSES,
+                |sender, receiver| {
+                    if sender == last || receiver == last {
+                        degraded_link()
+                    } else {
+                        LINK.clone()
+                    }
+                },
+                |_, _| LINK.clone(),
+            );
         }
     }
 
     /// A spell on a slowed degraded edge, on either wrapper: the edge runs its
     /// class link `C`, then `C` with the spell's extra latency, then `C` again,
     /// and from GST its degraded link `U`, all at the degraded success rate.
+    /// The faulty application makes the run safety-only, which keeps the lossy
+    /// link after GST.
     #[test]
     fn a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_u() {
         let ms = Duration::from_millis;
@@ -3362,6 +3378,7 @@ mod tests {
         for inline in [false, true] {
             let input = MarshalDisrupterInput {
                 degraded_network: true,
+                application: ApplicationChoice::Faulty,
                 ..smoke_input(vec![0], 2)
             };
             let (end, log) = slow_run(inline, input, plan.clone());
