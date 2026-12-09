@@ -8482,7 +8482,7 @@ pub fn pending_anchor_completes_on_restart_without_walkback<H: TestHarness>() {
             commonware_utils::sequence::U64,
             commonware_codec::varint::UInt<u64>,
         > = commonware_storage::metadata::Metadata::init(
-            context.child("seed-stream"),
+            context.child("seed_stream"),
             commonware_storage::metadata::Config {
                 partition: format!("{PREFIX}-application-metadata"),
                 codec_config: (),
@@ -8687,74 +8687,6 @@ pub fn set_anchor_advances_floor_and_keeps_history<H: TestHarness>() {
                 .expect("anchor 19 must survive restart")
                 .digest(),
             H::digest(&anchor_19)
-        );
-        assert!(application.blocks().is_empty());
-        assert!(marshal.resolver.fetches().is_empty());
-        marshal.handle.abort();
-        let _ = marshal.handle.await;
-    });
-}
-
-/// Restarting after a crash between writing a local anchor block and syncing stream metadata
-/// finishes advancing processed height and never walks back from the uncertified anchor.
-pub fn pending_anchor_completes_on_restart_without_walkback<H: TestHarness>() {
-    const PREFIX: &str = "pending-anchor-crash-recovery";
-    deterministic::Runner::timed(Duration::from_secs(30)).start(move |context| async move {
-        let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
-            &mut TestRng::new(1),
-            NAMESPACE,
-            NUM_VALIDATORS,
-        );
-        let provider = ConstantProvider::new(schemes[0].clone());
-        let genesis = H::genesis_block(NUM_VALIDATORS as u16);
-        let anchor_height = Height::new(BLOCKS_PER_EPOCH.get() - 1);
-        let anchor_19 = H::make_test_block(
-            Sha256::hash(&[b"external-18"]),
-            H::genesis_parent_commitment(NUM_VALIDATORS as u16),
-            anchor_height,
-            190,
-            NUM_VALIDATORS as u16,
-        );
-
-        // Simulate a crash after the pending anchor marker and anchor block synced, before
-        // stream metadata advanced processed height.
-        seed_stores::<H, Prunable>(&context.child("seed"), PREFIX, &[&genesis, &anchor_19], &[])
-            .await;
-        let mut metadata: commonware_storage::metadata::Metadata<
-            deterministic::Context,
-            commonware_utils::sequence::U64,
-            commonware_codec::varint::UInt<u64>,
-        > = commonware_storage::metadata::Metadata::init(
-            context.child("seed-stream"),
-            commonware_storage::metadata::Config {
-                partition: format!("{PREFIX}-application-metadata"),
-                codec_config: (),
-            },
-        )
-        .await
-        .expect("stream metadata must open");
-        metadata.put(
-            commonware_utils::sequence::U64::new(0xFC),
-            commonware_codec::varint::UInt(anchor_height.get()),
-        );
-        metadata.sync().await.expect("stream metadata must sync");
-
-        // Restarting from Start::Genesis completes the pending anchor without walking back.
-        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
-        let config = actor_config::<H>(PREFIX, provider, NZUsize!(1));
-        let application = Application::<H::ApplicationBlock>::default();
-        let marshal = start_actor::<H, _, _, _>(
-            &context,
-            certificates,
-            blocks,
-            config,
-            application.clone(),
-            None,
-        )
-        .await;
-        assert_eq!(
-            marshal.mailbox.get_processed().await,
-            Some(Processed::Block(anchor_height))
         );
         assert!(application.blocks().is_empty());
         assert!(marshal.resolver.fetches().is_empty());

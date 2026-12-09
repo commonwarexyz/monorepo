@@ -1338,7 +1338,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let height = anchor.height();
@@ -2576,32 +2576,31 @@ where
 
         // If the highest stored finalization lacks its block, anchor it so the
         // gap repair loop below can walk backward from it.
-        if let Some(last_finalized) = self.finalizations_by_height.last_index() {
-            if last_finalized > self.floor.processed_height()
-                && !self.has_finalized_block(last_finalized)
-            {
-                // Get the finalization for the last finalized block.
-                let finalization = self
-                    .get_finalization_by_height(last_finalized)
-                    .await
-                    .expect("finalization missing");
-                let commitment = finalization.proposal.payload;
-                if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
-                    // If found, persist the block.
-                    let stored;
-                    (self, stored) = self
-                        .store_finalization(last_finalized, &block, Some(finalization), application)
-                        .await;
-                    wrote |= stored;
-                } else {
-                    // Request the missing block.
-                    self.floor
-                        .fetch_if_permitted(
-                            resolver,
-                            Request::finalized_by_height(commitment, last_finalized),
-                        )
-                        .ignore();
-                }
+        if let Some(last_finalized) = self.finalizations_by_height.last_index()
+            && last_finalized > self.floor.processed_height()
+            && !self.has_finalized_block(last_finalized)
+        {
+            // Get the finalization for the last finalized block.
+            let finalization = self
+                .get_finalization_by_height(last_finalized)
+                .await
+                .expect("finalization missing");
+            let commitment = finalization.proposal.payload;
+            if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
+                // If found, persist the block.
+                let stored;
+                (self, stored) = self
+                    .store_finalization(last_finalized, &block, Some(finalization), application)
+                    .await;
+                wrote |= stored;
+            } else {
+                // Request the missing block.
+                self.floor
+                    .fetch_if_permitted(
+                        resolver,
+                        Request::finalized_by_height(commitment, last_finalized),
+                    )
+                    .ignore();
             }
         }
 
