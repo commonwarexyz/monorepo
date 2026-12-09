@@ -246,12 +246,13 @@ impl Storage {
 
     /// Make the unsynced contents of the blob's latest admitted open durable if `flush` returns
     /// true, as a backend that flushes a dropped open on its next open does. `flush` runs only if
-    /// that open left unsynced contents in the blob's current incarnation. Returns whether the
-    /// contents became durable.
+    /// that open left unsynced contents or pending crash evidence (`has_evidence`) in the blob's
+    /// current incarnation. Returns whether the contents became durable.
     pub(crate) fn flush_previous_open(
         &self,
         partition: &str,
         name: &[u8],
+        has_evidence: bool,
         flush: impl FnOnce() -> bool,
     ) -> bool {
         let key = (partition.to_owned(), name.to_vec());
@@ -272,7 +273,7 @@ impl Storage {
         else {
             return false;
         };
-        if *durable == content || !flush() {
+        if (*durable == content && !has_evidence) || !flush() {
             return false;
         }
         *durable = content;
