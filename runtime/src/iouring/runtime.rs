@@ -13,9 +13,11 @@
 //!   +-- Shared (Arc) <-------------------------- Local.shared
 //!   |     +-- Config, metrics, stop/panic signals
 //!   |     +-- Network, Storage
-//!   |     +-- Pool (each pool worker's mailbox, run queue, and timers,
-//!   |     |       global queue, idle state, shutdown barrier)
-//!   |     |       ^-- task headers (Weak)
+//!   |     +-- Pool <--------------------------- task headers (Weak)
+//!   |     |     +-- each pool worker's mailbox and timers
+//!   |     |     +-- Queues (global queue, shared ends of the run queues)
+//!   |     |     +-- Idle (idle set, search count, unparkers)
+//!   |     |     `-- shutdown barrier
 //!   |     +-- Tasks (every live ordinary task, for teardown)
 //!   |     `-- Workers <------------------------ ActiveWorker
 //!   `-- supervision tree
@@ -189,11 +191,11 @@
 use super::{
     deferred::Deferred,
     driver::Driver,
-    idle::Searcher,
+    idle::{MAX_WORKERS, Searcher},
     mailbox::{Mailbox, Message},
     panics::{Panic, Panics},
     park::Parker,
-    pool::{MAX_WORKERS, Pool},
+    pool::Pool,
     queues::Ready,
     slab::Id,
     sleep::{RESCUE_INTERVAL, Sleep, Timers},
@@ -2063,22 +2065,14 @@ impl Worker {
         }
 
         #[cfg(test)]
-        tests::at_park(
-            searcher.pool(),
-            searcher.index(),
-            tests::ParkPoint::BeforeIdle,
-        );
+        tests::at_park(tests::ParkPoint::BeforeIdle);
 
         if searcher.publish_and_look(self.local.borrow_mut().ready_mut()) {
             return true;
         }
 
         #[cfg(test)]
-        tests::at_park(
-            searcher.pool(),
-            searcher.index(),
-            tests::ParkPoint::BeforeWait,
-        );
+        tests::at_park(tests::ParkPoint::BeforeWait);
 
         false
     }
@@ -2110,7 +2104,7 @@ impl Worker {
         // A pool worker's part in searching and waking. Dropped on every
         // return and unwind of this loop, it withdraws a live idle publication
         // and returns a held search count before the caller destroys the root.
-        let mut searcher = index.map(|index| Searcher::new(&shared.pool, index));
+        let mut searcher = index.map(|index| shared.pool.searcher(index));
 
         // Calibrate with the spin's own condition: a spin ends once any
         // notification moves the worker's word.
@@ -2234,9 +2228,7 @@ impl Worker {
             }
 
             #[cfg(test)]
-            if let (Some(pool), Some(index)) = (pool, index) {
-                tests::at_park(pool, index, tests::ParkPoint::AfterMessages);
-            }
+            tests::at_park(tests::ParkPoint::AfterMessages);
 
             // Callbacks and messages can submit I/O or make tasks runnable, so
             // the pre-service idle decision alone is not enough to permit parking.
@@ -2655,8 +2647,9 @@ impl crate::Runner for Runner {
         );
         let (panicker, tasks) = Panicker::new(self.cfg.catch_panics);
 
-        // Every pool worker's mailbox exists before any worker starts, so a
-        // push can wake any of them from the first spawn on. Each worker
+        // Pool::new creates every pool worker's parker, its mailbox, and the
+        // unparker the idle state wakes it through before any worker starts, so
+        // a push can wake any of them from the first spawn on. Each worker
         // starts with the parker the pool created for it.
         let (pool, parkers) = Pool::new(self.cfg.worker_threads);
         let workers = pool.workers();
