@@ -127,21 +127,23 @@ impl Identity {
     /// Returns the suite that peers connect to this node under in `era`.
     pub fn suite(&self, era: Era) -> Suite {
         match era {
-            Era::Classical => cups::Suite {
-                handshake: multi::Suite::keyed::<PublicKey, _>(
-                    &sake::X25519,
-                    Some(sake::Version::V0),
-                ),
-                version: Some(cups::Version::V0),
-            },
-            Era::MlDsa => cups::Suite {
-                handshake: multi::Suite::labeled(self.ml_dsa.clone(), &KEM, ML_DSA_SCHEME),
-                version: Some(cups::Version::V1),
-            },
-            Era::FnDsa => cups::Suite {
-                handshake: multi::Suite::labeled(self.fn_dsa.clone(), &KEM, FN_DSA_SCHEME),
-                version: Some(cups::Version::V1),
-            },
+            Era::Classical => cups::Suite::new(multi::Suite::keyed::<PublicKey, _>(
+                sake::X25519,
+                Some(sake::Version::V0),
+            ))
+            .with_version(cups::Version::V0),
+            Era::MlDsa => cups::Suite::new(multi::Suite::labeled(
+                self.ml_dsa.clone(),
+                KEM,
+                ML_DSA_SCHEME,
+            ))
+            .with_version(cups::Version::V1),
+            Era::FnDsa => cups::Suite::new(multi::Suite::labeled(
+                self.fn_dsa.clone(),
+                KEM,
+                FN_DSA_SCHEME,
+            ))
+            .with_version(cups::Version::V1),
         }
     }
 }
