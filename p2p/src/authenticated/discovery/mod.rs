@@ -19,6 +19,33 @@
 //! authenticates peers and supplies their message streams. [`Network`] also requires this
 //! module's [`Upgrader`], which signs discovery gossip under the same identity.
 //!
+//! An upgrader with more than one way to connect names a
+//! [`Suite`](commonware_stream::Upgrader::Suite) for each peer. [`Oracle::track_suites`]
+//! registers it with the peer set, so two peers agree on how to connect without negotiating. A
+//! peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
+//! under the suite of the latest set that names it and accepted under the suite of any tracked
+//! set, so two peers that register a new suite at different times stay connected.
+//!
+//! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
+//! follows from each peer's name ([`Named`]), and so does a bootstrapper that no tracked set
+//! names. With [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key
+//! it is named by.
+//!
+//! Two peers connected under an older suite move to the latest once both register it. They
+//! connect again under the latest suite while the old connection carries traffic. When a
+//! replacement takes over, this end's router has installed it before the tracker asks the old
+//! connection to close, and the tracker asks only if the replacement is still pending then. A
+//! replacement that the tracker refused or withdrew before then, or that the listener refused
+//! before the handshake completed, leaves the old connection open. This does not cover a
+//! replacement that ends on its own once installed, the far end closing the old connection first,
+//! or a block or a suite no tracked set registers any more, which close a connection at once.
+//! Through a replacement, an end's router keeps a connection to the peer as long as the
+//! replacement stays registered until the old connection is released. Suites overlap and change
+//! as the [lookup](crate::authenticated::lookup) documentation describes.
+//!
+//! A node verifies the address records of a peer under the peer's name, so every suite registered
+//! for a peer must give it the key its name is.
+//!
 //! ## Discovery
 //!
 //! Peer discovery operates under the assumption that all peers are aware of and synchronized on
@@ -132,6 +159,7 @@
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
+//!   A reservation under a suite preferred over the suite last reserved does not wait for it.
 //! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
 //!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
 //!   with the number of connected peers.
@@ -276,7 +304,10 @@ pub use actors::tracker::Oracle;
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
-/// Authenticates connections under a name that is a public key it can sign under.
+/// A handshake whose local name is a public key it can sign under.
+///
+/// A connection is authenticated under the key the peer's suite gives it. Discovery gossip is
+/// signed and verified under the name.
 pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     /// Signs a namespaced message under the key returned by
     /// [`name`](commonware_stream::Handshake::name).
@@ -284,6 +315,7 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
 }
 
 /// Gossip is verified under a peer's name, so the name must be the signer's public key.
+/// [Network::new] panics otherwise.
 impl<P: PublicKey> Handshake for Sake<P> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> P::Signature {
         let suite = self
@@ -297,7 +329,7 @@ impl<P: PublicKey> Handshake for Sake<P> {
     }
 }
 
-/// Authenticates connections and signs discovery gossip under the local name, a public key.
+/// An upgrader whose local name is a public key it can sign discovery gossip under.
 pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
     /// Signs a namespaced message under the key returned by
     /// [`name`](commonware_stream::Upgrader::name).

@@ -115,7 +115,8 @@ where
     /// peer reservation cannot be held indefinitely.
     pub dial_timeout: Duration,
 
-    /// Minimum time between connection reservations for a single peer.
+    /// Minimum time between connection reservations for a single peer. A reservation under a
+    /// suite preferred over the suite of the peer's last reservation does not wait for it.
     pub peer_connection_cooldown: Duration,
 
     /// Maximum number of concurrent handshake attempts allowed.
