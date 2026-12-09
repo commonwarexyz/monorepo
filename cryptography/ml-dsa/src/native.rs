@@ -10,6 +10,7 @@ pub mod ntt;
 mod params;
 pub mod poly;
 pub mod round;
+pub mod sample;
 
 #[cfg(any(test, feature = "fuzz"))]
 mod backends;

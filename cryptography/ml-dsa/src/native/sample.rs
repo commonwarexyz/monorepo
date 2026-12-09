@@ -1,0 +1,442 @@
+//! Expansion of seeds into the matrix, the private vectors, the masks, and the challenges of
+//! ML-DSA (FIPS 204, Section 7.3).
+//!
+//! The matrix and the vectors each expand one SHAKE stream per polynomial, and the streams run
+//! side by side in a [Batch].
+
+use super::{
+    encode,
+    field::Q,
+    keccak::{Batch, SHAKE128, SHAKE256, STREAMS, Shake},
+    params::Parameters,
+    poly::{N, Poly},
+};
+use commonware_simd::Simd;
+use zeroize::Zeroizing;
+
+/// Number of blocks of SHAKE256 that hold the 576 or 640 bytes of an encoded mask polynomial.
+const MASK_BLOCKS: usize = 5;
+
+/// Appends to `coefficients`, up to its end, the numbers below `q` among the 23-bit numbers
+/// that `bytes` holds three bytes apart, and returns how many it appended (the loop of FIPS
+/// 204, Algorithm 30).
+fn reject_uniform(bytes: &[u8], coefficients: &mut [u32]) -> usize {
+    let mut accepted = 0;
+    for bytes in bytes.as_chunks::<3>().0 {
+        if accepted == coefficients.len() {
+            break;
+        }
+        let candidate = u32::from_le_bytes([bytes[0], bytes[1], bytes[2] & 0x7f, 0]);
+        if candidate < Q {
+            coefficients[accepted] = candidate;
+            accepted += 1;
+        }
+    }
+    accepted
+}
+
+/// Appends to `coefficients`, up to its end, the residues of the numbers between `-eta` and
+/// `eta` that the half bytes of `bytes` encode, and returns how many it appended (the loop of
+/// FIPS 204, Algorithm 31).
+///
+/// Which half bytes encode no number shows in the time taken, as in other implementations: a
+/// rejected half byte is independent of the coefficients kept.
+fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usize {
+    let mut accepted = 0;
+    let half_bytes = bytes.iter().flat_map(|byte| [byte & 15, byte >> 4]);
+    for half_byte in half_bytes.map(u32::from) {
+        if accepted == coefficients.len() {
+            break;
+        }
+
+        // A half byte encodes `eta` minus a number below `2 * eta + 1` (FIPS 204, Algorithm
+        // 15). The multiplication divides by five without a division, whose time could depend
+        // on the half byte.
+        let (limit, number) = if P::ETA == 2 {
+            (15, half_byte - ((half_byte * 205) >> 10) * 5)
+        } else {
+            (9, half_byte)
+        };
+        if half_byte < limit {
+            let signed = P::ETA.wrapping_sub(number);
+            coefficients[accepted] = signed.wrapping_add(Q & (signed >> 31).wrapping_neg());
+            accepted += 1;
+        }
+    }
+    accepted
+}
+
+/// Fills each of at most [STREAMS] polynomials from its own stream of `batch`, with whatever
+/// `reject` keeps of each block.
+fn fill<S: Simd, const RATE: usize>(
+    simd: S,
+    mut batch: Batch<RATE>,
+    polys: &mut [Poly],
+    reject: impl Fn(&[u8], &mut [u32]) -> usize,
+) {
+    let mut blocks = Zeroizing::new([[0; RATE]; STREAMS]);
+    let mut filled = [0; STREAMS];
+    while filled[..polys.len()].iter().any(|&filled| filled < N) {
+        batch.squeeze(simd, &mut *blocks);
+        for ((poly, block), filled) in polys.iter_mut().zip(&*blocks).zip(&mut filled) {
+            *filled += reject(block, &mut poly.0[*filled..]);
+        }
+    }
+}
+
+/// Expands `rho` into the matrix `A`, in the domain of the NTT (FIPS 204, Algorithm 32).
+///
+/// `rows` holds the rows of the matrix. Every value is below `q`.
+pub fn expand_a<S: Simd, const L: usize>(simd: S, rho: &[u8; 32], rows: &mut [[Poly; L]]) {
+    let polys = rows.as_flattened_mut();
+    for (batch, polys) in polys.chunks_mut(STREAMS).enumerate() {
+        // The stream of the polynomial in row `r` and column `s` absorbs `s` and then `r`.
+        let mut suffixes = [[0; 2]; STREAMS];
+        for (stream, suffix) in suffixes.iter_mut().enumerate() {
+            let index = batch * STREAMS + stream;
+            *suffix = [(index % L) as u8, (index / L) as u8];
+        }
+        let batch = Batch::<SHAKE128>::new(rho, &suffixes[..polys.len()]);
+        fill(simd, batch, polys, reject_uniform);
+    }
+}
+
+/// Expands `seed` into the private vectors `s1` and `s2`, whose coefficients are residues of
+/// numbers between `-eta` and `eta` (FIPS 204, Algorithm 33).
+pub fn expand_s<S: Simd, P: Parameters>(
+    simd: S,
+    seed: &[u8; 64],
+    s1: &mut [Poly],
+    s2: &mut [Poly],
+) {
+    // The streams count through `s1` and then through `s2`.
+    let mut index = 0u16;
+    for polys in s1.chunks_mut(STREAMS).chain(s2.chunks_mut(STREAMS)) {
+        let mut suffixes = [[0; 2]; STREAMS];
+        for suffix in &mut suffixes[..polys.len()] {
+            *suffix = index.to_le_bytes();
+            index += 1;
+        }
+        let batch = Batch::<SHAKE256>::new(seed, &suffixes[..polys.len()]);
+        fill(simd, batch, polys, reject_bounded::<P>);
+    }
+}
+
+/// Expands `seed` and the counter `kappa` into the mask `y`, whose coefficients are residues
+/// of numbers above `-gamma1` and at most `gamma1` (FIPS 204, Algorithm 34).
+///
+/// # Panics
+///
+/// Panics if `y` holds more than [STREAMS] polynomials.
+pub fn expand_mask<S: Simd, P: Parameters>(simd: S, seed: &[u8; 64], kappa: u16, y: &mut [Poly]) {
+    let mut suffixes = [[0; 2]; STREAMS];
+    let suffixes = &mut suffixes[..y.len()];
+    for (suffix, index) in suffixes.iter_mut().zip(kappa..) {
+        *suffix = index.to_le_bytes();
+    }
+    let mut batch = Batch::<SHAKE256>::new(seed, suffixes);
+    let mut blocks = Zeroizing::new([[0; SHAKE256]; STREAMS]);
+    let mut encoded = Zeroizing::new([[0; MASK_BLOCKS * SHAKE256]; STREAMS]);
+    for block in 0..MASK_BLOCKS {
+        batch.squeeze(simd, &mut *blocks);
+        for (encoded, block_bytes) in encoded.iter_mut().zip(&*blocks) {
+            encoded[block * SHAKE256..][..SHAKE256].copy_from_slice(block_bytes);
+        }
+    }
+    let len = N * P::Z_BITS as usize / 8;
+    for (poly, encoded) in y.iter_mut().zip(&*encoded) {
+        encode::unpack_signed(&encoded[..len], P::GAMMA1, P::Z_BITS, poly);
+    }
+}
+
+/// Expands the challenge hash `c~` into a polynomial with `tau` coefficients of `1` or `-1` and
+/// the rest zero (FIPS 204, Algorithm 29).
+pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8]) -> Poly {
+    let mut shake = Shake::<SHAKE256>::new();
+    shake.absorb(simd, challenge);
+    let mut squeeze = shake.finish();
+
+    // The first eight bytes give the signs, and each byte after them is a candidate position.
+    let mut signs = [0; 8];
+    squeeze.squeeze(simd, &mut signs);
+    let mut signs = u64::from_le_bytes(signs);
+    let mut c = Poly::ZERO;
+    for i in N - P::TAU..N {
+        // Pick a position at most `i`, move its coefficient to `i`, and put the next sign
+        // there, which leaves each choice of `tau` positions as likely as any other.
+        let mut position = [0];
+        squeeze.squeeze(simd, &mut position);
+        while usize::from(position[0]) > i {
+            squeeze.squeeze(simd, &mut position);
+        }
+        let position = usize::from(position[0]);
+        c.0[i] = c.0[position];
+        c.0[position] = if signs & 1 == 1 { Q - 1 } else { 1 };
+        signs >>= 1;
+    }
+    c
+}
+
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz {
+    //! Checks of the expansions against the algorithms of FIPS 204 on one stream of the `sha3`
+    //! crate each.
+
+    use super::*;
+    use crate::{
+        MlDsa44, MlDsa65, MlDsa87,
+        native::backends::{self, Kernel},
+    };
+    use arbitrary::{Arbitrary, Unstructured};
+    use core::marker::PhantomData;
+    use sha3::{
+        Shake128, Shake256,
+        digest::{ExtendableOutput as _, Update as _, XofReader},
+    };
+
+    /// Returns the output of SHAKE256 of the concatenation of `parts`.
+    fn h(parts: &[&[u8]]) -> impl XofReader + use<> {
+        let mut shake = Shake256::default();
+        for part in parts {
+            shake.update(part);
+        }
+        shake.finalize_xof()
+    }
+
+    /// Reads one byte of `reader`.
+    fn byte(reader: &mut impl XofReader) -> u8 {
+        let mut byte = [0];
+        reader.read(&mut byte);
+        byte[0]
+    }
+
+    /// FIPS 204, Algorithm 32, with Algorithm 30 for each polynomial.
+    fn reference_expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Vec<Poly>> {
+        let mut rows = vec![vec![Poly::ZERO; l]; k];
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (s, poly) in row.iter_mut().enumerate() {
+                let mut shake = Shake128::default();
+                shake.update(rho);
+                shake.update(&[s as u8, r as u8]);
+                let mut reader = shake.finalize_xof();
+                let mut j = 0;
+                while j < N {
+                    let mut bytes = [0; 3];
+                    reader.read(&mut bytes);
+                    let z = u32::from_le_bytes([bytes[0], bytes[1], bytes[2] & 127, 0]);
+                    if z < Q {
+                        poly.0[j] = z;
+                        j += 1;
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// FIPS 204, Algorithm 31, on the seed of Algorithm 33 for the polynomial `index`.
+    fn reference_bounded<P: Parameters>(seed: &[u8; 64], index: u16) -> Poly {
+        let mut reader = h(&[seed, &index.to_le_bytes()]);
+        let mut poly = Poly::ZERO;
+        let mut j = 0;
+        while j < N {
+            let z = byte(&mut reader);
+            for half_byte in [i64::from(z & 15), i64::from(z >> 4)] {
+                // Algorithm 15.
+                let signed = match P::ETA {
+                    2 if half_byte < 15 => 2 - half_byte % 5,
+                    4 if half_byte < 9 => 4 - half_byte,
+                    _ => continue,
+                };
+                if j < N {
+                    poly.0[j] = signed.rem_euclid(i64::from(Q)) as u32;
+                    j += 1;
+                }
+            }
+        }
+        poly
+    }
+
+    /// FIPS 204, Algorithm 34, with the bits of Algorithm 19 read one at a time.
+    fn reference_expand_mask<P: Parameters>(seed: &[u8; 64], kappa: u16, l: usize) -> Vec<Poly> {
+        (0..l as u16)
+            .map(|r| {
+                let mut bytes = vec![0; N * P::Z_BITS as usize / 8];
+                h(&[seed, &(kappa + r).to_le_bytes()]).read(&mut bytes);
+                let mut poly = Poly::ZERO;
+                for (i, coefficient) in poly.0.iter_mut().enumerate() {
+                    let packed = (0..P::Z_BITS as usize).fold(0, |packed, bit| {
+                        let index = i * P::Z_BITS as usize + bit;
+                        packed | i64::from((bytes[index / 8] >> (index % 8)) & 1) << bit
+                    });
+                    *coefficient = (i64::from(P::GAMMA1) - packed).rem_euclid(i64::from(Q)) as u32;
+                }
+                poly
+            })
+            .collect()
+    }
+
+    /// FIPS 204, Algorithm 29.
+    fn reference_sample_in_ball<P: Parameters>(challenge: &[u8]) -> Poly {
+        let mut reader = h(&[challenge]);
+        let mut signs = [0; 8];
+        reader.read(&mut signs);
+        let mut c = Poly::ZERO;
+        for i in N - P::TAU..N {
+            let mut j = byte(&mut reader);
+            while usize::from(j) > i {
+                j = byte(&mut reader);
+            }
+            let bit = i + P::TAU - N;
+            c.0[i] = c.0[usize::from(j)];
+            c.0[usize::from(j)] = if (signs[bit / 8] >> (bit % 8)) & 1 == 1 {
+                Q - 1
+            } else {
+                1
+            };
+        }
+        c
+    }
+
+    /// Runs every expansion for the parameter set `P`, whose matrix has `K` rows of `L`
+    /// polynomials.
+    #[derive(Debug)]
+    struct Expand<P, const K: usize, const L: usize> {
+        rho: [u8; 32],
+        seed: [u8; 64],
+        kappa: u16,
+        challenge: Vec<u8>,
+        parameters: PhantomData<P>,
+    }
+
+    /// The output of each expansion, in the order of this module.
+    #[derive(Debug, PartialEq)]
+    struct Expanded {
+        a: Vec<Vec<Poly>>,
+        s1: Vec<Poly>,
+        s2: Vec<Poly>,
+        y: Vec<Poly>,
+        c: Poly,
+    }
+
+    impl<P: Parameters, const K: usize, const L: usize> Kernel for Expand<P, K, L> {
+        type Output = Expanded;
+
+        fn run<S: Simd>(&self, simd: S) -> Expanded {
+            let mut a = vec![[Poly::ZERO; L]; K];
+            expand_a(simd, &self.rho, &mut a);
+            let mut s1 = vec![Poly::ZERO; L];
+            let mut s2 = vec![Poly::ZERO; K];
+            expand_s::<S, P>(simd, &self.seed, &mut s1, &mut s2);
+            let mut y = vec![Poly::ZERO; L];
+            expand_mask::<S, P>(simd, &self.seed, self.kappa, &mut y);
+            Expanded {
+                a: a.into_iter().map(Vec::from).collect(),
+                s1,
+                s2,
+                y,
+                c: sample_in_ball::<S, P>(simd, &self.challenge),
+            }
+        }
+    }
+
+    impl<P: Parameters, const K: usize, const L: usize> Expand<P, K, L> {
+        /// Draws seeds, a counter that a signature can reach, and a challenge hash.
+        fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+            Ok(Self {
+                rho: u.arbitrary()?,
+                seed: u.arbitrary()?,
+                kappa: u.int_in_range(0..=u16::MAX - L as u16)?,
+                challenge: u.bytes(P::CHALLENGE)?.to_vec(),
+                parameters: PhantomData,
+            })
+        }
+
+        /// Checks every expansion on every backend against FIPS 204.
+        fn check(self) {
+            let expanded = backends::run(&self);
+            let s = |range: core::ops::Range<usize>| {
+                range
+                    .map(|index| reference_bounded::<P>(&self.seed, index as u16))
+                    .collect::<Vec<_>>()
+            };
+            let expected = Expanded {
+                a: reference_expand_a(&self.rho, K, L),
+                s1: s(0..L),
+                s2: s(L..L + K),
+                y: reference_expand_mask::<P>(&self.seed, self.kappa, L),
+                c: reference_sample_in_ball::<P>(&self.challenge),
+            };
+            assert_eq!(expanded, expected);
+        }
+    }
+
+    /// A check of the expansions on every backend.
+    #[derive(Debug, Arbitrary)]
+    pub enum Plan {
+        /// Check every expansion of ML-DSA-44 against FIPS 204.
+        MlDsa44,
+        /// Check every expansion of ML-DSA-65 against FIPS 204.
+        MlDsa65,
+        /// Check every expansion of ML-DSA-87 against FIPS 204.
+        MlDsa87,
+    }
+
+    impl Plan {
+        /// Runs the check on inputs drawn from `u`.
+        pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+            match self {
+                Self::MlDsa44 => Expand::<MlDsa44, 4, 4>::arbitrary(u)?.check(),
+                Self::MlDsa65 => Expand::<MlDsa65, 6, 5>::arbitrary(u)?.check(),
+                Self::MlDsa87 => Expand::<MlDsa87, 8, 7>::arbitrary(u)?.check(),
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use commonware_invariants::minifuzz;
+
+        /// Checks [reject_uniform] on the candidates around `q`, which a stream holds too
+        /// rarely for the other checks to meet: it keeps `q - 1`, drops `q`, ignores the top
+        /// bit of the third byte, and stops when the coefficients are full.
+        #[test]
+        fn reject_uniform_at_q() {
+            let candidates = [Q - 1, Q, (Q - 1) | 1 << 23, Q | 1 << 23, 0xff_ffff, 0, 1];
+            let bytes = candidates.map(|candidate| {
+                let [low, middle, high, _] = candidate.to_le_bytes();
+                [low, middle, high]
+            });
+            let mut coefficients = [u32::MAX; 4];
+            let accepted = reject_uniform(bytes.as_flattened(), &mut coefficients[..3]);
+            assert_eq!(accepted, 3);
+            assert_eq!(coefficients, [Q - 1, Q - 1, 0, u32::MAX]);
+        }
+
+        #[test]
+        fn minifuzz_ml_dsa_44() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(64)
+                .test(|u| Plan::MlDsa44.run(u));
+        }
+
+        #[test]
+        fn minifuzz_ml_dsa_65() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(64)
+                .test(|u| Plan::MlDsa65.run(u));
+        }
+
+        #[test]
+        fn minifuzz_ml_dsa_87() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(64)
+                .test(|u| Plan::MlDsa87.run(u));
+        }
+    }
+}

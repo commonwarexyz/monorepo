@@ -15,6 +15,8 @@ pub enum Plan {
     Poly(crate::native::poly::fuzz::Plan),
     /// Exercise the splits of coefficients into high and low bits.
     Round(crate::native::round::fuzz::Plan),
+    /// Exercise the expansions of seeds.
+    Sample(crate::native::sample::fuzz::Plan),
 }
 
 impl Plan {
@@ -26,6 +28,7 @@ impl Plan {
             Self::Ntt(plan) => plan.run(u),
             Self::Poly(plan) => plan.run(u),
             Self::Round(plan) => plan.run(u),
+            Self::Sample(plan) => plan.run(u),
         }
     }
 }
