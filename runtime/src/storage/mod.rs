@@ -1964,6 +1964,28 @@ pub(crate) mod tests {
             "expected BlobResizeFailed(EBADF/EINVAL), got {err:?}"
         );
 
+        // Writing a header to a memfd sealed against growth passes set_len and preserves EPERM.
+        #[cfg(target_os = "linux")]
+        {
+            let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+            // SAFETY: The name is a valid C string, and the call creates a new descriptor that
+            // nothing else owns.
+            let fd = unsafe { libc::memfd_create(c"commonware_header_io_err".as_ptr(), flags) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: `fd` is a new descriptor that nothing else owns.
+            let mut sealed = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            // SAFETY: `fd` is the open memfd that `sealed` owns, and it allows sealing.
+            let seal = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
+            assert_eq!(seal, 0, "{}", std::io::Error::last_os_error());
+
+            let err =
+                super::create_header(&mut sealed, &layouts, &versions, &generation).unwrap_err();
+            assert!(
+                matches!(&err, crate::Error::Io(e) if e.raw_os_error() == Some(libc::EPERM)),
+                "expected Io(EPERM), got {err:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
