@@ -10,11 +10,7 @@
 //! A cancellation CQE never retires resources. Once an operation SQE is
 //! in flight, only its CQE establishes that the kernel has stopped accessing them.
 
-use super::{
-    sockaddr::SockAddr,
-    sys::SqueueEntry,
-    waiter::{WaiterId, WaiterState},
-};
+use super::{sockaddr::SockAddr, sys::SqueueEntry};
 use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::Shared};
 use bytes::Buf as _;
 use commonware_utils::{NZUsize, sync::AsyncMutex};
@@ -66,15 +62,22 @@ pub enum WriteBuffers {
         /// Number of bytes left across all chunks.
         remaining: usize,
         /// Kernel-visible iovec array with stable backing storage.
-        iovecs: Box<[libc::iovec]>,
+        iovecs: Iovecs,
     },
 }
 
-// SAFETY: `WriteBuffers` owns both the immutable byte owners and the boxed iovec
-// array. Scratch pointers are never dereferenced by Rust and are refreshed from
-// those owners before submission. Moving this owner does not move either backing
-// allocation. Only its owning worker accesses it while a submission is active.
-unsafe impl Send for WriteBuffers {}
+/// Scratch iovecs for one vectored submission, in an allocation of their own,
+/// so the kernel's pointer to them stays valid while their request moves. The
+/// wrapper confines the `Send` impl to this array of raw pointers.
+pub struct Iovecs(Box<[libc::iovec]>);
+
+// SAFETY: The entries are raw pointers that Rust never dereferences in
+// production. Moving the scratch array's owner does not move the array.
+// WriteBuffers retains the immutable byte owners and rebuilds the active
+// entries before each submission. While an operation is in flight only the
+// kernel reads the scratch, and the waiter keeps Rust from rebuilding or
+// freeing it until the operation's CQE.
+unsafe impl Send for Iovecs {}
 
 impl From<IoBufs> for WriteBuffers {
     /// Normalize caller-provided buffers into either a single-buffer fast path
@@ -97,7 +100,7 @@ impl From<IoBufs> for WriteBuffers {
                     bufs,
                     chunk: 0,
                     offset: 0,
-                    iovecs,
+                    iovecs: Iovecs(iovecs),
                 }
             }
         }
@@ -169,6 +172,18 @@ fn fill_iovecs(bufs: &IoBufs, chunk: usize, offset: usize, iovecs: &mut [libc::i
         count += 1;
     }
     count
+}
+
+/// Lifecycle state of a tracked request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaiterState {
+    /// Request is still tracked and has not transitioned to cancellation.
+    Active,
+    /// Cancellation was requested.
+    ///
+    /// The driver completes queued requests locally and schedules async cancel
+    /// for in-flight requests. In-flight resources stay owned until the operation CQE.
+    CancelRequested,
 }
 
 /// In-flight request state machine stored in the waiter table.
@@ -247,9 +262,9 @@ impl Request {
         }
     }
 
-    /// Build the next SQE for this request, tagged with `waiter_id`.
-    pub fn build_sqe(&mut self, waiter_id: WaiterId) -> SqueueEntry {
-        let sqe = match self {
+    /// Build the next SQE for this request with unset `user_data`.
+    pub fn build_sqe(&mut self) -> SqueueEntry {
+        match self {
             Self::Send(s) => s.build_sqe(),
             Self::Recv(r) => r.build_sqe(),
             Self::ReadAt(r) => r.build_sqe(),
@@ -258,8 +273,7 @@ impl Request {
             Self::Resize(t) => t.build_sqe(),
             Self::Connect(r) => r.build_sqe(),
             Self::Poll(r) => r.build_sqe(),
-        };
-        sqe.with_user_data(waiter_id.user_data())
+        }
     }
 
     /// Evaluate a CQE result against this request's progress and state.
@@ -269,7 +283,7 @@ impl Request {
     /// it in the pending request. When this returns `None` for a waiter in
     /// [`WaiterState::CancelRequested`], the waiter table completes the request
     /// with a timeout instead of requeueing it.
-    pub fn on_cqe(&mut self, state: WaiterState, result: i32) -> Option<Result<(), Error>> {
+    pub(super) fn on_cqe(&mut self, state: WaiterState, result: i32) -> Option<Result<(), Error>> {
         match self {
             Self::Send(s) => s.on_cqe(state, result),
             Self::Recv(r) => r.on_cqe(state, result),
@@ -541,12 +555,12 @@ impl SendRequest {
                 iovecs,
                 ..
             } => {
-                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, iovecs);
+                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0);
 
                 // Network sends only need ordered byte delivery, so this
                 // layer needs no sendmsg ancillary data or zerocopy completion
                 // management.
-                SqueueEntry::send_vectored(fd, iovecs.as_ptr(), iovecs_len)
+                SqueueEntry::send_vectored(fd, iovecs.0.as_ptr(), iovecs_len)
             }
         }
     }
@@ -944,9 +958,9 @@ impl WriteAtRequest {
                 iovecs,
                 ..
             } => {
-                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, iovecs);
+                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0);
 
-                SqueueEntry::writev(fd, iovecs.as_ptr(), iovecs_len, self.offset, rw_flags)
+                SqueueEntry::writev(fd, iovecs.0.as_ptr(), iovecs_len, self.offset, rw_flags)
             }
         }
     }
@@ -1115,7 +1129,7 @@ impl PollRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{iouring::waiter::tests::waiter_id, storage::hold::Hold};
+    use crate::storage::hold::Hold;
     use bytes::Bytes;
     use std::{
         fs::File,
@@ -1284,12 +1298,15 @@ mod tests {
             else {
                 panic!("expected vectored buffers");
             };
-            assert_eq!(fill_iovecs(bufs, *chunk, *offset, iovecs), expected_count);
-            assert_eq!(iovecs[0].iov_len, expected.len());
+            assert_eq!(
+                fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0),
+                expected_count
+            );
+            assert_eq!(iovecs.0[0].iov_len, expected.len());
             // SAFETY: scratch points into `bufs`, retained and immutably borrowed
             // throughout this inspection. Its length describes initialized bytes.
             let first = unsafe {
-                std::slice::from_raw_parts(iovecs[0].iov_base.cast::<u8>(), iovecs[0].iov_len)
+                std::slice::from_raw_parts(iovecs.0[0].iov_base.cast::<u8>(), iovecs.0[0].iov_len)
             };
             assert_eq!(first, expected);
         };
@@ -1482,8 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn test_request_metadata_and_sqe_tags() {
-        let id = waiter_id(3, 7);
+    fn test_request_metadata_and_untagged_sqes() {
         for deadline in [None, Some(Instant::now())] {
             let mut send = make_send_request();
             send.deadline = deadline;
@@ -1494,8 +1510,9 @@ mod tests {
             let mut poll = make_poll_request();
             poll.deadline = deadline;
 
-            // Every request tags its SQE. Only network requests have deadlines,
-            // and only storage mutations continue after their observer disappears.
+            // Requests build untagged SQEs. Only network requests have
+            // deadlines, and only storage mutations continue after their
+            // observer disappears.
             let requests = [
                 (Request::Send(send), SqueueEntry::SEND, deadline, false),
                 (Request::Recv(recv), SqueueEntry::RECV, deadline, false),
@@ -1534,9 +1551,9 @@ mod tests {
             for (mut request, opcode, deadline, retained) in requests {
                 assert_eq!(request.deadline(), deadline);
                 assert_eq!(request.retains_on_orphan(), retained);
-                let sqe = request.build_sqe(id);
+                let sqe = request.build_sqe();
                 assert_eq!(sqe.opcode(), opcode);
-                assert_eq!(sqe.user_data(), id.user_data());
+                assert_eq!(sqe.user_data(), 0);
             }
         }
     }
