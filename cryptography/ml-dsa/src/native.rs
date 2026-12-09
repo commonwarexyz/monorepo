@@ -1,8 +1,7 @@
 //! Implementation of FIPS 204 in this crate, on the vector instructions of [commonware_simd].
 //!
-//! Every kernel is generic over a [commonware_simd::Simd] backend, so the same code runs on
-//! AVX-512, AVX2, NEON, and scalar words. [Native] picks the backend of the CPU once per key
-//! generation, signature, or verification.
+//! [Native] runs key generation, signing, and verification, each as one [Operation] that [dispatch]
+//! runs on the backend of the CPU. The three share the kernels of these modules:
 //!
 //! ```text
 //!   module   contents
@@ -17,7 +16,40 @@
 //!   keccak   SHAKE128 and SHAKE256
 //!   params   the three parameter sets
 //! ```
-
+//!
+//! # Coefficients
+//!
+//! A [poly::Poly] stores the 256 coefficients of a polynomial as words of 32 bits. A word stands
+//! for the residue of its coefficient modulo `q = 8380417`, so a negative coefficient, such as one
+//! of a private vector, is stored as its residue. `q` has 23 bits and a word holds any number below
+//! `512q`, so a kernel skips a reduction where the next step accepts the larger number. Each kernel
+//! states how large its inputs may be and how large its outputs get.
+//!
+//! # Backends
+//!
+//! Every kernel is generic over a [Simd] backend and computes on the vectors of that backend. A
+//! vector holds sixteen coefficients on AVX-512, eight on AVX2, four on NEON and SVE2, and two on
+//! scalar words. A kernel enters the backend through [Simd::execute], which compiles the kernel
+//! with the instructions of the backend enabled. The helpers that a kernel calls are
+//! `#[inline(always)]`, so the compiler builds them with the same instructions.
+//!
+//! An [Operation] can carry a second method for one backend beside the portable one, for a kernel
+//! that an instruction of that backend speeds up. [sample] packs the candidates it keeps with one
+//! instruction of AVX-512, and [field] takes the high half of a product with one instruction of
+//! NEON.
+//!
+//! # Tests
+//!
+//! Every module of kernels but `field` ends in a `fuzz` module. Its `Plan` draws inputs, runs a
+//! kernel on every emulated backend and on the backend of the CPU, and checks that the backends
+//! agree. A plan also compares the output with a reference: the same computation written from
+//! FIPS 204 one coefficient at a time, or the `sha3` crate. The plan of `dsa` has no reference. It
+//! checks that a signature verifies and that a signature with one bit flipped does not, and the
+//! tests of the crate compare whole keys and signatures with the ACVP vectors of NIST, with aws-lc,
+//! and with the `ml-dsa` crate.
+//!
+//! The tests of a module run its plans from a fixed seed, and the fuzz target of the crate runs
+//! them on the inputs of the fuzzer.
 use crate::{
     MlDsa44, MlDsa65, MlDsa87,
     scheme::{SEED_LENGTH, private::Backend},
@@ -110,8 +142,8 @@ impl<S: Simd, P: Parameters, const K: usize, const L: usize> Operation<S> for De
     }
 }
 
-/// Implements [Backend] for [Native] and the parameter set `$variant`, whose matrix has `$k`
-/// rows and `$l` columns.
+/// Implements [Backend] for [Native] and the parameter set `$variant`, whose matrix has `$k` rows
+/// and `$l` columns.
 macro_rules! impl_backend {
     ($variant:ty, $k:literal, $l:literal) => {
         impl Backend<$variant> for Native {

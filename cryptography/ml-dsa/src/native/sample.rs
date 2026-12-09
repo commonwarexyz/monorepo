@@ -1,9 +1,17 @@
-//! Expansion of seeds into the matrix, the private vectors, the masks, and the challenges of
-//! ML-DSA (FIPS 204, Section 7.3).
+//! Expansion of seeds into the matrix, the private vectors, the masks, and the challenges of ML-DSA
+//! (FIPS 204, Section 7.3).
 //!
-//! The matrix and the vectors each expand one SHAKE stream per polynomial, and the streams run
-//! side by side in a [Batch].
-
+//! The matrix and the vectors each expand one SHAKE stream per polynomial, and the streams run side
+//! by side in a [Batch].
+//!
+//! # Rejection
+//!
+//! A coefficient of the matrix is uniform below `q`, and a coefficient of a private vector is
+//! uniform between `-eta` and `eta`. The size of neither range is a power of two. A kernel
+//! therefore reads candidates from a stream, of 23 bits for the matrix and of 4 bits for a private
+//! vector, keeps the ones inside the range, and squeezes blocks until it has 256. A mask needs no
+//! rejection: the size of its range is a power of two, and a fixed number of blocks encodes its
+//! coefficients.
 use super::{
     encode,
     field::Q,
@@ -20,11 +28,11 @@ use zeroize::{Zeroize, Zeroizing};
 /// mask polynomial.
 pub const MASK_BYTES: usize = 5 * SHAKE256;
 
-/// Reads a 23-bit candidate from every three bytes of a block of SHAKE128, writes the
-/// candidates below `q` to `coefficients` until it is full or the block ends, and returns how
-/// many it wrote (the loop of FIPS 204, Algorithm 30).
+/// Reads a 23-bit candidate from every three bytes of a block of SHAKE128 and writes the candidates
+/// below `q` to `coefficients`, until the block ends or `coefficients` is full. Returns how many
+/// candidates it wrote (the loop of FIPS 204, Algorithm 30).
 ///
-/// Coefficients after the ones written may be overwritten.
+/// The operation may overwrite coefficients after the ones it wrote.
 struct RejectUniform<'a> {
     block: &'a [u8; SHAKE128],
     coefficients: &'a mut [u32],
@@ -34,16 +42,16 @@ impl RejectUniform<'_> {
     /// Number of candidates that a vector of x86v4c holds.
     const CANDIDATES: usize = 16;
 
-    /// The top bit of a word, which marks a candidate to keep.
+    /// The top bit of a lane, which marks a candidate to keep.
     const KEEP: u32 = 1 << 31;
 
-    /// The vectors that cover the 56 candidates of a block, each as the byte it loads from,
-    /// the word of it where its candidates start, and [Self::KEEP] for each of its candidates
-    /// that no earlier vector tested.
+    /// The four loads that cover the 56 candidates of a block. Each entry holds the byte of the
+    /// block where the load starts, the lane of the loaded vector where its candidates start, and
+    /// [Self::KEEP] in the lane of each candidate that no earlier load tested.
     ///
-    /// Each vector loads 64 bytes and tests the sixteen candidates in 48 of them. The last
-    /// vector loads the last 64 bytes of the block, so its candidates start sixteen before
-    /// the end, and the first eight repeat candidates of the vector before it.
+    /// A load reads 64 bytes and tests sixteen candidates, which take 48 of the bytes. The last
+    /// load reads the last 64 bytes of the block and tests the last sixteen candidates, the first
+    /// eight of which the load before it tested too.
     const VECTORS: [(usize, u32, [u32; 16]); 4] = {
         let mut second_half = [0; 16];
         let mut lane = 8;
@@ -59,12 +67,15 @@ impl RejectUniform<'_> {
         ]
     };
 
-    /// Words of a vector of bytes that hold the candidates of each 128-bit group: the group
-    /// `g` of four candidates starts at byte `12 * g`, which is word `3 * g`.
+    /// The lanes of a loaded vector that hold the candidates of each 128-bit group. Group `g` of
+    /// four candidates starts at byte `12 * g`, which is lane `3 * g`. A group holds twelve bytes,
+    /// so [Self::SPREAD] never reads its fourth lane. The index of that lane is 16 in the last
+    /// load, where it wraps to lane 0 and does no harm.
     const GROUPS: [u32; 16] = [0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12];
 
-    /// Bytes of a 128-bit group that make each of its four candidates a word, for the four
-    /// groups of a vector. An index with its top bit set gives a zero byte.
+    /// Byte indices that widen each of the four candidates of a 128-bit group from three bytes to a
+    /// lane. The four groups of a vector use the same indices. An index with its top bit set gives
+    /// a zero byte.
     const SPREAD: [u8; 64] = {
         let group = [0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80];
         let mut spread = [0; 64];
@@ -87,8 +98,8 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
                 break;
             }
 
-            // Write every candidate and step past the ones to keep, which costs less than a
-            // branch on each comparison.
+            // Write every candidate and step past the ones to keep, which costs less than a branch
+            // on each comparison.
             let candidate = u32::from_le_bytes([bytes[0], bytes[1], bytes[2] & 0x7f, 0]);
             self.coefficients[accepted] = candidate;
             accepted += usize::from(candidate < Q);
@@ -106,6 +117,9 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
         let spread = simd.u8_load(&Self::SPREAD);
         let mut accepted = 0;
         for (offset, first_word, untested) in &Self::VECTORS {
+            // Move the twelve bytes of every four candidates into a 128-bit group of their own.
+            // Widen each candidate from three bytes to a lane, and clear bit 23, which is not part
+            // of a candidate.
             let bytes = simd.u8_load(&self.block[*offset..]);
             let words = simd.u32_permute(
                 simd.u8_as_u32(bytes),
@@ -116,11 +130,12 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
                 simd.u32_splat(0x7f_ffff),
             );
 
-            // Subtracting `q` sets the top bit of a candidate below it.
+            // Subtracting `q` sets bit 31 of the difference for a candidate below `q`. `keep` has
+            // no other bit set, so the top bits of its bytes count the candidates to keep.
             let below = simd.u32_sub(candidates, simd.u32_splat(Q));
             let keep = simd.u32_and(below, simd.u32_load(untested));
             let kept = simd.u32_compress(candidates, keep);
-            let top_bits = simd.u8_movemask(simd.u32_as_u8(keep)) & 0x8888_8888_8888_8888;
+            let top_bits = simd.u8_movemask(simd.u32_as_u8(keep));
 
             // Store the whole vector where there is room for it.
             let rest = &mut self.coefficients[accepted..];
@@ -139,12 +154,13 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
     }
 }
 
-/// Reads a candidate from every half byte of `bytes`, writes the residues of the numbers
-/// between `-eta` and `eta` that the candidates encode to `coefficients` until it is full or the
-/// bytes end, and returns how many it wrote (the loop of FIPS 204, Algorithm 31).
+/// Reads a candidate from every half byte of `bytes`. Each candidate that it keeps encodes a number
+/// between `-eta` and `eta`, and the function writes the residue of that number to `coefficients`,
+/// until the bytes end or `coefficients` is full. Returns how many residues it wrote (the loop of
+/// FIPS 204, Algorithm 31).
 ///
-/// The coefficient after the ones written may be overwritten. The time taken depends on how
-/// many half bytes are rejected, and not on the numbers kept.
+/// The function may overwrite the coefficient after the ones it wrote. Its time depends on how many
+/// half bytes it rejects, and not on the numbers it keeps.
 fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usize {
     let mut accepted = 0;
     for byte in bytes {
@@ -154,8 +170,8 @@ fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usiz
             }
 
             // A half byte below the limit encodes `eta` minus a number below `2 * eta + 1`
-            // (FIPS 204, Algorithm 15). The multiplication divides by five without a
-            // division, whose time could depend on the half byte.
+            // (FIPS 204, Algorithm 15). The multiplication and the shift compute the quotient by
+            // five. A division could take time that depends on the half byte.
             let (limit, number) = if P::ETA == 2 {
                 (15, half_byte - ((half_byte * 205) >> 10) * 5)
             } else {
@@ -169,11 +185,11 @@ fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usiz
     accepted
 }
 
-/// Fills each of at most [STREAMS] polynomials from its own stream of `batch`, with whatever
-/// `reject` keeps of each block.
+/// Fills each of at most [STREAMS] polynomials from its own stream of `batch`, with the candidates
+/// that `reject` keeps of each block.
 ///
-/// `blocks` receives the output of the streams. It is secret when the seed is, and the caller
-/// then zeroizes it.
+/// `blocks` receives the output of the streams. The output is secret when the seed is, and the
+/// caller then zeroizes `blocks`.
 fn fill<S: Simd, const RATE: usize>(
     simd: S,
     mut batch: Batch<RATE>,
@@ -227,7 +243,7 @@ pub fn expand_s<S: Simd, P: Parameters>(
     s1: &mut [Poly],
     s2: &mut [Poly],
 ) {
-    // The streams count through `s1` and then through `s2`.
+    // The index of a stream counts the polynomials of `s1` and then those of `s2`.
     let mut blocks = Zeroizing::new(vec![0; STREAMS * SHAKE256]);
     let (blocks, _) = blocks.as_chunks_mut::<SHAKE256>();
     let mut index = 0u16;
@@ -244,13 +260,13 @@ pub fn expand_s<S: Simd, P: Parameters>(
     }
 }
 
-/// Expands `seed` and the counter `kappa` into the mask `y`, whose coefficients are residues
-/// of numbers above `-gamma1` and at most `gamma1` (FIPS 204, Algorithm 34).
+/// Expands `seed` and the counter `kappa` into the mask `y`, whose coefficients are residues of
+/// numbers above `-gamma1` and at most `gamma1` (FIPS 204, Algorithm 34).
 ///
-/// `encoded` receives the encoding of each polynomial, which is secret. A caller that draws
-/// several masks passes the same buffers and zeroizes them once.
+/// `encoded` receives the encoding of each polynomial, which is secret. A caller that draws several
+/// masks passes the same buffers and zeroizes them once.
 ///
-/// The stream of polynomial `r` absorbs the two bytes of `kappa + r`, which wraps as
+/// The stream of polynomial `r` absorbs `kappa + r` as two bytes. The sum wraps at `2^16`, as
 /// `IntegerToBytes` of FIPS 204 does.
 ///
 /// # Panics
@@ -278,11 +294,11 @@ pub fn expand_mask<S: Simd, P: Parameters>(
     }
 }
 
-/// Expands the challenge hash `c~` into the polynomial `c`, with `tau` coefficients of `1` or
-/// `-1` and the rest zero (FIPS 204, Algorithm 29).
+/// Expands the challenge hash `c~` into the polynomial `c`, with `tau` coefficients of `1` or `-1`
+/// and the rest zero (FIPS 204, Algorithm 29).
 ///
-/// The challenge of a signer is secret until its attempt passes the checks, so the block of
-/// the stream is zeroized.
+/// The challenge of a signer is secret until its attempt passes the checks, so the function
+/// zeroizes the block that it reads from the stream.
 pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8], c: &mut Poly) {
     let mut shake = Shake::<SHAKE256>::new();
     shake.absorb(simd, challenge);
@@ -291,13 +307,15 @@ pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8], c: &mut
     // The first eight bytes give the signs, and each byte after them is a candidate position.
     let mut block = [0; SHAKE256];
     squeeze.squeeze(simd, &mut block);
-    let (signs, _) = block.split_first_chunk().expect("a block holds the signs");
+    let (signs, _) = block
+        .split_first_chunk()
+        .expect("a block must hold the eight bytes of signs");
     let mut signs = u64::from_le_bytes(*signs);
     let mut read = signs.to_le_bytes().len();
     *c = Poly::ZERO;
     for i in N - P::TAU..N {
-        // Pick a position at most `i`, move its coefficient to `i`, and put the next sign
-        // there, which leaves each choice of `tau` positions as likely as any other.
+        // Pick a position at most `i`, move its coefficient to `i`, and put the next sign at the
+        // position picked. Every choice of `tau` positions is then as likely as any other.
         let position = loop {
             if read == block.len() {
                 squeeze.squeeze(simd, &mut block);
@@ -318,8 +336,8 @@ pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8], c: &mut
 
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz {
-    //! Checks of the expansions against the algorithms of FIPS 204 on one stream of the `sha3`
-    //! crate each.
+    //! Checks of the expansions against the algorithms of FIPS 204, each written over one stream of
+    //! the `sha3` crate.
 
     use super::*;
     use crate::{
@@ -558,9 +576,9 @@ pub mod fuzz {
             }
         }
 
-        /// Checks [RejectUniform] on the candidates around `q`, which a stream holds too rarely
-        /// for the other checks to meet: it keeps `q - 1`, drops `q`, ignores the top bit of
-        /// the third byte, and stops when the coefficients are full.
+        /// Checks that [RejectUniform] keeps `q - 1`, drops `q`, ignores the top bit of the third
+        /// byte, and stops when `coefficients` is full. A stream holds candidates this close to `q`
+        /// too rarely for the other checks to meet them.
         #[test]
         fn reject_uniform_at_q() {
             let candidates = [Q - 1, Q, (Q - 1) | 1 << 23, Q | 1 << 23, 0xff_ffff, 0, 1];
@@ -582,8 +600,8 @@ pub mod fuzz {
                 .filter(|&candidate| candidate < Q)
                 .collect();
 
-            // Room for every candidate kept, for none, and for counts that end inside each
-            // vector of the x86v4c path.
+            // Room for every candidate kept, for none, and for counts that end inside each vector
+            // of the x86v4c path.
             for room in [SHAKE128 / 3, 0, 1, 15, 16, 17, 23, 31, 32, 33] {
                 let expected = &kept[..room.min(kept.len())];
                 assert_eq!(backends::run(&Reject(block, room)), expected, "room {room}");

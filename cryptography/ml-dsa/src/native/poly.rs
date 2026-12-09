@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 /// Number of coefficients of a polynomial.
 pub const N: usize = 256;
 
-/// The most lanes of a `u32` vector on any backend.
+/// Largest number of lanes of a `u32` vector on any backend.
 pub const MAX_LANES: usize = 16;
 
 /// A polynomial as its coefficients or, in the domain of the NTT, as its values.
@@ -30,8 +30,8 @@ impl Zeroize for Poly {
     }
 }
 
-/// Replaces each vector of the coefficients of `a` with `f` of it and of the vector of `b` at
-/// the same position.
+/// Applies `f` to each vector of coefficients of `a` and the vector of `b` at the same position,
+/// and stores the result in `a`.
 ///
 /// # Panics
 ///
@@ -50,6 +50,10 @@ pub fn zip<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly], f: impl Fn(S::U32, S::U
 }
 
 /// Adds `b` to `a`. Inputs and outputs are below `q`.
+///
+/// # Panics
+///
+/// Panics if `a` and `b` differ in length.
 pub fn add<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
     simd.execute(
         #[inline(always)]
@@ -66,6 +70,10 @@ pub fn add<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
 }
 
 /// Subtracts `b` from `a`. Inputs and outputs are below `q`.
+///
+/// # Panics
+///
+/// Panics if `a` and `b` differ in length.
 pub fn sub<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
     simd.execute(
         #[inline(always)]
@@ -82,6 +90,10 @@ pub fn sub<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
 }
 
 /// Replaces `b` with `a - b`. Inputs and outputs are below `q`.
+///
+/// # Panics
+///
+/// Panics if `a` and `b` differ in length.
 pub fn sub_from<S: Simd>(simd: S, a: &[Poly], b: &mut [Poly]) {
     simd.execute(
         #[inline(always)]
@@ -97,9 +109,9 @@ pub fn sub_from<S: Simd>(simd: S, a: &[Poly], b: &mut [Poly]) {
     )
 }
 
-/// Returns the largest absolute value of the coefficients of `polys`, where a coefficient above
-/// `(q - 1) / 2` stands for the negative number `q` below it (the infinity norm of FIPS 204,
-/// Section 2.3).
+/// Returns the largest absolute value of the coefficients of `polys` (the infinity norm of
+/// FIPS 204, Section 2.3). A coefficient `c` above `(q - 1) / 2` stands for the negative number
+/// `c - q`.
 ///
 /// Coefficients must be below `q`. The time taken does not depend on the coefficients.
 pub fn norm<S: Simd>(simd: S, polys: &[Poly]) -> u32 {
@@ -109,6 +121,8 @@ pub fn norm<S: Simd>(simd: S, polys: &[Poly]) -> u32 {
             let mut largest = simd.u32_splat(0);
             for poly in polys {
                 for lanes in poly.0.chunks_exact(S::U32_LANES) {
+                    // The absolute value of the number is the value itself or `q` minus the value,
+                    // whichever is smaller.
                     let value = simd.u32_load(lanes);
                     let negated = simd.u32_sub(simd.u32_splat(Q), value);
                     largest = simd.u32_max(largest, simd.u32_min(value, negated));
@@ -131,9 +145,9 @@ pub mod fuzz {
 
     /// Draws a polynomial with every coefficient below `bound`.
     ///
-    /// The draws favor the inputs that bring lazy reduction closest to overflow: coefficients
-    /// of zero and of `bound - 1`, alone or in blocks of a power of two that line up with the
-    /// halves a transform adds and subtracts.
+    /// The draws favor zero and `bound - 1`, the coefficients that bring lazy reduction closest to
+    /// overflow. They place the two one at a time, or in runs whose length is a power of two, which
+    /// line up with the halves that a transform adds and subtracts.
     pub fn poly(u: &mut Unstructured<'_>, bound: u32) -> arbitrary::Result<Poly> {
         let largest = bound - 1;
         let mut poly = Poly::ZERO;

@@ -1,10 +1,14 @@
 //! Keccak-p[1600, 24] and the SHAKE functions built on it (FIPS 202).
 //!
-//! A vector holds the same lane of several Keccak states, one state per 64-bit lane of the
-//! vector, so a backend with `n` such lanes permutes `n` states in the time of one. ML-DSA
+//! A SHAKE function keeps a state of 25 words of 64 bits, which FIPS 202 calls lanes. It adds its
+//! input to the first `RATE` bytes of the state and permutes the state after every block of input.
+//! It then reads its output from the same bytes, and permutes the state again before every further
+//! block of output.
+//!
+//! Vector `i` holds word `i` of several states, one state in each of its lanes. A backend whose
+//! vectors have `n` lanes of 64 bits therefore permutes `n` states in the time of one. ML-DSA
 //! expands its matrix and its vectors from many short inputs, which [Batch] hashes side by side.
 //! [Shake] hashes a single input of any length.
-
 use commonware_simd::Simd;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -14,13 +18,13 @@ pub const SHAKE128: usize = 168;
 /// Rate in bytes of SHAKE256.
 pub const SHAKE256: usize = 136;
 
-/// Number of streams of a [Batch], which is the most 64-bit lanes of a vector on any backend.
+/// Number of streams of a [Batch]: the most lanes of 64 bits that a vector has on any backend.
 pub const STREAMS: usize = 8;
 
-/// Number of 64-bit lanes of a Keccak state.
-const LANES: usize = 25;
+/// Number of 64-bit words of a Keccak state.
+const WORDS: usize = 25;
 
-/// The constants that the iota step adds in each round (FIPS 202, Algorithm 5).
+/// The constants that the iota step adds in each round (`RC` of FIPS 202, Algorithm 6).
 const ROUND_CONSTANTS: [u64; 24] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_8082,
@@ -48,25 +52,26 @@ const ROUND_CONSTANTS: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
-/// Applies one round of Keccak-p to every state in the lanes of `a` (FIPS 202, Algorithm 7).
+/// Applies one round of Keccak-p to the states in `a` (the function `Rnd` of FIPS 202,
+/// Section 3.3).
 ///
-/// Lane `(x, y)` of a state is `a[x + 5 * y]`.
+/// `a[x + 5 * y]` holds word `(x, y)` of every state, one state per lane.
 #[inline(always)]
-fn round<S: Simd>(simd: S, a: &mut [S::U64; LANES], constant: u64) {
-    // Theta: add to each lane the parities of two neighboring columns.
+fn round<S: Simd>(simd: S, a: &mut [S::U64; WORDS], constant: u64) {
+    // Theta: add to each word the parities of two neighboring columns.
     let mut c = [a[0]; 5];
     for x in 0..5 {
         let low = simd.u64_xor3(a[x], a[x + 5], a[x + 10]);
         c[x] = simd.u64_xor3(low, a[x + 15], a[x + 20]);
     }
-    // The order frees a parity after its second use, which keeps the state and both sets of
-    // sums within the 32 registers of AVX-512.
+    // Each parity can leave its register after the second sum that reads it. This order keeps the
+    // state and both sets of sums within the 32 registers of AVX-512.
     let mut d = c;
     for x in [0, 2, 4, 1, 3] {
         d[x] = simd.u64_xor(c[(x + 4) % 5], simd.u64_rotate_left::<1>(c[(x + 1) % 5]));
     }
 
-    // Rho and pi: rotate each lane by its offset and move it to lane `(y, 2x + 3y)`.
+    // Rho and pi: rotate each word by its offset and move it to word `(y, 2x + 3y)`.
     let mut b = *a;
     macro_rules! rho_pi {
         ($($from:literal => $to:literal, $offset:literal;)*) => {$(
@@ -82,59 +87,62 @@ fn round<S: Simd>(simd: S, a: &mut [S::U64; LANES], constant: u64) {
     }
 
     // Chi: in each row, `a[x] = b[x] ^ (!b[x + 1] & b[x + 2])`.
-    for row in (0..LANES).step_by(5) {
+    for row in (0..WORDS).step_by(5) {
         for x in 0..5 {
             let unmasked = simd.u64_andnot(b[row + (x + 2) % 5], b[row + (x + 1) % 5]);
             a[row + x] = simd.u64_xor(b[row + x], unmasked);
         }
     }
 
-    // Iota: add the round constant to lane `(0, 0)`.
+    // Iota: add the round constant to word `(0, 0)`.
     a[0] = simd.u64_xor(a[0], simd.u64_splat(constant));
 }
 
-/// Applies Keccak-p[1600, 24] to every state in the lanes of `a`.
+/// Applies Keccak-p[1600, 24] to the states in `a` (FIPS 202, Algorithm 7).
 #[inline(always)]
-fn rounds<S: Simd>(simd: S, a: &mut [S::U64; LANES]) {
+fn rounds<S: Simd>(simd: S, a: &mut [S::U64; WORDS]) {
     for constant in ROUND_CONSTANTS {
         round(simd, a, constant);
     }
 }
 
 /// Applies Keccak-p[1600, 24] to one state.
-fn permute<S: Simd>(simd: S, state: &mut [u64; LANES]) {
+fn permute<S: Simd>(simd: S, state: &mut [u64; WORDS]) {
     simd.execute(
         #[inline(always)]
         |simd: S| {
-            let mut a = [simd.u64_splat(0); LANES];
-            for (vector, lane) in a.iter_mut().zip(state.iter()) {
-                *vector = simd.u64_splat(*lane);
+            // Fill every lane of vector `i` with word `i` of the state, and read each word back
+            // from lane 0.
+            let mut a = [simd.u64_splat(0); WORDS];
+            for (vector, word) in a.iter_mut().zip(state.iter()) {
+                *vector = simd.u64_splat(*word);
             }
             rounds(simd, &mut a);
-            for (lane, vector) in state.iter_mut().zip(a) {
-                *lane = simd.u64_extract::<0>(vector);
+            for (word, vector) in state.iter_mut().zip(a) {
+                *word = simd.u64_extract::<0>(vector);
             }
         },
     )
 }
 
-/// Applies Keccak-p[1600, 24] to the first `streams` states of `state`, where `state[i][j]` is
-/// lane `i` of state `j`.
+/// Applies Keccak-p[1600, 24] to the first `streams` states of `state`, where `state[i][j]` is word
+/// `i` of state `j`.
 ///
-/// States past `streams` that share a vector with one of them are permuted as well.
-fn permute_streams<S: Simd>(simd: S, state: &mut [[u64; STREAMS]; LANES], streams: usize) {
+/// A vector permutes every one of its lanes, so the kernel also permutes the states past `streams`
+/// that share a vector with an earlier state.
+fn permute_streams<S: Simd>(simd: S, state: &mut [[u64; STREAMS]; WORDS], streams: usize) {
     const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
     simd.execute(
         #[inline(always)]
         |simd: S| {
             for first in (0..streams).step_by(S::U64_LANES) {
-                let mut a = [simd.u64_splat(0); LANES];
-                for (vector, lane) in a.iter_mut().zip(state.iter()) {
-                    *vector = simd.u64_load(&lane[first..]);
+                let mut a = [simd.u64_splat(0); WORDS];
+                for (vector, lanes) in a.iter_mut().zip(state.iter()) {
+                    *vector = simd.u64_load(&lanes[first..]);
                 }
                 rounds(simd, &mut a);
-                for (lane, vector) in state.iter_mut().zip(a) {
-                    simd.u64_store(vector, &mut lane[first..]);
+                for (lanes, vector) in state.iter_mut().zip(a) {
+                    simd.u64_store(vector, &mut lanes[first..]);
                 }
             }
         },
@@ -142,50 +150,50 @@ fn permute_streams<S: Simd>(simd: S, state: &mut [[u64; STREAMS]; LANES], stream
 }
 
 /// Adds `bytes` to the bytes of `state` that start at `offset`, one byte at a time.
-fn add_few_bytes(state: &mut [u64; LANES], offset: usize, bytes: &[u8]) {
+fn add_few_bytes(state: &mut [u64; WORDS], offset: usize, bytes: &[u8]) {
     for (position, &byte) in (offset..).zip(bytes) {
         state[position / 8] ^= u64::from(byte) << (8 * (position % 8));
     }
 }
 
 /// Adds `bytes` to the bytes of `state` that start at `offset`.
-fn add_bytes(state: &mut [u64; LANES], offset: usize, bytes: &[u8]) {
-    // Split off the bytes that complete the lane at `offset`, then add whole lanes.
+fn add_bytes(state: &mut [u64; WORDS], offset: usize, bytes: &[u8]) {
+    // Split off the bytes that complete the word at `offset`, then add whole words.
     let (head, bytes) = bytes.split_at(bytes.len().min(offset.wrapping_neg() % 8));
-    let (lanes, tail) = bytes.as_chunks::<8>();
+    let (words, tail) = bytes.as_chunks::<8>();
     add_few_bytes(state, offset, head);
     let offset = offset + head.len();
-    for (lane, bytes) in state[offset / 8..].iter_mut().zip(lanes) {
-        *lane ^= u64::from_le_bytes(*bytes);
+    for (word, bytes) in state[offset / 8..].iter_mut().zip(words) {
+        *word ^= u64::from_le_bytes(*bytes);
     }
-    add_few_bytes(state, offset + 8 * lanes.len(), tail);
+    add_few_bytes(state, offset + 8 * words.len(), tail);
 }
 
 /// Copies the bytes of `state` that start at `offset` to `bytes`, one byte at a time.
-fn copy_few_bytes(state: &[u64; LANES], offset: usize, bytes: &mut [u8]) {
+fn copy_few_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
     for (position, byte) in (offset..).zip(bytes) {
         *byte = (state[position / 8] >> (8 * (position % 8))) as u8;
     }
 }
 
 /// Copies the bytes of `state` that start at `offset` to `bytes`.
-fn copy_bytes(state: &[u64; LANES], offset: usize, bytes: &mut [u8]) {
-    // Split off the bytes that complete the lane at `offset`, then copy whole lanes.
+fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
+    // Split off the bytes that complete the word at `offset`, then copy whole words.
     let (head, bytes) = bytes.split_at_mut(bytes.len().min(offset.wrapping_neg() % 8));
-    let (lanes, tail) = bytes.as_chunks_mut::<8>();
+    let (words, tail) = bytes.as_chunks_mut::<8>();
     copy_few_bytes(state, offset, head);
     let offset = offset + head.len();
-    for (lane, bytes) in state[offset / 8..].iter().zip(lanes.iter_mut()) {
-        *bytes = lane.to_le_bytes();
+    for (word, bytes) in state[offset / 8..].iter().zip(words.iter_mut()) {
+        *bytes = word.to_le_bytes();
     }
-    copy_few_bytes(state, offset + 8 * lanes.len(), tail);
+    copy_few_bytes(state, offset + 8 * words.len(), tail);
 }
 
-/// Pads the last block of an input, which holds `absorbed` bytes of it.
+/// Pads the last block of an input. The block holds `absorbed` bytes of the input.
 ///
 /// SHAKE appends the bits 1111 to its input, and the sponge pads the block with a one bit, zero
 /// bits, and a one bit in its last position.
-fn pad<const RATE: usize>(state: &mut [u64; LANES], absorbed: usize) {
+fn pad<const RATE: usize>(state: &mut [u64; WORDS], absorbed: usize) {
     add_few_bytes(state, absorbed, &[0x1f]);
     add_few_bytes(state, RATE - 1, &[0x80]);
 }
@@ -194,7 +202,7 @@ fn pad<const RATE: usize>(state: &mut [u64; LANES], absorbed: usize) {
 ///
 /// The state is zeroized on drop, since some inputs are secret.
 pub struct Shake<const RATE: usize> {
-    state: [u64; LANES],
+    state: [u64; WORDS],
 
     /// Number of bytes absorbed since the last permutation, below `RATE`.
     absorbed: usize,
@@ -212,12 +220,12 @@ impl<const RATE: usize> Shake<RATE> {
     /// Starts a computation with no input.
     pub const fn new() -> Self {
         Self {
-            state: [0; LANES],
+            state: [0; WORDS],
             absorbed: 0,
         }
     }
 
-    /// Appends `input` to the input.
+    /// Absorbs `input` after the bytes absorbed so far.
     pub fn absorb<S: Simd>(&mut self, simd: S, mut input: &[u8]) {
         while !input.is_empty() {
             let (block, rest) = input.split_at(input.len().min(RATE - self.absorbed));
@@ -231,7 +239,7 @@ impl<const RATE: usize> Shake<RATE> {
         }
     }
 
-    /// Ends the input and returns the output.
+    /// Ends the input and returns the state that squeezes the output.
     pub fn finish(mut self) -> Squeeze<RATE> {
         pad::<RATE>(&mut self.state, self.absorbed);
         Squeeze {
@@ -245,10 +253,10 @@ impl<const RATE: usize> Shake<RATE> {
 ///
 /// The state is zeroized on drop, since some outputs are secret.
 pub struct Squeeze<const RATE: usize> {
-    state: [u64; LANES],
+    state: [u64; WORDS],
 
-    /// Number of bytes returned since the last permutation. `RATE` when the next byte needs a
-    /// permutation first.
+    /// Number of bytes returned since the last permutation. When it is `RATE`, [Squeeze::squeeze]
+    /// permutes the state before it returns the next byte.
     squeezed: usize,
 }
 
@@ -278,12 +286,12 @@ impl<const RATE: usize> Squeeze<RATE> {
 
 /// Up to [STREAMS] SHAKE computations with a rate of `RATE` bytes that squeeze side by side.
 ///
-/// The inputs share a prefix and end in two bytes of their own, as the seed and the index that
-/// ML-DSA expands each of its polynomials from. The state is zeroized on drop, since some
-/// seeds are secret.
+/// Each input is a prefix that every stream shares, followed by two bytes of its own. ML-DSA
+/// expands each polynomial from such an input: a seed, and the index of the polynomial. The state
+/// is zeroized on drop, since some seeds are secret.
 pub struct Batch<const RATE: usize> {
-    /// `state[i][j]` is lane `i` of stream `j`.
-    state: [[u64; STREAMS]; LANES],
+    /// `state[i][j]` is word `i` of the state of stream `j`.
+    state: [[u64; STREAMS]; WORDS],
 
     /// Number of streams in use.
     streams: usize,
@@ -302,23 +310,23 @@ impl<const RATE: usize> Batch<RATE> {
     ///
     /// # Panics
     ///
-    /// Panics if there are more than [STREAMS] suffixes or if an input does not fit in one
-    /// block with its padding.
+    /// Panics if there are more than [STREAMS] suffixes or if an input does not fit in one block
+    /// with its padding.
     pub fn new(prefix: &[u8], suffixes: &[[u8; 2]]) -> Self {
         assert!(suffixes.len() <= STREAMS);
         assert!(prefix.len() + 2 < RATE);
-        // Build the block of one stream at a time: the prefix and the padding, which every
-        // stream shares, and then its suffix.
+        // Build once the part of the block that every stream shares, the prefix and the padding.
+        // Each stream copies it and adds its suffix.
         let mut batch = Self {
-            state: [[0; STREAMS]; LANES],
+            state: [[0; STREAMS]; WORDS],
             streams: suffixes.len(),
         };
-        let mut shared = Zeroizing::new([0; LANES]);
+        let mut shared = Zeroizing::new([0; WORDS]);
         add_bytes(&mut shared, 0, prefix);
         pad::<RATE>(&mut shared, prefix.len() + 2);
         for (stream, suffix) in suffixes.iter().enumerate() {
-            for (lanes, lane) in batch.state.iter_mut().zip(shared.iter()) {
-                lanes[stream] = *lane;
+            for (lanes, word) in batch.state.iter_mut().zip(shared.iter()) {
+                lanes[stream] = *word;
             }
             for (position, byte) in (prefix.len()..).zip(suffix) {
                 batch.state[position / 8][stream] ^= u64::from(*byte) << (8 * (position % 8));
@@ -327,12 +335,13 @@ impl<const RATE: usize> Batch<RATE> {
         batch
     }
 
-    /// Writes the next `RATE` bytes of the output of stream `j` to `outputs[j]`, from `offset` on.
+    /// Writes the next `RATE` bytes of the output of stream `j` to
+    /// `outputs[j][offset..offset + RATE]`.
     ///
     /// # Panics
     ///
-    /// Panics if `outputs` holds fewer buffers than there are streams, or if a buffer ends
-    /// before `offset + RATE`.
+    /// Panics if `outputs` holds fewer buffers than there are streams, or if a buffer ends before
+    /// `offset + RATE`.
     pub fn squeeze<S: Simd, const LEN: usize>(
         &mut self,
         simd: S,

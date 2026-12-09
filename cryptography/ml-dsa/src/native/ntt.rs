@@ -1,13 +1,31 @@
 //! The number-theoretic transform (NTT) of FIPS 204 and products in its domain.
 //!
-//! [forward] maps a polynomial of `Z_q[X] / (X^256 + 1)` to its values at the 256 primitive
-//! 512th roots of unity, and [inverse] maps the values back. Polynomials multiply value by value
-//! in that domain, which [dot] does.
+//! [forward] maps a polynomial of `Z_q[X] / (X^256 + 1)` to its values at the 256 primitive 512th
+//! roots of unity, and [inverse] maps the values back. Polynomials multiply value by value in that
+//! domain, which [dot] does.
+//!
+//! # Levels
+//!
+//! A transform runs eight levels in place. A level with distance `len` splits the 256 coefficients
+//! into blocks of `2 * len` and pairs coefficient `j` of a block with coefficient `j + len`. A
+//! butterfly replaces a pair with a sum and a difference, and multiplies one operand or one result
+//! by a power of the root of unity `zeta`. Every butterfly of a block multiplies by the same power.
+//! [forward] halves `len` from 128 down to 1, and [inverse] doubles it from 1 up to 128.
+//!
+//! A vector of `n` lanes computes `n` butterflies at once. While `len` is at least `n`, the low
+//! operands of those butterflies are adjacent in memory, and so are the high operands. Once `len`
+//! is below `n`, two adjacent vectors of coefficients span several blocks. The level then gathers
+//! the low operands into one vector and the high operands into another, and scatters the results
+//! back to memory order after the butterflies:
+//!
+//! ```text
+//!   len = 2, n = 4      memory     [a0 a1 b0 b1] [a2 a3 b2 b3]
+//!                       gathered   [a0 a1 a2 a3] [b0 b1 b2 b3]
+//! ```
 //!
 //! # Bounds
 //!
-//! The kernels reduce lazily (see [super::field]). Each states the bound of its inputs and
-//! outputs:
+//! The kernels reduce lazily (see [super::field]). Each states the bound of its inputs and outputs:
 //!
 //! ```text
 //!   kernel    inputs below                      outputs below   outputs scaled by
@@ -19,7 +37,6 @@
 //!
 //! [dot] reduces with Montgomery's method, which divides by `2^32`. Every inverse transform of
 //! ML-DSA follows a product, so [inverse] multiplies by `2^32` while it divides by 256.
-
 use super::{
     field::{self, NEG_Q_INV, Q, mul_shoup, reduce_once},
     poly::{MAX_LANES, N, Poly},
@@ -43,8 +60,8 @@ const ZETAS: [u32; N] = {
 /// The factors that one level of a transform multiplies by, one per butterfly in memory order.
 ///
 /// A level pairs coefficients `len` apart in blocks of `2 * len`, and every butterfly of a block
-/// has the same factor. Storing a factor per butterfly lets a vector of any width load the
-/// factors of its lanes.
+/// has the same factor. Storing a factor per butterfly lets a vector of any width load the factors
+/// of its lanes.
 struct Level {
     /// The factor `w` of each butterfly.
     value: [u32; N / 2],
@@ -56,8 +73,10 @@ struct Level {
 impl Level {
     /// Returns the factors of the level that pairs coefficients `len` apart.
     ///
-    /// The forward transform reads [ZETAS] upward from index 1 (FIPS 204, Algorithm 41) and the
-    /// inverse reads it downward from index 255 (Algorithm 42).
+    /// A level with `blocks` blocks reads the indices of [ZETAS] from `blocks` to `2 * blocks - 1`.
+    /// The forward transform reads them upward (FIPS 204, Algorithm 41), so block `b` reads index
+    /// `blocks + b`. The inverse reads them downward (Algorithm 42), so block `b` reads index
+    /// `2 * blocks - 1 - b`.
     const fn new(len: usize, inverse: bool) -> Self {
         let blocks = N / 2 / len;
         let mut level = Self {
@@ -92,8 +111,8 @@ static FORWARD: [Level; 8] = [
     Level::new(1, false),
 ];
 
-/// Levels of [inverse] from `len = 1` up to `len = 64`. The level `len = 128` has one factor,
-/// which [INVERSE_LAST] holds.
+/// Levels of [inverse] from `len = 1` up to `len = 64`. The level `len = 128` has one factor, which
+/// [INVERSE_LAST] holds multiplied by [INVERSE_SCALE].
 static INVERSE: [Level; 7] = [
     Level::new(1, true),
     Level::new(2, true),
@@ -111,28 +130,28 @@ const INVERSE_SCALE: u32 = field::mul(field::R, field::pow(256, Q - 2));
 /// difference.
 const INVERSE_LAST: u32 = field::mul(INVERSE_SCALE, ZETAS[1]);
 
-/// Lane indices that move the operands of a level's butterflies between two vectors in memory
-/// order and one vector per operand.
+/// Lane indices that rearrange two vectors of coefficients in memory order into a vector of low
+/// operands and a vector of high operands, and back.
 ///
-/// The indices serve a level whose blocks are shorter than two vectors, so a vector holds low
-/// and high halves of several blocks.
+/// The indices serve a level whose blocks are shorter than two vectors, so the two vectors span
+/// several blocks.
 struct Shuffle {
-    /// Gathers the low half of every block of two vectors.
+    /// Gathers the low half of every block that the two vectors span.
     low: [u32; MAX_LANES],
 
-    /// Gathers the high half of every block of two vectors.
+    /// Gathers the high half of every block that the two vectors span.
     high: [u32; MAX_LANES],
 
-    /// Returns the two halves to the first vector in memory order.
+    /// Scatters the results of the butterflies to the first vector in memory order.
     first: [u32; MAX_LANES],
 
-    /// Returns the two halves to the second vector in memory order.
+    /// Scatters the results of the butterflies to the second vector in memory order.
     second: [u32; MAX_LANES],
 }
 
 impl Shuffle {
-    /// Returns the indices for vectors of `lanes` lanes and a level that pairs coefficients
-    /// `len` apart. The level needs them when `len < lanes`.
+    /// Returns the indices for vectors of `lanes` lanes and a level that pairs coefficients `len`
+    /// apart. The level needs them when `len < lanes`.
     const fn new(lanes: usize, len: usize) -> Self {
         let mut low = [0; MAX_LANES];
         let mut high = [0; MAX_LANES];
@@ -166,8 +185,8 @@ impl Shuffle {
 
 /// The operation that a level of a transform applies to each pair of coefficients.
 trait Butterfly {
-    /// Returns the new pair for the low coefficient `a` and the high coefficient `b` of a
-    /// pair, given their factor `w` and its Shoup quotient.
+    /// Returns the new pair for the low coefficient `a` and the high coefficient `b` of a pair,
+    /// given their factor `w` and its Shoup quotient.
     fn apply<S: Simd>(
         simd: S,
         a: S::U32,
@@ -180,9 +199,9 @@ trait Butterfly {
 /// Applies the butterfly `B` to every pair of coefficients `LEN` apart, with the factors of
 /// `level`.
 ///
-/// The butterfly is a type and not a function value: the compiler calls a function value
-/// through an adapter that it may leave outside the kernel, where vector instructions do not
-/// inline.
+/// The butterfly is a type and not a function value. The compiler calls a function value through an
+/// adapter, and it may compile that adapter outside the kernel, without the instructions of the
+/// backend.
 #[inline(always)]
 fn level<S: Simd, B: Butterfly, const LEN: usize>(
     simd: S,
@@ -216,7 +235,8 @@ fn level<S: Simd, B: Butterfly, const LEN: usize>(
             }
         }
     } else {
-        // A vector holds several blocks, so gather the halves of the blocks of two vectors.
+        // Two vectors span several blocks. Gather the low halves of the blocks into one vector and
+        // the high halves into another.
         let shuffle = const { Shuffle::new(S::U32_LANES, LEN) };
         let gather_low = simd.u32_load(&shuffle.low);
         let gather_high = simd.u32_load(&shuffle.high);
@@ -266,8 +286,11 @@ impl Butterfly for Forward {
 /// The butterfly of the level of [inverse] that pairs coefficients `2^LOG_LEN` apart: `(a, b)`
 /// becomes `(a + b, w * (b - a))`.
 ///
-/// Both inputs must be below `2^LOG_LEN * q`. The sum is below twice that, and the product is
-/// below `2q`.
+/// Both inputs must be below `2^LOG_LEN * q`. The sum is below twice that, and the product is below
+/// `2q`.
+///
+/// Algorithm 42 multiplies `a - b` by `-ZETAS[m]`. The butterfly multiplies `b - a` by `ZETAS[m]`,
+/// which is the same product.
 struct Inverse<const LOG_LEN: u32>;
 
 impl<const LOG_LEN: u32> Butterfly for Inverse<LOG_LEN> {
@@ -287,8 +310,8 @@ impl<const LOG_LEN: u32> Butterfly for Inverse<LOG_LEN> {
 
 /// Replaces each polynomial with its values at the roots of unity (FIPS 204, Algorithm 41).
 ///
-/// Coefficients must be below `q`. The values are below `17q`: each of the eight levels adds
-/// `2q` to the bound of its inputs.
+/// Coefficients must be below `q`. The values are below `17q`: each of the eight levels adds `2q`
+/// to the bound of its inputs.
 pub fn forward<S: Simd>(simd: S, polys: &mut [Poly]) {
     simd.execute(
         #[inline(always)]
@@ -313,8 +336,9 @@ pub fn forward<S: Simd>(simd: S, polys: &mut [Poly]) {
 ///
 /// Inputs and outputs are below `q`.
 ///
-/// Level `i` doubles the bound of its inputs, `2^i * q`. The last level, the eighth, sees sums
-/// below `2^8 * q < 2^31`, which [mul_shoup] accepts.
+/// Level `i`, counted from zero, takes inputs below `2^i * q` and returns sums and differences
+/// below `2^(i+1) * q`. The last level is level 7, so its sums and differences are below
+/// `2^8 * q < 2^31`, which [mul_shoup] accepts.
 pub fn inverse<S: Simd>(simd: S, polys: &mut [Poly]) {
     simd.execute(
         #[inline(always)]
@@ -333,8 +357,10 @@ pub fn inverse<S: Simd>(simd: S, polys: &mut [Poly]) {
                 level::<S, Inverse<5>, 32>(simd, coefficients, &INVERSE[5]);
                 level::<S, Inverse<6>, 64>(simd, coefficients, &INVERSE[6]);
 
-                // The last level multiplies both outputs: the sum by the scale, and the
-                // difference by the scale times the level's factor.
+                // The seven levels above leave every coefficient below `2^7 * q`, so adding that
+                // multiple of `q` keeps the difference from wrapping. The last level multiplies
+                // both outputs: the sum by the scale, and the difference by the scale times the
+                // factor of the level.
                 let (low, high) = coefficients.split_at_mut(N / 2);
                 let vectors = low
                     .chunks_exact_mut(S::U32_LANES)
@@ -353,11 +379,12 @@ pub fn inverse<S: Simd>(simd: S, polys: &mut [Poly]) {
     )
 }
 
-/// Sets `output` to `2^-32` times the sum of the value-by-value products `a[i] * b[i]`.
+/// Sets each value of `output` to `2^-32` times the sum, over `i`, of the product of the values of
+/// `a[i]` and `b[i]` at the same position.
 ///
-/// The sum over `i` of the product of the bounds of `a[i]` and `b[i]` must be below `2^32 * q`.
-/// Two outputs of [forward] satisfy this, and so do seven products of a polynomial below `q`
-/// with an output of [forward]. The values of `output` are below `q`.
+/// The sum over `i` of the product of the bounds of `a[i]` and `b[i]` must be below `2^32 * q`. Two
+/// outputs of [forward] satisfy this, and so do seven products of a polynomial below `q` with an
+/// output of [forward]. The values of `output` are below `q`.
 ///
 /// # Panics
 ///
@@ -369,8 +396,8 @@ pub fn dot<S: Simd>(simd: S, a: &[Poly], b: &[Poly], output: &mut Poly) {
         |simd: S| {
             let lanes = S::U32_LANES;
             for (index, output) in output.0.chunks_exact_mut(lanes).enumerate() {
-                // Sum the 64-bit products of the even and of the odd lanes. The bound on the
-                // inputs keeps each sum below `2^32 * q`.
+                // Sum the 64-bit products of the even and of the odd lanes. The bound on the inputs
+                // keeps each sum below `2^32 * q`.
                 let mut even = simd.u64_splat(0);
                 let mut odd = simd.u64_splat(0);
                 for (a, b) in a.iter().zip(b) {
@@ -379,6 +406,10 @@ pub fn dot<S: Simd>(simd: S, a: &[Poly], b: &[Poly], output: &mut Poly) {
                     even = simd.u64_add(even, simd.u32_mul_even(x, y));
                     odd = simd.u64_add(odd, simd.u32_mul_odd(x, y));
                 }
+                // Montgomery reduction clears the low word of each sum and leaves its result in the
+                // high word. The shift moves the result of an even lane down to that lane. The
+                // result of an odd lane already sits in that lane, above a zero word, so an OR
+                // joins the two.
                 let reduced = simd.u64_or(
                     simd.u64_shr::<32>(montgomery(simd, even)),
                     montgomery(simd, odd),
@@ -389,22 +420,22 @@ pub fn dot<S: Simd>(simd: S, a: &[Poly], b: &[Poly], output: &mut Poly) {
     )
 }
 
-/// Adds to each lane of `sum` the multiple of `q` that clears its low word (Montgomery
-/// reduction).
+/// Adds to each lane of `sum` the multiple of `q` that clears its low word (Montgomery reduction).
 ///
-/// For a lane below `2^32 * q`, the high word of the result is congruent to `2^-32` times the
-/// lane and is below `2q`.
+/// For a lane below `2^32 * q`, the high word of the result is congruent to `2^-32` times the lane
+/// and is below `2q`.
 #[inline(always)]
 fn montgomery<S: Simd>(simd: S, sum: S::U64) -> S::U64 {
-    // Only the product in the low word of each quadword, an even lane, is used.
+    // The multiple of a 64-bit lane is the product in its low word, an even 32-bit lane.
+    // `u32_mul_even` reads only the even lanes, so the products in the odd lanes do no harm.
     let multiple = simd.u32_mul(simd.u64_as_u32(sum), simd.u32_splat(NEG_Q_INV));
     simd.u64_add(sum, simd.u32_mul_even(multiple, simd.u32_splat(Q)))
 }
 
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz {
-    //! Checks of the transforms against the algorithms of FIPS 204 written with one reduction
-    //! per operation.
+    //! Checks of the transforms against the algorithms of FIPS 204 written with one reduction per
+    //! operation.
 
     use super::*;
     use crate::native::{
@@ -558,8 +589,8 @@ pub mod fuzz {
                     assert_eq!(output.0, expected.map(|value| field::mul(value, field::R)));
                 }
                 Self::Dot => {
-                    // Either one product of two outputs of the forward transform, or up to
-                    // seven products of a canonical polynomial with such an output.
+                    // Either one product of two outputs of the forward transform, or up to seven
+                    // products of a canonical polynomial with such an output.
                     let (terms, bound) = if u.arbitrary()? {
                         (1, FORWARD_BOUND)
                     } else {
@@ -598,8 +629,9 @@ pub mod fuzz {
 
         /// Checks a butterfly of [forward] that subtracts a product above `q` from zero.
         ///
-        /// Shoup's quotient is one short for the inverse of a factor, so the product is `q + 1`
-        /// and only an offset above `q` keeps the difference from wrapping.
+        /// For the inverse of a factor, Shoup's quotient is one below the quotient of the product
+        /// by `q`, so the product comes out as `q + 1`. Only an offset above `q` keeps the
+        /// difference from wrapping.
         #[test]
         fn forward_subtracts_product_above_q() {
             let factor = ZETAS[1];
@@ -610,8 +642,8 @@ pub mod fuzz {
                 u64::from(Q) + 1
             );
 
-            // The first level multiplies the high half by the factor and subtracts the
-            // products from the low half.
+            // The first level multiplies the high half by the factor and subtracts the products
+            // from the low half.
             let mut input = Poly::ZERO;
             input.0[N / 2..].fill(inverse);
             check_forward(input);

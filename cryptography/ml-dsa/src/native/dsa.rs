@@ -1,5 +1,32 @@
 //! Key generation, signing, and verification (FIPS 204, Section 6).
-
+//!
+//! # Scheme
+//!
+//! A key pair starts from a matrix `A` of `K` rows and `L` columns of polynomials, and from two
+//! vectors `s1` and `s2` whose coefficients are between `-eta` and `eta`. Key generation computes
+//! `t = A * s1 + s2` and splits each coefficient of `t` into its low `d` bits `t0` and the bits
+//! above them `t1`. The public key holds `t1` and the seed `rho` of `A`. The private key holds
+//! `s1`, `s2`, and `t0`.
+//!
+//! A signer draws a mask `y`, computes `w = A * y`, and hashes the message and the high bits `w1`
+//! of `w` into the challenge hash `c~`. The hash expands to the challenge `c`, a polynomial with
+//! `tau` coefficients of `1` or `-1`. The signature holds `c~`, the response `z = y + c * s1`, and
+//! a hint.
+//!
+//! A verifier computes `A * z - c * t1 * 2^d`, which equals `w - c * s2 + c * t0`. The hint tells
+//! the verifier where `c * t0` changed the high bits, so the verifier recovers `w1`. It accepts if
+//! the hash of the message and `w1` is `c~`.
+//!
+//! A signer checks every mask before it returns a signature. `z` must be within a bound under which
+//! its distribution does not depend on `s1`. Subtracting `c * s2` must leave the high bits of `w`
+//! as they are. `c * t0` must be small enough for a hint to correct it, and the hint must mark at
+//! most `omega` coefficients. The signer drops a mask that fails a check and draws the next one.
+//!
+//! # Representation
+//!
+//! [SigningKey] holds `A`, `s1`, `s2`, and `t0` in the domain of the NTT, where two polynomials
+//! multiply value by value. In each attempt the signer transforms `y` and `c`, multiplies in that
+//! domain, and transforms each product back.
 #[cfg(test)]
 use super::field::Q;
 use super::{
@@ -18,8 +45,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// Length in bytes of the seed `xi` that a key pair expands from.
 pub const SEED: usize = 32;
 
-/// Bits of an encoded coefficient of `t1`: a coefficient is below `q < 2^23`, and `t1` drops
-/// its low `d` bits.
+/// Bits of an encoded coefficient of `t1`: a coefficient is below `q < 2^23`, and `t1` drops its
+/// low `d` bits.
 const T1_BITS: u32 = 23 - D;
 
 /// Length in bytes of the longest challenge hash, that of ML-DSA-87.
@@ -49,8 +76,7 @@ pub struct SigningKey<const K: usize, const L: usize> {
     #[zeroize(skip)]
     a: Box<[[Poly; L]]>,
 
-    /// The transforms of the private vectors `s1`, `s2`, and `t0`, as [ntt::forward] returns
-    /// them.
+    /// The transforms of the private vectors `s1`, `s2`, and `t0`, as [ntt::forward] returns them.
     s1: [Poly; L],
     s2: [Poly; K],
     t0: [Poly; K],
@@ -67,9 +93,9 @@ fn h<S: Simd, const LEN: usize>(simd: S, parts: &[&[u8]]) -> [u8; LEN] {
     output
 }
 
-/// Returns the message representative `mu`, the hash of `tr` and of the message that pure
-/// ML-DSA signs: a zero byte, the length of the context, the context, and the message (FIPS 204,
-/// Algorithm 2).
+/// Returns the message representative `mu`, the hash of `tr` and of the message that pure ML-DSA
+/// signs. Algorithm 2 of FIPS 204 forms that message from a zero byte, the length of the context,
+/// the context, and the message. Algorithm 7 hashes it with `tr`.
 ///
 /// # Panics
 ///
@@ -80,14 +106,15 @@ fn representative<S: Simd>(simd: S, tr: &[u8; 64], context: &[u8], message: &[u8
     h(simd, &[tr, &[0, context_length], context, message])
 }
 
-/// Fills `challenge` with the challenge hash `c~`, which commits to the message and to the
-/// high bits `w1`.
+/// Fills `challenge` with the challenge hash `c~`, which commits to the message and to the high
+/// bits `w1`.
 ///
-/// The `w1` of a signer is secret until its attempt passes the checks, so the buffer that
-/// holds its encoding is zeroized.
+/// The `w1` of a signer is secret until its attempt passes the checks, so the function zeroizes the
+/// buffer that holds its encoding.
 fn commit<S: Simd, P: Parameters>(simd: S, mu: &[u8; 64], w1: &[Poly], challenge: &mut [u8]) {
     let mut shake = Shake::<SHAKE256>::new();
     shake.absorb(simd, mu);
+    // Six bits is the widest coefficient of w1, that of ML-DSA-44.
     let mut encoded = [0; N * 6 / 8];
     let encoded = &mut encoded[..N * P::W1_BITS as usize / 8];
     for w1 in w1 {
@@ -98,17 +125,18 @@ fn commit<S: Simd, P: Parameters>(simd: S, mu: &[u8; 64], w1: &[Poly], challenge
     shake.finish().squeeze(simd, challenge);
 }
 
-/// Returns a matrix of `K` rows of zeros, which lives on the heap because it is too large for
-/// the stack of some targets.
+/// Returns a matrix of `K` rows of zeros, which lives on the heap because it is too large for the
+/// stack of some targets.
 fn matrix<const K: usize, const L: usize>() -> Box<[[Poly; L]]> {
     vec![[Poly::ZERO; L]; K].into_boxed_slice()
 }
 
-/// Sets each polynomial of `output` to the coefficients of the product of `c` and the
-/// polynomial of `vector` at the same position, both of which are in the domain of the NTT.
+/// Multiplies `c` by each polynomial of `vector` and writes the coefficients of the product to the
+/// polynomial of `output` at the same position.
 ///
-/// The coefficients are below `q` and carry no factor: [ntt::inverse] multiplies by the
-/// `2^32` that [ntt::dot] divides by.
+/// `c` and the polynomials of `vector` are outputs of [ntt::forward], below `17q`, and [ntt::dot]
+/// accepts the product of two such values. The coefficients written are below `q`. They carry no
+/// factor of `2^32`, because [ntt::inverse] multiplies by the factor that [ntt::dot] divides by.
 fn multiply<S: Simd>(simd: S, c: &Poly, vector: &[Poly], output: &mut [Poly]) {
     for (factor, output) in vector.iter().zip(output.iter_mut()) {
         ntt::dot(
@@ -128,19 +156,21 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
 ) -> (SigningKey<K, L>, Vec<u8>) {
     const { assert!(K == P::K && L == P::L) };
 
-    // Split the hash of the seed into the seeds of the matrix, of the private vectors, and of
-    // the masks.
+    // Split the hash of the seed into the seeds of the matrix, of the private vectors, and of the
+    // masks.
     let seeds = Zeroizing::new(h::<S, 128>(simd, &[xi, &[K as u8, L as u8]]));
     let (rho, seeds) = seeds
         .split_first_chunk::<32>()
-        .expect("the hash holds 128 bytes");
+        .expect("the hash of the seed must hold 128 bytes");
     let (rho_prime, key) = seeds
         .split_first_chunk::<64>()
-        .expect("the hash holds 128 bytes");
+        .expect("the hash of the seed must hold 128 bytes");
     let mut key = SigningKey {
         #[cfg(test)]
         rho: *rho,
-        key: key.try_into().expect("the hash holds 128 bytes"),
+        key: key
+            .try_into()
+            .expect("the hash of the seed must hold 128 bytes"),
         tr: [0; 64],
         a: matrix::<K, L>(),
         s1: [Poly::ZERO; L],
@@ -150,8 +180,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
     sample::expand_a(simd, rho, &mut key.a);
     sample::expand_s::<S, P>(simd, rho_prime, &mut key.s1, &mut key.s2);
 
-    // t = A * s1 + s2. The public key holds its high bits t1 and the private key its low bits
-    // t0.
+    // t = A * s1 + s2. The public key holds its high bits t1 and the private key its low bits t0.
     ntt::forward(simd, &mut key.s1);
     for (row, t) in key.a.iter().zip(key.t0.iter_mut()) {
         ntt::dot(simd, row, &key.s1, t);
@@ -174,18 +203,18 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
     (key, public_key)
 }
 
-/// Signs `message` under `context` with the deterministic variant of pure ML-DSA and returns
-/// the encoded signature (FIPS 204, Algorithms 2 and 7).
+/// Signs `message` under `context` with the deterministic variant of pure ML-DSA and returns the
+/// encoded signature (FIPS 204, Algorithms 2 and 7).
 ///
-/// The time taken depends on how many masks the loop rejects, on which check rejects each, and
-/// on the challenge of each attempt. The arithmetic on the private key and on a mask takes
-/// time that does not depend on their values.
+/// The time taken depends on how many masks the loop rejects, on which check rejects each, and on
+/// the challenge of each attempt. The arithmetic on the private key and on a mask takes time that
+/// does not depend on their values.
 ///
 /// # Panics
 ///
 /// Panics if `context` holds more than 255 bytes, or if none of the attempts that the 16-bit
-/// counter of FIPS 204 numbers passes the checks. The counter numbers more than 9000 attempts,
-/// and 814 attempts all fail with probability below `2^-256` (FIPS 204, Appendix C).
+/// counter of FIPS 204 numbers passes the checks. The counter numbers more than 9000 attempts, and
+/// 814 attempts all fail with probability below `2^-256` (FIPS 204, Appendix C).
 pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     simd: S,
     key: &SigningKey<K, L>,
@@ -194,11 +223,13 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
 ) -> Vec<u8> {
     const { assert!(K == P::K && L == P::L) };
     let mu = representative(simd, &key.tr, context, message);
+    // The seed `rho''` of FIPS 204, which every mask of this signature expands from.
     let mask_seed = Zeroizing::new(h::<S, 64>(simd, &[&key.key, &RND, &mu]));
 
-    // A mask and every value computed from it are secret, so the buffers that hold them are
-    // zeroized. `z`, `w1`, and `hint` are not: each attempt overwrites them, and the signature
-    // discloses those of the last attempt.
+    // A mask and every value computed from it are secret, so signing zeroizes the buffers that hold
+    // them, with three exceptions. Each attempt overwrites `z` and `w1`, and each attempt that
+    // reaches the hint overwrites `hint`. A signature reveals the three of the attempt that passed:
+    // it holds `z` and the hint, and any verifier recomputes `w1`.
     let mut masks = Zeroizing::new(vec![0; L * sample::MASK_BYTES]);
     let (masks, _) = masks.as_chunks_mut::<{ sample::MASK_BYTES }>();
     let mut y = Zeroizing::new([Poly::ZERO; L]);
@@ -212,7 +243,8 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let challenge = &mut challenge[..P::CHALLENGE];
     let mut c = Zeroizing::new(Poly::ZERO);
 
-    // Each attempt numbers its `L` masks from `kappa`.
+    // Each attempt numbers the `L` polynomials of its mask from `kappa`. The loop ends while
+    // `kappa + L - 1` still fits the 16 bits of the counter, so no two attempts draw the same mask.
     for kappa in (0..=u16::MAX - (L as u16 - 1)).step_by(L) {
         // Commit to a fresh mask y with the high bits of w = A * y.
         sample::expand_mask::<S, P>(simd, &mask_seed, kappa, &mut *y, masks);
@@ -248,6 +280,8 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
         if poly::norm(simd, ct0) >= P::GAMMA2 {
             continue;
         }
+        // The hint marks where adding c * t0 to r = w - c * s2 changes the high bits, which is
+        // MakeHint(-c * t0, w - c * s2 + c * t0) of Algorithm 7.
         if round::make_hint::<S, P>(simd, &*r, ct0, &mut hint) > P::OMEGA {
             continue;
         }
@@ -263,11 +297,11 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
         encode::pack_hint(&hint, P::OMEGA, encoded_hint);
         return signature;
     }
-    panic!("a mask must pass the checks before the counter of masks overflows");
+    panic!("a mask must pass the checks within the range of the 16-bit counter");
 }
 
-/// Verifies `signature` over `message` under `context` with pure ML-DSA (FIPS 204, Algorithms 3
-/// and 8).
+/// Verifies `signature` over `message` under `context` with pure ML-DSA (FIPS 204, Algorithms 3 and
+/// 8).
 ///
 /// # Panics
 ///
@@ -284,7 +318,8 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     assert_eq!(public_key.len(), P::PUBLIC_KEY);
     assert_eq!(signature.len(), P::SIGNATURE);
 
-    // Decode the signature. Any bytes decode to a challenge hash and a z, but not to a hint.
+    // Decode the signature. Any bytes decode to a challenge hash and to a z. A hint decodes only
+    // from its one encoding.
     let (challenge, encoded) = signature.split_at(P::CHALLENGE);
     let (encoded_z, encoded_hint) = encoded.split_at(L * N * P::Z_BITS as usize / 8);
     let mut z = [Poly::ZERO; L];
@@ -300,10 +335,12 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
         return false;
     }
 
-    // Decode the public key, any bytes of which decode, and scale t1 back by 2^d.
+    // Decode the public key, any bytes of which decode, and scale t1 back by 2^d. A coefficient of
+    // t1 is below 2^10, so the scaled coefficient is at most (2^10 - 1) * 2^13 = q - 1, which
+    // ntt::forward accepts.
     let (rho, encoded) = public_key
         .split_first_chunk::<32>()
-        .expect("a public key starts with its seed");
+        .expect("a public key must start with the 32 bytes of its seed");
     let mut t1 = [Poly::ZERO; K];
     for (t1, encoded) in t1.iter_mut().zip(encoded.as_chunks::<{ N * 10 / 8 }>().0) {
         encode::unpack(encoded, T1_BITS, t1);
@@ -330,6 +367,8 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
             core::slice::from_ref(t1),
             &mut product,
         );
+        // Both products carry the factor 2^-32 of ntt::dot, so their difference does too, and
+        // ntt::inverse removes it.
         poly::sub(
             simd,
             core::slice::from_mut(w),
@@ -444,8 +483,8 @@ pub mod fuzz {
     use arbitrary::{Arbitrary, Unstructured};
     use core::marker::PhantomData;
 
-    /// Generates a key from a seed, signs a message, and verifies the signature and a change
-    /// of it.
+    /// Generates a key from a seed, signs a message, and verifies the signature and the signature
+    /// with one bit flipped.
     #[derive(Debug)]
     struct Scheme<P, const K: usize, const L: usize> {
         seed: [u8; SEED],
@@ -458,7 +497,8 @@ pub mod fuzz {
     }
 
     impl<P: Parameters, const K: usize, const L: usize> Kernel for Scheme<P, K, L> {
-        /// The public key, the signature, and whether the signature and its change verify.
+        /// The public key, the signature, and whether the signature and the signature with one bit
+        /// flipped verify.
         type Output = (Vec<u8>, Vec<u8>, bool, bool);
 
         fn run<S: Simd>(&self, simd: S) -> Self::Output {
@@ -493,7 +533,8 @@ pub mod fuzz {
             })
         }
 
-        /// Checks that every backend agrees, accepts the signature, and rejects its change.
+        /// Checks that every backend agrees, accepts the signature, and rejects the signature with
+        /// one bit flipped.
         fn check(self) {
             let (public_key, signature, valid, changed) = backends::run(&self);
             assert_eq!(public_key.len(), P::PUBLIC_KEY);
@@ -533,12 +574,13 @@ pub mod fuzz {
         use commonware_invariants::minifuzz;
         use commonware_simd::emulated::EmulatedScalar;
 
-        /// Checks that verification accepts a `z` whose largest coefficient is one below
-        /// `gamma1 - beta` and rejects one that reaches it, as the `ml-dsa` crate does.
+        /// Checks that verification accepts a `z` whose infinity norm is one below `gamma1 - beta`
+        /// and rejects a `z` whose norm reaches it, as the `ml-dsa` crate does.
         ///
-        /// A signer never writes the second signature, so the test forges both under the
-        /// public key of the private key whose vectors are zero. Under that key, `w` is
-        /// `A * z` and the hint is empty, so any `z` signs with the hash of its high bits.
+        /// A signer never writes the second signature, so the test builds both under the public key
+        /// of the private key whose vectors are zero. Under that key, `w` is `A * z` and the hint
+        /// is empty, so the challenge hash of any `z` is the hash of the message and the high bits
+        /// of `A * z`.
         fn verifies_z_below_bound<P: Parameters, const K: usize, const L: usize>()
         where
             RustCrypto: Backend<P>,

@@ -1,15 +1,18 @@
 //! Encodings of polynomials and hints as bytes (FIPS 204, Section 7.1).
 //!
 //! A polynomial encodes as its 256 coefficients in a fixed number of bits each, the first
-//! coefficient in the lowest bits of the first byte.
-
+//! coefficient in the lowest bits of the first byte. The kernels encode and decode a group of
+//! coefficients at a time: the fewest coefficients whose bits fill whole bytes, which one 128-bit
+//! integer holds.
+//!
+//! A hint marks few of its coefficients, so it encodes as the list of the positions it marks.
 use super::{
     field::Q,
     poly::{N, Poly},
 };
 
-/// Returns the residue below `q` of `bound - value`, for a `bound` below `q` and a `value` at
-/// most `q`. The time taken does not depend on `bound` or `value`.
+/// Returns the residue below `q` of `bound - value`, for a `bound` below `q` and a `value` at most
+/// `q`. The time taken does not depend on `bound` or `value`.
 const fn mirror(bound: u32, value: u32) -> u32 {
     let difference = bound.wrapping_sub(value);
 
@@ -29,7 +32,7 @@ const fn group(bits: u32) -> (usize, usize) {
     (coefficients, coefficients * bits as usize / 8)
 }
 
-/// Writes the low `bits` bits of `map` of each of the `values` to `bytes`.
+/// Applies `map` to each of the `values` and writes the low `bits` bits of each result to `bytes`.
 ///
 /// A caller that passes a constant for `bits` gets a loop of constant shifts.
 ///
@@ -55,8 +58,8 @@ fn pack_bits(values: &[u32; N], bits: u32, bytes: &mut [u8], map: impl Fn(u32) -
     }
 }
 
-/// Reads one value of `bits` bits from `bytes` into each of the `values`, and replaces it with
-/// `map` of it.
+/// Reads a number of `bits` bits from `bytes` for each of the `values`, and sets the value to `map`
+/// of that number.
 ///
 /// A caller that passes a constant for `bits` gets a loop of constant shifts.
 ///
@@ -116,8 +119,8 @@ pub fn pack_signed(poly: &Poly, bound: u32, bits: u32, bytes: &mut [u8]) {
 
 /// Decodes a polynomial that [pack_signed] encoded (FIPS 204, Algorithm 19).
 ///
-/// Any bytes decode, to coefficients at most `bound` and above `bound - 2^bits`. The time taken
-/// does not depend on the bytes.
+/// Any bytes of the right length decode, to coefficients above `bound - 2^bits` and at most
+/// `bound`. The time taken does not depend on the bytes.
 ///
 /// # Panics
 ///
@@ -129,13 +132,13 @@ pub fn unpack_signed(bytes: &[u8], bound: u32, bits: u32, poly: &mut Poly) {
 
 /// Encodes a hint that marks at most `omega` coefficients (FIPS 204, Algorithm 20).
 ///
-/// The first `omega` bytes list the marked positions of each polynomial in turn, and one more
-/// byte per polynomial counts the positions listed up to its end.
+/// The first `omega` bytes list the marked positions, one polynomial after another. One more byte
+/// per polynomial counts the positions listed for that polynomial and the ones before it.
 ///
 /// # Panics
 ///
-/// Panics if `bytes` does not hold `omega` bytes and one per polynomial, or if the hint marks
-/// more than `omega` coefficients.
+/// Panics if `bytes` does not hold `omega` bytes and one per polynomial, or if the hint marks more
+/// than `omega` coefficients.
 pub fn pack_hint(hint: &[Poly], omega: usize, bytes: &mut [u8]) {
     assert_eq!(bytes.len(), omega + hint.len());
     bytes.fill(0);
@@ -150,11 +153,11 @@ pub fn pack_hint(hint: &[Poly], omega: usize, bytes: &mut [u8]) {
     }
 }
 
-/// Decodes a hint, or returns false if `bytes` is not the encoding of one (FIPS 204, Algorithm
-/// 21).
+/// Decodes a hint, or returns false if `bytes` is not the encoding of one (FIPS 204, Algorithm 21).
+/// After a false return, `hint` holds part of a decoding and must not be used.
 ///
-/// Only the output of [pack_hint] decodes: positions increase within a polynomial, counts do
-/// not decrease, and unused bytes are zero.
+/// Only the output of [pack_hint] decodes: positions increase within a polynomial, counts do not
+/// decrease, and unused bytes are zero.
 ///
 /// # Panics
 ///
@@ -165,10 +168,14 @@ pub fn unpack_hint(bytes: &[u8], omega: usize, hint: &mut [Poly]) -> bool {
     let mut listed = 0;
     for (hint, &count) in hint.iter_mut().zip(counts) {
         *hint = Poly::ZERO;
+        // A count is the number of positions listed up to the end of its polynomial, so it is at
+        // least the count before it and at most `omega`.
         let count = usize::from(count);
         if count < listed || count > omega {
             return false;
         }
+
+        // Positions increase within a polynomial, so that a hint has only one encoding.
         let positions = &positions[listed..count];
         if !positions.is_sorted_by(|a, b| a < b) {
             return false;
@@ -178,6 +185,8 @@ pub fn unpack_hint(bytes: &[u8], omega: usize, hint: &mut [Poly]) -> bool {
         }
         listed = count;
     }
+
+    // The bytes after the last position are zero, so that a hint has only one encoding.
     positions[listed..].iter().all(|&position| position == 0)
 }
 
@@ -188,17 +197,16 @@ pub mod fuzz {
     use super::*;
     use arbitrary::{Arbitrary, Unstructured};
 
-    /// The pairs of `bound` and `bits` that ML-DSA encodes signed coefficients with: `s1` and
-    /// `s2` for either `eta`, `t0`, and `z` for either `gamma1`.
+    /// The pairs of `bound` and `bits` that ML-DSA encodes signed coefficients with: `s1` and `s2`
+    /// for either `eta`, `t0`, and `z` for either `gamma1`.
     const SIGNED: [(u32, u32); 5] = [(2, 3), (4, 4), (1 << 12, 13), (1 << 17, 18), (1 << 19, 20)];
 
     /// The numbers of bits that ML-DSA encodes unsigned coefficients with: `w1` for either
     /// `gamma2`, and `t1`.
     const UNSIGNED: [u32; 3] = [4, 6, 10];
 
-    /// Returns the bytes whose bits are the low `bits` bits of each value in turn, lowest bit
-    /// first (`BitsToBytes` of the concatenation of `IntegerToBits`, FIPS 204, Algorithms 9
-    /// and 12).
+    /// Returns the bytes whose bits are the low `bits` bits of each value in turn, lowest bit first
+    /// (`BitsToBytes` of the concatenation of `IntegerToBits`, FIPS 204, Algorithms 9 and 12).
     fn reference_pack(values: &[u32; N], bits: u32) -> Vec<u8> {
         let mut bytes = vec![0; N * bits as usize / 8];
         let bit_values = values
@@ -213,8 +221,7 @@ pub mod fuzz {
     /// A check of the encodings.
     #[derive(Debug, Arbitrary)]
     pub enum Plan {
-        /// Check that [unpack] reads the bits FIPS 204 specifies and that [pack] writes them
-        /// back.
+        /// Check that [unpack] reads the bits FIPS 204 specifies and that [pack] writes them back.
         Unsigned,
         /// Check that [unpack_signed] reads `bound` minus the bits FIPS 204 specifies and that
         /// [pack_signed] writes them back.
@@ -269,7 +276,7 @@ pub mod fuzz {
                         bytes[u.choose_index(OMEGA + K)?] = u.arbitrary()?;
                     }
 
-                    // An encoding that decodes is the one encoding of its hint.
+                    // If the bytes decode, encoding the hint must give the same bytes.
                     if unpack_hint(&bytes, OMEGA, &mut hint) {
                         let mut packed = [0; OMEGA + K];
                         pack_hint(&hint, OMEGA, &mut packed);

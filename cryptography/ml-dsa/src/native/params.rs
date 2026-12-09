@@ -31,7 +31,7 @@ pub trait Parameters: 'static {
     /// Half the width of the range that the low bits of a coefficient span (`gamma2`).
     const GAMMA2: u32;
 
-    /// Most coefficients that the hint of a signature marks (`omega`).
+    /// Largest number of coefficients that the hint of a signature marks (`omega`).
     const OMEGA: usize;
 
     /// Bound on the coefficients of the mask `y` (`gamma1`).
@@ -96,8 +96,8 @@ mod tests {
     use crate::{PublicKey, Signature};
     use commonware_codec::FixedSize as _;
 
-    /// Checks the sizes derived from each parameter set against the sizes of the public types
-    /// and against Table 1 of FIPS 204.
+    /// Checks the sizes derived from each parameter set against the sizes of the public types and
+    /// against Table 1 of FIPS 204.
     #[test]
     fn derived() {
         assert_eq!(MlDsa44::PUBLIC_KEY, PublicKey::<MlDsa44>::SIZE);
