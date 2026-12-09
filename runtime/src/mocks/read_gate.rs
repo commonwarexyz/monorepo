@@ -145,21 +145,7 @@ impl<E: crate::Storage> crate::Storage for ReadGateContext<E> {
         ))
     }
 
-    async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-        self.inner.remove(partition, name).await
-    }
-
-    async fn start_remove_many(
-        &self,
-        removals: Vec<(String, Vec<u8>)>,
-        after: Option<crate::Removal>,
-    ) -> crate::Removal {
-        self.inner.start_remove_many(removals, after).await
-    }
-
-    async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-        self.inner.scan(partition).await
-    }
+    forward_remove_and_scan!();
 }
 
 /// Blob wrapper that parks selected reads before handing them to storage.
