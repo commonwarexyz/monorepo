@@ -597,9 +597,11 @@ impl<B: Blob> Writer<B> {
     /// page cache, and never cache it again. This applies to every handle to the blob, not only
     /// this one.
     ///
-    /// The bytes are not deleted and stay readable, but reads of them bypass the cache. The offset
-    /// only moves forward: a prune at or below an earlier one does nothing. A prune can return
-    /// while an earlier prune of the same blob is still removing lower pages.
+    /// The bytes are not deleted and stay readable, but reads of them bypass the cache. Only whole
+    /// pages are dropped, so a prune does nothing unless it covers a page no earlier prune covered.
+    /// A prune at or below an earlier offset, or to a higher offset in the same page, has no
+    /// effect. A prune can return while an earlier prune of the same blob is still removing lower
+    /// pages.
     ///
     /// The call is synchronous and performs no I/O. Its cost is bounded by the size of the cache.
     pub fn prune(&self, offset: u64) {

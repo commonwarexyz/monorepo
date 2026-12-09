@@ -50,7 +50,7 @@ use super::{
     CHECKSUM_SIZE, WarmError, get_page_with_checksum_from_blob, physical_page,
     validate_physical_page,
 };
-use crate::{BLOB_PAGE_SIZE, Blob, Error, IoBuf, IoBufMut, ReadOptions};
+use crate::{BLOB_PAGE_SIZE, Blob, Error, IoBuf, IoBufMut, IoBufsMut, ReadOptions};
 use ahash::{AHashMap, AHashSet};
 use commonware_utils::{
     Widen, cache,
@@ -256,9 +256,7 @@ impl Batch {
                 let Some(&page_num) = self.pages.get(index) else {
                     return Err(Error::ReadFailed);
                 };
-                let page = validate_physical_page(bufs.coalesce())
-                    .and_then(|(page, _)| cacheable_page(page, page_num, page_size))
-                    .inspect_err(|err| error!(page_num, ?err, "Batched page failed validation"));
+                let page = validated_page(bufs, page_num, page_size);
                 self.publish(&cache, index, page)?;
             }
             if self.state.lock().joiners.iter().any(Option::is_some) {
@@ -1164,9 +1162,7 @@ impl CacheRef {
                 return Err(Error::ReadFailed);
             };
             let page_num = pieces[0].0;
-            let page = validate_physical_page(bufs.coalesce())
-                .and_then(|(page, _)| cacheable_page(page, page_num, self.page_size))
-                .inspect_err(|err| error!(page_num, ?err, "Uncached page failed validation"))?;
+            let page = validated_page(bufs, page_num, self.page_size)?;
             copy_page(page.as_ref(), pieces);
         }
         if pages.iter().any(Option::is_some) {
@@ -1940,9 +1936,14 @@ impl PageLease {
                 .await;
         }
         let pruned_len: u64 = Widen::widen(pruned.len());
+        let uncached = self
+            .cache_ref
+            .read_uncached(blob.as_ref(), [(pruned, offset)]);
+        if buf.is_empty() {
+            return uncached.await;
+        }
         futures::try_join!(
-            self.cache_ref
-                .read_uncached(blob.as_ref(), [(pruned, offset)]),
+            uncached,
             self.cache_ref
                 .read_after_miss(blob, self.id, buf, offset + pruned_len),
         )?;
@@ -2040,6 +2041,15 @@ async fn fetch_cacheable_page(
     let (page, _) =
         get_page_with_checksum_from_blob(blob, page_num, width, ReadOptions::DONT_CACHE).await?;
     cacheable_page(page, page_num, page_size)
+}
+
+/// Validate the physical page `bufs` that [Blob::read_many] yielded for page `page_num` and return
+/// its logical bytes, logging a page that fails validation. Rejects a partial page, like
+/// [cacheable_page].
+fn validated_page(bufs: IoBufsMut, page_num: u64, page_size: NonZeroU16) -> Result<IoBuf, Error> {
+    validate_physical_page(bufs.coalesce())
+        .and_then(|(page, _)| cacheable_page(page, page_num, page_size))
+        .inspect_err(|err| error!(page_num, ?err, "Page read from blob failed validation"))
 }
 
 /// Return a validated page's logical bytes, rejecting partial pages because cache entries must
@@ -6063,6 +6073,54 @@ mod tests {
                     blob.reads_of(page as usize),
                     usize::from([0, 2, 3, 5].contains(&page))
                 );
+            }
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
+    #[rstest]
+    #[case::read(false)]
+    #[case::read_ranges(true)]
+    fn test_prune_during_read_keeps_pruned_pages_out(#[case] batched: bool) {
+        deterministic::Runner::default().start(|_| async move {
+            const PAGES: u64 = 4;
+            const BOUND: u64 = 3;
+            let (blob, mut opens) = GatedBlob::new(PAGES as usize);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            let view = full_view(&blob, &lease, PAGES);
+
+            // The read starts before the prune, so it reads every page through the cache.
+            let page_len = PAGE_SIZE.get() as usize;
+            let mut buf = vec![0u8; PAGES as usize * page_len];
+            {
+                let mut read = pin!(async {
+                    if batched {
+                        let ranges: Vec<_> = (0..PAGES)
+                            .map(|page| (page * PAGE_SIZE_U64, page_len))
+                            .collect();
+                        view.read_ranges_into(&mut buf, &ranges).await.map(|_| ())
+                    } else {
+                        view.read_into(&mut buf, 0).await
+                    }
+                });
+                assert!(poll!(read.as_mut()).is_pending());
+                assert_eq!(blob.reads_of(0), 1);
+
+                // Prune while the read of page 0 is in flight, then let every read finish.
+                lease.evict(BOUND * PAGE_SIZE_U64);
+                open(&mut opens);
+                read.await.unwrap();
+            }
+            for (i, byte) in buf.iter().enumerate() {
+                assert_eq!(*byte, (i / page_len) as u8, "byte {i}");
+            }
+
+            // Only the page at the bound was cached.
+            for page in 0..PAGES {
+                assert_eq!(is_cached(&cache_ref, id, page), page == BOUND);
+                assert_eq!(blob.reads_of(page as usize), 1);
             }
             cache_ref.cache.read().check_residency();
         });
