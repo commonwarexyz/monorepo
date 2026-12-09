@@ -1798,10 +1798,9 @@ mod tests {
                 .expect("listen task failed")
                 .expect("listen failed");
 
-            let (tracker_tx, _tracker_rx) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
-                context.child("tracker"),
-                NZUsize!(10),
-            );
+            let (tracker_tx, _tracker_rx) = mailbox::new::<
+                tracker::Message<PublicKey, Suite, Signature>,
+            >(context.child("tracker"), NZUsize!(10));
             let tracker = tracker::Mailbox::new(tracker_tx);
             let cfg = default_peer_config(context.child("config"), remote_signer.clone(), 10);
             let (peer_actor, peer_mailbox, _relay) = Actor::new(context.child("actor"), cfg);
@@ -1833,12 +1832,12 @@ mod tests {
 
             // Before kill, the reader accepts the remote greeting and delivers inbound data.
             local_sender
-                .send(types::Payload::<PublicKey>::Greeting(peer_greeting).encode())
+                .send(types::Payload::<PublicKey, Signature>::Greeting(peer_greeting).encode())
                 .await
                 .unwrap();
             local_sender
                 .send(
-                    types::Payload::<PublicKey>::Data(Data {
+                    types::Payload::<PublicKey, Signature>::Data(Data {
                         channel: 0,
                         message: IoBuf::from(b"before"),
                     })
@@ -1860,7 +1859,7 @@ mod tests {
             // Inbound frames sent after kill are never delivered.
             let _ = local_sender
                 .send(
-                    types::Payload::<PublicKey>::Data(Data {
+                    types::Payload::<PublicKey, Signature>::Data(Data {
                         channel: 0,
                         message: IoBuf::from(b"after"),
                     })
