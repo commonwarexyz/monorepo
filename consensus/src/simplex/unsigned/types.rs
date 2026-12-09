@@ -1,8 +1,15 @@
 //! Core types, wire statement batches, and journal records for signature-free Simplex.
 
+#[cfg(feature = "arbitrary")]
+use crate::simplex::unsigned::scheme::ArbitrarySignature;
 use crate::{
     Epochable, Viewable,
-    simplex::{types::Proposal, unsigned::scheme::Certificate},
+    simplex::{
+        types::{Finalization, Proposal},
+        unsigned::scheme::{
+            Certificate, FinalizeSignature, Finalizer, Never, Scheme, Signature, Unsigned,
+        },
+    },
     types::{Epoch, Round, View},
 };
 #[cfg(feature = "arbitrary")]
@@ -12,7 +19,9 @@ use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt, Write,
     util::max_items_size,
 };
-use commonware_cryptography::{Digest, Hasher as _, Sha256, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{
+    Digest, Hasher as _, PublicKey, Sha256, sha256::Digest as Sha256Digest,
+};
 use commonware_utils::bitmap::BitMap;
 use core::fmt::{self, Display, Formatter};
 
@@ -255,11 +264,13 @@ where
     }
 }
 
-/// Unsigned consensus vote cast by a participant (six vote kinds, journaled before sending).
+/// Consensus vote cast by a participant (six vote kinds, journaled before sending).
 ///
-/// Votes carry no signer field or signature. Attribution comes from the authenticated peer channel.
+/// Attribution comes from the authenticated peer channel. In the pure variant (`S = Signature`)
+/// every vote carries zero signature bytes. In the signed-finalize variant `Finalize` carries
+/// the sender's signature over `c.id()`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Vote<D: Digest> {
+pub enum Vote<D: Digest, S = Signature> {
     /// Grade-1 vote endorsing a candidate. The leader's own `Notarize` is its proposal.
     Notarize(Candidate<D>),
     /// Grade-2 amplification vote for a candidate.
@@ -271,14 +282,16 @@ pub enum Vote<D: Digest> {
     /// Grade-3 bottom vote confirming a view reached nullification support.
     Nullified(Round),
     /// Finality lock vote for a certified candidate with `Q1` or `notarized` support.
-    Finalize(Candidate<D>),
+    Finalize(Candidate<D>, S),
 }
 
-impl<D: Digest> Vote<D> {
+impl<D: Digest, S> Vote<D, S> {
     /// Returns the round of this vote, whose view selects its journal section.
     pub const fn round(&self) -> Round {
         match self {
-            Self::Notarize(c) | Self::Echo(c) | Self::Notarized(c) | Self::Finalize(c) => c.round,
+            Self::Notarize(c) | Self::Echo(c) | Self::Notarized(c) | Self::Finalize(c, _) => {
+                c.round
+            }
             Self::Nullify(r) | Self::Nullified(r) => *r,
         }
     }
@@ -286,25 +299,27 @@ impl<D: Digest> Vote<D> {
     /// Returns the candidate carried by this vote, or `None` for bottom votes.
     pub const fn candidate(&self) -> Option<&Candidate<D>> {
         match self {
-            Self::Notarize(c) | Self::Echo(c) | Self::Notarized(c) | Self::Finalize(c) => Some(c),
+            Self::Notarize(c) | Self::Echo(c) | Self::Notarized(c) | Self::Finalize(c, _) => {
+                Some(c)
+            }
             Self::Nullify(_) | Self::Nullified(_) => None,
         }
     }
 }
 
-impl<D: Digest> Epochable for Vote<D> {
+impl<D: Digest, S> Epochable for Vote<D, S> {
     fn epoch(&self) -> Epoch {
         self.round().epoch()
     }
 }
 
-impl<D: Digest> Viewable for Vote<D> {
+impl<D: Digest, S> Viewable for Vote<D, S> {
     fn view(&self) -> View {
         self.round().view()
     }
 }
 
-impl<D: Digest> Write for Vote<D> {
+impl<D: Digest, S: Write> Write for Vote<D, S> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Notarize(c) => {
@@ -327,31 +342,31 @@ impl<D: Digest> Write for Vote<D> {
                 4u8.write(writer);
                 r.write(writer);
             }
-            Self::Finalize(c) => {
+            Self::Finalize(c, sig) => {
                 5u8.write(writer);
                 c.write(writer);
+                sig.write(writer);
             }
         }
     }
 }
 
-impl<D: Digest> EncodeSize for Vote<D> {
+impl<D: Digest, S: EncodeSize> EncodeSize for Vote<D, S> {
     fn encode_size(&self) -> usize {
         u8::SIZE
             + match self {
-                Self::Notarize(c) | Self::Echo(c) | Self::Notarized(c) | Self::Finalize(c) => {
-                    c.encode_size()
-                }
+                Self::Notarize(c) | Self::Echo(c) | Self::Notarized(c) => c.encode_size(),
+                Self::Finalize(c, sig) => c.encode_size() + sig.encode_size(),
                 Self::Nullify(r) | Self::Nullified(r) => r.encode_size(),
             }
     }
 }
 
-impl<D: Digest> MaxEncodeSize for Vote<D> {
-    const MAX_ENCODE_SIZE: usize = u8::SIZE + Candidate::<D>::MAX_ENCODE_SIZE;
+impl<D: Digest, S: FinalizeSignature> MaxEncodeSize for Vote<D, S> {
+    const MAX_ENCODE_SIZE: usize = u8::SIZE + Candidate::<D>::MAX_ENCODE_SIZE + S::SIZE;
 }
 
-impl<D: Digest> Read for Vote<D> {
+impl<D: Digest, S: Read<Cfg = ()>> Read for Vote<D, S> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -380,16 +395,21 @@ impl<D: Digest> Read for Vote<D> {
                 }
                 Ok(Self::Nullified(round))
             }
-            5 => Ok(Self::Finalize(Candidate::read(reader)?)),
+            5 => {
+                let candidate = Candidate::read(reader)?;
+                let signature = S::read(reader)?;
+                Ok(Self::Finalize(candidate, signature))
+            }
             _ => Err(Error::InvalidEnum(tag)),
         }
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<D: Digest> arbitrary::Arbitrary<'_> for Vote<D>
+impl<D: Digest, S> arbitrary::Arbitrary<'_> for Vote<D, S>
 where
     D: for<'a> arbitrary::Arbitrary<'a>,
+    S: ArbitrarySignature,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         match u.int_in_range(0u8..=5)? {
@@ -398,7 +418,10 @@ where
             2 => Ok(Self::Notarized(Candidate::arbitrary(u)?)),
             3 => Ok(Self::Nullify(arbitrary_valid_round(u)?)),
             4 => Ok(Self::Nullified(arbitrary_valid_round(u)?)),
-            _ => Ok(Self::Finalize(Candidate::arbitrary(u)?)),
+            _ => Ok(Self::Finalize(
+                Candidate::arbitrary(u)?,
+                S::arbitrary_signature(u)?,
+            )),
         }
     }
 }
@@ -611,11 +634,12 @@ impl arbitrary::Arbitrary<'_> for NullifiedBitmap {
     }
 }
 
-/// Unsigned protocol statement carried on the single wire channel.
+/// Protocol statement carried on the single wire channel.
 ///
 /// Covers the six vote kinds, `Finalized(c)` statements, and compact `NullifiedBitmap` summaries.
+/// In the signed-finalize variant, `Finalize` carries the sender's signature over `c.id()`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Statement<D: Digest> {
+pub enum Statement<D: Digest, S = Signature> {
     /// Grade-1 vote endorsing a candidate.
     Notarize(Candidate<D>),
     /// Grade-2 amplification vote for a candidate.
@@ -627,7 +651,7 @@ pub enum Statement<D: Digest> {
     /// Grade-3 bottom vote confirming a view reached nullification support.
     Nullified(Round),
     /// Finality lock vote for a certified candidate with `Q1` or `notarized` support.
-    Finalize(Candidate<D>),
+    Finalize(Candidate<D>, S),
     /// Statement that the sender knows `c` is final (supports `c` and every ancestor reachable
     /// via held `parent_id` links).
     Finalized(Candidate<D>),
@@ -635,35 +659,35 @@ pub enum Statement<D: Digest> {
     NullifiedBitmap(NullifiedBitmap),
 }
 
-impl<D: Digest> MaxEncodeSize for Statement<D> {
+impl<D: Digest, S: FinalizeSignature> MaxEncodeSize for Statement<D, S> {
     const MAX_ENCODE_SIZE: usize = u8::SIZE
-        + if Candidate::<D>::MAX_ENCODE_SIZE > NullifiedBitmap::MAX_ENCODE_SIZE {
-            Candidate::<D>::MAX_ENCODE_SIZE
+        + if Candidate::<D>::MAX_ENCODE_SIZE + S::SIZE > NullifiedBitmap::MAX_ENCODE_SIZE {
+            Candidate::<D>::MAX_ENCODE_SIZE + S::SIZE
         } else {
             NullifiedBitmap::MAX_ENCODE_SIZE
         };
 }
 
-impl<D: Digest> From<Vote<D>> for Statement<D> {
-    fn from(vote: Vote<D>) -> Self {
+impl<D: Digest, S> From<Vote<D, S>> for Statement<D, S> {
+    fn from(vote: Vote<D, S>) -> Self {
         match vote {
             Vote::Notarize(c) => Self::Notarize(c),
             Vote::Echo(c) => Self::Echo(c),
             Vote::Notarized(c) => Self::Notarized(c),
             Vote::Nullify(r) => Self::Nullify(r),
             Vote::Nullified(r) => Self::Nullified(r),
-            Vote::Finalize(c) => Self::Finalize(c),
+            Vote::Finalize(c, sig) => Self::Finalize(c, sig),
         }
     }
 }
 
-impl<D: Digest> Epochable for Statement<D> {
+impl<D: Digest, S> Epochable for Statement<D, S> {
     fn epoch(&self) -> Epoch {
         match self {
             Self::Notarize(c)
             | Self::Echo(c)
             | Self::Notarized(c)
-            | Self::Finalize(c)
+            | Self::Finalize(c, _)
             | Self::Finalized(c) => c.epoch(),
             Self::Nullify(r) | Self::Nullified(r) => r.epoch(),
             Self::NullifiedBitmap(bm) => bm.epoch(),
@@ -671,7 +695,7 @@ impl<D: Digest> Epochable for Statement<D> {
     }
 }
 
-impl<D: Digest> Write for Statement<D> {
+impl<D: Digest, S: Write> Write for Statement<D, S> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Notarize(c) => {
@@ -694,9 +718,10 @@ impl<D: Digest> Write for Statement<D> {
                 4u8.write(writer);
                 r.write(writer);
             }
-            Self::Finalize(c) => {
+            Self::Finalize(c, sig) => {
                 5u8.write(writer);
                 c.write(writer);
+                sig.write(writer);
             }
             Self::Finalized(c) => {
                 6u8.write(writer);
@@ -710,22 +735,21 @@ impl<D: Digest> Write for Statement<D> {
     }
 }
 
-impl<D: Digest> EncodeSize for Statement<D> {
+impl<D: Digest, S: EncodeSize> EncodeSize for Statement<D, S> {
     fn encode_size(&self) -> usize {
         u8::SIZE
             + match self {
-                Self::Notarize(c)
-                | Self::Echo(c)
-                | Self::Notarized(c)
-                | Self::Finalize(c)
-                | Self::Finalized(c) => c.encode_size(),
+                Self::Notarize(c) | Self::Echo(c) | Self::Notarized(c) | Self::Finalized(c) => {
+                    c.encode_size()
+                }
+                Self::Finalize(c, sig) => c.encode_size() + sig.encode_size(),
                 Self::Nullify(r) | Self::Nullified(r) => r.encode_size(),
                 Self::NullifiedBitmap(bm) => bm.encode_size(),
             }
     }
 }
 
-impl<D: Digest> Read for Statement<D> {
+impl<D: Digest, S: Read<Cfg = ()>> Read for Statement<D, S> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
@@ -754,7 +778,11 @@ impl<D: Digest> Read for Statement<D> {
                 }
                 Ok(Self::Nullified(round))
             }
-            5 => Ok(Self::Finalize(Candidate::read(reader)?)),
+            5 => {
+                let candidate = Candidate::read(reader)?;
+                let signature = S::read(reader)?;
+                Ok(Self::Finalize(candidate, signature))
+            }
             6 => Ok(Self::Finalized(Candidate::read(reader)?)),
             7 => Ok(Self::NullifiedBitmap(NullifiedBitmap::read(reader)?)),
             _ => Err(Error::InvalidEnum(tag)),
@@ -763,9 +791,10 @@ impl<D: Digest> Read for Statement<D> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<D: Digest> arbitrary::Arbitrary<'_> for Statement<D>
+impl<D: Digest, S> arbitrary::Arbitrary<'_> for Statement<D, S>
 where
     D: for<'a> arbitrary::Arbitrary<'a>,
+    S: ArbitrarySignature,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         match u.int_in_range(0u8..=7)? {
@@ -774,35 +803,39 @@ where
             2 => Ok(Self::Notarized(Candidate::arbitrary(u)?)),
             3 => Ok(Self::Nullify(arbitrary_valid_round(u)?)),
             4 => Ok(Self::Nullified(arbitrary_valid_round(u)?)),
-            5 => Ok(Self::Finalize(Candidate::arbitrary(u)?)),
+            5 => Ok(Self::Finalize(
+                Candidate::arbitrary(u)?,
+                S::arbitrary_signature(u)?,
+            )),
             6 => Ok(Self::Finalized(Candidate::arbitrary(u)?)),
             _ => Ok(Self::NullifiedBitmap(NullifiedBitmap::arbitrary(u)?)),
         }
     }
 }
 
-/// Bounded batch of unsigned statements, the sole wire message type.
+/// Bounded batch of statements: the whole wire message under [`Unsigned`], and the batch kind of
+/// the tagged wire message under [`Signed`](super::Signed).
 ///
 /// Decoding rejects empty batches and batches exceeding the configured maximum count.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Batch<D: Digest> {
+pub struct Batch<D: Digest, S = Signature> {
     /// Non-empty list of statements in this wire message.
-    statements: Vec<Statement<D>>,
+    statements: Vec<Statement<D, S>>,
 }
 
-impl<D: Digest> Batch<D> {
+impl<D: Digest, S> Batch<D, S> {
     /// Creates a statement batch if `statements` is non-empty.
-    pub fn new(statements: Vec<Statement<D>>) -> Option<Self> {
+    pub fn new(statements: Vec<Statement<D, S>>) -> Option<Self> {
         (!statements.is_empty()).then_some(Self { statements })
     }
 
     /// Returns the statements carried in this batch.
-    pub fn statements(&self) -> &[Statement<D>] {
+    pub fn statements(&self) -> &[Statement<D, S>] {
         &self.statements
     }
 
     /// Consumes the batch and returns its statements.
-    pub fn into_statements(self) -> Vec<Statement<D>> {
+    pub fn into_statements(self) -> Vec<Statement<D, S>> {
         self.statements
     }
 
@@ -815,32 +848,34 @@ impl<D: Digest> Batch<D> {
     pub const fn is_empty(&self) -> bool {
         self.statements.is_empty()
     }
+}
 
+impl<D: Digest, S: FinalizeSignature> Batch<D, S> {
     /// Returns an upper bound on the encoded size of a batch holding at most `max_statements`
     /// statements.
     pub fn max_encode_size(max_statements: usize) -> usize {
-        max_items_size(max_statements, Statement::<D>::MAX_ENCODE_SIZE)
+        max_items_size(max_statements, Statement::<D, S>::MAX_ENCODE_SIZE)
     }
 }
 
-impl<D: Digest> Write for Batch<D> {
+impl<D: Digest, S: Write> Write for Batch<D, S> {
     fn write(&self, writer: &mut impl BufMut) {
         self.statements.write(writer);
     }
 }
 
-impl<D: Digest> EncodeSize for Batch<D> {
+impl<D: Digest, S: EncodeSize> EncodeSize for Batch<D, S> {
     fn encode_size(&self) -> usize {
         self.statements.encode_size()
     }
 }
 
-impl<D: Digest> Read for Batch<D> {
+impl<D: Digest, S: Read<Cfg = ()>> Read for Batch<D, S> {
     type Cfg = usize;
 
     fn read_cfg(reader: &mut impl Buf, max_statements: &usize) -> Result<Self, Error> {
         let statements =
-            Vec::<Statement<D>>::read_cfg(reader, &(RangeCfg::from(1..=*max_statements), ()))?;
+            Vec::<Statement<D, S>>::read_cfg(reader, &(RangeCfg::from(1..=*max_statements), ()))?;
         // Reject duplicate or overlapping NullifiedBitmap ranges in the same epoch and cap
         // total set bitmap views per batch to MAX_NULLIFIED_BITMAP_VIEWS.
         let mut seen_ranges: Vec<(Epoch, View, View)> = Vec::new();
@@ -871,9 +906,10 @@ impl<D: Digest> Read for Batch<D> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<D: Digest> arbitrary::Arbitrary<'_> for Batch<D>
+impl<D: Digest, S> arbitrary::Arbitrary<'_> for Batch<D, S>
 where
     D: for<'a> arbitrary::Arbitrary<'a>,
+    S: ArbitrarySignature,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let len = u.int_in_range(1usize..=8)?;
@@ -901,41 +937,229 @@ where
     }
 }
 
-/// Returns an upper bound on the encoded wire payload size sent by the unsigned engine.
-pub fn max_payload_size<D: Digest>() -> usize {
-    Batch::<D>::max_encode_size(MAX_BATCH_SIZE)
+/// Finalized root from which an unsigned or signed-finalize Simplex instance starts.
+///
+/// The effective floor is the higher (by view) of this configured floor and the highest
+/// `Finalized` or `Floor` record in the node's own journal. It never moves down.
+///
+/// - **Pure unsigned (`A = Candidate<D>`)**: `Floor::Finalized` carries a bare candidate trusted by
+///   both this node and the network. Honest nodes must agree on the trusted starting chain. If the
+///   configured floor is above the highest finalized view in the journal, the node writes
+///   `Record::Floor` before any other effect. It does not report the configured candidate as a
+///   finalization. Give Marshal the same trusted floor, and restore application state through the
+///   preceding height.
+/// - **Signed finalize (`A = Finalization<Scheme<P, Signed<I>>, D>`)**: the node verifies the
+///   configured certificate at startup and builds its candidate from the proposal and the
+///   certificate's `parent_id`. If the configured floor is above the highest finalized view in the
+///   journal, the node writes `Record::Finalized` with its certificate. At each start, the node
+///   reports the certificate of an effective floor above genesis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Floor<D: Digest, A = Candidate<D>> {
+    /// Start from the epoch genesis payload at view 0.
+    Genesis(D),
+    /// Start from a finalized anchor strictly above view 0.
+    Finalized(A),
 }
 
-/// Durable journal record persisted by the unsigned consensus state machine.
+impl<D: Digest, A> Floor<D, A> {
+    /// Validates this floor under `finalizer` and extracts its [`Candidate`] and optional
+    /// transferable [`Certificate`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the floor violates epoch, view ordering, or certificate verification invariants.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn resolve<
+        P: commonware_cryptography::PublicKey,
+        F: Finalizer<FloorAnchor<P, D> = A>,
+    >(
+        &self,
+        epoch: Epoch,
+        finalizer: &F,
+    ) -> (Candidate<D>, Option<Certificate<F::Certificate>>) {
+        match self {
+            Self::Genesis(payload) => (Candidate::genesis(epoch, *payload), None),
+            Self::Finalized(anchor) => finalizer.resolve_floor_anchor::<P, D>(epoch, anchor),
+        }
+    }
+}
+
+/// Wire message carried on the engine's single p2p channel.
+///
+/// Under [`Unsigned`], [`Self::Batch`] encodes without a tag byte, byte for byte as [`Batch`],
+/// and decoding produces only [`Self::Batch`]. When finalizations transfer, every message starts
+/// with a tag byte: `0` [`Self::Batch`], `1` [`Self::Have`], `2` [`Self::Finalization`].
+///
+/// # Panics
+///
+/// Encoding or measuring [`Self::Have`] or [`Self::Finalization`] under [`Unsigned`] panics,
+/// because the pure wire format carries only untagged batches.
+#[derive(Clone, Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) enum Message<P: PublicKey, D: Digest, F: Finalizer = Unsigned> {
+    /// Bounded batch of consensus statements.
+    Batch(Batch<D, F::WireSignature>),
+    /// Round whose view is the floor view of the sender at its last periodic tick.
+    Have(Round),
+    /// Finalization certificate sent to one peer.
+    Finalization(Finalization<Scheme<P, F>, D>),
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> PartialEq for Message<P, D, F> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Batch(a), Self::Batch(b)) => a == b,
+            (Self::Have(a), Self::Have(b)) => a == b,
+            (Self::Finalization(a), Self::Finalization(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> Eq for Message<P, D, F> {}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> Write for Message<P, D, F> {
+    fn write(&self, writer: &mut impl BufMut) {
+        if !F::TRANSFER.finalizations() {
+            match self {
+                Self::Batch(batch) => batch.write(writer),
+                Self::Have(_) | Self::Finalization(_) => {
+                    panic!("only batches travel when finalizations do not transfer");
+                }
+            }
+            return;
+        }
+        match self {
+            Self::Batch(batch) => {
+                0u8.write(writer);
+                batch.write(writer);
+            }
+            Self::Have(round) => {
+                1u8.write(writer);
+                round.write(writer);
+            }
+            Self::Finalization(finalization) => {
+                2u8.write(writer);
+                finalization.write(writer);
+            }
+        }
+    }
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> EncodeSize for Message<P, D, F> {
+    fn encode_size(&self) -> usize {
+        if !F::TRANSFER.finalizations() {
+            return match self {
+                Self::Batch(batch) => batch.encode_size(),
+                Self::Have(_) | Self::Finalization(_) => {
+                    panic!("only batches travel when finalizations do not transfer");
+                }
+            };
+        }
+        u8::SIZE
+            + match self {
+                Self::Batch(batch) => batch.encode_size(),
+                Self::Have(round) => round.encode_size(),
+                Self::Finalization(finalization) => finalization.encode_size(),
+            }
+    }
+}
+
+impl<P: PublicKey, D: Digest, F: Finalizer> Read for Message<P, D, F> {
+    type Cfg = (usize, <Certificate<F::Certificate> as Read>::Cfg);
+
+    fn read_cfg(
+        reader: &mut impl Buf,
+        (max_statements, certificate_cfg): &Self::Cfg,
+    ) -> Result<Self, Error> {
+        if !F::TRANSFER.finalizations() {
+            return Ok(Self::Batch(Batch::read_cfg(reader, max_statements)?));
+        }
+        let tag = u8::read(reader)?;
+        match tag {
+            0 => Ok(Self::Batch(Batch::read_cfg(reader, max_statements)?)),
+            1 => Ok(Self::Have(Round::read(reader)?)),
+            2 => Ok(Self::Finalization(Finalization::read_cfg(
+                reader,
+                certificate_cfg,
+            )?)),
+            _ => Err(Error::InvalidEnum(tag)),
+        }
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<P: PublicKey, D: Digest, F: Finalizer> arbitrary::Arbitrary<'_> for Message<P, D, F>
+where
+    D: for<'a> arbitrary::Arbitrary<'a>,
+    F::WireSignature: ArbitrarySignature,
+    F::Certificate: for<'a> arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        if !F::TRANSFER.finalizations() {
+            return Ok(Self::Batch(Batch::arbitrary(u)?));
+        }
+        match u.int_in_range(0u8..=2)? {
+            0 => Ok(Self::Batch(Batch::arbitrary(u)?)),
+            1 => Ok(Self::Have(arbitrary_valid_round(u)?)),
+            _ => Ok(Self::Finalization(Finalization::arbitrary(u)?)),
+        }
+    }
+}
+
+/// Returns an upper bound on the encoded wire payload size sent by the engine for finalizer `F`
+/// and a committee of at most `participants` validators.
+///
+/// Under [`Unsigned`] this is the bound of an untagged [`Batch`], whatever `participants` is.
+/// When finalizations transfer, it covers one tag byte and the largest of a full [`Batch`], a
+/// `Have` round, and a [`Finalization`] certificate for `participants` validators.
+pub fn max_payload_size<D: Digest, F: Finalizer>(participants: u32) -> usize {
+    let batch = Batch::<D, F::WireSignature>::max_encode_size(MAX_BATCH_SIZE);
+    if !F::TRANSFER.finalizations() {
+        return batch;
+    }
+    let have = Round::MAX_ENCODE_SIZE;
+    let finalization = Proposal::<D>::MAX_ENCODE_SIZE
+        + Certificate::<F::Certificate>::max_encode_size_with_inner(
+            participants,
+            F::max_certificate_size(participants),
+        );
+    u8::SIZE + batch.max(have).max(finalization)
+}
+
+/// Durable journal record persisted by the consensus state machine.
 ///
 /// Every record is synced before any externally visible effect that depends on it (sending a
 /// vote, reporting a quorum fact, entering a view, or pruning).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Record<D: Digest> {
+pub enum Record<D: Digest, S = Signature, C = Never> {
     /// Own vote other than `Echo`. An `Echo` uses the separate record with its triggering voters.
-    Vote(Vote<D>),
+    Vote(Vote<D, S>),
     /// Local receipt that a candidate reached a grade-3 quorum (`|N(c)| >= Q`).
     Notarized {
         /// Candidate that reached notarized quorum.
         candidate: Candidate<D>,
         /// Bitmap of distinct `N(c)` senders counted for this quorum (including `Finalized`
         /// statement supporters).
-        signers: Certificate,
+        signers: Certificate<Never>,
     },
     /// Local receipt that a view reached a nullified quorum (`|Nullified(v)| >= Q`).
     Nullified {
         /// Round that reached nullified quorum.
         round: Round,
         /// Bitmap of distinct senders counted for this quorum.
-        signers: Certificate,
+        signers: Certificate<Never>,
     },
-    /// Local receipt that a candidate reached finality (`|FV(c)| >= Q` or `|F(c)| >= W`).
+    /// Durable finality record.
+    ///
+    /// In the pure variant it carries a [`Certificate::Receipt`] of the `FV(c)` senders that
+    /// decided `c` (`|FV(c)| >= Q` or `|F(c)| >= W`). In the signed-finalize variant it always
+    /// carries the [`Certificate::Finalization`] that finalized `c`.
     Finalized {
         /// Candidate that reached finality.
         candidate: Candidate<D>,
-        /// Bitmap of distinct `FV(c)` senders (`Finalize` voters and `Finalized` staters)
-        /// that decided the candidate.
-        signers: Certificate,
+        /// Local signer receipt or finalization certificate.
+        signers: Certificate<C>,
     },
     /// Application certification verdict for `(round, payload)`.
     Certified {
@@ -956,24 +1180,38 @@ pub enum Record<D: Digest> {
         /// Candidate being echoed.
         candidate: Candidate<D>,
         /// Bitmap of senders whose `Notarize(candidate)` triggered this own `Echo`.
-        triggers: Certificate,
+        triggers: Certificate<Never>,
     },
     /// Configured starting floor persisted on first start so a lower configured floor on a later
-    /// restart cannot roll back. Restores the floor on replay without reporting a finalization.
+    /// restart cannot roll back. Written only by the pure variant and never reported as a
+    /// finalization.
     Floor(Candidate<D>),
 }
 
-impl<D: Digest> Record<D> {
-    /// Returns an upper bound on the encoded size of a journal record for at most `participants`
-    /// committee members.
+impl<D: Digest> Record<D, Signature, Never> {
+    /// Returns an upper bound on the encoded size of a pure journal record for at most
+    /// `participants` committee members.
     pub fn max_encode_size(participants: u32) -> usize {
-        let cert = Certificate::max_encode_size(participants);
-        let vote = Vote::<D>::MAX_ENCODE_SIZE;
-        let cand_cert = Candidate::<D>::MAX_ENCODE_SIZE + cert;
-        let certified = Round::MAX_ENCODE_SIZE + D::SIZE + bool::SIZE;
-        u8::SIZE + vote.max(cand_cert).max(certified)
+        Self::max_encode_size_with_inner(participants, 0)
     }
+}
 
+impl<D: Digest, S: FinalizeSignature, C: 'static> Record<D, S, C> {
+    /// Returns an upper bound on the encoded size of a journal record for at most `participants`
+    /// committee members and an inner finalization certificate bounded by `inner_cert_max_size`.
+    fn max_encode_size_with_inner(participants: u32, inner_cert_max_size: usize) -> usize {
+        let receipt = Certificate::<Never>::max_encode_size(participants);
+        let fin_cert =
+            Certificate::<C>::max_encode_size_with_inner(participants, inner_cert_max_size);
+        let vote = Vote::<D, S>::MAX_ENCODE_SIZE;
+        let cand_receipt = Candidate::<D>::MAX_ENCODE_SIZE + receipt;
+        let cand_fin = Candidate::<D>::MAX_ENCODE_SIZE + fin_cert;
+        let certified = Round::MAX_ENCODE_SIZE + D::SIZE + bool::SIZE;
+        u8::SIZE + vote.max(cand_receipt).max(cand_fin).max(certified)
+    }
+}
+
+impl<D: Digest, S, C> Record<D, S, C> {
     /// Returns the round of this journal record, whose view selects its journal section.
     pub const fn round(&self) -> Round {
         match self {
@@ -987,19 +1225,19 @@ impl<D: Digest> Record<D> {
     }
 }
 
-impl<D: Digest> Epochable for Record<D> {
+impl<D: Digest, S, C> Epochable for Record<D, S, C> {
     fn epoch(&self) -> Epoch {
         self.round().epoch()
     }
 }
 
-impl<D: Digest> Viewable for Record<D> {
+impl<D: Digest, S, C> Viewable for Record<D, S, C> {
     fn view(&self) -> View {
         self.round().view()
     }
 }
 
-impl<D: Digest> Write for Record<D> {
+impl<D: Digest, S: Write, C: Write + 'static> Write for Record<D, S, C> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Vote(v) => {
@@ -1047,17 +1285,19 @@ impl<D: Digest> Write for Record<D> {
     }
 }
 
-impl<D: Digest> EncodeSize for Record<D> {
+impl<D: Digest, S: EncodeSize, C: EncodeSize + 'static> EncodeSize for Record<D, S, C> {
     fn encode_size(&self) -> usize {
         u8::SIZE
             + match self {
                 Self::Vote(v) => v.encode_size(),
                 Self::Notarized { candidate, signers }
-                | Self::Finalized { candidate, signers }
                 | Self::Echo {
                     candidate,
                     triggers: signers,
                 } => candidate.encode_size() + signers.encode_size(),
+                Self::Finalized { candidate, signers } => {
+                    candidate.encode_size() + signers.encode_size()
+                }
                 Self::Nullified { round, signers } => round.encode_size() + signers.encode_size(),
                 Self::Certified {
                     round,
@@ -1069,16 +1309,18 @@ impl<D: Digest> EncodeSize for Record<D> {
     }
 }
 
-impl<D: Digest> Read for Record<D> {
-    type Cfg = usize;
+impl<D: Digest, S: Read<Cfg = ()>, C: Read + 'static> Read for Record<D, S, C> {
+    type Cfg = (usize, C::Cfg);
 
-    fn read_cfg(reader: &mut impl Buf, max_participants: &usize) -> Result<Self, Error> {
+    fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
+        let (max_participants, _) = cfg;
+        let receipt_cfg = (*max_participants, ());
         let tag = u8::read(reader)?;
         match tag {
             0 => Ok(Self::Vote(Vote::read(reader)?)),
             1 => {
                 let candidate = Candidate::read(reader)?;
-                let signers = Certificate::read_cfg(reader, max_participants)?;
+                let signers = Certificate::<Never>::read_cfg(reader, &receipt_cfg)?;
                 Ok(Self::Notarized { candidate, signers })
             }
             2 => {
@@ -1089,12 +1331,12 @@ impl<D: Digest> Read for Record<D> {
                         "view cannot be u64::MAX",
                     ));
                 }
-                let signers = Certificate::read_cfg(reader, max_participants)?;
+                let signers = Certificate::<Never>::read_cfg(reader, &receipt_cfg)?;
                 Ok(Self::Nullified { round, signers })
             }
             3 => {
                 let candidate = Candidate::read(reader)?;
-                let signers = Certificate::read_cfg(reader, max_participants)?;
+                let signers = Certificate::<C>::read_cfg(reader, cfg)?;
                 Ok(Self::Finalized { candidate, signers })
             }
             4 => {
@@ -1115,7 +1357,7 @@ impl<D: Digest> Read for Record<D> {
             }
             5 => {
                 let candidate = Candidate::read(reader)?;
-                let triggers = Certificate::read_cfg(reader, max_participants)?;
+                let triggers = Certificate::<Never>::read_cfg(reader, &receipt_cfg)?;
                 Ok(Self::Echo {
                     candidate,
                     triggers,
@@ -1137,24 +1379,26 @@ impl<D: Digest> Read for Record<D> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<D: Digest> arbitrary::Arbitrary<'_> for Record<D>
+impl<D: Digest, S, C> arbitrary::Arbitrary<'_> for Record<D, S, C>
 where
     D: for<'a> arbitrary::Arbitrary<'a>,
+    S: ArbitrarySignature,
+    C: for<'a> arbitrary::Arbitrary<'a> + 'static,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         match u.int_in_range(0u8..=6)? {
             0 => Ok(Self::Vote(Vote::arbitrary(u)?)),
             1 => Ok(Self::Notarized {
                 candidate: Candidate::arbitrary(u)?,
-                signers: Certificate::arbitrary(u)?,
+                signers: Certificate::<Never>::arbitrary(u)?,
             }),
             2 => Ok(Self::Nullified {
                 round: arbitrary_valid_round(u)?,
-                signers: Certificate::arbitrary(u)?,
+                signers: Certificate::<Never>::arbitrary(u)?,
             }),
             3 => Ok(Self::Finalized {
                 candidate: Candidate::arbitrary(u)?,
-                signers: Certificate::arbitrary(u)?,
+                signers: Certificate::<C>::arbitrary(u)?,
             }),
             4 => Ok(Self::Certified {
                 round: arbitrary_valid_round(u)?,
@@ -1163,7 +1407,7 @@ where
             }),
             5 => Ok(Self::Echo {
                 candidate: Candidate::arbitrary(u)?,
-                triggers: Certificate::arbitrary(u)?,
+                triggers: Certificate::<Never>::arbitrary(u)?,
             }),
             _ => {
                 let mut cand = Candidate::arbitrary(u)?;
@@ -1178,10 +1422,21 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::scheme::{
+            FinalizeSubject, Scheme, Signed, bls12381_multisig, bls12381_threshold,
+            ed25519 as u_ed25519, secp256r1 as u_secp256r1,
+        },
+        *,
+    };
     use bytes::Bytes;
-    use commonware_codec::{Decode, DecodeExt, Encode};
-    use commonware_utils::Participant;
+    use commonware_codec::{Decode, DecodeExt, Encode, types::lazy::Lazy};
+    use commonware_cryptography::{
+        bls12381::primitives::variant::{MinPk, MinSig},
+        certificate::{Scheme as CertificateScheme, Verifier as CertVerifier},
+        ed25519::PublicKey as Ed25519PublicKey,
+    };
+    use commonware_utils::{N3f1, Participant, test_rng};
 
     fn digest(byte: u8) -> Sha256Digest {
         Sha256Digest::from([byte; 32])
@@ -1265,7 +1520,7 @@ mod tests {
             Vote::Notarized(cand.clone()),
             Vote::Nullify(round),
             Vote::Nullified(round),
-            Vote::Finalize(cand.clone()),
+            Vote::Finalize(cand.clone(), Signature),
         ];
         for vote in votes {
             let bytes = vote.encode();
@@ -1283,7 +1538,7 @@ mod tests {
             Statement::Notarized(cand.clone()),
             Statement::Nullify(round),
             Statement::Nullified(round),
-            Statement::Finalize(cand.clone()),
+            Statement::Finalize(cand.clone(), Signature),
             Statement::Finalized(cand),
             Statement::NullifiedBitmap(bm),
         ];
@@ -1427,7 +1682,7 @@ mod tests {
                     signers: cert,
                 }
                 .encode(),
-                &4
+                &(4, ())
             )
             .is_err()
         );
@@ -1439,7 +1694,7 @@ mod tests {
                     success: true,
                 }
                 .encode(),
-                &4
+                &(4, ())
             )
             .is_err()
         );
@@ -1484,7 +1739,7 @@ mod tests {
             .collect();
         let full_batch = Batch::new(wide).unwrap();
         let bytes = full_batch.encode();
-        assert!(bytes.len() <= max_payload_size::<Sha256Digest>());
+        assert!(bytes.len() <= max_payload_size::<Sha256Digest, Unsigned>(4));
         assert_eq!(
             Batch::<Sha256Digest>::decode_cfg(bytes, &MAX_BATCH_SIZE).unwrap(),
             full_batch
@@ -1595,7 +1850,7 @@ mod tests {
             let bytes = rec.encode();
             assert!(bytes.len() <= max_size);
             assert_eq!(
-                Record::<Sha256Digest>::decode_cfg(bytes.clone(), &5).unwrap(),
+                Record::<Sha256Digest>::decode_cfg(bytes.clone(), &(5, ())).unwrap(),
                 rec
             );
             if matches!(
@@ -1605,17 +1860,395 @@ mod tests {
                     | Record::Finalized { .. }
                     | Record::Echo { .. }
             ) {
-                assert!(Record::<Sha256Digest>::decode_cfg(bytes, &4).is_err());
+                assert!(Record::<Sha256Digest>::decode_cfg(bytes, &(4, ())).is_err());
             }
         }
 
-        assert!(Record::<Sha256Digest>::decode_cfg(Bytes::from_static(&[7u8]), &5).is_err());
+        assert!(Record::<Sha256Digest>::decode_cfg(Bytes::from_static(&[7u8]), &(5, ())).is_err());
+    }
+
+    #[test]
+    fn test_signed_record_and_payload_size_bounds_and_cross_variant_batch_rejection() {
+        fn check_signed_bounds<I>(
+            schemes: Vec<Scheme<I::PublicKey, Signed<I>>>,
+            verifier: Scheme<I::PublicKey, Signed<I>>,
+        ) where
+            I: CertificateScheme
+                + for<'a> CertVerifier<Subject<'a, Sha256Digest> = FinalizeSubject<'a>, Faults = N3f1>,
+            I::Certificate: 'static,
+        {
+            let n = u32::try_from(verifier.participants().len()).unwrap();
+            let cand = Candidate::new(
+                Round::new(Epoch::new(u64::MAX), View::new(u64::MAX - 1)),
+                View::new(u64::MAX - 2),
+                Id::new(digest(33)),
+                digest(44),
+            );
+            let id = cand.id();
+            let votes: Vec<_> = schemes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (Participant::from_usize(i), s.finalizer().sign(&id).unwrap()))
+                .collect();
+            let sig0 = votes[0].1.clone();
+            let inner = verifier.finalizer().assemble(votes.into_iter()).unwrap();
+            let fin_cert = Certificate::finalization(cand.parent_id, inner);
+            let receipt = verifier.receipt((0..n).map(Participant::new)).unwrap();
+            let receipt_never = verifier
+                .receipt_never((0..n).map(Participant::new))
+                .unwrap();
+
+            let records: Vec<Record<Sha256Digest, Lazy<I::Signature>, I::Certificate>> = vec![
+                Record::Vote(Vote::Notarize(cand.clone())),
+                Record::Vote(Vote::Finalize(cand.clone(), sig0.clone())),
+                Record::Notarized {
+                    candidate: cand.clone(),
+                    signers: receipt_never.clone(),
+                },
+                Record::Nullified {
+                    round: cand.round,
+                    signers: receipt_never.clone(),
+                },
+                Record::Finalized {
+                    candidate: cand.clone(),
+                    signers: receipt,
+                },
+                Record::Finalized {
+                    candidate: cand.clone(),
+                    signers: fin_cert,
+                },
+                Record::Certified {
+                    round: cand.round,
+                    payload: cand.payload,
+                    success: true,
+                },
+                Record::Echo {
+                    candidate: cand.clone(),
+                    triggers: receipt_never,
+                },
+                Record::Floor(cand.clone()),
+            ];
+
+            let max_rec =
+                Record::<Sha256Digest, Lazy<I::Signature>, I::Certificate>::max_encode_size_with_inner(
+                    n,
+                    Signed::<I>::max_certificate_size(n),
+                );
+            let cfg = verifier.certificate_codec_config();
+            for rec in records {
+                let bytes = rec.encode();
+                assert!(
+                    bytes.len() <= max_rec,
+                    "record size {} exceeded bound {}",
+                    bytes.len(),
+                    max_rec
+                );
+                let decoded =
+                    Record::<Sha256Digest, Lazy<I::Signature>, I::Certificate>::decode_cfg(
+                        bytes, &cfg,
+                    )
+                    .expect("signed record decodes");
+                assert_eq!(decoded, rec);
+            }
+
+            // A full batch of 64 signed Finalize statements fits
+            // max_payload_size::<Sha256Digest, Signed<I>>(n).
+            let full_fin_batch =
+                Batch::new(vec![Statement::Finalize(cand, sig0); MAX_BATCH_SIZE]).unwrap();
+            let max_payload = max_payload_size::<Sha256Digest, Signed<I>>(n);
+            let fin_bytes = full_fin_batch.encode();
+            assert!(fin_bytes.len() <= max_payload);
+            assert_eq!(
+                Batch::<Sha256Digest, Lazy<I::Signature>>::decode_cfg(fin_bytes, &MAX_BATCH_SIZE)
+                    .unwrap(),
+                full_fin_batch
+            );
+        }
+
+        let mut rng = test_rng();
+        let ns = b"types_signed_bounds";
+
+        let fx_ed = u_ed25519::fixture(&mut rng, ns, 4);
+        let ed_sig = fx_ed.schemes[0]
+            .sign::<Sha256Digest>(FinalizeSubject {
+                id: &sample_candidate().id(),
+            })
+            .unwrap()
+            .signature;
+        check_signed_bounds(
+            fx_ed.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_ed.verifier),
+        );
+
+        let fx_secp = u_secp256r1::fixture(&mut rng, ns, 4);
+        check_signed_bounds(
+            fx_secp.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_secp.verifier),
+        );
+
+        let fx_mpk = bls12381_multisig::fixture::<MinPk, _>(&mut rng, ns, 4);
+        check_signed_bounds(
+            fx_mpk.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_mpk.verifier),
+        );
+
+        let fx_msig = bls12381_multisig::fixture::<MinSig, _>(&mut rng, ns, 4);
+        check_signed_bounds(
+            fx_msig.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_msig.verifier),
+        );
+
+        let fx_tpk = bls12381_threshold::fixture::<MinPk, _>(&mut rng, ns, 4);
+        check_signed_bounds(
+            fx_tpk.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_tpk.verifier),
+        );
+
+        let fx_tsig = bls12381_threshold::fixture::<MinSig, _>(&mut rng, ns, 4);
+        check_signed_bounds(
+            fx_tsig.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_tsig.verifier),
+        );
+
+        // Cross-variant Batch rejection: pure Finalize bytes fail signed decode and signed
+        // Finalize bytes fail pure decode.
+        let cand = sample_candidate();
+        let pure_batch = Batch::new(vec![Statement::Finalize(cand.clone(), Signature)]).unwrap();
+        assert!(
+            Batch::<Sha256Digest, Lazy<commonware_cryptography::ed25519::Signature>>::decode_cfg(
+                pure_batch.encode(),
+                &MAX_BATCH_SIZE,
+            )
+            .is_err(),
+            "pure Finalize batch must fail signed decode"
+        );
+        let signed_batch = Batch::new(vec![Statement::Finalize(cand, ed_sig)]).unwrap();
+        assert!(
+            Batch::<Sha256Digest, Signature>::decode_cfg(signed_batch.encode(), &MAX_BATCH_SIZE)
+                .is_err(),
+            "signed Finalize batch must fail pure decode"
+        );
+    }
+
+    #[test]
+    fn test_message_wire_format_and_bounds() {
+        // Under Unsigned a message is the untagged batch, byte for byte.
+        let cand = sample_candidate();
+        let pure_batch = Batch::new(vec![
+            Statement::Notarize(cand.clone()),
+            Statement::Finalize(cand.clone(), Signature),
+            Statement::Finalized(cand),
+        ])
+        .unwrap();
+        let batch_bytes = pure_batch.encode();
+        let pure_msg: Message<Ed25519PublicKey, Sha256Digest, Unsigned> =
+            Message::Batch(pure_batch);
+        assert_eq!(pure_msg.encode(), batch_bytes);
+        let pure_cfg = (MAX_BATCH_SIZE, (4usize, ()));
+        assert_eq!(
+            Message::<Ed25519PublicKey, Sha256Digest, Unsigned>::decode_cfg(batch_bytes, &pure_cfg)
+                .unwrap(),
+            pure_msg
+        );
+        assert_eq!(
+            max_payload_size::<Sha256Digest, Unsigned>(50),
+            Batch::<Sha256Digest, Signature>::max_encode_size(MAX_BATCH_SIZE)
+        );
+
+        fn check_signed_message<I>(
+            schemes: Vec<Scheme<I::PublicKey, Signed<I>>>,
+            verifier: Scheme<I::PublicKey, Signed<I>>,
+        ) where
+            I: CertificateScheme
+                + for<'a> CertVerifier<Subject<'a, Sha256Digest> = FinalizeSubject<'a>, Faults = N3f1>,
+            I::Certificate: 'static,
+        {
+            let n = u32::try_from(verifier.participants().len()).unwrap();
+            let cand = Candidate::new(
+                Round::new(Epoch::new(u64::MAX), View::new(u64::MAX - 1)),
+                View::new(u64::MAX - 2),
+                Id::new(digest(33)),
+                digest(44),
+            );
+            let id = cand.id();
+            let votes: Vec<_> = schemes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (Participant::from_usize(i), s.finalizer().sign(&id).unwrap()))
+                .collect();
+            let sig0 = votes[0].1.clone();
+            let inner = verifier.finalizer().assemble(votes.into_iter()).unwrap();
+            let finalization = Finalization {
+                proposal: cand.proposal(),
+                certificate: Certificate::finalization(cand.parent_id, inner),
+            };
+
+            let cfg = (MAX_BATCH_SIZE, verifier.certificate_codec_config());
+            let max_payload = max_payload_size::<Sha256Digest, Signed<I>>(n);
+            let full_batch =
+                Batch::new(vec![Statement::Finalize(cand, sig0); MAX_BATCH_SIZE]).unwrap();
+            let messages: Vec<Message<I::PublicKey, Sha256Digest, Signed<I>>> = vec![
+                Message::Batch(full_batch.clone()),
+                Message::Have(Round::new(Epoch::new(7), View::zero())),
+                Message::Have(Round::new(Epoch::new(u64::MAX), View::new(u64::MAX - 1))),
+                Message::Finalization(finalization),
+            ];
+            for (message, tag) in messages.into_iter().zip([0u8, 1, 1, 2]) {
+                let bytes = message.encode();
+                assert_eq!(bytes[0], tag);
+                assert!(bytes.len() <= max_payload);
+                let decoded =
+                    Message::<I::PublicKey, Sha256Digest, Signed<I>>::decode_cfg(bytes, &cfg)
+                        .expect("signed message decodes");
+                assert_eq!(decoded, message);
+            }
+
+            // A signed batch carries a tag byte in front of the batch bytes.
+            let tagged =
+                Message::<I::PublicKey, Sha256Digest, Signed<I>>::Batch(full_batch.clone())
+                    .encode();
+            assert_eq!(tagged[0], 0);
+            assert_eq!(&tagged[1..], full_batch.encode().as_ref());
+
+            // An untagged batch and an unknown tag are rejected.
+            assert!(
+                Message::<I::PublicKey, Sha256Digest, Signed<I>>::decode_cfg(
+                    full_batch.encode(),
+                    &cfg
+                )
+                .is_err()
+            );
+            assert!(
+                Message::<I::PublicKey, Sha256Digest, Signed<I>>::decode_cfg(
+                    Bytes::from_static(&[3u8]),
+                    &cfg
+                )
+                .is_err()
+            );
+
+            // Have at u64::MAX decodes. The state drops it, because no held view lies above it.
+            let last_have: Message<I::PublicKey, Sha256Digest, Signed<I>> =
+                Message::Have(Round::new(Epoch::new(1), View::new(u64::MAX)));
+            assert_eq!(
+                Message::<I::PublicKey, Sha256Digest, Signed<I>>::decode_cfg(
+                    last_have.encode(),
+                    &cfg
+                )
+                .unwrap(),
+                last_have
+            );
+
+            // A batch above MAX_BATCH_SIZE statements is rejected.
+            let oversized = Message::<I::PublicKey, Sha256Digest, Signed<I>>::Batch(
+                Batch::new(vec![
+                    Statement::Nullify(Round::new(
+                        Epoch::new(1),
+                        View::new(1)
+                    ));
+                    MAX_BATCH_SIZE + 1
+                ])
+                .unwrap(),
+            );
+            assert!(
+                Message::<I::PublicKey, Sha256Digest, Signed<I>>::decode_cfg(
+                    oversized.encode(),
+                    &cfg
+                )
+                .is_err()
+            );
+        }
+
+        let mut rng = test_rng();
+        let ns = b"types_message_bounds";
+        let fx_ed = u_ed25519::fixture(&mut rng, ns, 4);
+        check_signed_message(
+            fx_ed.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_ed.verifier),
+        );
+        let fx_secp = u_secp256r1::fixture(&mut rng, ns, 4);
+        check_signed_message(
+            fx_secp.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_secp.verifier),
+        );
+        let fx_mpk = bls12381_multisig::fixture::<MinPk, _>(&mut rng, ns, 4);
+        check_signed_message(
+            fx_mpk.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_mpk.verifier),
+        );
+        let fx_msig = bls12381_multisig::fixture::<MinSig, _>(&mut rng, ns, 4);
+        check_signed_message(
+            fx_msig.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_msig.verifier),
+        );
+        let fx_tpk = bls12381_threshold::fixture::<MinPk, _>(&mut rng, ns, 4);
+        check_signed_message(
+            fx_tpk.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_tpk.verifier),
+        );
+        let fx_tsig = bls12381_threshold::fixture::<MinSig, _>(&mut rng, ns, 4);
+        check_signed_message(
+            fx_tsig.schemes.into_iter().map(Scheme::signed).collect(),
+            Scheme::signed(fx_tsig.verifier),
+        );
+
+        // The bound grows with the committee for certificates that list their signers.
+        assert!(
+            max_payload_size::<Sha256Digest, Signed<u_ed25519::Scheme>>(1000)
+                > max_payload_size::<Sha256Digest, Signed<u_ed25519::Scheme>>(4)
+        );
+
+        // With 600 signers the widest certificate exceeds the full batch bound, so the
+        // finalization term sets the payload limit, and the limit is tight for it.
+        let n = 600u32;
+        let cand = Candidate::new(
+            Round::new(Epoch::new(u64::MAX), View::new(u64::MAX - 1)),
+            View::new(u64::MAX - 2),
+            Id::new(digest(33)),
+            digest(44),
+        );
+        let inner = commonware_cryptography::ed25519::certificate::Certificate {
+            signers: commonware_cryptography::certificate::Signers::new(
+                n,
+                (0..n).map(Participant::new),
+            )
+            .unwrap(),
+            signatures: (0..n)
+                .map(|_| Lazy::deferred(&mut Bytes::from(vec![7u8; 64]), ()))
+                .collect(),
+        };
+        let wide: Message<Ed25519PublicKey, Sha256Digest, Signed<u_ed25519::Scheme>> =
+            Message::Finalization(Finalization {
+                proposal: cand.proposal(),
+                certificate: Certificate::finalization(cand.parent_id, inner),
+            });
+        let bytes = wide.encode();
+        let bound = max_payload_size::<Sha256Digest, Signed<u_ed25519::Scheme>>(n);
+        assert!(bytes.len() > Batch::<Sha256Digest, Signature>::max_encode_size(MAX_BATCH_SIZE));
+        assert!(bytes.len() <= bound && bound - bytes.len() < 20);
+        let cfg = (MAX_BATCH_SIZE, (n as usize, n as usize));
+        assert_eq!(
+            Message::<Ed25519PublicKey, Sha256Digest, Signed<u_ed25519::Scheme>>::decode_cfg(
+                bytes, &cfg
+            )
+            .unwrap(),
+            wide
+        );
     }
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use super::*;
         use commonware_codec::conformance::CodecConformance;
+        use commonware_cryptography::ed25519::{
+            Signature as Ed25519Signature, certificate::Certificate as Ed25519Certificate,
+        };
+
+        type SignedVote = Vote<Sha256Digest, Lazy<Ed25519Signature>>;
+        type SignedStatement = Statement<Sha256Digest, Lazy<Ed25519Signature>>;
+        type SignedBatch = Batch<Sha256Digest, Lazy<Ed25519Signature>>;
+        type SignedRecord = Record<Sha256Digest, Lazy<Ed25519Signature>, Ed25519Certificate>;
+        type PureMessage = Message<Ed25519PublicKey, Sha256Digest, Unsigned>;
+        type SignedMessage = Message<Ed25519PublicKey, Sha256Digest, Signed<u_ed25519::Scheme>>;
 
         commonware_conformance::conformance_tests! {
             CodecConformance<Id>,
@@ -1625,6 +2258,12 @@ mod tests {
             CodecConformance<Statement<Sha256Digest>>,
             CodecConformance<Batch<Sha256Digest>>,
             CodecConformance<Record<Sha256Digest>>,
+            CodecConformance<SignedVote>,
+            CodecConformance<SignedStatement>,
+            CodecConformance<SignedBatch>,
+            CodecConformance<SignedRecord>,
+            CodecConformance<PureMessage>,
+            CodecConformance<SignedMessage>,
         }
     }
 }

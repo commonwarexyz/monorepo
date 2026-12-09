@@ -34,9 +34,15 @@ use crate::{
         types::{Activity, Finalization, Notarization, Proposal},
         unsigned::{
             Batch, Candidate, Config as UnsignedEngineConfig, Engine as UnsignedEngine,
-            Floor as UnsignedFloor, Scheme as UnsignedScheme, Statement,
+            Finalizer as UnsignedFinalizer, Floor as UnsignedFloor, Id as UnsignedId,
+            Scheme as UnsignedScheme, Signed as UnsignedSigned, Statement,
             max_payload_size as unsigned_max_payload_size,
-            scheme::{Certificate as UnsignedCertificate, fixture as unsigned_fixture},
+            scheme::{
+                Certificate as UnsignedCertificate, Signature as UnsignedSignature,
+                Unsigned as PureFinalizer, bls12381_multisig as u_bls_m,
+                bls12381_threshold as u_bls_t, ed25519 as unsigned_ed25519,
+                fixture as unsigned_fixture, secp256r1 as u_secp, signed_ed25519_fixture,
+            },
         },
     },
     types::{Epoch, FixedEpocher, Height, Participant, Round, View, ViewDelta, coding::Commitment},
@@ -47,7 +53,11 @@ use commonware_codec::{DecodeExt as _, Encode as _, Read as _};
 use commonware_coding::ReedSolomon;
 use commonware_cryptography::{
     Committable as _, Digested, Digestible as _, Hasher as _, Sha256,
-    certificate::{ConstantProvider, Provider, Scheme as _, Scoped, Verifier as _, mocks::Fixture},
+    bls12381::primitives::variant::{MinPk, MinSig},
+    certificate::{
+        ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, Verifier as _,
+        mocks::Fixture,
+    },
     sha256::Digest as Sha256Digest,
 };
 use commonware_macros::{select, test_traced};
@@ -71,6 +81,7 @@ use commonware_utils::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
     sync::Arc,
     time::Duration,
 };
@@ -95,7 +106,7 @@ fn genesis_block() -> Digested<B> {
     ready(make_raw_block(Sha256::hash(&[b""]), Height::zero(), 0))
 }
 
-fn make_unsigned_cert(participants: u32, signers: &[u32]) -> UnsignedCertificate {
+fn make_unsigned_cert<C>(participants: u32, signers: &[u32]) -> UnsignedCertificate<C> {
     UnsignedCertificate::new(participants, signers.iter().copied().map(Participant::new))
         .expect("valid non-empty signer bitmap")
 }
@@ -113,13 +124,13 @@ fn make_unsigned_finalization(
     }
 }
 
-fn make_unsigned_notarization(
+fn make_unsigned_notarization<F: UnsignedFinalizer>(
     round: Round,
     parent_view: View,
     payload: D,
     participants: u32,
     signers: &[u32],
-) -> Notarization<UScheme, D> {
+) -> Notarization<UnsignedScheme<K, F>, D> {
     Notarization {
         proposal: Proposal::new(round, parent_view, payload),
         certificate: make_unsigned_cert(participants, signers),
@@ -1253,14 +1264,26 @@ fn test_signed_path_still_issues_and_serves_finalized_and_notarized() {
 // End-to-end unsigned Simplex engine with Marshal (Standard, Inline)
 // ---------------------------------------------------------------------------
 
-/// Minimal chain-building application for end-to-end unsigned Simplex + Marshal Inline tests.
-#[derive(Clone, Default)]
-struct ChainApp;
+/// Minimal chain-building application for end-to-end signature-free Simplex + Marshal Inline
+/// tests, generic over the consensus scheme `S`.
+struct ChainApp<S = UScheme>(PhantomData<S>);
 
-impl AppTrait<deterministic::Context> for ChainApp {
+impl<S> Clone for ChainApp<S> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl<S> Default for ChainApp<S> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<S: CertificateScheme> AppTrait<deterministic::Context> for ChainApp<S> {
     type Block = B;
     type Context = Ctx;
-    type SigningScheme = UScheme;
+    type SigningScheme = S;
     type Input = ();
 
     async fn propose(
@@ -1288,13 +1311,15 @@ impl AppTrait<deterministic::Context> for ChainApp {
 /// Thin reporter wrapper around `Inline` that records notarized payloads per view while
 /// forwarding every activity unchanged to `Inline`.
 #[derive(Clone)]
-struct ObservingInline {
-    inner: Inline<deterministic::Context, UScheme, ChainApp, B, FixedEpocher>,
+struct ObservingInline<S: CertificateScheme = UScheme> {
+    inner: ChainInline<S>,
     notarizations: Arc<Mutex<BTreeMap<View, BTreeSet<D>>>>,
 }
 
-impl ObservingInline {
-    fn new(inner: Inline<deterministic::Context, UScheme, ChainApp, B, FixedEpocher>) -> Self {
+type ChainInline<S> = Inline<deterministic::Context, S, ChainApp<S>, B, FixedEpocher>;
+
+impl<S: CertificateScheme> ObservingInline<S> {
+    fn new(inner: ChainInline<S>) -> Self {
         Self {
             inner,
             notarizations: Arc::default(),
@@ -1310,7 +1335,11 @@ impl ObservingInline {
     }
 }
 
-impl crate::Automaton for ObservingInline {
+impl<S> crate::Automaton for ObservingInline<S>
+where
+    S: CertificateScheme,
+    ChainInline<S>: crate::Automaton<Digest = D, Context = Ctx>,
+{
     type Digest = D;
     type Context = Ctx;
 
@@ -1327,13 +1356,21 @@ impl crate::Automaton for ObservingInline {
     }
 }
 
-impl crate::CertifiableAutomaton for ObservingInline {
+impl<S> crate::CertifiableAutomaton for ObservingInline<S>
+where
+    S: CertificateScheme,
+    ChainInline<S>: crate::CertifiableAutomaton<Digest = D, Context = Ctx>,
+{
     async fn certify(&mut self, round: Round, payload: Self::Digest) -> oneshot::Receiver<bool> {
         self.inner.certify(round, payload).await
     }
 }
 
-impl crate::Relay for ObservingInline {
+impl<S> crate::Relay for ObservingInline<S>
+where
+    S: CertificateScheme,
+    ChainInline<S>: crate::Relay<Digest = D, PublicKey = K, Plan = Plan<K>>,
+{
     type Digest = D;
     type PublicKey = K;
     type Plan = Plan<K>;
@@ -1343,8 +1380,12 @@ impl crate::Relay for ObservingInline {
     }
 }
 
-impl Reporter for ObservingInline {
-    type Activity = Activity<UScheme, D>;
+impl<S> Reporter for ObservingInline<S>
+where
+    S: CertificateScheme,
+    ChainInline<S>: Reporter<Activity = Activity<S, D>>,
+{
+    type Activity = Activity<S, D>;
 
     fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
         if let Activity::Notarization(ref not) = activity {
@@ -1358,27 +1399,27 @@ impl Reporter for ObservingInline {
     }
 }
 
-struct E2eNode {
+struct E2eNode<S: CertificateScheme = UScheme> {
     delivery: MockDeliveryApp<B>,
-    mailbox: Mailbox<UScheme, UStandard>,
-    observer: ObservingInline,
+    mailbox: Mailbox<S, UStandard>,
+    observer: ObservingInline<S>,
     _handles: Vec<Handle<()>>,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn spawn_e2e_validator(
+async fn spawn_e2e_validator<F: UnsignedFinalizer>(
     context: &deterministic::Context,
     oracle: &mut Oracle<K, deterministic::Context>,
     me: K,
-    scheme: UScheme,
+    scheme: UnsignedScheme<K, F>,
     epoch: Epoch,
     genesis: Digested<B>,
-    app: ChainApp,
+    app: ChainApp<UnsignedScheme<K, F>>,
     partition_prefix: &str,
     leader_timeout: Duration,
     certification_timeout: Duration,
     summary_interval: Duration,
-) -> E2eNode {
+) -> E2eNode<UnsignedScheme<K, F>> {
     spawn_e2e_validator_with_epoch_length(
         context,
         oracle,
@@ -1397,20 +1438,20 @@ async fn spawn_e2e_validator(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn spawn_e2e_validator_with_epoch_length(
+async fn spawn_e2e_validator_with_epoch_length<F: UnsignedFinalizer>(
     context: &deterministic::Context,
     oracle: &mut Oracle<K, deterministic::Context>,
     me: K,
-    scheme: UScheme,
+    scheme: UnsignedScheme<K, F>,
     epoch: Epoch,
     epoch_length: std::num::NonZeroU64,
     genesis: Digested<B>,
-    app: ChainApp,
+    app: ChainApp<UnsignedScheme<K, F>>,
     partition_prefix: &str,
     leader_timeout: Duration,
     certification_timeout: Duration,
     summary_interval: Duration,
-) -> E2eNode {
+) -> E2eNode<UnsignedScheme<K, F>> {
     let vctx = context.child("validator").with_attribute("public_key", &me);
     let control = oracle.control(me.clone());
     let consensus_ch = control.register(0, TEST_QUOTA).await.unwrap();
@@ -1419,7 +1460,7 @@ async fn spawn_e2e_validator_with_epoch_length(
 
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     let (finalizations, blocks) =
-        init_archives::<UScheme>(&vctx, partition_prefix, &page_cache).await;
+        init_archives::<UnsignedScheme<K, F>>(&vctx, partition_prefix, &page_cache).await;
 
     let epocher = FixedEpocher::new(epoch_length);
     let marshal_cfg = Config {
@@ -1514,7 +1555,10 @@ fn test_e2e_unsigned_engine_with_marshal_inline_offline_catchup() {
     let runner = deterministic::Runner::timed(Duration::from_secs(300));
     runner.start(|mut context| async move {
         let fx = unsigned_fixture(&mut context, n);
-        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest>(), 1024 * 1024]);
+        let max_msg = max_message_size([
+            unsigned_max_payload_size::<Sha256Digest, PureFinalizer>(n),
+            1024 * 1024,
+        ]);
         let mut oracle = setup_network_with_participants(
             context.child("network"),
             NZUsize!(1),
@@ -1539,7 +1583,7 @@ fn test_e2e_unsigned_engine_with_marshal_inline_offline_catchup() {
                 fx.schemes[idx].clone(),
                 epoch,
                 genesis.clone(),
-                ChainApp,
+                ChainApp::default(),
                 &format!("e2e-offline-{idx}"),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -1652,7 +1696,10 @@ fn test_e2e_unsigned_engine_with_marshal_inline_two_notarizations_in_one_view() 
     let runner = deterministic::Runner::timed(Duration::from_secs(300));
     runner.start(|mut context| async move {
         let fx = unsigned_fixture(&mut context, n);
-        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest>(), 1024 * 1024]);
+        let max_msg = max_message_size([
+            unsigned_max_payload_size::<Sha256Digest, PureFinalizer>(n),
+            1024 * 1024,
+        ]);
         let mut oracle = setup_network_with_participants(
             context.child("network"),
             NZUsize!(1),
@@ -1689,7 +1736,7 @@ fn test_e2e_unsigned_engine_with_marshal_inline_two_notarizations_in_one_view() 
                 fx.schemes[idx].clone(),
                 epoch,
                 genesis.clone(),
-                ChainApp,
+                ChainApp::default(),
                 &format!("e2e-byz-{idx}"),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -1776,10 +1823,10 @@ fn test_e2e_unsigned_engine_with_marshal_inline_two_notarizations_in_one_view() 
             .map(|&i| fx.participants[i].clone())
             .collect();
 
-        let batch_a = Batch::new(vec![Statement::Notarize(cand_a)])
+        let batch_a = Batch::<_, UnsignedSignature>::new(vec![Statement::Notarize(cand_a)])
             .unwrap()
             .encode();
-        let batch_b = Batch::new(vec![Statement::Notarize(cand_b)])
+        let batch_b = Batch::<_, UnsignedSignature>::new(vec![Statement::Notarize(cand_b)])
             .unwrap()
             .encode();
 
@@ -2525,7 +2572,7 @@ fn test_e2e_unsigned_engine_statement_finality_long_parent_chain_repair() {
     let runner = deterministic::Runner::timed(Duration::from_secs(300));
     runner.start(|mut context| async move {
         let fx = unsigned_fixture(&mut context, n);
-        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest>(), 1024 * 1024]);
+        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest, PureFinalizer>(n), 1024 * 1024]);
         let mut oracle = setup_network_with_participants(
             context.child("network"),
             NZUsize!(1),
@@ -2550,7 +2597,7 @@ fn test_e2e_unsigned_engine_statement_finality_long_parent_chain_repair() {
                 fx.schemes[idx].clone(),
                 epoch,
                 genesis.clone(),
-                ChainApp,
+                ChainApp::default(),
                 &format!("e2e-long-repair-{idx}"),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -2653,7 +2700,10 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
     let runner = deterministic::Runner::timed(Duration::from_secs(300));
     runner.start(|mut context| async move {
         let fx = unsigned_fixture(&mut context, n);
-        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest>(), 1024 * 1024]);
+        let max_msg = max_message_size([
+            unsigned_max_payload_size::<Sha256Digest, PureFinalizer>(n),
+            1024 * 1024,
+        ]);
         let mut oracle = setup_network_with_participants(
             context.child("network"),
             NZUsize!(1),
@@ -2679,7 +2729,7 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
                 epoch,
                 NZU64!(last_height + 1),
                 genesis.clone(),
-                ChainApp,
+                ChainApp::default(),
                 &format!("e2e-epoch-end-{idx}"),
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -2780,4 +2830,1069 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
         let blocked = oracle.blocked().await.unwrap();
         assert!(blocked.is_empty(), "unexpected blocked peers: {blocked:?}");
     });
+}
+
+// ---------------------------------------------------------------------------
+// Signed-finalize (Transfer::Finalizations) Marshal tests
+// ---------------------------------------------------------------------------
+
+const SF_MARSHAL_NS: &[u8] = b"marshal_signed_finalize_tests";
+type SFEd = UnsignedSigned<unsigned_ed25519::Scheme>;
+type SFScheme = UnsignedScheme<K, SFEd>;
+type SFCert = UnsignedCertificate<<SFEd as UnsignedFinalizer>::Certificate>;
+
+fn make_sf_finalization(
+    schemes: &[SFScheme],
+    round: Round,
+    parent_view: View,
+    parent_id: UnsignedId,
+    payload: D,
+    signers: &[u32],
+) -> Finalization<SFScheme, D> {
+    let cand = Candidate::new(round, parent_view, parent_id, payload);
+    let id = cand.id();
+    let votes = signers.iter().map(|&idx| {
+        let sig = schemes[idx as usize]
+            .finalizer()
+            .sign(&id)
+            .expect("signer signs");
+        (Participant::new(idx), sig)
+    });
+    let inner = schemes[0]
+        .finalizer()
+        .assemble(votes)
+        .expect("quorum assembles");
+    Finalization {
+        proposal: cand.proposal(),
+        certificate: UnsignedCertificate::Finalization {
+            parent_id,
+            certificate: inner,
+        },
+    }
+}
+
+/// Transfer::Finalizations serves and verifies Key::Finalized, rejects tampered or Receipt
+/// Key::Finalized deliveries, refuses to serve Key::Notarized, keeps FetchByRound on Key::Block,
+/// and preserves sibling certification gates.
+#[test_traced("WARN")]
+fn test_signed_finalize_marshal_serving_verifying_and_notarized_gate() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, NUM_VALIDATORS);
+        assert_eq!(
+            <SFScheme as crate::simplex::scheme::Scheme<D>>::TRANSFER,
+            crate::simplex::scheme::Transfer::Finalizations
+        );
+        let provider = ConstantProvider::new(fx.verifier.clone());
+        let chain = build_chain(4);
+        let app = MockDeliveryApp::<B>::default();
+        let (mut mailbox, resolver, handle) = start_recording_actor(
+            context.child("actor"),
+            "sf-marshal-serve",
+            provider,
+            Start::Genesis(chain[0].clone()),
+            app.clone(),
+        )
+        .await;
+
+        let r1 = Round::new(Epoch::zero(), View::new(1));
+        let r2 = Round::new(Epoch::zero(), View::new(2));
+        let r3 = Round::new(Epoch::zero(), View::new(3));
+        let genesis_id = Candidate::genesis(Epoch::zero(), chain[0].digest()).id();
+        let f1 = make_sf_finalization(
+            &fx.schemes,
+            r1,
+            View::zero(),
+            genesis_id,
+            chain[1].digest(),
+            &[0, 1, 2],
+        );
+        let c1_id = Candidate::new(r1, View::zero(), genesis_id, chain[1].digest()).id();
+        let f2 = make_sf_finalization(
+            &fx.schemes,
+            r2,
+            View::new(1),
+            c1_id,
+            chain[2].digest(),
+            &[0, 1, 2],
+        );
+
+        assert!(mailbox.verified(r1, chain[1].clone()).await);
+        mailbox.report(Activity::Finalization(f1.clone()));
+        while !app.blocks().contains_key(&Height::new(1)) {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+
+        // Serve Key::Finalized { height: 1 } and verify decoded certificate.
+        let (tx, rx) = oneshot::channel();
+        resolver.enqueue(handler::Message::Produce {
+            key: handler::Key::Finalized {
+                height: Height::new(1),
+            },
+            response: tx,
+        });
+        let mut fin_bytes = rx
+            .await
+            .expect("Transfer::Finalizations must serve Key::Finalized");
+        let decoded_f = Finalization::<SFScheme, D>::read_cfg(
+            &mut fin_bytes,
+            &fx.verifier.certificate_codec_config(),
+        )
+        .expect("decode served finalization");
+        let decoded_b = B::decode(&mut fin_bytes).expect("decode served block");
+        assert_eq!(decoded_f, f1);
+        assert_eq!(decoded_b.digest(), chain[1].digest());
+        assert!(decoded_f.verify(&mut context, &fx.verifier, &Sequential));
+
+        // Notarized block at r2 is NOT served via Key::Notarized.
+        assert!(mailbox.verified(r2, chain[2].clone()).await);
+        let n2 = make_unsigned_notarization::<SFEd>(
+            r2,
+            View::new(1),
+            chain[2].digest(),
+            NUM_VALIDATORS,
+            &[0, 1, 2],
+        );
+        mailbox.report(Activity::Notarization(n2));
+        assert!(mailbox.certified(r2, chain[2].clone()).await);
+        let (tx, rx) = oneshot::channel();
+        resolver.enqueue(handler::Message::Produce {
+            key: handler::Key::Notarized { round: r2 },
+            response: tx,
+        });
+        assert!(rx.await.is_err(), "Key::Notarized must not be served");
+
+        // FetchByRound and hint_notarized use Key::Block, never Key::Notarized.
+        let _sub = mailbox.subscribe_by_commitment(
+            chain[3].digest(),
+            CommitmentFallback::FetchByRound { round: r3 },
+        );
+        let _sub_dig = mailbox.subscribe_by_digest(
+            Sha256::hash(&[b"sf-digest-only"]),
+            DigestFallback::FetchByRound { round: r3 },
+        );
+        while !resolver
+            .fetches()
+            .iter()
+            .any(|f| f.key == handler::Key::Block(chain[3].digest()))
+        {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            resolver
+                .fetches()
+                .iter()
+                .all(|f| !matches!(f.key, handler::Key::Notarized { .. })),
+            "Transfer::Finalizations must never request Key::Notarized"
+        );
+
+        // Delivering a tampered Key::Finalized (wrong parent_id) returns Outcome::Invalid.
+        let mut forged = f2.clone();
+        if let UnsignedCertificate::Finalization {
+            ref mut parent_id, ..
+        } = forged.certificate
+        {
+            *parent_id = UnsignedId::new(Sha256::hash(&[b"tampered"]));
+        }
+        let (tx, rx) = oneshot::channel();
+        resolver.enqueue(handler::Message::Deliver {
+            delivery: Delivery {
+                key: handler::Key::Finalized {
+                    height: Height::new(2),
+                },
+                subscribers: NonEmptyVec::new((
+                    handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                        height: Height::new(2),
+                    }),
+                    tracing::Span::none(),
+                )),
+            },
+            value: (forged, chain[2].clone()).encode(),
+            response: tx,
+        });
+        assert_eq!(
+            rx.await.unwrap(),
+            Outcome::Invalid,
+            "tampered Key::Finalized must be Invalid"
+        );
+
+        // Delivering a Receipt Key::Finalized also returns Outcome::Invalid.
+        let receipt_fin = Finalization::<SFScheme, D> {
+            proposal: f2.proposal.clone(),
+            certificate: SFCert::new(NUM_VALIDATORS, [0, 1, 2].map(Participant::new)).unwrap(),
+        };
+        let (tx, rx) = oneshot::channel();
+        resolver.enqueue(handler::Message::Deliver {
+            delivery: Delivery {
+                key: handler::Key::Finalized {
+                    height: Height::new(2),
+                },
+                subscribers: NonEmptyVec::new((
+                    handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                        height: Height::new(2),
+                    }),
+                    tracing::Span::none(),
+                )),
+            },
+            value: (receipt_fin, chain[2].clone()).encode(),
+            response: tx,
+        });
+        assert_eq!(
+            rx.await.unwrap(),
+            Outcome::Invalid,
+            "Receipt Key::Finalized must be Invalid"
+        );
+
+        // Delivering the genuine Key::Finalized verifies and stores the certificate.
+        let (tx, rx) = oneshot::channel();
+        resolver.enqueue(handler::Message::Deliver {
+            delivery: Delivery {
+                key: handler::Key::Finalized {
+                    height: Height::new(2),
+                },
+                subscribers: NonEmptyVec::new((
+                    handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                        height: Height::new(2),
+                    }),
+                    tracing::Span::none(),
+                )),
+            },
+            value: (f2.clone(), chain[2].clone()).encode(),
+            response: tx,
+        });
+        assert_eq!(rx.await.unwrap(), Outcome::Resolved(Resolution::Complete));
+        while !app.blocks().contains_key(&Height::new(2)) {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(mailbox.get_finalization(Height::new(2)).await, Some(f2));
+
+        // Sibling certification gate preservation under Transfer::Finalizations.
+        let r4 = Round::new(Epoch::zero(), View::new(4));
+        let ctx = Ctx {
+            round: r4,
+            leader: fx.participants[1].clone(),
+            parent: (View::new(2), chain[2].digest()),
+        };
+        let block_a = ready(B::new::<Sha256>(
+            ctx.clone(),
+            chain[2].digest(),
+            Height::new(3),
+            400,
+        ));
+        let block_b = ready(B::new::<Sha256>(
+            ctx.clone(),
+            chain[2].digest(),
+            Height::new(3),
+            401,
+        ));
+        let mut inline = Inline::new(
+            context.child("inline_sf"),
+            MockVerifyingApp::<B, SFScheme>::new(),
+            mailbox.clone(),
+            FixedEpocher::new(BLOCKS_PER_EPOCH),
+        );
+        let va = inline.verify(ctx, block_a.digest()).await;
+        assert!(mailbox.verified(r4, block_a.clone()).await);
+        assert!(va.await.unwrap());
+        context.sleep(Duration::from_millis(50)).await;
+        let _cb = inline.certify(r4, block_b.digest()).await;
+        while !resolver
+            .fetches()
+            .iter()
+            .any(|f| f.key == handler::Key::Block(block_b.digest()))
+        {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(
+            inline.certify(r4, block_a.digest()).await.await,
+            Ok(true),
+            "Transfer::Finalizations must preserve sibling certification gate"
+        );
+    });
+}
+
+/// hint_finalized issues targeted Key::Finalized to one peer and verified floors install cleanly.
+#[test_traced("WARN")]
+fn test_signed_finalize_marshal_hint_finalized_and_verified_floor() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(fx.verifier.clone());
+        let chain = build_chain(6);
+
+        let r5 = Round::new(Epoch::zero(), View::new(5));
+        let r6 = Round::new(Epoch::zero(), View::new(6));
+        let parent5 = UnsignedId::new(Sha256::hash(&[b"p5"]));
+        let f5 = make_sf_finalization(
+            &fx.schemes,
+            r5,
+            View::new(4),
+            parent5,
+            chain[5].digest(),
+            &[0, 1, 2],
+        );
+        let c5_id = Candidate::new(r5, View::new(4), parent5, chain[5].digest()).id();
+        let f6 = make_sf_finalization(
+            &fx.schemes,
+            r6,
+            View::new(5),
+            c5_id,
+            chain[6].digest(),
+            &[0, 1, 2],
+        );
+
+        let app = MockDeliveryApp::<B>::default();
+        let (mailbox, resolver, handle) = start_recording_actor(
+            context.child("actor"),
+            "sf-marshal-floor",
+            provider,
+            Start::Floor(f5.clone()),
+            app.clone(),
+        )
+        .await;
+
+        while resolver.fetches().is_empty() {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            resolver.fetches()[0].key,
+            handler::Key::Block(chain[5].digest())
+        );
+        let out = deliver_block(
+            &resolver,
+            chain[5].digest(),
+            handler::Annotation::Finalized(handler::Finalized::ByRound { round: r5 }),
+            &chain[5],
+        )
+        .await;
+        assert_eq!(out, Outcome::Resolved(Resolution::Complete));
+        while !app.blocks().contains_key(&Height::new(5)) {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(mailbox.get_finalization(Height::new(5)).await, Some(f5));
+
+        // hint_finalized targets the single requested peer with Key::Finalized { height: 6 }.
+        mailbox.hint_finalized(Height::new(6), NonEmptyVec::new(fx.participants[1].clone()));
+        while resolver.targeted_is_empty() {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        let targeted = resolver.targeted();
+        assert_eq!(
+            targeted[0].0.key,
+            handler::Key::Finalized {
+                height: Height::new(6)
+            }
+        );
+        assert_eq!(targeted[0].1, NonEmptyVec::new(fx.participants[1].clone()));
+
+        let (tx, rx) = oneshot::channel();
+        resolver.enqueue(handler::Message::Deliver {
+            delivery: Delivery {
+                key: handler::Key::Finalized {
+                    height: Height::new(6),
+                },
+                subscribers: NonEmptyVec::new((
+                    handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                        height: Height::new(6),
+                    }),
+                    tracing::Span::none(),
+                )),
+            },
+            value: (f6.clone(), chain[6].clone()).encode(),
+            response: tx,
+        });
+        assert_eq!(rx.await.unwrap(), Outcome::Resolved(Resolution::Complete));
+        while !app.blocks().contains_key(&Height::new(6)) {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(mailbox.get_finalization(Height::new(6)).await, Some(f6));
+
+        handle.abort();
+        let _ = handle.await;
+    });
+}
+
+/// A forged floor finalization is refused at Marshal startup under Transfer::Finalizations.
+#[test_traced("WARN")]
+#[should_panic(expected = "floor finalization must verify")]
+fn test_signed_finalize_marshal_forged_floor_refused() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(fx.verifier.clone());
+        let chain = build_chain(3);
+        let r2 = Round::new(Epoch::zero(), View::new(2));
+        let parent_id = UnsignedId::new(Sha256::hash(&[b"real-p"]));
+        let mut forged = make_sf_finalization(
+            &fx.schemes,
+            r2,
+            View::new(1),
+            parent_id,
+            chain[2].digest(),
+            &[0, 1, 2],
+        );
+        if let UnsignedCertificate::Finalization {
+            ref mut parent_id, ..
+        } = forged.certificate
+        {
+            *parent_id = UnsignedId::new(Sha256::hash(&[b"forged-p"]));
+        }
+        let app = MockDeliveryApp::<B>::default();
+        let (_mailbox, _resolver, handle) = start_recording_actor(
+            context.child("actor"),
+            "sf-marshal-forged-floor",
+            provider,
+            Start::Floor(forged),
+            app,
+        )
+        .await;
+        let _ = handle.await;
+    });
+}
+
+/// A Receipt floor finalization is refused at Marshal startup under Transfer::Finalizations.
+#[test_traced("WARN")]
+#[should_panic(expected = "floor finalization must verify")]
+fn test_signed_finalize_marshal_receipt_floor_refused() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(fx.verifier.clone());
+        let chain = build_chain(3);
+        let r2 = Round::new(Epoch::zero(), View::new(2));
+        let receipt_floor = Finalization::<SFScheme, D> {
+            proposal: Proposal::new(r2, View::new(1), chain[2].digest()),
+            certificate: SFCert::new(NUM_VALIDATORS, [0, 1, 2].map(Participant::new)).unwrap(),
+        };
+        let app = MockDeliveryApp::<B>::default();
+        let (_mailbox, _resolver, handle) = start_recording_actor(
+            context.child("actor"),
+            "sf-marshal-receipt-floor",
+            provider,
+            Start::Floor(receipt_floor),
+            app,
+        )
+        .await;
+        let _ = handle.await;
+    });
+}
+
+/// End-to-end signed-finalize Simplex with Marshal Inline delivers blocks in order with
+/// verified certificates stored, a returning validator repairs its gap via Key::Finalized by
+/// height (asserted via stored verified certificates on repaired heights), and hint_finalized
+/// fetches a certificate from a single peer and delivers.
+#[test_traced("WARN")]
+fn test_e2e_signed_finalize_engine_with_marshal_inline_returning_gap_repair() {
+    let n = 4u32;
+    let epoch = Epoch::zero();
+    let initial_target = 6u64;
+    let catchup_target = 20u64;
+    let runner = deterministic::Runner::timed(Duration::from_secs(300));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, n);
+        let observer_sk = <commonware_cryptography::ed25519::PrivateKey as commonware_cryptography::Signer>::from_seed(9999);
+        let observer_pk = commonware_cryptography::Signer::public_key(&observer_sk);
+        let mut all_peers = fx.participants.clone();
+        all_peers.push(observer_pk.clone());
+        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest, SFEd>(n), 1024 * 1024]);
+        let mut oracle = setup_network_with_participants(
+            context.child("network"),
+            NZUsize!(1),
+            all_peers.clone(),
+            max_msg,
+        )
+        .await;
+        let link = Link {
+            latency: Duration::from_millis(20),
+            jitter: Duration::from_millis(5),
+            success_rate: probability!(1.0),
+        };
+        setup_network_links(&mut oracle, &fx.participants, link.clone()).await;
+        // Connect observer to validator 1 ONLY.
+        oracle.add_link(observer_pk.clone(), fx.participants[1].clone(), link.clone()).await.unwrap();
+        oracle.add_link(fx.participants[1].clone(), observer_pk.clone(), link.clone()).await.unwrap();
+
+        let genesis = genesis_block();
+        let mut nodes = Vec::new();
+        for (idx, pk) in fx.participants.iter().enumerate() {
+            let node = spawn_e2e_validator(
+                &context,
+                &mut oracle,
+                pk.clone(),
+                fx.schemes[idx].clone(),
+                epoch,
+                genesis.clone(),
+                ChainApp::default(),
+                &format!("sf-e2e-{idx}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_millis(300),
+            )
+            .await;
+            nodes.push(node);
+        }
+
+        // Phase 1: all 4 finalize and deliver blocks 0..=initial_target with verified certs.
+        while nodes
+            .iter()
+            .any(|node| !node.delivery.blocks().contains_key(&Height::new(initial_target)))
+        {
+            context.sleep(Duration::from_millis(20)).await;
+        }
+        for h in 1..=initial_target {
+            let height = Height::new(h);
+            let expected = nodes[0].delivery.blocks()[&height].digest();
+            for node in &nodes {
+                assert_eq!(node.delivery.blocks()[&height].digest(), expected);
+            }
+            let fin = nodes[1]
+                .mailbox
+                .get_finalization(height)
+                .await
+                .expect("stored finalization cert");
+            assert!(fin.certificate.is_finalization());
+            assert!(fin.verify(&mut context, &fx.verifier, &Sequential));
+        }
+
+        // Phase 2: disconnect validator 0 while validators 1..3 advance to catchup_target.
+        let offline = fx.participants[0].clone();
+        for peer in &fx.participants[1..] {
+            oracle.remove_link(offline.clone(), peer.clone()).await.unwrap();
+            oracle.remove_link(peer.clone(), offline.clone()).await.unwrap();
+        }
+        let offline_before = nodes[0].delivery.blocks().keys().next_back().copied().unwrap();
+
+        while nodes[1..]
+            .iter()
+            .any(|node| !node.delivery.blocks().contains_key(&Height::new(catchup_target)))
+        {
+            context.sleep(Duration::from_millis(20)).await;
+        }
+        let offline_during = nodes[0].delivery.blocks().keys().next_back().copied().unwrap();
+        assert!(offline_during.get() <= offline_before.get() + 1);
+
+        // Phase 3: reconnect validator 0. It catches up through certificates that peers hand
+        // over at their periodic ticks, and repairs the missing heights using Key::Finalized by
+        // height.
+        for peer in &fx.participants[1..] {
+            oracle.add_link(offline.clone(), peer.clone(), link.clone()).await.unwrap();
+            oracle.add_link(peer.clone(), offline.clone(), link.clone()).await.unwrap();
+        }
+        while !nodes[0].delivery.blocks().contains_key(&Height::new(catchup_target)) {
+            context.sleep(Duration::from_millis(20)).await;
+        }
+        for h in 0..=catchup_target {
+            let height = Height::new(h);
+            let expected = nodes[1].delivery.blocks()[&height].digest();
+            for node in &nodes {
+                let block = &node.delivery.blocks()[&height];
+                assert_eq!(block.height(), height);
+                assert_eq!(block.digest(), expected);
+            }
+        }
+
+        // Assert that repaired gap heights on validator 0 hold verified certificates fetched
+        // via Key::Finalized by height (whereas pure unsigned Marshal stores None on walked
+        // ancestors).
+        let gap_start = offline_during.get() + 1;
+        let gap_end = catchup_target - 1;
+        let mut repaired_with_cert = 0usize;
+        for h in gap_start..=gap_end {
+            if let Some(fin) = nodes[0].mailbox.get_finalization(Height::new(h)).await {
+                assert!(fin.certificate.is_finalization());
+                assert!(
+                    fin.verify(&mut context, &fx.verifier, &Sequential),
+                    "repaired finalization at height {h} must verify"
+                );
+                repaired_with_cert += 1;
+            }
+        }
+        assert!(
+            repaired_with_cert > 0,
+            "returning validator must repair gap via Key::Finalized by height (gap {gap_start}..={gap_end})"
+        );
+
+        // Phase 4: a standalone observer Marshal (connected only to validator 1) uses
+        // hint_finalized(height 1, [validator 1]) to fetch one certificate from one peer and deliver.
+        let octx = context.child("observer");
+        let ocontrol = oracle.control(observer_pk.clone());
+        let o_backfill = ocontrol.register(1, TEST_QUOTA).await.unwrap();
+        let o_broadcast = ocontrol.register(2, TEST_QUOTA).await.unwrap();
+        let o_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+        let (o_fins, o_blocks) = init_archives::<SFScheme>(&octx, "sf-e2e-observer", &o_cache).await;
+        let o_cfg = Config {
+            provider: ConstantProvider::new(fx.verifier.clone()),
+            epocher: FixedEpocher::new(NZU64!(1000)),
+            start: Start::Genesis(genesis.clone()),
+            mailbox_size: NZUsize!(64),
+            view_retention: ViewDelta::new(32),
+            max_repair: NZUsize!(10),
+            max_pending_acks: NZUsize!(16),
+            block_codec_config: (),
+            partition_prefix: "sf-e2e-observer-marshal".to_string(),
+            prunable_items_per_section: NZU64!(16),
+            replay_buffer: NZUsize!(1024 * 64),
+            key_write_buffer: NZUsize!(1024 * 64),
+            value_write_buffer: NZUsize!(1024 * 64),
+            page_cache: o_cache,
+            strategy: Sequential,
+        };
+        let o_res = marshal_resolver::init(
+            octx.child("resolver"),
+            marshal_resolver::Config {
+                public_key: observer_pk.clone(),
+                peer_provider: oracle.manager(),
+                blocker: ocontrol.clone(),
+                mailbox_size: o_cfg.mailbox_size,
+                fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                fetch_retry_delay: Duration::from_millis(100),
+                priority_requests: false,
+                priority_responses: false,
+            },
+            o_backfill,
+        );
+        let (o_bcast, o_buf) = buffered::Engine::new(
+            octx.child("broadcast"),
+            buffered::Config {
+                public_key: observer_pk,
+                mailbox_size: o_cfg.mailbox_size,
+                deque_size: 16,
+                priority: false,
+                codec_config: (),
+                peer_provider: oracle.manager(),
+                blocker: ocontrol,
+                strategy: Sequential,
+            },
+        );
+        let _o_bcast_h = o_bcast.start(o_broadcast);
+        let o_app = MockDeliveryApp::<B>::default();
+        let (o_actor, o_mailbox, _) = Actor::init(octx.child("marshal"), o_fins, o_blocks, o_cfg).await;
+        let _o_actor_h = o_actor.start(o_app.clone(), o_buf, o_res);
+
+        o_mailbox.hint_finalized(Height::new(1), NonEmptyVec::new(fx.participants[1].clone()));
+        while !o_app.blocks().contains_key(&Height::new(1)) {
+            context.sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            o_app.blocks()[&Height::new(1)].digest(),
+            nodes[1].delivery.blocks()[&Height::new(1)].digest()
+        );
+        let o_fin = o_mailbox.get_finalization(Height::new(1)).await.expect("observer stored cert");
+        assert!(o_fin.verify(&mut context, &fx.verifier, &Sequential));
+
+        let blocked = oracle.blocked().await.unwrap();
+        assert!(blocked.is_empty(), "unexpected blocked peers: {blocked:?}");
+    });
+}
+
+/// Under Transfer::Finalizations, Marshal repairs a finalized gap across intermediate heights
+/// that have no certificate of their own by walking parent links from a certified height above.
+#[test_traced("WARN")]
+fn test_signed_finalize_marshal_gap_repair_uncertified_intermediate_heights() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(fx.verifier.clone());
+        let chain = build_chain(5);
+        let app = MockDeliveryApp::<B>::default();
+        let (mut mailbox, resolver, handle) = start_recording_actor(
+            context.child("actor"),
+            "sf-marshal-uncertified-gap",
+            provider,
+            Start::Genesis(chain[0].clone()),
+            app.clone(),
+        )
+        .await;
+
+        // Only height 5 has a finalization certificate. Heights 1..=4 have none.
+        let r5 = Round::new(Epoch::zero(), View::new(5));
+        let p4_id = UnsignedId::new(Sha256::hash(&[b"uncertified-parent-4"]));
+        let f5 = make_sf_finalization(
+            &fx.schemes,
+            r5,
+            View::new(4),
+            p4_id,
+            chain[5].digest(),
+            &[0, 1, 2],
+        );
+        assert!(mailbox.verified(r5, chain[5].clone()).await);
+        mailbox.report(Activity::Finalization(f5.clone()));
+
+        // Walk back heights 4 -> 3 -> 2 -> 1 solely via Key::Block deliveries (no Key::Finalized).
+        for h in (1..=4usize).rev() {
+            let expected_key = handler::Key::Block(chain[h].digest());
+            while !resolver.fetches().iter().any(|f| f.key == expected_key) {
+                context.sleep(Duration::from_millis(5)).await;
+            }
+            let out = deliver_block(
+                &resolver,
+                chain[h].digest(),
+                handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                    height: Height::new(h as u64),
+                }),
+                &chain[h],
+            )
+            .await;
+            assert_eq!(out, Outcome::Resolved(Resolution::Complete));
+        }
+
+        while !app.blocks().contains_key(&Height::new(5)) {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        for (h, blk) in chain.iter().enumerate().take(6) {
+            assert_eq!(app.blocks()[&Height::new(h as u64)].digest(), blk.digest());
+        }
+        assert_eq!(mailbox.get_finalization(Height::new(5)).await, Some(f5));
+        for h in 1..=4u64 {
+            assert_eq!(
+                mailbox.get_finalization(Height::new(h)).await,
+                None,
+                "walked uncertified height {h} must have no stored finalization"
+            );
+        }
+
+        handle.abort();
+        let _ = handle.await;
+    });
+}
+
+/// Under Transfer::Finalizations, the Deferred wrapper preserves sibling certification gates in
+/// the same round because Transfer::Finalizations has notarizations() == false.
+#[test_traced("WARN")]
+fn test_signed_finalize_marshal_deferred_preserves_sibling_gates() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(fx.verifier.clone());
+        let genesis = genesis_block();
+        let r1 = Round::new(Epoch::zero(), View::new(1));
+        let r2 = Round::new(Epoch::zero(), View::new(2));
+        let parent_ctx = Ctx {
+            round: r1,
+            leader: fx.participants[0].clone(),
+            parent: (View::zero(), genesis.digest()),
+        };
+        let parent = ready(B::new::<Sha256>(
+            parent_ctx,
+            genesis.digest(),
+            Height::new(1),
+            10,
+        ));
+        let ctx = Ctx {
+            round: r2,
+            leader: fx.participants[1].clone(),
+            parent: (View::new(1), parent.digest()),
+        };
+        let block_a = ready(B::new::<Sha256>(
+            ctx.clone(),
+            parent.digest(),
+            Height::new(2),
+            11,
+        ));
+        let block_b = ready(B::new::<Sha256>(
+            ctx.clone(),
+            parent.digest(),
+            Height::new(2),
+            12,
+        ));
+
+        let app = MockDeliveryApp::<B>::default();
+        let (mailbox, resolver, handle) = start_recording_actor(
+            context.child("actor"),
+            "sf-marshal-deferred",
+            provider,
+            Start::Genesis(genesis),
+            app,
+        )
+        .await;
+        assert!(mailbox.verified(r1, parent).await);
+        assert!(mailbox.verified(r2, block_a.clone()).await);
+
+        let (gated_app, started_rx, release_tx) = GatedVerifyingApp::<B, SFScheme>::new();
+        let mut deferred = Deferred::new(
+            context.child("deferred_sf"),
+            gated_app,
+            mailbox.clone(),
+            FixedEpocher::new(BLOCKS_PER_EPOCH),
+        );
+
+        let verify_a = deferred.verify(ctx, block_a.digest()).await;
+        assert!(verify_a.await.expect("optimistic verify A returns true"));
+        started_rx.await.expect("app.verify for A started");
+
+        // Certify sibling B in the same round while A's verification is still in flight.
+        let _cert_b = deferred.certify(r2, block_b.digest()).await;
+        while !resolver
+            .fetches()
+            .iter()
+            .any(|f| f.key == handler::Key::Block(block_b.digest()))
+        {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            resolver
+                .fetches()
+                .iter()
+                .all(|f| !matches!(f.key, handler::Key::Notarized { .. }))
+        );
+
+        let _ = release_tx.send(());
+        let cert_a = deferred.certify(r2, block_a.digest()).await;
+        assert!(
+            cert_a
+                .await
+                .expect("certify A resolves from preserved Deferred gate"),
+            "Transfer::Finalizations must preserve sibling Deferred certification gates"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    });
+}
+
+/// Mixed-validity Key::Finalized delivery batch exercises verify_certificates_bisect under
+/// Transfer::Finalizations, accepting valid certificates and rejecting Receipt/tampered entries.
+#[test_traced("WARN")]
+fn test_signed_finalize_marshal_mixed_validity_delivery_batch() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(fx.verifier.clone());
+        let chain = build_chain(4);
+        let app = MockDeliveryApp::<B>::default();
+        let (mailbox, resolver, handle) = start_recording_actor(
+            context.child("actor"),
+            "sf-marshal-mixed-batch",
+            provider,
+            Start::Genesis(chain[0].clone()),
+            app.clone(),
+        )
+        .await;
+
+        let r1 = Round::new(Epoch::zero(), View::new(1));
+        let r2 = Round::new(Epoch::zero(), View::new(2));
+        let r3 = Round::new(Epoch::zero(), View::new(3));
+        let g_id = Candidate::genesis(Epoch::zero(), chain[0].digest()).id();
+        let f1 = make_sf_finalization(
+            &fx.schemes,
+            r1,
+            View::zero(),
+            g_id,
+            chain[1].digest(),
+            &[0, 1, 2],
+        );
+        let c1_id = Candidate::new(r1, View::zero(), g_id, chain[1].digest()).id();
+        let f2 = make_sf_finalization(
+            &fx.schemes,
+            r2,
+            View::new(1),
+            c1_id,
+            chain[2].digest(),
+            &[0, 1, 2],
+        );
+        let c2_id = Candidate::new(r2, View::new(1), c1_id, chain[2].digest()).id();
+        let f3 = make_sf_finalization(
+            &fx.schemes,
+            r3,
+            View::new(2),
+            c2_id,
+            chain[3].digest(),
+            &[0, 1, 2],
+        );
+
+        let mut tampered_f2 = f2.clone();
+        if let UnsignedCertificate::Finalization {
+            ref mut parent_id, ..
+        } = tampered_f2.certificate
+        {
+            *parent_id = UnsignedId::new(Sha256::hash(&[b"bad-parent"]));
+        }
+        let receipt_f2 = Finalization::<SFScheme, D> {
+            proposal: f2.proposal.clone(),
+            certificate: SFCert::new(NUM_VALIDATORS, [0, 1, 2].map(Participant::new)).unwrap(),
+        };
+
+        // Enqueue all four deliveries before awaiting so Marshal batches them into one
+        // verify_certificates_bisect pass.
+        let enqueue = |height: u64, fin: Finalization<SFScheme, D>, blk: &Digested<B>| {
+            let (tx, rx) = oneshot::channel();
+            resolver.enqueue(handler::Message::Deliver {
+                delivery: Delivery {
+                    key: handler::Key::Finalized {
+                        height: Height::new(height),
+                    },
+                    subscribers: NonEmptyVec::new((
+                        handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                            height: Height::new(height),
+                        }),
+                        tracing::Span::none(),
+                    )),
+                },
+                value: (fin, blk.clone()).encode(),
+                response: tx,
+            });
+            rx
+        };
+
+        let rx1 = enqueue(1, f1.clone(), &chain[1]);
+        let rx_bad = enqueue(2, tampered_f2, &chain[2]);
+        let rx_rcpt = enqueue(2, receipt_f2, &chain[2]);
+        let rx3 = enqueue(3, f3.clone(), &chain[3]);
+
+        assert_eq!(rx1.await.unwrap(), Outcome::Resolved(Resolution::Complete));
+        assert_eq!(rx_bad.await.unwrap(), Outcome::Invalid);
+        assert_eq!(rx_rcpt.await.unwrap(), Outcome::Invalid);
+        assert_eq!(rx3.await.unwrap(), Outcome::Resolved(Resolution::Complete));
+
+        // Deliver valid f2 so heights 1..=3 all deliver in order.
+        let rx2 = enqueue(2, f2.clone(), &chain[2]);
+        assert_eq!(rx2.await.unwrap(), Outcome::Resolved(Resolution::Complete));
+        while !app.blocks().contains_key(&Height::new(3)) {
+            context.sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(mailbox.get_finalization(Height::new(1)).await, Some(f1));
+        assert_eq!(mailbox.get_finalization(Height::new(2)).await, Some(f2));
+        assert_eq!(mailbox.get_finalization(Height::new(3)).await, Some(f3));
+
+        handle.abort();
+        let _ = handle.await;
+    });
+}
+
+/// Mailbox::set_floor refuses a forged certificate under Transfer::Finalizations.
+#[test_traced("WARN")]
+#[should_panic(expected = "floor finalization must verify")]
+fn test_signed_finalize_marshal_forged_set_floor_refused() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SF_MARSHAL_NS, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(fx.verifier.clone());
+        let chain = build_chain(3);
+        let r2 = Round::new(Epoch::zero(), View::new(2));
+        let p_id = UnsignedId::new(Sha256::hash(&[b"p-set-floor"]));
+        let mut forged = make_sf_finalization(
+            &fx.schemes,
+            r2,
+            View::new(1),
+            p_id,
+            chain[2].digest(),
+            &[0, 1, 2],
+        );
+        if let UnsignedCertificate::Finalization {
+            ref mut parent_id, ..
+        } = forged.certificate
+        {
+            *parent_id = UnsignedId::new(Sha256::hash(&[b"forged-set-floor"]));
+        }
+        let app = MockDeliveryApp::<B>::default();
+        let (mailbox, _resolver, handle) = start_recording_actor(
+            context.child("actor"),
+            "sf-marshal-set-floor",
+            provider,
+            Start::Genesis(chain[0].clone()),
+            app,
+        )
+        .await;
+        mailbox.set_floor(forged);
+        let _ = handle.await;
+    });
+}
+
+/// marshal::max_payload_size covers encoded Finalization + Block for every Signed<I> inner scheme.
+#[test]
+fn test_signed_finalize_marshal_max_payload_size_all_inner_schemes() {
+    fn check<I>(
+        schemes: Vec<UnsignedScheme<I::PublicKey, UnsignedSigned<I>>>,
+        verifier: UnsignedScheme<I::PublicKey, UnsignedSigned<I>>,
+    ) where
+        I: commonware_cryptography::certificate::Scheme
+            + for<'a> commonware_cryptography::certificate::Verifier<
+                Subject<'a, Sha256Digest> = crate::simplex::unsigned::FinalizeSubject<'a>,
+                Faults = commonware_utils::N3f1,
+            >,
+        I::Certificate: 'static,
+    {
+        let n = u32::try_from(verifier.participants().len()).unwrap();
+        let limit = crate::marshal::max_payload_size::<
+            UStandard,
+            UnsignedScheme<I::PublicKey, UnsignedSigned<I>>,
+        >(n, &());
+        let chain = build_chain(2);
+        let r2 = Round::new(Epoch::new(u64::MAX), View::new(u64::MAX - 1));
+        let p_id = UnsignedId::new(Sha256::hash(&[b"limits-parent"]));
+        let cand = Candidate::new(r2, View::new(u64::MAX - 2), p_id, chain[2].digest());
+        let id = cand.id();
+        let votes = schemes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (Participant::from_usize(i), s.finalizer().sign(&id).unwrap()));
+        let inner = verifier.finalizer().assemble(votes).unwrap();
+        let fin = Finalization::<UnsignedScheme<I::PublicKey, UnsignedSigned<I>>, D> {
+            proposal: cand.proposal(),
+            certificate: UnsignedCertificate::finalization(p_id, inner),
+        };
+        let encoded = (fin, chain[2].clone()).encode();
+        assert!(
+            encoded.len() + commonware_resolver::p2p::MAX_RESPONSE_OVERHEAD <= limit,
+            "encoded finalized response {} + overhead exceeded marshal::max_payload_size {}",
+            encoded.len(),
+            limit
+        );
+    }
+
+    let mut rng = commonware_utils::test_rng();
+    let fx_ed = signed_ed25519_fixture(&mut rng, SF_MARSHAL_NS, NUM_VALIDATORS);
+    check(fx_ed.schemes, fx_ed.verifier);
+
+    let fx_secp = u_secp::fixture(&mut rng, SF_MARSHAL_NS, NUM_VALIDATORS);
+    check(
+        fx_secp
+            .schemes
+            .into_iter()
+            .map(UnsignedScheme::signed)
+            .collect(),
+        UnsignedScheme::signed(fx_secp.verifier),
+    );
+
+    let fx_mpk = u_bls_m::fixture::<MinPk, _>(&mut rng, SF_MARSHAL_NS, NUM_VALIDATORS);
+    check(
+        fx_mpk
+            .schemes
+            .into_iter()
+            .map(UnsignedScheme::signed)
+            .collect(),
+        UnsignedScheme::signed(fx_mpk.verifier),
+    );
+
+    let fx_msig = u_bls_m::fixture::<MinSig, _>(&mut rng, SF_MARSHAL_NS, NUM_VALIDATORS);
+    check(
+        fx_msig
+            .schemes
+            .into_iter()
+            .map(UnsignedScheme::signed)
+            .collect(),
+        UnsignedScheme::signed(fx_msig.verifier),
+    );
+
+    let fx_tpk = u_bls_t::fixture::<MinPk, _>(&mut rng, SF_MARSHAL_NS, NUM_VALIDATORS);
+    check(
+        fx_tpk
+            .schemes
+            .into_iter()
+            .map(UnsignedScheme::signed)
+            .collect(),
+        UnsignedScheme::signed(fx_tpk.verifier),
+    );
+
+    let fx_tsig = u_bls_t::fixture::<MinSig, _>(&mut rng, SF_MARSHAL_NS, NUM_VALIDATORS);
+    check(
+        fx_tsig
+            .schemes
+            .into_iter()
+            .map(UnsignedScheme::signed)
+            .collect(),
+        UnsignedScheme::signed(fx_tsig.verifier),
+    );
 }

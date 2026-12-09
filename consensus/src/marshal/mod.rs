@@ -222,7 +222,7 @@
 //!   its block is written, so at startup marshal restores the cached finalization of the highest
 //!   such block that has one. A finalization delivered by the resolver is not cached, and marshal
 //!   does not request one. Its block waits until its height is hinted again with
-//!   [`core::Mailbox::hint_finalized`] (transferable schemes only) or a finalization at or above
+//!   [`core::Mailbox::hint_finalized`] (when `TRANSFER.finalizations()` is `true`) or a finalization at or above
 //!   its height is stored.
 //!
 //! After a restart that follows an interrupted sync:
@@ -245,24 +245,25 @@
 //!
 //! Each simplex [`Scheme`](crate::simplex::scheme::Scheme) declares its certificate
 //! transferability via [`Transfer`](crate::simplex::scheme::Transfer)
-//! (`TRANSFER.finalizations()` and `TRANSFER.notarizations()`). When a certificate kind is
-//! non-transferable (such as [`crate::simplex::unsigned::Scheme`], which sets
-//! `Transfer::Nothing`), peer-supplied certificates of that kind cannot be verified
-//! cryptographically. Marshal adapts its behavior along those two flags while leaving transferable
-//! schemes (`Transfer::All`) unchanged.
+//! (`TRANSFER.finalizations()` and `TRANSFER.notarizations()`). Signature-free Simplex
+//! ([`crate::simplex::unsigned::Scheme`]) sets `Transfer::Nothing` in its pure variant and
+//! `Transfer::Finalizations` in its signed-finalize variant. Fully signed Simplex sets
+//! `Transfer::All`. When a certificate kind is non-transferable, peer-supplied certificates of that
+//! kind cannot be verified cryptographically. Marshal adapts its behavior independently along those
+//! two flags.
 //!
-//! | Area | Transferable | Non-transferable |
-//! |---|---|---|
-//! | Local reports | Single notarization per view, quorum certificates | Multiple notarizations and certifications per view, local signer bitmaps (at least `Q` signers, or `f + 1` for statement finality) |
-//! | Sibling certification gates (`notarizations()`) | `certify` drops other gates of the same round | Sibling gates of the same round stay live until claimed or pruned |
-//! | `CommitmentFallback::FetchByRound` and `hint_notarized` (`notarizations()`) | Fetches `Key::Notarized { round }` (served once notarized) | Fetches `Key::Block(commitment)` with the same round bound (served by any peer holding the block) |
-//! | `DigestFallback::FetchByRound` (`notarizations()`) | Fetches `Key::Notarized { round }` | Issues no network fetch and waits for local availability only |
-//! | Gap repair (`finalizations()`) | Parent walkback plus up to `max_repair` parallel `Key::Finalized { height }` | Serial parent walkback via `Key::Block` only (`get_finalization` is `None` for walked ancestors, round floor holds until processed reaches head) |
-//! | Serving `Key::Finalized` / `Key::Notarized` | Served to peers | Answered as unavailable without faulting the requester |
-//! | `hint_finalized` (`finalizations()`) | Issues targeted `Key::Finalized { height }` | Logs a warning and does nothing |
-//! | `Start::Floor` and `set_floor` (`finalizations()`) | Verifies certificate via `provider.scoped(epoch)` (panics if invalid or missing) | Logs a warning and installs without verification or provider lookup (unserved block stalls forever, too-high round permanently denies fetches below it) |
-//! | `get_finalization` | Returns a transferable quorum proof | Returns a local signer bitmap that does not prove finality to third parties |
-//! | Stored block above every finalization | Released by `hint_finalized` or a later finalization | Released only by a later finalization or a floor |
+//! | Area | `Transfer::All` | `Transfer::Finalizations` | `Transfer::Nothing` |
+//! |---|---|---|---|
+//! | Local reports | Single notarization per view, quorum certificates | Multiple notarizations and certifications per view (local receipts), transferable quorum finalizations only | Multiple notarizations and certifications per view, local signer bitmaps (at least `Q` signers, or `f + 1` for statement finality) |
+//! | Sibling certification gates (`notarizations()`) | `certify` drops other gates of the same round | Sibling gates of the same round stay live until claimed or pruned | Sibling gates of the same round stay live until claimed or pruned |
+//! | `CommitmentFallback::FetchByRound` and `hint_notarized` (`notarizations()`) | Fetches `Key::Notarized { round }` (served once notarized) | Fetches `Key::Block(commitment)` with the same round bound (served by any peer holding the block) | Fetches `Key::Block(commitment)` with the same round bound (served by any peer holding the block) |
+//! | `DigestFallback::FetchByRound` (`notarizations()`) | Fetches `Key::Notarized { round }` | Issues no network fetch and waits for local availability only | Issues no network fetch and waits for local availability only |
+//! | Gap repair (`finalizations()`) | Parent walkback plus up to `max_repair` parallel `Key::Finalized { height }` | Parent walkback plus up to `max_repair` parallel `Key::Finalized { height }` | Serial parent walkback via `Key::Block` only (`get_finalization` is `None` for walked ancestors, round floor holds until processed reaches head) |
+//! | Serving `Key::Finalized` / `Key::Notarized` | Serves both to peers | Serves `Key::Finalized` and answers `Key::Notarized` as unavailable without faulting the requester | Answers both as unavailable without faulting the requester |
+//! | `hint_finalized` (`finalizations()`) | Issues targeted `Key::Finalized { height }` | Issues targeted `Key::Finalized { height }` | Logs a warning and does nothing |
+//! | `Start::Floor` and `set_floor` (`finalizations()`) | Verifies certificate via `provider.scoped(epoch)` (panics if invalid or missing) | Verifies certificate via `provider.scoped(epoch)` (panics if invalid or missing) | Logs a warning and installs without verification or provider lookup (unserved block stalls forever, too-high round permanently denies fetches below it) |
+//! | `get_finalization` | Returns a transferable quorum proof when stored for that height | Returns a transferable quorum proof when stored for that height (`None` on uncertified walked ancestors) | Returns a local signer bitmap when stored (`None` on walked ancestors) |
+//! | Stored block above every finalization | Released by `hint_finalized` or a later finalization | Released by `hint_finalized` or a later finalization | Released only by a later finalization or a floor |
 //!
 //! ### Epoch Boundaries
 //!
@@ -284,7 +285,7 @@
 //! ## Limitations and Future Work
 //!
 //! - Only works with [crate::simplex] rather than general consensus.
-//! - Under transferable schemes, assumes at-most one notarization per view.
+//! - When `Scheme::TRANSFER.notarizations()` is `true` (`Transfer::All`), assumes at most one notarization per view.
 //! - Uses [`broadcast::buffered`](`commonware_broadcast::buffered`) for broadcasting and receiving
 //!   uncertified blocks from the network.
 

@@ -1,11 +1,11 @@
 //! Single-actor runtime shell for signature-free Simplex consensus.
 //!
-//! Drives the pure protocol [`State`] over one authenticated p2p channel, one segmented
+//! Drives the protocol [`State`] over one authenticated p2p channel, one segmented
 //! journal (one section per view), three runtime-clock timers (`t_l`, `t_a`, `t_s`), and the
 //! application interfaces (`CertifiableAutomaton`, `Relay`, `Reporter`, `Blocker`).
 //!
 //! ```text
-//!   p2p Receiver (Batch) --------+
+//!   p2p Receiver (Message) ------+
 //!   t_l / t_a / t_s (Clock) -----+--> State --> leading Output::Relay (immediate)
 //!   propose / verify / certify --+                 |
 //!                                                  v
@@ -14,7 +14,8 @@
 //!                                                  v
 //!                                      synchronous effects in order:
 //!                                      Broadcast and BroadcastFinalized (prio),
-//!                                      BroadcastBatch, Block,
+//!                                      BroadcastBatch, BroadcastHave,
+//!                                      SendFinalization, Block,
 //!                                      Report, Entered (re-arm t_l, t_a), Pruned (abort)
 //!                                                  |
 //!                                                  v
@@ -29,15 +30,17 @@ use crate::{
         elector::{Elector, Scheduled},
         types::{Activity, Context},
         unsigned::{
-            config::Floor,
-            scheme::Scheme,
+            scheme::{Certificate, Finalizer, Scheme, Unsigned},
             state::{BlockReason, Output, State, TimeoutReason},
-            types::{Batch, Id, MAX_BATCH_SIZE, Record, Statement},
+            types::{Batch, Candidate, Id, MAX_BATCH_SIZE, Message, Record, Statement},
         },
     },
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::{Digest, PublicKey, certificate::Scheme as _};
+use commonware_cryptography::{
+    Digest, PublicKey,
+    certificate::{Scheme as _, Verifier as _},
+};
 use commonware_macros::select_loop;
 use commonware_p2p::{
     Blocker, Receiver, Recipients, Sender,
@@ -71,25 +74,27 @@ use std::{
 use tracing::{debug, info, warn};
 
 /// Configuration passed from [`Engine`](super::Engine) to [`Actor`].
-pub(super) struct ActorConfig<P, L, B, D, A, R, F>
+pub(super) struct ActorConfig<P, L, B, D, A, R, Rep, F = Unsigned>
 where
     P: PublicKey,
-    L: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
-    pub scheme: Scheme<P>,
+    pub scheme: Scheme<P, F>,
     pub elector: L,
     pub blocker: B,
     pub automaton: A,
     pub relay: R,
-    pub reporter: F,
+    pub reporter: Rep,
     pub partition: String,
     pub epoch: Epoch,
-    pub floor: Floor<D>,
+    pub floor: Candidate<D>,
+    pub floor_cert: Option<Certificate<F::Certificate>>,
     pub replay_buffer: NonZeroUsize,
     pub write_buffer: NonZeroUsize,
     pub page_cache: CacheRef,
@@ -124,6 +129,8 @@ enum BlockMetricReason {
     ConflictingNotarize,
     ConflictingFinalize,
     NullifyFinalize,
+    InvalidSignature,
+    InvalidCertificate,
 }
 
 impl From<BlockReason> for BlockMetricReason {
@@ -133,6 +140,8 @@ impl From<BlockReason> for BlockMetricReason {
             BlockReason::ConflictingNotarize => Self::ConflictingNotarize,
             BlockReason::ConflictingFinalize => Self::ConflictingFinalize,
             BlockReason::NullifyFinalize => Self::NullifyFinalize,
+            BlockReason::InvalidSignature => Self::InvalidSignature,
+            BlockReason::InvalidCertificate => Self::InvalidCertificate,
         }
     }
 }
@@ -179,32 +188,34 @@ impl<'a, M, T> Future for Waiter<'a, M, T> {
 type PendingPropose<D> = Option<(View, oneshot::Receiver<D>)>;
 type PendingVerify = Option<((View, Id), oneshot::Receiver<bool>)>;
 type CertifyResult<D> = (Round, D, Result<bool, oneshot::error::RecvError>);
+type ActorRecord<D, F> = Record<D, <F as Finalizer>::WireSignature, <F as Finalizer>::Certificate>;
 
 /// Single consensus actor owning [`State`], journal, timers, p2p channel, and app handles.
-pub struct Actor<E, P, L, B, D, A, R, F>
+pub struct Actor<E, P, L, B, D, A, R, Rep, F = Unsigned>
 where
     E: Clock + Spawner + Storage + Metrics,
     P: PublicKey,
-    L: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
     context: ContextCell<E>,
-    scheme: Scheme<P>,
-    state: State<P, D, L>,
+    scheme: Scheme<P, F>,
+    state: State<P, D, L, F>,
     blocker: B,
     automaton: A,
     relay: R,
-    reporter: F,
+    reporter: Rep,
 
     partition: String,
     replay_buffer: NonZeroUsize,
     write_buffer: NonZeroUsize,
     page_cache: CacheRef,
-    journal: Option<Journal<E, Record<D>>>,
+    journal: Option<Journal<E, ActorRecord<D, F>>>,
     dirty_sections: BTreeSet<u64>,
 
     leader_timeout: Duration,
@@ -222,18 +233,19 @@ where
     blocked_peers: CounterFamily<BlockMetric>,
 }
 
-impl<E, P, L, B, D, A, R, F> Actor<E, P, L, B, D, A, R, F>
+impl<E, P, L, B, D, A, R, Rep, F> Actor<E, P, L, B, D, A, R, Rep, F>
 where
     E: Clock + Spawner + Storage + Metrics,
     P: PublicKey,
-    L: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
-    pub(super) fn new(context: E, cfg: ActorConfig<P, L, B, D, A, R, F>) -> Self {
+    pub(super) fn new(context: E, cfg: ActorConfig<P, L, B, D, A, R, Rep, F>) -> Self {
         let current_view = context.gauge("current_view", "current consensus view");
         let finalized_view = context.gauge("finalized_view", "highest finalized consensus view");
         let tracked_window = context.gauge(
@@ -245,8 +257,13 @@ where
             context.counter("summaries_sent", "number of summary batches broadcast");
         let blocked_peers = context.family("blocked_peers", "number of peer blocks issued");
 
-        let floor_candidate = cfg.floor.candidate(cfg.epoch);
-        let state = State::new(cfg.epoch, cfg.scheme.clone(), cfg.elector, floor_candidate);
+        let state = State::from_resolved_floor(
+            cfg.epoch,
+            cfg.scheme.clone(),
+            cfg.elector,
+            cfg.floor,
+            cfg.floor_cert,
+        );
         let now = context.current();
 
         Self {
@@ -340,7 +357,7 @@ where
         best
     }
 
-    fn handle_timer(&mut self, kind: TimerKind) -> Vec<Output<P, D>> {
+    fn handle_timer(&mut self, kind: TimerKind) -> Vec<Output<P, D, F>> {
         match kind {
             TimerKind::Leader => {
                 self.leader_deadline = None;
@@ -376,7 +393,7 @@ where
     }
 
     /// Appends one durable record to its view section without syncing yet.
-    async fn append_record(mut self, record: &Record<D>) -> Self {
+    async fn append_record(mut self, record: &ActorRecord<D, F>) -> Self {
         let section = record.view().get();
         rebind(&mut self.journal, |journal| journal.append(section, record))
             .await
@@ -400,8 +417,8 @@ where
     /// Flushes accumulated live statements (votes and decision statements) as priority batches
     /// of at most `MAX_BATCH_SIZE`.
     fn flush_live_votes<T: Sender<PublicKey = P>>(
-        sender: &mut WrappedSender<T, Batch<D>>,
-        live_votes: &mut Vec<Statement<D>>,
+        sender: &mut WrappedSender<T, Message<P, D, F>>,
+        live_votes: &mut Vec<Statement<D, F::WireSignature>>,
     ) {
         if live_votes.is_empty() {
             return;
@@ -409,7 +426,7 @@ where
         let drained = std::mem::take(live_votes);
         for chunk in drained.chunks(MAX_BATCH_SIZE) {
             let batch = Batch::new(chunk.to_vec()).expect("chunk is non-empty");
-            sender.send(Recipients::All, batch, true);
+            sender.send(Recipients::All, Message::Batch(batch), true);
         }
     }
 
@@ -419,14 +436,15 @@ where
     ///    disk sync.
     /// 2. Every `Record` in `outputs` is appended in order and synced in a single journal sync.
     /// 3. All synchronous effects (`Relay`, `Broadcast`, `BroadcastFinalized`, `BroadcastBatch`,
-    ///    `Block`, `Report`, `Entered`, `Pruned` abort) run in order with zero awaits, so
+    ///    `BroadcastHave`, `SendFinalization`, `Block`, `Report`, `Entered`, `Pruned` abort) run
+    ///    in order with zero awaits, so
     ///    peer-unblocking sends always go out before any await on the application.
     /// 4. Deferred application calls (`Propose`, `Verify`, `Certify`) and `journal.prune` run
     ///    after all sends and after sync.
     async fn execute_outputs<T: Sender<PublicKey = P>>(
         mut self,
-        outputs: Vec<Output<P, D>>,
-        sender: &mut WrappedSender<T, Batch<D>>,
+        outputs: Vec<Output<P, D, F>>,
+        sender: &mut WrappedSender<T, Message<P, D, F>>,
         pending_propose: &mut PendingPropose<D>,
         pending_verify: &mut PendingVerify,
         certify_pool: &mut AbortablePool<'static, CertifyResult<D>>,
@@ -463,7 +481,7 @@ where
         );
 
         // Phase 2: execute all synchronous side effects in output order before any await.
-        let mut live_votes: Vec<Statement<D>> = Vec::new();
+        let mut live_votes: Vec<Statement<D, F::WireSignature>> = Vec::new();
         let mut deferred_app: Vec<DeferredApp<P, D>> = Vec::new();
         let mut prune_to: Option<View> = None;
 
@@ -485,7 +503,21 @@ where
                 Output::BroadcastBatch(batch) => {
                     Self::flush_live_votes(sender, &mut live_votes);
                     self.summaries_sent.inc();
-                    sender.send(Recipients::All, batch, false);
+                    sender.send(Recipients::All, Message::Batch(batch), false);
+                }
+                Output::BroadcastHave(round) => {
+                    Self::flush_live_votes(sender, &mut live_votes);
+                    sender.send(Recipients::All, Message::Have(round), false);
+                }
+                Output::SendFinalization { to, finalization } => {
+                    Self::flush_live_votes(sender, &mut live_votes);
+                    if let Some(peer) = self.scheme.participants().key(to).cloned() {
+                        sender.send(
+                            Recipients::One(peer),
+                            Message::Finalization(finalization),
+                            false,
+                        );
+                    }
                 }
                 Output::Block {
                     sender: peer_id,
@@ -592,18 +624,20 @@ where
         sender: impl Sender<PublicKey = P>,
         receiver: impl Receiver<PublicKey = P>,
     ) {
-        let mut sender: WrappedSender<_, Batch<D>> = WrappedSender::new(sender);
-        let mut receiver: WrappedReceiver<_, Batch<D>> =
-            WrappedReceiver::new(MAX_BATCH_SIZE, receiver);
+        let mut sender: WrappedSender<_, Message<P, D, F>> = WrappedSender::new(sender);
+        let mut receiver: WrappedReceiver<_, Message<P, D, F>> = WrappedReceiver::new(
+            (MAX_BATCH_SIZE, self.scheme.certificate_codec_config()),
+            receiver,
+        );
 
         // Open and replay the journal before emitting or sending anything.
         let start = self.context.current();
-        let mut replay = Journal::<_, Record<D>>::init(
+        let mut replay = Journal::<_, ActorRecord<D, F>>::init(
             self.context.child("journal"),
             JConfig {
                 partition: self.partition.clone(),
                 compression: None,
-                codec_config: self.scheme.participants().len(),
+                codec_config: self.scheme.certificate_codec_config(),
                 page_cache: self.page_cache.clone(),
                 write_buffer: self.write_buffer,
                 replay_buffer: self.replay_buffer,
@@ -747,15 +781,21 @@ where
                     continue;
                 };
                 if Some(sender_id) == self.state.me() {
-                    debug!(%sender_id, "dropping self-sent batch");
+                    debug!(%sender_id, "dropping self-sent message");
                     continue;
                 }
-                let Ok(batch) = message else {
-                    commonware_p2p::block!(self.blocker, peer, "malformed batch");
+                let Ok(message) = message else {
+                    commonware_p2p::block!(self.blocker, peer, "malformed message");
                     self.record_block(BlockMetricReason::Malformed);
                     continue;
                 };
-                let outputs = self.state.batch(sender_id, batch);
+                let outputs = match message {
+                    Message::Batch(batch) => self.state.batch(sender_id, batch),
+                    Message::Have(round) => self.state.have(sender_id, round),
+                    Message::Finalization(finalization) => {
+                        self.state.finalization(sender_id, finalization)
+                    }
+                };
                 self = self
                     .execute_outputs(
                         outputs,

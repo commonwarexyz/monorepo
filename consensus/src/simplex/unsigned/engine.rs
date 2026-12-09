@@ -9,57 +9,58 @@ use crate::{
         unsigned::{
             actor::{Actor, ActorConfig},
             config::Config,
-            scheme::Scheme,
+            scheme::{Finalizer, Scheme, Unsigned},
         },
     },
 };
-use commonware_cryptography::{Digest, PublicKey, certificate::Scheme as _};
+use commonware_cryptography::{Digest, PublicKey};
 use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell};
 use tracing::debug;
 
-/// Signature-free Simplex consensus engine.
+/// Signature-free Simplex consensus engine, pure (`F = Unsigned`) or signed-finalize
+/// (`F = Signed<I>`).
 ///
 /// Wraps a single consensus actor that owns the protocol state machine, segmented journal,
 /// runtime timers, application interfaces, and one authenticated p2p channel.
-pub struct Engine<E, P, L, B, D, A, R, F>
+pub struct Engine<E, P, L, B, D, A, R, Rep, F = Unsigned>
 where
     E: Clock + Spawner + Storage + Metrics,
     P: PublicKey,
-    L: elector::Config<Scheme<P>>,
-    L::Elector: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Scheme<P, F>>,
+    L::Elector: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
     context: ContextCell<E>,
-    actor: Actor<E, P, L::Elector, B, D, A, R, F>,
+    actor: Actor<E, P, L::Elector, B, D, A, R, Rep, F>,
 }
 
-impl<E, P, L, B, D, A, R, F> Engine<E, P, L, B, D, A, R, F>
+impl<E, P, L, B, D, A, R, Rep, F> Engine<E, P, L, B, D, A, R, Rep, F>
 where
     E: Clock + Spawner + Storage + Metrics,
     P: PublicKey,
-    L: elector::Config<Scheme<P>>,
-    L::Elector: Elector<Scheme<P>, Mode = Scheduled>,
+    F: Finalizer,
+    L: elector::Config<Scheme<P, F>>,
+    L::Elector: Elector<Scheme<P, F>, Mode = Scheduled>,
     B: Blocker<PublicKey = P>,
     D: Digest,
     A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
     R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
-    F: Reporter<Activity = Activity<Scheme<P>, D>>,
+    Rep: Reporter<Activity = Activity<Scheme<P, F>, D>>,
 {
     /// Creates a new signature-free Simplex engine after validating `cfg`.
     ///
     /// # Panics
     ///
     /// Panics if `cfg` fails [`Config::assert`].
-    pub fn new(context: E, cfg: Config<P, L, B, D, A, R, F>) -> Self {
-        cfg.assert();
-
-        let elector = cfg.elector.build(cfg.scheme.participants());
+    pub fn new(context: E, cfg: Config<P, L, B, D, A, R, Rep, F>) -> Self {
+        let (elector, floor, floor_cert) = cfg.validate();
         let actor = Actor::new(
             context.child("actor"),
             ActorConfig {
@@ -71,7 +72,8 @@ where
                 reporter: cfg.reporter,
                 partition: cfg.partition,
                 epoch: cfg.epoch,
-                floor: cfg.floor,
+                floor,
+                floor_cert,
                 replay_buffer: cfg.replay_buffer,
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,
@@ -93,14 +95,18 @@ where
     ///
     /// # Network Channel
     ///
-    /// `network` must be scoped to this engine's epoch (for example, a muxed sub-channel per
-    /// epoch) because any peer outside this epoch's participant set is blocked on its first
-    /// message. It carries bounded [`Batch`](super::Batch) messages: live votes, the `Finalized`
-    /// statement of each decision, and summaries of the node's own statements. Peers are
-    /// authenticated exclusively by their connection identity.
-    /// Non-participants and peers sending malformed bytes or conflicting votes are blocked, while
-    /// wrong-epoch statements from current participants are dropped silently. Size the channel
-    /// using [`max_payload_size`](super::max_payload_size) and the quota guidance on [`Config`].
+    /// `network` must be dedicated to this engine's application, variant and epoch, because any
+    /// peer outside this epoch's participant set is blocked on its first message and the two
+    /// variants encode different messages. It carries bounded [`Batch`](super::Batch) messages:
+    /// live votes, the `Finalized` statement of each decision, and summaries of the node's own
+    /// statements. Under the signed-finalize variant, every message carries a tag byte, and the
+    /// channel also carries `Have` rounds and finalization certificates sent to one peer. Peers
+    /// are authenticated exclusively by their connection identity. The actor blocks unknown peers,
+    /// malformed messages and conflicting votes. It drops decoded statements and certificates from
+    /// another epoch. Under signed finalize, a quorum check can identify and block a sender with an
+    /// invalid signature, and the actor blocks the sender of an invalid certificate above the
+    /// floor. Size the channel using [`max_payload_size`](super::max_payload_size) and the quota
+    /// guidance on [`Config`].
     pub fn start(
         mut self,
         network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
