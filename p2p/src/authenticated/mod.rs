@@ -41,9 +41,12 @@ impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
 /// key the name does not contain, does not implement this. Its peers are registered with
 /// `track_suites`.
 ///
+<<<<<<< HEAD
 /// For the suite of a bootstrapper that no tracked peer set names, see
 /// [discovery::Records::default_suite].
 ///
+=======
+>>>>>>> f6ba8c30d ([p2p] Remove unresolved discovery::Records link and extra blank lines)
 /// `track` derives the suite from the name in every peer set. A peer whose suite does not follow
 /// from its name must never be registered with `track`, or the node expects the wrong suite from
 /// it for as long as that set is tracked.
