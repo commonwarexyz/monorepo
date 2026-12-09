@@ -771,9 +771,6 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
         }
     }
 
-    /// Ensure a peer exists, creating it if necessary. A new peer starts with the peer sets
-    /// tracked through the network-wide manager.
-    ///
     /// Ends the link from `origin` to `recipient` and returns it. Every message the link has not
     /// delivered is discarded.
     fn sever(&mut self, origin: &P, recipient: &P) -> Option<Link> {
@@ -816,13 +813,17 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
         self.links.insert((origin.clone(), recipient.clone()), link);
     }
 
-    /// Returns the links between peers that track each other.
+    /// Returns the links between peers that track each other, in key order so that a run does
+    /// not depend on the iteration order of the link map.
     fn connectable_links(&self) -> Vec<(P, P)> {
-        self.links
+        let mut links: Vec<_> = self
+            .links
             .keys()
             .filter(|(origin, recipient)| self.is_connectable(origin, recipient))
             .cloned()
-            .collect()
+            .collect();
+        links.sort_unstable();
+        links
     }
 
     /// Ends the connection of every link in `connected` whose peers no longer track each other.
@@ -834,6 +835,9 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
         }
     }
 
+    /// Ensure a peer exists, creating it if necessary. A new peer starts with the peer sets
+    /// tracked through the network-wide manager.
+    ///
     /// Returns the socket address of the peer.
     async fn ensure_peer_exists(&mut self, public_key: &P) -> SocketAddr {
         if !self.peers.contains_key(public_key) {
@@ -1629,7 +1633,6 @@ struct Link {
     _task: AbortOnDrop<()>,
 }
 
-/// Buffered payload waiting for earlier messages on the same link to complete.
 impl Link {
     #[allow(clippy::too_many_arguments)]
     fn new<E: Spawner + RNetwork + Clock + Metrics, P: PublicKey>(

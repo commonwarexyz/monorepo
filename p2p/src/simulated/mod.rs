@@ -1829,6 +1829,55 @@ mod tests {
         }
     }
 
+    /// A peer-set change that disconnects many pairs gives the same run for the same seed.
+    #[test]
+    fn peer_set_change_is_deterministic() {
+        let run = || {
+            deterministic::Runner::seeded(7).start(|context| async move {
+                let (network, oracle) = Network::new(
+                    context.child("network"),
+                    Config {
+                        max_size: 1024 * 1024,
+                        max_peers_per_set: NZUsize!(5),
+                        disconnect_on_block: true,
+                        tracked_peer_sets: NZUsize!(1),
+                    },
+                );
+                network.start();
+
+                // Link five peers that track each other
+                let peers: Vec<_> = (0..5)
+                    .map(|seed| PrivateKey::from_seed(seed).public_key())
+                    .collect();
+                track_peers(&oracle, peers.clone()).await;
+                for from in &peers {
+                    for to in &peers {
+                        if from == to {
+                            continue;
+                        }
+                        let link = Link {
+                            latency: Duration::ZERO,
+                            jitter: Duration::ZERO,
+                            success_rate: probability!(1.0),
+                        };
+                        oracle
+                            .add_link(from.clone(), to.clone(), link)
+                            .await
+                            .unwrap();
+                    }
+                }
+
+                // Replace the peer set with one that disconnects every pair
+                let mut manager = oracle.manager();
+                manager.track(1, Set::from_iter_dedup([peers[0].clone()]));
+                assert!(manager.peer_set(1).await.is_some());
+                context.sleep(Duration::from_millis(10)).await;
+                context.auditor().state()
+            })
+        };
+        assert_eq!(run(), run());
+    }
+
     #[test]
     fn test_high_latency_message_blocks_followup() {
         let executor = deterministic::Runner::default();

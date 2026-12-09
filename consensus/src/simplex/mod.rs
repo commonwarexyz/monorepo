@@ -4870,12 +4870,12 @@ mod tests {
                 // once they pass the view.
                 assert!(*reporter.invalid_votes.lock() > 0);
 
-                // Only the byzantine node sees invalid certificates since it constructs them from
-                // its own invalid vote. The honest nodes reject them before reaching the reporter.
+                // Only the byzantine node can see invalid certificates, since it constructs them
+                // from its own invalid vote. It may see none, because the honest nodes disconnect
+                // from it once they block it. The honest nodes reject them before reaching the
+                // reporter.
                 let is_byzantine = i == 0;
-                if is_byzantine {
-                    assert!(*reporter.invalid_certificates.lock() > 0);
-                } else {
+                if !is_byzantine {
                     assert_eq!(*reporter.invalid_certificates.lock(), 0);
                 }
             }
