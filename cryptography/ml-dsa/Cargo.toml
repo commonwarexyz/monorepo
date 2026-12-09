@@ -55,7 +55,7 @@ bench = false
 [[bench]]
 name = "ml_dsa"
 harness = false
-path = "benches/bench.rs"
+path = "src/benches/bench.rs"
 
 [features]
 default = [ "std" ]
