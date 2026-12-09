@@ -514,6 +514,10 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         words(n, n.u32_unpackhi64(na, nb)),
         words(e, e.u32_unpackhi64(ea, eb))
     );
+    assert_eq!(
+        words(n, n.u32_compress(na, nb)),
+        words(e, e.u32_compress(ea, eb))
+    );
     let c: [u32; 16] = u.arbitrary()?;
     let nc = n.u32_load(&c);
     let ec = e.u32_load(&c);

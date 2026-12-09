@@ -749,4 +749,14 @@ impl X86V4C for NativeX86V4C {
         // SAFETY: Token construction established all required instruction features.
         unsafe { _mm512_unpacklo_epi64(a, b) }
     }
+
+    #[inline]
+    fn u32_compress(self, value: __m512i, mask: __m512i) -> __m512i {
+        // A lane with its top bit set is negative as a signed word.
+        // SAFETY: Token construction established AVX-512F support.
+        unsafe {
+            let keep = _mm512_cmplt_epi32_mask(mask, _mm512_setzero_si512());
+            _mm512_maskz_compress_epi32(keep, value)
+        }
+    }
 }
