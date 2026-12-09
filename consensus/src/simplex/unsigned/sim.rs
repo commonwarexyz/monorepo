@@ -5939,7 +5939,11 @@ fn sim_reports_name_a_rival_on_another_branch_below_a_final_candidate() {
         for i in [a, b, c] {
             sim.enqueue(from, i, WireMsg::Single(Statement::Notarize(t.clone())));
         }
-        sim.enqueue(from, a, WireMsg::Single(Statement::Finalize(t.clone(), Signature)));
+        sim.enqueue(
+            from,
+            a,
+            WireMsg::Single(Statement::Finalize(t.clone(), Signature)),
+        );
     }
     sim.deliver_selected(|m| to_any(m, &[a, b, c]) && carries_notarize(m, &t));
     for i in [a, b, c] {
