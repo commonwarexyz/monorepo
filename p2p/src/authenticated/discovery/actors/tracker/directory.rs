@@ -339,13 +339,13 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
                 let record = self.peers.get_mut(primary).unwrap();
                 record.decrement_primary();
                 record.unregister(index);
-                self.queue_if_ineligible(primary, &mut kill_peers);
+                self.queue_if_needs_teardown(primary, &mut kill_peers);
             });
             sets.secondary.iter().for_each(|secondary| {
                 let record = self.peers.get_mut(secondary).unwrap();
                 record.decrement_secondary();
                 record.unregister(index);
-                self.queue_if_ineligible(secondary, &mut kill_peers);
+                self.queue_if_needs_teardown(secondary, &mut kill_peers);
             });
         }
 
@@ -653,7 +653,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
     /// Active peers need a kill signal. Reserved peers may not have registered a mailbox yet; in
     /// that case the actor kill path is a no-op and later Connect rejection or reservation release
     /// completes cleanup.
-    fn queue_if_ineligible(&mut self, peer: &C, kill_peers: &mut Vec<C>) {
+    fn queue_if_needs_teardown(&mut self, peer: &C, kill_peers: &mut Vec<C>) {
         if self
             .peers
             .get(peer)
