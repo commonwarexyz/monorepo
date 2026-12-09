@@ -14,7 +14,8 @@ const MESSAGES: usize = 1024;
 /// Measures signing with one key.
 ///
 /// The number of masks a signature draws depends on the message, so the benchmark signs a fixed
-/// cycle of 32-byte messages. The mean then covers the same masks in every run.
+/// cycle of 32-byte messages. Every run then averages over the same messages, up to the part
+/// of a cycle that it ends in.
 fn bench_signature_generation<V: Variant>(variant: &str, c: &mut Criterion) {
     let mut rng = test_rng();
     let signer = PrivateKey::<V>::random(&mut rng);

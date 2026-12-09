@@ -1093,22 +1093,22 @@ mod tests {
     /// Checks that this crate signs as the `ml-dsa` crate does when a mask meets one of the
     /// bounds that reject it.
     ///
-    /// Signing rejects a mask when `z` or the low bits reach their bound, when `c * t0`
-    /// reaches `gamma2`, or when the hint marks more than `omega` coefficients. A signer that
-    /// is off by one at a bound signs with a mask that others reject, and writes another
-    /// signature. Random messages rarely meet a bound, so a search over messages found the
-    /// ones below, one per bound. The private key expands from 32 bytes of 7, the context is
-    /// empty, and a message is the eight bytes of its number.
+    /// Signing rejects a mask when `z` or the low bits reach their bound, or when the hint marks
+    /// more than `omega` coefficients. A signer that is off by one at a bound signs with a mask
+    /// that others reject, and writes another signature. Random messages rarely meet a bound,
+    /// so a search over messages found four per parameter set, in this order: a mask whose
+    /// `z` is at its bound, one whose low bits are at their bound, one whose hint marks
+    /// `omega + 1` coefficients, and one whose hint marks `omega` and is accepted.
+    ///
+    /// The private key expands from 32 bytes of 7, the context is empty, and a message is the
+    /// eight bytes of its number. [signs_at_t0_bound] covers the fourth rejection, of
+    /// `c * t0`.
     #[rstest]
     #[case::ml_dsa_44(PhantomData::<MlDsa44>, [72, 18, 79, 332])]
     #[case::ml_dsa_65(PhantomData::<MlDsa65>, [82, 91, 1039, 375])]
     #[case::ml_dsa_87(PhantomData::<MlDsa87>, [37, 411, 780, 117])]
-    fn signs_at_bounds<V: Variant>(
-        #[case] _variant: PhantomData<V>,
-        // Messages for which a mask has z at its bound, low bits at their bound, a hint of
-        // omega + 1 coefficients, which is rejected, and a hint of omega, which is not.
-        #[case] messages: [u64; 4],
-    ) where
+    fn signs_at_bounds<V: Variant>(#[case] _variant: PhantomData<V>, #[case] messages: [u64; 4])
+    where
         rustcrypto::RustCrypto: Backend<V>,
         native::Native: Backend<V>,
     {
@@ -1126,13 +1126,13 @@ mod tests {
     /// Checks that this crate signs as the `ml-dsa` crate does when `c * t0` reaches `gamma2`.
     ///
     /// No honest key meets this bound in practice, and ML-DSA-65 and ML-DSA-87 cannot meet it
-    /// at all, since `tau * 2^12` is below their `gamma2`. A coefficient of `c * t0` is an odd
-    /// multiple of the constant coefficient of [key_with_t0], so 3072 can make it `gamma2`
-    /// exactly, and 3968 can only pass it. A search found the message for each.
+    /// at all, since `tau * 2^12` is below their `gamma2`. The key of [key_with_t0] can: a
+    /// challenge of ML-DSA-44 has 39 coefficients of 1 or -1, so a coefficient of `c * t0` is
+    /// an odd multiple of the constant in `t0`. With 3072 it can equal
+    /// `gamma2 = 95232 = 31 * 3072`, and with 3968 its first multiple that reaches `gamma2` is
+    /// `25 * 3968`, which is past it. A search found a message for each.
     #[rstest]
-    // A coefficient of c * t0 equals gamma2 = 31 * 3072
     #[case::at(3072, 14979)]
-    // A coefficient of c * t0 is 25 * 3968, past gamma2
     #[case::past(3968, 341)]
     fn signs_at_t0_bound(#[case] t0: u32, #[case] message: u64) {
         let signing_key = key_with_t0::<MlDsa44>(t0);

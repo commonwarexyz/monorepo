@@ -3,17 +3,10 @@
 //!
 //! The crate implements FIPS 204 on the vector instructions of `commonware-simd`. With the `std`
 //! feature it detects the CPU when it runs and uses AVX-512, AVX2, SVE2, or NEON, and scalar
-//! words on any other CPU. Without `std` it uses the instructions that the build enables. Every
-//! choice derives the same keys and signatures from the same inputs.
+//! words on any other CPU. Without `std` it uses the instructions that the build enables. All
+//! of them give the same keys and signatures for the same inputs.
 //!
-//! # Zeroization
-//!
-//! A private key zeroizes its seed and its expansion when it drops. Key generation and signing
-//! keep the secrets they name, such as seeds, private vectors, masks, and the candidates that
-//! signing rejects, in buffers that are zeroized as well. Temporaries that the compiler spills
-//! on the stack and values left in vector registers are not cleared.
-//!
-//! Every type takes its parameter set as a [Variant]. Sizes are in bytes:
+//! Each type is generic over a [Variant], which selects the parameter set. Sizes are in bytes:
 //!
 //! ```text
 //!   variant   NIST category   private key   public key   signature
@@ -32,6 +25,13 @@
 //! signature for a message. Signatures are pure ML-DSA with an empty context string over
 //! [commonware_utils::union_unique] of the namespace and message, so any FIPS 204 verifier accepts
 //! them.
+//!
+//! # Zeroization
+//!
+//! A private key zeroizes its seed and the secret parts of its expansion when it drops. Key
+//! generation and signing hold seeds, private vectors, masks, and the values computed from a
+//! mask in buffers, and zeroize those buffers. Temporaries that the compiler spills on the
+//! stack and values left in vector registers are not cleared.
 //!
 //! # Example
 //! ```rust

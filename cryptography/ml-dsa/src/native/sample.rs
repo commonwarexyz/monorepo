@@ -18,11 +18,11 @@ use zeroize::Zeroizing;
 /// mask polynomial.
 pub const MASK_BYTES: usize = 5 * SHAKE256;
 
-/// Appends to `coefficients`, up to its end, the numbers below `q` among the 23-bit numbers
-/// that a block of SHAKE128 holds three bytes apart, and returns how many it appended (the loop
-/// of FIPS 204, Algorithm 30).
+/// Reads a 23-bit candidate from every three bytes of a block of SHAKE128, writes the
+/// candidates below `q` to `coefficients` until it is full or the block ends, and returns how
+/// many it wrote (the loop of FIPS 204, Algorithm 30).
 ///
-/// The coefficients after the last one appended may change.
+/// Coefficients after the ones written may be overwritten.
 struct RejectUniform<'a> {
     block: &'a [u8; SHAKE128],
     coefficients: &'a mut [u32],
@@ -39,9 +39,9 @@ impl RejectUniform<'_> {
     /// the word of it where its candidates start, and [Self::KEEP] for each of its candidates
     /// that no earlier vector tested.
     ///
-    /// A vector loads 64 bytes for the 48 of its candidates. The last one therefore loads the
-    /// last 64 bytes of the block, starts at the candidate sixteen before the end, and
-    /// repeats eight candidates of the vector before it.
+    /// Each vector loads 64 bytes and tests the sixteen candidates in 48 of them. The last
+    /// vector loads the last 64 bytes of the block, so its candidates start sixteen before
+    /// the end, and the first eight repeat candidates of the vector before it.
     const VECTORS: [(usize, u32, [u32; 16]); 4] = {
         let mut second_half = [0; 16];
         let mut lane = 8;
@@ -137,12 +137,12 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
     }
 }
 
-/// Appends to `coefficients`, up to its end, the residues of the numbers between `-eta` and
-/// `eta` that the half bytes of `bytes` encode, and returns how many it appended (the loop of
-/// FIPS 204, Algorithm 31).
+/// Reads a candidate from every half byte of `bytes`, writes the residues of the numbers
+/// between `-eta` and `eta` that the candidates encode to `coefficients` until it is full or the
+/// bytes end, and returns how many it wrote (the loop of FIPS 204, Algorithm 31).
 ///
-/// The coefficient after the last one appended may change. The time taken depends on how many
-/// half bytes encode a number, as in other implementations, and not on the numbers.
+/// The coefficient after the ones written may be overwritten. The time taken depends on how
+/// many half bytes are rejected, and not on the numbers kept.
 fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usize {
     let mut accepted = 0;
     for byte in bytes {
@@ -170,7 +170,8 @@ fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usiz
 /// Fills each of at most [STREAMS] polynomials from its own stream of `batch`, with whatever
 /// `reject` keeps of each block.
 ///
-/// `blocks` receives the output of the streams, which is as secret as their seed.
+/// `blocks` receives the output of the streams. It is secret when the seed is, and the caller
+/// then zeroizes it.
 fn fill<S: Simd, const RATE: usize>(
     simd: S,
     mut batch: Batch<RATE>,
@@ -244,8 +245,8 @@ pub fn expand_s<S: Simd, P: Parameters>(
 /// Expands `seed` and the counter `kappa` into the mask `y`, whose coefficients are residues
 /// of numbers above `-gamma1` and at most `gamma1` (FIPS 204, Algorithm 34).
 ///
-/// `encoded` receives the encoding of each polynomial, which is as secret as the mask. A caller
-/// that draws several masks passes the same buffers and zeroizes them once.
+/// `encoded` receives the encoding of each polynomial, which is secret. A caller that draws
+/// several masks passes the same buffers and zeroizes them once.
 ///
 /// # Panics
 ///

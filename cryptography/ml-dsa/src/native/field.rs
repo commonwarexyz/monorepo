@@ -11,8 +11,8 @@ pub const Q: u32 = 8_380_417;
 
 /// `-q^-1 mod 2^32`, the constant of Montgomery reduction.
 pub const NEG_Q_INV: u32 = {
-    // Each step doubles the number of correct low bits of the inverse, starting from the three
-    // of `q * q = 1 mod 8`.
+    // `q` is its own inverse modulo 8, which gives three correct low bits. Each step doubles
+    // the number of correct bits.
     let mut inverse = Q;
     let mut step = 0;
     while step < 4 {

@@ -9,7 +9,7 @@ use super::{
 };
 
 /// Returns the residue below `q` of `bound - value`, for a `bound` below `2^31` and a `value`
-/// at most `q`. The time taken does not depend on either.
+/// at most `q`. The time taken does not depend on `bound` or `value`.
 const fn mirror(bound: u32, value: u32) -> u32 {
     let difference = bound.wrapping_sub(value);
 
@@ -17,8 +17,8 @@ const fn mirror(bound: u32, value: u32) -> u32 {
     difference.wrapping_add(Q & (difference >> 31).wrapping_neg())
 }
 
-/// Returns how many coefficients of `bits` bits each fill a whole number of bytes, and that
-/// number of bytes.
+/// Returns the size of the smallest group of `bits`-bit coefficients that fills whole bytes: the
+/// number of coefficients and the number of bytes.
 const fn group(bits: u32) -> (usize, usize) {
     let coefficients = 8
         >> if bits.trailing_zeros() < 3 {
@@ -104,7 +104,7 @@ pub fn unpack(bytes: &[u8], bits: u32, poly: &mut Poly) {
 /// Encodes a polynomial whose coefficients are at most `bound` and above `bound - 2^bits`, as
 /// `bound` minus each coefficient (FIPS 204, Algorithm 17).
 ///
-/// Coefficients are residues below `q`. The time taken does not depend on them.
+/// Coefficients are residues below `q`. The time taken does not depend on the coefficients.
 ///
 /// # Panics
 ///
@@ -117,7 +117,7 @@ pub fn pack_signed(poly: &Poly, bound: u32, bits: u32, bytes: &mut [u8]) {
 /// Decodes a polynomial that [pack_signed] encoded (FIPS 204, Algorithm 19).
 ///
 /// Any bytes decode, to coefficients at most `bound` and above `bound - 2^bits`. The time taken
-/// does not depend on them.
+/// does not depend on the bytes.
 ///
 /// # Panics
 ///

@@ -49,7 +49,7 @@ pub fn zip<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly], f: impl Fn(S::U32, S::U
     }
 }
 
-/// Adds `b` to `a`. Coefficients must be below `q`, and so are the sums.
+/// Adds `b` to `a`. Inputs and outputs are below `q`.
 pub fn add<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
     simd.execute(
         #[inline(always)]
@@ -65,7 +65,7 @@ pub fn add<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
     )
 }
 
-/// Subtracts `b` from `a`. Coefficients must be below `q`, and so are the differences.
+/// Subtracts `b` from `a`. Inputs and outputs are below `q`.
 pub fn sub<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
     simd.execute(
         #[inline(always)]
@@ -81,7 +81,7 @@ pub fn sub<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly]) {
     )
 }
 
-/// Replaces `b` with `a - b`. Coefficients must be below `q`, and so are the differences.
+/// Replaces `b` with `a - b`. Inputs and outputs are below `q`.
 pub fn sub_from<S: Simd>(simd: S, a: &[Poly], b: &mut [Poly]) {
     simd.execute(
         #[inline(always)]
@@ -101,7 +101,7 @@ pub fn sub_from<S: Simd>(simd: S, a: &[Poly], b: &mut [Poly]) {
 /// `(q - 1) / 2` stands for the negative number `q` below it (the infinity norm of FIPS 204,
 /// Section 2.3).
 ///
-/// Coefficients must be below `q`. The time taken does not depend on them.
+/// Coefficients must be below `q`. The time taken does not depend on the coefficients.
 pub fn norm<S: Simd>(simd: S, polys: &[Poly]) -> u32 {
     simd.execute(
         #[inline(always)]

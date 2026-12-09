@@ -168,8 +168,9 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
 /// Signs `message` under `context` with the deterministic variant of pure ML-DSA and returns
 /// the encoded signature (FIPS 204, Algorithms 2 and 7).
 ///
-/// The time taken depends on how many masks the rejection loop draws, which is independent of
-/// the private key, and not otherwise on secrets.
+/// The time taken depends on how many masks the loop rejects, on which check rejects each, and
+/// on the challenge of each attempt. The arithmetic on the private key and on a mask takes
+/// time that does not depend on their values.
 ///
 /// # Panics
 ///
@@ -185,8 +186,7 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let mask_seed = Zeroizing::new(h::<S, 64>(simd, &[&key.key, &RND, &mu]));
 
     // A mask and every value computed from it are secret, so the buffers that hold them are
-    // zeroized. When a signature passes the checks, `z`, `w1`, and `hint` hold the public
-    // values that it encodes.
+    // zeroized. `z`, `w1`, and `hint` are not: a signature that passes the checks encodes them.
     let mut masks = Zeroizing::new(vec![0; L * sample::MASK_BYTES]);
     let (masks, _) = masks.as_chunks_mut::<{ sample::MASK_BYTES }>();
     let mut y = Zeroizing::new([Poly::ZERO; L]);

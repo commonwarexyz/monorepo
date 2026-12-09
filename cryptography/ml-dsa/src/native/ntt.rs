@@ -165,10 +165,6 @@ impl Shuffle {
 }
 
 /// The operation that a level of a transform applies to each pair of coefficients.
-///
-/// A level names its butterfly as a type because a function passed as a value is called
-/// through an adapter that the compiler may leave outside the kernel, where vector
-/// instructions do not inline.
 trait Butterfly {
     /// Returns the new pair for the low coefficient `a` and the high coefficient `b` of a
     /// pair, given their factor `w` and its Shoup quotient.
@@ -183,6 +179,10 @@ trait Butterfly {
 
 /// Applies the butterfly `B` to every pair of coefficients `LEN` apart, with the factors of
 /// `level`.
+///
+/// The butterfly is a type and not a function value: the compiler calls a function value
+/// through an adapter that it may leave outside the kernel, where vector instructions do not
+/// inline.
 #[inline(always)]
 fn level<S: Simd, B: Butterfly, const LEN: usize>(
     simd: S,
@@ -311,7 +311,7 @@ pub fn forward<S: Simd>(simd: S, polys: &mut [Poly]) {
 /// Replaces the values of each polynomial with `2^32` times its coefficients (FIPS 204,
 /// Algorithm 42).
 ///
-/// Values must be below `q`, and so are the coefficients.
+/// Inputs and outputs are below `q`.
 ///
 /// Level `i` doubles the bound of its inputs, `2^i * q`. The last level, the eighth, sees sums
 /// below `2^8 * q < 2^31`, which [mul_shoup] accepts.

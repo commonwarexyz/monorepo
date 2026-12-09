@@ -81,7 +81,7 @@ fn round<S: Simd>(simd: S, a: &mut [S::U64; LANES], constant: u64) {
         20 => 14, 18; 21 => 24, 2; 22 => 9, 61; 23 => 19, 56; 24 => 4, 14;
     }
 
-    // Chi: add to each lane the lanes of its row that the next lane does not mask.
+    // Chi: in each row, `a[x] = b[x] ^ (!b[x + 1] & b[x + 2])`.
     for row in (0..LANES).step_by(5) {
         for x in 0..5 {
             let unmasked = simd.u64_andnot(b[row + (x + 2) % 5], b[row + (x + 1) % 5]);
@@ -181,7 +181,7 @@ fn copy_bytes(state: &[u64; LANES], offset: usize, bytes: &mut [u8]) {
     copy_few_bytes(state, offset + 8 * lanes.len(), tail);
 }
 
-/// Ends an input of which the current block holds `absorbed` bytes.
+/// Pads the last block of an input, which holds `absorbed` bytes of it.
 ///
 /// SHAKE appends the bits 1111 to its input, and the sponge pads the block with a one bit, zero
 /// bits, and a one bit in its last position.
