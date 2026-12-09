@@ -22,14 +22,15 @@ use std::{
 
 /// Messages that can be processed by the router.
 pub enum Message<N: Array> {
-    /// Notify the router that a peer is ready to communicate.
+    /// Notify the router that connection `id` with a peer is ready to communicate.
     Ready {
         peer: N,
+        id: u64,
         relay: Relay<EncodedData>,
         channels: oneshot::Sender<Channels<N>>,
     },
-    /// Notify the router that a peer is no longer available.
-    Release { peer: N },
+    /// Notify the router that connection `id` with a peer is no longer available.
+    Release { peer: N, id: u64 },
     /// Send pre-encoded data to one or more recipients.
     Content {
         recipients: Recipients<N>,
@@ -75,28 +76,61 @@ impl<N: Array> Mailbox<N> {
         Self(sender)
     }
 
-    /// Notify the router that a peer is ready to communicate.
+    /// Notify the router that connection `id` with a peer is ready to communicate.
     ///
-    /// Returns `None` if the router has shut down.
-    pub async fn ready(&self, peer: N, relay: Relay<EncodedData>) -> Option<Channels<N>> {
+    /// `id` must be unique among the peer's connections.
+    ///
+    /// Returns once the router has installed connection `id`, or `None` if the router has shut
+    /// down. The router sends over the peer's connection with the greatest `id`, which need not
+    /// be this one.
+    pub async fn ready(&self, peer: N, id: u64, relay: Relay<EncodedData>) -> Option<Channels<N>> {
         let (channels, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Ready {
             peer,
+            id,
             relay,
             channels,
         });
         receiver.await.ok()
     }
 
-    /// Notify the router that a peer is no longer available.
+    /// Notify the router that connection `id` with a peer is no longer available.
     ///
     /// This may fail during shutdown if the router has already exited,
     /// which is harmless since the router no longer tracks any peers.
-    pub fn release(&self, peer: N) -> Feedback {
-        match self.0.enqueue(Message::Release { peer }) {
+    pub fn release(&self, peer: N, id: u64) -> Feedback {
+        match self.0.enqueue(Message::Release { peer, id }) {
             Unreliable::Outcome(feedback) => feedback,
             Unreliable::Rejected => unreachable!("router release cannot be rejected"),
         }
+    }
+
+    /// Returns the [Registration] of connection `id` with a peer, which holds `reservation`.
+    pub fn register<R>(&self, peer: N, id: u64, reservation: R) -> Registration<N, R> {
+        Registration {
+            router: self.clone(),
+            peer,
+            id,
+            _reservation: reservation,
+        }
+    }
+}
+
+/// The router entry of a connection, held by the task that runs the connection.
+///
+/// The task creates it before it asks the router to install the connection. Dropping it, however
+/// the task ends, tells the router to remove the entry and then releases the reservation it holds.
+pub struct Registration<N: Array, R> {
+    router: Mailbox<N>,
+    peer: N,
+    id: u64,
+    _reservation: R,
+}
+
+impl<N: Array, R> Drop for Registration<N, R> {
+    fn drop(&mut self) {
+        // The fields, and so the reservation, are dropped after this.
+        let _ = self.router.release(self.peer.clone(), self.id);
     }
 }
 
@@ -317,7 +351,7 @@ mod tests {
                 Unreliable::Rejected
             );
             assert_eq!(
-                mailbox.release(PrivateKey::from_seed(2).public_key()),
+                mailbox.release(PrivateKey::from_seed(2).public_key(), 0),
                 Feedback::Backoff
             );
 

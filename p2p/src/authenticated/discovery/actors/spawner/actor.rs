@@ -126,11 +126,17 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
                                     return;
                                 };
 
-                                // Register peer with the router (may fail during shutdown)
-                                let Some(channels) = router.ready(peer.clone(), messenger).await
+                                // Register peer with the router (may fail during shutdown). A
+                                // peer holds one connection at a time, so each one takes the
+                                // same slot. The registration holds the reservation from here on.
+                                let connection_id = 0;
+                                let _registration =
+                                    router.register(peer.clone(), connection_id, reservation);
+                                let Some(channels) = router
+                                    .ready(peer.clone(), connection_id, messenger)
+                                    .await
                                 else {
                                     debug!(?peer, "router shut down during peer setup");
-                                    drop(reservation);
                                     return;
                                 };
 
@@ -139,14 +145,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
                                     .run(peer.clone(), greeting, connection, tracker, channels)
                                     .await;
 
-                                // Let the router know the peer has exited
                                 match result {
                                     Ok(()) => debug!(?peer, "peer shutdown gracefully"),
                                     Err(e) => debug!(error = ?e, ?peer, "peer shutdown"),
                                 }
-                                let _ = router.release(peer);
-                                // Release the reservation
-                                drop(reservation);
                             }
                         });
                     }
@@ -159,7 +161,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::discovery::types;
+    use crate::authenticated::{channels::Channels, discovery::types, router::Messenger};
     use commonware_actor::{Feedback, Unreliable, mailbox};
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer as _,
@@ -174,6 +176,7 @@ mod tests {
         utils::Timeout,
     };
     use commonware_utils::{NZUsize, SystemTimeExt, non_empty_vec};
+    use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -415,6 +418,92 @@ mod tests {
                 },
                 _ = context.sleep(Duration::from_millis(50)) => {},
             }
+        });
+    }
+
+    /// Checks that the task of a connection that ends early, here because the spawner stops, tells
+    /// the router to release the connection, whether the router installed it or has not answered.
+    #[rstest]
+    #[case::installed(true)]
+    #[case::awaiting_ready(false)]
+    fn ended_task_releases_router_entry(#[case] installed: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let peer_signer = PrivateKey::from_seed(1);
+            let signer = PrivateKey::from_seed(2);
+            let peer = peer_signer.public_key();
+            let local = signer.public_key();
+            let (_remote, spawner_connection) =
+                connections(&context, peer_signer, signer.clone()).await;
+            let (mut spawner, mut tracker_receiver, mut router_receiver, releaser, handle) =
+                setup(context.child("setup"), local);
+            let reservation = tracker::Reservation::new(Metadata::Listener(peer.clone()), releaser);
+            assert_eq!(
+                spawner.spawn(spawner_connection, reservation),
+                Unreliable::new(Feedback::Ok)
+            );
+
+            // The tracker admits the connection, keeping its mailbox, and the router is told it is
+            // ready.
+            let Some(tracker::Message::Connect {
+                peer: _mailbox,
+                responder,
+                ..
+            }) = tracker_receiver.recv().await
+            else {
+                panic!("expected connect");
+            };
+            let greeting = types::Info::sign(
+                signer.public_key(),
+                IP_NAMESPACE,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+                context.current().epoch_millis(),
+                |namespace, message| signer.sign(namespace, message),
+            );
+            assert!(responder.send(greeting).is_ok());
+            let Some(router::Message::Ready {
+                id,
+                relay,
+                channels,
+                ..
+            }) = router_receiver.recv().await
+            else {
+                panic!("expected ready");
+            };
+            let _pending = if installed {
+                let channels_value =
+                    Channels::new(Messenger::unbound(), MAX_MESSAGE_SIZE, NZUsize!(1));
+                assert!(
+                    channels.send(channels_value).is_ok(),
+                    "the task must receive the router's answer"
+                );
+                context.sleep(Duration::from_secs(1)).await;
+                None
+            } else {
+                Some(channels)
+            };
+
+            // Nothing is released while the task runs. Stopping the spawner ends the task, which
+            // tells the router to release the connection.
+            assert!(
+                router_receiver.try_recv().is_err(),
+                "connection {id} must not be released before its task ends"
+            );
+            handle.abort();
+            let message = select! {
+                message = router_receiver.recv() => message,
+                _ = context.sleep(Duration::from_secs(60)) => {
+                    panic!("connection {id} must be released")
+                },
+            };
+            let Some(router::Message::Release {
+                peer: released,
+                id: released_id,
+            }) = message
+            else {
+                panic!("expected the router to be told connection {id} is released");
+            };
+            assert_eq!((released, released_id), (peer, id));
+            drop(relay);
         });
     }
 }

@@ -82,6 +82,9 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
     /// The releaser for the tracker actor.
     releaser: Releaser<N>,
 
+    /// Number of reservations granted. Used as the next reservation ID.
+    reservations: u64,
+
     /// The metrics for the records.
     metrics: Metrics<N>,
 }
@@ -108,6 +111,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             peer_sets: BTreeMap::new(),
             blocked: PrioritySet::new(),
             releaser,
+            reservations: 0,
             metrics,
         }
     }
@@ -514,10 +518,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
 
         // Reserve
         let record = self.peers.get_mut(peer).unwrap();
+        let id = self.reservations;
         match record.reserve(&mut self.context, self.peer_connection_cooldown, suite) {
             ReserveResult::Reserved => {
+                self.reservations += 1;
                 self.metrics.reserved.inc();
-                Some(Reservation::new(metadata, self.releaser.clone()))
+                Some(Reservation::new(metadata, id, self.releaser.clone()))
             }
             ReserveResult::RateLimited => {
                 self.metrics.limits.get_or_create_by(peer).inc();

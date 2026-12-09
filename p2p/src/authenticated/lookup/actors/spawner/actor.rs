@@ -112,24 +112,25 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                                 return;
                             }
 
-                            // Register peer with the router (may fail during shutdown)
-                            let Some(channels) = router.ready(peer.clone(), messenger).await else {
+                            // Register peer with the router (may fail during shutdown). The
+                            // registration holds the reservation from here on.
+                            let connection_id = reservation.id();
+                            let _registration =
+                                router.register(peer.clone(), connection_id, reservation);
+                            let Some(channels) = router
+                                .ready(peer.clone(), connection_id, messenger)
+                                .await
+                            else {
                                 debug!(?peer, "router shut down during peer setup");
-                                drop(reservation);
                                 return;
                             };
 
                             // Run peer
                             let result = peer_actor.run(peer.clone(), connection, channels).await;
-
-                            // Let the router know the peer has exited
                             match result {
                                 Ok(()) => debug!(?peer, "peer shutdown gracefully"),
                                 Err(e) => debug!(error = ?e, ?peer, "peer shutdown"),
                             }
-                            let _ = router.release(peer);
-                            // Release the reservation
-                            drop(reservation)
                         });
                     }
                 }
@@ -141,14 +142,22 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Address, authenticated::lookup::actors::listener};
+    use crate::{
+        Address,
+        authenticated::{
+            channels::Channels, data::EncodedData, lookup::actors::listener, relay::Relay,
+            router::Messenger,
+        },
+    };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_cryptography::{
         Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
+    use commonware_macros::select;
     use commonware_runtime::{IoBufs, Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, ordered::Map};
+    use commonware_utils::{NZUsize, channel::oneshot, ordered::Map};
+    use rstest::rstest;
     use std::{
         convert::Infallible,
         future::{self, Future},
@@ -182,14 +191,20 @@ mod tests {
     }
 
     /// A tracker that knows one peer and a spawner bound to it. The test reads the router mailbox
-    /// of the spawner.
+    /// of the spawner and answers in place of the router.
     struct Harness {
+        context: deterministic::Context,
         peer: PublicKey,
         address: SocketAddr,
         tracker: tracker::Mailbox<PublicKey, u8>,
         oracle: tracker::Oracle<PublicKey, u8>,
         spawner: Mailbox<Message<Silent, Silent, PublicKey>>,
+        /// The spawner's task. Stopping it stops the tasks of its connections.
+        spawner_task: Handle<()>,
         router: mailbox::UnreliableReceiver<router::Message<PublicKey>>,
+        /// Relays of the connections the router was told are ready. A connection closes once
+        /// its relay is dropped.
+        relays: Vec<Relay<EncodedData>>,
     }
 
     impl Harness {
@@ -222,14 +237,17 @@ mod tests {
                     max_message_size: 1_024,
                 },
             );
-            spawner.start(tracker.clone(), router::Mailbox::new(router_sender));
+            let spawner_task = spawner.start(tracker.clone(), router::Mailbox::new(router_sender));
             Self {
+                context: context.child("harness"),
                 peer: PrivateKey::from_seed(1).public_key(),
                 address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1001),
                 tracker,
                 oracle,
                 spawner: mailbox,
+                spawner_task,
                 router,
+                relays: Vec::new(),
             }
         }
 
@@ -245,6 +263,56 @@ mod tests {
             let ip = self.address.ip();
             self.tracker.listen(self.peer.clone(), ip, suite).await
         }
+
+        /// Reserves a connection under `suite` and hands it to the spawner.
+        async fn spawn(&mut self, suite: u8) {
+            let reservation = self.listen(suite).await.expect("peer must reserve");
+            assert_eq!(
+                self.spawner.spawn((Silent, Silent), reservation),
+                Unreliable::new(Feedback::Ok)
+            );
+        }
+
+        /// Returns the id of the next connection the router is told is ready, and the channel
+        /// that answers it.
+        async fn ready(&mut self) -> (u64, oneshot::Sender<Channels<PublicKey>>) {
+            match self.router.recv().await {
+                Some(router::Message::Ready {
+                    peer,
+                    id,
+                    relay,
+                    channels,
+                }) => {
+                    assert_eq!(peer, self.peer);
+                    self.relays.push(relay);
+                    (id, channels)
+                }
+                _ => panic!("expected the router to be told a connection is ready"),
+            }
+        }
+
+        /// Checks that the router is next told, within a minute, that connection `id` is
+        /// released.
+        async fn released(&mut self, id: u64) {
+            let message = select! {
+                message = self.router.recv() => message,
+                _ = self.context.sleep(Duration::from_secs(60)) => {
+                    panic!("connection {id} must be released")
+                },
+            };
+            match message {
+                Some(router::Message::Release { peer, id: released }) => {
+                    assert_eq!(peer, self.peer);
+                    assert_eq!(released, id, "connection {id} must be released first");
+                }
+                _ => panic!("expected the router to be told connection {id} is released"),
+            }
+        }
+    }
+
+    /// Returns the channels a router answers a ready connection with.
+    fn answer() -> Channels<PublicKey> {
+        Channels::new(Messenger::unbound(), 1_024, NZUsize!(1))
     }
 
     /// Checks that the router is never told about a connection the tracker refuses, so its peer
@@ -272,6 +340,65 @@ mod tests {
                 "a refused connection must not be routed"
             );
             assert!(harness.listen(2).await.is_some());
+        });
+    }
+
+    /// Checks that the task of a connection that ends early, here because the spawner stops, tells
+    /// the router to release the connection, whether the router installed it or has not answered.
+    #[rstest]
+    #[case::installed(true)]
+    #[case::awaiting_ready(false)]
+    fn test_ended_task_releases_router_entry(#[case] installed: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(&context);
+            harness.register(0, 1);
+            harness.spawn(1).await;
+            let (id, channels) = harness.ready().await;
+            let _pending = if installed {
+                assert!(
+                    channels.send(answer()).is_ok(),
+                    "the task must receive the router's answer"
+                );
+                context.sleep(Duration::from_secs(1)).await;
+                None
+            } else {
+                Some(channels)
+            };
+
+            // Nothing is released while the task runs. Stopping the spawner ends the task, which
+            // tells the router to release the connection.
+            assert!(
+                harness.router.try_recv().is_err(),
+                "connection {id} must not be released before its task ends"
+            );
+            harness.spawner_task.abort();
+            harness.released(id).await;
+        });
+    }
+
+    /// Checks that a later connection with the peer hands the router a greater id than an earlier
+    /// one that was released first.
+    #[test]
+    fn test_later_connection_carries_greater_id() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(&context);
+            harness.register(0, 1);
+
+            // The router installs a first connection, which then closes and is released.
+            harness.spawn(1).await;
+            let (first, channels) = harness.ready().await;
+            assert!(
+                channels.send(answer()).is_ok(),
+                "the task must receive the router's answer"
+            );
+            harness.relays.clear();
+            harness.released(first).await;
+
+            // After the cooldown the peer connects again, under a greater id.
+            context.sleep(COOLDOWN).await;
+            harness.spawn(1).await;
+            let (second, _channels) = harness.ready().await;
+            assert!(second > first, "a later connection must hold a greater id");
         });
     }
 }
