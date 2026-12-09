@@ -29,16 +29,19 @@
 //!
 //! # Retired Blobs
 //!
-//! Every handle that reads a blob through the cache holds the blob's [PageLease]. Dropping the
-//! last one retires the blob: no reader can reach its cached pages again, so they only await
-//! removal. The drop removes none of them, so its cost does not depend on how many pages the
-//! blob has cached.
+//! Each blob read through the cache has one [PageLease], shared by every handle to the blob.
+//! Dropping the last handle drops the lease, which retires the blob. Nothing can read a retired
+//! blob's cached pages again, so they are of no further use.
 //!
-//! The cache keeps a list of each blob's resident pages ([Residency]) and removes a retired
-//! blob's pages one at a time. Each insert, and each cached page a warm marks expected, first
-//! removes one page of the oldest retired blob that still has one ([Cache::reclaim]). Retired
-//! pages thus leave at least as fast as new pages arrive, and a cache that takes no new pages
-//! keeps them in slots nothing else needs.
+//! Retiring a blob leaves its pages in the cache. Removing them all at once would make the cost
+//! of the drop grow with the number of pages the blob has cached, so the cache removes them
+//! gradually instead. It keeps a list of each blob's resident pages ([Residency]), and every
+//! insert first removes one page of the oldest retired blob that still has one
+//! ([Cache::reclaim]). A warm does the same for each cached page it marks expected.
+//!
+//! Retired pages thus leave at least as fast as new pages arrive. If no new pages arrive they
+//! stay in the cache, which wastes nothing: the cache has a fixed number of slots, and a slot
+//! is needed only when a new page arrives.
 
 use super::{
     CHECKSUM_SIZE, WarmError, get_page_with_checksum_from_blob, physical_page,
@@ -1500,10 +1503,10 @@ impl Cache {
     /// slot.
     ///
     /// A blob id is leased once and a retired blob has no handle, so nothing reads or caches a
-    /// retired blob's pages and they only await removal. Every insert, and every [Self::expect]
-    /// of a resident page, removes one before it can take a slot, so retired pages leave at least
-    /// as fast as new pages arrive, and a cache that takes no new pages keeps them in slots
-    /// nothing else needs.
+    /// retired blob's pages again. Every insert, and every [Self::expect] of a resident page,
+    /// removes one before it can take a slot, so retired pages leave at least as fast as new
+    /// pages arrive. If no new pages arrive they stay in the cache, which wastes nothing, since
+    /// a slot is needed only when a new page arrives.
     ///
     /// A retired blob left without a page, by this removal or by inserts that displaced its
     /// pages, is forgotten the next time it is at the front, so each retirement adds at most one
@@ -1554,11 +1557,16 @@ impl Cache {
             .link(index, blob_id, prior.map(|(prior, _)| prior));
     }
 
-    /// Mark the page expected if it is resident (see
-    /// [cache::Cache::expect_returning_evicted]). A resident page can move into a full Main, so
-    /// for one the call first removes one page of a retired blob, if any remains, as an insert
-    /// does. A page evicted to make room leaves its blob's list. Returns whether the page is
-    /// resident.
+    /// Mark page `page_num` of blob `blob_id` expected if it is cached, and return whether it is
+    /// cached.
+    ///
+    /// The underlying cache keeps its entries in two queues, Small and Main. Marking a cached page
+    /// expected can move it from Small to Main (see [cache::Cache::expect_returning_evicted]), and
+    /// when Main is full that move evicts another page. To leave room for the move, the call
+    /// first removes one page of a retired blob, if any remains ([Self::reclaim]), as an insert
+    /// does. It removes nothing when the page is not cached, since no page moves then.
+    ///
+    /// A page the move does evict is taken off its blob's list of resident pages.
     fn expect(&mut self, blob_id: u64, page_num: u64) -> bool {
         let key = (blob_id, page_num);
 
