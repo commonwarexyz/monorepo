@@ -11,7 +11,7 @@ use super::{
     params::Parameters,
     poly::{N, Poly},
 };
-use commonware_simd::Simd;
+use commonware_simd::{Operation, Simd, X86V4C};
 use zeroize::Zeroizing;
 
 /// Length in bytes of the whole blocks of SHAKE256 that hold the 576 or 640 bytes of an encoded
@@ -19,24 +19,122 @@ use zeroize::Zeroizing;
 pub const MASK_BYTES: usize = 5 * SHAKE256;
 
 /// Appends to `coefficients`, up to its end, the numbers below `q` among the 23-bit numbers
-/// that `bytes` holds three bytes apart, and returns how many it appended (the loop of FIPS
-/// 204, Algorithm 30).
+/// that a block of SHAKE128 holds three bytes apart, and returns how many it appended (the loop
+/// of FIPS 204, Algorithm 30).
 ///
-/// The coefficient after the last one appended may change.
-fn reject_uniform(bytes: &[u8], coefficients: &mut [u32]) -> usize {
-    let mut accepted = 0;
-    for bytes in bytes.as_chunks::<3>().0 {
-        if accepted == coefficients.len() {
-            break;
-        }
+/// The coefficients after the last one appended may change.
+struct RejectUniform<'a> {
+    block: &'a [u8; SHAKE128],
+    coefficients: &'a mut [u32],
+}
 
-        // Write every candidate and step past the ones to keep, which costs less than a
-        // branch on a comparison that the processor cannot predict.
-        let candidate = u32::from_le_bytes([bytes[0], bytes[1], bytes[2] & 0x7f, 0]);
-        coefficients[accepted] = candidate;
-        accepted += usize::from(candidate < Q);
+impl RejectUniform<'_> {
+    /// Number of candidates that a vector of x86v4c holds.
+    const CANDIDATES: usize = 16;
+
+    /// The top bit of a word, which marks a candidate to keep.
+    const KEEP: u32 = 1 << 31;
+
+    /// The vectors that cover the 56 candidates of a block, each as the byte it loads from,
+    /// the word of it where its candidates start, and [Self::KEEP] for each of its candidates
+    /// that no earlier vector tested.
+    ///
+    /// A vector loads 64 bytes for the 48 of its candidates. The last one therefore loads the
+    /// last 64 bytes of the block, starts at the candidate sixteen before the end, and
+    /// repeats eight candidates of the vector before it.
+    const VECTORS: [(usize, u32, [u32; 16]); 4] = {
+        let mut second_half = [0; 16];
+        let mut lane = 8;
+        while lane < 16 {
+            second_half[lane] = Self::KEEP;
+            lane += 1;
+        }
+        [
+            (0, 0, [Self::KEEP; 16]),
+            (48, 0, [Self::KEEP; 16]),
+            (96, 0, [Self::KEEP; 16]),
+            (104, 4, second_half),
+        ]
+    };
+
+    /// Words of a vector of bytes that hold the candidates of each 128-bit group: the group
+    /// `g` of four candidates starts at byte `12 * g`, which is word `3 * g`.
+    const GROUPS: [u32; 16] = [0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12];
+
+    /// Bytes of a 128-bit group that make each of its four candidates a word, for the four
+    /// groups of a vector. An index with its top bit set gives a zero byte.
+    const SPREAD: [u8; 64] = {
+        let group = [0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80];
+        let mut spread = [0; 64];
+        let mut byte = 0;
+        while byte < 64 {
+            spread[byte] = group[byte % 16];
+            byte += 1;
+        }
+        spread
+    };
+}
+
+impl<S: Simd> Operation<S> for RejectUniform<'_> {
+    type Output = usize;
+
+    fn portable(self, _: S) -> usize {
+        let mut accepted = 0;
+        for bytes in self.block.as_chunks::<3>().0 {
+            if accepted == self.coefficients.len() {
+                break;
+            }
+
+            // Write every candidate and step past the ones to keep, which costs less than a
+            // branch on each comparison.
+            let candidate = u32::from_le_bytes([bytes[0], bytes[1], bytes[2] & 0x7f, 0]);
+            self.coefficients[accepted] = candidate;
+            accepted += usize::from(candidate < Q);
+        }
+        accepted
     }
-    accepted
+
+    /// Tests sixteen candidates at a time and packs the ones to keep with one instruction.
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> usize
+    where
+        S: X86V4C,
+    {
+        let groups = simd.u32_load(&Self::GROUPS);
+        let spread = simd.u8_load(&Self::SPREAD);
+        let mut accepted = 0;
+        for (offset, first_word, untested) in &Self::VECTORS {
+            let bytes = simd.u8_load(&self.block[*offset..]);
+            let words = simd.u32_permute(
+                simd.u8_as_u32(bytes),
+                simd.u32_add(groups, simd.u32_splat(*first_word)),
+            );
+            let candidates = simd.u32_and(
+                simd.u8_as_u32(simd.u8_shuffle128(simd.u32_as_u8(words), spread)),
+                simd.u32_splat(0x7f_ffff),
+            );
+
+            // Subtracting `q` sets the top bit of a candidate below it.
+            let below = simd.u32_sub(candidates, simd.u32_splat(Q));
+            let keep = simd.u32_and(below, simd.u32_load(untested));
+            let kept = simd.u32_compress(candidates, keep);
+            let top_bits = simd.u8_movemask(simd.u32_as_u8(keep)) & 0x8888_8888_8888_8888;
+
+            // Store the whole vector where there is room for it.
+            let rest = &mut self.coefficients[accepted..];
+            if rest.len() >= Self::CANDIDATES {
+                simd.u32_store(kept, rest);
+                accepted += top_bits.count_ones() as usize;
+            } else {
+                let mut lanes = [0; Self::CANDIDATES];
+                simd.u32_store(kept, &mut lanes);
+                let count = rest.len().min(top_bits.count_ones() as usize);
+                rest[..count].copy_from_slice(&lanes[..count]);
+                accepted += count;
+            }
+        }
+        accepted
+    }
 }
 
 /// Appends to `coefficients`, up to its end, the residues of the numbers between `-eta` and
@@ -78,13 +176,13 @@ fn fill<S: Simd, const RATE: usize>(
     mut batch: Batch<RATE>,
     polys: &mut [Poly],
     blocks: &mut [[u8; RATE]],
-    reject: impl Fn(&[u8], &mut [u32]) -> usize,
+    reject: impl Fn(S, &[u8; RATE], &mut [u32]) -> usize,
 ) {
     let mut filled = [0; STREAMS];
     while filled[..polys.len()].iter().any(|&filled| filled < N) {
         batch.squeeze(simd, blocks, 0);
         for ((poly, block), filled) in polys.iter_mut().zip(&*blocks).zip(&mut filled) {
-            *filled += reject(block, &mut poly.0[*filled..]);
+            *filled += reject(simd, block, &mut poly.0[*filled..]);
         }
     }
 }
@@ -103,7 +201,18 @@ pub fn expand_a<S: Simd, const L: usize>(simd: S, rho: &[u8; 32], rows: &mut [[P
             *suffix = [(index % L) as u8, (index / L) as u8];
         }
         let batch = Batch::<SHAKE128>::new(rho, &suffixes[..polys.len()]);
-        fill(simd, batch, polys, &mut blocks, reject_uniform);
+        fill(
+            simd,
+            batch,
+            polys,
+            &mut blocks,
+            |simd, block, coefficients| {
+                simd.execute(RejectUniform {
+                    block,
+                    coefficients,
+                })
+            },
+        );
     }
 }
 
@@ -126,7 +235,9 @@ pub fn expand_s<S: Simd, P: Parameters>(
             index += 1;
         }
         let batch = Batch::<SHAKE256>::new(seed, &suffixes[..polys.len()]);
-        fill(simd, batch, polys, blocks, reject_bounded::<P>);
+        fill(simd, batch, polys, blocks, |_, block, coefficients| {
+            reject_bounded::<P>(block, coefficients)
+        });
     }
 }
 
@@ -419,24 +530,53 @@ pub mod fuzz {
         use super::*;
         use commonware_invariants::minifuzz;
 
-        /// Checks [reject_uniform] on the candidates around `q`, which a stream holds too
-        /// rarely for the other checks to meet: it keeps `q - 1`, drops `q`, ignores the top
-        /// bit of the third byte, and stops when the coefficients are full.
+        /// Runs [RejectUniform] on a block, into room for some number of coefficients.
+        struct Reject([u8; SHAKE128], usize);
+
+        impl Kernel for Reject {
+            type Output = Vec<u32>;
+
+            fn run<S: Simd>(&self, simd: S) -> Vec<u32> {
+                let mut coefficients = vec![u32::MAX; self.1];
+                let accepted = simd.execute(RejectUniform {
+                    block: &self.0,
+                    coefficients: &mut coefficients,
+                });
+                coefficients.truncate(accepted);
+                coefficients
+            }
+        }
+
+        /// Checks [RejectUniform] on the candidates around `q`, which a stream holds too rarely
+        /// for the other checks to meet: it keeps `q - 1`, drops `q`, ignores the top bit of
+        /// the third byte, and stops when the coefficients are full.
         #[test]
         fn reject_uniform_at_q() {
             let candidates = [Q - 1, Q, (Q - 1) | 1 << 23, Q | 1 << 23, 0xff_ffff, 0, 1];
-            let bytes = candidates.map(|candidate| {
+            let mut block = [0; SHAKE128];
+            for (bytes, candidate) in block
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(candidates.iter().cycle())
+            {
                 let [low, middle, high, _] = candidate.to_le_bytes();
-                [low, middle, high]
-            });
-            let mut coefficients = [u32::MAX; 4];
-            let accepted = reject_uniform(bytes.as_flattened(), &mut coefficients[..3]);
-            assert_eq!(accepted, 3);
-            assert_eq!(coefficients, [Q - 1, Q - 1, 0, u32::MAX]);
+                *bytes = [low, middle, high];
+            }
+            let kept: Vec<u32> = candidates
+                .iter()
+                .cycle()
+                .take(SHAKE128 / 3)
+                .map(|candidate| candidate & 0x7f_ffff)
+                .filter(|&candidate| candidate < Q)
+                .collect();
 
-            // A rejected candidate may be written, but is not counted.
-            let accepted = reject_uniform(&bytes[1], &mut coefficients);
-            assert_eq!(accepted, 0);
+            // Room for every candidate kept, for none, and for counts that end inside each
+            // vector of the x86v4c path.
+            for room in [SHAKE128 / 3, 0, 1, 15, 16, 17, 23, 31, 32, 33] {
+                let expected = &kept[..room.min(kept.len())];
+                assert_eq!(backends::run(&Reject(block, room)), expected, "room {room}");
+            }
         }
 
         #[test]
