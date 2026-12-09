@@ -8,8 +8,8 @@ use super::{
     poly::{N, Poly},
 };
 
-/// Returns the residue below `q` of `bound - value`, for a `bound` below `2^31` and a `value`
-/// at most `q`. The time taken does not depend on `bound` or `value`.
+/// Returns the residue below `q` of `bound - value`, for a `bound` below `q` and a `value` at
+/// most `q`. The time taken does not depend on `bound` or `value`.
 const fn mirror(bound: u32, value: u32) -> u32 {
     let difference = bound.wrapping_sub(value);
 

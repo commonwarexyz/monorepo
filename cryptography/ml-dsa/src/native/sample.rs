@@ -12,7 +12,7 @@ use super::{
     poly::{N, Poly},
 };
 use commonware_simd::{Operation, Simd, X86V4C};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Length in bytes of the whole blocks of SHAKE256 that hold the 576 or 640 bytes of an encoded
 /// mask polynomial.
@@ -248,6 +248,9 @@ pub fn expand_s<S: Simd, P: Parameters>(
 /// `encoded` receives the encoding of each polynomial, which is secret. A caller that draws
 /// several masks passes the same buffers and zeroizes them once.
 ///
+/// The stream of polynomial `r` absorbs the two bytes of `kappa + r`, which wraps as
+/// `IntegerToBytes` of FIPS 204 does.
+///
 /// # Panics
 ///
 /// Panics if `y` holds more than [STREAMS] polynomials or more than `encoded` holds buffers.
@@ -260,8 +263,8 @@ pub fn expand_mask<S: Simd, P: Parameters>(
 ) {
     let mut suffixes = [[0; 2]; STREAMS];
     let suffixes = &mut suffixes[..y.len()];
-    for (suffix, index) in suffixes.iter_mut().zip(kappa..) {
-        *suffix = index.to_le_bytes();
+    for (suffix, stream) in suffixes.iter_mut().zip(0..) {
+        *suffix = kappa.wrapping_add(stream).to_le_bytes();
     }
     let mut batch = Batch::<SHAKE256>::new(seed, suffixes);
     for offset in (0..MASK_BYTES).step_by(SHAKE256) {
@@ -273,9 +276,12 @@ pub fn expand_mask<S: Simd, P: Parameters>(
     }
 }
 
-/// Expands the challenge hash `c~` into a polynomial with `tau` coefficients of `1` or `-1` and
-/// the rest zero (FIPS 204, Algorithm 29).
-pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8]) -> Poly {
+/// Expands the challenge hash `c~` into the polynomial `c`, with `tau` coefficients of `1` or
+/// `-1` and the rest zero (FIPS 204, Algorithm 29).
+///
+/// The challenge of a signer is secret until its attempt passes the checks, so the block of
+/// the stream is zeroized.
+pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8], c: &mut Poly) {
     let mut shake = Shake::<SHAKE256>::new();
     shake.absorb(simd, challenge);
     let mut squeeze = shake.finish();
@@ -286,7 +292,7 @@ pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8]) -> Poly
     let (signs, _) = block.split_first_chunk().expect("a block holds the signs");
     let mut signs = u64::from_le_bytes(*signs);
     let mut read = signs.to_le_bytes().len();
-    let mut c = Poly::ZERO;
+    *c = Poly::ZERO;
     for i in N - P::TAU..N {
         // Pick a position at most `i`, move its coefficient to `i`, and put the next sign
         // there, which leaves each choice of `tau` positions as likely as any other.
@@ -305,7 +311,7 @@ pub fn sample_in_ball<S: Simd, P: Parameters>(simd: S, challenge: &[u8]) -> Poly
         c.0[position] = if signs & 1 == 1 { Q - 1 } else { 1 };
         signs >>= 1;
     }
-    c
+    block.as_mut_slice().zeroize();
 }
 
 #[cfg(any(test, feature = "fuzz"))]
@@ -462,12 +468,14 @@ pub mod fuzz {
             let mut y = vec![Poly::ZERO; L];
             let mut encoded = [[0; MASK_BYTES]; L];
             expand_mask::<S, P>(simd, &self.seed, self.kappa, &mut y, &mut encoded);
+            let mut c = Poly::ZERO;
+            sample_in_ball::<S, P>(simd, &self.challenge, &mut c);
             Expanded {
                 a: a.into_iter().map(Vec::from).collect(),
                 s1,
                 s2,
                 y,
-                c: sample_in_ball::<S, P>(simd, &self.challenge),
+                c,
             }
         }
     }

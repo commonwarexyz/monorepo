@@ -30,8 +30,9 @@
 //!
 //! A private key zeroizes its seed and the secret parts of its expansion when it drops. Key
 //! generation and signing hold seeds, private vectors, masks, and the values computed from a
-//! mask in buffers, and zeroize those buffers. Temporaries that the compiler spills on the
-//! stack and values left in vector registers are not cleared.
+//! mask in buffers, and zeroize those buffers. Signing leaves only what its signature
+//! discloses: the `z`, the `w1`, and the hint of the attempt that passed. Temporaries that the
+//! compiler spills on the stack and values left in vector registers are not cleared.
 //!
 //! # Example
 //! ```rust

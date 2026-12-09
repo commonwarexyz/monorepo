@@ -22,6 +22,9 @@ pub const SEED: usize = 32;
 /// its low `d` bits.
 const T1_BITS: u32 = 23 - D;
 
+/// Length in bytes of the longest challenge hash, that of ML-DSA-87.
+const CHALLENGE: usize = 64;
+
 /// The signing randomness `rnd` of the deterministic variant.
 const RND: [u8; 32] = [0; 32];
 
@@ -77,8 +80,12 @@ fn representative<S: Simd>(simd: S, tr: &[u8; 64], context: &[u8], message: &[u8
     h(simd, &[tr, &[0, context_length], context, message])
 }
 
-/// Returns the challenge hash `c~`, which commits to the message and to the high bits `w1`.
-fn commit<S: Simd, P: Parameters>(simd: S, mu: &[u8; 64], w1: &[Poly]) -> Vec<u8> {
+/// Fills `challenge` with the challenge hash `c~`, which commits to the message and to the
+/// high bits `w1`.
+///
+/// The `w1` of a signer is secret until its attempt passes the checks, so the buffer that
+/// holds its encoding is zeroized.
+fn commit<S: Simd, P: Parameters>(simd: S, mu: &[u8; 64], w1: &[Poly], challenge: &mut [u8]) {
     let mut shake = Shake::<SHAKE256>::new();
     shake.absorb(simd, mu);
     let mut encoded = [0; N * 6 / 8];
@@ -87,9 +94,8 @@ fn commit<S: Simd, P: Parameters>(simd: S, mu: &[u8; 64], w1: &[Poly]) -> Vec<u8
         encode::pack(w1, P::W1_BITS, encoded);
         shake.absorb(simd, encoded);
     }
-    let mut challenge = vec![0; P::CHALLENGE];
-    shake.finish().squeeze(simd, &mut challenge);
-    challenge
+    encoded.zeroize();
+    shake.finish().squeeze(simd, challenge);
 }
 
 /// Returns a matrix of `K` rows of zeros, which lives on the heap because it is too large for
@@ -98,8 +104,11 @@ fn matrix<const K: usize, const L: usize>() -> Box<[[Poly; L]]> {
     vec![[Poly::ZERO; L]; K].into_boxed_slice()
 }
 
-/// Sets each polynomial of `output` to `2^32` times the coefficients of the product of `c` and
-/// the polynomial of `vector` at the same position, all three in the domain of the NTT.
+/// Sets each polynomial of `output` to the coefficients of the product of `c` and the
+/// polynomial of `vector` at the same position, both of which are in the domain of the NTT.
+///
+/// The coefficients are below `q` and carry no factor: [ntt::inverse] multiplies by the
+/// `2^32` that [ntt::dot] divides by.
 fn multiply<S: Simd>(simd: S, c: &Poly, vector: &[Poly], output: &mut [Poly]) {
     for (factor, output) in vector.iter().zip(output.iter_mut()) {
         ntt::dot(
@@ -174,7 +183,9 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
 ///
 /// # Panics
 ///
-/// Panics if `context` holds more than 255 bytes.
+/// Panics if `context` holds more than 255 bytes, or if none of the attempts that the 16-bit
+/// counter of FIPS 204 numbers passes the checks. The counter numbers more than 9000 attempts,
+/// and 814 attempts all fail with probability below `2^-256` (FIPS 204, Appendix C).
 pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     simd: S,
     key: &SigningKey<K, L>,
@@ -186,7 +197,8 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let mask_seed = Zeroizing::new(h::<S, 64>(simd, &[&key.key, &RND, &mu]));
 
     // A mask and every value computed from it are secret, so the buffers that hold them are
-    // zeroized. `z`, `w1`, and `hint` are not: a signature that passes the checks encodes them.
+    // zeroized. `z`, `w1`, and `hint` are not: each attempt overwrites them, and the signature
+    // discloses those of the last attempt.
     let mut masks = Zeroizing::new(vec![0; L * sample::MASK_BYTES]);
     let (masks, _) = masks.as_chunks_mut::<{ sample::MASK_BYTES }>();
     let mut y = Zeroizing::new([Poly::ZERO; L]);
@@ -196,13 +208,14 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let mut z = [Poly::ZERO; L];
     let mut w1 = [Poly::ZERO; K];
     let mut hint = [Poly::ZERO; K];
-    let mut kappa = 0u16;
-    loop {
+    let mut challenge = Zeroizing::new([0; CHALLENGE]);
+    let challenge = &mut challenge[..P::CHALLENGE];
+    let mut c = Zeroizing::new(Poly::ZERO);
+
+    // Each attempt numbers its `L` masks from `kappa`.
+    for kappa in (0..=u16::MAX - (L as u16 - 1)).step_by(L) {
         // Commit to a fresh mask y with the high bits of w = A * y.
         sample::expand_mask::<S, P>(simd, &mask_seed, kappa, &mut *y, masks);
-        kappa = kappa
-            .checked_add(L as u16)
-            .expect("a signature must pass the checks before the counter of masks overflows");
         z.clone_from_slice(&*y);
         ntt::forward(simd, &mut z);
         for (row, w) in key.a.iter().zip(w.iter_mut()) {
@@ -210,9 +223,9 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
         }
         ntt::inverse(simd, &mut *w);
         round::high_bits::<S, P>(simd, &*w, &mut w1);
-        let challenge = commit::<S, P>(simd, &mu, &w1);
-        let mut c = sample::sample_in_ball::<S, P>(simd, &challenge);
-        ntt::forward(simd, core::slice::from_mut(&mut c));
+        commit::<S, P>(simd, &mu, &w1, challenge);
+        sample::sample_in_ball::<S, P>(simd, challenge, &mut c);
+        ntt::forward(simd, core::slice::from_mut(&mut *c));
 
         // z = y + c * s1 must hide s1.
         multiply(simd, &c, &key.s1, &mut z);
@@ -241,7 +254,7 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
 
         let mut signature = vec![0; P::SIGNATURE];
         let (encoded_challenge, encoded) = signature.split_at_mut(P::CHALLENGE);
-        encoded_challenge.copy_from_slice(&challenge);
+        encoded_challenge.copy_from_slice(challenge);
         let (encoded_z, encoded_hint) = encoded.split_at_mut(L * N * P::Z_BITS as usize / 8);
         let chunks = encoded_z.chunks_exact_mut(N * P::Z_BITS as usize / 8);
         for (z, encoded) in z.iter().zip(chunks) {
@@ -250,6 +263,7 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
         encode::pack_hint(&hint, P::OMEGA, encoded_hint);
         return signature;
     }
+    panic!("a mask must pass the checks before the counter of masks overflows");
 }
 
 /// Verifies `signature` over `message` under `context` with pure ML-DSA (FIPS 204, Algorithms 3
@@ -301,7 +315,8 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     sample::expand_a(simd, rho, &mut a);
 
     // Recover w1 from w' = A * z - c * t1 * 2^d and the hint.
-    let mut c = sample::sample_in_ball::<S, P>(simd, challenge);
+    let mut c = Poly::ZERO;
+    sample::sample_in_ball::<S, P>(simd, challenge, &mut c);
     ntt::forward(simd, core::slice::from_mut(&mut c));
     ntt::forward(simd, &mut z);
     ntt::forward(simd, &mut t1);
@@ -327,7 +342,10 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     // The signature is valid if the signer committed to the same w1.
     let tr = h::<S, 64>(simd, &[public_key]);
     let mu = representative(simd, &tr, context, message);
-    challenge == commit::<S, P>(simd, &mu, &w)
+    let mut expected = [0; CHALLENGE];
+    let expected = &mut expected[..P::CHALLENGE];
+    commit::<S, P>(simd, &mu, &w, expected);
+    challenge == expected
 }
 
 #[cfg(test)]
@@ -550,7 +568,8 @@ pub mod fuzz {
                 ntt::inverse(simd, &mut w);
                 let mut w1 = [Poly::ZERO; K];
                 round::high_bits::<_, P>(simd, &w, &mut w1);
-                let mut signature = commit::<_, P>(simd, &mu, &w1);
+                let mut signature = vec![0; P::CHALLENGE];
+                commit::<_, P>(simd, &mu, &w1, &mut signature);
                 for z in &z {
                     let mut encoded = vec![0; N * P::Z_BITS as usize / 8];
                     encode::pack_signed(z, P::GAMMA1, P::Z_BITS, &mut encoded);
