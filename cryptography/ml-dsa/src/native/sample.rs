@@ -21,17 +21,20 @@ pub const MASK_BYTES: usize = 5 * SHAKE256;
 /// Appends to `coefficients`, up to its end, the numbers below `q` among the 23-bit numbers
 /// that `bytes` holds three bytes apart, and returns how many it appended (the loop of FIPS
 /// 204, Algorithm 30).
+///
+/// The coefficient after the last one appended may change.
 fn reject_uniform(bytes: &[u8], coefficients: &mut [u32]) -> usize {
     let mut accepted = 0;
     for bytes in bytes.as_chunks::<3>().0 {
         if accepted == coefficients.len() {
             break;
         }
+
+        // Write every candidate and step past the ones to keep, which costs less than a
+        // branch on a comparison that the processor cannot predict.
         let candidate = u32::from_le_bytes([bytes[0], bytes[1], bytes[2] & 0x7f, 0]);
-        if candidate < Q {
-            coefficients[accepted] = candidate;
-            accepted += 1;
-        }
+        coefficients[accepted] = candidate;
+        accepted += usize::from(candidate < Q);
     }
     accepted
 }
@@ -40,28 +43,27 @@ fn reject_uniform(bytes: &[u8], coefficients: &mut [u32]) -> usize {
 /// `eta` that the half bytes of `bytes` encode, and returns how many it appended (the loop of
 /// FIPS 204, Algorithm 31).
 ///
-/// Which half bytes encode no number shows in the time taken, as in other implementations: a
-/// rejected half byte is independent of the coefficients kept.
+/// The coefficient after the last one appended may change. The time taken depends on how many
+/// half bytes encode a number, as in other implementations, and not on the numbers.
 fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usize {
     let mut accepted = 0;
-    let half_bytes = bytes.iter().flat_map(|byte| [byte & 15, byte >> 4]);
-    for half_byte in half_bytes.map(u32::from) {
-        if accepted == coefficients.len() {
-            break;
-        }
+    for byte in bytes {
+        for half_byte in [u32::from(byte & 15), u32::from(byte >> 4)] {
+            if accepted == coefficients.len() {
+                return accepted;
+            }
 
-        // A half byte encodes `eta` minus a number below `2 * eta + 1` (FIPS 204, Algorithm
-        // 15). The multiplication divides by five without a division, whose time could depend
-        // on the half byte.
-        let (limit, number) = if P::ETA == 2 {
-            (15, half_byte - ((half_byte * 205) >> 10) * 5)
-        } else {
-            (9, half_byte)
-        };
-        if half_byte < limit {
+            // A half byte below the limit encodes `eta` minus a number below `2 * eta + 1`
+            // (FIPS 204, Algorithm 15). The multiplication divides by five without a
+            // division, whose time could depend on the half byte.
+            let (limit, number) = if P::ETA == 2 {
+                (15, half_byte - ((half_byte * 205) >> 10) * 5)
+            } else {
+                (9, half_byte)
+            };
             let signed = P::ETA.wrapping_sub(number);
             coefficients[accepted] = signed.wrapping_add(Q & (signed >> 31).wrapping_neg());
-            accepted += 1;
+            accepted += usize::from(half_byte < limit);
         }
     }
     accepted
@@ -431,6 +433,10 @@ pub mod fuzz {
             let accepted = reject_uniform(bytes.as_flattened(), &mut coefficients[..3]);
             assert_eq!(accepted, 3);
             assert_eq!(coefficients, [Q - 1, Q - 1, 0, u32::MAX]);
+
+            // A rejected candidate may be written, but is not counted.
+            let accepted = reject_uniform(&bytes[1], &mut coefficients);
+            assert_eq!(accepted, 0);
         }
 
         #[test]
