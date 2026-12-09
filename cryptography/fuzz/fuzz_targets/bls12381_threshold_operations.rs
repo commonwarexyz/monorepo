@@ -3,10 +3,11 @@
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::{Encode, ReadExt};
 use commonware_cryptography::bls12381::primitives::{
+    Error,
     group::{G1, G2, Share},
     ops::threshold,
     sharing::Sharing,
-    variant::{MinPk, MinSig, PartialSignature},
+    variant::{MinPk, MinSig, PartialSignature, Variant},
 };
 use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
 use commonware_utils::{NZUsize, Participant, non_empty, test_rng};
@@ -226,6 +227,12 @@ impl<'a> Arbitrary<'a> for FuzzOperation {
     }
 }
 
+fn has_repeat<V: Variant>(partials: &[PartialSignature<V>]) -> bool {
+    let mut indices: Vec<_> = partials.iter().map(|partial| partial.index).collect();
+    indices.sort_unstable();
+    indices.windows(2).any(|pair| pair[0] == pair[1])
+}
+
 fn fuzz(op: FuzzOperation) {
     let mut rng = test_rng();
     match op {
@@ -384,11 +391,13 @@ fn fuzz(op: FuzzOperation) {
         }
 
         FuzzOperation::RecoverMinPk { sharing, partials } => {
-            let _ = threshold::recover(&sharing, &partials, &Sequential);
+            let result = threshold::recover(&sharing, &partials, &Sequential);
+            assert!(!has_repeat(&partials) || matches!(result, Err(Error::InvalidIndex)));
         }
 
         FuzzOperation::RecoverMinSig { sharing, partials } => {
-            let _ = threshold::recover(&sharing, &partials, &Sequential);
+            let result = threshold::recover(&sharing, &partials, &Sequential);
+            assert!(!has_repeat(&partials) || matches!(result, Err(Error::InvalidIndex)));
         }
 
         FuzzOperation::RecoverMultipleMinPk {
@@ -398,7 +407,8 @@ fn fuzz(op: FuzzOperation) {
         } => {
             if !signature_groups.is_empty() {
                 let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(concurrency))).unwrap();
-                let _ = threshold::recover_multiple(&sharing, &signature_groups, &strategy);
+                let result = threshold::recover_multiple(&sharing, &signature_groups, &strategy);
+                assert!(result.is_err() || !signature_groups.iter().any(|g| has_repeat(g)));
             }
         }
 
@@ -409,7 +419,8 @@ fn fuzz(op: FuzzOperation) {
         } => {
             if !signature_groups.is_empty() {
                 let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(concurrency))).unwrap();
-                let _ = threshold::recover_multiple(&sharing, &signature_groups, &strategy);
+                let result = threshold::recover_multiple(&sharing, &signature_groups, &strategy);
+                assert!(result.is_err() || !signature_groups.iter().any(|g| has_repeat(g)));
             }
         }
 
@@ -418,7 +429,8 @@ fn fuzz(op: FuzzOperation) {
             partials_1,
             partials_2,
         } => {
-            let _ = threshold::recover_pair(&sharing, &partials_1, &partials_2, &Sequential);
+            let result = threshold::recover_pair(&sharing, &partials_1, &partials_2, &Sequential);
+            assert!(result.is_err() || !(has_repeat(&partials_1) || has_repeat(&partials_2)));
         }
 
         FuzzOperation::RecoverPairMinSig {
@@ -426,7 +438,8 @@ fn fuzz(op: FuzzOperation) {
             partials_1,
             partials_2,
         } => {
-            let _ = threshold::recover_pair(&sharing, &partials_1, &partials_2, &Sequential);
+            let result = threshold::recover_pair(&sharing, &partials_1, &partials_2, &Sequential);
+            assert!(result.is_err() || !(has_repeat(&partials_1) || has_repeat(&partials_2)));
         }
 
         FuzzOperation::SignMessageMinPk {
