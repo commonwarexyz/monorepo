@@ -5596,6 +5596,38 @@ mod tests {
     }
 
     #[test]
+    fn test_prune_during_earlier_prune_yield_keeps_larger_bound() {
+        // The first prune removes its pages by key and yields once, with the last page it covers
+        // still to look up.
+        let covered = PAGES_PER_LOCK + 1;
+        let resident = 2 * covered;
+        let bound: u64 = Widen::widen(covered);
+        let page_size: usize = PAGE_SIZE.widen();
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(resident + 2));
+        cache_ref.cache(0, &vec![1; page_size * resident], 0);
+
+        // At the yield, a second prune advances the bound by two pages. It removes those two pages
+        // and returns while the first prune's last page is still cached.
+        let churn_ref = cache_ref.clone();
+        let later = bound + 2;
+        let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
+            churn_ref.evict(0, later * PAGE_SIZE_U64);
+            let cache = churn_ref.cache.read();
+            assert_eq!(cache.pruned.get(&0), Some(&later));
+            assert_eq!(cache.residency.len(0), resident - PAGES_PER_LOCK - 2);
+            assert!(cache.cache.contains(&(0, bound - 1)));
+        });
+        assert_eq!(yields, 1);
+
+        // The later bound stays recorded. Every page below it is gone, and every page at or above
+        // it remains.
+        assert_eq!(cache_ref.cache.read().pruned.get(&0), Some(&later));
+        assert!((0..later).all(|page| !cache_ref.is_cached(0, page)));
+        assert!((later..Widen::widen(resident)).all(|page| cache_ref.is_cached(0, page)));
+        cache_ref.cache.read().check_residency();
+    }
+
+    #[test]
     fn test_prune_walks_only_lists_one_lock_hold_can_visit() {
         let page_size: usize = PAGE_SIZE.widen();
         let fail = || panic!("the prune must not yield");
