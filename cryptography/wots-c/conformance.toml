@@ -1,0 +1,55 @@
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<Certificate<WotsCBlake3W16,Epoch2p4Roots2>>"]
+n_cases = 64
+hash = "da0ce955422f983fa48ee006855722af8a85bd43dcb59ae98b543128ce8ad930"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<Certificate<WotsCBlake3W256,Epoch2p4Roots2>>"]
+n_cases = 64
+hash = "991d2b2ba4d572529f92e5b52d911a139df179464abedc74c8eeeb4563925310"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<VoteSignature<WotsCBlake3W16,Epoch2p6Roots4>>"]
+n_cases = 64
+hash = "0dfc7703d92407fcb6b1ef83c8d14094c2d32ade5b49ce30f8311341859f22b1"
+
+["commonware_cryptography_wots_c::consensus::tests::conformance::CodecConformance<VoteSignature<WotsCBlake3W256,Epoch2p16Roots64>>"]
+n_cases = 64
+hash = "c9b17b93921ea246280eaa5b5b67ebda1f4afaafa324e4838e03a9aaef0f807e"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<ChainedSignature<WotsCBlake3W16>>"]
+n_cases = 64
+hash = "353991e9c6be6a513c4978520f8747135ec5693e0a16822b800568c0954444f7"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<ChainedSignature<WotsCBlake3W256>>"]
+n_cases = 64
+hash = "463eefb76d691cff5d1f99b101a14d9f7adb22cc04870e22384b9193c800cb88"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<PublicKey<WotsCBlake3W16>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<PublicKey<WotsCBlake3W256>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<PublicKey<WotsCSha256W256>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<PublicKey<WotsCSha3W256>>"]
+n_cases = 64
+hash = "60c2a8205e68fc3a3d7d993794b1ea302dc7cab590c32e9f4f28cbdb5560db19"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCBlake3W16>>"]
+n_cases = 64
+hash = "7a7e599c27496f51bd24c12401a981d3546084eade2abcca6d304b01dbfc2543"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCBlake3W256>>"]
+n_cases = 64
+hash = "87b611f46d1a351dc8db004f042ca017675509a2d4fc5df6539f7d522be925db"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCSha256W256>>"]
+n_cases = 64
+hash = "87b611f46d1a351dc8db004f042ca017675509a2d4fc5df6539f7d522be925db"
+
+["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCSha3W256>>"]
+n_cases = 64
+hash = "87b611f46d1a351dc8db004f042ca017675509a2d4fc5df6539f7d522be925db"
