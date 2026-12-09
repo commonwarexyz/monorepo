@@ -571,6 +571,13 @@
 //! SHA-2 and SHAKE, plus PQC Suite B BLAKE3). Like ML-DSA and FN-DSA, it does not benefit from
 //! batch verification, and certificates grow linearly with quorum size.
 //!
+//! ### [scheme::wots_c]
+//!
+//! [commonware_cryptography_wots_c] signatures use epoch-registered Merkle trees of WOTS+C
+//! one-time keys and preimage reveals (two leaves per view: notarize and nullify/finalize).
+//! Signatures are attributable and cross-signature SIMD batchable, with compact self-contained
+//! finalization certificates (`f+1` full WOTS+C signatures plus `f` reveal-only entries).
+//!
 //! ### [scheme::bls12381_threshold]
 //!
 //! [scheme::bls12381_threshold] employs threshold cryptography (BLS12-381 threshold signatures with a `2f+1` of `3f+1` quorum)
@@ -970,7 +977,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, fn_dsa, ml_dsa, secp256r1, slh_dsa,
+                ed25519, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -991,6 +998,7 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
+    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p8Root1};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1631,6 +1639,17 @@ mod tests {
     fn test_all_online_slh_dsa() {
         all_online::<_, _, RoundRobin, _>(
             slh_dsa::fixture::<SlhDsaBlake3_128f, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Runs consensus with every validator online on consensus WOTS+C (BLAKE3 W16).
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_wots_c() {
+        all_online::<_, _, RoundRobin, _>(
+            wots_c::fixture::<WotsCBlake3W16, Epoch2p8Root1, _>,
             RoundRobin::default(),
             |_| Sequential,
         );
