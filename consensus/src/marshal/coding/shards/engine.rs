@@ -1287,8 +1287,9 @@ where
             .filter(|peer| participants.index(peer).is_none())
             .cloned()
             .collect();
+        // Non-participants cast no votes, so send on the low-priority lane.
         if !non_participants.is_empty() {
-            let _ = sender.send(Recipients::Some(non_participants), leader_shard, true);
+            let _ = sender.send(Recipients::Some(non_participants), leader_shard, false);
         }
 
         // Cache the block so we don't have to reconstruct it again. The window may decline a
@@ -1312,8 +1313,10 @@ where
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         shard: Shard<B, C, H>,
     ) {
+        // Rebroadcasts only feed peer reconstruction and never gate another peer's
+        // assigned-shard check, so ride the low-priority lane to keep votes ahead of bulk shards.
         let commitment = shard.commitment();
-        let peers = sender.send(Recipients::All, shard, true);
+        let peers = sender.send(Recipients::All, shard, false);
         debug!(
             ?commitment,
             peers = peers.len(),

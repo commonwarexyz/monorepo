@@ -262,12 +262,35 @@ pub(crate) async fn marshal_fixture_with_finalized_block(
     max_pending_acks: NonZeroUsize,
     start: bool,
 ) -> MarshalFixture {
+    marshal_fixture_with_finalized_block_and_seed(
+        context,
+        prefix,
+        scheme,
+        block,
+        None,
+        max_pending_acks,
+        start,
+    )
+    .await
+}
+
+/// Initializes a marshal actor whose finalized-block archive is pre-seeded with `block`
+/// and whose finalizations archive is optionally pre-seeded with `seed`.
+pub(crate) async fn marshal_fixture_with_finalized_block_and_seed(
+    context: deterministic::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    block: &TestBlock,
+    seed: Option<(&TestBlock, Finalization<TestScheme, Sha256Digest>)>,
+    max_pending_acks: NonZeroUsize,
+    start: bool,
+) -> MarshalFixture {
     marshal_fixture_inner(
         context,
         prefix,
         scheme,
         Options {
-            seed: None,
+            seed,
             block: Some(block),
             floor: None,
             max_pending_acks,

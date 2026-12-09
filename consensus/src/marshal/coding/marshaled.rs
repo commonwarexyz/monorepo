@@ -95,8 +95,7 @@ use crate::{
         ancestry::Ancestry,
         application::{
             build::{self, Resolved},
-            gates::{self, GateOutcome, Gates},
-            relay,
+            gates::{self, GateOutcome, Gates, Staged},
             validation::{
                 Stage, is_block_in_expected_epoch, is_inferred_reproposal_at_certify,
                 is_valid_reproposal_at_verify,
@@ -135,10 +134,46 @@ use commonware_runtime::{
         traces::TracedExt as _,
     },
 };
-use commonware_utils::channel::{fallible::OneshotExt, oneshot};
+use commonware_utils::{
+    channel::{fallible::OneshotExt, oneshot},
+    sync::Mutex,
+};
 use futures::future::Either;
-use std::{future::Future, sync::Arc};
+use std::{collections::VecDeque, future::Future, sync::Arc};
 use tracing::{Instrument as _, debug, info_span, warn};
+
+/// Bounded number of recently proposed or verified coded blocks cached in memory so consecutive
+/// proposals and verifications resolve their parent without waiting behind marshal archive writes.
+const RECENT_BLOCKS_CAP: usize = 16;
+
+type RecentBlocks<B, C, H> =
+    Arc<Mutex<VecDeque<(Commitment<B, C, H>, Arc<CodedBlock<B, C, H>>)>>>;
+
+fn lookup_recent_block<B: Block, C: CodingScheme, H: Hasher>(
+    cache: &RecentBlocks<B, C, H>,
+    commitment: Commitment<B, C, H>,
+) -> Option<Arc<CodedBlock<B, C, H>>> {
+    let guard = cache.lock();
+    guard
+        .iter()
+        .rev()
+        .find_map(|(c, b)| (*c == commitment).then(|| Arc::clone(b)))
+}
+
+fn cache_recent_block<B: Block, C: CodingScheme, H: Hasher>(
+    cache: &RecentBlocks<B, C, H>,
+    commitment: Commitment<B, C, H>,
+    block: Arc<CodedBlock<B, C, H>>,
+) {
+    let mut guard = cache.lock();
+    if guard.iter().any(|(c, _)| *c == commitment) {
+        return;
+    }
+    if guard.len() >= RECENT_BLOCKS_CAP {
+        guard.pop_front();
+    }
+    guard.push_back((commitment, block));
+}
 
 /// The outcome of the coding proposal checks. A build carries the coding configuration of the
 /// epoch's participants to the sealing step.
@@ -196,6 +231,7 @@ where
     epocher: ES,
     strategy: S,
     gates: Gates<Commitment<B, C, H>, Arc<CodedBlock<B, C, H>>>,
+    recent_blocks: RecentBlocks<B, C, H>,
 
     build_duration: Timed,
     verify_duration: Timed,
@@ -225,6 +261,7 @@ where
             epocher: self.epocher.clone(),
             strategy: self.strategy.clone(),
             gates: self.gates.clone(),
+            recent_blocks: Arc::clone(&self.recent_blocks),
             build_duration: self.build_duration.clone(),
             verify_duration: self.verify_duration.clone(),
             proposal_parent_fetch_duration: self.proposal_parent_fetch_duration.clone(),
@@ -310,6 +347,7 @@ where
             strategy,
             epocher,
             gates: Gates::new(),
+            recent_blocks: Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_BLOCKS_CAP))),
 
             build_duration,
             verify_duration,
@@ -348,6 +386,7 @@ where
         let epocher = self.epocher.clone();
         let verify_duration = self.verify_duration.clone();
         let ancestor_fetch_duration = self.ancestor_fetch_duration.clone();
+        let recent_blocks = Arc::clone(&self.recent_blocks);
 
         // Verification needs the full block but waits only for local delivery. Certification starts
         // recovery only when the block is not available locally. If the shard engine evicts a
@@ -383,12 +422,18 @@ where
                 // caller's context (the certified consensus context in verify, the
                 // quorum-defended embedded context in certify), never from the
                 // unverified child block.
-                let parent_request = marshal.subscribe_by_commitment(
-                    parent_commitment,
-                    core::CommitmentFallback::FetchByRound {
-                        round: Round::new(consensus_context.epoch(), parent_view),
-                    },
-                );
+                let parent_request = lookup_recent_block(&recent_blocks, parent_commitment)
+                    .map_or_else(
+                        || {
+                            Either::Right(marshal.subscribe_by_commitment(
+                                parent_commitment,
+                                core::CommitmentFallback::FetchByRound {
+                                    round: Round::new(consensus_context.epoch(), parent_view),
+                                },
+                            ))
+                        },
+                        Either::Left,
+                    );
 
                 // Get the candidate block either from the caller or by waiting for
                 // local reconstruction. Candidate data remains local-only: a
@@ -412,6 +457,7 @@ where
                         },
                     },
                 };
+                cache_recent_block(&recent_blocks, commitment, Arc::clone(&block));
 
                 // Start the candidate store immediately: it depends on neither the
                 // parent fetch (which may hit the network) nor the verdict below.
@@ -422,20 +468,23 @@ where
                 let store = stage.store(&marshal, round, Arc::clone(&block));
                 let verify = async {
                     // Await the parent fetch we started above.
-                    let parent = select! {
-                        _ = tx.closed() => {
-                            debug!(
-                                reason = "consensus dropped receiver",
-                                "skipping verification"
-                            );
-                            return None;
-                        },
-                        result = parent_request => match result {
-                            Ok(parent) => parent,
-                            Err(_) => {
-                                debug!(reason = "failed to fetch parent", "skipping verification");
+                    let parent = match parent_request {
+                        Either::Left(parent) => parent,
+                        Either::Right(parent_request) => select! {
+                            _ = tx.closed() => {
+                                debug!(
+                                    reason = "consensus dropped receiver",
+                                    "skipping verification"
+                                );
                                 return None;
-                            }
+                            },
+                            result = parent_request => match result {
+                                Ok(parent) => parent,
+                                Err(_) => {
+                                    debug!(reason = "failed to fetch parent", "skipping verification");
+                                    return None;
+                                }
+                            },
                         },
                     };
 
@@ -668,6 +717,7 @@ where
         let context = self.context.clone();
         let marshal = self.marshal.clone();
         let epocher = self.epocher.clone();
+        let recent_blocks = Arc::clone(&self.recent_blocks);
         let proposal_parent_fetch_duration = self.proposal_parent_fetch_duration.clone();
         let ancestor_fetch_duration = self.ancestor_fetch_duration.clone();
         let build_duration = self.build_duration.clone();
@@ -689,16 +739,21 @@ where
             // may still be uncertified, so a fetch must stay round-bound until the
             // block is returned.
             let (parent_view, parent_commitment) = consensus_context.parent;
-            let parent_request =
-                marshal.subscribe_by_commitment(parent_commitment, parent_fallback);
             let parent_timer = proposal_parent_fetch_duration.timer(&*context);
-            let Ok(parent) = parent_request.await else {
-                debug!(
-                    ?parent_commitment,
-                    reason = "failed to fetch parent block",
-                    "skipping proposal"
-                );
-                return Resolved::Skip;
+            let parent = if let Some(parent) = lookup_recent_block(&recent_blocks, parent_commitment) {
+                parent
+            } else {
+                let parent_request =
+                    marshal.subscribe_by_commitment(parent_commitment, parent_fallback);
+                let Ok(parent) = parent_request.await else {
+                    debug!(
+                        ?parent_commitment,
+                        reason = "failed to fetch parent block",
+                        "skipping proposal"
+                    );
+                    return Resolved::Skip;
+                };
+                parent
             };
             parent_timer.observe(&*context);
 
@@ -784,6 +839,7 @@ where
         let strategy = self.strategy.clone();
         let erasure_encode_duration = self.erasure_encode_duration.clone();
         let clock = self.context.clone();
+        let recent_blocks = Arc::clone(&self.recent_blocks);
         let (parent_view, parent_commitment) = consensus_context.parent;
         let checks = self.checks(
             consensus_context.clone(),
@@ -813,9 +869,11 @@ where
             },
             move |block: Digested<B>, coding_config| async move {
                 let erasure_timer = erasure_encode_duration.timer(&*clock);
-                let coded = CodedBlock::encode(block, coding_config, &strategy).await;
+                let coded = Arc::new(CodedBlock::encode(block, coding_config, &strategy).await);
                 erasure_timer.observe(&*clock);
-                (coded.commitment(), Arc::new(coded))
+                let commitment = coded.commitment();
+                cache_recent_block(&recent_blocks, commitment, Arc::clone(&coded));
+                (commitment, coded)
             },
         )
     }
@@ -1082,6 +1140,7 @@ where
         let strategy = self.strategy.clone();
         let erasure_encode_duration = self.erasure_encode_duration.clone();
         let clock = self.context.clone();
+        let recent_blocks = Arc::clone(&self.recent_blocks);
         let (parent_view, parent_commitment) = consensus_context.parent;
         let checks = self.checks(consensus_context.clone(), core::CommitmentFallback::Wait);
         let span = info_span!(
@@ -1106,9 +1165,11 @@ where
             },
             move |block: Digested<B>, coding_config| async move {
                 let erasure_timer = erasure_encode_duration.timer(&*clock);
-                let coded = CodedBlock::encode(block, coding_config, &strategy).await;
+                let coded = Arc::new(CodedBlock::encode(block, coding_config, &strategy).await);
                 erasure_timer.observe(&*clock);
-                (coded.commitment(), Arc::new(coded))
+                let commitment = coded.commitment();
+                cache_recent_block(&recent_blocks, commitment, Arc::clone(&coded));
+                (commitment, coded)
             },
         )
     }
@@ -1155,11 +1216,32 @@ where
 
     fn broadcast(&mut self, commitment: Self::Digest, plan: Self::Plan) -> Feedback {
         // Coding variant does not support targeted forwarding. Peers reconstruct
-        // blocks from erasure-coded shards.
-        if matches!(plan, Plan::Forward { .. }) {
-            return Feedback::Ok;
+        // blocks from erasure-coded shards. Disperse directly via the shards engine
+        // so shard fan-out never queues behind marshal core archive writes.
+        match plan {
+            Plan::Forward { .. } => Feedback::Ok,
+            Plan::Prepare { round } => {
+                let Some(block) = self.gates.send_staged(round, commitment) else {
+                    debug!(%round, %commitment, "no unsent staged candidate to relay early");
+                    return Feedback::Ok;
+                };
+                self.shards.disperse_shared(round, block)
+            }
+            Plan::Propose { round } => {
+                let Some((Staged { block, ack }, sent)) = self.gates.take_staged(round, commitment)
+                else {
+                    debug!(%round, %commitment, "no staged proposal to relay");
+                    return Feedback::Ok;
+                };
+                let feedback = if sent {
+                    Feedback::Ok
+                } else {
+                    self.shards.disperse_shared(round, Arc::clone(&block))
+                };
+                self.marshal.verified_deferred(round, block, ack);
+                feedback
+            }
         }
-        relay::broadcast(&self.gates, &self.marshal, commitment, plan)
     }
 }
 

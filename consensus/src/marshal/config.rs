@@ -68,7 +68,8 @@ where
     /// The prefix to use for all partitions.
     pub partition_prefix: String,
 
-    /// Size of backfill request/response mailbox.
+    /// Capacity of the actor's mailbox, and of the queue of height lookups that the
+    /// [`Mailbox`](super::core::Mailbox) reads from the finalized stores without the actor.
     pub mailbox_size: NonZeroUsize,
 
     /// Minimum number of views to retain temporary data after the application processes a block.
@@ -119,6 +120,10 @@ where
     /// Repair fetches the lowest missing heights above the processed height and moves up as they
     /// fill, so a larger value fills a gap with more parallel requests. Blocks requested by
     /// commitment, hints, and subscriptions are not counted.
+    ///
+    /// This value also bounds peer requests. Marshal handles at most this many resolver messages
+    /// in one batch, and queues at most twice this many requests for a finalized height. It
+    /// drops the requests that do not fit, and the peer can retry.
     pub max_repair: NonZeroUsize,
 
     /// Maximum number of dispatched blocks awaiting application acknowledgement,

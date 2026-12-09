@@ -398,15 +398,18 @@ mod tests {
             let fixture = scheme_mocks::fixture(&mut context, b"syncer-floor", 1);
             let selected = fixtures::finalization(&fixture, 0, Sha256::fill(0));
             let processed_block = TestBlock::new(1, 1);
+            let tip_block = TestBlock::new(2, 2);
+            let tip_finalization = fixtures::finalization(&fixture, 2, tip_block.digest());
             let MarshalFixture {
                 mailbox: marshal,
                 floor,
                 guards: _guards,
-            } = fixtures::marshal_fixture_with_finalized_block(
+            } = fixtures::marshal_fixture_with_finalized_block_and_seed(
                 context.child("marshal"),
                 "syncer-floor",
                 fixture.schemes[0].clone(),
                 &processed_block,
+                Some((&tip_block, tip_finalization)),
                 NZUsize!(1),
                 true,
             )

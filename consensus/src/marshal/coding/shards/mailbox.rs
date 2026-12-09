@@ -205,11 +205,15 @@ where
 
     /// Disperse a proposed erasure coded block's shards to the participants.
     pub fn disperse(&self, round: Round, block: CodedBlock<B, C, H>) {
-        self.disperse_shared(round, Arc::new(block));
+        let _ = self.disperse_shared(round, Arc::new(block));
     }
 
-    pub(crate) fn disperse_shared(&self, round: Round, block: Arc<CodedBlock<B, C, H>>) {
-        let _ = self.sender.enqueue(Message::Disperse { block, round });
+    pub(crate) fn disperse_shared(
+        &self,
+        round: Round,
+        block: Arc<CodedBlock<B, C, H>>,
+    ) -> commonware_actor::Feedback {
+        self.sender.enqueue(Message::Disperse { block, round })
     }
 
     /// Gather the shards of a [`Commitment`] that consensus observed in
