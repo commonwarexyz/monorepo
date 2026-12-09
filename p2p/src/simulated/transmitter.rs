@@ -1547,6 +1547,12 @@ mod tests {
         assert_eq!(completions[0].deliver_at, Some(at(2_500)));
         assert!(state.next().is_none());
 
+        // A byte sent to the disconnected pair at 3s has nothing ahead of it
+        assert!(send(&mut state, at(3_000), &cut, 1, Duration::ZERO).is_empty());
+        assert_eq!(state.next(), Some(at(3_500)));
+        assert_eq!(state.advance(at(3_500)).len(), 1);
+        assert!(state.next().is_none());
+
         // A message in flight until 10s does not hold back a message sent after the disconnect
         let mut state = State::new();
         let first = send(&mut state, at(0), &cut, 1, Duration::from_secs(10));

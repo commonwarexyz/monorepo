@@ -20,8 +20,8 @@ use commonware_codec::{DecodeExt, FixedSize};
 use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    AbortOnDrop, Clock, ContextCell, Handle, IoBuf, IoBufs, Listener as _, Metrics,
-    Network as RNetwork, Quota, Spawner, spawn_cell,
+    Clock, ContextCell, Handle, IoBuf, IoBufs, Listener as _, Metrics, Network as RNetwork, Quota,
+    Spawner, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::utils::codec::{recv_frame, send_frame};
@@ -40,7 +40,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -738,7 +738,8 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 receiver,
                 result,
             } => {
-                match self.sever(&sender, &receiver) {
+                let now = self.context.current();
+                match self.sever(&sender, &receiver, now) {
                     Some(_) => (),
                     None => return send_result(result, Err(Error::LinkMissing)),
                 }
@@ -748,8 +749,9 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 if self.blocks.insert((from.clone(), to.clone())) {
                     // A block ends the connection between the two peers
                     if self.disconnect_on_block {
-                        self.disconnect(&from, &to);
-                        self.disconnect(&to, &from);
+                        let now = self.context.current();
+                        self.disconnect(&from, &to, now);
+                        self.disconnect(&to, &from, now);
                     }
                     self.notify_blocked(&from);
                 }
@@ -771,28 +773,29 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
         }
     }
 
-    /// Ends the link from `origin` to `recipient` and returns it. Every message the link has not
-    /// delivered is discarded.
-    fn sever(&mut self, origin: &P, recipient: &P) -> Option<Link> {
+    /// Ends the link from `origin` to `recipient` at `now` and returns it. A message due to arrive
+    /// by `now` still arrives, and every other message the link has accepted is discarded.
+    fn sever(&mut self, origin: &P, recipient: &P, now: SystemTime) -> Option<Link> {
         let key = (origin.clone(), recipient.clone());
         if !self.links.contains_key(&key) {
             return None;
         }
 
         // Settle the transfers due by now, then discard the pair's unsent messages
-        let now = self.context.current();
         let completions = self.transmitter.disconnect(now, origin, recipient);
         self.process_completions(completions);
 
-        // Dropping the link's connection discards the messages it has sent but not delivered
-        self.links.remove(&key)
+        // Discard the messages the link has sent that are due to arrive later
+        let link = self.links.remove(&key)?;
+        let _ = link.end.set(now);
+        Some(link)
     }
 
-    /// Ends the connection that carries the link from `origin` to `recipient`, as a block or a
-    /// peer-set change does on an authenticated network. The link loses every message it has not
-    /// delivered and keeps its settings.
-    fn disconnect(&mut self, origin: &P, recipient: &P) {
-        let Some(link) = self.sever(origin, recipient) else {
+    /// Ends the connection that carries the link from `origin` to `recipient` at `now`, as a block
+    /// or a peer-set change does on an authenticated network. The link loses the messages that
+    /// `sever` discards and keeps its settings.
+    fn disconnect(&mut self, origin: &P, recipient: &P, now: SystemTime) {
+        let Some(link) = self.sever(origin, recipient, now) else {
             return;
         };
         let socket = self
@@ -828,9 +831,10 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
 
     /// Ends the connection of every link in `connected` whose peers no longer track each other.
     fn disconnect_untracked(&mut self, connected: Vec<(P, P)>) {
+        let now = self.context.current();
         for (origin, recipient) in connected {
             if !self.is_connectable(&origin, &recipient) {
-                self.disconnect(&origin, &recipient);
+                self.disconnect(&origin, &recipient, now);
             }
         }
     }
@@ -1628,9 +1632,8 @@ struct Link {
     success_rate: Probability,
     // Messages with their receive time for ordered delivery
     inbox: mpsc::UnboundedSender<(Channel, IoBuf, SystemTime)>,
-    // The task that delivers them. Dropping the link stops it, which discards the messages it
-    // has not delivered.
-    _task: AbortOnDrop<()>,
+    // The time the link ended, once it has. Messages due to arrive later are not delivered.
+    end: Arc<OnceLock<SystemTime>>,
 }
 
 impl Link {
@@ -1648,30 +1651,40 @@ impl Link {
         // Spawn a task that will wait for messages to be sent to the link and then send them
         // over the network.
         let (inbox, mut outbox) = mpsc::unbounded_channel::<(Channel, IoBuf, SystemTime)>();
-        let task = context.child("link").spawn(move |context| async move {
-            // Dial the peer and handshake by sending it the dialer's public key. The key has a
-            // fixed size that the message size limit does not cover.
-            let (mut sink, _) = context.dial(socket).await.unwrap();
-            if let Err(err) = send_frame(&mut sink, dialer.as_ref().to_vec(), P::SIZE as u32).await
-            {
-                error!(?err, "failed to send public key to listener");
-                return;
-            }
+        let end = Arc::new(OnceLock::new());
+        context.child("link").spawn({
+            let end = end.clone();
+            move |context| async move {
+                // Dial the peer and handshake by sending it the dialer's public key. The key has a
+                // fixed size that the message size limit does not cover.
+                let (mut sink, _) = context.dial(socket).await.unwrap();
+                if let Err(err) =
+                    send_frame(&mut sink, dialer.as_ref().to_vec(), P::SIZE as u32).await
+                {
+                    error!(?err, "failed to send public key to listener");
+                    return;
+                }
 
-            // Process messages in order, waiting for their receive time
-            while let Some((channel, message, receive_complete_at)) = outbox.recv().await {
-                // Wait until the message should arrive at receiver
-                context.sleep_until(receive_complete_at).await;
+                // Process messages in order, waiting for their receive time
+                while let Some((channel, message, receive_complete_at)) = outbox.recv().await {
+                    // Wait until the message should arrive at receiver
+                    context.sleep_until(receive_complete_at).await;
 
-                // Send the channel ahead of the message without copying the message
-                let mut data = IoBufs::from(message);
-                data.prepend(IoBuf::copy_from_slice(&channel.to_be_bytes()));
-                let _ = send_frame(&mut sink, data, max_frame_size).await;
+                    // A link that has ended delivers only the messages that were due by then
+                    if end.get().is_some_and(|end| receive_complete_at > *end) {
+                        break;
+                    }
 
-                // Bump received messages metric
-                received_messages
-                    .get_or_create(&metrics::Message::new(&dialer, &receiver, channel))
-                    .inc();
+                    // Send the channel ahead of the message without copying the message
+                    let mut data = IoBufs::from(message);
+                    data.prepend(IoBuf::copy_from_slice(&channel.to_be_bytes()));
+                    let _ = send_frame(&mut sink, data, max_frame_size).await;
+
+                    // Bump received messages metric
+                    received_messages
+                        .get_or_create(&metrics::Message::new(&dialer, &receiver, channel))
+                        .inc();
+                }
             }
         });
 
@@ -1679,7 +1692,7 @@ impl Link {
             sampler,
             success_rate,
             inbox,
-            _task: task.abort_on_drop(),
+            end,
         }
     }
 

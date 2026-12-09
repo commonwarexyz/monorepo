@@ -369,9 +369,10 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
 
     /// Remove a unidirectional link between two peers.
     ///
-    /// Removal ends the link the way a disconnect ends a connection. Every message the link has
-    /// not delivered is discarded, whether it waits, is being sent or has been sent, and the
-    /// bandwidth it was using is released. A link added for the pair later starts empty.
+    /// Removal ends the link the way a disconnect ends a connection. A message due to arrive by
+    /// then still arrives. Every other message the link has accepted is discarded, whether it
+    /// waits, is being sent or has been sent, and the bandwidth it was using is released. A link
+    /// added for the pair later starts empty.
     ///
     /// If no link exists, this will return an error.
     pub async fn remove_link(&self, sender: P, receiver: P) -> Result<(), Error> {
