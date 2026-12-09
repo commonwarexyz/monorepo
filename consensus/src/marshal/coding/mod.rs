@@ -1473,6 +1473,11 @@ mod tests {
         harness::set_anchor_advances_floor_and_keeps_history::<CodingHarness>();
     }
 
+    #[test_traced("WARN")]
+    fn test_coding_pending_anchor_completes_on_restart_without_walkback() {
+        harness::pending_anchor_completes_on_restart_without_walkback::<CodingHarness>();
+    }
+
     #[rstest]
     // The archived tip is the finalization of block three, above the repaired block.
     #[case::below_tip(false)]

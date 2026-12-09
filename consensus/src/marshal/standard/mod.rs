@@ -1208,6 +1208,16 @@ mod tests {
     }
 
     #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_pending_anchor_completes_on_restart_without_walkback<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::pending_anchor_completes_on_restart_without_walkback::<H>();
+    }
+
+    #[rstest]
     // The archived tip is the finalization of block three, above the repaired block.
     #[case::inline_below_tip(PhantomData::<InlineHarness>, false)]
     #[case::deferred_below_tip(PhantomData::<DeferredHarness>, false)]

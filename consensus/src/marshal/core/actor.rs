@@ -213,7 +213,20 @@ where
             format!("{}-application-metadata", config.partition_prefix);
         let mut stream =
             Stream::new(context.child("stream"), &application_metadata_partition).await;
-        let last_processed_height = stream.processed_height();
+        let mut last_processed_height = stream.processed_height();
+
+        // Finish or clear any local anchor write interrupted before stream metadata synced.
+        // If the anchor block made it to disk, advancing processed height here ensures gap
+        // repair never walks back from an uncertified local anchor.
+        if let Some(pending) = stream.pending_anchor() {
+            if last_processed_height.is_none_or(|existing| existing < pending)
+                && finalized_blocks.next_gap(pending).0.is_some()
+            {
+                stream.acknowledge(pending);
+                last_processed_height = Some(pending);
+            }
+            stream.clear_pending_anchor();
+        }
 
         // Genesis and Anchor are local anchors. A floor finalization is verified and
         // resolved after `run` receives the resolver and buffer.
@@ -246,6 +259,15 @@ where
                     anchor_height.get() < u64::MAX,
                     "anchor height must have a successor"
                 );
+                let advances =
+                    last_processed_height.is_none_or(|existing| existing < anchor_height);
+                if advances {
+                    stream.set_pending_anchor(anchor_height);
+                    stream = stream
+                        .sync()
+                        .await
+                        .expect("pending anchor metadata must sync");
+                }
                 (finalized_blocks, _) = Self::ensure_local_anchor(
                     finalized_blocks,
                     anchor,
@@ -253,13 +275,13 @@ where
                     &config.strategy,
                 )
                 .await;
-                let processed =
-                    if last_processed_height.is_none_or(|existing| existing < anchor_height) {
-                        stream.acknowledge(anchor_height);
-                        Some(anchor_height)
-                    } else {
-                        last_processed_height
-                    };
+                let processed = if advances {
+                    stream.acknowledge(anchor_height);
+                    stream.clear_pending_anchor();
+                    Some(anchor_height)
+                } else {
+                    last_processed_height
+                };
                 (None, processed)
             }
             Start::Floor(finalization) => (Some(finalization), last_processed_height),
@@ -1325,6 +1347,15 @@ where
             "anchor height must have a successor"
         );
         let existing_processed = self.floor.processed().map(Processed::height);
+        let advances = existing_processed.is_none_or(|existing| height > existing);
+        if advances {
+            self.stream.set_pending_anchor(height);
+            self.stream = self
+                .stream
+                .sync()
+                .await
+                .expect("failed to sync pending anchor");
+        }
         let synced;
         (self.finalized_blocks, synced) = Self::ensure_local_anchor(
             self.finalized_blocks,
@@ -1334,7 +1365,7 @@ where
         )
         .await;
 
-        if existing_processed.is_some_and(|existing| height <= existing) {
+        if !advances {
             return self;
         }
 
@@ -1354,6 +1385,7 @@ where
         self.pending_acks.retain_above(height);
         self.staged.retain(height.next());
         self.certified.retain(height.next());
+        self.stream.clear_pending_anchor();
         self.update_processed(Processed::Block(height), resolver);
         self = self
             .cover_closed_epoch(height, buffer, application, resolver)
@@ -2542,14 +2574,12 @@ where
         let mut wrote = false;
         let start = self.floor.processed_height().next();
 
-        // If finalizations extend beyond the last stored block, anchor the
-        // trailing block so the gap repair loop below can walk backward from it.
+        // If the highest stored finalization lacks its block, anchor it so the
+        // gap repair loop below can walk backward from it.
         if let Some(last_finalized) = self.finalizations_by_height.last_index() {
-            let have_block = self
-                .finalized_blocks
-                .last_index()
-                .is_some_and(|last| last >= last_finalized);
-            if last_finalized > self.floor.processed_height() && !have_block {
+            if last_finalized > self.floor.processed_height()
+                && !self.has_finalized_block(last_finalized)
+            {
                 // Get the finalization for the last finalized block.
                 let finalization = self
                     .get_finalization_by_height(last_finalized)
@@ -2576,15 +2606,11 @@ where
         }
 
         // Fill internal gaps by walking backward from each gap's end block.
-        // Never walk backward from an uncertified block above `self.tip`.
         'cache_repair: loop {
             let (gap_start, Some(gap_end)) = self.finalized_blocks.next_gap(start) else {
                 // No gaps detected
                 return (self, wrote);
             };
-            if gap_end > self.tip {
-                return (self, wrote);
-            }
 
             // Attempt to repair the gap backwards from the end of the gap, using
             // blocks from our local storage. The walkback only needs each
