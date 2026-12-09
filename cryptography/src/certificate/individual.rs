@@ -472,7 +472,7 @@ macro_rules! impl_certificate_individual {
             /// storage.
             pub const fn certificate_codec_config_unbounded(
             ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::certificate_codec_config_unbounded()
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::certificate_codec_config_unbounded()
             }
         }
 

@@ -585,7 +585,7 @@ macro_rules! impl_certificate_mock {
             -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
             {
                 $crate::certificate::mocks::Generic::<
-                    P,
+                    N,
                     $namespace,
                     ATTRIBUTABLE,
                     BATCHABLE,

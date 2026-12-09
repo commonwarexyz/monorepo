@@ -123,37 +123,37 @@ impl Native for ed25519::Scheme {
     }
 }
 
-impl<P: Array> Native for secp256r1::Scheme<P> {
+impl<N: Array> Native for secp256r1::Scheme<N> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: Array, V: BlsVariant> Native for bls12381_multisig::Scheme<P, V> {
+impl<N: Array, V: BlsVariant> Native for bls12381_multisig::Scheme<N, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: Array, V: BlsVariant> Native for bls12381_threshold::standard::Scheme<P, V> {
+impl<N: Array, V: BlsVariant> Native for bls12381_threshold::standard::Scheme<N, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: Array, V: BlsVariant> Native for bls12381_threshold::vrf::Scheme<P, V> {
+impl<N: Array, V: BlsVariant> Native for bls12381_threshold::vrf::Scheme<N, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: Array, V: MlDsaVariant> Native for ml_dsa::Scheme<P, V> {
+impl<N: Array, V: MlDsaVariant> Native for ml_dsa::Scheme<N, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: Array, V: FnDsaVariant> Native for fn_dsa::Scheme<P, V> {
+impl<N: Array, V: FnDsaVariant> Native for fn_dsa::Scheme<N, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }

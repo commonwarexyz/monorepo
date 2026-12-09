@@ -564,7 +564,7 @@ macro_rules! impl_certificate_bls12381_multisig {
             /// storage.
             pub const fn certificate_codec_config_unbounded(
             ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
-                $crate::bls12381::certificate::multisig::Generic::<P, V, $namespace>::certificate_codec_config_unbounded()
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
             }
         }
 

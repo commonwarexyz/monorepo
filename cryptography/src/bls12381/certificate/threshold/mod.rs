@@ -670,7 +670,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             /// storage.
             pub const fn certificate_codec_config_unbounded(
             ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
-                $crate::bls12381::certificate::threshold::Generic::<P, V, $namespace>::certificate_codec_config_unbounded()
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
             }
         }
 
