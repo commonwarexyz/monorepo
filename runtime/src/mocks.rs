@@ -630,6 +630,14 @@ macro_rules! forward_remove_and_scan {
             self.inner.remove(partition, name).await
         }
 
+        async fn start_remove_many(
+            &self,
+            removals: Vec<(String, Vec<u8>)>,
+            after: Option<crate::Removal>,
+        ) -> crate::Removal {
+            self.inner.start_remove_many(removals, after).await
+        }
+
         async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
             self.inner.scan(partition).await
         }
@@ -1093,9 +1101,6 @@ impl<B: Blob> Blob for DelayedReadBlob<B> {
 }
 
 /// Context wrapper whose blobs defer [Blob::start_sync] and can gate blocking syncs in tests.
-///
-/// Removal batches use the default [crate::Storage::start_remove_many], which removes each blob
-/// inline through the wrapped context.
 #[derive(Clone)]
 pub struct DelayedSyncContext<E> {
     pub inner: E,
@@ -1133,7 +1138,7 @@ impl<E: crate::Storage> crate::Storage for DelayedSyncContext<E> {
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Default)]
 pub struct DeferredRemoves {
-    batches: Arc<Mutex<Vec<DeferredBatch>>>,
+    batches: Arc<Mutex<VecDeque<DeferredBatch>>>,
 }
 
 /// A parked removal batch, the removal it follows, and the sender completing it.
@@ -1174,11 +1179,7 @@ impl DeferredRemoves {
     /// Run the oldest parked batch through `storage`, completing its removal. Returns false if no
     /// batch is parked.
     pub async fn release_one<S: crate::Storage>(&self, storage: &S) -> bool {
-        let batch = {
-            let mut batches = self.batches.lock();
-            (!batches.is_empty()).then(|| batches.remove(0))
-        };
-        let Some((removals, after, done)) = batch else {
+        let Some((removals, after, done)) = self.batches.lock().pop_front() else {
             return false;
         };
         done.send_lossy(storage.start_remove_many(removals, after).await.await);
@@ -1193,6 +1194,10 @@ impl DeferredRemoves {
 /// Open, scan, and remove go straight to the wrapped context without waiting for parked batches,
 /// so this wrapper does not model the runtime's ordering. A released batch waits for its `after`,
 /// so batches must be released in dependency order.
+///
+/// A wrapper around this one that removes a batch's blobs through its own
+/// [crate::Storage::remove], as [RecordingContext] and [MutationFaultContext] do, hands this
+/// context no batch to park. Put this wrapper outside those.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone)]
 pub struct DeferredRemoveContext<E> {
@@ -1236,7 +1241,13 @@ impl<E: crate::Storage> crate::Storage for DeferredRemoveContext<E> {
         self.inner.open_versioned(partition, name, versions).await
     }
 
-    forward_remove_and_scan!();
+    async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
+        self.inner.remove(partition, name).await
+    }
+
+    async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
+        self.inner.scan(partition).await
+    }
 
     async fn start_remove_many(
         &self,
@@ -1247,7 +1258,10 @@ impl<E: crate::Storage> crate::Storage for DeferredRemoveContext<E> {
             return crate::Removal::ready(Err(error));
         }
         let (sender, receiver) = oneshot::channel();
-        self.removes.batches.lock().push((removals, after, sender));
+        self.removes
+            .batches
+            .lock()
+            .push_back((removals, after, sender));
         crate::Removal::submitted(Handle::from_receiver(receiver))
     }
 }
@@ -1554,9 +1568,6 @@ impl WriteFaults {
 /// Context wrapper whose blobs fail `write_at` while the shared [WriteFaults]
 /// is armed, counting successful writes. Unlike [DelayedSyncContext], this injects failures
 /// into inline writes issued before any blob sync starts.
-///
-/// Removal batches use the default [crate::Storage::start_remove_many], which removes each blob
-/// inline through the wrapped context.
 #[derive(Clone)]
 pub struct WriteFaultContext<E> {
     pub inner: E,
@@ -1640,9 +1651,6 @@ impl<B: Blob> Blob for WriteFaultBlob<B> {
 }
 
 /// Context wrapper whose blobs fail `sync` and `start_sync` for a single partition.
-///
-/// Removal batches use the default [crate::Storage::start_remove_many], which removes each blob
-/// inline through the wrapped context.
 #[derive(Clone)]
 pub struct SyncFaultContext<E> {
     pub inner: E,
@@ -1811,6 +1819,9 @@ impl MutationFaults {
 /// Context wrapper whose mutating storage operations fail or park once the shared
 /// [MutationFaults] has let its allowed number succeed. Such an operation never reaches the
 /// wrapped storage.
+///
+/// Removal batches use the default [crate::Storage::start_remove_many], which removes each blob
+/// through this wrapper's [crate::Storage::remove].
 #[derive(Clone)]
 pub struct MutationFaultContext<E> {
     pub inner: E,
@@ -2122,6 +2133,32 @@ mod tests {
             assert!(removes.is_empty());
             assert!(!removes.release_one(&storage).await);
             assert_eq!(context.scan("deferred").await.unwrap(), vec![b"b".to_vec()]);
+        });
+    }
+
+    /// A wrapper that does not intercept removal hands a batch to the context it wraps, so a
+    /// deferring context parks the batch wherever it sits in the nesting.
+    #[test]
+    fn pass_through_context_forwards_batches() {
+        deterministic::Runner::default().start(|context| async move {
+            let (deferred, removes) = DeferredRemoveContext::new(context.child("deferred"));
+            let outer = SyncFaultContext {
+                inner: deferred,
+                fail_partition: "none".into(),
+            };
+            drop(outer.open("forwarded", b"a").await.unwrap());
+
+            // The batch reaches the deferring context, which parks it.
+            let batch = vec![("forwarded".to_string(), b"a".to_vec())];
+            let removal = outer.start_remove_many(batch, None).await;
+            assert_eq!(removes.len(), 1);
+            assert!(removal.peek().is_none());
+            assert_eq!(outer.scan("forwarded").await.unwrap().len(), 1);
+
+            // Releasing it removes the blob.
+            removes.release(&context).await;
+            removal.await.unwrap();
+            assert!(outer.scan("forwarded").await.unwrap().is_empty());
         });
     }
 
