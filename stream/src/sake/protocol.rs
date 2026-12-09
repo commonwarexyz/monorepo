@@ -212,6 +212,26 @@ pub struct Sake<S: Signer, K = X25519, N = <S as Signer>::PublicKey> {
     pub version: Version,
 }
 
+impl<S: Signer, K> Sake<S, K, S::PublicKey> {
+    /// Creates a SAKE handshake for a peer named by its signer's public key.
+    pub fn new(
+        signer: S,
+        kem: K,
+        synchrony_bound: Duration,
+        max_handshake_age: Duration,
+        version: Version,
+    ) -> Self {
+        Self {
+            name: signer.public_key(),
+            signer,
+            kem,
+            synchrony_bound,
+            max_handshake_age,
+            version,
+        }
+    }
+}
+
 impl<S: Signer, K: Kem, N> Sake<S, K, N> {
     /// Returns the local time and the peer timestamps accepted around it, as [window] does.
     fn window(&self, clock: &impl Clock) -> (u64, Range<u64>) {
