@@ -149,7 +149,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let resolver = marshal_resolver::init(
         context.child("marshal_resolver"),
         marshal_resolver::Config {
-            public_key: local.clone(),
+            name: local.clone(),
             peer_provider: oracle.clone(),
             blocker: oracle.clone(),
             mailbox_size: MAILBOX_SIZE,

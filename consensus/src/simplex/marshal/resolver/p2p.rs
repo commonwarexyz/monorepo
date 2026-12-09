@@ -4,23 +4,23 @@ use crate::simplex::marshal::resolver::handler::{
     self, Annotation, Key, Receiver as HandlerReceiver,
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography::Digest;
 use commonware_p2p::{Blocker, Provider, Receiver as P2pReceiver, Sender};
 use commonware_resolver::p2p;
 use commonware_runtime::{Clock, Metrics, Spawner};
-use commonware_utils::NonZeroDuration;
+use commonware_utils::{Array, NonZeroDuration};
 use rand_core::Rng;
 use std::{num::NonZeroUsize, time::Duration};
 
 /// Configuration for the P2P [Resolver](commonware_resolver::Resolver).
-pub struct Config<P, C, B>
+pub struct Config<N, C, B>
 where
-    P: PublicKey,
-    C: Provider<Name = P>,
-    B: Blocker<Name = P>,
+    N: Array,
+    C: Provider<Name = N>,
+    B: Blocker<Name = N>,
 {
-    /// The public key to identify this node.
-    pub public_key: P,
+    /// The name that identifies this node.
+    pub name: N,
 
     /// The provider of the peer set that fetches are sent to.
     ///
@@ -51,22 +51,22 @@ where
 }
 
 /// Mailbox for issuing marshal backfill requests.
-pub type Mailbox<D, P> = p2p::Mailbox<Key<D>, P, Annotation>;
+pub type Mailbox<D, N> = p2p::Mailbox<Key<D>, N, Annotation>;
 
 /// Initialize a P2P resolver.
-pub fn init<E, C, B, D, S, R, P>(
+pub fn init<E, C, B, D, S, R, N>(
     context: E,
-    config: Config<P, C, B>,
+    config: Config<N, C, B>,
     backfill: (S, R),
-) -> (HandlerReceiver<D>, Mailbox<D, P>)
+) -> (HandlerReceiver<D>, Mailbox<D, N>)
 where
     E: Rng + Spawner + Clock + Metrics,
-    C: Provider<Name = P>,
-    B: Blocker<Name = P>,
+    C: Provider<Name = N>,
+    B: Blocker<Name = N>,
     D: Digest,
-    S: Sender<Name = P>,
-    R: P2pReceiver<Name = P>,
-    P: PublicKey,
+    S: Sender<Name = N>,
+    R: P2pReceiver<Name = N>,
+    N: Array,
 {
     // Every handler entry is one message the network admitted on the backfill channel, and peer
     // requests are dropped once the ready queue is full, so hold as many as the channel.
@@ -80,7 +80,7 @@ where
             consumer: handler.clone(),
             producer: handler,
             mailbox_size: config.mailbox_size,
-            me: Some(config.public_key),
+            me: Some(config.name),
             fetch_timeout: config.fetch_timeout,
             fetch_retry_delay: config.fetch_retry_delay,
             priority_requests: config.priority_requests,

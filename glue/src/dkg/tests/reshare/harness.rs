@@ -1002,7 +1002,7 @@ impl EngineDefinition for ReshareEngine {
         let resolver = marshal_resolver::init(
             context.child("marshal_resolver"),
             marshal_resolver::Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 peer_provider: dkg_manager.clone(),
                 blocker: oracle.control(public_key.clone()),
                 mailbox_size: NZUsize!(100),
