@@ -1,0 +1,47 @@
+["commonware_cryptography_slh_dsa::certificate::tests::conformance::CodecConformance<Certificate<SlhDsaBlake3_128f>>"]
+n_cases = 64
+hash = "1e5c6a9c3d9b06b1e503cebe8ef243a3c4188f7f60efb104d1f1a19cc1f7486f"
+
+["commonware_cryptography_slh_dsa::certificate::tests::conformance::CodecConformance<Certificate<SlhDsaBlake3_128s>>"]
+n_cases = 64
+hash = "f48748889567e3552027e1411f41963f1b85c48d5a862036211b676deae0d0ef"
+
+["commonware_cryptography_slh_dsa::certificate::tests::conformance::CodecConformance<Certificate<SlhDsaSha2_128s>>"]
+n_cases = 64
+hash = "f48748889567e3552027e1411f41963f1b85c48d5a862036211b676deae0d0ef"
+
+["commonware_cryptography_slh_dsa::certificate::tests::conformance::CodecConformance<Certificate<SlhDsaShake128s>>"]
+n_cases = 64
+hash = "f48748889567e3552027e1411f41963f1b85c48d5a862036211b676deae0d0ef"
+
+["commonware_cryptography_slh_dsa::scheme::tests::conformance::CodecConformance<PublicKey<SlhDsaBlake3_128f>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_slh_dsa::scheme::tests::conformance::CodecConformance<PublicKey<SlhDsaBlake3_128s>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_slh_dsa::scheme::tests::conformance::CodecConformance<PublicKey<SlhDsaSha2_128s>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_slh_dsa::scheme::tests::conformance::CodecConformance<PublicKey<SlhDsaShake128s>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_slh_dsa::scheme::tests::conformance::CodecConformance<Signature<SlhDsaBlake3_128f>>"]
+n_cases = 64
+hash = "bb02a3a9beb585d83e4040756f7ab2040800bb2e5281f192c6a98a3be22c03d2"
+
+["commonware_cryptography_slh_dsa::scheme::tests::conformance::CodecConformance<Signature<SlhDsaBlake3_128s>>"]
+n_cases = 64
+hash = "92d185364ad6e42ae0ef199ecbf6c1489b0438f65c9546506dec5a14a8260cb7"
+
+["commonware_cryptography_slh_dsa::scheme::tests::conformance::CodecConformance<Signature<SlhDsaSha2_128s>>"]
+n_cases = 64
+hash = "92d185364ad6e42ae0ef199ecbf6c1489b0438f65c9546506dec5a14a8260cb7"
+
+["commonware_cryptography_slh_dsa::scheme::tests::conformance::CodecConformance<Signature<SlhDsaShake128s>>"]
+n_cases = 64
+hash = "92d185364ad6e42ae0ef199ecbf6c1489b0438f65c9546506dec5a14a8260cb7"

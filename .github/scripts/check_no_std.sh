@@ -7,6 +7,7 @@ no_std_packages=(
   commonware-cryptography
   commonware-cryptography-curve25519
   commonware-cryptography-fn-dsa
+  commonware-cryptography-slh-dsa
   commonware-math
   commonware-storage
   commonware-parallel

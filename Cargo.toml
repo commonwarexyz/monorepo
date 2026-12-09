@@ -21,6 +21,7 @@ members = [
     "cryptography/fn-dsa",
     "cryptography/ml-dsa",
     "cryptography/ml-kem",
+    "cryptography/slh-dsa",
     "deployer",
     "formatting",
     "glue",
@@ -157,6 +158,7 @@ commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptograp
 commonware-cryptography-fn-dsa = { version = "2026.11.0", path = "cryptography/fn-dsa", default-features = false }
 commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
 commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
+commonware-cryptography-slh-dsa = { version = "2026.11.0", path = "cryptography/slh-dsa", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
 commonware-formatting = { version = "2026.11.0", path = "formatting", default-features = false }
 commonware-glue = { version = "2026.11.0", path = "glue" }
@@ -334,6 +336,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-ml-kem]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-slh-dsa]
 opt-level = 3
 
 [profile.test.package.crc]

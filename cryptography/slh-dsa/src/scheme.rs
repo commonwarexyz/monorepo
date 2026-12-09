@@ -1,0 +1,992 @@
+use crate::slh_dsa::{
+    self, MAX_N, ParamSpec, SPEC_128F, SPEC_128S, SPEC_192F, SPEC_192S, SPEC_256F, SPEC_256S,
+    hashes,
+};
+#[cfg(not(feature = "std"))]
+use alloc::{boxed::Box, sync::Arc, vec};
+use bytes::BufMut;
+use commonware_codec::{
+    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
+    FixedSize, Read, ReadExt, Write,
+};
+use commonware_cryptography::Secret;
+use commonware_formatting::Hex;
+use commonware_math::algebra::Random;
+use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
+use core::{
+    fmt::{Debug, Display},
+    hash::Hash,
+    marker::PhantomData,
+    ops::Deref,
+};
+use rand_core::CryptoRng;
+#[cfg(feature = "std")]
+use std::{boxed::Box, sync::Arc, vec};
+use zeroize::Zeroizing;
+
+/// Hash family powering an SLH-DSA instantiation.
+///
+/// The trait is sealed to [Sha2] (FIPS 205 Section 11.2), [Shake] (FIPS 205 Section 11.1),
+/// and [Blake3] (PQC Suite B `SLH-DSA-B`).
+pub trait HashFamily:
+    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedHash
+{
+}
+
+/// Security and speed parameter profile of SLH-DSA.
+///
+/// The trait is sealed to [L128s], [L128f], [L192s], [L192f], [L256s], and [L256f].
+pub trait Parameters:
+    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedParams
+{
+    /// Encoded private key seed `SK.seed || SK.prf || PK.seed` (`3 * n` bytes).
+    type Seed: Array;
+
+    /// Encoded public key `PK.seed || PK.root` (`2 * n` bytes).
+    type PublicKey: Array;
+
+    /// Encoded signature (`R || SIG_FORS || SIG_HT`).
+    type Signature: Array;
+}
+
+/// A full SLH-DSA variant combining a [HashFamily] and a [Parameters] level.
+///
+/// The trait is sealed to [SlhDsa].
+pub trait Variant:
+    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedVariant
+{
+    /// Underlying hash family ([Sha2], [Shake], or [Blake3]).
+    type Hash: HashFamily;
+
+    /// Security and speed profile ([L128s]..[L256f]).
+    type Params: Parameters;
+
+    /// Encoded private key seed (`3 * n` bytes).
+    type Seed: Array;
+
+    /// Encoded public key (`2 * n` bytes).
+    type PublicKey: Array;
+
+    /// Encoded signature.
+    type Signature: Array;
+}
+
+mod private {
+    use super::{ParamSpec, hashes::HashSuite};
+
+    pub trait SealedHash {
+        type Suite: HashSuite;
+    }
+
+    pub trait SealedParams {
+        const SPEC: ParamSpec;
+    }
+
+    pub trait SealedVariant {
+        type Suite: HashSuite;
+        const SPEC: ParamSpec;
+    }
+}
+
+/// FIPS 205 SHA-2 hash family (SHA-256 for 128-bit; SHA-256 + SHA-512 for 192/256-bit).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Sha2;
+
+impl private::SealedHash for Sha2 {
+    type Suite = hashes::Sha2;
+}
+impl HashFamily for Sha2 {}
+
+/// FIPS 205 SHAKE256 (SHA-3) hash family.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Shake;
+
+impl private::SealedHash for Shake {
+    type Suite = hashes::Shake;
+}
+impl HashFamily for Shake {}
+
+/// PQC Suite B BLAKE3 hash family (`SLH-DSA-B`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Blake3;
+
+impl private::SealedHash for Blake3 {
+    type Suite = hashes::Blake3;
+}
+impl HashFamily for Blake3 {}
+
+/// NIST Category 1 small-signature profile (`n = 16`, 7,856-byte signatures).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct L128s;
+
+impl private::SealedParams for L128s {
+    const SPEC: ParamSpec = SPEC_128S;
+}
+impl Parameters for L128s {
+    type Seed = FixedBytes<48>;
+    type PublicKey = FixedBytes<32>;
+    type Signature = FixedBytes<7856>;
+}
+
+/// NIST Category 1 fast-signing profile (`n = 16`, 17,088-byte signatures).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct L128f;
+
+impl private::SealedParams for L128f {
+    const SPEC: ParamSpec = SPEC_128F;
+}
+impl Parameters for L128f {
+    type Seed = FixedBytes<48>;
+    type PublicKey = FixedBytes<32>;
+    type Signature = FixedBytes<17088>;
+}
+
+/// NIST Category 3 small-signature profile (`n = 24`, 16,224-byte signatures).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct L192s;
+
+impl private::SealedParams for L192s {
+    const SPEC: ParamSpec = SPEC_192S;
+}
+impl Parameters for L192s {
+    type Seed = FixedBytes<72>;
+    type PublicKey = FixedBytes<48>;
+    type Signature = FixedBytes<16224>;
+}
+
+/// NIST Category 3 fast-signing profile (`n = 24`, 35,664-byte signatures).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct L192f;
+
+impl private::SealedParams for L192f {
+    const SPEC: ParamSpec = SPEC_192F;
+}
+impl Parameters for L192f {
+    type Seed = FixedBytes<72>;
+    type PublicKey = FixedBytes<48>;
+    type Signature = FixedBytes<35664>;
+}
+
+/// NIST Category 5 small-signature profile (`n = 32`, 29,792-byte signatures).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct L256s;
+
+impl private::SealedParams for L256s {
+    const SPEC: ParamSpec = SPEC_256S;
+}
+impl Parameters for L256s {
+    type Seed = FixedBytes<96>;
+    type PublicKey = FixedBytes<64>;
+    type Signature = FixedBytes<29792>;
+}
+
+/// NIST Category 5 fast-signing profile (`n = 32`, 49,856-byte signatures).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct L256f;
+
+impl private::SealedParams for L256f {
+    const SPEC: ParamSpec = SPEC_256F;
+}
+impl Parameters for L256f {
+    type Seed = FixedBytes<96>;
+    type PublicKey = FixedBytes<64>;
+    type Signature = FixedBytes<49856>;
+}
+
+/// Generic SLH-DSA variant parameterized over hash family `H` and parameter profile `P`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SlhDsa<H: HashFamily, P: Parameters>(PhantomData<(H, P)>);
+
+impl<H: HashFamily, P: Parameters> private::SealedVariant for SlhDsa<H, P> {
+    type Suite = H::Suite;
+    const SPEC: ParamSpec = P::SPEC;
+}
+
+impl<H: HashFamily, P: Parameters> Variant for SlhDsa<H, P> {
+    type Hash = H;
+    type Params = P;
+    type Seed = P::Seed;
+    type PublicKey = P::PublicKey;
+    type Signature = P::Signature;
+}
+
+/// SLH-DSA-SHA2-128s (FIPS 205).
+pub type SlhDsaSha2_128s = SlhDsa<Sha2, L128s>;
+/// SLH-DSA-SHA2-128f (FIPS 205).
+pub type SlhDsaSha2_128f = SlhDsa<Sha2, L128f>;
+/// SLH-DSA-SHA2-192s (FIPS 205).
+pub type SlhDsaSha2_192s = SlhDsa<Sha2, L192s>;
+/// SLH-DSA-SHA2-192f (FIPS 205).
+pub type SlhDsaSha2_192f = SlhDsa<Sha2, L192f>;
+/// SLH-DSA-SHA2-256s (FIPS 205).
+pub type SlhDsaSha2_256s = SlhDsa<Sha2, L256s>;
+/// SLH-DSA-SHA2-256f (FIPS 205).
+pub type SlhDsaSha2_256f = SlhDsa<Sha2, L256f>;
+
+/// SLH-DSA-SHAKE-128s (FIPS 205).
+pub type SlhDsaShake128s = SlhDsa<Shake, L128s>;
+/// SLH-DSA-SHAKE-128f (FIPS 205).
+pub type SlhDsaShake128f = SlhDsa<Shake, L128f>;
+/// SLH-DSA-SHAKE-192s (FIPS 205).
+pub type SlhDsaShake192s = SlhDsa<Shake, L192s>;
+/// SLH-DSA-SHAKE-192f (FIPS 205).
+pub type SlhDsaShake192f = SlhDsa<Shake, L192f>;
+/// SLH-DSA-SHAKE-256s (FIPS 205).
+pub type SlhDsaShake256s = SlhDsa<Shake, L256s>;
+/// SLH-DSA-SHAKE-256f (FIPS 205).
+pub type SlhDsaShake256f = SlhDsa<Shake, L256f>;
+
+/// SLH-DSA-BLAKE3-128s (PQC Suite B `SLH-DSA-B`).
+pub type SlhDsaBlake3_128s = SlhDsa<Blake3, L128s>;
+/// SLH-DSA-BLAKE3-128f (PQC Suite B `SLH-DSA-B`).
+pub type SlhDsaBlake3_128f = SlhDsa<Blake3, L128f>;
+/// SLH-DSA-BLAKE3-192s (PQC Suite B `SLH-DSA-B`).
+pub type SlhDsaBlake3_192s = SlhDsa<Blake3, L192s>;
+/// SLH-DSA-BLAKE3-192f (PQC Suite B `SLH-DSA-B`).
+pub type SlhDsaBlake3_192f = SlhDsa<Blake3, L192f>;
+/// SLH-DSA-BLAKE3-256s (PQC Suite B `SLH-DSA-B`).
+pub type SlhDsaBlake3_256s = SlhDsa<Blake3, L256s>;
+/// SLH-DSA-BLAKE3-256f (PQC Suite B `SLH-DSA-B`).
+pub type SlhDsaBlake3_256f = SlhDsa<Blake3, L256f>;
+
+/// SLH-DSA private key for variant `V`.
+///
+/// The encoding is `SK.seed || SK.prf || PK.seed` (`3 * n` bytes). Decoding expands `PK.root`
+/// once, and clones share the expanded key material via `Arc`.
+#[derive(Clone)]
+pub struct PrivateKey<V: Variant> {
+    keys: Arc<Keys<V>>,
+}
+
+struct Keys<V: Variant> {
+    /// Padded `3 * n`-byte seed (`SK.seed || SK.prf || PK.seed`, trailing bytes zero).
+    seed: Secret<[u8; 3 * MAX_N]>,
+    public_key: PublicKey<V>,
+}
+
+impl<V: Variant> PrivateKey<V> {
+    fn expand(seed: &[u8]) -> Self {
+        let n = V::SPEC.n;
+        debug_assert_eq!(seed.len(), 3 * n);
+        let sk_seed = &seed[..n];
+        let pk_seed = &seed[2 * n..3 * n];
+        let pk_root = slh_dsa::keygen_internal::<V::Suite>(sk_seed, pk_seed, &V::SPEC);
+
+        let mut pk_bytes = [0u8; 2 * MAX_N];
+        pk_bytes[..n].copy_from_slice(pk_seed);
+        pk_bytes[n..2 * n].copy_from_slice(&pk_root[..n]);
+        let public_key = PublicKey::decode(Copying(&pk_bytes[..2 * n]))
+            .expect("derived public key must match variant public key size");
+
+        let mut padded = Zeroizing::new([0u8; 3 * MAX_N]);
+        padded[..3 * n].copy_from_slice(seed);
+
+        Self {
+            keys: Arc::new(Keys {
+                seed: Secret::new(*padded),
+                public_key,
+            }),
+        }
+    }
+}
+
+impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
+
+impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
+    type Signature = Signature<V>;
+    type PublicKey = PublicKey<V>;
+
+    fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
+        // FIPS 205 caps the context string at 255 bytes and permits an empty context (`0x00 ||
+        // 0x00` still separates pure SLH-DSA from HashSLH-DSA). Because `namespace` is unbounded,
+        // domain separation lives in `union_unique(namespace, msg)` under an empty context.
+        let message = union_unique(namespace, msg);
+        let n = V::SPEC.n;
+        let pk_raw = self.keys.public_key.as_ref();
+        let pk_seed = &pk_raw[..n];
+        let pk_root = &pk_raw[n..2 * n];
+        let sig = self.keys.seed.expose(|seed| {
+            let sk_seed = &seed[..n];
+            let sk_prf = &seed[n..2 * n];
+            slh_dsa::sign_pure::<V::Suite>(
+                sk_seed,
+                sk_prf,
+                pk_seed,
+                pk_root,
+                &[],
+                &message,
+                &V::SPEC,
+            )
+        });
+        debug_assert_eq!(sig.len(), V::Signature::SIZE);
+        Signature {
+            raw: sig.into_boxed_slice(),
+            _variant: PhantomData,
+        }
+    }
+
+    fn public_key(&self) -> Self::PublicKey {
+        self.keys.public_key.clone()
+    }
+}
+
+impl<V: Variant> Random for PrivateKey<V> {
+    fn random(mut rng: impl CryptoRng) -> Self {
+        let len = V::Seed::SIZE;
+        let mut seed = Zeroizing::new([0u8; 3 * MAX_N]);
+        rng.fill_bytes(&mut seed[..len]);
+        Self::expand(&seed[..len])
+    }
+}
+
+impl<V: Variant> Write for PrivateKey<V> {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.keys
+            .seed
+            .expose(|seed| buf.put_slice(&seed[..V::Seed::SIZE]));
+    }
+}
+
+impl<V: Variant> Read for PrivateKey<V> {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let len = V::Seed::SIZE;
+        if buf.remaining() < len {
+            return Err(CodecError::EndOfBuffer);
+        }
+        let mut seed = Zeroizing::new([0u8; 3 * MAX_N]);
+        buf.copy_to_slice(&mut seed[..len]);
+        Ok(Self::expand(&seed[..len]))
+    }
+}
+
+impl<V: Variant> FixedSize for PrivateKey<V> {
+    const SIZE: usize = V::Seed::SIZE;
+}
+
+impl<V: Variant> PartialEq for PrivateKey<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys.seed == other.keys.seed
+    }
+}
+
+impl<V: Variant> Eq for PrivateKey<V> {}
+
+impl<V: Variant> Debug for PrivateKey<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("PrivateKey").field(&self.keys.seed).finish()
+    }
+}
+
+impl<V: Variant> Display for PrivateKey<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let len = V::Seed::SIZE;
+        let mut seed = Zeroizing::new([0u8; 3 * MAX_N]);
+        u.fill_buffer(&mut seed[..len])?;
+        Ok(Self::expand(&seed[..len]))
+    }
+}
+
+/// SLH-DSA public key for variant `V`.
+///
+/// The encoding is `PK.seed || PK.root` (`2 * n` bytes). Every byte string of that length
+/// decodes.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PublicKey<V: Variant> {
+    raw: V::PublicKey,
+}
+
+impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
+    fn from(value: PrivateKey<V>) -> Self {
+        value.keys.public_key.clone()
+    }
+}
+
+impl<V: Variant> commonware_cryptography::PublicKey for PublicKey<V> {}
+
+impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
+    type Signature = Signature<V>;
+
+    fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
+        let n = V::SPEC.n;
+        let raw = self.raw.as_ref();
+        slh_dsa::verify_pure::<V::Suite>(
+            &raw[..n],
+            &raw[n..2 * n],
+            &[],
+            &union_unique(namespace, msg),
+            sig.as_ref(),
+            &V::SPEC,
+        )
+    }
+}
+
+impl<V: Variant> Write for PublicKey<V> {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.raw.write(buf);
+    }
+}
+
+impl<V: Variant> Read for PublicKey<V> {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let raw = V::PublicKey::read(buf)?;
+        Ok(Self { raw })
+    }
+}
+
+impl<V: Variant> FixedSize for PublicKey<V> {
+    const SIZE: usize = V::PublicKey::SIZE;
+}
+
+impl<V: Variant> Span for PublicKey<V> {}
+
+impl<V: Variant> Array for PublicKey<V> {}
+
+impl<V: Variant> AsRef<[u8]> for PublicKey<V> {
+    fn as_ref(&self) -> &[u8] {
+        self.raw.as_ref()
+    }
+}
+
+impl<V: Variant> Deref for PublicKey<V> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.raw.as_ref()
+    }
+}
+
+impl<V: Variant> Debug for PublicKey<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", Hex(&self.raw))
+    }
+}
+
+impl<V: Variant> Display for PublicKey<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", Hex(&self.raw))
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<V: Variant> arbitrary::Arbitrary<'_> for PublicKey<V> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let mut bytes = [0u8; 2 * MAX_N];
+        let len = V::PublicKey::SIZE;
+        u.fill_buffer(&mut bytes[..len])?;
+        Ok(Self::decode(Copying(&bytes[..len]))
+            .expect("any 2*n bytes decode as an SLH-DSA public key"))
+    }
+}
+
+/// SLH-DSA signature for variant `V`.
+///
+/// The payload is heap-allocated to keep large parameter sets (up to 49,856 bytes for `L256f`)
+/// off the stack, and decoding copies out of the input buffer so receive buffers are never pinned.
+/// Any bytes of the parameter set's signature size decode; verification checks validity.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Signature<V: Variant> {
+    raw: Box<[u8]>,
+    _variant: PhantomData<V>,
+}
+
+impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
+
+impl<V: Variant> Write for Signature<V> {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(&self.raw);
+    }
+}
+
+impl<V: Variant> Read for Signature<V> {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let len = V::Signature::SIZE;
+        if buf.remaining() < len {
+            return Err(CodecError::EndOfBuffer);
+        }
+        let mut raw = vec![0u8; len].into_boxed_slice();
+        buf.copy_to_slice(&mut raw);
+        Ok(Self {
+            raw,
+            _variant: PhantomData,
+        })
+    }
+}
+
+impl<V: Variant> FixedSize for Signature<V> {
+    const SIZE: usize = V::Signature::SIZE;
+}
+
+impl<V: Variant> Span for Signature<V> {}
+
+impl<V: Variant> Array for Signature<V> {}
+
+impl<V: Variant> AsRef<[u8]> for Signature<V> {
+    fn as_ref(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+impl<V: Variant> Deref for Signature<V> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+impl<V: Variant> Debug for Signature<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", Hex(&self.raw))
+    }
+}
+
+impl<V: Variant> Display for Signature<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", Hex(&self.raw))
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let mut raw = vec![0u8; V::Signature::SIZE].into_boxed_slice();
+        u.fill_buffer(&mut raw)?;
+        Ok(Self {
+            raw,
+            _variant: PhantomData,
+        })
+    }
+}
+
+/// Implements for `$ty` the byte array conversions that `#[derive(FixedArray)]` with
+/// `#[fixed_array(infallible)]` gives a type without generic parameters.
+macro_rules! impl_fixed_array {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl From<[u8; <$ty as FixedSize>::SIZE]> for $ty {
+            fn from(bytes: [u8; <$ty as FixedSize>::SIZE]) -> Self {
+                Self::decode_fixed(bytes).expect("any bytes of the encoded size must decode")
+            }
+        }
+
+        impl From<&[u8; <$ty as FixedSize>::SIZE]> for $ty {
+            fn from(bytes: &[u8; <$ty as FixedSize>::SIZE]) -> Self {
+                Self::decode(Copying(bytes.as_slice()))
+                    .expect("any bytes of the encoded size must decode")
+            }
+        }
+
+        impl TryFrom<&[u8]> for $ty {
+            type Error = CodecError;
+
+            fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+                Self::decode(Copying(bytes))
+            }
+        }
+
+        impl From<$ty> for [u8; <$ty as FixedSize>::SIZE] {
+            fn from(value: $ty) -> Self {
+                value.encode_fixed()
+            }
+        }
+
+        impl From<&$ty> for [u8; <$ty as FixedSize>::SIZE] {
+            fn from(value: &$ty) -> Self {
+                value.encode_fixed()
+            }
+        }
+    )+};
+}
+
+impl_fixed_array!(
+    PublicKey<SlhDsaSha2_128s>,
+    Signature<SlhDsaSha2_128s>,
+    PublicKey<SlhDsaSha2_128f>,
+    Signature<SlhDsaSha2_128f>,
+    PublicKey<SlhDsaSha2_192s>,
+    Signature<SlhDsaSha2_192s>,
+    PublicKey<SlhDsaSha2_192f>,
+    Signature<SlhDsaSha2_192f>,
+    PublicKey<SlhDsaSha2_256s>,
+    Signature<SlhDsaSha2_256s>,
+    PublicKey<SlhDsaSha2_256f>,
+    Signature<SlhDsaSha2_256f>,
+    PublicKey<SlhDsaShake128s>,
+    Signature<SlhDsaShake128s>,
+    PublicKey<SlhDsaShake128f>,
+    Signature<SlhDsaShake128f>,
+    PublicKey<SlhDsaShake192s>,
+    Signature<SlhDsaShake192s>,
+    PublicKey<SlhDsaShake192f>,
+    Signature<SlhDsaShake192f>,
+    PublicKey<SlhDsaShake256s>,
+    Signature<SlhDsaShake256s>,
+    PublicKey<SlhDsaShake256f>,
+    Signature<SlhDsaShake256f>,
+    PublicKey<SlhDsaBlake3_128s>,
+    Signature<SlhDsaBlake3_128s>,
+    PublicKey<SlhDsaBlake3_128f>,
+    Signature<SlhDsaBlake3_128f>,
+    PublicKey<SlhDsaBlake3_192s>,
+    Signature<SlhDsaBlake3_192s>,
+    PublicKey<SlhDsaBlake3_192f>,
+    Signature<SlhDsaBlake3_192f>,
+    PublicKey<SlhDsaBlake3_256s>,
+    Signature<SlhDsaBlake3_256s>,
+    PublicKey<SlhDsaBlake3_256f>,
+    Signature<SlhDsaBlake3_256f>,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_codec::{DecodeExt, Encode};
+    use commonware_cryptography::{Signer as _, Verifier as _};
+    use commonware_formatting::{from_hex, hex};
+    use commonware_utils::TestRng;
+    use rand_core::Rng as _;
+    use rstest::rstest;
+
+    const NAMESPACE: &[u8] = b"test-namespace";
+    const MESSAGE: &[u8] = b"test-message";
+
+    /// Official test vectors for an SLH-DSA variant.
+    trait Vectors: Variant {
+        /// Key generation cases as `sk_seed:sk_prf:pk_seed:pk`.
+        const KEY_GEN: &'static str;
+
+        /// Deterministic signing cases as `mode:sk:pk:context:message:signature`.
+        /// `mode` is `ext` (FIPS 205 pure external) or `int` (FIPS 205 internal).
+        const SIGN: &'static str;
+    }
+
+    macro_rules! impl_vectors {
+        ($($ty:ty => $dir:literal),+ $(,)?) => {$(
+            impl Vectors for $ty {
+                const KEY_GEN: &'static str = include_str!(concat!("test_vectors/", $dir, "/key_gen.txt"));
+                const SIGN: &'static str = include_str!(concat!("test_vectors/", $dir, "/sign.txt"));
+            }
+        )+};
+    }
+
+    // SHA-2 and SHAKE vectors: NIST ACVP-Server FIPS 205 (SLH-DSA-keyGen-FIPS205 & SLH-DSA-sigGen-FIPS205).
+    // BLAKE3 vectors: PQC-Suite-B/signatures SLH-DSA-B reference test vectors.
+    impl_vectors!(
+        SlhDsaSha2_128s => "sha2_128s",
+        SlhDsaSha2_128f => "sha2_128f",
+        SlhDsaSha2_192s => "sha2_192s",
+        SlhDsaSha2_192f => "sha2_192f",
+        SlhDsaSha2_256s => "sha2_256s",
+        SlhDsaSha2_256f => "sha2_256f",
+        SlhDsaShake128s => "shake_128s",
+        SlhDsaShake128f => "shake_128f",
+        SlhDsaShake192s => "shake_192s",
+        SlhDsaShake192f => "shake_192f",
+        SlhDsaShake256s => "shake_256s",
+        SlhDsaShake256f => "shake_256f",
+        SlhDsaBlake3_128s => "blake3_128s",
+        SlhDsaBlake3_128f => "blake3_128f",
+        SlhDsaBlake3_192s => "blake3_192s",
+        SlhDsaBlake3_192f => "blake3_192f",
+        SlhDsaBlake3_256s => "blake3_256s",
+        SlhDsaBlake3_256f => "blake3_256f",
+    );
+
+    fn check_codec<T: Encode + DecodeExt<()> + FixedSize + PartialEq + Debug>(value: &T) {
+        let encoded = value.encode();
+        assert_eq!(encoded.len(), T::SIZE);
+        assert_eq!(&T::decode(encoded).unwrap(), value);
+
+        assert!(matches!(
+            T::decode(vec![0u8; T::SIZE - 1]),
+            Err(CodecError::EndOfBuffer)
+        ));
+        assert!(matches!(
+            T::decode(vec![0u8; T::SIZE + 1]),
+            Err(CodecError::ExtraData(1))
+        ));
+    }
+
+    #[rstest]
+    #[case::sha2_128s(PhantomData::<SlhDsaSha2_128s>)]
+    #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
+    #[case::sha2_192s(PhantomData::<SlhDsaSha2_192s>)]
+    #[case::sha2_192f(PhantomData::<SlhDsaSha2_192f>)]
+    #[case::sha2_256s(PhantomData::<SlhDsaSha2_256s>)]
+    #[case::sha2_256f(PhantomData::<SlhDsaSha2_256f>)]
+    #[case::shake_128s(PhantomData::<SlhDsaShake128s>)]
+    #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
+    #[case::shake_192s(PhantomData::<SlhDsaShake192s>)]
+    #[case::shake_192f(PhantomData::<SlhDsaShake192f>)]
+    #[case::shake_256s(PhantomData::<SlhDsaShake256s>)]
+    #[case::shake_256f(PhantomData::<SlhDsaShake256f>)]
+    #[case::blake3_128s(PhantomData::<SlhDsaBlake3_128s>)]
+    #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>)]
+    #[case::blake3_192s(PhantomData::<SlhDsaBlake3_192s>)]
+    #[case::blake3_192f(PhantomData::<SlhDsaBlake3_192f>)]
+    #[case::blake3_256s(PhantomData::<SlhDsaBlake3_256s>)]
+    #[case::blake3_256f(PhantomData::<SlhDsaBlake3_256f>)]
+    fn test_vectors<V: Vectors>(#[case] _variant: PhantomData<V>) {
+        let n = V::SPEC.n;
+
+        // Key generation vectors (sk_seed:sk_prf:pk_seed:pk:sk)
+        for line in V::KEY_GEN.lines().filter(|l| !l.is_empty()) {
+            let parts: Vec<&str> = line.split(':').collect();
+            assert_eq!(parts.len(), 5);
+            let sk_seed = from_hex(parts[0]).unwrap();
+            let sk_prf = from_hex(parts[1]).unwrap();
+            let pk_seed = from_hex(parts[2]).unwrap();
+            let expected_pk = from_hex(parts[3]).unwrap();
+            let expected_sk = from_hex(parts[4]).unwrap();
+
+            let mut seed = Vec::with_capacity(3 * n);
+            seed.extend_from_slice(&sk_seed);
+            seed.extend_from_slice(&sk_prf);
+            seed.extend_from_slice(&pk_seed);
+            let key = PrivateKey::<V>::decode(Copying(seed.as_slice())).unwrap();
+            assert_eq!(key.public_key().as_ref(), expected_pk.as_slice());
+            assert_eq!(&expected_sk[..3 * n], seed.as_slice());
+            assert_eq!(&expected_sk[2 * n..4 * n], expected_pk.as_slice());
+        }
+
+        // Signing and verification vectors
+        for line in V::SIGN.lines().filter(|l| !l.is_empty()) {
+            let parts: Vec<&str> = line.split(':').collect();
+            assert_eq!(parts.len(), 6);
+            let mode = parts[0];
+            let sk = from_hex(parts[1]).unwrap();
+            let pk = from_hex(parts[2]).unwrap();
+            let context = from_hex(parts[3]).unwrap();
+            let message = from_hex(parts[4]).unwrap();
+            let expected_sig = from_hex(parts[5]).unwrap();
+
+            let sk_seed = &sk[..n];
+            let sk_prf = &sk[n..2 * n];
+            let pk_seed = &sk[2 * n..3 * n];
+            let pk_root = &sk[3 * n..4 * n];
+            assert_eq!(&pk[..n], pk_seed);
+            assert_eq!(&pk[n..2 * n], pk_root);
+
+            let sig = match mode {
+                "ext" => slh_dsa::sign_pure::<V::Suite>(
+                    sk_seed,
+                    sk_prf,
+                    pk_seed,
+                    pk_root,
+                    &context,
+                    &message,
+                    &V::SPEC,
+                ),
+                "int" => slh_dsa::sign_internal::<V::Suite>(
+                    sk_seed,
+                    sk_prf,
+                    pk_seed,
+                    pk_root,
+                    pk_seed,
+                    &[],
+                    &message,
+                    &V::SPEC,
+                ),
+                other => panic!("unexpected vector mode: {other}"),
+            };
+            assert_eq!(sig, expected_sig);
+
+            let valid = match mode {
+                "ext" => slh_dsa::verify_pure::<V::Suite>(
+                    pk_seed,
+                    pk_root,
+                    &context,
+                    &message,
+                    &sig,
+                    &V::SPEC,
+                ),
+                "int" => slh_dsa::verify_internal::<V::Suite>(
+                    pk_seed,
+                    pk_root,
+                    &[],
+                    &message,
+                    &sig,
+                    &V::SPEC,
+                ),
+                _ => unreachable!(),
+            };
+            assert!(valid);
+
+            // Flipping one bit in the signature fails verification
+            let mut tampered = sig;
+            let mid = tampered.len() / 2;
+            tampered[mid] ^= 1;
+            let tampered_valid = match mode {
+                "ext" => slh_dsa::verify_pure::<V::Suite>(
+                    pk_seed,
+                    pk_root,
+                    &context,
+                    &message,
+                    &tampered,
+                    &V::SPEC,
+                ),
+                "int" => slh_dsa::verify_internal::<V::Suite>(
+                    pk_seed,
+                    pk_root,
+                    &[],
+                    &message,
+                    &tampered,
+                    &V::SPEC,
+                ),
+                _ => unreachable!(),
+            };
+            assert!(!tampered_valid);
+        }
+    }
+
+    #[rstest]
+    #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
+    #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
+    #[case::blake3_128s(PhantomData::<SlhDsaBlake3_128s>)]
+    #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>)]
+    #[case::blake3_192f(PhantomData::<SlhDsaBlake3_192f>)]
+    #[case::blake3_256f(PhantomData::<SlhDsaBlake3_256f>)]
+    fn sign_verify<V: Variant>(#[case] _variant: PhantomData<V>) {
+        let signer = PrivateKey::<V>::random(TestRng::new(0));
+        let signature = signer.sign(NAMESPACE, MESSAGE);
+        assert!(signer.public_key().verify(NAMESPACE, MESSAGE, &signature));
+    }
+
+    #[rstest]
+    #[case::namespace(b"other-namespace", MESSAGE, false, 0)]
+    #[case::message(NAMESPACE, b"other-message", false, 0)]
+    #[case::signature(NAMESPACE, MESSAGE, true, 0)]
+    #[case::key(NAMESPACE, MESSAGE, false, 1)]
+    fn rejects_mismatch<V: Variant>(
+        #[case] namespace: &[u8],
+        #[case] message: &[u8],
+        #[case] flip: bool,
+        #[case] verifier: u64,
+        #[values(
+            PhantomData::<SlhDsaSha2_128f>,
+            PhantomData::<SlhDsaShake128f>,
+            PhantomData::<SlhDsaBlake3_128f>
+        )]
+        _variant: PhantomData<V>,
+    ) {
+        let mut signature = PrivateKey::<V>::random(TestRng::new(0)).sign(NAMESPACE, MESSAGE);
+        if flip {
+            let mut raw = signature.to_vec();
+            raw[Signature::<V>::SIZE / 2] ^= 1;
+            signature = Signature::decode(raw).unwrap();
+        }
+        let public_key = PrivateKey::<V>::random(TestRng::new(verifier)).public_key();
+        assert!(!public_key.verify(namespace, message, &signature));
+    }
+
+    #[rstest]
+    #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
+    #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
+    #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>)]
+    fn deterministic<V: Variant>(#[case] _variant: PhantomData<V>) {
+        let key = PrivateKey::<V>::random(TestRng::new(1));
+        let same = PrivateKey::<V>::random(TestRng::new(1));
+        let other = PrivateKey::<V>::random(TestRng::new(2));
+        assert_eq!(key, same);
+        assert_eq!(key.public_key(), same.public_key());
+        assert_ne!(key, other);
+        assert_ne!(key.public_key(), other.public_key());
+
+        let mut seed = vec![0u8; V::Seed::SIZE];
+        TestRng::new(1).fill_bytes(&mut seed);
+        assert_eq!(key.encode().as_ref(), seed.as_slice());
+
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        assert_eq!(signature, key.sign(NAMESPACE, MESSAGE));
+        assert_eq!(signature, same.sign(NAMESPACE, MESSAGE));
+        assert_ne!(signature, other.sign(NAMESPACE, MESSAGE));
+        assert_ne!(signature, key.sign(NAMESPACE, b"other-message"));
+    }
+
+    #[rstest]
+    #[case::blake3_128s(PhantomData::<SlhDsaBlake3_128s>)]
+    #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>)]
+    #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
+    #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
+    fn codec<V: Variant>(#[case] _variant: PhantomData<V>) {
+        let key = PrivateKey::<V>::random(TestRng::new(0));
+        check_codec(&key);
+        check_codec(&key.public_key());
+        check_codec(&key.sign(NAMESPACE, MESSAGE));
+    }
+
+    #[test]
+    fn fixed_array() {
+        let key = PrivateKey::<SlhDsaBlake3_128s>::random(TestRng::new(0));
+
+        let public_key = key.public_key();
+        let raw: [u8; 32] = (&public_key).into();
+        assert_eq!(raw[..], *public_key.as_ref());
+        assert_eq!(PublicKey::<SlhDsaBlake3_128s>::from(&raw), public_key);
+        assert_eq!(
+            PublicKey::<SlhDsaBlake3_128s>::try_from(&raw[..]).unwrap(),
+            public_key
+        );
+        assert!(PublicKey::<SlhDsaBlake3_128s>::try_from(&raw[1..]).is_err());
+        assert_eq!(<[u8; 32]>::from(public_key), raw);
+
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        let raw: [u8; 7856] = (&signature).into();
+        assert_eq!(raw[..], *signature.as_ref());
+        assert_eq!(Signature::<SlhDsaBlake3_128s>::from(&raw), signature);
+        assert_eq!(
+            Signature::<SlhDsaBlake3_128s>::try_from(&raw[..]).unwrap(),
+            signature
+        );
+        assert!(Signature::<SlhDsaBlake3_128s>::try_from(&raw[1..]).is_err());
+        assert_eq!(<[u8; 7856]>::from(signature), raw);
+    }
+
+    #[test]
+    fn formatting() {
+        let key = PrivateKey::<SlhDsaBlake3_128f>::random(TestRng::new(0));
+        assert_eq!(format!("{:?}", key), "PrivateKey(Secret([REDACTED]))");
+        assert_eq!(format!("{}", key), "PrivateKey(Secret([REDACTED]))");
+
+        let public_key = key.public_key();
+        assert_eq!(format!("{:?}", public_key), hex(&public_key));
+        assert_eq!(format!("{}", public_key), hex(&public_key));
+
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        assert_eq!(format!("{:?}", signature), hex(&signature));
+        assert_eq!(format!("{}", signature), hex(&signature));
+    }
+
+    #[test]
+    fn from_private_key_to_public_key() {
+        let key = PrivateKey::<SlhDsaBlake3_128f>::random(TestRng::new(0));
+        assert_eq!(key.public_key(), PublicKey::<SlhDsaBlake3_128f>::from(key));
+    }
+
+    #[cfg(feature = "arbitrary")]
+    mod conformance {
+        use super::*;
+        use commonware_codec::conformance::CodecConformance;
+
+        commonware_conformance::conformance_tests! {
+            CodecConformance<PublicKey<SlhDsaBlake3_128s>> => 64,
+            CodecConformance<Signature<SlhDsaBlake3_128s>> => 64,
+            CodecConformance<PublicKey<SlhDsaBlake3_128f>> => 64,
+            CodecConformance<Signature<SlhDsaBlake3_128f>> => 64,
+            CodecConformance<PublicKey<SlhDsaSha2_128s>> => 64,
+            CodecConformance<Signature<SlhDsaSha2_128s>> => 64,
+            CodecConformance<PublicKey<SlhDsaShake128s>> => 64,
+            CodecConformance<Signature<SlhDsaShake128s>> => 64,
+        }
+    }
+}
