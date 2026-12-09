@@ -1494,11 +1494,15 @@ impl CacheRef {
     /// The call first records the blob's new pruning bound, which keeps those pages out from then
     /// on. It returns at once if the bound does not advance.
     ///
-    /// It then removes the pages between the previous bound and the new one, whichever way visits
-    /// fewer pages: by looking up each page in that range ([Self::evict_range]), or by walking the
-    /// blob's resident pages ([Self::evict_resident]). The walk can visit more if other threads
-    /// disturb it. An earlier call may still be removing pages below the previous bound when this
-    /// one returns.
+    /// It then removes the pages between the previous bound and the new one. If the blob's list
+    /// of cached pages is short enough to walk in one lock hold, and no longer than that range,
+    /// it walks the list ([Cache::evict_resident]). Otherwise it looks up each page in the range
+    /// ([Self::evict_range]), or checks every slot once when the range has at least as many pages
+    /// as the cache has slots ([Self::evict_slots]). No call visits more pages or slots than the
+    /// cache has slots.
+    ///
+    /// The lookups and the pass over the slots yield the lock as they go, so an earlier call may
+    /// still be removing pages below the previous bound when this one returns.
     fn evict(&self, blob_id: u64, below: u64) {
         let page_size: u64 = self.page_size.widen();
         let bound = below / page_size;
@@ -1528,11 +1532,16 @@ impl CacheRef {
         }
         *pruned = bound;
 
-        // Remove by key or by walking the list, whichever visits fewer pages.
-        if bound - start < Widen::widen(cache.residency.len(blob_id)) {
+        // A walk cannot yield the lock, since other threads could then change the list under it.
+        // So a list is walked only if one lock hold may visit all of it.
+        let covered = bound - start;
+        let resident = cache.residency.len(blob_id);
+        if resident <= PAGES_PER_LOCK && covered >= Widen::widen(resident) {
+            cache.evict_resident(blob_id, bound);
+        } else if covered < Widen::widen(cache.cache.capacity()) {
             Self::evict_range(cache, blob_id, start..bound);
         } else {
-            Self::evict_resident(cache, blob_id, |page_num| page_num < bound);
+            Self::evict_slots(cache, blob_id, bound);
         }
     }
 
@@ -1550,7 +1559,30 @@ impl CacheRef {
             if visited.is_multiple_of(PAGES_PER_LOCK) && page_num + 1 < end {
                 RwLockWriteGuard::bump(&mut cache);
                 #[cfg(test)]
-                tests::eviction_yielded(&mut cache, None);
+                tests::eviction_yielded(&mut cache);
+            }
+        }
+    }
+
+    /// Check every slot in the cache once and remove each page of `blob_id` numbered below
+    /// `bound`, yielding the lock after every [PAGES_PER_LOCK] slots.
+    ///
+    /// The caller must record the blob's pruning bound first. Without it, another thread could
+    /// cache a matching page in a slot the pass has already checked, and the pass would miss it.
+    fn evict_slots(mut cache: RwLockWriteGuard<'_, Cache>, blob_id: u64, bound: u64) {
+        let capacity = cache.cache.capacity();
+        for slot in 0..capacity {
+            if let Some(&(owner, page_num)) = cache.cache.key_at(slot)
+                && owner == blob_id
+                && page_num < bound
+            {
+                cache.cache.remove_at(slot);
+                cache.residency.unlink(slot, owner);
+            }
+            if (slot + 1).is_multiple_of(PAGES_PER_LOCK) && slot + 1 < capacity {
+                RwLockWriteGuard::bump(&mut cache);
+                #[cfg(test)]
+                tests::eviction_yielded(&mut cache);
             }
         }
     }
@@ -1573,90 +1605,6 @@ impl CacheRef {
         cache.pruned.remove(&blob_id);
         if cache.residency.head(blob_id).is_some() {
             cache.retired.push_back(blob_id);
-        }
-    }
-
-    /// Walk the list of `blob_id` and remove each page whose page number satisfies `evict`.
-    ///
-    /// The walk yields the lock after every [PAGES_PER_LOCK] visits, and other threads can change
-    /// the list while it is yielded. A page they add is linked at the head, behind the walk, so the
-    /// walk does not visit it. [Self::evict] records its bound first, which keeps any matching page
-    /// from being added. If they remove the slot the walk would resume at, the walk restarts from
-    /// the head.
-    ///
-    /// Restarts could repeat without end. A walk that has made as many visits as the cache has
-    /// slots therefore finishes with [Self::evict_slots], a single pass over every slot that
-    /// nothing can restart. An undisturbed walk never needs that pass, and the two together visit
-    /// fewer than twice the cache's capacity plus [PAGES_PER_LOCK] slots.
-    fn evict_resident(
-        mut cache: RwLockWriteGuard<'_, Cache>,
-        blob_id: u64,
-        evict: impl Fn(u64) -> bool,
-    ) {
-        let capacity = cache.cache.capacity();
-        let mut cursor = cache.residency.head(blob_id);
-        let mut visited = 0usize;
-        while let Some(slot) = cursor {
-            visited += 1;
-            cursor = cache.residency.next(slot);
-            let &(owner, page_num) = cache
-                .cache
-                .key_at(slot)
-                .expect("a listed slot must hold a live page");
-            assert_eq!(owner, blob_id, "a listed slot must hold its blob's page");
-            if evict(page_num) {
-                cache.cache.remove_at(slot);
-                cache.residency.unlink(slot, owner);
-            }
-
-            // Other threads can change the list while the lock is yielded, but only by unlinking
-            // a slot, linking a slot at the head, or replacing a slot's page with another page of
-            // the same blob. None of these moves a slot later in the list. So if the next slot
-            // still holds one of the blob's pages, every page the walk has yet to visit still
-            // follows it, and the walk continues from there. Otherwise it restarts from the head.
-            if let Some(next) = cursor
-                && visited.is_multiple_of(PAGES_PER_LOCK)
-            {
-                RwLockWriteGuard::bump(&mut cache);
-                #[cfg(test)]
-                tests::eviction_yielded(&mut cache, Some(next));
-                if visited >= capacity {
-                    return Self::evict_slots(cache, blob_id, evict);
-                }
-                if !cache.holds(next, blob_id) {
-                    cursor = cache.residency.head(blob_id);
-                }
-            }
-        }
-    }
-
-    /// Check every slot in the cache once and remove each page of `blob_id` whose page number
-    /// satisfies `evict`, yielding the lock after every [PAGES_PER_LOCK] slots.
-    ///
-    /// A full pass is slow, so this is only the fallback for a list walk that has been restarted
-    /// too many times (see [Self::evict_resident]).
-    ///
-    /// The caller must record the blob's pruning bound first. Without it, another thread could
-    /// cache a matching page in a slot the pass has already checked, and the pass would miss it.
-    fn evict_slots(
-        mut cache: RwLockWriteGuard<'_, Cache>,
-        blob_id: u64,
-        evict: impl Fn(u64) -> bool,
-    ) {
-        let capacity = cache.cache.capacity();
-        for slot in 0..capacity {
-            if let Some(&(owner, page_num)) = cache.cache.key_at(slot)
-                && owner == blob_id
-                && evict(page_num)
-            {
-                cache.cache.remove_at(slot);
-                cache.residency.unlink(slot, owner);
-            }
-            if (slot + 1).is_multiple_of(PAGES_PER_LOCK) && slot + 1 < capacity {
-                RwLockWriteGuard::bump(&mut cache);
-                #[cfg(test)]
-                tests::eviction_yielded(&mut cache, None);
-            }
         }
     }
 
@@ -1853,11 +1801,25 @@ impl Cache {
             .is_some_and(|&bound| page_num < bound)
     }
 
-    /// Whether `slot` holds a page of `blob_id`.
-    fn holds(&self, slot: usize, blob_id: u64) -> bool {
-        self.cache
-            .key_at(slot)
-            .is_some_and(|&(owner, _)| owner == blob_id)
+    /// Walk the list of `blob_id` and remove each page numbered below `bound`.
+    ///
+    /// The walk runs under one hold of the cache's lock, since other threads could change the
+    /// list if it yielded. The caller must use it only for a list of at most [PAGES_PER_LOCK]
+    /// pages.
+    fn evict_resident(&mut self, blob_id: u64, bound: u64) {
+        let mut cursor = self.residency.head(blob_id);
+        while let Some(slot) = cursor {
+            cursor = self.residency.next(slot);
+            let &(owner, page_num) = self
+                .cache
+                .key_at(slot)
+                .expect("a listed slot must hold a live page");
+            assert_eq!(owner, blob_id, "a listed slot must hold its blob's page");
+            if page_num < bound {
+                self.cache.remove_at(slot);
+                self.residency.unlink(slot, owner);
+            }
+        }
     }
 
     /// The hint slot for `(blob_id, page_num)`: the page number offset by a per-blob salt,
@@ -5472,7 +5434,7 @@ mod tests {
         assert_eq!((list_len(0), list_len(1)), (blob0, blob1));
 
         // Evicting blob 0 leaves blob 1's pages, and blob 0's list is gone.
-        CacheRef::evict_resident(cache_ref.cache.write(), 0, |_| true);
+        cache_ref.cache.write().evict_resident(0, u64::MAX);
         assert_eq!(resident(0, 4), 0);
         assert_eq!(resident(1, 2), blob1);
         assert_eq!((list_len(0), list_len(1)), (0, blob1));
@@ -5499,9 +5461,8 @@ mod tests {
         assert!(cache_ref.cache.read().pruned.is_empty());
     }
 
-    /// Called with the lock released at each yield of an eviction, with the slot a list walk
-    /// resumes at, or `None` when the eviction removes pages by key.
-    type EvictionHook = Box<dyn FnMut(Option<usize>)>;
+    /// Called with the lock released at each yield of an eviction.
+    type EvictionHook = Box<dyn FnMut()>;
 
     thread_local! {
         /// The hook for evictions on this thread.
@@ -5510,128 +5471,37 @@ mod tests {
 
     /// Run this thread's [EVICTION_YIELD] hook, if any, with `cache` unlocked. Evictions the hook
     /// starts do not run it again.
-    pub(super) fn eviction_yielded(cache: &mut RwLockWriteGuard<'_, Cache>, next: Option<usize>) {
+    pub(super) fn eviction_yielded(cache: &mut RwLockWriteGuard<'_, Cache>) {
         let Some(mut hook) = EVICTION_YIELD.take() else {
             return;
         };
-        RwLockWriteGuard::unlocked(cache, || hook(next));
+        RwLockWriteGuard::unlocked(cache, &mut hook);
         EVICTION_YIELD.set(Some(hook));
     }
 
-    /// Evict the pages of `blob_id` that satisfy `evict` while `churn` changes the cache at each
-    /// yield of the list walk, and return how many of the blob's slots the eviction visited and
-    /// how often it yielded. Panics if it exceeds the bounds [CacheRef::evict_resident] promises
-    /// for the walk and the pass over the slots that can follow it.
-    fn evict_with_churn(
-        cache_ref: &CacheRef,
-        blob_id: u64,
-        evict: impl Fn(u64) -> bool,
-        mut churn: impl FnMut(usize) + 'static,
-    ) -> (usize, usize) {
-        let capacity = cache_ref.cache.read().cache.capacity();
-        let max_yields = capacity.div_ceil(PAGES_PER_LOCK) + (capacity - 1) / PAGES_PER_LOCK;
-        let yields = Rc::new(Cell::new(0));
-        let counted = yields.clone();
-        EVICTION_YIELD.set(Some(Box::new(move |next| {
-            counted.set(counted.get() + 1);
-            assert!(
-                counted.get() <= max_yields,
-                "an eviction must yield at most {max_yields} times"
-            );
-            if let Some(next) = next {
-                churn(next);
-            }
-        })));
-        let visits = Cell::new(0);
-        CacheRef::evict_resident(cache_ref.cache.write(), blob_id, |page| {
-            visits.set(visits.get() + 1);
-            evict(page)
-        });
-        EVICTION_YIELD.set(None);
-        let visits = visits.get();
-        assert!(
-            visits < 2 * capacity + PAGES_PER_LOCK,
-            "an eviction must visit fewer than 2 * {capacity} + {PAGES_PER_LOCK} slots, visited \
-             {visits}"
-        );
-        (visits, yields.get())
-    }
-
-    /// A walk that a later prune sends back to the list's head after it has visited almost as
-    /// many slots as the cache holds still visits at most [PAGES_PER_LOCK] slots per lock hold.
-    #[test]
-    fn test_restarted_walk_bounds_each_lock_hold() {
-        // One blob fills the cache with pages capacity..2 * capacity, so the walk reaches the
-        // lowest page last.
-        let capacity = 4 * PAGES_PER_LOCK + 1;
-        let pages: u64 = Widen::widen(capacity);
-        let page_size: usize = PAGE_SIZE.widen();
-        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
-        cache_ref.cache(0, &vec![1u8; page_size * capacity], pages * PAGE_SIZE_U64);
-        assert_eq!(cache_ref.cache.read().residency.len(0), capacity);
-
-        // The walk keeps every page, since none lies below its bound. At its last yield before it
-        // has visited every slot, a second prune removes the page the walk would resume at,
-        // which sends the walk back to the head.
-        let visits = Rc::new(Cell::new(0usize));
-        let longest = Rc::new(Cell::new(0usize));
-        let yields = Rc::new(Cell::new(0usize));
-        let (visited, held, yielded) = (visits.clone(), longest.clone(), yields.clone());
-        let last = Rc::new(Cell::new(0usize));
-        let last_yield = last.clone();
-        let churn = cache_ref.clone();
-        EVICTION_YIELD.set(Some(Box::new(move |next| {
-            held.set(held.get().max(visited.get() - last_yield.get()));
-            last_yield.set(visited.get());
-            yielded.set(yielded.get() + 1);
-            if yielded.get() == 4 {
-                let next = next.unwrap();
-                churn.evict(0, (pages + 1) * PAGE_SIZE_U64);
-                assert!(!churn.cache.read().holds(next, 0));
-            }
-        })));
-        {
-            let mut cache = cache_ref.cache.write();
-            cache.pruned.insert(0, pages);
-            let visited = visits.clone();
-            CacheRef::evict_resident(cache, 0, move |page| {
-                visited.set(visited.get() + 1);
-                page < pages
-            });
-        }
-        EVICTION_YIELD.set(None);
-
-        // Include the final stretch after the last yield. The walk went on past the restart,
-        // and no lock hold visited more slots than allowed.
-        longest.set(longest.get().max(visits.get() - last.get()));
-        assert!(visits.get() > capacity && yields.get() > 4);
-        assert!(longest.get() <= PAGES_PER_LOCK, "{}", longest.get());
-        assert_eq!(cache_ref.cache.read().residency.len(0), capacity - 1);
-    }
-
-    /// Prune the pages of `blob_id` below `below` while `churn` changes the cache at each yield.
-    /// Returns, for each yield, the slot a list walk resumed at, or `None` for a removal by key.
-    /// Panics if the prune yields more often than a walk of the whole cache would.
+    /// Prune the pages of `blob_id` below `below` while `churn` changes the cache at each yield,
+    /// and return how often the prune yielded. Panics if it yields more often than a pass over
+    /// every slot of the cache would.
     fn prune_with_churn(
         cache_ref: &CacheRef,
         blob_id: u64,
         below: u64,
         mut churn: impl FnMut() + 'static,
-    ) -> Vec<Option<usize>> {
+    ) -> usize {
         let max_yields = (cache_ref.cache.read().cache.capacity() - 1) / PAGES_PER_LOCK;
-        let resumes = Rc::new(RefCell::new(Vec::new()));
-        let recorded = resumes.clone();
-        EVICTION_YIELD.set(Some(Box::new(move |next| {
-            recorded.borrow_mut().push(next);
+        let yields = Rc::new(Cell::new(0));
+        let counted = yields.clone();
+        EVICTION_YIELD.set(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
             assert!(
-                recorded.borrow().len() <= max_yields,
+                counted.get() <= max_yields,
                 "a prune must yield at most {max_yields} times"
             );
             churn();
         })));
         cache_ref.evict(blob_id, below);
         EVICTION_YIELD.set(None);
-        resumes.take()
+        yields.get()
     }
 
     impl CacheRef {
@@ -5654,98 +5524,26 @@ mod tests {
     }
 
     #[test]
-    fn test_partial_eviction_bounded_when_resume_slot_leaves_list() {
-        // Blob 0 holds page 0, linked first so it ends the list, and enough kept pages above it
-        // to yield. Blob 1 fills the rest of the cache.
-        let kept = PAGES_PER_LOCK + 1;
-        let page_size: usize = PAGE_SIZE.widen();
-        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(2 * kept + 1));
-        let data = vec![1u8; page_size * kept];
-        cache_ref.cache(0, &data[..page_size], 0);
-        cache_ref.cache(0, &data, PAGE_SIZE_U64);
-        cache_ref.cache(1, &data, 0);
-
-        // At each yield, another thread drops blob 0's kept pages but spares page 0, as
-        // displacement can. It then moves a new blob into the freed slots and caches the kept
-        // pages again in the slots the previous blob vacated. The slot the walk would resume at
-        // leaves blob 0's list every time.
-        let churn_ref = cache_ref.clone();
-        let mut foreign = 1;
-        let (_, yields) = evict_with_churn(
-            &cache_ref,
-            0,
-            |page| page < 1,
-            move |next| {
-                CacheRef::evict_resident(churn_ref.cache.write(), 0, |page| page != 0);
-                churn_ref.cache(foreign + 1, &data, 0);
-                CacheRef::evict_resident(churn_ref.cache.write(), foreign, |_| true);
-                churn_ref.cache(0, &data, PAGE_SIZE_U64);
-                foreign += 1;
-                assert!(!churn_ref.cache.read().holds(next, 0));
-            },
-        );
-        assert!(yields > 0);
-
-        // Page 0 was resident throughout and is gone. The kept pages remain.
-        assert!(!cache_ref.is_cached(0, 0));
-        assert!((1..=Widen::widen(kept)).all(|page| cache_ref.is_cached(0, page)));
-    }
-
-    #[test]
-    fn test_partial_eviction_bounded_when_resume_slot_moves_to_head() {
-        // Blob 0 fills the cache with page 0, linked first so it ends the list, and kept pages
-        // above it spanning several yields.
-        let kept = 3 * PAGES_PER_LOCK + 1;
-        let page_size: usize = PAGE_SIZE.widen();
-        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(kept + 1));
-        cache_ref.cache(0, &vec![1; page_size], 0);
-        cache_ref.cache(0, &vec![1; page_size * kept], PAGE_SIZE_U64);
-
-        // At each yield, another thread evicts the page the walk would resume at and appends a page
-        // of blob 0. The new page reuses the freed slot and links it at the head of the list, so
-        // the slot stays in the list, but resuming there revisits every kept page.
-        let churn_ref = cache_ref.clone();
-        let mut appended: u64 = Widen::widen(kept);
-        let (visits, yields) = evict_with_churn(
-            &cache_ref,
-            0,
-            |page| page < 1,
-            move |next| {
-                let (_, resumed) = *churn_ref.cache.read().cache.key_at(next).unwrap();
-                CacheRef::evict_resident(churn_ref.cache.write(), 0, |page| page == resumed);
-                appended += 1;
-                churn_ref.cache(0, &vec![1; page_size], appended * PAGE_SIZE_U64);
-                assert_eq!(churn_ref.cache.read().residency.head(0), Some(next));
-            },
-        );
-        assert!(yields > 0 && visits > kept + 1);
-
-        // Page 0 was resident throughout and is gone. Every other page of blob 0 remains.
-        assert!(!cache_ref.is_cached(0, 0));
-        let resident = (1..=Widen::widen(kept + yields))
-            .filter(|&page| cache_ref.is_cached(0, page))
-            .count();
-        assert_eq!(resident, kept);
-    }
-
-    #[test]
     fn test_blob_eviction_yields_every_pages_per_lock() {
-        // An undisturbed walk yields after every PAGES_PER_LOCK visits and removes every page.
+        // The bound covers as many pages as the cache has slots, so the prune checks every slot.
+        // It yields after every PAGES_PER_LOCK slots and removes every page.
         let pages = 3 * PAGES_PER_LOCK + 1;
         let page_size: usize = PAGE_SIZE.widen();
         let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(pages));
         cache_ref.cache(0, &vec![1; page_size * pages], 0);
-        let (visits, yields) = evict_with_churn(&cache_ref, 0, |_| true, |_| {});
-        assert_eq!((visits, yields), (pages, 3));
+        let bound: u64 = Widen::widen(pages);
+        let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, || {});
+        assert_eq!(yields, 3);
         assert!(cache_ref.cache.read().residency.head(0).is_none());
-        assert!((0..Widen::widen(pages)).all(|page| !cache_ref.is_cached(0, page)));
+        assert!((0..bound).all(|page| !cache_ref.is_cached(0, page)));
     }
 
     #[test]
     fn test_partial_eviction_refuses_inserts_below_bound_while_yielding() {
-        // Eviction records its bound before walking the blob's pages, so pages below the bound that
-        // another thread caches while the walk yields are refused. The bound covers more pages than
-        // are resident, so the eviction walks.
+        // Eviction records its bound before removing the blob's pages, so pages below the bound
+        // that another thread caches while the removal yields are refused. The blob's list is too
+        // long to walk and the bound covers as many pages as the cache has slots, so the eviction
+        // checks every slot.
         let kept = PAGES_PER_LOCK + 1;
         let bound: u64 = Widen::widen(kept + 2);
         let page_size: usize = PAGE_SIZE.widen();
@@ -5757,10 +5555,10 @@ mod tests {
         // At the yield, another thread caches pages 0 and 1. Both lie below the bound, and two
         // slots are vacant, so only the bound keeps them out.
         let churn_ref = cache_ref.clone();
-        let resumes = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
+        let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
             churn_ref.cache(0, &vec![2; page_size * 2], 0);
         });
-        assert!(matches!(resumes[..], [Some(_)]));
+        assert_eq!(yields, 1);
 
         // The pages below the bound stayed out, and every kept page remains.
         assert!(!cache_ref.is_cached(0, 0) && !cache_ref.is_cached(0, 1));
@@ -5783,13 +5581,13 @@ mod tests {
         // last page it has yet to look up, and caches a page above the bound into a vacant slot.
         let churn_ref = cache_ref.clone();
         let above: u64 = Widen::widen(resident);
-        let resumes = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
+        let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
             churn_ref.cache(0, &vec![2; page_size], 0);
-            CacheRef::evict_resident(churn_ref.cache.write(), 0, |page| page == bound - 1);
+            CacheRef::evict_range(churn_ref.cache.write(), 0, bound - 1..bound);
             churn_ref.cache(0, &vec![2; page_size], (bound - 1) * PAGE_SIZE_U64);
             churn_ref.cache(0, &vec![2; page_size], above * PAGE_SIZE_U64);
         });
-        assert_eq!(resumes, [None]);
+        assert_eq!(yields, 1);
 
         // Every page below the bound is gone, and every page at or above it remains.
         assert!((0..bound).all(|page| !cache_ref.is_cached(0, page)));
@@ -5798,41 +5596,51 @@ mod tests {
     }
 
     #[test]
-    fn test_prune_cost_follows_fewer_of_covered_and_resident_pages() {
+    fn test_prune_walks_only_lists_one_lock_hold_can_visit() {
         let page_size: usize = PAGE_SIZE.widen();
         let fail = || panic!("the prune must not yield");
 
-        // The blob has more resident pages than a walk visits without yielding. A bound that
-        // advances by one page removes that page by key, without yielding.
-        let resident = 3 * PAGES_PER_LOCK + 1;
-        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(resident));
-        cache_ref.cache(0, &vec![1; page_size * resident], 0);
+        // The blob has more resident pages than one lock hold may visit. A bound that advances by
+        // one page removes that page by key, without yielding.
+        let capacity = 3 * PAGES_PER_LOCK + 1;
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
+        cache_ref.cache(0, &vec![1; page_size * capacity], 0);
         for bound in 1..=2 {
-            assert!(prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, fail).is_empty());
+            assert_eq!(
+                prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, fail),
+                0
+            );
             assert!(!cache_ref.is_cached(0, bound - 1) && cache_ref.is_cached(0, bound));
         }
 
-        // A bound far past a blob's only resident page walks its one-slot list instead of looking
-        // up every page below the bound.
+        // A bound far past a blob's only resident page walks its one-slot list instead of checking
+        // every slot, so the prune does not yield.
         let far = 1u64 << 40;
         cache_ref.cache(1, &vec![1; page_size], far * PAGE_SIZE_U64);
-        assert!(prune_with_churn(&cache_ref, 1, (far + 1) * PAGE_SIZE_U64, fail).is_empty());
+        assert_eq!(
+            prune_with_churn(&cache_ref, 1, (far + 1) * PAGE_SIZE_U64, fail),
+            0
+        );
         assert!(!cache_ref.is_cached(1, far));
         cache_ref.cache.read().check_residency();
 
-        // A bound covering exactly as many pages as are resident walks, and one covering a page
-        // fewer looks them up by key. Each yields once.
-        let resident = 2 * PAGES_PER_LOCK;
-        let first: u64 = Widen::widen(resident);
-        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(resident));
-        cache_ref.cache(0, &vec![1; page_size * resident], first * PAGE_SIZE_U64);
-        let resumes = prune_with_churn(&cache_ref, 0, first * PAGE_SIZE_U64, || {});
-        assert!(matches!(resumes[..], [Some(_)]));
-        let last = 2 * first - 1;
-        let resumes = prune_with_churn(&cache_ref, 0, last * PAGE_SIZE_U64, || {});
-        assert_eq!(resumes, [None]);
-        assert!((first..last).all(|page| !cache_ref.is_cached(0, page)));
-        assert!(cache_ref.is_cached(0, last));
+        // Each bound below covers more pages than the cache has slots. A list of PAGES_PER_LOCK
+        // pages is walked without yielding. A list one page longer is not walked, so the prune
+        // checks every slot and yields.
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
+        let first: u64 = Widen::widen(capacity);
+        for (blob_id, resident, yields) in [(0, PAGES_PER_LOCK, 0), (1, PAGES_PER_LOCK + 1, 3)] {
+            cache_ref.cache(
+                blob_id,
+                &vec![1; page_size * resident],
+                first * PAGE_SIZE_U64,
+            );
+            assert_eq!(cache_ref.cache.read().residency.len(blob_id), resident);
+            let len: u64 = Widen::widen(resident);
+            let below = (first + len) * PAGE_SIZE_U64;
+            assert_eq!(prune_with_churn(&cache_ref, blob_id, below, || {}), yields);
+            assert_eq!(cache_ref.cache.read().residency.len(blob_id), 0);
+        }
         cache_ref.cache.read().check_residency();
     }
 
@@ -5868,7 +5676,7 @@ mod tests {
         assert_eq!(cache_ref.cache.read().residency.len(id), pages - 1);
         assert_eq!(cache_ref.retired_pages(), 0);
 
-        EVICTION_YIELD.set(Some(Box::new(|_| panic!("the drop must not yield"))));
+        EVICTION_YIELD.set(Some(Box::new(|| panic!("the drop must not yield"))));
         drop(lease);
         EVICTION_YIELD.set(None);
         assert_eq!(cache_ref.retired_pages(), pages - 1);
@@ -6244,7 +6052,7 @@ mod tests {
                     assert!(!listed[slot], "slot {slot} must be listed once");
                     listed[slot] = true;
                     assert!(
-                        self.holds(slot, blob_id),
+                        matches!(self.cache.key_at(slot), Some(&(owner, _)) if owner == blob_id),
                         "slot {slot} must hold blob {blob_id}"
                     );
                     assert_eq!(links[slot].prev, prev, "slot {slot} must link back");
@@ -6312,9 +6120,11 @@ mod tests {
                         cache_ref.is_cached(blob_id, page_num);
                     }
                     80..92 => {
-                        CacheRef::evict_resident(cache_ref.cache.write(), blob_id, |evicted| {
-                            evicted == page_num
-                        });
+                        CacheRef::evict_range(
+                            cache_ref.cache.write(),
+                            blob_id,
+                            page_num..page_num + 1,
+                        );
                     }
                     92..96 => cache_ref.evict(blob_id, page_num * PAGE_SIZE_U64),
                     96..99 => {
