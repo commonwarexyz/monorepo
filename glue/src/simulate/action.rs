@@ -92,10 +92,11 @@ pub enum Action<P: PublicKey> {
     /// Update deterministic storage fault injection.
     SetStorageFault(deterministic::FaultConfig),
 
-    /// Reset all directed links, restoring full connectivity with the given link.
+    /// Set every directed link to the given link, restoring full connectivity. Links that exist
+    /// are updated in place.
     Heal(Link),
 
-    /// Update a specific directed link by removing and re-adding it.
+    /// Update a specific directed link in place, adding it if the pair has none.
     UpdateLink {
         /// Source peer.
         from: P,

@@ -79,10 +79,18 @@ pub async fn link_peers<P: PublicKey, E: Clock>(
             {
                 continue;
             }
+
+            // An update changes the link in place, or adds it if the pair has none
             let link = match &action {
                 Action::Link(link) => link,
                 Action::Update(link) => {
-                    oracle.remove_link(v1.clone(), v2.clone()).await.ok();
+                    if oracle
+                        .update_link(v1.clone(), v2.clone(), link.clone())
+                        .await
+                        .is_ok()
+                    {
+                        continue;
+                    }
                     link
                 }
             };

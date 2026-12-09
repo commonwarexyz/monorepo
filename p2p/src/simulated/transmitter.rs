@@ -122,6 +122,10 @@ struct Status<P: PublicKey> {
 /// - `finish` emits a `Completion` for each flow and tries to `launch` the next queued message
 ///   for that pair so back-to-back transmissions start without another outer tick. Flows that
 ///   finish immediately are finalized in the same pass.
+///
+/// - `disconnect` ends a pair's link. It discards the pair's unsent messages without a
+///   `Completion` and forgets its last arrival, so the scheduler holds no state for a pair
+///   without a link.
 pub struct State<P: PublicKey> {
     bandwidth_caps: BTreeMap<P, Bandwidth>,
     backlog_caps: BTreeMap<P, NonZeroUsize>,
@@ -181,6 +185,29 @@ impl<P: PublicKey> State<P> {
             Some(messages) => self.backlog_caps.insert(peer.clone(), messages),
             None => self.backlog_caps.remove(peer),
         };
+    }
+
+    /// Ends the link from `origin` to `recipient`, after settling the events due by `now`.
+    ///
+    /// The link's waiting messages and the one being sent are discarded without completing, and
+    /// the bandwidth of the discarded transfer returns to the transfers that remain. The pair's
+    /// last arrival is forgotten, so a later link starts with nothing held over.
+    pub fn disconnect(&mut self, now: SystemTime, origin: &P, recipient: &P) -> Vec<Completion<P>> {
+        // Settle the events due before the link ends
+        let mut completions = self.advance(now);
+
+        // Forget the pair's waiting messages and its last arrival
+        let key = (origin.clone(), recipient.clone());
+        self.queued.remove(&key);
+        self.last_arrival_complete.remove(&key);
+
+        // Discard the message being sent and share its bandwidth among the remaining flows
+        if let Some(flow_id) = self.active_flows.remove(&key) {
+            self.all_flows.remove(&flow_id);
+            let completed = self.rebalance(now);
+            completions.extend(self.finish(completed, now));
+        }
+        completions
     }
 
     /// Returns the egress bandwidth limit for `peer`.
@@ -1481,6 +1508,52 @@ mod tests {
             drain(&mut state, completions),
             [1, 2, 3, 4].map(|secs| Some(at(secs)))
         );
+    }
+
+    /// Disconnecting a pair discards its waiting message and the one being sent, returns their
+    /// bandwidth to the sender's other transfer, and forgets the pair's last arrival.
+    #[test]
+    fn disconnect_discards_unsent_messages() {
+        let at = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let origin = key(180);
+        let cut = key(181);
+        let kept = key(182);
+        let send = |state: &mut State<_>, now, recipient: &ed25519::PublicKey, len, latency| {
+            state.enqueue(
+                now,
+                origin.clone(),
+                recipient.clone(),
+                CHANNEL,
+                IoBuf::from(vec![0u8; len]),
+                latency,
+                true,
+                false,
+            )
+        };
+
+        // Two 4-byte transfers share the sender's 2 B/s, and a third message waits
+        let mut state = State::new();
+        assert!(state.limit(at(0), &origin, Some(2), None).is_empty());
+        assert!(send(&mut state, at(0), &cut, 4, Duration::ZERO).is_empty());
+        assert!(send(&mut state, at(0), &cut, 4, Duration::ZERO).is_empty());
+        assert!(send(&mut state, at(0), &kept, 4, Duration::ZERO).is_empty());
+
+        // At 1s each transfer has 3 bytes left. Only the kept one finishes, at the full 2 B/s.
+        assert!(state.disconnect(at(1_000), &origin, &cut).is_empty());
+        assert_eq!(state.next(), Some(at(2_500)));
+        let completions = state.advance(at(2_500));
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].recipient, kept);
+        assert_eq!(completions[0].deliver_at, Some(at(2_500)));
+        assert!(state.next().is_none());
+
+        // A message in flight until 10s does not hold back a message sent after the disconnect
+        let mut state = State::new();
+        let first = send(&mut state, at(0), &cut, 1, Duration::from_secs(10));
+        assert_eq!(first[0].deliver_at, Some(at(10_000)));
+        assert!(state.disconnect(at(1_000), &origin, &cut).is_empty());
+        let second = send(&mut state, at(2_000), &cut, 1, Duration::ZERO);
+        assert_eq!(second[0].deliver_at, Some(at(2_000)));
     }
 
     /// A transfer that would finish after the last instant the clock can hold schedules no

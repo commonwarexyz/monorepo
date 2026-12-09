@@ -20,8 +20,8 @@ use commonware_codec::{DecodeExt, FixedSize};
 use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, ContextCell, Handle, IoBuf, IoBufs, Listener as _, Metrics, Network as RNetwork, Quota,
-    Spawner, spawn_cell,
+    AbortOnDrop, Clock, ContextCell, Handle, IoBuf, IoBufs, Listener as _, Metrics,
+    Network as RNetwork, Quota, Spawner, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::utils::codec::{recv_frame, send_frame};
@@ -346,11 +346,6 @@ pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> 
     // A map from a pair of public keys (from, to) to a link between the two peers
     links: HashMap<(P, P), Link>,
 
-    // A map from a pair of public keys (from, to) to the connection that delivers the pair's
-    // messages. It opens with the pair's first link and stays open across link removals, so
-    // completions from removed links are still delivered in order.
-    connections: HashMap<(P, P), Connection>,
-
     // A map from a public key to a peer
     peers: BTreeMap<P, Peer<P>>,
 
@@ -417,7 +412,6 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 ingress: oracle_receiver,
                 ingress_sender: oracle_mailbox.clone(),
                 links: HashMap::new(),
-                connections: HashMap::new(),
                 peers: BTreeMap::new(),
                 network_tracker: Tracker::new(),
                 blocks: BTreeSet::new(),
@@ -593,17 +587,21 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
             }
             ingress::Message::Track { owner, id, peers } => {
                 // Broadcast updated tracked membership to SubscribePeers subscribers.
+                let connected = self.connectable_links();
                 if self
                     .register_tracked_peer_set(owner.as_ref(), id, peers)
                     .await
                 {
+                    self.disconnect_untracked(connected);
                     self.broadcast_peer_list();
                 }
             }
             ingress::Message::ResetPeerSets { owner } => {
                 // Dropping the peer's tracker ends its subscriptions. Broadcast updated tracked
                 // membership to SubscribePeers subscribers.
+                let connected = self.connectable_links();
                 *self.tracker_mut(Some(&owner)).await = Tracker::new();
+                self.disconnect_untracked(connected);
                 self.broadcast_peer_list();
             }
             ingress::Message::Register {
@@ -707,25 +705,32 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                     return send_result(result, Err(Error::LinkExists));
                 }
 
-                // Open the pair's connection with its first link
-                if !self.connections.contains_key(&key) {
-                    let connection = connect(
-                        self.context.as_mut(),
-                        sender,
-                        receiver,
-                        receiver_socket,
-                        self.max_frame_size,
-                        self.received_messages.clone(),
-                    );
-                    self.connections.insert(key.clone(), connection);
-                }
-                self.links.insert(
-                    key,
-                    Link {
-                        sampler,
-                        success_rate,
-                    },
+                let link = Link::new(
+                    self.context.as_mut(),
+                    sender,
+                    receiver,
+                    receiver_socket,
+                    sampler,
+                    success_rate,
+                    self.max_frame_size,
+                    self.received_messages.clone(),
                 );
+                self.links.insert(key, link);
+                send_result(result, Ok(()))
+            }
+            ingress::Message::UpdateLink {
+                sender,
+                receiver,
+                sampler,
+                success_rate,
+                result,
+            } => {
+                // Messages already accepted keep the latency and outcome drawn for them
+                let Some(link) = self.links.get_mut(&(sender, receiver)) else {
+                    return send_result(result, Err(Error::LinkMissing));
+                };
+                link.sampler = sampler;
+                link.success_rate = success_rate;
                 send_result(result, Ok(()))
             }
             ingress::Message::RemoveLink {
@@ -733,14 +738,19 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 receiver,
                 result,
             } => {
-                match self.links.remove(&(sender, receiver)) {
+                match self.sever(&sender, &receiver) {
                     Some(_) => (),
                     None => return send_result(result, Err(Error::LinkMissing)),
                 }
                 send_result(result, Ok(()))
             }
             ingress::Message::Block { from, to } => {
-                if self.blocks.insert((from.clone(), to)) {
+                if self.blocks.insert((from.clone(), to.clone())) {
+                    // A block ends the connection between the two peers
+                    if self.disconnect_on_block {
+                        self.disconnect(&from, &to);
+                        self.disconnect(&to, &from);
+                    }
                     self.notify_blocked(&from);
                 }
             }
@@ -764,6 +774,66 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
     /// Ensure a peer exists, creating it if necessary. A new peer starts with the peer sets
     /// tracked through the network-wide manager.
     ///
+    /// Ends the link from `origin` to `recipient` and returns it. Every message the link has not
+    /// delivered is discarded.
+    fn sever(&mut self, origin: &P, recipient: &P) -> Option<Link> {
+        let key = (origin.clone(), recipient.clone());
+        if !self.links.contains_key(&key) {
+            return None;
+        }
+
+        // Settle the transfers due by now, then discard the pair's unsent messages
+        let now = self.context.current();
+        let completions = self.transmitter.disconnect(now, origin, recipient);
+        self.process_completions(completions);
+
+        // Dropping the link's connection discards the messages it has sent but not delivered
+        self.links.remove(&key)
+    }
+
+    /// Ends the connection that carries the link from `origin` to `recipient`, as a block or a
+    /// peer-set change does on an authenticated network. The link loses every message it has not
+    /// delivered and keeps its settings.
+    fn disconnect(&mut self, origin: &P, recipient: &P) {
+        let Some(link) = self.sever(origin, recipient) else {
+            return;
+        };
+        let socket = self
+            .peers
+            .get(recipient)
+            .expect("a linked peer must exist")
+            .socket;
+        let link = Link::new(
+            self.context.as_mut(),
+            origin.clone(),
+            recipient.clone(),
+            socket,
+            link.sampler,
+            link.success_rate,
+            self.max_frame_size,
+            self.received_messages.clone(),
+        );
+        self.links.insert((origin.clone(), recipient.clone()), link);
+    }
+
+    /// Returns the links between peers that track each other.
+    fn connectable_links(&self) -> Vec<(P, P)> {
+        self.links
+            .keys()
+            .filter(|(origin, recipient)| self.is_connectable(origin, recipient))
+            .cloned()
+            .collect()
+    }
+
+    /// Ends the connection of every link in `connected` whose peers no longer track each other.
+    fn disconnect_untracked(&mut self, connected: Vec<(P, P)>) {
+        for (origin, recipient) in connected {
+            if !self.is_connectable(&origin, &recipient) {
+                self.disconnect(&origin, &recipient);
+            }
+        }
+    }
+
     /// Returns the socket address of the peer.
     async fn ensure_peer_exists(&mut self, public_key: &P) -> SocketAddr {
         if !self.peers.contains_key(public_key) {
@@ -864,17 +934,14 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 continue;
             };
 
-            // Hand the message to the pair's connection. It stays open after the link is removed.
+            // Hand the message to its link. A pair without a link has no messages to complete.
             let key = (completion.origin, completion.recipient);
-            let connection = self
-                .connections
-                .get(&key)
-                .expect("a sent message's pair must have a connection");
-            if connection
-                .send((completion.channel, completion.message, deliver_at))
-                .is_err()
-            {
-                error!("failed to send");
+            let link = self
+                .links
+                .get_mut(&key)
+                .expect("a sent message's pair must have a link");
+            if let Err(err) = link.send(completion.channel, completion.message, deliver_at) {
+                error!(?err, "failed to send");
             }
         }
     }
@@ -1555,50 +1622,76 @@ impl<P: PublicKey> Peer<P> {
 struct Link {
     sampler: Normal<f64>,
     success_rate: Probability,
+    // Messages with their receive time for ordered delivery
+    inbox: mpsc::UnboundedSender<(Channel, IoBuf, SystemTime)>,
+    // The task that delivers them. Dropping the link stops it, which discards the messages it
+    // has not delivered.
+    _task: AbortOnDrop<()>,
 }
 
-// Accepts a pair's messages with their receive time and delivers them in the order given
-type Connection = mpsc::UnboundedSender<(Channel, IoBuf, SystemTime)>;
+/// Buffered payload waiting for earlier messages on the same link to complete.
+impl Link {
+    #[allow(clippy::too_many_arguments)]
+    fn new<E: Spawner + RNetwork + Clock + Metrics, P: PublicKey>(
+        context: &mut E,
+        dialer: P,
+        receiver: P,
+        socket: SocketAddr,
+        sampler: Normal<f64>,
+        success_rate: Probability,
+        max_frame_size: u32,
+        received_messages: CounterFamily<metrics::Message>,
+    ) -> Self {
+        // Spawn a task that will wait for messages to be sent to the link and then send them
+        // over the network.
+        let (inbox, mut outbox) = mpsc::unbounded_channel::<(Channel, IoBuf, SystemTime)>();
+        let task = context.child("link").spawn(move |context| async move {
+            // Dial the peer and handshake by sending it the dialer's public key. The key has a
+            // fixed size that the message size limit does not cover.
+            let (mut sink, _) = context.dial(socket).await.unwrap();
+            if let Err(err) = send_frame(&mut sink, dialer.as_ref().to_vec(), P::SIZE as u32).await
+            {
+                error!(?err, "failed to send public key to listener");
+                return;
+            }
 
-// Opens the connection that delivers messages from `dialer` to `receiver`.
-fn connect<E: Spawner + RNetwork + Clock + Metrics, P: PublicKey>(
-    context: &mut E,
-    dialer: P,
-    receiver: P,
-    socket: SocketAddr,
-    max_frame_size: u32,
-    received_messages: CounterFamily<metrics::Message>,
-) -> Connection {
-    // Spawn a task that will wait for messages to be sent over the connection and then send
-    // them over the network.
-    let (inbox, mut outbox) = mpsc::unbounded_channel::<(Channel, IoBuf, SystemTime)>();
-    context.child("link").spawn(move |context| async move {
-        // Dial the peer and handshake by sending it the dialer's public key. The key has a
-        // fixed size that the message size limit does not cover.
-        let (mut sink, _) = context.dial(socket).await.unwrap();
-        if let Err(err) = send_frame(&mut sink, dialer.as_ref().to_vec(), P::SIZE as u32).await {
-            error!(?err, "failed to send public key to listener");
-            return;
+            // Process messages in order, waiting for their receive time
+            while let Some((channel, message, receive_complete_at)) = outbox.recv().await {
+                // Wait until the message should arrive at receiver
+                context.sleep_until(receive_complete_at).await;
+
+                // Send the channel ahead of the message without copying the message
+                let mut data = IoBufs::from(message);
+                data.prepend(IoBuf::copy_from_slice(&channel.to_be_bytes()));
+                let _ = send_frame(&mut sink, data, max_frame_size).await;
+
+                // Bump received messages metric
+                received_messages
+                    .get_or_create(&metrics::Message::new(&dialer, &receiver, channel))
+                    .inc();
+            }
+        });
+
+        Self {
+            sampler,
+            success_rate,
+            inbox,
+            _task: task.abort_on_drop(),
         }
+    }
 
-        // Process messages in order, waiting for their receive time
-        while let Some((channel, message, receive_complete_at)) = outbox.recv().await {
-            // Wait until the message should arrive at receiver
-            context.sleep_until(receive_complete_at).await;
-
-            // Send the channel ahead of the message without copying the message
-            let mut data = IoBufs::from(message);
-            data.prepend(IoBuf::copy_from_slice(&channel.to_be_bytes()));
-            let _ = send_frame(&mut sink, data, max_frame_size).await;
-
-            // Bump received messages metric
-            received_messages
-                .get_or_create(&metrics::Message::new(&dialer, &receiver, channel))
-                .inc();
-        }
-    });
-
-    inbox
+    // Send a message over the link with receive timing.
+    fn send(
+        &mut self,
+        channel: Channel,
+        message: IoBuf,
+        receive_complete_at: SystemTime,
+    ) -> Result<(), Error> {
+        self.inbox
+            .send((channel, message, receive_complete_at))
+            .map_err(|_| Error::NetworkClosed)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

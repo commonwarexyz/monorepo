@@ -68,6 +68,13 @@ pub enum Message<P: PublicKey, E: Clock> {
         success_rate: Probability,
         result: oneshot::Sender<Result<(), Error>>,
     },
+    UpdateLink {
+        sender: P,
+        receiver: P,
+        sampler: Normal<f64>,
+        success_rate: Probability,
+        result: oneshot::Sender<Result<(), Error>>,
+    },
     RemoveLink {
         sender: P,
         receiver: P,
@@ -127,6 +134,7 @@ impl<P: PublicKey, E: Clock> std::fmt::Debug for Message<P, E> {
             Self::LimitBandwidth { .. } => f.debug_struct("LimitBandwidth").finish_non_exhaustive(),
             Self::LimitBacklog { .. } => f.debug_struct("LimitBacklog").finish_non_exhaustive(),
             Self::AddLink { .. } => f.debug_struct("AddLink").finish_non_exhaustive(),
+            Self::UpdateLink { .. } => f.debug_struct("UpdateLink").finish_non_exhaustive(),
             Self::RemoveLink { .. } => f.debug_struct("RemoveLink").finish_non_exhaustive(),
             Self::Block { from, to } => f
                 .debug_struct("Block")
@@ -193,6 +201,15 @@ pub struct Link {
     /// turn on the link and uses the sender's bandwidth, but no later message waits for it to
     /// arrive.
     pub success_rate: Probability,
+}
+
+impl Link {
+    /// Returns the distribution that message latencies, in milliseconds, are drawn from.
+    fn sampler(&self) -> Normal<f64> {
+        let latency_ms = self.latency.as_secs_f64() * 1000.0;
+        let jitter_ms = self.jitter.as_secs_f64() * 1000.0;
+        Normal::new(latency_ms, jitter_ms).unwrap()
+    }
 }
 
 /// Interface for modifying the simulated network.
@@ -304,9 +321,8 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
 
     /// Create a unidirectional link between two peers.
     ///
-    /// A pair has at most one link, and adding a second returns [Error::LinkExists]. To change
-    /// a link's settings, remove it and add it again. A message keeps the settings of the link
-    /// it was sent over.
+    /// A pair has at most one link, and adding a second returns [Error::LinkExists]. Use
+    /// [Oracle::update_link] to change the settings of a link in place.
     ///
     /// Link can be called before a peer is registered or bandwidth is specified.
     pub async fn add_link(&self, sender: P, receiver: P, config: Link) -> Result<(), Error> {
@@ -315,14 +331,32 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
             return Err(Error::LinkingSelf);
         }
 
-        // Convert Duration to milliseconds as f64 for the Normal distribution
-        let latency_ms = config.latency.as_secs_f64() * 1000.0;
-        let jitter_ms = config.jitter.as_secs_f64() * 1000.0;
-
-        // Create distribution
-        let sampler = Normal::new(latency_ms, jitter_ms).unwrap();
-
+        let sampler = config.sampler();
         request(&self.sender, move |result| Message::AddLink {
+            sender,
+            receiver,
+            sampler,
+            success_rate: config.success_rate,
+            result,
+        })
+        .await
+        .ok_or(Error::NetworkClosed)?
+    }
+
+    /// Change the latency, jitter and success rate of a unidirectional link between two peers.
+    ///
+    /// No message is lost and messages keep their order. A message the link has already accepted
+    /// keeps the latency and outcome drawn for it, and later messages use the new settings.
+    ///
+    /// If no link exists, this will return an error.
+    pub async fn update_link(&self, sender: P, receiver: P, config: Link) -> Result<(), Error> {
+        // Sanity checks
+        if sender == receiver {
+            return Err(Error::LinkingSelf);
+        }
+
+        let sampler = config.sampler();
+        request(&self.sender, move |result| Message::UpdateLink {
             sender,
             receiver,
             sampler,
@@ -335,8 +369,9 @@ impl<P: PublicKey, E: Clock> Oracle<P, E> {
 
     /// Remove a unidirectional link between two peers.
     ///
-    /// Messages the link has already accepted are not affected, including those still waiting to
-    /// be sent.
+    /// Removal ends the link the way a disconnect ends a connection. Every message the link has
+    /// not delivered is discarded, whether it waits, is being sent or has been sent, and the
+    /// bandwidth it was using is released. A link added for the pair later starts empty.
     ///
     /// If no link exists, this will return an error.
     pub async fn remove_link(&self, sender: P, receiver: P) -> Result<(), Error> {
