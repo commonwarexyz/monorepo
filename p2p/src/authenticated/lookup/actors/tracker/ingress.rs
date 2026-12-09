@@ -52,12 +52,18 @@ pub enum Message<C: PublicKey> {
     SubscribeBlocked { sender: ring::Sender<Set<C>> },
 
     /// Notify the tracker that a peer has been successfully connected.
+    ///
+    /// The tracker answers once it admits the connection. If it refuses the connection, the
+    /// channel is dropped.
     Connect {
         /// The public key of the peer.
         public_key: C,
 
         /// The mailbox of the peer actor.
         peer: peer::Mailbox,
+
+        /// One-shot channel answered on admission. Dropped if the connection is refused.
+        responder: oneshot::Sender<()>,
     },
 
     /// Request a list of dialable peers.
@@ -132,8 +138,17 @@ impl<C: PublicKey> Mailbox<C> {
     }
 
     /// Send a `Connect` message to the tracker.
-    pub(crate) fn connect(&self, public_key: C, peer: peer::Mailbox) -> Feedback {
-        self.0.enqueue(Message::Connect { public_key, peer })
+    ///
+    /// Returns `true` once the tracker admits the connection, and `false` if it refuses the
+    /// connection or is shut down.
+    pub(crate) async fn connect(&self, public_key: C, peer: peer::Mailbox) -> bool {
+        let (responder, receiver) = oneshot::channel();
+        let _ = self.0.enqueue(Message::Connect {
+            public_key,
+            peer,
+            responder,
+        });
+        receiver.await.is_ok()
     }
 
     /// Request dialable peers from the tracker.
