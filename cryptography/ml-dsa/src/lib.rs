@@ -1,9 +1,22 @@
 //! ML-DSA (FIPS 204) implementation of the [commonware_cryptography::Verifier] and
 //! [commonware_cryptography::Signer] traits.
 //!
-//! The crate implements FIPS 204 itself, on the vector instructions of `commonware-simd`. With the
-//! `std` feature it detects the CPU when it runs. On x86-64 it uses 512-bit vectors if the CPU has
-//! AVX-512 with GFNI, AVX-512IFMA, and SHA-NI, as Intel Ice Lake and AMD Zen 4 do, and 256-bit
+//! Three implementations of FIPS 204 back the crate, chosen by stability level and target. All of
+//! them derive the same keys and signatures from the same inputs and accept the same signatures.
+//!
+//! ```text
+//!   build                      backend                                    needs
+//!   ------------------------   ----------------------------------------   -----
+//!   WIP                        this crate, on commonware-simd             alloc
+//!   ALPHA, x86_64 or aarch64   aws-lc                                     std
+//!   ALPHA, any other target    the pure Rust ml-dsa crate (RustCrypto)    alloc
+//! ```
+//!
+//! Builds inside this repository include `WIP`, and dependents build at `ALPHA`.
+//!
+//! The implementation of this crate computes on the vector instructions of `commonware-simd`. With
+//! the `std` feature it detects the CPU when it runs. On x86-64 it uses 512-bit vectors if the CPU
+//! has AVX-512 with GFNI, AVX-512IFMA, and SHA-NI, as Intel Ice Lake and AMD Zen 4 do, and 256-bit
 //! vectors if the CPU has AVX2. On AArch64 it uses SVE2 or NEON. On any other CPU it uses scalar
 //! words. Without `std` it uses the instructions that the build enables. All of them give the same
 //! keys and signatures for the same inputs.
@@ -33,7 +46,7 @@
 //!
 //! # Timing
 //!
-//! Key generation and signing compute on a private key and on the masks of a signature with
+//! In the implementation of this crate, key generation and signing compute on a private key and on the masks of a signature with
 //! arithmetic whose time does not depend on their values. Key generation samples the private
 //! vectors by rejection, and its time depends on how many candidates it rejects, not on the ones it
 //! keeps. Signing draws masks until one passes the checks of FIPS 204, and its time depends on how
@@ -44,7 +57,9 @@
 //! # Zeroization
 //!
 //! Clones of a private key share one expansion, and the last clone to drop zeroizes the seed and
-//! the secret parts of the expansion. Key generation and signing zeroize the buffers that hold
+//! the secret parts of the expansion. The pure Rust backend does not wipe the intermediate values
+//! of key generation and signing from the stack. In the implementation of this crate, key
+//! generation and signing zeroize the buffers that hold
 //! seeds, private vectors, masks, and values computed from a mask. Signing leaves only what a
 //! signature reveals: the `z` and the hint of the attempt that passed, which the signature holds,
 //! and the `w1` of that attempt, which any verifier recomputes. Temporaries that the compiler
@@ -52,13 +67,20 @@
 //!
 //! # Example
 //! ```rust
-//! # #[cfg(not(any(
-//! #     commonware_stability_BETA,
-//! #     commonware_stability_GAMMA,
-//! #     commonware_stability_DELTA,
-//! #     commonware_stability_EPSILON,
-//! #     commonware_stability_RESERVED
-//! # )))] // ALPHA
+//! # #[cfg(all(
+//! #     any(
+//! #         feature = "std",
+//! #         not(any(target_arch = "x86_64", target_arch = "aarch64")),
+//! #         all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+//! #     ),
+//! #     not(any(
+//! #         commonware_stability_BETA,
+//! #         commonware_stability_GAMMA,
+//! #         commonware_stability_DELTA,
+//! #         commonware_stability_EPSILON,
+//! #         commonware_stability_RESERVED
+//! #     ))
+//! # ))] // ALPHA
 //! # {
 //! use commonware_cryptography::{Signer as _, Verifier as _};
 //! use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey};
@@ -88,35 +110,100 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-#[cfg(not(feature = "std"))]
+#[cfg(all(
+    not(feature = "std"),
+    any(
+        test,
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(
+            commonware_stability_WIP,
+            not(any(
+                commonware_stability_ALPHA,
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            ))
+        )
+    )
+))]
 extern crate alloc;
 
-// Modules containing #[macro_export] macros must use verbose cfg.
-// See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
-#[cfg(not(any(
-    commonware_stability_BETA,
-    commonware_stability_GAMMA,
-    commonware_stability_DELTA,
-    commonware_stability_EPSILON,
-    commonware_stability_RESERVED
-)))] // ALPHA
-pub mod certificate;
+// A build includes `WIP` when it sets `commonware_stability_WIP` and no higher level. Within an
+// `ALPHA` scope, which excludes the levels above `ALPHA`, that is
+// `all(commonware_stability_WIP, not(commonware_stability_ALPHA))`.
 
-commonware_macros::stability_scope!(ALPHA {
+// The implementation of this crate. Builds that include `WIP` sign and verify with it.
+commonware_macros::stability_scope!(WIP {
     mod native;
-    mod scheme;
-    pub use scheme::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, PublicKey, Signature, Variant};
-
-    // Tests compare this crate's implementation with aws-lc and with the `ml-dsa` crate.
-    #[cfg(all(
-        test,
-        feature = "std",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    mod aws_lc;
-    #[cfg(test)]
-    mod rustcrypto;
+    use native::Native as Selected;
 
     #[cfg(feature = "fuzz")]
     pub mod fuzz;
+});
+
+// Without the implementation of this crate, x86_64 and aarch64 sign and verify with aws-lc, which
+// needs `std`, and other targets with the `ml-dsa` crate. Tests compare the implementation of this
+// crate with both.
+commonware_macros::stability_scope!(ALPHA, cfg(all(
+    feature = "std",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(test, not(commonware_stability_WIP), commonware_stability_ALPHA)
+)) {
+    mod aws_lc;
+});
+commonware_macros::stability_scope!(ALPHA, cfg(all(
+    feature = "std",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(not(commonware_stability_WIP), commonware_stability_ALPHA)
+)) {
+    use aws_lc::AwsLc as Selected;
+});
+commonware_macros::stability_scope!(ALPHA, cfg(any(
+    test,
+    all(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        any(not(commonware_stability_WIP), commonware_stability_ALPHA)
+    )
+)) {
+    mod rustcrypto;
+});
+commonware_macros::stability_scope!(ALPHA, cfg(all(
+    any(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(test, not(feature = "std"))
+    ),
+    any(not(commonware_stability_WIP), commonware_stability_ALPHA)
+)) {
+    use rustcrypto::RustCrypto as Selected;
+});
+
+// Modules containing #[macro_export] macros must use verbose cfg.
+// See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
+#[cfg(all(
+    any(
+        feature = "std",
+        test,
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+    ),
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))] // ALPHA
+pub mod certificate;
+
+commonware_macros::stability_scope!(ALPHA, cfg(any(
+    feature = "std",
+    test,
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+)) {
+    mod scheme;
+    pub use scheme::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, PublicKey, Signature, Variant};
 });

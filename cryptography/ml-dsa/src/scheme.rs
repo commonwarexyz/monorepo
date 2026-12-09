@@ -1,4 +1,4 @@
-use crate::native::Native;
+use super::Selected;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
 use bytes::BufMut;
@@ -83,7 +83,7 @@ impl Variant for MlDsa44 {
 }
 
 impl private::Sealed for MlDsa44 {
-    type Backend = Native;
+    type Backend = Selected;
 }
 
 /// ML-DSA-65, NIST security category 3.
@@ -96,7 +96,7 @@ impl Variant for MlDsa65 {
 }
 
 impl private::Sealed for MlDsa65 {
-    type Backend = Native;
+    type Backend = Selected;
 }
 
 /// ML-DSA-87, NIST security category 5.
@@ -109,7 +109,7 @@ impl Variant for MlDsa87 {
 }
 
 impl private::Sealed for MlDsa87 {
-    type Backend = Native;
+    type Backend = Selected;
 }
 
 /// ML-DSA private key of the parameter set `V`.
@@ -436,7 +436,7 @@ mod tests {
     use super::*;
     #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     use crate::aws_lc;
-    use crate::{native, rustcrypto};
+    use crate::rustcrypto;
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_formatting::{from_hex, hex};
@@ -449,6 +449,9 @@ mod tests {
         Shake256,
         digest::{ExtendableOutput as _, Update as _, XofReader as _},
     };
+
+    /// Implementation of FIPS 204 that the crate signs and verifies with for `V`.
+    type Selected<V> = <V as private::Sealed>::Backend;
 
     const NAMESPACE: &[u8] = b"test-namespace";
     const MESSAGE: &[u8] = b"test-message";
@@ -781,10 +784,13 @@ mod tests {
     #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     backend_tests!(on_aws_lc, aws_lc::AwsLc);
     backend_tests!(on_rustcrypto, rustcrypto::RustCrypto);
-    backend_tests!(on_native, native::Native);
+    commonware_macros::stability_scope!(WIP {
+        backend_tests!(on_native, crate::native::Native);
+    });
 
-    /// Checks that the three backends derive the same keys, make the same signatures, and accept
-    /// and reject the same signatures and public keys.
+    /// Checks that aws-lc, the `ml-dsa` crate, and the backend that the crate selects derive the
+    /// same keys, make the same signatures, and accept and reject the same signatures and public
+    /// keys.
     ///
     /// A signature ends with its hint, the one part FIPS 204 must restrict to a single encoding:
     ///
@@ -805,7 +811,6 @@ mod tests {
     where
         aws_lc::AwsLc: Backend<V>,
         rustcrypto::RustCrypto: Backend<V>,
-        native::Native: Backend<V>,
     {
         let mut rng = TestRng::new(0);
         let mut swaps = 0;
@@ -815,16 +820,16 @@ mod tests {
             rng.fill_bytes(&mut seed);
             let (aws_key, public_key) = <aws_lc::AwsLc as Backend<V>>::expand(&seed);
             let (rust_key, rust_public_key) = <rustcrypto::RustCrypto as Backend<V>>::expand(&seed);
-            let (native_key, native_public_key) = <native::Native as Backend<V>>::expand(&seed);
+            let (selected_key, selected_public_key) = <Selected<V> as Backend<V>>::expand(&seed);
             assert_eq!(public_key, rust_public_key);
-            assert_eq!(public_key, native_public_key);
+            assert_eq!(public_key, selected_public_key);
             assert_eq!(
                 <aws_lc::AwsLc as Backend<V>>::encode(&aws_key),
                 <rustcrypto::RustCrypto as Backend<V>>::encode(&rust_key)
             );
             assert_eq!(
                 <aws_lc::AwsLc as Backend<V>>::encode(&aws_key),
-                <native::Native as Backend<V>>::encode(&native_key)
+                <Selected<V> as Backend<V>>::encode(&selected_key)
             );
 
             // The same key, context, and message yield the same signature and verify identically
@@ -839,7 +844,7 @@ mod tests {
                 );
                 assert_eq!(
                     sig,
-                    <native::Native as Backend<V>>::sign(&native_key, context, &message)
+                    <Selected<V> as Backend<V>>::sign(&selected_key, context, &message)
                 );
                 assert!(<aws_lc::AwsLc as Backend<V>>::verify(
                     &public_key,
@@ -853,7 +858,7 @@ mod tests {
                     &message,
                     &sig
                 ));
-                assert!(<native::Native as Backend<V>>::verify(
+                assert!(<Selected<V> as Backend<V>>::verify(
                     &public_key,
                     context,
                     &message,
@@ -878,7 +883,7 @@ mod tests {
                     &message,
                     &sig
                 ));
-                assert!(!<native::Native as Backend<V>>::verify(
+                assert!(!<Selected<V> as Backend<V>>::verify(
                     &public_key,
                     wrong_context,
                     &message,
@@ -902,7 +907,7 @@ mod tests {
                 );
                 assert_eq!(
                     accepted,
-                    <native::Native as Backend<V>>::verify(public_key, &[], &message, signature)
+                    <Selected<V> as Backend<V>>::verify(public_key, &[], &message, signature)
                 );
                 accepted
             };
@@ -992,7 +997,6 @@ mod tests {
     ) where
         aws_lc::AwsLc: Backend<V>,
         rustcrypto::RustCrypto: Backend<V>,
-        native::Native: Backend<V>,
     {
         // A SubjectPublicKeyInfo holds the algorithm's object identifier and the key as a bit
         // string with no unused bits
@@ -1066,13 +1070,13 @@ mod tests {
         ));
         assert_eq!(
             signature,
-            <native::Native as Backend<V>>::sign(
-                &<native::Native as Backend<V>>::decode(&signing_key),
+            <Selected<V> as Backend<V>>::sign(
+                &<Selected<V> as Backend<V>>::decode(&signing_key),
                 &[],
                 MESSAGE,
             )
         );
-        assert!(<native::Native as Backend<V>>::verify(
+        assert!(<Selected<V> as Backend<V>>::verify(
             &public_key,
             &[],
             MESSAGE,
@@ -1114,14 +1118,13 @@ mod tests {
     fn signs_at_bounds<V: Variant>(#[case] _variant: PhantomData<V>, #[case] messages: [u64; 4])
     where
         rustcrypto::RustCrypto: Backend<V>,
-        native::Native: Backend<V>,
     {
         let seed = [7u8; SEED_LENGTH];
         let (reference_key, _) = <rustcrypto::RustCrypto as Backend<V>>::expand(&seed);
-        let (key, _) = <native::Native as Backend<V>>::expand(&seed);
+        let (key, _) = <Selected<V> as Backend<V>>::expand(&seed);
         for message in messages.map(u64::to_le_bytes) {
             assert_eq!(
-                <native::Native as Backend<V>>::sign(&key, &[], &message),
+                <Selected<V> as Backend<V>>::sign(&key, &[], &message),
                 <rustcrypto::RustCrypto as Backend<V>>::sign(&reference_key, &[], &message)
             );
         }
@@ -1142,8 +1145,8 @@ mod tests {
         let signing_key = key_with_t0::<MlDsa44>(t0);
         let message = message.to_le_bytes();
         assert_eq!(
-            <native::Native as Backend<MlDsa44>>::sign(
-                &<native::Native as Backend<MlDsa44>>::decode(&signing_key),
+            <Selected<MlDsa44> as Backend<MlDsa44>>::sign(
+                &<Selected<MlDsa44> as Backend<MlDsa44>>::decode(&signing_key),
                 &[],
                 &message,
             ),
