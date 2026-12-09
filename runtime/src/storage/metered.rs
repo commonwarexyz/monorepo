@@ -81,6 +81,25 @@ impl<S> Storage<S> {
     pub const fn inner(&self) -> &S {
         &self.inner
     }
+
+    /// Forward an open transaction while metering the resulting blob.
+    pub(crate) async fn open_versioned_with<B>(
+        &self,
+        partition: &str,
+        open: impl std::future::Future<Output = Result<(B, u64, BlobVersion), Error>> + Send,
+    ) -> Result<(Blob<B>, u64, BlobVersion), Error> {
+        let (inner, len, blob_version) = open.await?;
+        self.metrics.open_blobs.inc();
+        Ok((
+            Blob {
+                inner,
+                partition: partition.into(),
+                metrics: self.metrics.clone(),
+            },
+            len,
+            blob_version,
+        ))
+    }
 }
 
 impl<S: crate::Storage> crate::Storage for Storage<S> {
@@ -92,18 +111,11 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, blob_version) =
-            self.inner.open_versioned(partition, name, versions).await?;
-        self.metrics.open_blobs.inc();
-        Ok((
-            Blob {
-                inner,
-                partition: partition.into(),
-                metrics: self.metrics.clone(),
-            },
-            len,
-            blob_version,
-        ))
+        self.open_versioned_with(
+            partition,
+            self.inner.open_versioned(partition, name, versions),
+        )
+        .await
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {

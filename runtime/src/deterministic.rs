@@ -1597,14 +1597,33 @@ impl crate::Storage for Context {
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         // A previous open whose handles are all gone is settled first: its unsynced mutations
         // either become durable, as the io_uring and Tokio backends make them, or are discarded.
+        // Retired buffers from settlement drop only after the namespace lock is released.
         let mut settled = None;
+        let audited = self.storage.inner();
         let opened = self.opens.open(
             partition,
             name,
-            || settled = Some(self.storage.inner().inner().settle_reopen(partition, name)),
-            self.storage.open_versioned(partition, name, versions),
-        )?;
-        let retired = self.storage.inner().inner().admit(partition, name);
+            || settled = Some(audited.inner().settle_reopen(partition, name)),
+            self.storage.open_versioned_with(
+                partition,
+                audited.open_versioned_with(
+                    partition,
+                    name,
+                    versions.clone(),
+                    audited
+                        .inner()
+                        .open_versioned_unsettled(partition, name, versions),
+                ),
+            ),
+        );
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(err) => {
+                drop(settled);
+                return Err(err);
+            }
+        };
+        let retired = audited.inner().admit(partition, name);
         let opened = opened.finish();
         drop(retired);
         drop(settled);
@@ -1613,17 +1632,20 @@ impl crate::Storage for Context {
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         let audited = self.storage.inner();
-        let retired = self.opens.remove(
+        let mut retired = crate::storage::faulty::Retired::default();
+        let result = self.opens.remove(
             partition,
             name,
             audited.remove_with(
                 partition,
                 name,
-                audited.inner().remove_retired(partition, name),
+                audited
+                    .inner()
+                    .remove_retired(partition, name, &mut retired),
             ),
-        )?;
+        );
         drop(retired);
-        Ok(())
+        result
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -2570,6 +2592,138 @@ mod tests {
                 assert_eq!(len, 0);
             },
         );
+    }
+
+    #[test]
+    fn test_reopen_flush_retires_crash_evidence_when_live_matches_durable() {
+        // Script the resize fault draw not to fail (u64::MAX) while still retaining it for crash
+        // replay (0), then let reopen_flush succeed (0).
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([u64::MAX, 0, 0]))
+            .with_storage_fault_config(
+                FaultConfig::in_call_order().reopen_flush(probability!(1.0)),
+            );
+        let ((), checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
+            let (blob, _) = context.open("flush", b"same").await.unwrap();
+            blob.write_at(0, b"aaaa", WriteOptions::SYNC).await.unwrap();
+
+            // Record an unsynced resize(2) as crash evidence, then restore live bytes to "aaaa"
+            // so live matches durable while crash evidence still holds Resize(2).
+            context.storage_fault_config().write().resize_rate = Some(ResizeConfig {
+                failure_rate: probability!(0.5),
+                partial_rate: probability!(0.0),
+            });
+            blob.resize(2).await.unwrap();
+            context.storage_fault_config().write().resize_rate = None;
+            blob.write_at(0, b"aaaa", WriteOptions::default())
+                .await
+                .unwrap();
+            drop(blob);
+
+            // Fail the reopen after settle_reopen so admit does not run. The reopen flush must
+            // still retire the earlier Resize(2) evidence.
+            context.storage_fault_config().write().open_rate = Some(probability!(1.0));
+            assert!(context.open("flush", b"same").await.is_err());
+        });
+        Runner::from(checkpoint).start(|context| async move {
+            *context.storage_fault_config().write() = FaultConfig::in_call_order();
+            let (blob, len) = context.open("flush", b"same").await.unwrap();
+            assert_eq!(len, 4);
+            let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
+            assert_eq!(read.coalesce().as_ref(), b"aaaa");
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::open_reopen("open_reopen")]
+    #[case::open_failed("open_failed")]
+    #[case::open_duplicate("open_duplicate")]
+    #[case::remove("remove")]
+    #[case::remove_failed("remove_failed")]
+    fn test_deferred_write_owner_releases_other_blob_on_namespace_ops(#[case] op: &'static str) {
+        struct Owner<B> {
+            data: Vec<u8>,
+            _blob: B,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl<B> AsRef<[u8]> for Owner<B> {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+
+        impl<B> Drop for Owner<B> {
+            fn drop(&mut self) {
+                self.released.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Script the first poll of write_at to defer (sample 0 < reorder_rate 0.5) so the write
+        // stays pending in accepted after its future is dropped.
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([0, u64::MAX, u64::MAX, u64::MAX]))
+            .with_storage_fault_config(
+                FaultConfig::default()
+                    .reorder(probability!(0.5))
+                    .reopen_flush(probability!(0.0)),
+            );
+        Runner::new(cfg).start(|context| async move {
+            let (a, _) = context.open("partition", b"a").await.unwrap();
+            let (b, _) = context.open("partition", b"b").await.unwrap();
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let payload = Bytes::from_owner(Owner {
+                data: b"saved".to_vec(),
+                _blob: b,
+                released: released.clone(),
+            });
+
+            // Poll once so the write is accepted and deferred, then drop its future.
+            {
+                let write = a.write_at(0, payload, WriteOptions::default());
+                futures::pin_mut!(write);
+                assert!(futures::poll!(write).is_pending());
+            }
+            assert!(!released.load(Ordering::SeqCst));
+
+            if op == "open_duplicate" {
+                // A rejected duplicate open must not settle the live blob's deferred write under
+                // the namespace lock.
+                assert!(matches!(
+                    context.open("partition", b"a").await,
+                    Err(Error::BlobAlreadyOpen(_, _))
+                ));
+                assert!(!released.load(Ordering::SeqCst));
+                a.sync().await.unwrap();
+                assert!(released.load(Ordering::SeqCst));
+                let _ = context.open("partition", b"b").await.unwrap();
+                return;
+            }
+
+            // Drop handle a so the namespace op settles its deferred write and drops Owner(b) only
+            // after releasing the namespace lock.
+            drop(a);
+            match op {
+                "open_reopen" => {
+                    let _ = context.open("partition", b"a").await.unwrap();
+                }
+                "open_failed" => {
+                    context.storage_fault_config().write().open_rate = Some(probability!(1.0));
+                    assert!(context.open("partition", b"a").await.is_err());
+                    context.storage_fault_config().write().open_rate = None;
+                }
+                "remove" => {
+                    context.remove("partition", Some(b"a")).await.unwrap();
+                }
+                "remove_failed" => {
+                    context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+                    assert!(context.remove("partition", Some(b"a")).await.is_err());
+                }
+                _ => unreachable!(),
+            }
+            assert!(released.load(Ordering::SeqCst));
+            let _ = context.open("partition", b"b").await.unwrap();
+        });
     }
 
     #[test]
