@@ -47,7 +47,8 @@ use core::{
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    iter, mem,
+    iter,
+    mem::{self, MaybeUninit},
     sync::{Arc, Weak},
 };
 use tracing::debug;
@@ -146,6 +147,19 @@ impl<V> Slot<V> {
     /// Takes this slot, leaving [`Slot::Keep`] in its place.
     const fn take(&mut self) -> Self {
         mem::replace(self, Self::Keep)
+    }
+
+    /// Clones this slot's mutation without modifying it: `Some(Some(v))` puts,
+    /// `Some(None)` deletes, and `None` keeps.
+    fn clone_mutation(&self) -> Option<Option<V>>
+    where
+        V: Clone,
+    {
+        match self {
+            Self::Keep => None,
+            Self::Put(value) => Some(Some(value.clone())),
+            Self::Delete => Some(None),
+        }
     }
 }
 
@@ -333,6 +347,212 @@ fn merge_by<T>(a: Vec<T>, b: Vec<T>, less: impl Fn(&T, &T) -> bool) -> Vec<T> {
     merged.extend(a);
     merged.extend(b);
     merged
+}
+
+/// Parallel version of [`merge_by`] that partitions two sorted vectors by pivot quantiles
+/// across `strategy`, merges disjoint ranges in parallel, and writes directly into the output.
+fn parallel_merge_by<T: Send + Sync, S: Strategy>(
+    mut a: Vec<T>,
+    mut b: Vec<T>,
+    less: impl Fn(&T, &T) -> bool + Sync,
+    strategy: &S,
+) -> Vec<T> {
+    if b.is_empty() {
+        return a;
+    }
+    if a.is_empty() {
+        return b;
+    }
+    const PARALLEL_MERGE_THRESHOLD: usize = 4096;
+    if a.len() + b.len() < PARALLEL_MERGE_THRESHOLD {
+        return merge_by(a, b, less);
+    }
+
+    let total_len = a.len() + b.len();
+    let a_longer = a.len() >= b.len();
+    let anchor_len = if a_longer { a.len() } else { b.len() };
+    let mut out: Vec<T> = Vec::with_capacity(total_len);
+    let out_uninit = &mut out.spare_capacity_mut()[..total_len];
+    strategy.run_batches(total_len, NonZeroUsize::MIN, 1, |batches| {
+        batches.map_collect_vec(
+            |ranges| {
+                let mut a_pts: Vec<usize> = Vec::with_capacity(ranges.len());
+                let mut b_pts: Vec<usize> = Vec::with_capacity(ranges.len());
+                let n_ranges = ranges.len();
+                for idx in 1..n_ranges {
+                    let pos = (idx * anchor_len) / n_ranges;
+                    if pos > 0 && pos < anchor_len {
+                        let pivot = if a_longer { &a[pos] } else { &b[pos] };
+                        let ai = a.partition_point(|x| less(x, pivot));
+                        let bi = b.partition_point(|y| less(y, pivot));
+                        if a_pts.last().copied().unwrap_or(0) <= ai
+                            && b_pts.last().copied().unwrap_or(0) <= bi
+                        {
+                            a_pts.push(ai);
+                            b_pts.push(bi);
+                        }
+                    }
+                }
+                let mut parts: Vec<(Vec<T>, Vec<T>)> = Vec::with_capacity(a_pts.len() + 1);
+                for (&ai, &bi) in a_pts.iter().zip(b_pts.iter()).rev() {
+                    let a_tail = a.split_off(ai);
+                    let b_tail = b.split_off(bi);
+                    parts.push((a_tail, b_tail));
+                }
+                parts.push((a, b));
+                parts.reverse();
+
+                let mut rest = out_uninit;
+                let mut jobs = Vec::with_capacity(parts.len());
+                for (pa, pb) in parts {
+                    let (dst, tail) = rest.split_at_mut(pa.len() + pb.len());
+                    rest = tail;
+                    jobs.push((pa, pb, dst));
+                }
+                assert!(rest.is_empty(), "merge parts must cover output");
+                jobs
+            },
+            |(pa, pb, dst)| {
+                let mut a_it = pa.into_iter().peekable();
+                let mut b_it = pb.into_iter().peekable();
+                let mut idx = 0usize;
+                while let (Some(x), Some(y)) = (a_it.peek(), b_it.peek()) {
+                    if less(x, y) {
+                        dst[idx].write(a_it.next().expect("peeked"));
+                    } else {
+                        dst[idx].write(b_it.next().expect("peeked"));
+                    }
+                    idx += 1;
+                }
+                for x in a_it {
+                    dst[idx].write(x);
+                    idx += 1;
+                }
+                for y in b_it {
+                    dst[idx].write(y);
+                    idx += 1;
+                }
+                assert_eq!(idx, dst.len(), "merge worker must initialize every output slot");
+            },
+        )
+    });
+    // SAFETY: `jobs` partitioned `out.spare_capacity_mut()[..total_len]` into disjoint slices
+    // whose lengths equal `pa.len() + pb.len()`, and every worker asserted full initialization.
+    unsafe {
+        out.set_len(total_len);
+    }
+    out
+}
+
+/// Compute `ancestor_base_locs` in parallel across `strategy` by partitioning the sorted
+/// ancestor and dropped diffs on key quantiles, then running `DiffMerge` + `DiffCursors`
+/// independently on each disjoint key interval.
+fn compute_ancestor_base_locs<K: Ord + Clone + Send + Sync, F: Family, S: Strategy>(
+    ancestor_diffs: &[Arc<DiffVec<K, F>>],
+    dropped_diffs: &[Arc<DiffVec<K, F>>],
+    strategy: &S,
+) -> AncestorBaseLocs<K, F> {
+    if dropped_diffs.iter().all(|d| d.is_empty()) || ancestor_diffs.iter().all(|d| d.is_empty()) {
+        return Vec::new();
+    }
+    let total_anc: usize = ancestor_diffs.iter().map(|d| d.len()).sum();
+    const PARALLEL_ABL_THRESHOLD: usize = 4096;
+    if total_anc < PARALLEL_ABL_THRESHOLD {
+        let mut dropped = DiffCursors::new(dropped_diffs.iter().map(|d| d.as_slice()));
+        return DiffMerge::new(ancestor_diffs.iter().map(|d| d.as_slice()))
+            .filter_map(|(key, _)| dropped.resolve(key).map(|entry| (key.clone(), entry.loc())))
+            .collect();
+    }
+
+    fn slice_range<'a, K: Ord, F: Family>(
+        d: &'a [(K, DiffEntry<F>)],
+        lo: Option<&K>,
+        hi: Option<&K>,
+    ) -> &'a [(K, DiffEntry<F>)] {
+        let start = lo.map_or(0, |k| d.partition_point(|(x, _)| x < k));
+        let end = hi.map_or(d.len(), |k| d.partition_point(|(x, _)| x < k));
+        &d[start..end]
+    }
+
+    // Use the longest ancestor diff as the quantile anchor for balanced key intervals.
+    let anchor = ancestor_diffs
+        .iter()
+        .max_by_key(|d| d.len())
+        .expect("non-empty ancestor_diffs");
+    let parts: Vec<AncestorBaseLocs<K, F>> =
+        strategy.run_batches(total_anc, NonZeroUsize::MIN, 1, |batches| {
+            batches.map_collect_vec(
+                |ranges| {
+                    let n_ranges = ranges.len();
+                    let mut pivots: Vec<&K> = Vec::with_capacity(n_ranges);
+                    for idx in 1..n_ranges {
+                        let pos = (idx * anchor.len()) / n_ranges;
+                        if pos > 0 && pos < anchor.len() {
+                            let k = &anchor[pos].0;
+                            if pivots.last().is_none_or(|prev| *prev < k) {
+                                pivots.push(k);
+                            }
+                        }
+                    }
+                    let num_parts = pivots.len() + 1;
+                    (0..num_parts)
+                        .map(|p| {
+                            let lo = (p > 0).then(|| pivots[p - 1]);
+                            let hi = (p + 1 < num_parts).then(|| pivots[p]);
+                            (lo, hi)
+                        })
+                        .collect::<Vec<_>>()
+                },
+                |(lo, hi)| {
+                    let mut dropped = DiffCursors::new(
+                        dropped_diffs
+                            .iter()
+                            .map(|d| slice_range(d.as_slice(), lo, hi)),
+                    );
+                    DiffMerge::new(
+                        ancestor_diffs
+                            .iter()
+                            .map(|d| slice_range(d.as_slice(), lo, hi)),
+                    )
+                    .filter_map(|(key, _)| {
+                        dropped.resolve(key).map(|entry| (key.clone(), entry.loc()))
+                    })
+                    .collect()
+                },
+            )
+        });
+
+    if parts.len() == 1 {
+        return parts.into_iter().next().expect("one part");
+    }
+    let total_out: usize = parts.iter().map(Vec::len).sum();
+    if total_out == 0 {
+        return Vec::new();
+    }
+    let mut out: AncestorBaseLocs<K, F> = Vec::with_capacity(total_out);
+    let out_uninit = &mut out.spare_capacity_mut()[..total_out];
+    let mut rest = out_uninit;
+    let mut jobs = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (dst, tail) = rest.split_at_mut(part.len());
+        rest = tail;
+        jobs.push((part, dst));
+    }
+    assert!(rest.is_empty(), "ancestor_base_locs parts must cover output");
+    strategy.map_collect_vec(jobs, |(part, dst)| {
+        let mut written = 0usize;
+        for (slot, item) in dst.iter_mut().zip(part) {
+            slot.write(item);
+            written += 1;
+        }
+        assert_eq!(written, dst.len(), "part length must match output slice");
+    });
+    // SAFETY: `jobs` partitioned `out.spare_capacity_mut()[..total_out]` into disjoint slices
+    // matching each `part.len()`, and every worker asserted full initialization.
+    unsafe {
+        out.set_len(total_out);
+    }
+    out
 }
 
 /// Where this batch's inherited state comes from.
@@ -682,6 +902,7 @@ fn locate<F: Family, D: Digest, U: update::Update, S: Strategy>(
 /// outcomes as the interleaved sequential walk, which lets the per-candidate work run sharded
 /// across the strategy pool. Decisions that change other keys' entries are emitted after the
 /// walk.
+#[derive(Clone, Copy)]
 enum Move<F: Family> {
     /// The key has a diff entry at this index; rewrite it in place.
     Existing {
@@ -690,6 +911,23 @@ enum Move<F: Family> {
     },
     /// The key has no diff entry; stage a new one.
     New { base_old_loc: Option<Location<F>> },
+}
+
+/// Look up an active update operation in newest-first retained ancestor operation chunks.
+#[inline]
+fn update_in_chunks<'a, F: Family, U: update::Update>(
+    chunks: &[(u64, &'a [Operation<F, U>])],
+    loc: Location<F>,
+) -> &'a U {
+    for &(base, items) in chunks {
+        if *loc >= base {
+            let Operation::Update(update) = &items[(*loc - base) as usize] else {
+                unreachable!("an active diff entry must reference an update");
+            };
+            return update;
+        }
+    }
+    unreachable!("retained diff must have retained operations")
 }
 
 /// Streaming equivalent of [`resolve_in_ancestors`] for an ascending sequence of queries:
@@ -1227,10 +1465,12 @@ where
 
     /// Classify the operation on `key` at `loc` against the key-sorted batch `diff` and the
     /// ancestor diffs: `None` when it is not its key's active update, else how it moves (see
-    /// [`Move`]).
+    /// [`Move`]). `anc_bounds` holds `(batch_base, batch_end)` for each ancestor in
+    /// `self.ancestors` so locations owned by an ancestor skip searching older ancestors.
     fn classify(
         &self,
         diff: &DiffSlice<U::Key, F>,
+        anc_bounds: &[(u64, u64)],
         loc: Location<F>,
         key: &U::Key,
     ) -> Option<Move<F>> {
@@ -1240,9 +1480,36 @@ where
                 base_old_loc: diff[idx].1.base_old_loc(),
             }),
             Ok(_) => None,
-            Err(_) => locate(&self.ancestors, loc, key).map(|sloc| Move::New {
-                base_old_loc: sloc.superseded(self.db_state.size),
-            }),
+            Err(_) => {
+                let sloc = if *loc >= *self.db_state.size {
+                    let mut owner = None;
+                    for (i, &(base, end)) in anc_bounds.iter().enumerate() {
+                        if *loc >= base && *loc < end {
+                            owner = Some(i);
+                            break;
+                        }
+                    }
+                    if let Some(owner_idx) = owner {
+                        for younger in &self.ancestors[..owner_idx] {
+                            if lookup_sorted(younger.diff.as_slice(), key).is_some() {
+                                return None;
+                            }
+                        }
+                        let entry = lookup_sorted(self.ancestors[owner_idx].diff.as_slice(), key)?;
+                        (entry.loc() == Some(loc)).then(|| StagedLoc::Ancestor {
+                            loc,
+                            base_old_loc: entry.base_old_loc(),
+                        })?
+                    } else {
+                        locate(&self.ancestors, loc, key)?
+                    }
+                } else {
+                    locate(&self.ancestors, loc, key)?
+                };
+                Some(Move::New {
+                    base_old_loc: sloc.superseded(self.db_state.size),
+                })
+            }
         }
     }
 
@@ -1350,12 +1617,29 @@ where
         let runs = active_keys > 0 && walk.entries > 0;
         let mut inactive = Vec::new();
         if runs {
+            superseded_locs.push(self.db_state.size - 1);
             if !superseded_locs.is_sorted_by(|a, b| a < b) {
                 strategy.sort_unstable_by(&mut superseded_locs, |a, b| a.cmp(b));
+                superseded_locs.dedup();
             }
-            superseded_locs.push(self.db_state.size - 1);
             inactive = superseded_locs;
         }
+
+        // Precompute (batch_base, batch_end) bounds for each ancestor so classify() skips older
+        // ancestor diffs when locating an in-memory operation.
+        let anc_bounds: Vec<(u64, u64)> = self
+            .ancestors
+            .iter()
+            .enumerate()
+            .map(|(i, batch)| {
+                let batch_base = self
+                    .ancestors
+                    .get(i + 1)
+                    .map_or(*self.db_state.size, |b| b.journal_batch.size());
+                (batch_base, batch.journal_batch.size())
+            })
+            .collect();
+        let always_keeps = !evicts && policy.always_keeps();
 
         let mut decided = Vec::new();
         let mut scan = walk.floor;
@@ -1404,8 +1688,184 @@ where
                 split,
                 strategy,
                 |loc| self.peek_uncommitted(*loc, ops),
-                |loc, op| op.key().and_then(|key| self.classify(diff, *loc, key)),
+                |loc, op| {
+                    op.key()
+                        .and_then(|key| self.classify(diff, &anc_bounds, *loc, key))
+                },
             );
+
+            if always_keeps {
+                // Fast parallel relocation for stateless always-keep policies: determine the exact
+                // accepted prefix in location order, then pack updates and diff entries in parallel.
+                let mut accepted: Vec<(usize, Location<F>, Move<F>)> =
+                    Vec::with_capacity(walk.entries.min(round.candidates.len()));
+                let mut stop_walk = false;
+                for (at, (&loc, mv)) in
+                    zip_eq(&round.candidates, moves.into_iter().flatten()).enumerate()
+                {
+                    let Some(mv) = mv else {
+                        continue;
+                    };
+                    if !walk.reach(loc) {
+                        stop_walk = true;
+                        break;
+                    }
+                    accepted.push((at, loc, mv));
+                    walk.decide();
+                    if walk.entries == 0 {
+                        stop_walk = true;
+                        break;
+                    }
+                }
+
+                let mut shard_ends = Vec::with_capacity(round.committed.len());
+                let mut acc_len = 0usize;
+                for s in &round.committed {
+                    acc_len += s.len();
+                    shard_ends.push(acc_len);
+                }
+
+                if accepted.len() >= 1024 {
+                    let base_out = walked.next_loc();
+                    let n_acc = accepted.len();
+                    let n_new = accepted
+                        .iter()
+                        .filter(|(_, _, mv)| matches!(mv, Move::New { .. }))
+                        .count();
+                    let old_ops_len = walked.ops.len();
+                    let old_floor_len = walked.floor_diff.len();
+                    walked.ops.reserve(n_acc);
+                    walked.floor_diff.reserve(n_new);
+
+                    // Split walked.ops into immutable read prefix (0..old_ops_len, needed if an
+                    // accepted candidate lies in this batch's own writes) and disjoint uninit tail.
+                    let (ops_init_ptr, ops_tail_uninit) = {
+                        let ptr = walked.ops.as_mut_ptr();
+                        // SAFETY: `old_ops_len + n_acc <= walked.ops.capacity()`. The prefix
+                        // `0..old_ops_len` is initialized and read-only, while the disjoint suffix
+                        // `old_ops_len..old_ops_len + n_acc` is exclusively written by workers.
+                        unsafe {
+                            (
+                                core::slice::from_raw_parts(ptr, old_ops_len),
+                                core::slice::from_raw_parts_mut(
+                                    ptr.add(old_ops_len).cast::<MaybeUninit<Operation<F, U>>>(),
+                                    n_acc,
+                                ),
+                            )
+                        }
+                    };
+                    let floor_tail_uninit = &mut walked.floor_diff.spare_capacity_mut()[..n_new];
+                    let committed = &round.committed;
+                    let existing_parts: Vec<Vec<(usize, DiffEntry<F>)>> = strategy.run_batches(
+                        n_acc,
+                        NonZeroUsize::MIN,
+                        1,
+                        |batches| {
+                            batches.map_collect_vec(
+                                |ranges| {
+                                    let mut ops_rest = ops_tail_uninit;
+                                    let mut floor_rest = floor_tail_uninit;
+                                    let mut jobs = Vec::with_capacity(ranges.len());
+                                    for range in ranges {
+                                        let r_new = if n_new == n_acc {
+                                            range.len()
+                                        } else {
+                                            accepted[range.clone()]
+                                                .iter()
+                                                .filter(|(_, _, mv)| matches!(mv, Move::New { .. }))
+                                                .count()
+                                        };
+                                        let (o_dst, o_tail) = ops_rest.split_at_mut(range.len());
+                                        ops_rest = o_tail;
+                                        let (f_dst, f_tail) = floor_rest.split_at_mut(r_new);
+                                        floor_rest = f_tail;
+                                        jobs.push((range, o_dst, f_dst));
+                                    }
+                                    assert!(ops_rest.is_empty(), "ops ranges must cover n_acc");
+                                    assert!(floor_rest.is_empty(), "floor ranges must cover n_new");
+                                    jobs
+                                },
+                                |(range, o_dst, f_dst)| {
+                                    let mut l_existing = Vec::new();
+                                    let mut f_idx = 0usize;
+                                    for (offset, &(at, loc, mv)) in
+                                        accepted[range.clone()].iter().enumerate()
+                                    {
+                                        let out_loc = base_out + (range.start + offset) as u64;
+                                        let op_ref = if at < split {
+                                            let s_idx = shard_ends.partition_point(|&e| e <= at);
+                                            let prev = if s_idx == 0 {
+                                                0
+                                            } else {
+                                                shard_ends[s_idx - 1]
+                                            };
+                                            &committed[s_idx][at - prev]
+                                        } else {
+                                            self.peek_uncommitted(loc, ops_init_ptr)
+                                        };
+                                        let Operation::Update(update) = op_ref else {
+                                            unreachable!("active operations are updates")
+                                        };
+                                        match mv {
+                                            Move::Existing { idx, base_old_loc } => {
+                                                l_existing.push((
+                                                    idx,
+                                                    DiffEntry::Active {
+                                                        loc: out_loc,
+                                                        base_old_loc,
+                                                    },
+                                                ));
+                                            }
+                                            Move::New { base_old_loc } => {
+                                                f_dst[f_idx].write((
+                                                    update.key().clone(),
+                                                    DiffEntry::Active {
+                                                        loc: out_loc,
+                                                        base_old_loc,
+                                                    },
+                                                ));
+                                                f_idx += 1;
+                                            }
+                                        }
+                                        o_dst[offset].write(Operation::Update(update.clone()));
+                                    }
+                                    assert_eq!(f_idx, f_dst.len(), "floor_diff slice must be full");
+                                    l_existing
+                                },
+                            )
+                        },
+                    );
+                    // SAFETY: Every worker initialized all slots in its disjoint `o_dst` and
+                    // `f_dst` slices covering `n_acc` ops and `n_new` floor_diff entries.
+                    unsafe {
+                        walked.ops.set_len(old_ops_len + n_acc);
+                        walked.floor_diff.set_len(old_floor_len + n_new);
+                    }
+                    for l_existing in existing_parts {
+                        for (idx, entry) in l_existing {
+                            walked.diff[idx].1 = entry;
+                        }
+                    }
+                } else {
+                    for (at, loc, mv) in accepted {
+                        let op = if at < split {
+                            let s_idx = shard_ends.partition_point(|&e| e <= at);
+                            let prev = if s_idx == 0 { 0 } else { shard_ends[s_idx - 1] };
+                            round.committed[s_idx][at - prev].clone()
+                        } else {
+                            self.peek_uncommitted(loc, &walked.ops).clone()
+                        };
+                        let Operation::Update(update) = op else {
+                            unreachable!("active operations are updates")
+                        };
+                        self.relocate(walked, update, mv);
+                    }
+                }
+                if stop_walk {
+                    break 'walk;
+                }
+                continue;
+            }
 
             // The round decides at most its candidates, the remaining entries, and the active
             // keys not yet decided.
@@ -1545,11 +2005,27 @@ where
             diff_merge = Some(db.strategy().spawn(merge_len, move |strategy| {
                 let mut floor_diff = floor_diff;
                 strategy.sort_unstable_by(&mut floor_diff, |a, b| a.0.cmp(&b.0));
-                let diff = merge_by(diff, floor_diff, |a, b| a.0 < b.0);
+                let diff = parallel_merge_by(diff, floor_diff, |a, b| a.0 < b.0, &strategy);
                 assert!(diff.is_sorted_by(|a, b| a.0 < b.0));
                 diff
             }));
             diff = Vec::new();
+        }
+
+        // A retained ancestor's `base_old_loc` traces back to the recorded database boundary its
+        // chain was created on. It depends only on `self.ancestors`, so compute it in parallel
+        // and overlap it with journal merkleization.
+        let ancestor_diffs: Vec<_> = self.ancestors.iter().map(|a| Arc::clone(&a.diff)).collect();
+        let mut abl_job = None;
+        if let Some(oldest) = self.ancestors.last()
+            && !oldest.ancestor_diffs.iter().all(|d| d.is_empty())
+        {
+            let anc_for_abl = ancestor_diffs.clone();
+            let dropped_for_abl = oldest.ancestor_diffs.clone();
+            let abl_work: usize = anc_for_abl.iter().map(|d| d.len()).sum();
+            abl_job = Some(db.strategy().spawn(abl_work, move |strategy| {
+                compute_ancestor_base_locs(&anc_for_abl, &dropped_for_abl, &strategy)
+            }));
         }
 
         // Commit operation.
@@ -1572,26 +2048,10 @@ where
         if let Some(job) = diff_merge.take() {
             diff = job.await;
         }
-
-        // A retained ancestor's `base_old_loc` traces back to the recorded database boundary its
-        // chain was created on. If older ancestors have since become unreachable, resolve keys
-        // touched on both sides of the effective boundary to their location after those
-        // ancestors. Keeping only the intersection avoids retaining their diffs.
-        let ancestor_base_locs = self.ancestors.last().map_or_else(Vec::new, |oldest| {
-            if oldest.ancestor_diffs.iter().all(|diff| diff.is_empty()) {
-                return Vec::new();
-            }
-            let mut dropped =
-                DiffCursors::new(oldest.ancestor_diffs.iter().map(|diff| diff.as_slice()));
-            DiffMerge::new(
-                self.ancestors
-                    .iter()
-                    .map(|ancestor| ancestor.diff.as_slice()),
-            )
-            .filter_map(|(key, _)| dropped.resolve(key).map(|entry| (key.clone(), entry.loc())))
-            .collect()
-        });
-        let ancestor_diffs: Vec<_> = self.ancestors.iter().map(|a| Arc::clone(&a.diff)).collect();
+        let ancestor_base_locs = match abl_job {
+            Some(job) => job.await,
+            None => Vec::new(),
+        };
         let ancestors: Vec<_> = self.ancestors.iter().map(|a| a.commitment()).collect();
 
         let batch = Arc::new(MerkleizedBatch {
@@ -1784,19 +2244,56 @@ where
         // Puts and deletes in location-resolved slots are collected as `(location, slot)` pairs in
         // `order`, and the rest fall back to batch mutations. Mutations are inserted in slot order,
         // so a key staged in several unresolved slots takes its last put or delete.
-        let mut order: Vec<(Location<F>, usize)> = Vec::with_capacity(slots.len());
-        for slot in 0..slots.len() {
-            if slots[slot].is_keep() {
-                continue;
+        const PARALLEL_RESOLVE_THRESHOLD: usize = 4096;
+        let mut order: Vec<(Location<F>, usize)>;
+        if slots.len() < PARALLEL_RESOLVE_THRESHOLD {
+            order = Vec::with_capacity(slots.len());
+            for slot in 0..slots.len() {
+                if slots[slot].is_keep() {
+                    continue;
+                }
+                if let Some((sloc, _)) = &resolutions[slot] {
+                    order.push((sloc.loc(), slot));
+                } else {
+                    let value = slots[slot]
+                        .take()
+                        .into_mutation()
+                        .expect("a slot that is not kept must put or delete");
+                    mutations.insert(keys[slot].clone(), value);
+                }
             }
-            if let Some((sloc, _)) = &resolutions[slot] {
-                order.push((sloc.loc(), slot));
-            } else {
-                let value = slots[slot]
-                    .take()
-                    .into_mutation()
-                    .expect("a slot that is not kept must put or delete");
-                mutations.insert(keys[slot].clone(), value);
+        } else {
+            let parts = strategy.run_batches(slots.len(), NonZeroUsize::MIN, 1, |batches| {
+                batches.map_collect_vec(
+                    |ranges| ranges,
+                    |range| {
+                        let mut l_order = Vec::with_capacity(range.len());
+                        let mut l_unresolved = Vec::new();
+                        for slot in range {
+                            if slots[slot].is_keep() {
+                                continue;
+                            }
+                            if let Some((sloc, _)) = &resolutions[slot] {
+                                l_order.push((sloc.loc(), slot));
+                            } else {
+                                l_unresolved.push(slot);
+                            }
+                        }
+                        (l_order, l_unresolved)
+                    },
+                )
+            });
+            let total_order: usize = parts.iter().map(|(o, _)| o.len()).sum();
+            order = Vec::with_capacity(total_order);
+            for (l_order, l_unresolved) in parts {
+                order.extend(l_order);
+                for slot in l_unresolved {
+                    let value = slots[slot]
+                        .take()
+                        .into_mutation()
+                        .expect("a slot that is not kept must put or delete");
+                    mutations.insert(keys[slot].clone(), value);
+                }
             }
         }
 
@@ -1820,40 +2317,109 @@ where
             order.retain(|&(_, slot)| !unstaged_keys.contains(&keys[slot]));
         }
 
-        // Move each winning slot's resolution and value into the staged updates in location order.
+        // Gather each winning slot's resolution and value into the staged updates in location order.
         // Location order jumps between slots, so the gather prefetches each slot's key, resolution,
-        // and `slots` entry `GATHER_PREFETCH_DISTANCE` entries ahead of its move.
+        // and `slots` entry `GATHER_PREFETCH_DISTANCE` entries ahead.
         //
         // A staged delete also writes a batch delete when a collision sibling can hold its
         // predecessor link, as [`StagedUpdates`] describes. No other staged write shares a key
-        // with a mutation: a key the batch wrote before staging resolves through that mutation in
-        // every slot, as [`StagedResolution`] describes, and the mutations this call inserts
-        // belong to unresolved keys.
+        // with a mutation.
         let mut staged_updates: StagedUpdates<F, U> = Vec::with_capacity(order.len());
-        let mut ahead = Lookahead::new(GATHER_PREFETCH_DISTANCE);
-        let mut gather = order.into_iter();
-        loop {
-            if prefetch::ENABLED {
-                for &(_, slot) in ahead.advance(gather.as_slice()) {
-                    prefetch::prefetch(&keys[slot]);
-                    prefetch::prefetch(&resolutions[slot]);
-                    prefetch::prefetch(&slots[slot]);
+        if order.len() < PARALLEL_RESOLVE_THRESHOLD {
+            let mut ahead = Lookahead::new(GATHER_PREFETCH_DISTANCE);
+            let mut gather = order.into_iter();
+            loop {
+                if prefetch::ENABLED {
+                    for &(_, slot) in ahead.advance(gather.as_slice()) {
+                        prefetch::prefetch(&keys[slot]);
+                        prefetch::prefetch(&resolutions[slot]);
+                        prefetch::prefetch(&slots[slot]);
+                    }
+                }
+                let Some((_, slot)) = gather.next() else {
+                    break;
+                };
+                let value = slots[slot]
+                    .take()
+                    .into_mutation()
+                    .expect("a staged update must put or delete");
+                let (sloc, payload) = resolutions[slot]
+                    .take()
+                    .expect("a staged update must have a resolution");
+                if value.is_none() && U::SIBLINGS {
+                    mutations.insert(keys[slot].clone(), None);
+                }
+                staged_updates.push((keys[slot].clone(), sloc, payload, value));
+            }
+        } else {
+            let total = order.len();
+            let dst_uninit = &mut staged_updates.spare_capacity_mut()[..total];
+            let keys_ref = &keys;
+            let res_ref = &resolutions;
+            let slots_ref = &slots;
+            let delete_parts: Vec<Vec<U::Key>> =
+                strategy.run_batches(total, NonZeroUsize::MIN, 1, |batches| {
+                    batches.map_collect_vec(
+                        |ranges| {
+                            let mut rest = dst_uninit;
+                            let mut jobs = Vec::with_capacity(ranges.len());
+                            for range in ranges {
+                                let (dst, tail) = rest.split_at_mut(range.len());
+                                rest = tail;
+                                jobs.push((range, dst));
+                            }
+                            assert!(rest.is_empty(), "staged gather slices must cover total");
+                            jobs
+                        },
+                        |(range, dst)| {
+                            let sub = &order[range];
+                            let mut local_deletes: Vec<U::Key> = Vec::new();
+                            let mut ahead = Lookahead::new(GATHER_PREFETCH_DISTANCE);
+                            let mut iter = sub.iter();
+                            let mut idx = 0usize;
+                            loop {
+                                if prefetch::ENABLED {
+                                    for &(_, slot) in ahead.advance(iter.as_slice()) {
+                                        prefetch::prefetch(&keys_ref[slot]);
+                                        prefetch::prefetch(&res_ref[slot]);
+                                        prefetch::prefetch(&slots_ref[slot]);
+                                    }
+                                }
+                                let Some(&(_, slot)) = iter.next() else {
+                                    break;
+                                };
+                                let value = slots_ref[slot]
+                                    .clone_mutation()
+                                    .expect("a staged update must put or delete");
+                                let (sloc, payload) = res_ref[slot]
+                                    .as_ref()
+                                    .expect("a staged update must have a resolution");
+                                if value.is_none() && U::SIBLINGS {
+                                    local_deletes.push(keys_ref[slot].clone());
+                                }
+                                dst[idx].write((
+                                    keys_ref[slot].clone(),
+                                    *sloc,
+                                    payload.clone(),
+                                    value,
+                                ));
+                                idx += 1;
+                            }
+                            assert_eq!(idx, dst.len(), "staged gather worker must fill slice");
+                            local_deletes
+                        },
+                    )
+                });
+            // SAFETY: `jobs` partitioned `staged_updates.spare_capacity_mut()[..total]` into
+            // disjoint slices and every worker asserted full initialization.
+            unsafe {
+                staged_updates.set_len(total);
+            }
+            for local_deletes in delete_parts {
+                for key in local_deletes {
+                    mutations.insert(key, None);
                 }
             }
-            let Some((_, slot)) = gather.next() else {
-                break;
-            };
-            let value = slots[slot]
-                .take()
-                .into_mutation()
-                .expect("a staged update must put or delete");
-            let (sloc, payload) = resolutions[slot]
-                .take()
-                .expect("a staged update must have a resolution");
-            if value.is_none() && U::SIBLINGS {
-                mutations.insert(keys[slot].clone(), None);
-            }
-            staged_updates.push((keys[slot].clone(), sloc, payload, value));
         }
         mutations.extend(unstaged);
         (mutations, staged_updates)
@@ -2228,35 +2794,135 @@ where
         self.mutations.is_empty() && self.base.parent().is_none()
     }
 
-    /// Resolve keys against this batch's mutations and ancestor diffs, returning partial
-    /// results and the unresolved slots that still need database reads.
-    ///
-    /// `on_update` is invoked for each slot an ancestor's update resolves, with the slot, its
-    /// resolved location and the update, so staged reads can record ancestor resolutions. Slots
-    /// resolved by this batch's mutations or by an ancestor's deletion do not report.
+    /// Resolve `keys` in parallel against this batch's mutations and reachable ancestor diffs.
+    /// When `resolutions` is `Some`, records each ancestor-resolved slot's `(StagedLoc, Cached)`
+    /// directly in place on the worker threads.
     fn resolve_uncommitted_reads<'a>(
         &self,
-        keys: &'a [impl Borrow<U::Key>],
+        keys: &'a [impl Borrow<U::Key> + Sync],
         strategy: &S,
         db_size: Location<F>,
-        mut on_update: impl FnMut(usize, StagedLoc<F>, &U),
+        mut resolutions: Option<&mut [StagedResolution<F, U>]>,
     ) -> UncommittedReadResolution<'a, U::Key, U::Value> {
         let parent = self.base.parent();
         let diffs: Vec<_> =
             parent.map_or_else(Vec::new, |parent| parent.read_diffs(db_size).collect());
-        resolve_reads(
-            keys,
-            |key| self.mutations.get(key).cloned(),
-            &diffs,
-            strategy,
-            |slot, loc, base_old_loc| {
-                let update = parent
-                    .expect("a batch that reads ancestor diffs must have a parent")
-                    .update_at(loc);
-                on_update(slot, StagedLoc::Ancestor { loc, base_old_loc }, update);
-                update.value().clone()
-            },
-        )
+
+        if self.mutations.is_empty() && diffs.is_empty() {
+            let results = vec![None; keys.len()];
+            let unresolved = keys
+                .iter()
+                .enumerate()
+                .map(|(slot, key)| PendingRead {
+                    slot,
+                    key: key.borrow(),
+                })
+                .collect();
+            return (results, unresolved);
+        }
+
+        let chunks: Vec<(u64, &[Operation<F, U>])> =
+            parent.map_or_else(Vec::new, |p| p.chunks().collect());
+        let mutations = &self.mutations;
+        let has_mutations = !mutations.is_empty();
+        let mut results = vec![None; keys.len()];
+
+        let unresolved_shards: Vec<Vec<PendingRead<'a, U::Key>>> =
+            strategy.run_batches(keys.len(), NonZeroUsize::MIN, 1, |batches| {
+                let mut res_rest: &mut [Option<U::Value>] = &mut results;
+                let mut staged_rest: Option<&mut [StagedResolution<F, U>]> = resolutions.take();
+                batches.map_collect_vec(
+                    |ranges| {
+                        ranges.into_iter().map(move |range| {
+                            let len = range.len();
+                            let res_slice = res_rest
+                                .split_off_mut(..len)
+                                .expect("range fits in results");
+                            let st_slice = staged_rest.as_mut().map(|s| {
+                                s.split_off_mut(..len)
+                                    .expect("range fits in resolutions")
+                            });
+                            (range, res_slice, st_slice)
+                        })
+                    },
+                    |(range, res_slice, mut st_slice)| {
+                        let mut local_unresolved = Vec::new();
+                        let sub = &keys[range.clone()];
+                        let sub_sorted = sub.len() >= 16
+                            && !diffs.is_empty()
+                            && sub.is_sorted_by(|a, b| a.borrow() <= b.borrow());
+                        if sub_sorted {
+                            let mut cursors =
+                                DiffCursors::new_from(diffs.iter().copied(), sub[0].borrow());
+                            for (offset, key_ref) in sub.iter().enumerate() {
+                                let key = key_ref.borrow();
+                                if has_mutations && let Some(val) = mutations.get(key) {
+                                    res_slice[offset] = val.clone();
+                                    continue;
+                                }
+                                if let Some(entry) = cursors.resolve(key) {
+                                    match *entry {
+                                        DiffEntry::Active { loc, base_old_loc } => {
+                                            let update = update_in_chunks(&chunks, loc);
+                                            if let Some(st) = st_slice.as_deref_mut() {
+                                                st[offset] = Some((
+                                                    StagedLoc::Ancestor { loc, base_old_loc },
+                                                    update.cached(),
+                                                ));
+                                            }
+                                            res_slice[offset] = Some(update.value().clone());
+                                        }
+                                        DiffEntry::Deleted { .. } => {}
+                                    }
+                                } else {
+                                    local_unresolved.push(PendingRead {
+                                        slot: range.start + offset,
+                                        key,
+                                    });
+                                }
+                            }
+                        } else {
+                            for (offset, key_ref) in sub.iter().enumerate() {
+                                let key = key_ref.borrow();
+                                if has_mutations && let Some(val) = mutations.get(key) {
+                                    res_slice[offset] = val.clone();
+                                    continue;
+                                }
+                                if let Some(entry) =
+                                    diffs.iter().find_map(|d| lookup_sorted(d, key))
+                                {
+                                    match *entry {
+                                        DiffEntry::Active { loc, base_old_loc } => {
+                                            let update = update_in_chunks(&chunks, loc);
+                                            if let Some(st) = st_slice.as_deref_mut() {
+                                                st[offset] = Some((
+                                                    StagedLoc::Ancestor { loc, base_old_loc },
+                                                    update.cached(),
+                                                ));
+                                            }
+                                            res_slice[offset] = Some(update.value().clone());
+                                        }
+                                        DiffEntry::Deleted { .. } => {}
+                                    }
+                                } else {
+                                    local_unresolved.push(PendingRead {
+                                        slot: range.start + offset,
+                                        key,
+                                    });
+                                }
+                            }
+                        }
+                        local_unresolved
+                    },
+                )
+            });
+
+        let total_unres: usize = unresolved_shards.iter().map(Vec::len).sum();
+        let mut unresolved = Vec::with_capacity(total_unres);
+        for shard in unresolved_shards {
+            unresolved.extend(shard);
+        }
+        (results, unresolved)
     }
 
     /// Read unresolved slots from the database and merge them back into `results`.
@@ -2333,7 +2999,7 @@ where
         }
 
         let (mut results, unresolved) =
-            self.resolve_uncommitted_reads(keys, db.strategy(), db.bounds().end, |_, _, _| {});
+            self.resolve_uncommitted_reads(keys, db.strategy(), db.bounds().end, None);
         Self::fill_committed_reads(
             unresolved,
             db,
@@ -2414,7 +3080,7 @@ where
             keys,
             db.strategy(),
             db.bounds().end,
-            |slot, loc, update| resolutions[slot] = Some((loc, update.cached())),
+            Some(resolutions),
         );
         Self::fill_committed_reads(
             unresolved,
@@ -2536,79 +3202,154 @@ where
         // Generate user mutation operations.
         let mut walked = m.walked(mutations.len() + staged_updates.len());
 
-        // Database locations superseded by this batch, which the floor walk passes without reading.
-        // Emission order is ascending in `base_old_loc` except for entries resolved through
-        // ancestor diffs, so the walk usually skips sorting them. The walk appends one location.
+        // Locations superseded by this batch (both committed and ancestor locations), which the
+        // floor walk passes without reading or classifying.
         let mut superseded_locs: Vec<Location<F>> = Vec::with_capacity(walked.diff.capacity() + 1);
 
-        // Write a user mutation at the next batch location, preserving the previous committed
-        // location of the key it supersedes.
-        let mut emit = |key: K, base_old_loc: Option<Location<F>>, mutation: Option<V::Value>| {
-            superseded_locs.extend(base_old_loc);
-            match mutation {
-                Some(value) => walked.push_update(update::Unordered(key, value), base_old_loc),
-                None => walked.push_delete(key, base_old_loc),
+        const PARALLEL_EMIT_THRESHOLD: usize = 4096;
+        if locations.is_empty()
+            && mutations.is_empty()
+            && staged_updates.len() >= PARALLEL_EMIT_THRESHOLD
+        {
+            // Fast path: all writes are staged updates in ascending location order with no
+            // unstaged mutations. Build ops, diff, and superseded_locs in parallel.
+            let mut staged = staged_updates;
+            let total = staged.len();
+            let base_loc = walked.base;
+            let db_size = m.db_state.size;
+            walked.ops.reserve(total);
+            walked.diff.reserve(total);
+            let ops_uninit = &mut walked.ops.spare_capacity_mut()[..total];
+            let diff_uninit = &mut walked.diff.spare_capacity_mut()[..total];
+            let built = db.strategy().run_batches(total, NonZeroUsize::MIN, 1, |batches| {
+                batches.map_collect_vec(
+                    |ranges| {
+                        let mut chunks = Vec::with_capacity(ranges.len());
+                        for range in ranges.into_iter().skip(1).rev() {
+                            let tail = staged.split_off(range.start);
+                            chunks.push((range.start, tail));
+                        }
+                        chunks.push((0, staged));
+                        chunks.reverse();
+
+                        let mut o_rest = ops_uninit;
+                        let mut d_rest = diff_uninit;
+                        let mut jobs = Vec::with_capacity(chunks.len());
+                        for (start_idx, chunk) in chunks {
+                            let len = chunk.len();
+                            let (o_dst, o_tail) = o_rest.split_at_mut(len);
+                            o_rest = o_tail;
+                            let (d_dst, d_tail) = d_rest.split_at_mut(len);
+                            d_rest = d_tail;
+                            jobs.push((start_idx, chunk, o_dst, d_dst));
+                        }
+                        assert!(o_rest.is_empty(), "ops slices must cover total");
+                        assert!(d_rest.is_empty(), "diff slices must cover total");
+                        jobs
+                    },
+                    |(start_idx, chunk, o_dst, d_dst)| {
+                        let mut l_sup = Vec::with_capacity(chunk.len());
+                        let mut l_delta = 0isize;
+                        for (off, (key, sloc, (), mutation)) in chunk.into_iter().enumerate() {
+                            let loc = base_loc + (start_idx + off) as u64;
+                            let base_old_loc = sloc.superseded(db_size);
+                            let active_old = sloc.loc();
+                            l_sup.push(active_old);
+                            if let Some(b) = base_old_loc
+                                && b != active_old
+                            {
+                                l_sup.push(b);
+                            }
+                            match mutation {
+                                Some(value) => {
+                                    d_dst[off].write((
+                                        key.clone(),
+                                        DiffEntry::Active { loc, base_old_loc },
+                                    ));
+                                    o_dst[off].write(Operation::Update(update::Unordered(
+                                        key, value,
+                                    )));
+                                }
+                                None => {
+                                    l_delta -= 1;
+                                    d_dst[off]
+                                        .write((key.clone(), DiffEntry::Deleted { base_old_loc }));
+                                    o_dst[off].write(Operation::Delete(key));
+                                }
+                            }
+                        }
+                        (l_sup, l_delta)
+                    },
+                )
+            });
+            // SAFETY: `jobs` partitioned `walked.ops` and `walked.diff` spare capacity into
+            // disjoint slices of total length `total`, and every worker initialized every slot.
+            unsafe {
+                walked.ops.set_len(total);
+                walked.diff.set_len(total);
             }
-        };
-
-        // Process updates/deletes of existing keys in location order, merging staged entries into
-        // the read results. This includes keys from both the DB index and ancestor diffs. A
-        // staged entry's `value` is `Some` for an update and `None` for a delete. The staged
-        // location orders the write, and `emit` appends its `Update`/`Delete` at the next batch
-        // location. An ancestor-staged entry orders by its ancestor location but supersedes the
-        // key's base location in the database, exactly as its mutation-fallback path would have.
-        //
-        // A staged location below the effective boundary means the resolving ancestor was
-        // applied and became unreachable, retiring the recorded base (see [`StagedLoc`]). The
-        // location itself is then the database location this write supersedes, matching what
-        // the fallback path's index resolution would produce. Resolutions whose ancestor is
-        // still reachable keep their recorded base. If that ancestor is applied before this
-        // batch, `apply_batch` resolves the key in the ancestor's retained diff and supersedes
-        // its entry's location instead.
-        let mut cached = staged_updates.into_iter().peekable();
-        for (op, &old_loc) in zip_eq(results, &locations) {
-            while cached
-                .peek()
-                .is_some_and(|&(_, sloc, (), _)| sloc.loc() < old_loc)
-            {
-                let (key, sloc, (), mutation) = cached.next().expect("peeked entry exists");
-                emit(key, sloc.superseded(m.db_state.size), mutation);
+            for (l_sup, l_delta) in built {
+                superseded_locs.extend(l_sup);
+                walked.active_keys_delta += l_delta;
             }
-
-            let key = op.into_key().expect("updates should have a key");
-
-            // A key resolved via the ancestor diff must only match at its ancestor-diff location.
-            // Without this guard, a stale index collision (the pre-parent DB index still
-            // containing the key's old location) can consume the mutation at the wrong sort
-            // position, changing the operation order relative to a key resolved in the database.
-            // When the ancestor diff entry does match, use it to trace `base_old_loc` back to the
-            // key's location in the DB index.
-            let base_old_loc = if let Some(entry) = resolve_in_ancestors(&m.ancestors, &key) {
-                if entry.loc() != Some(old_loc) {
-                    continue;
+        } else {
+            // Write a user mutation at the next batch location, preserving the previous committed
+            // location of the key it supersedes.
+            let mut emit = |key: K,
+                            active_old: Location<F>,
+                            base_old_loc: Option<Location<F>>,
+                            mutation: Option<V::Value>| {
+                superseded_locs.push(active_old);
+                if let Some(b) = base_old_loc
+                    && b != active_old
+                {
+                    superseded_locs.push(b);
                 }
-                entry.base_old_loc()
-            } else {
-                Some(old_loc)
+                match mutation {
+                    Some(value) => walked.push_update(update::Unordered(key, value), base_old_loc),
+                    None => walked.push_delete(key, base_old_loc),
+                }
             };
 
-            let Some(mutation) = mutations.remove(&key) else {
-                // Index collision: this operation's key does not match
-                // any mutation key. The mutation will be handled as a create below.
-                continue;
-            };
+            let mut cached = staged_updates.into_iter().peekable();
+            for (op, &old_loc) in zip_eq(results, &locations) {
+                while cached
+                    .peek()
+                    .is_some_and(|&(_, sloc, (), _)| sloc.loc() < old_loc)
+                {
+                    let (key, sloc, (), mutation) = cached.next().expect("peeked entry exists");
+                    emit(key, sloc.loc(), sloc.superseded(m.db_state.size), mutation);
+                }
 
-            emit(key, base_old_loc, mutation);
-        }
-        for (key, sloc, (), mutation) in cached {
-            emit(key, sloc.superseded(m.db_state.size), mutation);
-        }
+                let key = op.into_key().expect("updates should have a key");
 
-        // Process all creates in key order, including parent-deleted keys being
-        // re-created, so operation order is independent of ancestor commit state.
-        for (key, value, base_old_loc) in m.resolve_creates(mutations) {
-            superseded_locs.extend(base_old_loc);
-            walked.push_create(update::Unordered(key, value), base_old_loc);
+                // A key resolved via the ancestor diff must only match at its ancestor-diff
+                // location so a stale index collision cannot consume it at the wrong position.
+                let base_old_loc = if let Some(entry) = resolve_in_ancestors(&m.ancestors, &key) {
+                    if entry.loc() != Some(old_loc) {
+                        continue;
+                    }
+                    entry.base_old_loc()
+                } else {
+                    Some(old_loc)
+                };
+
+                let Some(mutation) = mutations.remove(&key) else {
+                    continue;
+                };
+
+                emit(key, old_loc, base_old_loc, mutation);
+            }
+            for (key, sloc, (), mutation) in cached {
+                emit(key, sloc.loc(), sloc.superseded(m.db_state.size), mutation);
+            }
+
+            // Process all creates in key order, including parent-deleted keys being
+            // re-created, so operation order is independent of ancestor commit state.
+            for (key, value, base_old_loc) in m.resolve_creates(mutations) {
+                superseded_locs.extend(base_old_loc);
+                walked.push_create(update::Unordered(key, value), base_old_loc);
+            }
         }
 
         // Remaining phases: floor walk, its decisions, Commit, journal, diff merge. Each
@@ -3098,7 +3839,7 @@ where
                 },
             };
             let mv = self
-                .classify(&walked.diff, loc, prev_key)
+                .classify(&walked.diff, &[], loc, prev_key)
                 .expect("rewritten predecessor is active");
             decided.push(Decided {
                 key: prev_key.clone(),
@@ -10609,4 +11350,52 @@ pub(crate) mod tests {
         apply_skips_fixups_for_keys_outside_the_merge_ordered,
         AnyOrdered
     );
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn parallel_merge_by_and_ancestor_base_locs_match_sequential() {
+        let a: Vec<(u64, u64)> = (0..5_000u64).map(|i| (i * 2, i)).collect();
+        let b: Vec<(u64, u64)> = (0..5_000u64).map(|i| (i * 2 + 1, i + 10_000)).collect();
+        let expected = merge_by(a.clone(), b.clone(), |x, y| x.0 < y.0);
+        let got_seq = parallel_merge_by(a.clone(), b.clone(), |x, y| x.0 < y.0, &Sequential);
+        assert_eq!(got_seq, expected);
+
+        let mk = |start: u64, step: u64, count: u64, base: u64| -> Arc<DiffVec<u64, crate::mmr::Family>> {
+            Arc::new(
+                (0..count)
+                    .map(|i| {
+                        let k = start + i * step;
+                        (
+                            k,
+                            DiffEntry::Active {
+                                loc: Location::new(base + i),
+                                base_old_loc: None,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let anc = vec![mk(0, 2, 2_500, 100), mk(1, 2, 2_500, 5_000)];
+        let dropped = vec![mk(0, 3, 2_000, 10), mk(1, 3, 2_000, 40)];
+        let mut cursors = DiffCursors::new(dropped.iter().map(|d| d.as_slice()));
+        let exp_abl: Vec<_> = DiffMerge::new(anc.iter().map(|d| d.as_slice()))
+            .filter_map(|(k, _)| cursors.resolve(k).map(|e| (*k, e.loc())))
+            .collect();
+        let got_abl_seq = compute_ancestor_base_locs(&anc, &dropped, &Sequential);
+        assert_eq!(got_abl_seq, exp_abl);
+
+        #[cfg(not(miri))]
+        {
+            let pool = commonware_parallel::Rayon::new(
+                commonware_parallel::rayon::ThreadPoolBuilder::new(commonware_utils::NZUsize!(4)),
+            )
+            .unwrap();
+            let got_par = parallel_merge_by(a, b, |x, y| x.0 < y.0, &pool);
+            assert_eq!(got_par, expected);
+
+            let got_abl = compute_ancestor_base_locs(&anc, &dropped, &pool);
+            assert_eq!(got_abl, exp_abl);
+        }
+    }
 }
