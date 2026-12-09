@@ -64,11 +64,11 @@ impl From<HandshakeError> for Error {
 ///
 /// ```text
 ///                         peer suite
-///   local peer            Keyed { version }               Labeled { key, scheme }
-///   -------------------   -----------------------------   -----------------------
-///   named by its key      version, or the configured      V2(scheme)
-///   named by a label      V2 with the scheme of that      V2(scheme)
-///                         version if it is V2, else 0
+///   local peer            Keyed { version }                  Labeled { key, scheme }
+///   -------------------   --------------------------------   -----------------------
+///   named by its key      version, or the configured         V2(scheme)
+///   named by a label      V2(s) if version or configured     V2(scheme)
+///                         is V2(s); rejected for V0 or V1
 /// ```
 ///
 /// The local peer is named by its key when its name and its public key have the same encoding.
@@ -79,10 +79,9 @@ pub enum Suite<P> {
     /// with a name that is not the encoding of a key. A dial under it fails, and a listener
     /// passes over it.
     Keyed {
-        /// SAKE version to run when the local peer is also named by its key, or `None` for the
-        /// configured [version](Sake::version). When the local peer is named by a label, the
-        /// handshake runs [Version::V2] with the scheme this version names, or 0 if it names V0
-        /// or V1.
+        /// SAKE version to run, or `None` for the configured [version](Sake::version).
+        /// [Version::V0] and [Version::V1] run only when the local peer is also named by its
+        /// key; a peer named by a label must resolve to an explicit [Version::V2] scheme.
         version: Option<Version>,
     },
 
@@ -101,21 +100,29 @@ impl<P> Suite<P> {
     /// Returns the SAKE version to run with the peer.
     ///
     /// `keyed` says whether the local peer is named by its key. A version that leaves names out
-    /// runs only between two peers named by their keys. `keyed` is called only for a keyed suite
-    /// at such a version, the one case its answer decides.
-    pub(super) fn version(&self, keyed: impl FnOnce() -> bool, configured: Version) -> Version {
+    /// runs only between two peers named by their keys; a peer named by a label must resolve to
+    /// [Version::V2]. `keyed` is called only for a keyed suite at V0 or V1, the one case its
+    /// answer decides.
+    pub(super) fn version(
+        &self,
+        keyed: impl FnOnce() -> bool,
+        configured: Version,
+    ) -> Result<Version, CodecError> {
         match self {
             Self::Keyed { version } => match version.unwrap_or(configured) {
                 version @ (Version::V0 | Version::V1) => {
                     if keyed() {
-                        version
+                        Ok(version)
                     } else {
-                        Version::V2(0)
+                        Err(CodecError::Invalid(
+                            "Suite",
+                            "V0 and V1 require both peers to be named by their keys",
+                        ))
                     }
                 }
-                version => version,
+                version => Ok(version),
             },
-            Self::Labeled { scheme, .. } => Version::V2(*scheme),
+            Self::Labeled { scheme, .. } => Ok(Version::V2(*scheme)),
         }
     }
 }
@@ -140,7 +147,7 @@ impl<P: PublicKey> Suite<P> {
         keyed: bool,
         configured: Version,
     ) -> Result<(P, Version), CodecError> {
-        Ok((self.key(name)?, self.version(|| keyed, configured)))
+        Ok((self.key(name)?, self.version(|| keyed, configured)?))
     }
 }
 
@@ -1497,34 +1504,36 @@ mod test {
     /// that the version asks whether the local peer is named by its key only when the answer
     /// decides.
     #[rstest]
-    #[case(true, Suite::Keyed { version: None }, V0, V0, 1)]
-    #[case(true, Suite::Keyed { version: None }, V1, V1, 1)]
-    #[case(true, Suite::Keyed { version: None }, V2(3), V2(3), 0)]
-    #[case(true, Suite::Keyed { version: Some(V0) }, V1, V0, 1)]
-    #[case(true, Suite::Keyed { version: Some(V1) }, V0, V1, 1)]
-    #[case(true, Suite::Keyed { version: Some(V2(3)) }, V0, V2(3), 0)]
-    #[case(true, Suite::Labeled { key: PrivateKey::from_seed(0).public_key(), scheme: 5 }, V2(3), V2(5), 0)]
-    #[case(false, Suite::Keyed { version: None }, V0, V2(0), 1)]
-    #[case(false, Suite::Keyed { version: None }, V2(3), V2(3), 0)]
-    #[case(false, Suite::Keyed { version: Some(V0) }, V2(3), V2(0), 1)]
-    #[case(false, Suite::Keyed { version: Some(V1) }, V1, V2(0), 1)]
-    #[case(false, Suite::Keyed { version: Some(V2(4)) }, V2(3), V2(4), 0)]
-    #[case(false, Suite::Labeled { key: PrivateKey::from_seed(0).public_key(), scheme: 5 }, V0, V2(5), 0)]
+    #[case(true, Suite::Keyed { version: None }, V0, Some(V0), 1)]
+    #[case(true, Suite::Keyed { version: None }, V1, Some(V1), 1)]
+    #[case(true, Suite::Keyed { version: None }, V2(3), Some(V2(3)), 0)]
+    #[case(true, Suite::Keyed { version: Some(V0) }, V1, Some(V0), 1)]
+    #[case(true, Suite::Keyed { version: Some(V1) }, V0, Some(V1), 1)]
+    #[case(true, Suite::Keyed { version: Some(V2(3)) }, V0, Some(V2(3)), 0)]
+    #[case(true, Suite::Labeled { key: PrivateKey::from_seed(0).public_key(), scheme: 5 }, V2(3), Some(V2(5)), 0)]
+    #[case(false, Suite::Keyed { version: None }, V0, None, 1)]
+    #[case(false, Suite::Keyed { version: None }, V2(3), Some(V2(3)), 0)]
+    #[case(false, Suite::Keyed { version: Some(V0) }, V2(3), None, 1)]
+    #[case(false, Suite::Keyed { version: Some(V1) }, V1, None, 1)]
+    #[case(false, Suite::Keyed { version: Some(V2(4)) }, V2(3), Some(V2(4)), 0)]
+    #[case(false, Suite::Labeled { key: PrivateKey::from_seed(0).public_key(), scheme: 5 }, V0, Some(V2(5)), 0)]
     fn test_version(
         #[case] keyed: bool,
         #[case] suite: Suite<PublicKey>,
         #[case] configured: sake::Version,
-        #[case] expected: sake::Version,
+        #[case] expected: Option<sake::Version>,
         #[case] asked: usize,
     ) {
         let mut calls = 0;
-        let version = suite.version(
-            || {
-                calls += 1;
-                keyed
-            },
-            configured,
-        );
+        let version = suite
+            .version(
+                || {
+                    calls += 1;
+                    keyed
+                },
+                configured,
+            )
+            .ok();
         assert_eq!(version, expected);
         assert_eq!(calls, asked);
     }
@@ -1587,9 +1596,8 @@ mod test {
         );
     }
 
-    /// Checks that two peers agree on a version from how they are named. Each peer registers
-    /// V0 for a peer named by its key. Two such peers connect, and so do two peers of which
-    /// either is named by a label, whichever side it is on.
+    /// Checks that two peers named by their keys connect under V0, and that any pair with a
+    /// peer named by a label connects under an explicit V2 scheme (and rejects V0/V1).
     #[rstest]
     #[case(false, false)]
     #[case(true, false)]
@@ -1599,6 +1607,11 @@ mod test {
         #[case] dialer_labeled: bool,
         #[case] listener_labeled: bool,
     ) {
+        let keyed_version = if dialer_labeled || listener_labeled {
+            V2(7)
+        } else {
+            V0
+        };
         let peer = |seed: u64, labeled: bool| {
             let signer = PrivateKey::from_seed(seed);
             let name = if labeled {
@@ -1609,10 +1622,12 @@ mod test {
             let suite = if labeled {
                 Suite::Labeled {
                     key: signer.public_key(),
-                    scheme: 0,
+                    scheme: 7,
                 }
             } else {
-                Suite::Keyed { version: Some(V0) }
+                Suite::Keyed {
+                    version: Some(keyed_version),
+                }
             };
             (name, sake_handshake(name, signer, V0), suite)
         };
@@ -1631,6 +1646,20 @@ mod test {
         assert_eq!(name, dialer_name);
         assert_eq!(suite, accepted);
         assert_eq!(dialed.unwrap().summarize(), transcript.summarize());
+
+        // A peer named by a label rejects a keyed suite at V0 instead of inventing a scheme.
+        if dialer_labeled && !listener_labeled {
+            let (_, dialer, _) = peer(42, true);
+            let (listener_name, listener, _) = peer(24, false);
+            let (dialed, _) = handshake(
+                dialer,
+                listener_name,
+                Suite::Keyed { version: Some(V0) },
+                listener,
+                vec![accepted],
+            );
+            assert!(matches!(dialed, Err(Error::UnableToDecode(_))));
+        }
     }
 
     /// Checks that peers named by their keys must still register the same version.
@@ -1669,7 +1698,7 @@ mod test {
             accepted.push(labeled.clone());
         }
         let (dialed, listened) = handshake(
-            sake_handshake(label(), dialer, V0),
+            sake_handshake(label(), dialer, V2(0)),
             key_name(&listener),
             Suite::Keyed { version: None },
             sake_handshake(key_name(&listener), listener, V0),
