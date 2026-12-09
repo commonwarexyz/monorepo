@@ -18,6 +18,7 @@ workspace = true
 arbitrary = { workspace = true, optional = true, features = ["derive"] }
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-formatting.workspace = true
 commonware-macros = { workspace = true, features = ["std"] }
 commonware-runtime.workspace = true
@@ -28,12 +29,14 @@ thiserror.workspace = true
 
 [dev-dependencies]
 commonware-conformance.workspace = true
+commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
 commonware-math.workspace = true
 rand.workspace = true
 
 [features]
 arbitrary = [
 	"commonware-codec/arbitrary",
+	"commonware-cryptography-wots-c/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-runtime/arbitrary",
 	"commonware-utils/arbitrary",

@@ -9,6 +9,8 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+commonware_macros::stability_mod!(ALPHA, pub mod wots_c);
+
 commonware_macros::stability_scope!(BETA {
     use commonware_cryptography::transcript::Transcript;
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
