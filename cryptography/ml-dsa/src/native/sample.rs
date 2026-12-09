@@ -75,7 +75,7 @@ fn fill<S: Simd, const RATE: usize>(
     simd: S,
     mut batch: Batch<RATE>,
     polys: &mut [Poly],
-    blocks: &mut [[u8; RATE]; STREAMS],
+    blocks: &mut [[u8; RATE]],
     reject: impl Fn(&[u8], &mut [u32]) -> usize,
 ) {
     let mut filled = [0; STREAMS];
@@ -114,7 +114,8 @@ pub fn expand_s<S: Simd, P: Parameters>(
     s2: &mut [Poly],
 ) {
     // The streams count through `s1` and then through `s2`.
-    let mut blocks = Zeroizing::new([[0; SHAKE256]; STREAMS]);
+    let mut blocks = Zeroizing::new(vec![0; STREAMS * SHAKE256]);
+    let (blocks, _) = blocks.as_chunks_mut::<SHAKE256>();
     let mut index = 0u16;
     for polys in s1.chunks_mut(STREAMS).chain(s2.chunks_mut(STREAMS)) {
         let mut suffixes = [[0; 2]; STREAMS];
@@ -123,25 +124,25 @@ pub fn expand_s<S: Simd, P: Parameters>(
             index += 1;
         }
         let batch = Batch::<SHAKE256>::new(seed, &suffixes[..polys.len()]);
-        fill(simd, batch, polys, &mut blocks, reject_bounded::<P>);
+        fill(simd, batch, polys, blocks, reject_bounded::<P>);
     }
 }
 
 /// Expands `seed` and the counter `kappa` into the mask `y`, whose coefficients are residues
 /// of numbers above `-gamma1` and at most `gamma1` (FIPS 204, Algorithm 34).
 ///
-/// `encoded` receives the encodings of the polynomials, which are as secret as the mask. A
-/// caller that draws several masks passes the same buffer and zeroizes it once.
+/// `encoded` receives the encoding of each polynomial, which is as secret as the mask. A caller
+/// that draws several masks passes the same buffers and zeroizes them once.
 ///
 /// # Panics
 ///
-/// Panics if `y` holds more than [STREAMS] polynomials.
+/// Panics if `y` holds more than [STREAMS] polynomials or more than `encoded` holds buffers.
 pub fn expand_mask<S: Simd, P: Parameters>(
     simd: S,
     seed: &[u8; 64],
     kappa: u16,
     y: &mut [Poly],
-    encoded: &mut [[u8; MASK_BYTES]; STREAMS],
+    encoded: &mut [[u8; MASK_BYTES]],
 ) {
     let mut suffixes = [[0; 2]; STREAMS];
     let suffixes = &mut suffixes[..y.len()];
@@ -345,7 +346,7 @@ pub mod fuzz {
             let mut s2 = vec![Poly::ZERO; K];
             expand_s::<S, P>(simd, &self.seed, &mut s1, &mut s2);
             let mut y = vec![Poly::ZERO; L];
-            let mut encoded = [[0; MASK_BYTES]; STREAMS];
+            let mut encoded = [[0; MASK_BYTES]; L];
             expand_mask::<S, P>(simd, &self.seed, self.kappa, &mut y, &mut encoded);
             Expanded {
                 a: a.into_iter().map(Vec::from).collect(),

@@ -4,7 +4,7 @@
 use super::field::Q;
 use super::{
     encode,
-    keccak::{SHAKE256, STREAMS, Shake},
+    keccak::{SHAKE256, Shake},
     ntt,
     params::{D, Parameters},
     poly::{self, N, Poly},
@@ -28,7 +28,7 @@ const RND: [u8; 32] = [0; 32];
 /// A private key, expanded once so that every signature starts from the matrix and from the
 /// transforms of the private vectors.
 ///
-/// The key is zeroized on drop.
+/// The secret parts of the key are zeroized on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SigningKey<const K: usize, const L: usize> {
     /// The seed `rho` of the matrix, which only the encoding of the key in tests needs.
@@ -39,9 +39,11 @@ pub struct SigningKey<const K: usize, const L: usize> {
     key: [u8; 32],
 
     /// The hash `tr` of the public key.
+    #[zeroize(skip)]
     tr: [u8; 64],
 
-    /// The matrix `A`, in the domain of the NTT.
+    /// The matrix `A`, in the domain of the NTT. Like `tr`, it is public.
+    #[zeroize(skip)]
     a: Box<[[Poly; L]]>,
 
     /// The transforms of the private vectors `s1`, `s2`, and `t0`, as [ntt::forward] returns
@@ -185,7 +187,8 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     // A mask and every value computed from it are secret, so the buffers that hold them are
     // zeroized. When a signature passes the checks, `z`, `w1`, and `hint` hold the public
     // values that it encodes.
-    let mut masks = Zeroizing::new([[0; sample::MASK_BYTES]; STREAMS]);
+    let mut masks = Zeroizing::new(vec![0; L * sample::MASK_BYTES]);
+    let (masks, _) = masks.as_chunks_mut::<{ sample::MASK_BYTES }>();
     let mut y = Zeroizing::new([Poly::ZERO; L]);
     let mut w = Zeroizing::new([Poly::ZERO; K]);
     let mut r = Zeroizing::new([Poly::ZERO; K]);
@@ -196,7 +199,7 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     let mut kappa = 0u16;
     loop {
         // Commit to a fresh mask y with the high bits of w = A * y.
-        sample::expand_mask::<S, P>(simd, &mask_seed, kappa, &mut *y, &mut masks);
+        sample::expand_mask::<S, P>(simd, &mask_seed, kappa, &mut *y, masks);
         kappa = kappa
             .checked_add(L as u16)
             .expect("a signature must pass the checks before the counter of masks overflows");

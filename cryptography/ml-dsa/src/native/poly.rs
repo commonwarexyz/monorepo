@@ -24,7 +24,9 @@ impl Poly {
 
 impl Zeroize for Poly {
     fn zeroize(&mut self) {
-        self.0.zeroize();
+        // A slice zeroizes in one loop. An array would zeroize one element at a time, with a
+        // barrier against the optimizer after each.
+        self.0.as_mut_slice().zeroize();
     }
 }
 

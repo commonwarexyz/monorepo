@@ -191,13 +191,20 @@ fn pad<const RATE: usize>(state: &mut [u64; LANES], absorbed: usize) {
 /// A SHAKE computation that absorbs its input, with a rate of `RATE` bytes.
 ///
 /// The state is zeroized on drop, since some inputs are secret.
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Shake<const RATE: usize> {
     state: [u64; LANES],
 
     /// Number of bytes absorbed since the last permutation, below `RATE`.
     absorbed: usize,
 }
+
+impl<const RATE: usize> Drop for Shake<RATE> {
+    fn drop(&mut self) {
+        self.state.as_mut_slice().zeroize();
+    }
+}
+
+impl<const RATE: usize> ZeroizeOnDrop for Shake<RATE> {}
 
 impl<const RATE: usize> Shake<RATE> {
     /// Starts a computation with no input.
@@ -235,7 +242,6 @@ impl<const RATE: usize> Shake<RATE> {
 /// The output of a SHAKE computation with a rate of `RATE` bytes.
 ///
 /// The state is zeroized on drop, since some outputs are secret.
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Squeeze<const RATE: usize> {
     state: [u64; LANES],
 
@@ -243,6 +249,14 @@ pub struct Squeeze<const RATE: usize> {
     /// permutation first.
     squeezed: usize,
 }
+
+impl<const RATE: usize> Drop for Squeeze<RATE> {
+    fn drop(&mut self) {
+        self.state.as_mut_slice().zeroize();
+    }
+}
+
+impl<const RATE: usize> ZeroizeOnDrop for Squeeze<RATE> {}
 
 impl<const RATE: usize> Squeeze<RATE> {
     /// Fills `output` with the next bytes of the output.
@@ -265,7 +279,6 @@ impl<const RATE: usize> Squeeze<RATE> {
 /// The inputs share a prefix and end in two bytes of their own, as the seed and the index that
 /// ML-DSA expands each of its polynomials from. The state is zeroized on drop, since some
 /// seeds are secret.
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Batch<const RATE: usize> {
     /// `state[i][j]` is lane `i` of stream `j`.
     state: [[u64; STREAMS]; LANES],
@@ -273,6 +286,14 @@ pub struct Batch<const RATE: usize> {
     /// Number of streams in use.
     streams: usize,
 }
+
+impl<const RATE: usize> Drop for Batch<RATE> {
+    fn drop(&mut self) {
+        self.state.as_flattened_mut().zeroize();
+    }
+}
+
+impl<const RATE: usize> ZeroizeOnDrop for Batch<RATE> {}
 
 impl<const RATE: usize> Batch<RATE> {
     /// Absorbs `prefix` followed by `suffixes[j]` as the whole input of stream `j`.
@@ -284,21 +305,24 @@ impl<const RATE: usize> Batch<RATE> {
     pub fn new(prefix: &[u8], suffixes: &[[u8; 2]]) -> Self {
         assert!(suffixes.len() <= STREAMS);
         assert!(prefix.len() + 2 < RATE);
+        // Build the block of one stream at a time: the prefix and the padding, which every
+        // stream shares, and then its suffix.
+        let mut batch = Self {
+            state: [[0; STREAMS]; LANES],
+            streams: suffixes.len(),
+        };
         let mut shared = Zeroizing::new([0; LANES]);
         add_bytes(&mut shared, 0, prefix);
         pad::<RATE>(&mut shared, prefix.len() + 2);
-        let mut state = [[0; STREAMS]; LANES];
         for (stream, suffix) in suffixes.iter().enumerate() {
-            let mut block = shared.clone();
-            add_few_bytes(&mut block, prefix.len(), suffix);
-            for (lanes, lane) in state.iter_mut().zip(*block) {
-                lanes[stream] = lane;
+            for (lanes, lane) in batch.state.iter_mut().zip(shared.iter()) {
+                lanes[stream] = *lane;
+            }
+            for (position, byte) in (prefix.len()..).zip(suffix) {
+                batch.state[position / 8][stream] ^= u64::from(*byte) << (8 * (position % 8));
             }
         }
-        Self {
-            state,
-            streams: suffixes.len(),
-        }
+        batch
     }
 
     /// Writes the next `RATE` bytes of the output of stream `j` to `outputs[j]`, from `offset` on.
