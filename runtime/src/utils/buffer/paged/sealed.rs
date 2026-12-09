@@ -14,6 +14,7 @@
 
 use super::{
     CHECKSUM_SIZE, CacheRef, Replay, WarmError,
+    cache::PageLease,
     read::PageReader,
     view::{Tail, View},
 };
@@ -47,13 +48,11 @@ struct SealedInner<B: Blob> {
     /// blob (via the page cache).
     partial_page: Option<IoBuf>,
 
-    /// Reference to the page cache used for reads of full pages.
-    cache_ref: CacheRef,
-
-    /// Page-cache id. [`super::Writer::seal`] preserves the writer id so hot full pages remain
-    /// valid across the transition. Snapshots share this identity. Full pages stay immutable within
-    /// one writer incarnation, and each snapshot owns its frozen partial page.
-    id: u64,
+    /// Page-cache identity for reads of full pages. The writer that produced this handle and every
+    /// other handle it produced share it. Hot full pages remain valid across
+    /// [`super::Writer::seal`], and the blob is retired with the last handle. Full pages stay
+    /// immutable within one writer incarnation, and each snapshot owns its frozen partial page.
+    lease: Arc<PageLease>,
 }
 
 impl<B: Blob> Sealed<B> {
@@ -62,16 +61,14 @@ impl<B: Blob> Sealed<B> {
         blob: Arc<B>,
         size: u64,
         partial_page: Option<IoBuf>,
-        cache_ref: CacheRef,
-        id: u64,
+        lease: Arc<PageLease>,
     ) -> Self {
         Self {
             inner: Arc::new(SealedInner {
                 blob,
                 size,
                 partial_page,
-                cache_ref,
-                id,
+                lease,
             }),
         }
     }
@@ -83,7 +80,7 @@ impl<B: Blob> Sealed<B> {
 
     /// Returns the page cache the view reads through.
     pub fn page_cache(&self) -> &CacheRef {
-        &self.inner.cache_ref
+        self.inner.lease.cache_ref()
     }
 
     /// Logical offset at which the partial-page bytes begin. Equal to `size` when there is no
@@ -101,8 +98,7 @@ impl<B: Blob> Sealed<B> {
     fn view(&self) -> View<'_, B> {
         View {
             blob: &self.inner.blob,
-            cache_ref: &self.inner.cache_ref,
-            id: self.inner.id,
+            lease: &self.inner.lease,
             size: self.inner.size,
             tail_offset: self.partial_offset(),
             tail: Tail::Sealed(
@@ -233,7 +229,7 @@ impl<B: Blob> Sealed<B> {
         buffer_size: NonZeroUsize,
         read_options: ReadOptions,
     ) -> Result<Replay<B>, Error> {
-        let page_size_nz = self.inner.cache_ref.page_size();
+        let page_size_nz = self.inner.lease.cache_ref().page_size();
         let page_size: u64 = page_size_nz.widen();
         let physical_page_size = page_size
             .checked_add(CHECKSUM_SIZE)
@@ -268,7 +264,7 @@ impl<B: Blob> Sealed<B> {
     /// [`super::Writer::seal`].
     #[cfg(test)]
     pub(super) fn cache_id(&self) -> u64 {
-        self.inner.id
+        self.inner.lease.id()
     }
 }
 
