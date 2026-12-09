@@ -19,11 +19,11 @@ use std::{fmt::Debug, hash::Hash};
 /// Context is a collection of metadata from consensus about a given payload.
 /// It provides information about the current epoch/view and the parent payload that new proposals are built on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Context<D: Digest, P: Array> {
+pub struct Context<D: Digest, N: Array> {
     /// Current round of consensus.
     pub round: Round,
     /// Leader of the current round.
-    pub leader: P,
+    pub leader: N,
     /// Parent the payload is built on.
     ///
     /// When the current view is not a term start, the parent must be the immediately
@@ -44,19 +44,19 @@ pub struct Context<D: Digest, P: Array> {
     pub parent: (View, D),
 }
 
-impl<D: Digest, P: Array> Epochable for Context<D, P> {
+impl<D: Digest, N: Array> Epochable for Context<D, N> {
     fn epoch(&self) -> Epoch {
         self.round.epoch()
     }
 }
 
-impl<D: Digest, P: Array> Viewable for Context<D, P> {
+impl<D: Digest, N: Array> Viewable for Context<D, N> {
     fn view(&self) -> View {
         self.round.view()
     }
 }
 
-impl<D: Digest, P: Array> Write for Context<D, P> {
+impl<D: Digest, N: Array> Write for Context<D, N> {
     fn write(&self, buf: &mut impl BufMut) {
         self.round.write(buf);
         self.leader.write(buf);
@@ -64,22 +64,22 @@ impl<D: Digest, P: Array> Write for Context<D, P> {
     }
 }
 
-impl<D: Digest, P: Array> EncodeSize for Context<D, P> {
+impl<D: Digest, N: Array> EncodeSize for Context<D, N> {
     fn encode_size(&self) -> usize {
         self.round.encode_size() + self.leader.encode_size() + self.parent.encode_size()
     }
 }
 
-impl<D: Digest, P: Array> MaxEncodeSize for Context<D, P> {
-    const MAX_ENCODE_SIZE: usize = Round::MAX_ENCODE_SIZE + P::SIZE + <(View, D)>::MAX_ENCODE_SIZE;
+impl<D: Digest, N: Array> MaxEncodeSize for Context<D, N> {
+    const MAX_ENCODE_SIZE: usize = Round::MAX_ENCODE_SIZE + N::SIZE + <(View, D)>::MAX_ENCODE_SIZE;
 }
 
-impl<D: Digest, P: Array> Read for Context<D, P> {
+impl<D: Digest, N: Array> Read for Context<D, N> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
         let round = Round::read(reader)?;
-        let leader = P::read(reader)?;
+        let leader = N::read(reader)?;
         let parent = <(View, D)>::read_cfg(reader, &((), ()))?;
 
         Ok(Self {
@@ -91,15 +91,15 @@ impl<D: Digest, P: Array> Read for Context<D, P> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<D: Digest, P: Array> arbitrary::Arbitrary<'_> for Context<D, P>
+impl<D: Digest, N: Array> arbitrary::Arbitrary<'_> for Context<D, N>
 where
     D: for<'a> arbitrary::Arbitrary<'a>,
-    P: for<'a> arbitrary::Arbitrary<'a>,
+    N: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
             round: Round::arbitrary(u)?,
-            leader: P::arbitrary(u)?,
+            leader: N::arbitrary(u)?,
             parent: (View::arbitrary(u)?, D::arbitrary(u)?),
         })
     }

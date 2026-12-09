@@ -8,7 +8,7 @@ use std::{future::Future, pin::Pin};
 ///
 /// The simulator evaluates this condition against the current tracker and
 /// active validator states. Returning `Ok(true)` ends the simulation.
-pub trait ExitCondition<P: Array, S>: Send + Sync {
+pub trait ExitCondition<N: Array, S>: Send + Sync {
     /// Human-readable name for logging and errors.
     fn name(&self) -> &str;
 
@@ -28,7 +28,7 @@ pub trait ExitCondition<P: Array, S>: Send + Sync {
     /// validators start this is the count of currently active validators).
     fn reached<'a>(
         &'a self,
-        tracker: &'a ProgressTracker<P>,
+        tracker: &'a ProgressTracker<N>,
         states: &'a [&'a S],
         target_count: usize,
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
@@ -47,14 +47,14 @@ impl MinimumFinalizations {
     }
 }
 
-impl<P: Array, S> ExitCondition<P, S> for MinimumFinalizations {
+impl<N: Array, S> ExitCondition<N, S> for MinimumFinalizations {
     fn name(&self) -> &str {
         "minimum_finalizations"
     }
 
     fn reached<'a>(
         &'a self,
-        tracker: &'a ProgressTracker<P>,
+        tracker: &'a ProgressTracker<N>,
         _states: &'a [&'a S],
         target_count: usize,
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
@@ -75,7 +75,7 @@ impl ProcessedHeightAtLeast {
     }
 }
 
-impl<P: Array, S: ProcessedHeight> ExitCondition<P, S> for ProcessedHeightAtLeast {
+impl<N: Array, S: ProcessedHeight> ExitCondition<N, S> for ProcessedHeightAtLeast {
     fn name(&self) -> &str {
         "processed_height_at_least"
     }
@@ -86,7 +86,7 @@ impl<P: Array, S: ProcessedHeight> ExitCondition<P, S> for ProcessedHeightAtLeas
 
     fn reached<'a>(
         &'a self,
-        _tracker: &'a ProgressTracker<P>,
+        _tracker: &'a ProgressTracker<N>,
         states: &'a [&'a S],
         target_count: usize,
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {

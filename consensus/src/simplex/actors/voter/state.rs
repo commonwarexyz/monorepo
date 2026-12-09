@@ -87,36 +87,36 @@ impl ParentPayloadError {
 }
 
 /// A proposal opportunity selected by the consensus state machine.
-pub(super) enum ProposalRequest<D: Digest, P: Array> {
+pub(super) enum ProposalRequest<D: Digest, N: Array> {
     /// A term-start proposal on the outgoing term's uncertified final view, requested through
     /// `prepare`.
-    Prepare(Context<D, P>),
+    Prepare(Context<D, N>),
     /// A proposal on certified or intra-term ancestry, requested through `propose`.
-    Propose(Context<D, P>),
+    Propose(Context<D, N>),
 }
 
-impl<D: Digest, P: Array> ProposalRequest<D, P> {
+impl<D: Digest, N: Array> ProposalRequest<D, N> {
     /// Returns whether this request prepares a pipelined handoff.
     pub(super) const fn is_handoff(&self) -> bool {
         matches!(self, Self::Prepare(_))
     }
 
     /// Returns the proposal context.
-    pub(super) const fn context(&self) -> &Context<D, P> {
+    pub(super) const fn context(&self) -> &Context<D, N> {
         match self {
             Self::Prepare(context) | Self::Propose(context) => context,
         }
     }
 
     /// Consumes the request and returns its proposal context.
-    pub(super) fn into_context(self) -> Context<D, P> {
+    pub(super) fn into_context(self) -> Context<D, N> {
         match self {
             Self::Prepare(context) | Self::Propose(context) => context,
         }
     }
 }
 
-impl<D: Digest, P: Array> Viewable for ProposalRequest<D, P> {
+impl<D: Digest, N: Array> Viewable for ProposalRequest<D, N> {
     fn view(&self) -> View {
         self.context().view()
     }

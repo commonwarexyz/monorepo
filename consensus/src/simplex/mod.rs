@@ -669,7 +669,7 @@
 //!
 //! Suppose views 1 and 2 are in one leader's term, and optimistic lookahead lets participants
 //! verify the view 2 proposal before view 1 certifies. A Byzantine leader proposes competing
-//! payloads `P` and `Q` in view 1, then sends everyone the same proposal `C` in view 2. `C` names
+//! payloads `N` and `Q` in view 1, then sends everyone the same proposal `C` in view 2. `C` names
 //! view 1 as its parent without committing to the parent's digest.
 //!
 //! ```text
@@ -679,22 +679,22 @@
 //!           +--> Q ------> C
 //! ```
 //!
-//! Participants who voted for `P` verify `C` on top of `P`, and those who voted for `Q` verify it
+//! Participants who voted for `N` verify `C` on top of `N`, and those who voted for `Q` verify it
 //! on top of `Q`. The proposal and digest for `C` are the same in both logs.
 //!
-//! Then `Q` notarizes, so `P` cannot. This fixes `C`'s parent even while `Q`'s certification is
+//! Then `Q` notarizes, so `N` cannot. This fixes `C`'s parent even while `Q`'s certification is
 //! pending. If `C` finalizes, its log is:
 //!
 //! ```text
 //! genesis -----> Q ------> C
 //! ```
 //!
-//! For participants who voted for `P`, [`Automaton::verify`](crate::Automaton::verify) ran against
+//! For participants who voted for `N`, [`Automaton::verify`](crate::Automaton::verify) ran against
 //! `P -> C`, but the application later processes `Q -> C`. Until the ancestry is known, keep checks
 //! that depend on it pending or leave them to `certify`.
 //!
 //! An application can make each block commit to its parent's digest. The leader would then need
-//! two different blocks, `C_P` and `C_Q`, with different digests to extend `P` and `Q`:
+//! two different blocks, `C_P` and `C_Q`, with different digests to extend `N` and `Q`:
 //!
 //! ```text
 //! P --> C_P    C_P commits to digest(P)
@@ -886,7 +886,7 @@ cfg_if::cfg_if! {
         }
 
         /// Describes how a payload should be broadcast to the network.
-        pub enum Plan<P: Array> {
+        pub enum Plan<N: Array> {
             /// Early broadcast of a held term-start candidate to all participants.
             ///
             /// Requested when a [`crate::Handoff::Stage`] candidate is held for its
@@ -922,7 +922,7 @@ cfg_if::cfg_if! {
                 /// The round in which the forwarded block was proposed.
                 round: Round,
                 /// The recipients to forward the block to.
-                recipients: Recipients<P>,
+                recipients: Recipients<N>,
             },
         }
     }

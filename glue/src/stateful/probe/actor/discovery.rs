@@ -29,15 +29,15 @@ use tracing::debug;
 /// Solicits peers' latest finalizations and selects the floor from a peer sample. It never answers
 /// requests. See the [module documentation](crate::stateful::probe#lifecycle) for when it hands
 /// off to [`Service`].
-pub(super) struct Discovery<E, S, D, V, T, P, B>
+pub(super) struct Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, Name = P>,
+    S: Scheme<V::Commitment, Name = N>,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
-    P: Array,
-    B: Blocker<Name = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
@@ -49,15 +49,15 @@ where
     pub(super) subscribers: Vec<oneshot::Sender<Finalization<S, V::Commitment>>>,
 }
 
-impl<E, S, D, V, T, P, B> Discovery<E, S, D, V, T, P, B>
+impl<E, S, D, V, T, N, B> Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, Name = P>,
+    S: Scheme<V::Commitment, Name = N>,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
-    P: Array,
-    B: Blocker<Name = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     /// Runs discovery until a marshal is attached and no subscriber awaits a floor, then runs
     /// [`Service`] in place.
@@ -65,8 +65,8 @@ where
     /// Returns early if the actor stops or the mailbox or network receiver closes.
     pub(super) async fn run(
         mut self,
-        sender: &mut impl Sender<Name = P>,
-        receiver: &mut impl Receiver<Name = P>,
+        sender: &mut impl Sender<Name = N>,
+        receiver: &mut impl Receiver<Name = N>,
     ) {
         let mut deadline = self.context.current() + self.retry_timeout.get();
         let mut marshal = None;
@@ -198,7 +198,7 @@ where
     /// blocking if either scheme is unavailable, because the reply cannot be judged.
     fn verify_finalization(
         &mut self,
-        peer: &P,
+        peer: &N,
         finalization: &Finalization<S, V::Commitment>,
     ) -> bool {
         let Some(scheme) = self.provider.scheme(self.sample.minimum_epoch()) else {
@@ -245,7 +245,7 @@ where
 
     /// Starts a new request round: clears the sample and solicits the minimum epoch's committee
     /// (nothing is sent if that epoch has no known scheme).
-    fn request_latest(&mut self, sender: &mut impl Sender<Name = P>) {
+    fn request_latest(&mut self, sender: &mut impl Sender<Name = N>) {
         self.sample.reset();
         let Some(scheme) = self.provider.scheme(self.sample.minimum_epoch()) else {
             return;

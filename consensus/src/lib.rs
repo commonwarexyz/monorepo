@@ -10,7 +10,6 @@
 )]
 
 use commonware_macros::stability_scope;
-use commonware_utils::Array;
 
 stability_scope!(ALPHA, cfg(all(not(target_arch = "wasm32"), any(test, feature = "fuzz"))) {
     pub mod fuzz;
@@ -133,7 +132,10 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     use crate::marshal::ancestry::Ancestry;
     use commonware_actor::Feedback;
     use commonware_cryptography::{Digest, certificate::Scheme};
-    use commonware_utils::channel::{fallible::OneshotExt, oneshot, ring};
+    use commonware_utils::{
+        Array,
+        channel::{fallible::OneshotExt, oneshot, ring},
+    };
     use std::future::Future;
 
     pub mod marshal;

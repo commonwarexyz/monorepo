@@ -25,40 +25,40 @@ use std::{future::Future, sync::Arc};
 /// This variant distributes blocks as erasure-coded shards, allowing reconstruction
 /// from a subset of shards. This reduces bandwidth requirements for block propagation.
 #[derive(Default)]
-pub struct Coding<B, C, H, P>(std::marker::PhantomData<(B, C, H, P)>)
+pub struct Coding<B, C, H, N>(std::marker::PhantomData<(B, C, H, N)>)
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: Array;
+    N: Array;
 
-impl<B, C, H, P> Clone for Coding<B, C, H, P>
+impl<B, C, H, N> Clone for Coding<B, C, H, N>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: Array,
+    N: Array,
 {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<B, C, H, P> Copy for Coding<B, C, H, P>
+impl<B, C, H, N> Copy for Coding<B, C, H, N>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: Array,
+    N: Array,
 {
 }
 
-impl<B, C, H, P> Variant for Coding<B, C, H, P>
+impl<B, C, H, N> Variant for Coding<B, C, H, N>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: Array,
+    N: Array,
 {
     type ApplicationBlock = B;
     type Block = Arc<CodedBlock<B, C, H>>;
@@ -162,14 +162,14 @@ where
     }
 }
 
-impl<B, C, H, P> Buffer<Coding<B, C, H, P>> for shards::Mailbox<B, C, H>
+impl<B, C, H, N> Buffer<Coding<B, C, H, N>> for shards::Mailbox<B, C, H>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: Array,
+    N: Array,
 {
-    type Name = P;
+    type Name = N;
 
     async fn find_by_digest(
         &self,
@@ -199,19 +199,19 @@ where
         Some(self.subscribe(commitment))
     }
 
-    fn send(&self, round: Round, block: Arc<CodedBlock<B, C, H>>, _recipients: Recipients<P>) {
+    fn send(&self, round: Round, block: Arc<CodedBlock<B, C, H>>, _recipients: Recipients<N>) {
         // Targeted forwarding is not supported by the coding variant.
         self.disperse_shared(round, block);
     }
 }
 
-impl<S, B, C, H, P> BlockProvider for Mailbox<S, Coding<B, C, H, P>>
+impl<S, B, C, H, N> BlockProvider for Mailbox<S, Coding<B, C, H, N>>
 where
     S: Scheme,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: Array,
+    N: Array,
 {
     type Block = B;
 
@@ -240,13 +240,13 @@ where
     }
 }
 
-impl<S, B, C, H, P> Mailbox<S, Coding<B, C, H, P>>
+impl<S, B, C, H, N> Mailbox<S, Coding<B, C, H, N>>
 where
     S: Scheme,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: Array,
+    N: Array,
 {
     /// Returns a stream over the ancestry of `initial` (see [`AncestorStream::new`]).
     ///

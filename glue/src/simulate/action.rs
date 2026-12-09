@@ -8,7 +8,7 @@ use std::{ops::RangeInclusive, time::Duration};
 
 /// Crash strategy for a simulation run.
 #[derive(Clone)]
-pub enum Crash<P: Array> {
+pub enum Crash<N: Array> {
     /// Periodically crash random validators and restart them after
     /// a downtime period.
     Random {
@@ -23,7 +23,7 @@ pub enum Crash<P: Array> {
     /// Delay specific validators until the given round is observed.
     DelayRound {
         /// Validators to delay.
-        participants: Vec<P>,
+        participants: Vec<N>,
         /// Round to wait for before starting delayed validators.
         round: Round,
     },
@@ -39,7 +39,7 @@ pub enum Crash<P: Array> {
     /// Validators that stop independently of each other take one entry each.
     ProcessedHeight {
         /// Validators to crash.
-        participants: NonEmptyVec<P>,
+        participants: NonEmptyVec<N>,
         /// Window that every participant's reported processed height must be
         /// inside for the crash to fire.
         heights: RangeInclusive<u64>,
@@ -48,17 +48,17 @@ pub enum Crash<P: Array> {
     },
 
     /// Time-indexed action schedule for precise control.
-    Schedule(Schedule<P>),
+    Schedule(Schedule<N>),
 }
 
 /// A time-ordered sequence of simulation actions.
 #[derive(Clone)]
-pub struct Schedule<P: Array> {
+pub struct Schedule<N: Array> {
     /// Time-indexed actions.
-    pub events: Vec<(Duration, Action<P>)>,
+    pub events: Vec<(Duration, Action<N>)>,
 }
 
-impl<P: Array> Schedule<P> {
+impl<N: Array> Schedule<N> {
     /// Create an empty schedule.
     pub const fn new() -> Self {
         Self { events: vec![] }
@@ -67,7 +67,7 @@ impl<P: Array> Schedule<P> {
     /// Add an action at the given simulation time.
     ///
     /// Panics if `time` is earlier than the most recently added event.
-    pub fn at(mut self, time: Duration, action: Action<P>) -> Self {
+    pub fn at(mut self, time: Duration, action: Action<N>) -> Self {
         if let Some((last_time, _)) = self.events.last() {
             assert!(
                 time >= *last_time,
@@ -79,7 +79,7 @@ impl<P: Array> Schedule<P> {
     }
 }
 
-impl<P: Array> Default for Schedule<P> {
+impl<N: Array> Default for Schedule<N> {
     fn default() -> Self {
         Self::new()
     }
@@ -87,7 +87,7 @@ impl<P: Array> Default for Schedule<P> {
 
 /// A single simulation action to apply at a specific time.
 #[derive(Clone)]
-pub enum Action<P: Array> {
+pub enum Action<N: Array> {
     /// Update deterministic storage fault injection.
     SetStorageFault(deterministic::FaultConfig),
 
@@ -97,18 +97,18 @@ pub enum Action<P: Array> {
     /// Update a specific directed link by removing and re-adding it.
     UpdateLink {
         /// Source peer.
-        from: P,
+        from: N,
         /// Destination peer.
-        to: P,
+        to: N,
         /// New link configuration.
         link: Link,
     },
 
     /// Crash a specific validator.
-    Crash(P),
+    Crash(N),
 
     /// Restart a previously crashed validator.
-    Restart(P),
+    Restart(N),
 }
 
 #[cfg(test)]

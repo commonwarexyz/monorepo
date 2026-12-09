@@ -393,19 +393,19 @@ macro_rules! impl_certificate_individual {
 
         #[doc = ::core::concat!($name, " signing scheme wrapper.")]
         #[derive(Clone, Debug)]
-        pub struct Scheme<P: commonware_utils::Array $(, $param: $bound)?> {
+        pub struct Scheme<N: commonware_utils::Array $(, $param: $bound)?> {
             /// Verification state, plus the signing material of a signer.
-            generic: $crate::certificate::individual::Generic<P, $private_key, $namespace>,
+            generic: $crate::certificate::individual::Generic<N, $private_key, $namespace>,
             /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
         }
 
-        impl<P: commonware_utils::Array $(, $param: $bound)?> Scheme<P $(, $param)?> {
+        impl<N: commonware_utils::Array $(, $param: $bound)?> Scheme<N $(, $param)?> {
             /// Creates a new scheme instance with the provided key material.
             pub fn signer(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
-                    P,
+                    N,
                     <$private_key as $crate::Signer>::PublicKey,
                 >,
                 private_key: $private_key,
@@ -427,7 +427,7 @@ macro_rules! impl_certificate_individual {
             pub fn verifier(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
-                    P,
+                    N,
                     <$private_key as $crate::Signer>::PublicKey,
                 >,
             ) -> Self {
@@ -452,10 +452,10 @@ macro_rules! impl_certificate_individual {
             pub fn member(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
-                    P,
+                    N,
                     <$private_key as $crate::Signer>::PublicKey,
                 >,
-                name: &P,
+                name: &N,
             ) -> Option<Self> {
                 let member =
                     commonware_utils::ordered::Quorum::index(participants.keys(), name)?;
@@ -469,12 +469,12 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        impl<P: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Verifier
-            for Scheme<P $(, $param)?>
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Verifier
+            for Scheme<N $(, $param)?>
         {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = P;
+            type Name = N;
             type Certificate = $crate::certificate::individual::Certificate<
                 <$private_key as $crate::Signer>::Signature,
             >;
@@ -517,11 +517,11 @@ macro_rules! impl_certificate_individual {
             }
 
             fn is_batchable() -> bool {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::is_batchable()
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::is_batchable()
             }
 
             fn max_certificate_size(participants: u32) -> usize {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::max_certificate_size(participants)
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::max_certificate_size(participants)
             }
 
             fn certificate_codec_config(
@@ -531,12 +531,12 @@ macro_rules! impl_certificate_individual {
             }
 
             fn certificate_codec_config_unbounded() -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::certificate_codec_config_unbounded()
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::certificate_codec_config_unbounded()
             }
         }
 
-        impl<P: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Scheme
-            for Scheme<P $(, $param)?>
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Scheme
+            for Scheme<N $(, $param)?>
         {
             type Signature = <$private_key as $crate::Signer>::Signature;
 
@@ -625,7 +625,7 @@ macro_rules! impl_certificate_individual {
             }
 
             fn is_attributable() -> bool {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::is_attributable()
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::is_attributable()
             }
         }
     };

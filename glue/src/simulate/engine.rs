@@ -7,13 +7,13 @@ use commonware_utils::{Array, channel::mpsc};
 use std::future::Future;
 
 /// A registered p2p channel pair (sender, receiver).
-pub type ChannelPair<P> = (
-    simulated::Sender<P, deterministic::Context>,
-    simulated::Receiver<P>,
+pub type ChannelPair<N> = (
+    simulated::Sender<N, deterministic::Context>,
+    simulated::Receiver<N>,
 );
 
 /// Arguments passed to [`EngineDefinition::init`].
-pub struct InitContext<'a, P: Array> {
+pub struct InitContext<'a, N: Array> {
     /// Labeled runtime context for this validator.
     pub context: deterministic::Context,
     /// Index of this validator in the participant list.
@@ -21,15 +21,15 @@ pub struct InitContext<'a, P: Array> {
     /// Whether this validator was configured as a delayed participant.
     pub delayed: bool,
     /// This validator's name.
-    pub name: &'a P,
+    pub name: &'a N,
     /// Network oracle for peer management.
-    pub oracle: &'a Oracle<P, deterministic::Context>,
+    pub oracle: &'a Oracle<N, deterministic::Context>,
     /// Registered p2p channel pairs (same order as `channels()`).
-    pub channels: Vec<ChannelPair<P>>,
+    pub channels: Vec<ChannelPair<N>>,
     /// All participants in the simulation.
-    pub participants: &'a [P],
+    pub participants: &'a [N],
     /// Channel for reporting finalization events to the harness.
-    pub monitor: mpsc::UnboundedSender<FinalizationUpdate<P>>,
+    pub monitor: mpsc::UnboundedSender<FinalizationUpdate<N>>,
 }
 
 /// Defines how to construct and start one validator's service stack.

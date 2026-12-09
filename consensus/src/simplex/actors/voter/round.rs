@@ -56,9 +56,9 @@ impl Decision {
 
 /// Tracks the leader of a round.
 #[derive(Debug, Clone)]
-pub struct Leader<P: Array> {
+pub struct Leader<N: Array> {
     pub idx: Participant,
-    pub key: P,
+    pub key: N,
 }
 
 /// Tracks the certification state for a round.

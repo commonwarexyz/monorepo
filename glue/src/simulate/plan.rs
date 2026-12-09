@@ -29,9 +29,9 @@ use std::{
 use tracing::{error, info};
 
 /// Command sent from the action scheduler to the select loop.
-enum ScheduleCmd<P: Array> {
-    Crash(P),
-    Restart(P),
+enum ScheduleCmd<N: Array> {
+    Crash(N),
+    Restart(N),
 }
 
 /// Result of a simulation run.

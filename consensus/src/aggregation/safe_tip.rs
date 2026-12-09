@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, HashMap, btree_map};
 /// A data structure that keeps track of the reported tip for each validator.
 /// It can efficiently query the `f`th highest tip, where `f` is the maximum number of faults
 /// that can be tolerated for the given set of validators.
-pub struct SafeTip<P: Array> {
+pub struct SafeTip<N: Array> {
     /// For each validator, the maximum tip that it has reported.
-    tips: HashMap<P, Height>,
+    tips: HashMap<N, Height>,
 
     /// The `f` highest tips, stored as a map from height to number of validators.
     ///
@@ -24,7 +24,7 @@ pub struct SafeTip<P: Array> {
     lo: BTreeMap<Height, usize>,
 }
 
-impl<P: Array> Default for SafeTip<P> {
+impl<N: Array> Default for SafeTip<N> {
     fn default() -> Self {
         Self {
             tips: HashMap::new(),
@@ -34,13 +34,13 @@ impl<P: Array> Default for SafeTip<P> {
     }
 }
 
-impl<P: Array> SafeTip<P> {
+impl<N: Array> SafeTip<N> {
     /// Initializes an instance with the given validators.
     ///
     /// # Panics
     ///
     /// Panics if the validator set is empty.
-    pub fn init(&mut self, validators: &Set<P>) {
+    pub fn init(&mut self, validators: &Set<N>) {
         // Ensure the validator set is not empty
         assert!(!validators.is_empty());
 
@@ -72,7 +72,7 @@ impl<P: Array> SafeTip<P> {
     /// # Panics
     ///
     /// Panics if the new validator set is not the same size as the existing set.
-    pub fn reconcile(&mut self, validators: &Set<P>) {
+    pub fn reconcile(&mut self, validators: &Set<N>) {
         // Verify the new validator set size
         assert!(
             validators.len() == self.tips.len(),
@@ -153,7 +153,7 @@ impl<P: Array> SafeTip<P> {
     /// Returns `None` if the new tip is not higher than the old tip.
     ///
     /// Otherwise, returns the old tip.
-    pub fn update(&mut self, public_key: P, new: Height) -> Option<Height> {
+    pub fn update(&mut self, public_key: N, new: Height) -> Option<Height> {
         // Update the tip for the given validator. Return early if the validator is not in the set.
         let &old = self.tips.get(&public_key)?;
 

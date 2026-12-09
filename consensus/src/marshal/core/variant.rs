@@ -211,30 +211,30 @@ pub trait Buffer<V: Variant>: Clone + Send + Sync + 'static {
 }
 
 /// A buffer implementation that never stores, subscribes, or sends blocks.
-pub(super) struct NoBuffer<P> {
-    _name: PhantomData<fn() -> P>,
+pub(super) struct NoBuffer<N> {
+    _name: PhantomData<fn() -> N>,
 }
 
-impl<P> NoBuffer<P> {
+impl<N> NoBuffer<N> {
     pub(super) const fn new() -> Self {
         Self { _name: PhantomData }
     }
 }
 
-impl<P> Clone for NoBuffer<P> {
+impl<N> Clone for NoBuffer<N> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<P> Copy for NoBuffer<P> {}
+impl<N> Copy for NoBuffer<N> {}
 
-impl<V, P> Buffer<V> for NoBuffer<P>
+impl<V, N> Buffer<V> for NoBuffer<N>
 where
     V: Variant,
-    P: Array,
+    N: Array,
 {
-    type Name = P;
+    type Name = N;
 
     async fn find_by_digest(&self, _: <V::Block as Digestible>::Digest) -> Option<V::Block> {
         None

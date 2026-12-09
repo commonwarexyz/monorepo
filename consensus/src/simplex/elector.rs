@@ -501,18 +501,18 @@ impl<H: Hasher> fmt::Debug for Random<H> {
     }
 }
 
-impl<P, V, H> Config<bls12381_threshold_vrf::Scheme<P, V>> for Random<H>
+impl<N, V, H> Config<bls12381_threshold_vrf::Scheme<N, V>> for Random<H>
 where
-    P: Array,
+    N: Array,
     V: Variant,
     H: Hasher,
 {
-    type Elector = RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H>;
+    type Elector = RandomElector<bls12381_threshold_vrf::Scheme<N, V>, H>;
 
     fn build(
         self,
-        participants: &Set<P>,
-    ) -> RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H> {
+        participants: &Set<N>,
+    ) -> RandomElector<bls12381_threshold_vrf::Scheme<N, V>, H> {
         assert!(!participants.is_empty(), "no participants");
         RandomElector {
             n: participants.len() as u32,
@@ -550,10 +550,10 @@ impl<S: Scheme, H: Hasher> fmt::Debug for RandomElector<S, H> {
     }
 }
 
-impl<P, V, H> Elector<bls12381_threshold_vrf::Scheme<P, V>>
-    for RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H>
+impl<N, V, H> Elector<bls12381_threshold_vrf::Scheme<N, V>>
+    for RandomElector<bls12381_threshold_vrf::Scheme<N, V>, H>
 where
-    P: Array,
+    N: Array,
     V: Variant,
     H: Hasher,
 {

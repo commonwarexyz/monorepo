@@ -18,13 +18,13 @@ use tracing::debug;
 /// Answers each peer `Request` with the attached marshal's latest finalization, if any, and never
 /// issues requests. See the [module documentation](crate::stateful::probe#lifecycle) for when it
 /// starts.
-pub(super) struct Service<E, S, V, P, B>
+pub(super) struct Service<E, S, V, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     S: Scheme<V::Commitment>,
     V: Variant,
-    P: Array,
-    B: Blocker<Name = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
@@ -33,19 +33,19 @@ where
     pub(super) floor: Option<Finalization<S, V::Commitment>>,
 }
 
-impl<E, S, V, P, B> Service<E, S, V, P, B>
+impl<E, S, V, N, B> Service<E, S, V, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     S: Scheme<V::Commitment>,
     V: Variant,
-    P: Array,
-    B: Blocker<Name = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     /// Runs the service loop until the actor stops or the network receiver closes.
     pub(super) async fn run(
         mut self,
-        sender: &mut impl Sender<Name = P>,
-        receiver: &mut impl Receiver<Name = P>,
+        sender: &mut impl Sender<Name = N>,
+        receiver: &mut impl Receiver<Name = N>,
     ) {
         let mut mailbox_drained = false;
         select_loop! {

@@ -5,9 +5,9 @@ use commonware_utils::Array;
 use std::collections::{BTreeMap, HashSet};
 
 /// A finalization event from a validator.
-pub struct FinalizationUpdate<P: Array> {
+pub struct FinalizationUpdate<N: Array> {
     /// Which validator reported this finalization.
-    pub pk: P,
+    pub pk: N,
     /// The finalized round.
     pub round: Round,
     /// The finalized application height.
@@ -20,9 +20,9 @@ pub struct FinalizationUpdate<P: Array> {
 ///
 /// Validates safety invariants (agreement / no forks) and tracks
 /// liveness (progress toward a finalization target).
-pub struct ProgressTracker<P: Array> {
+pub struct ProgressTracker<N: Array> {
     /// Latest finalized round per validator.
-    status: BTreeMap<P, Round>,
+    status: BTreeMap<N, Round>,
 
     /// Block digests seen at each round (for fork detection).
     digests_by_round: BTreeMap<Round, HashSet<Vec<u8>>>,
@@ -31,7 +31,7 @@ pub struct ProgressTracker<P: Array> {
     digests_by_height: BTreeMap<Height, Vec<u8>>,
 }
 
-impl<P: Array> Default for ProgressTracker<P> {
+impl<N: Array> Default for ProgressTracker<N> {
     fn default() -> Self {
         Self {
             status: BTreeMap::new(),
@@ -41,13 +41,13 @@ impl<P: Array> Default for ProgressTracker<P> {
     }
 }
 
-impl<P: Array> ProgressTracker<P> {
+impl<N: Array> ProgressTracker<N> {
     /// Record a finalization update from a validator.
     ///
     /// Returns an error if a different block digest was already seen at
     /// the same round or application height. Replayed tips are checked for
     /// agreement without regressing the validator's latest finalized round.
-    pub fn observe(&mut self, update: FinalizationUpdate<P>) -> Result<(), String> {
+    pub fn observe(&mut self, update: FinalizationUpdate<N>) -> Result<(), String> {
         let FinalizationUpdate {
             pk,
             round,

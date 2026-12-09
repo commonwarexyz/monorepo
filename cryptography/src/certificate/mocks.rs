@@ -512,13 +512,13 @@ macro_rules! impl_certificate_mock {
         /// Ledger-backed mock signing scheme wrapper.
         #[derive(Clone, Debug)]
         pub struct Scheme<
-            P: commonware_utils::Array,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool = true,
             const BATCHABLE: bool = true,
             const ALLOW_INVALID: bool = true,
         > {
             generic: $crate::certificate::mocks::Generic<
-                P,
+                N,
                 $namespace,
                 ATTRIBUTABLE,
                 BATCHABLE,
@@ -527,15 +527,15 @@ macro_rules! impl_certificate_mock {
         }
 
         impl<
-            P: commonware_utils::Array,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
             pub fn signer(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 me: commonware_utils::Participant,
                 shared: $crate::certificate::mocks::Shared,
             ) -> Option<Self> {
@@ -551,7 +551,7 @@ macro_rules! impl_certificate_mock {
 
             pub fn verifier(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 shared: $crate::certificate::mocks::Shared,
             ) -> Self {
                 Self {
@@ -565,8 +565,8 @@ macro_rules! impl_certificate_mock {
 
             pub fn member(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
-                name: &P,
+                participants: commonware_utils::ordered::Set<N>,
+                name: &N,
                 shared: $crate::certificate::mocks::Shared,
             ) -> Option<Self> {
                 Some(Self {
@@ -581,15 +581,15 @@ macro_rules! impl_certificate_mock {
         }
 
         impl<
-            P: commonware_utils::Array,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > $crate::certificate::Verifier for Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > $crate::certificate::Verifier for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = P;
+            type Name = N;
             type Certificate = commonware_utils::sequence::U64;
 
             fn verify_certificate<R, D>(
@@ -622,7 +622,7 @@ macro_rules! impl_certificate_mock {
 
             fn is_batchable() -> bool {
                 $crate::certificate::mocks::Generic::<
-                    P,
+                    N,
                     $namespace,
                     ATTRIBUTABLE,
                     BATCHABLE,
@@ -643,7 +643,7 @@ macro_rules! impl_certificate_mock {
             fn certificate_codec_config_unbounded()
             -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 $crate::certificate::mocks::Generic::<
-                    P,
+                    N,
                     $namespace,
                     ATTRIBUTABLE,
                     BATCHABLE,
@@ -653,11 +653,11 @@ macro_rules! impl_certificate_mock {
         }
 
         impl<
-            P: commonware_utils::Array,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > $crate::certificate::Scheme for Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > $crate::certificate::Scheme for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
             type Signature = commonware_utils::sequence::U64;
 
@@ -739,7 +739,7 @@ macro_rules! impl_certificate_mock {
 
             fn is_attributable() -> bool {
                 $crate::certificate::mocks::Generic::<
-                    P,
+                    N,
                     $namespace,
                     ATTRIBUTABLE,
                     BATCHABLE,

@@ -562,24 +562,24 @@ macro_rules! impl_certificate_bls12381_threshold {
         /// BLS12-381 threshold signature scheme wrapper.
         #[derive(Clone, Debug)]
         pub struct Scheme<
-            P: commonware_utils::Array,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > {
             /// Verification state, plus the signing material of a signer.
-            generic: $crate::bls12381::certificate::threshold::Generic<P, V, $namespace>,
+            generic: $crate::bls12381::certificate::threshold::Generic<N, V, $namespace>,
             /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
         }
 
         impl<
-            P: commonware_utils::Array,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > Scheme<P, V> {
+        > Scheme<N, V> {
             /// Creates a new signer instance with a private share and evaluated public polynomial
             /// compatible with the configured fault model.
             pub fn signer(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 polynomial: $crate::bls12381::primitives::sharing::Sharing<V>,
                 share: $crate::bls12381::primitives::group::Share,
             ) -> Option<Self> {
@@ -601,7 +601,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             /// scheme reports its membership.
             pub fn verifier(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 polynomial: $crate::bls12381::primitives::sharing::Sharing<V>,
             ) -> Self {
                 Self {
@@ -630,9 +630,9 @@ macro_rules! impl_certificate_bls12381_threshold {
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 polynomial: $crate::bls12381::primitives::sharing::Sharing<V>,
-                name: &P,
+                name: &N,
             ) -> Option<Self> {
                 let member = commonware_utils::ordered::Quorum::index(&participants, name)?;
                 Some(Self {
@@ -668,12 +668,12 @@ macro_rules! impl_certificate_bls12381_threshold {
         }
 
         impl<
-            P: commonware_utils::Array,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Verifier for Scheme<P, V> {
+        > $crate::certificate::Verifier for Scheme<N, V> {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = P;
+            type Name = N;
             type Certificate = $crate::bls12381::certificate::threshold::Certificate<V>;
 
             fn verify_certificate<R, D>(
@@ -707,7 +707,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             }
 
             fn is_batchable() -> bool {
-                $crate::bls12381::certificate::threshold::Generic::<P, V, $namespace>::is_batchable()
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
             }
 
             fn max_certificate_size(_participants: u32) -> usize {
@@ -722,14 +722,14 @@ macro_rules! impl_certificate_bls12381_threshold {
 
             fn certificate_codec_config_unbounded(
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::bls12381::certificate::threshold::Generic::<P, V, $namespace>::certificate_codec_config_unbounded()
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
             }
         }
 
         impl<
-            P: commonware_utils::Array,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Scheme for Scheme<P, V> {
+        > $crate::certificate::Scheme for Scheme<N, V> {
             type Signature = V::Signature;
 
             fn me(&self) -> Option<$crate::certificate::Membership> {
@@ -815,7 +815,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             }
 
             fn is_attributable() -> bool {
-                $crate::bls12381::certificate::threshold::Generic::<P, V, $namespace>::is_attributable()
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_attributable()
             }
         }
     };
