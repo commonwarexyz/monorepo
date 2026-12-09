@@ -1,6 +1,6 @@
 use super::{Config, ingress::Message};
 use crate::authenticated::{
-    Mailbox, Suite,
+    Mailbox, Suite, connection,
     discovery::{
         Upgrader,
         actors::{
@@ -39,6 +39,7 @@ pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receive
     sent_messages: CounterFamily<metrics::Message<U::Name>>,
     received_messages: CounterFamily<metrics::Message<U::Name>>,
     rate_limited: CounterFamily<metrics::Message<U::Name>>,
+    limiters: connection::Limiters<E, U::Name>,
 }
 
 impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, U: Upgrader>
@@ -51,6 +52,7 @@ where
         let sent_messages = context.family("messages_sent", "messages sent");
         let received_messages = context.family("messages_received", "messages received");
         let rate_limited = context.family("messages_rate_limited", "messages rate limited");
+        let limiters = connection::Limiters::new(context.child("rate_limiter"));
         let (sender, receiver) = Mailbox::new(context.child("mailbox"), cfg.mailbox_size);
 
         (
@@ -67,6 +69,7 @@ where
                 sent_messages,
                 received_messages,
                 rate_limited,
+                limiters,
             },
             sender,
         )
@@ -106,6 +109,7 @@ where
                             let sent_messages = self.sent_messages.clone();
                             let received_messages = self.received_messages.clone();
                             let rate_limited = self.rate_limited.clone();
+                            let limiters = self.limiters.clone();
                             let tracker = tracker.clone();
                             let router = router.clone();
                             let is_dialer = matches!(reservation.metadata(), Metadata::Dialer(..));
@@ -119,6 +123,7 @@ where
                                         sent_messages,
                                         received_messages,
                                         rate_limited,
+                                        limiters,
                                         mailbox_size: self.mailbox_size,
                                         send_batch_size: self.send_batch_size,
                                         gossip_bit_vec_frequency: self.gossip_bit_vec_frequency,

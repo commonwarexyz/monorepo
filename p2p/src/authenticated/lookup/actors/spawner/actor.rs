@@ -1,6 +1,6 @@
 use super::{Config, ingress::Message};
 use crate::authenticated::{
-    Mailbox, Suite,
+    Mailbox, Suite, connection,
     lookup::{
         actors::{peer, tracker},
         metrics,
@@ -32,6 +32,7 @@ pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receive
     sent_messages: CounterFamily<metrics::Message<N>>,
     received_messages: CounterFamily<metrics::Message<N>>,
     rate_limited: CounterFamily<metrics::Message<N>>,
+    limiters: connection::Limiters<E, N>,
 }
 
 impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array> Actor<E, S, R, N> {
@@ -39,6 +40,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
         let sent_messages = context.family("messages_sent", "messages sent");
         let received_messages = context.family("messages_received", "messages received");
         let rate_limited = context.family("messages_rate_limited", "messages rate limited");
+        let limiters = connection::Limiters::new(context.child("rate_limiter"));
         let (sender, receiver) = Mailbox::new(context.child("mailbox"), cfg.mailbox_size);
 
         (
@@ -52,6 +54,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                 sent_messages,
                 received_messages,
                 rate_limited,
+                limiters,
             },
             sender,
         )
@@ -85,6 +88,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                         let sent_messages = self.sent_messages.clone();
                         let received_messages = self.received_messages.clone();
                         let rate_limited = self.rate_limited.clone();
+                        let limiters = self.limiters.clone();
                         let tracker = tracker.clone();
                         let router = router.clone();
 
@@ -100,6 +104,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                                     sent_messages,
                                     received_messages,
                                     rate_limited,
+                                    limiters,
                                     mailbox_size: self.mailbox_size,
                                     send_batch_size: self.send_batch_size,
                                 },

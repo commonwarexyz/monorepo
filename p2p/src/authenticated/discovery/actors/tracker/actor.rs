@@ -266,11 +266,13 @@ where
                     return;
                 };
 
-                // Truncate to a random selection of peers if we have too many infos
+                // Keep a random selection of peers if we have too many infos.
+                // `partial_shuffle` places the sampled elements in the suffix of the slice.
                 let max = self.peer_gossip_max_count;
                 if infos.len() > max {
                     let _ = infos.partial_shuffle(self.context.as_mut(), max);
-                    infos.truncate(max);
+                    let drop = infos.len() - max;
+                    infos.drain(..drop);
                 }
 
                 // Send the info. If every record verifies under its name alone, send legacy Peers
@@ -2384,6 +2386,89 @@ mod tests {
                 }
             }
             drop((old, replacement));
+        });
+    }
+
+    #[test]
+    fn test_bit_vec_sampling_reaches_middle_elements() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (signer, local) = new_signer_and_pk(0);
+            let mut cfg = default_test_config(&context, signer, Vec::new());
+            cfg.peer_gossip_max_count = 1;
+            let TestHarness {
+                mailbox,
+                mut oracle,
+                ..
+            } = setup_actor(context.child("actor"), cfg);
+
+            let (_, pk1) = new_signer_and_pk(1);
+            let (mut s2, pk2) = new_signer_and_pk(2);
+            let (mut s3, pk3) = new_signer_and_pk(3);
+            let peers: Set<_> = [local.clone(), pk1.clone(), pk2.clone(), pk3.clone()]
+                .try_into()
+                .unwrap();
+            oracle.track(0, peers.clone());
+            context.sleep(Duration::from_millis(10)).await;
+
+            let reservation = mailbox.listen(pk1.clone(), ()).await.unwrap();
+            let (peer_mailbox, mut receiver) =
+                peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(8));
+            assert!(
+                mailbox
+                    .connect(pk1.clone(), (), peer_mailbox, false)
+                    .await
+                    .is_some()
+            );
+
+            let ts = context.current().epoch_millis();
+            let info2 = new_peer_info(
+                &mut s2,
+                IP_NAMESPACE,
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 2002),
+                ts,
+                None,
+                false,
+            );
+            let info3 = new_peer_info(
+                &mut s3,
+                IP_NAMESPACE,
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 2003),
+                ts,
+                None,
+                false,
+            );
+            mailbox.peers(vec![(info2, ()), (info3, ())]);
+            context.sleep(Duration::from_millis(10)).await;
+            let _r2 = connect_to_peer(&mailbox, &pk2, new_peer_mailbox()).await;
+            let _r3 = connect_to_peer(&mailbox, &pk3, new_peer_mailbox()).await;
+
+            // With 3 shareable peers ([local, pk2, pk3]) and peer_gossip_max_count = 1,
+            // uniform sampling of the partial_shuffle suffix must reach all 3 peers.
+            let mut bits = BitMap::zeroes(peers.len() as u64);
+            bits.set(peers.position(&pk1).unwrap() as u64, true);
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..40 {
+                mailbox.bit_vec(
+                    pk1.clone(),
+                    reservation.id(),
+                    types::BitVec {
+                        index: 0,
+                        bits: bits.clone(),
+                    },
+                );
+                let Some(peer::Message::Peers(reply)) = receiver.recv().await else {
+                    panic!("expected Peers reply");
+                };
+                assert_eq!(reply.len(), 1);
+                seen.insert(reply[0].public_key.clone());
+            }
+            for expected in [&local, &pk2, &pk3] {
+                assert!(
+                    seen.contains(expected),
+                    "expected {expected:?} to be sampled among 3 peers"
+                );
+            }
         });
     }
 }

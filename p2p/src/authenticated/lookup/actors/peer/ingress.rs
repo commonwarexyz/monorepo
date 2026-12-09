@@ -1,4 +1,5 @@
-use commonware_utils::channel::ring;
+use crate::authenticated::connection::KillSwitch;
+use commonware_utils::channel::{oneshot, ring};
 use std::{fmt, num::NonZeroUsize};
 
 /// Messages that can be sent to the peer [super::Actor].
@@ -8,22 +9,38 @@ pub enum Message {
     Kill,
 }
 
-pub struct Mailbox(ring::Sender<Message>);
+pub struct Mailbox {
+    sender: ring::Sender<Message>,
+    kill: KillSwitch,
+}
 
 impl Mailbox {
+    #[cfg(test)]
     pub fn new(size: NonZeroUsize) -> (Self, ring::Receiver<Message>) {
+        let (mailbox, receiver, _) = Self::with_kill(size);
+        (mailbox, receiver)
+    }
+
+    pub(crate) fn with_kill(
+        size: NonZeroUsize,
+    ) -> (Self, ring::Receiver<Message>, oneshot::Receiver<()>) {
         let (sender, receiver) = ring::channel(size);
-        (Self(sender), receiver)
+        let (kill, killed) = KillSwitch::new();
+        (Self { sender, kill }, receiver, killed)
     }
 
     pub fn kill(&self) {
-        let _ = self.0.send_lossy(Message::Kill);
+        self.kill.trigger();
+        let _ = self.sender.send_lossy(Message::Kill);
     }
 }
 
 impl Clone for Mailbox {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            sender: self.sender.clone(),
+            kill: self.kill.clone(),
+        }
     }
 }
 

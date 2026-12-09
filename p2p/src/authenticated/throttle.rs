@@ -1,10 +1,11 @@
 //! Per-connection rate limiting and metrics for inbound messages.
 
 use commonware_runtime::{
-    Clock, RateLimiter,
+    Clock, KeyedRateLimiter, RateLimiter,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
-use std::hash::Hash;
+use commonware_utils::Array;
+use std::{hash::Hash, sync::Arc};
 
 /// Rate limiter and counters for one inbound message type on one connection.
 pub(crate) struct Throttle<E: Clock> {
@@ -30,7 +31,13 @@ impl<E: Clock> Throttle<E> {
     /// Records a received message and, if `limit` is set, waits until the rate limiter
     /// admits it.
     pub(crate) async fn receive(&self, limit: bool) {
-        self.received.inc();
+        self.receive_as(&self.received, limit).await;
+    }
+
+    /// Records a received message under `received` and, if `limit` is set, waits until the
+    /// shared rate limiter admits it.
+    pub(crate) async fn receive_as(&self, received: &Counter, limit: bool) {
+        received.inc();
         if !limit || self.limiter.check().is_ok() {
             return;
         }
@@ -39,6 +46,47 @@ impl<E: Clock> Throttle<E> {
         // A rejected check does not consume a cell, so wait until one is taken
         let clock = self.limiter.clock();
         while let Err(not_until) = self.limiter.check() {
+            clock.sleep_until(not_until.earliest_possible()).await;
+        }
+    }
+}
+
+/// Shared per-peer rate limiter and counters for one inbound channel.
+pub(crate) struct KeyedThrottle<E: Clock, N: Array> {
+    peer: N,
+    limiter: Arc<KeyedRateLimiter<N, E>>,
+    received: Counter,
+    limited: Counter,
+}
+
+impl<E: Clock, N: Array> KeyedThrottle<E, N> {
+    pub(crate) fn new<L: Clone + Hash + Eq>(
+        peer: N,
+        limiter: Arc<KeyedRateLimiter<N, E>>,
+        received: &CounterFamily<L>,
+        limited: &CounterFamily<L>,
+        label: &L,
+    ) -> Self {
+        Self {
+            peer,
+            limiter,
+            received: received.get_or_create_owned(label),
+            limited: limited.get_or_create_owned(label),
+        }
+    }
+
+    /// Records a received message and, if `limit` is set, waits until the peer's rate limiter
+    /// admits it.
+    pub(crate) async fn receive(&self, limit: bool) {
+        self.received.inc();
+        if !limit || self.limiter.check_key(&self.peer).is_ok() {
+            return;
+        }
+        self.limited.inc();
+
+        // A rejected check does not consume a cell, so wait until one is taken
+        let clock = self.limiter.clock();
+        while let Err(not_until) = self.limiter.check_key(&self.peer) {
             clock.sleep_until(not_until.earliest_possible()).await;
         }
     }
