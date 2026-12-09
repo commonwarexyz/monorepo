@@ -537,7 +537,7 @@ impl EngineDefinition for MultiDbEngine {
 
         // Marshal resolver
         let resolver_cfg = marshal_resolver::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             peer_provider: oracle.manager(),
             blocker: oracle.control(public_key.clone()),
             mailbox_size: NZUsize!(100),

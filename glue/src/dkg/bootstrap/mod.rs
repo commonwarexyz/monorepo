@@ -530,7 +530,7 @@ where
         let (backfill_handler, backfill_resolver) = marshal_resolver::init(
             context.child("backfill"),
             marshal_resolver::Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 peer_provider: self.config.manager.clone(),
                 blocker: self.config.blocker.clone(),
                 mailbox_size: self.config.mailbox_size,
