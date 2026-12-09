@@ -32,11 +32,11 @@ use crate::{
 use bytes::BufMut;
 use commonware_codec::{Buf, Error, FixedSize, Read, Write};
 use commonware_cryptography::{
-    Digest, PublicKey, bls12381::primitives::variant::Variant as BlsVariant, certificate,
+    Digest, bls12381::primitives::variant::Variant as BlsVariant, certificate,
 };
 use commonware_cryptography_fn_dsa::Variant as FnDsaVariant;
 use commonware_cryptography_ml_dsa::Variant as MlDsaVariant;
-use commonware_utils::sync::RwLock;
+use commonware_utils::{Array, sync::RwLock};
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
 /// Re-exports used by [`crate::impl_simplex_multi!`] so downstream crates need no extra imports.
@@ -123,37 +123,37 @@ impl Native for ed25519::Scheme {
     }
 }
 
-impl<P: PublicKey> Native for secp256r1::Scheme<P> {
+impl<P: Array> Native for secp256r1::Scheme<P> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: PublicKey, V: BlsVariant> Native for bls12381_multisig::Scheme<P, V> {
+impl<P: Array, V: BlsVariant> Native for bls12381_multisig::Scheme<P, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: PublicKey, V: BlsVariant> Native for bls12381_threshold::standard::Scheme<P, V> {
+impl<P: Array, V: BlsVariant> Native for bls12381_threshold::standard::Scheme<P, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: PublicKey, V: BlsVariant> Native for bls12381_threshold::vrf::Scheme<P, V> {
+impl<P: Array, V: BlsVariant> Native for bls12381_threshold::vrf::Scheme<P, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: PublicKey, V: MlDsaVariant> Native for ml_dsa::Scheme<P, V> {
+impl<P: Array, V: MlDsaVariant> Native for ml_dsa::Scheme<P, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
 }
 
-impl<P: PublicKey, V: FnDsaVariant> Native for fn_dsa::Scheme<P, V> {
+impl<P: Array, V: FnDsaVariant> Native for fn_dsa::Scheme<P, V> {
     fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
         subject
     }
@@ -187,7 +187,7 @@ impl Read for Signature {
 /// Generates a flat, static-dispatch multi-era Simplex verifier scheme in the current module.
 ///
 /// Each entry has the form `Variant => SchemeType`. All listed schemes must share the same
-/// participant `PublicKey` type, use `N3f1` faults, and implement
+/// participant `Name` type, use `N3f1` faults, and implement
 /// [`Native`](crate::simplex::scheme::multi::Native).
 ///
 /// Generates `Era`, `Scheme`, `Certificate`, `Config`, and `Provider`.
@@ -354,7 +354,7 @@ macro_rules! impl_simplex_multi {
             type Subject<'a, D: $crate::simplex::scheme::multi::__private::Digest> =
                 $crate::simplex::types::Subject<'a, D>;
             type Faults = $crate::simplex::scheme::multi::__private::N3f1;
-            type PublicKey = <$first_scheme as $crate::simplex::scheme::multi::__private::Verifier>::PublicKey;
+            type Name = <$first_scheme as $crate::simplex::scheme::multi::__private::Verifier>::Name;
             type Certificate = Certificate;
 
             fn verify_certificate<R, D>(
@@ -476,7 +476,7 @@ macro_rules! impl_simplex_multi {
             fn participants(
                 &self,
             ) -> &$crate::simplex::scheme::multi::__private::Set<
-                <Self as $crate::simplex::scheme::multi::__private::Verifier>::PublicKey,
+                <Self as $crate::simplex::scheme::multi::__private::Verifier>::Name,
             > {
                 match self {
                     Self::$first_variant(scheme) => scheme.participants(),

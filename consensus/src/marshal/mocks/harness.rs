@@ -305,12 +305,12 @@ pub async fn setup_network_links(
 
 /// A provider a harness can run marshal on.
 pub trait TestProvider<C: DigestTrait>:
-    Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<PublicKey = K>>
+    Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<Name = K>>
 {
 }
 
 impl<C: DigestTrait, Pr> TestProvider<C> for Pr where
-    Pr: Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<PublicKey = K>>
+    Pr: Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<Name = K>>
 {
 }
 
