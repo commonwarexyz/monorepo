@@ -9,6 +9,8 @@
 //! [`Threads`] starts the workers after worker zero, each on a thread of its
 //! own, and joins them at shutdown.
 //!
+//! [`Threads`]: crate::iouring::runtime::Threads
+//!
 //! [`Idle`] tracks idle publications and search responsibility, and selects
 //! pool workers to wake. The unparkers in their mailboxes deliver the
 //! notifications. [`super::idle`] describes the parking sequence and wake
@@ -143,38 +145,17 @@
 //! roots of the workers after worker zero, and `active` counts the workers
 //! [`Pool::finish`] waits for. One condition variable signals both the close
 //! and the last finish.
-//!
-//! # Failures
-//!
-//! A pool worker that fails sends the failure to the runner's pool failure
-//! channel, then wakes worker zero's root, which takes the failure before its
-//! next poll and unwinds with it, whether or not task panics are caught. A
-//! worker that fails while the pool runs reports before its cleanup, since
-//! cleanup waits for the pool to close, which needs the root to end. The
-//! channel outlives the root, so a failure after the root completes is taken
-//! once the pool is joined. Only the first failure is delivered.
 
 use super::{
     idle::Idle,
     mailbox::{Mailbox, Message},
     park::Parker,
     queue::{self, CAPACITY, Overflow, Push, STEALABLE},
-    runtime::{Panic, Role, Shared, Worker},
     sleep::Timers,
     task::{Ready, Runnable},
 };
-use crate::utils::Panicker;
 use crossbeam_utils::CachePadded;
-use std::{
-    collections::VecDeque,
-    future::poll_fn,
-    iter, mem,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, mpsc},
-    task::Poll,
-    thread::{self, JoinHandle},
-    time::Instant,
-};
+use std::{collections::VecDeque, iter, mem, sync::Arc, time::Instant};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
@@ -490,7 +471,7 @@ impl Pool {
     #[inline(never)]
     fn overflow(&self, batch: Overflow<'_, Runnable>, runnable: Runnable) {
         #[cfg(test)]
-        super::runtime::tests::before_overflow(self);
+        tests::before_overflow(self);
         if let Err(refused) = self.push_batch(batch.chain(iter::once(runnable))) {
             for runnable in refused {
                 runnable.discard();
@@ -593,7 +574,7 @@ impl Pool {
     }
 
     /// Whether worker zero has stopped the pool.
-    fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         self.closing().stopped
     }
 
@@ -634,167 +615,8 @@ impl Pool {
     }
 }
 
-/// The threads of the pool workers after worker zero, which runs on the
-/// runner's thread.
-///
-/// Worker zero must finish its cleanup before these threads are joined or this
-/// value is dropped, so the other workers can pass the shutdown barrier.
-#[derive(Default)]
-pub struct Threads {
-    /// Join handles in worker order, starting at worker one, each joined once
-    /// its worker has cleaned up.
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl Threads {
-    /// Start pool worker `index` with `parker`, the parker [`Pool::new`]
-    /// returned for it, and wait until it has created its io_uring ring. Every
-    /// failure of a started worker is sent to `failures`, which interrupts the
-    /// root while it runs. The runner collects a later one after joining the
-    /// pool.
-    ///
-    /// Worker zero starts every other worker this way, in index order, after
-    /// it enters the shutdown barrier. Panics with a startup failure, after
-    /// which worker zero's cleanup stops the workers already started.
-    pub fn start(
-        &mut self,
-        shared: &Arc<Shared>,
-        failures: &Panicker,
-        index: usize,
-        parker: Parker,
-    ) {
-        #[cfg(test)]
-        let _fault = super::runtime::tests::before_pool_worker(shared, index);
-        let (ready, started) = mpsc::channel();
-        let shared = shared.clone();
-        let failures = failures.clone();
-        let handle = thread::Builder::new()
-            .name(format!("iouring-pool-{index}"))
-            .stack_size(shared.cfg.thread_stack_size())
-            .spawn(move || run(shared, index as u32, parker, ready, failures))
-            .expect("pool worker thread must spawn");
-
-        // Keep the handle before waiting, so a worker that fails at startup
-        // is still joined.
-        self.handles.push(handle);
-
-        // One worker at a time: each has entered the barrier and created its
-        // io_uring ring before the next starts. A startup failure resumes
-        // here, inside worker zero's root builder, so the runner's root is
-        // never built.
-        match started
-            .recv()
-            .expect("pool worker must report its startup before exiting")
-        {
-            Ok(()) => {}
-            Err(panic) => resume_unwind(panic),
-        }
-    }
-
-    /// Join every worker, resuming the first panic returned by a join. A later
-    /// payload is leaked rather than dropped, since its destructor may panic.
-    pub fn join(&mut self) {
-        let mut first: Option<Panic> = None;
-        for thread in self.handles.drain(..) {
-            if let Err(panic) = thread.join() {
-                if first.is_none() {
-                    first = Some(panic);
-                } else {
-                    mem::forget(panic);
-                }
-            }
-        }
-        if let Some(panic) = first {
-            resume_unwind(panic);
-        }
-    }
-}
-
-impl Drop for Threads {
-    fn drop(&mut self) {
-        // Joins the workers when an unwind skips the runner's own join. Worker
-        // zero's cleanup, which runs first, has stopped them.
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.join())) {
-            mem::forget(panic);
-        }
-    }
-}
-
-/// Run pool worker `index` on its own thread until worker zero stops the
-/// pool. Reports readiness, or the startup failure, through `ready`.
-///
-/// Once started, the worker sends every failure to `failures` and wakes worker
-/// zero's root, which takes the failure before its next poll. A failure that
-/// ends the worker early goes before cleanup, since cleanup waits for the pool
-/// to close, which happens only once worker zero's root ends.
-fn run(
-    shared: Arc<Shared>,
-    index: u32,
-    parker: Parker,
-    ready: mpsc::Sender<Result<(), Panic>>,
-    failures: Panicker,
-) {
-    // Kept beyond the worker, so a failure reported after its cleanup can
-    // still wake worker zero's root.
-    let pool = shared.pool.clone();
-
-    // Readiness is sent only once the worker exists with its io_uring ring and
-    // TLS. The sender is kept until then so a startup failure can be returned.
-    let mut ready = Some(ready);
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let (mut worker, _) = Worker::run(
-            shared,
-            Role::Pool(index),
-            parker,
-            || {
-                let _ = ready.take().unwrap().send(Ok(()));
-
-                // The root only waits for worker zero to stop the pool, which
-                // wakes it through this worker's mailbox.
-                poll_fn(|_| {
-                    if pool.is_stopped() {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                })
-            },
-            None,
-        )?;
-
-        // A failure that ended the drive loop is reported before cleanup.
-        if let Some(panic) = worker.take_panic() {
-            failures.notify(panic);
-            let _ = pool.mailbox(0).send(Message::WakeRoot);
-        }
-        worker.cleanup();
-        Ok::<_, Panic>(worker.take_panic())
-    }));
-    let panic = match result {
-        Ok(Ok(None)) => return,
-        Ok(Ok(Some(panic))) | Ok(Err(panic)) | Err(panic) => panic,
-    };
-
-    match ready {
-        // A worker that never started must keep the root from running. The
-        // send fails only if the starter is gone, and then the payload is
-        // leaked rather than dropped, since its destructor may panic.
-        Some(ready) => {
-            if let Err(error) = ready.send(Err(panic)) {
-                mem::forget(error);
-            }
-        }
-
-        // A failure during cleanup, or one that escaped the worker, reaches
-        // the runner the same way as one that ended the drive loop.
-        None => {
-            failures.notify(panic);
-            let _ = pool.mailbox(0).send(Message::WakeRoot);
-        }
-    }
-}
-
-/// Pool fixtures and tests of queueing, stealing, and shutdown.
+/// Pool fixtures, the hook that pauses a run queue at its overflow, and tests
+/// of queueing, stealing, and shutdown.
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -807,10 +629,12 @@ pub mod tests {
         },
         tasks::Tasks,
     };
+    use commonware_utils::sync::Mutex;
     use std::{
         future::pending,
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::Weak,
+        ptr,
+        sync::{Weak, atomic::AtomicBool, mpsc},
         thread,
         time::Duration,
     };
@@ -820,6 +644,48 @@ pub mod tests {
 
     /// How long a test watches for a thread that must stay blocked.
     const BLOCKED: Duration = Duration::from_millis(20);
+
+    /// A callback for a pool's next run queue overflow, keyed by the pool's
+    /// address.
+    type OverflowHook = (usize, Box<dyn FnOnce() + Send>);
+
+    /// Whether an overflow hook was ever installed, so overflows otherwise skip
+    /// the lock.
+    static OVERFLOW_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
+
+    /// Callbacks each run once by the worker whose run queue overflows next.
+    static OVERFLOW_HOOKS: Mutex<Vec<OverflowHook>> = Mutex::new(Vec::new());
+
+    /// Run `hook` when a run queue of `pool` next overflows, after it hands
+    /// over its newest half and before the batch reaches the global queue. The
+    /// hook runs on the overflowing worker's thread once the hook list is
+    /// unlocked, but while that worker's local state is borrowed, so it must
+    /// not reach that state.
+    pub fn on_next_overflow(pool: &Pool, hook: impl FnOnce() + Send + 'static) {
+        OVERFLOW_HOOKS
+            .lock()
+            .push((ptr::from_ref(pool).addr(), Box::new(hook)));
+        OVERFLOW_HOOKS_ARMED.store(true, Ordering::Release);
+    }
+
+    /// Remove the hook installed for this pool's next overflow, if any, and run
+    /// it once the hook list is unlocked.
+    pub(super) fn before_overflow(pool: &Pool) {
+        if !OVERFLOW_HOOKS_ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let key = ptr::from_ref(pool).addr();
+        let hook = {
+            let mut hooks = OVERFLOW_HOOKS.lock();
+            hooks
+                .iter()
+                .position(|hook| hook.0 == key)
+                .map(|at| hooks.swap_remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     impl Pool {
         /// Take the oldest runnable from the global queue.
