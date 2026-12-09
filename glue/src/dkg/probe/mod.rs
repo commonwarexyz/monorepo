@@ -703,7 +703,7 @@ mod tests {
         let resolver = marshal_resolver::init(
             context.child("marshal_resolver"),
             marshal_resolver::Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(public_key.clone()),
                 mailbox_size: NZUsize!(16),

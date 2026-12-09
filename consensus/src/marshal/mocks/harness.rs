@@ -1966,7 +1966,7 @@ impl TestHarness for StandardHarness {
         let control = oracle.control(validator.clone());
         let backfill = control.register(1, TEST_QUOTA).await.unwrap();
         let resolver_cfg = resolver::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             peer_provider: oracle.manager(),
             blocker: oracle.control(validator.clone()),
             mailbox_size: config.mailbox_size,
@@ -2204,7 +2204,7 @@ impl TestHarness for StandardHarness {
 
         let backfill = control.register(0, TEST_QUOTA).await.unwrap();
         let resolver_cfg = resolver::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             peer_provider: oracle.manager(),
             blocker: control.clone(),
             mailbox_size: config.mailbox_size,
@@ -2767,7 +2767,7 @@ impl TestHarness for CodingHarness {
         let control = oracle.control(validator.clone());
         let backfill = control.register(1, TEST_QUOTA).await.unwrap();
         let resolver_cfg = resolver::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             peer_provider: oracle.manager(),
             blocker: oracle.control(validator.clone()),
             mailbox_size: config.mailbox_size,
@@ -3036,7 +3036,7 @@ impl TestHarness for CodingHarness {
 
         let backfill = control.register(0, TEST_QUOTA).await.unwrap();
         let resolver_cfg = resolver::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             peer_provider: oracle.manager(),
             blocker: control.clone(),
             mailbox_size: config.mailbox_size,
