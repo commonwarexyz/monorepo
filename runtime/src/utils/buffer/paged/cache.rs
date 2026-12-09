@@ -28,9 +28,7 @@
 //! batch never needs the cache lock.
 //!
 //! Pages below a blob's pruning bound are never cached, and reads of them are not shared. A
-//! reader that needs one fetches it from the blob on its own ([CacheRef::read_uncached]): it
-//! joins no read in flight and no other reader can join its fetch, so two readers that need the
-//! same pruned page each read it. That fetch takes no cache lock.
+//! reader that needs one fetches it from the blob on its own ([CacheRef::read_uncached]).
 //!
 //! # Retired Blobs
 //!
@@ -163,11 +161,8 @@ impl Drop for PageFetchGuard<'_> {
 /// before this read registers its batch, so overlapping reads can read such a page more than once.
 const MISSES_PER_LOCK: usize = 64;
 
-/// The most pages or slots an eviction examines in one hold of the cache's write lock.
-///
-/// Pruning a blob can remove many cached pages, and it holds the write lock while it does. After
-/// this many it lets any thread waiting for the lock go first, so a reader waits for one such
-/// stretch at most and not for the whole eviction.
+/// The most pages or slots an eviction examines before it yields the cache's write lock to
+/// waiting threads. This keeps a large prune from blocking readers until it finishes.
 const PAGES_PER_LOCK: usize = 4096;
 
 /// Ranges [CacheRef::read_cached_many] resolves before copying any of them. Their resolved pages
@@ -698,10 +693,12 @@ const UNLINKED: Link = Link {
     next: NONE,
 };
 
-/// A blob's list, given by its first slot and its length. Each of the blob's resident pages
-/// occupies one slot of the list, so the length counts them.
+/// The list of one blob's resident pages.
 struct List {
+    /// The list's first slot.
     head: u32,
+
+    /// How many slots the list has, which is the number of pages the blob has cached.
     len: u32,
 }
 
@@ -731,7 +728,7 @@ struct List {
 struct Residency {
     /// One link per cache slot, indexed by slot number.
     links: Vec<Link>,
-    /// First slot and length of the list of each blob with at least one resident page.
+    /// The list of each blob that has at least one resident page.
     lists: AHashMap<u64, List>,
 }
 

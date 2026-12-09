@@ -119,6 +119,17 @@ pub struct Recovering;
 ///
 /// All previous writers and disk-backed readers must close before recovery opens.
 /// Only recovery may shorten the retained logical prefix.
+///
+/// A recovery cannot prune ([Writer::prune]). It may still truncate and rewrite pages, and a
+/// prune would keep the rewritten pages out of the cache:
+///
+/// ```compile_fail,E0599
+/// use commonware_runtime::{Blob, buffer::paged::Recovery};
+///
+/// fn prune<B: Blob>(recovery: &Recovery<B>) {
+///     recovery.prune(0);
+/// }
+/// ```
 pub type Recovery<B> = Writer<B, Recovering>;
 
 /// Unique writer to a cache-wrapped [Blob].
@@ -583,31 +594,14 @@ impl<B: Blob> Writer<B> {
         Some(self.sealed_handle())
     }
 
-    /// Prune the bytes below logical `offset`, at most [Self::size], when the caller will not read
-    /// them again. The pages lying entirely below the offset leave the page cache and do not return
-    /// to it, and a buffered page among them stays out when it flushes. The bytes stay readable
-    /// through this handle, from the blob or from its unflushed write buffer, and through the
-    /// sealed handles taken from it.
+    /// Drop the pages below logical `offset` (clamped to [Self::size]) from the page cache. Use it
+    /// for bytes the caller does not expect to read again.
     ///
-    /// A prune can return while an earlier prune of the same blob, made through this handle or a
-    /// sealed handle taken from it, is still removing lower pages. A prune that covers no page
-    /// beyond an earlier one evicts nothing.
+    /// Every page that lies entirely below the offset leaves the cache and is never cached again.
+    /// The bytes are not deleted and stay readable, but reads of them bypass the cache. The offset
+    /// only moves forward: a prune at or below an earlier one does nothing.
     ///
-    /// A prune does its work on the caller and performs no I/O. It visits the pages the offset
-    /// newly covers, or the blob's cached pages when those are fewer, and more only when other
-    /// threads change the blob's cached pages while it runs.
-    ///
-    /// A [Recovery] may still truncate and rewrite pages below the offset, and a prune would keep
-    /// the rewritten pages out of the cache. Only the appending writer prunes, so pruning a
-    /// [Recovery] does not compile:
-    ///
-    /// ```compile_fail,E0599
-    /// use commonware_runtime::{Blob, buffer::paged::Recovery};
-    ///
-    /// fn prune<B: Blob>(recovery: &Recovery<B>) {
-    ///     recovery.prune(0);
-    /// }
-    /// ```
+    /// The call is synchronous and performs no I/O. Its cost is bounded by the size of the cache.
     pub fn prune(&self, offset: u64) {
         let offset = offset.min(self.buffer.size());
         self.lease.evict(offset);
