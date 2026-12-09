@@ -1501,13 +1501,7 @@ impl CacheRef {
         // Pages below the previous bound cannot return and the call that recorded it removes them,
         // so a bound that does not advance adds nothing to evict. Check under the read lock
         // first, and recheck under the write lock since another call may advance it in between.
-        if self
-            .cache
-            .read()
-            .pruned
-            .get(&blob_id)
-            .is_some_and(|&start| bound <= start)
-        {
+        if bound <= self.cache.read().pruning_bound(blob_id) {
             return;
         }
         let mut cache = self.cache.write();
@@ -1683,7 +1677,7 @@ impl Cache {
         mut page_num: u64,
     ) -> usize {
         let page_size: usize = self.page_size.widen();
-        let bound = self.pruned.get(&blob_id).copied().unwrap_or(0);
+        let bound = self.pruning_bound(blob_id);
         let mut consumed = 0;
         for page in pages {
             assert_eq!(page.len(), page_size);
@@ -1746,7 +1740,7 @@ impl Cache {
     fn cache_expected(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
         let page_size: usize = self.page_size.widen();
         assert_eq!(page.len(), page_size);
-        if self.is_pruned(blob_id, page_num) {
+        if page_num < self.pruning_bound(blob_id) {
             return;
         }
         self.reclaim();
@@ -1803,11 +1797,9 @@ impl Cache {
         resident
     }
 
-    /// Whether page `page_num` of `blob_id` lies below the blob's pruning bound.
-    fn is_pruned(&self, blob_id: u64, page_num: u64) -> bool {
-        self.pruned
-            .get(&blob_id)
-            .is_some_and(|&bound| page_num < bound)
+    /// The first page `blob_id` may cache, which is zero for a blob never pruned.
+    fn pruning_bound(&self, blob_id: u64) -> u64 {
+        self.pruned.get(&blob_id).copied().unwrap_or(0)
     }
 
     /// Walk the list of `blob_id` and remove each page numbered below `bound`.
@@ -6190,7 +6182,7 @@ mod tests {
             for (slot, &link) in links.iter().enumerate() {
                 if let Some(&(blob_id, page_num)) = self.cache.key_at(slot) {
                     assert!(listed[slot], "live slot {slot} must be in a list");
-                    let bound = self.pruned.get(&blob_id).copied().unwrap_or(0);
+                    let bound = self.pruning_bound(blob_id);
                     assert!(page_num >= bound, "page {page_num} must not be pruned");
                 } else {
                     assert_eq!(link, UNLINKED, "free slot {slot} must be unlinked");
