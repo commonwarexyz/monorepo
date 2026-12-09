@@ -71,12 +71,12 @@ stability_scope!(BETA {
     /// the decoder must satisfy `encode(decode(bytes)) == bytes`, and decoders must reject
     /// alternate encodings of the same block.
     ///
-    /// [`Digestible::digest`] identifies the block everywhere: consensus certifies it (directly or
-    /// inside a commitment), and attached services store, fetch, and deliver blocks by it. It must
-    /// therefore commit to the whole block, including its height and parent, so a block fetched by
-    /// digest cannot carry a different height or ancestry.
+    /// [`Digestible::digest`] identifies the application block. It must commit to the block's
+    /// contents, including its height and parent, so that a block fetched by digest cannot carry
+    /// a different height or ancestry. Consensus certifies this digest directly or inside a
+    /// commitment that adds other data.
     pub trait Block: Heightable + Digestible + Encode {
-        /// Returns the parent block's canonical digest.
+        /// Returns the digest of the parent block.
         fn parent(&self) -> Self::Digest;
     }
 
@@ -152,22 +152,21 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
     ];
 
-    /// Automaton drives consensus forward by returning commitments for new application payloads and
-    /// validating commitments proposed by other participants.
+    /// Automaton proposes payload commitments and verifies the payloads they identify.
     pub trait Automaton: Clone + Send + 'static {
         /// Context is metadata provided by the consensus engine associated with a given payload.
         ///
         /// This often includes things like the proposer, view number, the height, or the epoch.
         type Context;
 
-        /// Hash of an arbitrary payload.
+        /// Commitment that identifies a payload.
         type Digest: Digest;
 
         /// Select or construct a payload for the given context and return its commitment.
         ///
-        /// If it is possible to generate a payload, the Digest should be returned over the provided
-        /// channel. If it is not possible to generate a payload, the channel can be dropped. If construction
-        /// takes too long, the consensus engine may drop the provided proposal.
+        /// If it is possible to generate a payload, return its commitment over the provided
+        /// channel. If it is not possible to generate a payload, the channel can be dropped. If
+        /// construction takes too long, the consensus engine may drop the provided proposal.
         ///
         /// Returning a commitment from `propose` commits the local proposer to verifying
         /// the same `(context, payload)`.
@@ -275,7 +274,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// Prepare a payload for a term-start proposal whose parent is not yet certified.
         ///
         /// Returning [`Handoff::Vote`] or [`Handoff::Stage`] commits the application to
-        /// the same verification and certification obligations as returning a payload from
+        /// the same verification and certification obligations as returning a commitment from
         /// [`Automaton::propose`].
         ///
         /// With [`Handoff::Wait`], consensus issues an ordinary [`Automaton::propose`] for the same
@@ -381,26 +380,25 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         }
     }
 
-    /// Relay is the interface responsible for broadcasting items to the network.
+    /// Relay broadcasts items to the network.
     ///
-    /// The consensus engine supplies only an item's digest, never its contents. It is up to the
-    /// relay to efficiently broadcast the full item to other participants. In [`simplex`], the
-    /// item is the payload a leader proposed.
+    /// The consensus engine supplies only an item's digest, never its contents. The relay decides
+    /// what data to send to other participants.
     pub trait Relay: Clone + Send + 'static {
-        /// Identity digest of the item to disseminate.
+        /// Digest that identifies the item to broadcast.
         type Digest: Digest;
 
         /// Identity key of a network participant.
         type PublicKey: PublicKey;
 
-        /// Directive for how a payload should be broadcast.
+        /// Directive for how to broadcast an item.
         ///
         /// Consensus mechanisms that need broadcast control (e.g. distinguishing
         /// initial broadcast from rebroadcasts) define a custom enum here. Mechanisms that
         /// treat every broadcast identically can set this to `()`.
         type Plan: Send;
 
-        /// Request dissemination of the item identified by `digest`.
+        /// Request a broadcast of the item that `digest` identifies, according to `plan`.
         fn broadcast(&mut self, digest: Self::Digest, plan: Self::Plan) -> Feedback;
     }
 
