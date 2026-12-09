@@ -120,8 +120,7 @@ pub struct Recovering;
 /// All previous writers and disk-backed readers must close before recovery opens.
 /// Only recovery may shorten the retained logical prefix.
 ///
-/// A recovery cannot prune ([Writer::prune]). It may still truncate and rewrite pages, and a
-/// prune would keep the rewritten pages out of the cache:
+/// A recovery cannot prune, because it may still truncate the blob below the pruned offset:
 ///
 /// ```compile_fail,E0599
 /// use commonware_runtime::{Blob, buffer::paged::Recovery};
