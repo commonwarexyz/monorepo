@@ -183,27 +183,10 @@ impl Shuffle {
     }
 }
 
-/// The operation that a level of a transform applies to each pair of coefficients.
-trait Butterfly {
-    /// Returns the new pair for the low coefficient `a` and the high coefficient `b` of a pair,
-    /// given their factor `w` and its Shoup quotient.
-    fn apply<S: Simd>(
-        simd: S,
-        a: S::U32,
-        b: S::U32,
-        w: S::U32,
-        w_shoup: S::U32,
-    ) -> (S::U32, S::U32);
-}
-
-/// Applies the butterfly `B` to every pair of coefficients `LEN` apart, with the factors of
-/// `level`.
-///
-/// The butterfly is a type and not a function value. The compiler calls a function value through an
-/// adapter, and it may compile that adapter outside the kernel, without the instructions of the
-/// backend.
+/// Applies the [butterfly] of [forward] if `FORWARD`, or else of [inverse], to every pair of
+/// coefficients `LEN` apart, with the factors of `level`.
 #[inline(always)]
-fn level<S: Simd, B: Butterfly, const LEN: usize>(
+fn level<S: Simd, const FORWARD: bool, const LEN: usize>(
     simd: S,
     coefficients: &mut [u32; N],
     level: &Level,
@@ -223,7 +206,7 @@ fn level<S: Simd, B: Butterfly, const LEN: usize>(
                 .zip(w.chunks_exact(lanes))
                 .zip(w_shoup.chunks_exact(lanes));
             for (((low, high), w), w_shoup) in vectors {
-                let (a, b) = B::apply(
+                let (a, b) = butterfly::<S, FORWARD, LEN>(
                     simd,
                     simd.u32_load(low),
                     simd.u32_load(high),
@@ -249,7 +232,7 @@ fn level<S: Simd, B: Butterfly, const LEN: usize>(
         for ((pair, w), w_shoup) in pairs {
             let (first, second) = pair.split_at_mut(lanes);
             let (x, y) = (simd.u32_load(first), simd.u32_load(second));
-            let (a, b) = B::apply(
+            let (a, b) = butterfly::<S, FORWARD, LEN>(
                 simd,
                 simd.u32_permute2(x, y, gather_low),
                 simd.u32_permute2(x, y, gather_high),
@@ -262,48 +245,32 @@ fn level<S: Simd, B: Butterfly, const LEN: usize>(
     }
 }
 
-/// The butterfly of [forward]: `(a, b)` becomes `(a + w * b, a - w * b)`.
+/// Returns the new pair for the low coefficient `a` and the high coefficient `b` of a pair `LEN`
+/// apart, given their factor `w` and its Shoup quotient.
 ///
-/// Both outputs are below the bound of `a` plus `2q`. `b` must be below `2^31`.
-struct Forward;
-
-impl Butterfly for Forward {
-    #[inline(always)]
-    fn apply<S: Simd>(
-        simd: S,
-        a: S::U32,
-        b: S::U32,
-        w: S::U32,
-        w_shoup: S::U32,
-    ) -> (S::U32, S::U32) {
+/// The butterfly of [forward] turns `(a, b)` into `(a + w * b, a - w * b)`. Both outputs are below
+/// the bound of `a` plus `2q`. `b` must be below `2^31`.
+///
+/// The butterfly of [inverse] turns `(a, b)` into `(a + b, w * (b - a))`. Both inputs must be below
+/// `LEN * q`. The sum is below twice that, and the product is below `2q`. Algorithm 42 multiplies
+/// `a - b` by `-ZETAS[m]`. The butterfly multiplies `b - a` by `ZETAS[m]`, which is the same
+/// product.
+#[inline(always)]
+fn butterfly<S: Simd, const FORWARD: bool, const LEN: usize>(
+    simd: S,
+    a: S::U32,
+    b: S::U32,
+    w: S::U32,
+    w_shoup: S::U32,
+) -> (S::U32, S::U32) {
+    if FORWARD {
         // The product is below `2q`, so adding `2q` keeps the difference from wrapping.
         let product = mul_shoup(simd, b, w, w_shoup);
         let difference = simd.u32_sub(simd.u32_add(a, simd.u32_splat(2 * Q)), product);
         (simd.u32_add(a, product), difference)
-    }
-}
-
-/// The butterfly of the level of [inverse] that pairs coefficients `2^LOG_LEN` apart: `(a, b)`
-/// becomes `(a + b, w * (b - a))`.
-///
-/// Both inputs must be below `2^LOG_LEN * q`. The sum is below twice that, and the product is below
-/// `2q`.
-///
-/// Algorithm 42 multiplies `a - b` by `-ZETAS[m]`. The butterfly multiplies `b - a` by `ZETAS[m]`,
-/// which is the same product.
-struct Inverse<const LOG_LEN: u32>;
-
-impl<const LOG_LEN: u32> Butterfly for Inverse<LOG_LEN> {
-    #[inline(always)]
-    fn apply<S: Simd>(
-        simd: S,
-        a: S::U32,
-        b: S::U32,
-        w: S::U32,
-        w_shoup: S::U32,
-    ) -> (S::U32, S::U32) {
+    } else {
         // Adding the bound of `a`, a multiple of `q`, keeps the difference from wrapping.
-        let difference = simd.u32_sub(simd.u32_add(b, simd.u32_splat(Q << LOG_LEN)), a);
+        let difference = simd.u32_sub(simd.u32_add(b, simd.u32_splat(LEN as u32 * Q)), a);
         (simd.u32_add(a, b), mul_shoup(simd, difference, w, w_shoup))
     }
 }
@@ -318,14 +285,14 @@ pub fn forward<S: Simd>(simd: S, polys: &mut [Poly]) {
         |simd: S| {
             for poly in polys.iter_mut() {
                 let coefficients = &mut poly.0;
-                level::<S, Forward, 128>(simd, coefficients, &FORWARD[0]);
-                level::<S, Forward, 64>(simd, coefficients, &FORWARD[1]);
-                level::<S, Forward, 32>(simd, coefficients, &FORWARD[2]);
-                level::<S, Forward, 16>(simd, coefficients, &FORWARD[3]);
-                level::<S, Forward, 8>(simd, coefficients, &FORWARD[4]);
-                level::<S, Forward, 4>(simd, coefficients, &FORWARD[5]);
-                level::<S, Forward, 2>(simd, coefficients, &FORWARD[6]);
-                level::<S, Forward, 1>(simd, coefficients, &FORWARD[7]);
+                level::<S, true, 128>(simd, coefficients, &FORWARD[0]);
+                level::<S, true, 64>(simd, coefficients, &FORWARD[1]);
+                level::<S, true, 32>(simd, coefficients, &FORWARD[2]);
+                level::<S, true, 16>(simd, coefficients, &FORWARD[3]);
+                level::<S, true, 8>(simd, coefficients, &FORWARD[4]);
+                level::<S, true, 4>(simd, coefficients, &FORWARD[5]);
+                level::<S, true, 2>(simd, coefficients, &FORWARD[6]);
+                level::<S, true, 1>(simd, coefficients, &FORWARD[7]);
             }
         },
     )
@@ -349,13 +316,13 @@ pub fn inverse<S: Simd>(simd: S, polys: &mut [Poly]) {
             let last_shoup = simd.u32_splat(field::shoup(INVERSE_LAST));
             for poly in polys.iter_mut() {
                 let coefficients = &mut poly.0;
-                level::<S, Inverse<0>, 1>(simd, coefficients, &INVERSE[0]);
-                level::<S, Inverse<1>, 2>(simd, coefficients, &INVERSE[1]);
-                level::<S, Inverse<2>, 4>(simd, coefficients, &INVERSE[2]);
-                level::<S, Inverse<3>, 8>(simd, coefficients, &INVERSE[3]);
-                level::<S, Inverse<4>, 16>(simd, coefficients, &INVERSE[4]);
-                level::<S, Inverse<5>, 32>(simd, coefficients, &INVERSE[5]);
-                level::<S, Inverse<6>, 64>(simd, coefficients, &INVERSE[6]);
+                level::<S, false, 1>(simd, coefficients, &INVERSE[0]);
+                level::<S, false, 2>(simd, coefficients, &INVERSE[1]);
+                level::<S, false, 4>(simd, coefficients, &INVERSE[2]);
+                level::<S, false, 8>(simd, coefficients, &INVERSE[3]);
+                level::<S, false, 16>(simd, coefficients, &INVERSE[4]);
+                level::<S, false, 32>(simd, coefficients, &INVERSE[5]);
+                level::<S, false, 64>(simd, coefficients, &INVERSE[6]);
 
                 // The seven levels above leave every coefficient below `2^7 * q`, so adding that
                 // multiple of `q` keeps the difference from wrapping. The last level multiplies
