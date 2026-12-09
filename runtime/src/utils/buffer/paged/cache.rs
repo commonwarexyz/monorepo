@@ -27,6 +27,10 @@
 //! takes its lock before any batch's lock, and holds batches weakly so a finished or dropped
 //! batch never needs the cache lock.
 //!
+//! Pages below a blob's pruning bound are never cached, so a reader of one has nothing to share.
+//! It reads the page from the blob by itself ([CacheRef::read_uncached]) without taking the
+//! cache's lock.
+//!
 //! # Retired Blobs
 //!
 //! Each blob read through the cache has one [PageLease], shared by every handle to the blob.
@@ -1124,6 +1128,55 @@ impl CacheRef {
         Ok(())
     }
 
+    /// Read `ranges` (each `(destination, logical offset)`, in ascending offset order) from `blob`
+    /// with one [Blob::read_many] call, validating each page they touch. The read takes no cache
+    /// lock: it caches no page and no other reader can join it. A page failing validation, or a
+    /// read that does not yield every page exactly once, returns an error.
+    async fn read_uncached<B: Blob>(
+        &self,
+        blob: &B,
+        ranges: Vec<(&mut [u8], u64)>,
+    ) -> Result<(), Error> {
+        // Split every range at page boundaries.
+        let mut pieces = Vec::new();
+        for (mut buf, mut offset) in ranges {
+            while !buf.is_empty() {
+                let (page_num, offset_in_page, remaining) = Cache::locate(self.page_size, offset);
+                let len = remaining.min(buf.len());
+                let (piece, rest) = std::mem::take(&mut buf).split_at_mut(len);
+                pieces.push((page_num, offset_in_page, piece));
+                offset += Widen::widen(len);
+                buf = rest;
+            }
+        }
+
+        // Group the pieces by page, which the ranges' offset order keeps adjacent.
+        let page_size: u64 = self.page_size.widen();
+        let mut physical = Vec::new();
+        let mut pages = Vec::new();
+        for pieces in pieces.chunk_by_mut(|(a, _, _), (b, _, _)| a == b) {
+            physical.push(physical_page(pieces[0].0, page_size)?);
+            pages.push(Some(pieces));
+        }
+
+        // The cache retains none of these pages, and neither should the OS page cache.
+        let mut stream = pin!(blob.read_many(&physical, ReadOptions::DONT_CACHE));
+        while let Some((index, bufs)) = stream.try_next().await? {
+            let Some(pieces) = pages.get_mut(index).and_then(Option::take) else {
+                return Err(Error::ReadFailed);
+            };
+            let page_num = pieces[0].0;
+            let page = validate_physical_page(bufs.coalesce())
+                .and_then(|(page, _)| cacheable_page(page, page_num, self.page_size))
+                .inspect_err(|err| error!(page_num, ?err, "Uncached page failed validation"))?;
+            copy_page(page.as_ref(), pieces);
+        }
+        if pages.iter().any(Option::is_some) {
+            return Err(Error::ReadFailed);
+        }
+        Ok(())
+    }
+
     /// Read pages `page_nums` (strictly increasing) of `blob` into the cache ahead of their first
     /// request. On success, returns the number of pages this call read from the blob. The count
     /// excludes resident pages and pages joined from another reader's fetch or batch.
@@ -1897,24 +1950,62 @@ impl PageLease {
         self.cache_ref.read_cached_many(self.id, ranges);
     }
 
-    /// [CacheRef::read_after_miss] for this blob, read from `blob`.
+    /// How many of the `len` bytes at logical `offset` lie below the pruning bound.
+    fn pruned_prefix(&self, offset: u64, len: usize) -> usize {
+        let page_size: u64 = self.cache_ref.page_size.widen();
+        let below = self
+            .pruning_bound()
+            .saturating_mul(page_size)
+            .saturating_sub(offset);
+        usize::try_from(below).map_or(len, |below| below.min(len))
+    }
+
+    /// [CacheRef::read_after_miss] for this blob, read from `blob`. The bytes below the pruning
+    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached].
     pub(super) async fn read_after_miss<B: Blob>(
         &self,
         blob: &Arc<B>,
         buf: &mut [u8],
         offset: u64,
     ) -> Result<(), Error> {
+        let (pruned, buf) = buf.split_at_mut(self.pruned_prefix(offset, buf.len()));
+        let cacheable: u64 = Widen::widen(pruned.len());
+        if !pruned.is_empty() {
+            self.cache_ref
+                .read_uncached(blob.as_ref(), vec![(pruned, offset)])
+                .await?;
+        }
         self.cache_ref
-            .read_after_miss(blob, self.id, buf, offset)
+            .read_after_miss(blob, self.id, buf, offset + cacheable)
             .await
     }
 
-    /// [CacheRef::read_after_misses] for this blob, read from `blob`.
+    /// [CacheRef::read_after_misses] for this blob, read from `blob`. The bytes below the pruning
+    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached].
     pub(super) async fn read_after_misses<B: Blob>(
         &self,
         blob: &Arc<B>,
-        ranges: Vec<(&mut [u8], u64)>,
+        mut ranges: Vec<(&mut [u8], u64)>,
     ) -> Result<(), Error> {
+        // The ranges ascend, so those reaching below the bound come first.
+        let mut pruned = Vec::new();
+        for (buf, offset) in &mut ranges {
+            let len = self.pruned_prefix(*offset, buf.len());
+            if len == 0 {
+                break;
+            }
+            let (head, rest) = std::mem::take(buf).split_at_mut(len);
+            pruned.push((head, *offset));
+            *offset += Widen::widen(len);
+            *buf = rest;
+        }
+        if !pruned.is_empty() {
+            self.cache_ref.read_uncached(blob.as_ref(), pruned).await?;
+            ranges.retain(|(buf, _)| !buf.is_empty());
+            if ranges.is_empty() {
+                return Ok(());
+            }
+        }
         self.cache_ref
             .read_after_misses(blob, self.id, ranges)
             .await
@@ -5971,6 +6062,115 @@ mod tests {
                     is_cached(&cache_ref, id, page),
                     (bound..bound + limit).contains(&page),
                     "page {page}"
+                );
+            }
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
+    /// Assert that no reader could join a read of pages `pages` of the blob cached under `id`.
+    fn assert_unshared(cache_ref: &CacheRef, id: u64, pages: Range<u64>) {
+        let cache = cache_ref.cache.read();
+        assert!(cache.page_fetches.is_empty());
+        for page in pages {
+            assert!(cache.batches.find_unpublished(id, page).is_none());
+        }
+    }
+
+    #[test_traced]
+    fn test_read_below_pruning_bound_bypasses_cache() {
+        deterministic::Runner::default().start(|_| async move {
+            const PAGES: u64 = 6;
+            const BOUND: u64 = 3;
+            let (blob, mut opens) = GatedBlob::new(PAGES as usize);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            lease.evict(BOUND * PAGE_SIZE_U64);
+            let view = full_view(&blob, &lease, PAGES);
+
+            // A read from inside page 1 to inside page 4 crosses the bound. While it reads its
+            // pruned pages, the cache holds nothing another reader could join.
+            let start = PAGE_SIZE_U64 + 7;
+            let mut buf = vec![0u8; 3 * PAGE_SIZE.get() as usize];
+            {
+                let mut read = pin!(view.read_into(&mut buf, start));
+                assert!(poll!(read.as_mut()).is_pending());
+                assert_unshared(&cache_ref, id, 0..BOUND);
+                open(&mut opens);
+                read.await.unwrap();
+            }
+            for (i, byte) in buf.iter().enumerate() {
+                assert_eq!(
+                    *byte,
+                    ((start + i as u64) / PAGE_SIZE_U64) as u8,
+                    "byte {i}"
+                );
+            }
+
+            // Only the pages at or above the bound were cached, and each page was read once.
+            for page in 0..PAGES {
+                assert_eq!(is_cached(&cache_ref, id, page), page == 3 || page == 4);
+                assert_eq!(
+                    blob.reads_of(page as usize),
+                    usize::from((1..=4).contains(&page))
+                );
+            }
+
+            // Reading the pruned pages again reads the blob again.
+            let mut buf = vec![0u8; 2 * PAGE_SIZE.get() as usize];
+            view.read_into(&mut buf, PAGE_SIZE_U64).await.unwrap();
+            assert_eq!(buf[0], 1);
+            assert_eq!(buf[buf.len() - 1], 2);
+            assert_eq!(blob.reads_of(1), 2);
+            assert_eq!(blob.reads_of(2), 2);
+            assert!(!is_cached(&cache_ref, id, 1));
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
+    #[test_traced]
+    fn test_read_ranges_below_pruning_bound_bypass_cache() {
+        deterministic::Runner::default().start(|_| async move {
+            const PAGES: u64 = 6;
+            const BOUND: u64 = 3;
+            let (blob, mut opens) = GatedBlob::new(PAGES as usize);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            lease.evict(BOUND * PAGE_SIZE_U64);
+            let view = full_view(&blob, &lease, PAGES);
+
+            // Two ranges in pruned page 0, one crossing from pruned page 2 into page 3, and one
+            // in page 5.
+            let ranges = [
+                (3, 4),
+                (100, 8),
+                (3 * PAGE_SIZE_U64 - 5, 10),
+                (5 * PAGE_SIZE_U64 + 1, 6),
+            ];
+            let mut buf = vec![0u8; ranges.iter().map(|(_, len)| len).sum()];
+            {
+                let mut read = pin!(view.read_ranges_into(&mut buf, &ranges));
+                assert!(poll!(read.as_mut()).is_pending());
+                assert_unshared(&cache_ref, id, 0..BOUND);
+                open(&mut opens);
+                assert_eq!(read.await.unwrap(), 0);
+            }
+            let expected: Vec<u8> = ranges
+                .iter()
+                .flat_map(|&(offset, len)| {
+                    (offset..offset + len as u64).map(|at| (at / PAGE_SIZE_U64) as u8)
+                })
+                .collect();
+            assert_eq!(buf, expected);
+
+            // The two ranges in page 0 shared one read of it, and no pruned page was cached.
+            for page in 0..PAGES {
+                assert_eq!(is_cached(&cache_ref, id, page), page == 3 || page == 5);
+                assert_eq!(
+                    blob.reads_of(page as usize),
+                    usize::from([0, 2, 3, 5].contains(&page))
                 );
             }
             cache_ref.cache.read().check_residency();
