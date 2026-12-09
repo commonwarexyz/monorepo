@@ -411,7 +411,8 @@ mod tests {
                 .listen(peer.clone(), keyed.clone())
                 .await
                 .unwrap();
-            let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));
+            let (mailbox, _receiver, _killed) =
+                peer::Mailbox::new(context.child("peer"), NZUsize!(1));
             let greeting = network
                 .tracker_mailbox
                 .connect(peer, keyed, mailbox, false)

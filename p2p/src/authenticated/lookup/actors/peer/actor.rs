@@ -1,7 +1,7 @@
-use super::{Config, Error, Mailbox, Message};
+use super::{Config, Error, Mailbox};
 use crate::authenticated::{
     channels::Channels,
-    connection::{self, Inbox, Outbox},
+    connection::{self, Inbox, NoControl, Outbox},
     data::EncodedData,
     lookup::{metrics, types},
     relay::{Receivers, Relay},
@@ -10,37 +10,14 @@ use crate::authenticated::{
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt,
+    Clock, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt,
     telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{
-    Array, Widen,
-    channel::{oneshot, ring},
-    time::SYSTEM_TIME_PRECISION,
-};
-use futures::{FutureExt as _, StreamExt as _};
+use commonware_utils::{Array, Widen, channel::oneshot, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
-use std::{future::Future, time::Duration};
+use std::time::Duration;
 use tracing::debug;
-
-impl connection::Control for ring::Receiver<Message> {
-    type Message = Message;
-
-    fn recv(&mut self) -> impl Future<Output = Option<Message>> + Send {
-        self.next()
-    }
-
-    fn try_recv(&mut self) -> Option<Message> {
-        self.next().now_or_never().flatten()
-    }
-
-    fn encode(&self, msg: Message) -> Option<IoBufs> {
-        match msg {
-            Message::Kill => None,
-        }
-    }
-}
 
 pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
     context: E,
@@ -49,7 +26,6 @@ pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
     send_batch_size: usize,
     max_message_size: usize,
 
-    control: ring::Receiver<Message>,
     killed: oneshot::Receiver<()>,
     receivers: Receivers<EncodedData>,
 
@@ -61,7 +37,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
 
 impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
     pub fn new(context: E, cfg: Config<E, N>) -> (Self, Mailbox, Relay<EncodedData>) {
-        let (control_sender, control_receiver, killed) = Mailbox::with_kill(cfg.mailbox_size);
+        let (control_sender, killed) = Mailbox::new();
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
         (
             Self {
@@ -69,7 +45,6 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 ping_frequency: cfg.ping_frequency,
                 send_batch_size: cfg.send_batch_size.get(),
                 max_message_size: Widen::<usize>::widen(cfg.max_message_size),
-                control: control_receiver,
                 killed,
                 receivers,
                 sent_messages: cfg.sent_messages,
@@ -82,12 +57,23 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
         )
     }
 
+    /// Returns `true` if the peer has already been killed or its mailbox dropped.
+    pub fn is_killed(&mut self) -> bool {
+        !matches!(
+            self.killed.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        )
+    }
+
     pub async fn run<S: Sender, R: Receiver>(
-        self,
+        mut self,
         peer: N,
         (mut conn_sender, mut conn_receiver): (S, R),
         channels: Channels<N>,
     ) -> Result<(), Error<S::Error, R::Error>> {
+        // Abort before spawning I/O handlers if the peer was already killed or disconnected.
+        connection::check_killed(&peer, &mut self.killed)?;
+
         // Create per-connection counters and attach to shared inbound rate limiters
         let sent_messages = &self.sent_messages;
         let (received, rate_limited) = (&self.received_messages, &self.rate_limited);
@@ -109,8 +95,8 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
         let label = metrics::Message::new_ping(&peer);
         let ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
         let mut outbox = Outbox::new(
-            peer.clone(),
-            self.control,
+            &peer,
+            NoControl,
             self.receivers,
             inbox.channels(),
             sent_messages,
@@ -134,18 +120,18 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                         // any already-queued messages into the same batch.
                         ping.inc();
                         outbox.append(types::Message::Ping.encode_iobufs());
-                        outbox.fill()?;
+                        outbox.fill();
                         conn_sender
                             .send_many(outbox.drain())
                             .await
                             .map_err(Error::SendFailed)?;
                         deadline = context.current() + self.ping_frequency;
                     },
-                    // Await any outbound message (control, high, or low), then
-                    // drain already-queued messages into one `send_many` call.
+                    // Await any outbound message (high or low), then drain
+                    // already-queued messages into one `send_many` call.
                     msg = outbox.recv() => {
                         outbox.push(msg)?;
-                        outbox.fill()?;
+                        outbox.fill();
                         conn_sender
                             .send_many(outbox.drain())
                             .await
@@ -218,6 +204,7 @@ mod tests {
         utils::Timeout,
     };
     use commonware_utils::{NZUsize, non_empty_vec};
+    use futures::FutureExt;
     use std::{
         num::NonZeroU32,
         sync::{
@@ -771,6 +758,145 @@ mod tests {
             assert!(
                 crate::Receiver::recv(&mut app_rx).now_or_never().is_none(),
                 "killed peer must not deliver further inbound data"
+            );
+        });
+    }
+
+    /// Checks that killing a peer before `run` returns `Error::Killed` immediately without
+    /// spawning I/O handlers or delivering inbound frames.
+    #[test]
+    fn test_killed_before_run_aborts_without_io() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let local_pk = PrivateKey::from_seed(1).public_key();
+            let remote_signer = PrivateKey::from_seed(2);
+            let (local_sink, remote_stream) = mocks::Channel::init();
+            let (remote_sink, local_stream) = mocks::Channel::init();
+
+            let local_handshake = handshake(PrivateKey::from_seed(1));
+            let remote_handshake = handshake(remote_signer);
+            let expected = local_pk.clone();
+            let listener_handle = context.child("listener").spawn(move |ctx| async move {
+                remote_handshake
+                    .listen(
+                        ctx,
+                        STREAM_NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
+                        remote_stream,
+                        remote_sink,
+                    )
+                    .await
+                    .map(|(pk, _, sender, receiver)| {
+                        assert_eq!(pk, expected);
+                        (sender, receiver)
+                    })
+            });
+            let (mut local_sender, _) = local_handshake
+                .dial(
+                    context.child("dialer"),
+                    STREAM_NAMESPACE,
+                    MAX_MESSAGE_SIZE,
+                    PrivateKey::from_seed(2).public_key(),
+                    SakeCupsSuite::keyed(),
+                    local_stream,
+                    local_sink,
+                )
+                .await
+                .unwrap();
+            let (remote_sender, remote_receiver) = listener_handle.await.unwrap().unwrap();
+
+            let cfg = default_peer_config(context.child("config"));
+            let (peer_actor, peer_mailbox, _relay) =
+                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+            let mut channels = create_channels(context.child("channels"));
+            let quota = Quota::per_second(NonZeroU32::new(100).unwrap());
+            let (_, mut app_rx) = channels.register(0, quota, context.child("channel"));
+
+            let msg = types::Message::Data(Data {
+                channel: 0,
+                message: IoBuf::from(b"blocked"),
+            });
+            local_sender.send(msg.encode()).await.unwrap();
+
+            let _keep_channels = channels.clone();
+            peer_mailbox.kill();
+            let result = peer_actor
+                .run(local_pk, (remote_sender, remote_receiver), channels)
+                .await;
+            assert!(
+                matches!(result, Err(Error::Connection(connection::Error::Killed(_)))),
+                "expected Killed, got: {result:?}"
+            );
+            assert!(crate::Receiver::recv(&mut app_rx).now_or_never().is_none());
+        });
+    }
+
+    /// Checks that dropping all clones of a lookup peer's mailbox without calling `kill`
+    /// terminates `run` with `Error::Disconnected`.
+    #[test]
+    fn test_drop_mailbox_without_kill_disconnects() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let local_pk = PrivateKey::from_seed(1).public_key();
+            let remote_signer = PrivateKey::from_seed(2);
+            let (local_sink, remote_stream) = mocks::Channel::init();
+            let (remote_sink, local_stream) = mocks::Channel::init();
+
+            let local_handshake = handshake(PrivateKey::from_seed(1));
+            let remote_handshake = handshake(remote_signer);
+            let expected = local_pk.clone();
+            let listener_handle = context.child("listener").spawn(move |ctx| async move {
+                remote_handshake
+                    .listen(
+                        ctx,
+                        STREAM_NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
+                        remote_stream,
+                        remote_sink,
+                    )
+                    .await
+                    .map(|(pk, _, sender, receiver)| {
+                        assert_eq!(pk, expected);
+                        (sender, receiver)
+                    })
+            });
+            let _dialer = local_handshake
+                .dial(
+                    context.child("dialer"),
+                    STREAM_NAMESPACE,
+                    MAX_MESSAGE_SIZE,
+                    PrivateKey::from_seed(2).public_key(),
+                    SakeCupsSuite::keyed(),
+                    local_stream,
+                    local_sink,
+                )
+                .await
+                .unwrap();
+            let (remote_sender, remote_receiver) = listener_handle.await.unwrap().unwrap();
+
+            let cfg = default_peer_config(context.child("config"));
+            let (peer_actor, peer_mailbox, _relay) =
+                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+            let channels = create_channels(context.child("channels"));
+
+            let peer_handle = context.child("peer").spawn(move |_| async move {
+                peer_actor
+                    .run(local_pk, (remote_sender, remote_receiver), channels)
+                    .await
+            });
+            context.sleep(Duration::from_millis(10)).await;
+
+            // Dropping the mailbox without calling kill ends the peer with Disconnected.
+            drop(peer_mailbox);
+            let result = peer_handle.await.expect("peer task failed");
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Connection(connection::Error::Disconnected))
+                ),
+                "expected Disconnected, got: {result:?}"
             );
         });
     }

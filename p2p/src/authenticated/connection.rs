@@ -16,10 +16,10 @@ use commonware_runtime::{
 use commonware_utils::{Array, channel::oneshot, sync::Mutex};
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     fmt::Display,
     future::{self, Future},
     hash::Hash,
-    pin::pin,
     sync::Arc,
     vec::Drain,
 };
@@ -57,14 +57,31 @@ pub(crate) trait Control {
     /// Returns the next already-queued control message, if any.
     fn try_recv(&mut self) -> Option<Self::Message>;
 
-    /// Records `msg` as sent and returns its payload, or `None` if `msg` kills the connection.
-    fn encode(&self, msg: Self::Message) -> Option<IoBufs>;
+    /// Records `msg` as sent and returns its payload.
+    fn encode(&self, msg: Self::Message) -> IoBufs;
+}
+
+/// Inert control channel for peer actors without outbound control messages.
+pub(crate) struct NoControl;
+
+impl Control for NoControl {
+    type Message = Infallible;
+
+    fn recv(&mut self) -> impl Future<Output = Option<Self::Message>> + Send {
+        future::pending()
+    }
+
+    fn try_recv(&mut self) -> Option<Self::Message> {
+        None
+    }
+
+    fn encode(&self, msg: Self::Message) -> IoBufs {
+        match msg {}
+    }
 }
 
 /// Outbound queues, data send counters and the pending batch for one connection.
-pub(crate) struct Outbox<N: Array, T: Control> {
-    peer: N,
-
+pub(crate) struct Outbox<T: Control> {
     control: T,
     high: mailbox::UnreliableReceiver<relay::Message<EncodedData>>,
     low: mailbox::UnreliableReceiver<relay::Message<EncodedData>>,
@@ -74,11 +91,11 @@ pub(crate) struct Outbox<N: Array, T: Control> {
     size: usize,
 }
 
-impl<N: Array, T: Control> Outbox<N, T> {
+impl<T: Control> Outbox<T> {
     /// Creates an outbox that batches at most `size` payloads, with a send counter for each of
     /// `channels`.
-    pub(crate) fn new<L: Label<N>>(
-        peer: N,
+    pub(crate) fn new<N: Array, L: Label<N>>(
+        peer: &N,
         control: T,
         receivers: Receivers<EncodedData>,
         channels: impl Iterator<Item = Channel>,
@@ -86,10 +103,9 @@ impl<N: Array, T: Control> Outbox<N, T> {
         size: usize,
     ) -> Self {
         let sent = channels
-            .map(|channel| (channel, sent.get_or_create_owned(&L::data(&peer, channel))))
+            .map(|channel| (channel, sent.get_or_create_owned(&L::data(peer, channel))))
             .collect();
         Self {
-            peer,
             control,
             high: receivers.high,
             low: receivers.low,
@@ -130,14 +146,11 @@ impl<N: Array, T: Control> Outbox<N, T> {
 
     /// Records a message as sent and appends its payload to the batch.
     ///
-    /// Returns `Err` if `msg` terminates the connection (`Closed` or a kill).
+    /// Returns `Err(Error::Disconnected)` if `msg` is `Prioritized::Closed`.
     pub(crate) fn push(&mut self, msg: Prioritized<T::Message, EncodedData>) -> Result<(), Error> {
         let payload = match msg {
             Prioritized::Closed => return Err(Error::Disconnected),
-            Prioritized::Control(msg) => self
-                .control
-                .encode(msg)
-                .ok_or_else(|| Error::Killed(self.peer.to_string()))?,
+            Prioritized::Control(msg) => self.control.encode(msg),
             Prioritized::Data(msg) => {
                 self.sent
                     .get(&msg.channel)
@@ -159,13 +172,12 @@ impl<N: Array, T: Control> Outbox<N, T> {
     ///
     /// Only consumes messages that are already ready, so batching adds no
     /// buffering latency.
-    pub(crate) fn fill(&mut self) -> Result<(), Error> {
+    pub(crate) fn fill(&mut self) {
         while self.batch.len() < self.size
             && let Some(msg) = self.try_recv()
         {
-            self.push(msg)?;
+            self.push(msg).expect("queued message cannot be Closed");
         }
-        Ok(())
     }
 
     /// Removes and returns the batched payloads.
@@ -175,7 +187,7 @@ impl<N: Array, T: Control> Outbox<N, T> {
 }
 
 /// One-shot cancellation signal shared by a peer's mailbox handles and its connection loop.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct KillSwitch(Arc<Mutex<Option<oneshot::Sender<()>>>>);
 
 impl KillSwitch {
@@ -318,32 +330,41 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
     }
 }
 
-/// Waits for `context` to stop, for `killed` to fire, or for either handler to finish, aborting
-/// both handlers before returning.
+/// Returns an error if `killed` has already fired or all of its senders have been dropped.
+pub(crate) fn check_killed(
+    peer: &impl Display,
+    killed: &mut oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    match killed.try_recv() {
+        Ok(()) => Err(Error::Killed(peer.to_string())),
+        Err(oneshot::error::TryRecvError::Closed) => Err(Error::Disconnected),
+        Err(oneshot::error::TryRecvError::Empty) => Ok(()),
+    }
+}
+
+/// Waits for `context` to stop, for `killed` to fire or close, or for either handler to finish,
+/// aborting both handlers before returning.
 ///
 /// Returns `Ok(Ok(()))` if `context` stops first, `Ok(Err(Error::Killed(_)))` if `killed` fires
-/// first, otherwise the result of the first handler to finish. Dropping the kill sender without
-/// calling [`KillSwitch::trigger`] leaves `killed` pending so channel closure flows through the
-/// handlers as [`Error::Disconnected`].
+/// first, `Ok(Err(Error::Disconnected))` if all kill senders drop without triggering, otherwise
+/// the result of the first handler to finish.
 pub(crate) async fn wait<E: From<Error> + Send + 'static>(
     context: &impl Spawner,
     peer: &impl Display,
-    killed: oneshot::Receiver<()>,
+    mut killed: oneshot::Receiver<()>,
     mut send: Handle<Result<(), E>>,
     mut receive: Handle<Result<(), E>>,
 ) -> Result<Result<(), E>, RuntimeError> {
     let mut shutdown = context.stopped();
-    let mut killed = pin!(async move {
-        if killed.await.is_err() {
-            future::pending::<()>().await;
-        }
-    });
     let result = select! {
         _ = &mut shutdown => {
             debug!("context shutdown, stopping peer");
             Ok(Ok(()))
         },
-        _ = &mut killed => Ok(Err(Error::Killed(peer.to_string()).into())),
+        res = &mut killed => match res {
+            Ok(()) => Ok(Err(Error::Killed(peer.to_string()).into())),
+            Err(_) => Ok(Err(Error::Disconnected.into())),
+        },
         send_result = &mut send => send_result,
         receive_result = &mut receive => receive_result,
     };

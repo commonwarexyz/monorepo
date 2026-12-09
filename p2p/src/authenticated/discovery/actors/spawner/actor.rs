@@ -117,7 +117,7 @@ where
                             move |context| async move {
                                 // Create peer
                                 debug!(?peer, "peer started");
-                                let (peer_actor, peer_mailbox, messenger) = peer::Actor::new(
+                                let (mut peer_actor, peer_mailbox, messenger) = peer::Actor::new(
                                     context,
                                     peer::Config {
                                         sent_messages,
@@ -143,6 +143,11 @@ where
                                     drop(reservation);
                                     return;
                                 };
+                                if peer_actor.is_killed() {
+                                    debug!(?peer, "peer killed before routing");
+                                    drop(reservation);
+                                    return;
+                                }
 
                                 // Register peer with the router (may fail during shutdown). The
                                 // registration holds the reservation from here on.
@@ -156,6 +161,10 @@ where
                                     debug!(?peer, "router shut down during peer setup");
                                     return;
                                 };
+                                if peer_actor.is_killed() {
+                                    debug!(?peer, "peer killed during router setup");
+                                    return;
+                                }
 
                                 // Let the tracker close the connection this one replaces, now
                                 // that the router has installed this one
@@ -392,6 +401,7 @@ mod tests {
 
             let tracker::Message::Connect {
                 public_key,
+                peer: _mailbox,
                 responder,
                 ..
             } = tracker_receiver
@@ -444,6 +454,7 @@ mod tests {
 
             let tracker::Message::Connect {
                 public_key,
+                peer: _mailbox,
                 responder,
                 ..
             } = tracker_receiver

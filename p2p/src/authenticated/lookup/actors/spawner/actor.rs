@@ -96,7 +96,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                         self.context.child("peer").spawn(move |context| async move {
                             // Create peer
                             debug!(?peer, "peer started");
-                            let (peer_actor, peer_mailbox, messenger) = peer::Actor::new(
+                            let (mut peer_actor, peer_mailbox, messenger) = peer::Actor::new(
                                 context,
                                 peer::Config {
                                     ping_frequency: self.ping_frequency,
@@ -116,6 +116,11 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                                 drop(reservation);
                                 return;
                             }
+                            if peer_actor.is_killed() {
+                                debug!(?peer, "peer killed before routing");
+                                drop(reservation);
+                                return;
+                            }
 
                             // Register peer with the router (may fail during shutdown). The
                             // registration holds the reservation from here on.
@@ -129,6 +134,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                                 debug!(?peer, "router shut down during peer setup");
                                 return;
                             };
+                            if peer_actor.is_killed() {
+                                debug!(?peer, "peer killed during router setup");
+                                return;
+                            }
 
                             // Let the tracker close the connection this one replaces, now that
                             // the router has installed this one

@@ -561,6 +561,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
             .current()
             .saturating_add_ext(self.block_duration);
         self.blocked.put(peer.clone(), blocked_until);
+        if let Some(record) = self.peers.get_mut(peer) {
+            record.invalidate();
+        }
         let _ = self
             .metrics
             .blocked

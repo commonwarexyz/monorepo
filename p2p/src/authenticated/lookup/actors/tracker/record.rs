@@ -90,7 +90,7 @@ impl<S: Clone + PartialEq> Record<S> {
                     return false;
                 }
                 *existing = addr;
-                self.sessions.invalidate(|_| false);
+                self.invalidate();
                 true
             }
         }
@@ -233,6 +233,11 @@ impl<S: Clone + PartialEq> Record<S> {
     /// Returns which connection reservation `id` holds, or `None` if the peer does not hold it.
     pub fn slot(&self, id: u64) -> Option<Slot> {
         self.sessions.slot(id)
+    }
+
+    /// Marks every reserved or active connection stale so it cannot connect or remain open.
+    pub fn invalidate(&mut self) {
+        self.sessions.invalidate(|_| false);
     }
 
     /// Returns `true` if this peer can be blocked.
