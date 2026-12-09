@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox,
+    Mailbox, Named,
     discovery::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -13,7 +13,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::{IpAddrExt, concurrency::Limiter, net::SubnetMask};
+use commonware_utils::{IpAddrExt, concurrency::Limiter, net::SubnetMask, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
 use tracing::debug;
@@ -52,6 +52,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::Name: PublicKey,
+    U::Suite: Named<U::Name>,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         // Create metrics
@@ -104,15 +105,24 @@ where
             >,
         >,
     ) {
-        let attempt = stream.listen(context, |peer| tracker.acceptable(peer), raw_stream, sink);
-        let (peer, send, recv) = match attempt.await {
+        let attempt = stream.listen(
+            context,
+            |peer| {
+                let suite = U::Suite::named(&peer);
+                let acceptable = tracker.acceptable(peer);
+                async move { acceptable.await.then(|| NonEmptyVec::new(suite)) }
+            },
+            raw_stream,
+            sink,
+        );
+        let (peer, suite, send, recv) = match attempt.await {
             Ok(x) => x,
             Err(err) => {
                 debug!(?err, "failed to complete handshake");
                 return;
             }
         };
-        debug!(?peer, ?address, "completed handshake");
+        debug!(?peer, ?address, ?suite, "completed handshake");
 
         // Attempt to claim the connection
         let Some(reservation) = tracker.listen(peer.clone()).await else {
@@ -292,6 +302,7 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: PrivateKey::from_seed(1).public_key(),
                     signer: PrivateKey::from_seed(1),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
@@ -444,6 +455,7 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: PrivateKey::from_seed(1).public_key(),
                     signer: PrivateKey::from_seed(1),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),

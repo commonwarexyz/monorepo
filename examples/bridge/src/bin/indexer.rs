@@ -26,7 +26,7 @@ use commonware_formatting::from_hex;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Listener, Network, Runner, Spawner, Supervisor as _, tokio};
 use commonware_stream::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
     utils::Timeout,
@@ -36,6 +36,7 @@ use commonware_utils::{
     channel::{mpsc, oneshot},
     ordered::Set,
     union,
+    vec::NonEmptyVec,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -244,6 +245,7 @@ fn main() {
         let upgrader = Timeout::new(
             Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: signer.public_key(),
                     signer,
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
@@ -261,14 +263,16 @@ fn main() {
                 continue;
             };
 
-            let (peer, mut sender, mut receiver) = match upgrader
+            let (peer, _, mut sender, mut receiver) = match upgrader
                 .clone()
                 .listen(
                     context.child("listener"),
                     INDEXER_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     |peer| {
-                        let out = validators.position(&peer).is_some();
+                        let out = validators
+                            .position(&peer)
+                            .map(|_| NonEmptyVec::new(SakeCupsSuite::keyed()));
                         async move { out }
                     },
                     stream,

@@ -240,6 +240,7 @@ impl NetworkScheme for Discovery {
         let mut config = discovery::Config::recommended(
             Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: peer.info.signer.public_key(),
                     signer: peer.info.signer.clone(),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),
@@ -327,6 +328,7 @@ impl NetworkScheme for Lookup {
         let mut config = lookup::Config::recommended(
             Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: peer.info.signer.public_key(),
                     signer: peer.info.signer.clone(),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),

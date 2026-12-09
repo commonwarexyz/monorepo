@@ -30,7 +30,8 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Digested, bls12381::primitives::variant::MinSig, ed25519, sha256::Sha256,
+    ChaCha20Poly1305, Digested, Signer as _, bls12381::primitives::variant::MinSig, ed25519,
+    sha256::Sha256,
 };
 use commonware_glue::{
     dkg::{
@@ -102,6 +103,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let p2p_config = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: node.signer.public_key(),
                 signer: node.signer.clone(),
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -481,7 +483,7 @@ mod tests {
         types::{Round, View},
     };
     use commonware_cryptography::{
-        ChaCha20Poly1305, Hasher as _, Signer as _, bls12381::dkg::feldman_desmedt::deal,
+        ChaCha20Poly1305, Hasher as _, bls12381::dkg::feldman_desmedt::deal,
     };
     use commonware_glue::dkg::types::EpochOutcome;
     use commonware_runtime::{Runner as _, deterministic};
@@ -598,6 +600,7 @@ mod tests {
             let p2p_config = discovery::Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(
                     Sake {
+                        name: signers[0].public_key(),
                         signer: signers[0].clone(),
                         kem: sake::X25519,
                         synchrony_bound: Duration::from_secs(5),

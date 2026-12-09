@@ -13,9 +13,10 @@
 //! `Cipher::random(T.noise(b"cipher_d2l"))` derives the reverse direction. CUPS wraps these
 //! ciphers in [Sender] and [Receiver] halves.
 //!
-//! Both peers must configure the same [Version] and cipher out of band. The handshake contract
-//! does not require authentication of these settings. The caller sets a plaintext message limit
-//! no greater than [Cups::MAX_SIZE].
+//! Both peers must use the same cipher and the same effective record [Version] for a connection,
+//! agreed out of band. The [Suite] of a peer can override the default [Version] of [Cups]. The
+//! handshake contract does not require authentication of these settings. The caller sets a
+//! plaintext message limit no greater than [Cups::MAX_SIZE].
 //!
 //! # Records
 //!
@@ -58,4 +59,4 @@
 //! connection.
 
 mod protocol;
-pub use protocol::{Cups, Error, Receiver, Sender, Version};
+pub use protocol::{Cups, Error, Receiver, Sender, Suite, Version};
