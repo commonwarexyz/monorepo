@@ -121,7 +121,9 @@ mod tests {
     use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as _};
     use commonware_cryptography::{
         Committable, Digested, Digestible, Hasher,
-        certificate::{ConstantProvider, Membership, Scheme as _, Verifier as _, mocks::Fixture},
+        certificate::{
+            ConstantProvider, Membership, Scheme as _, StaticCodecConfig as _, mocks::Fixture,
+        },
         sha256::Sha256,
     };
     use commonware_macros::{select, test_group, test_traced};
@@ -1553,6 +1555,7 @@ mod tests {
                     key_page_cache: config.page_cache.clone(),
                 },
                 (),
+                (),
             )
             .await;
             drop(
@@ -1970,6 +1973,11 @@ mod tests {
     #[test_traced("INFO")]
     fn test_coding_broadcast_caches_block() {
         harness::broadcast_caches_block::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_scheme_change() {
+        harness::scheme_change::<CodingHarness>();
     }
 
     /// Test that certifying a lower-view block after a higher-view block succeeds.

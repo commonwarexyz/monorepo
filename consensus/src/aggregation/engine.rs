@@ -944,7 +944,7 @@ impl<
         let cfg = JConfig {
             partition: self.journal_partition.clone(),
             compression: self.journal_compression,
-            codec_config: P::Scheme::certificate_codec_config_unbounded(),
+            codec_config: self.provider.certificate_codec_config_unbounded(),
             page_cache: self.journal_page_cache.clone(),
             write_buffer: self.journal_write_buffer,
             replay_buffer: self.journal_replay_buffer,

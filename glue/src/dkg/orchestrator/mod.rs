@@ -176,7 +176,7 @@ mod tests {
     use commonware_cryptography::{
         Digested, Digestible as _, Hasher as _,
         bls12381::{dkg::feldman_desmedt::deal, primitives::sharing::Mode},
-        certificate::Verifier as _,
+        certificate::StaticCodecConfig as _,
         sha256::Sha256,
     };
     use commonware_macros::select;

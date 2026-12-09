@@ -719,7 +719,12 @@ macro_rules! impl_certificate_bls12381_threshold {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
+        }
 
+        impl<
+            P: $crate::PublicKey,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::StaticCodecConfig for Scheme<P, V> {
             fn certificate_codec_config_unbounded(
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()

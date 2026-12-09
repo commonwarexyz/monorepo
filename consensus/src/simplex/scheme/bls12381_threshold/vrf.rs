@@ -754,7 +754,9 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
     }
 
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {}
+}
 
+impl<P: PublicKey, V: Variant> certificate::StaticCodecConfig for Scheme<P, V> {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {}
 }
 

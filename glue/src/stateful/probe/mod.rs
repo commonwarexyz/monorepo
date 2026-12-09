@@ -203,8 +203,8 @@ mod test {
     use commonware_cryptography::{
         Digest as _, Digestible, Signer as _,
         certificate::{
-            self, Attestation, ConstantProvider, Provider, Scoped, Verification, Verifier,
-            mocks::Fixture,
+            self, Attestation, ConstantProvider, Provider, Scoped, StaticCodecConfig, Verification,
+            Verifier, mocks::Fixture,
         },
         ed25519,
         sha256::Digest as Sha256Digest,
@@ -356,6 +356,12 @@ mod test {
         fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
             self.0.lock().get(&scope).cloned().map(Scoped::scheme)
         }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+            Scheme::certificate_codec_config_unbounded()
+        }
     }
 
     /// Wraps the mock scheme so it can verify certificates without exposing participants.
@@ -442,9 +448,10 @@ mod test {
         fn certificate_codec_config(&self) -> <Self::Certificate as commonware_codec::Read>::Cfg {
             self.inner.certificate_codec_config()
         }
+    }
 
-        fn certificate_codec_config_unbounded() -> <Self::Certificate as commonware_codec::Read>::Cfg
-        {
+    impl StaticCodecConfig for MaybeEnumerableScheme {
+        fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
             Scheme::certificate_codec_config_unbounded()
         }
     }
@@ -576,6 +583,12 @@ mod test {
 
         fn scheme(&self, _: Epoch) -> Option<Arc<MaybeEnumerableScheme>> {
             Some(self.scheme.clone())
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+            MaybeEnumerableScheme::certificate_codec_config_unbounded()
         }
     }
 

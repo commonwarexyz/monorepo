@@ -39,7 +39,7 @@ use commonware_cryptography::{
             variant::{MinPk, Variant},
         },
     },
-    certificate::{ConstantProvider, Verifier as _},
+    certificate::{ConstantProvider, StaticCodecConfig as _},
     ed25519::{PrivateKey, PublicKey},
     sha256::{Digest as Sha256Digest, Sha256},
     transcript::Summary,

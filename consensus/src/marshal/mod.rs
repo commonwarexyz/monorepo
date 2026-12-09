@@ -178,6 +178,27 @@
 //! recommended for applications that support state sync and do not require full block history to
 //! participate in consensus._
 //!
+//! ## Scheme Changes
+//!
+//! Marshal uses one certificate scheme type. With [`crate::impl_simplex_multi!`], an application
+//! generates a flat, zero-`dyn` multi-era verifier scheme whose provider selects the active era by
+//! epoch. The wrapper preserves each scheme's native certificate encoding with no tag byte, so
+//! marshal can read certificates stored or served by peers running the original schemes.
+//!
+//! ```text
+//!   epochs         0..5                5..9                9..
+//!   engine         on A                on B                on C
+//!                    |                   |                   |
+//!             Certificate::A      Certificate::B      Certificate::C
+//!                    +-------------------+-------------------+
+//!                                        v
+//!                         marshal on multi::Scheme
+//! ```
+//!
+//! One provider configuration decodes stored certificates from every epoch. The application
+//! opens its [`store::Certificates`] archive with `Provider::certificate_codec_config_unbounded`
+//! of the provider it gives marshal, as marshal does for its own caches.
+//!
 //! ## Durability
 //!
 //! Marshal stores finalized blocks in [`store::Blocks`] and their finalizations in

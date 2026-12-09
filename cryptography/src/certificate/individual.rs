@@ -529,7 +529,11 @@ macro_rules! impl_certificate_individual {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
+        }
 
+        impl<P: $crate::PublicKey $(, $param: $bound)?> $crate::certificate::StaticCodecConfig
+            for Scheme<P $(, $param)?>
+        {
             fn certificate_codec_config_unbounded() -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 $crate::certificate::individual::Generic::<N, $private_key, $namespace>::certificate_codec_config_unbounded()
             }

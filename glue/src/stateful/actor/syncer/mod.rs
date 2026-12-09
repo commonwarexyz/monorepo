@@ -10,7 +10,7 @@ use commonware_consensus::{
         Identifier,
         core::{CommitmentFallback, Floor, Mailbox as MarshalMailbox, Processed, Variant},
     },
-    simplex::types::Finalization,
+    simplex::{scheme::EpochCfg, types::Finalization},
     types::Height,
 };
 use commonware_cryptography::{Digest, Digested, certificate::Scheme};
@@ -73,7 +73,7 @@ where
 
 impl<S, C> Read for SyncState<S, C>
 where
-    S: Scheme,
+    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
     C: Digest,
 {
     type Cfg = <S::Certificate as Read>::Cfg;
