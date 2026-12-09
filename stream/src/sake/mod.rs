@@ -52,10 +52,23 @@
 //!
 //! Callers must enforce a deadline covering the whole attempt, including the bouncer. Discard
 //! the connection after handshake failure or cancellation.
+//!
+//! # Several Configurations
+//!
+//! [Sake] runs one signer and one KEM with every peer. [Multi] holds several configurations and
+//! runs the one each peer's suite selects, so a network can move its peers from one signature
+//! scheme or KEM to another while they stay connected.
+
+use commonware_macros::stability_scope;
 
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
 pub use protocol::{Error, Sake, Suite};
+
+stability_scope!(ALPHA {
+    pub mod multi;
+    pub use multi::Multi;
+});
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;

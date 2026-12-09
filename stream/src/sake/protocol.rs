@@ -28,6 +28,8 @@ pub enum Error {
     PeerRejected(Vec<u8>),
     #[error(transparent)]
     Frame(#[from] FrameError),
+    #[error("no configuration runs the suite")]
+    Unsupported,
     #[error("no accepted suite runs the claimed scheme: {0:?}")]
     UnacceptedScheme(Option<u8>),
 }
