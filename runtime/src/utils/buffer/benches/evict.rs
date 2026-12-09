@@ -2,6 +2,7 @@
 //! blob whose pages fill the cache is dropped.
 
 use super::create_append;
+use commonware_bench::Inputs;
 use commonware_runtime::{Runner, Storage, buffer::paged::CacheRef, deterministic};
 use commonware_utils::{NZU16, NZUsize, Widen};
 use criterion::Criterion;
@@ -16,9 +17,18 @@ const PAGE_SIZE: NonZeroU16 = NZU16!(64);
 /// The slots of a 6 GiB cache of 4 KiB pages.
 const LARGE: usize = 6 << 18;
 
+/// The cache capacities (in pages) to measure.
+fn capacities() -> &'static [usize] {
+    match Inputs::current() {
+        Inputs::Smoke => &[1 << 12],
+        Inputs::Standard => &[1 << 12, 1 << 16],
+        Inputs::Full => &[1 << 12, 1 << 16, LARGE],
+    }
+}
+
 pub fn bench(c: &mut Criterion) {
     let page_size: usize = PAGE_SIZE.widen();
-    for pages in [1usize << 12, 1 << 16, LARGE] {
+    for &pages in capacities() {
         c.bench_function(
             &format!("{}/op=refill pages={pages}", module_path!()),
             |b| {

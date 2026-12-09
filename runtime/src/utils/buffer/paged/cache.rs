@@ -616,12 +616,11 @@ struct Cache {
     cache: cache::Cache<(u64, u64), IoBufMut>,
 
     /// Direct-mapped [cache::Cache] slot hints, indexed by [Self::hint_index]. Initialized to
-    /// [u32::MAX], which is out of range for any cache up to `u32::MAX` pages (and key-checked by
-    /// [cache::Cache::get_at] above that). The length is a power of two so [Self::hint_index] can
-    /// wrap with a mask instead of a division, and at least four times `capacity`: a full cache
-    /// holds `capacity` live pages, so a denser array makes hint collisions (and their slower
-    /// fallback lookups) common. Entries are `u32` to keep the array compact, so a slot above
-    /// `u32::MAX` is not hinted.
+    /// [u32::MAX], which no slot index reaches because the cache holds at most `u32::MAX` pages.
+    /// The length is a power of two so [Self::hint_index] can wrap with a mask instead of a
+    /// division, and at least four times `capacity`: a full cache holds `capacity` live pages, so
+    /// a denser array makes hint collisions (and their slower fallback lookups) common. Entries
+    /// are `u32` to keep the array compact.
     hints: Vec<u32>,
 
     /// Logical size of each page in bytes (the payload stored per page, excluding the CRC
