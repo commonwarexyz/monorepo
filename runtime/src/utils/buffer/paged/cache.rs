@@ -63,7 +63,7 @@ use futures::{
 };
 use std::{
     collections::{VecDeque, hash_map::Entry},
-    mem,
+    iter, mem,
     num::{NonZeroU16, NonZeroUsize},
     ops::Range,
     pin::{Pin, pin},
@@ -766,7 +766,7 @@ impl Residency {
         };
     }
 
-    /// Record that `slot` no longer holds a page of `blob_id`.
+    /// Record that `slot` no longer holds a page of `blob_id`, with one map lookup.
     fn unlink(&mut self, slot: usize, blob_id: u64) {
         let Link { prev, next } = mem::replace(&mut self.links[slot], UNLINKED);
         if prev != NONE {
@@ -775,13 +775,13 @@ impl Residency {
         if next != NONE {
             self.links[Widen::widen(next)].prev = prev;
         }
-        let list = self
-            .lists
-            .get_mut(&blob_id)
-            .expect("a listed slot's blob must have a list");
+        let Entry::Occupied(mut entry) = self.lists.entry(blob_id) else {
+            panic!("a listed slot's blob must have a list");
+        };
+        let list = entry.get_mut();
         list.len -= 1;
         if list.len == 0 {
-            self.lists.remove(&blob_id);
+            entry.remove();
         } else if prev == NONE {
             list.head = next;
         }
@@ -1469,19 +1469,9 @@ impl CacheRef {
         pages: impl Iterator<Item = &'a [u8]>,
         offset: u64,
     ) -> usize {
-        let (mut page_num, offset_in_page) = self.offset_to_page(offset);
+        let (page_num, offset_in_page) = self.offset_to_page(offset);
         assert_eq!(offset_in_page, 0);
-        let mut consumed = 0;
-        let mut page_cache = self.cache.write();
-        for page in pages {
-            page_cache.cache(blob_id, page, page_num);
-            consumed += page.len();
-            page_num = match page_num.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
-        }
-        consumed
+        self.cache.write().cache_pages(blob_id, pages, page_num)
     }
 
     /// Drop the cached pages of blob `blob_id` that lie entirely below logical offset `below`, and
@@ -1680,25 +1670,48 @@ impl Cache {
     /// blob's list, unless the page lies below its blob's pruning bound. The insert first
     /// removes one page of a retired blob, if any remains.
     fn cache(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
+        self.cache_pages(blob_id, iter::once(page), page_num);
+    }
+
+    /// [Self::cache] for each of the consecutive `pages` of `blob_id`, the first numbered
+    /// `page_num`, looking up the blob's pruning bound once. Returns the number of bytes consumed,
+    /// which counts the pages below the bound. Stops after the page numbered [u64::MAX].
+    fn cache_pages<'a>(
+        &mut self,
+        blob_id: u64,
+        pages: impl Iterator<Item = &'a [u8]>,
+        mut page_num: u64,
+    ) -> usize {
         let page_size: usize = self.page_size.widen();
-        assert_eq!(page.len(), page_size);
-        if self.is_pruned(blob_id, page_num) {
-            return;
+        let bound = self.pruned.get(&blob_id).copied().unwrap_or(0);
+        let mut consumed = 0;
+        for page in pages {
+            assert_eq!(page.len(), page_size);
+            consumed += page_size;
+            if page_num >= bound {
+                self.reclaim();
+                let cache::SlotEntry {
+                    slot,
+                    value: buf,
+                    prior,
+                } = self
+                    .cache
+                    .get_or_insert_mut_with_prior_key((blob_id, page_num), || {
+                        IoBufMut::zeroed(page_size)
+                    });
+                buf.as_mut().copy_from_slice(page);
+                let index = u32::try_from(slot).expect("slot index must fit a u32");
+                let hint = self.hint_index(blob_id, page_num);
+                self.hints[hint] = index;
+                self.residency
+                    .link(index, blob_id, prior.map(|(prior, _)| prior));
+            }
+            let Some(next) = page_num.checked_add(1) else {
+                break;
+            };
+            page_num = next;
         }
-        self.reclaim();
-        let cache::SlotEntry {
-            slot,
-            value: buf,
-            prior,
-        } = self
-            .cache
-            .get_or_insert_mut_with_prior_key((blob_id, page_num), || IoBufMut::zeroed(page_size));
-        buf.as_mut().copy_from_slice(page);
-        let index = u32::try_from(slot).expect("slot index must fit a u32");
-        let hint = self.hint_index(blob_id, page_num);
-        self.hints[hint] = index;
-        self.residency
-            .link(index, blob_id, prior.map(|(prior, _)| prior));
+        consumed
     }
 
     /// Remove one page of the oldest retired blob that still has a resident page, freeing its
@@ -5546,6 +5559,25 @@ mod tests {
         assert_eq!(yields, 3);
         assert!(cache_ref.cache.read().residency.head(0).is_none());
         assert!((0..bound).all(|page| !cache_ref.is_cached(0, page)));
+    }
+
+    #[test]
+    fn test_cache_pages_across_bound_caches_pages_at_or_above_it() {
+        // One call inserts pages on both sides of the bound. Every page counts as consumed, but
+        // only the pages at or above the bound are cached.
+        let page_size: usize = PAGE_SIZE.widen();
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(8));
+        let lease = PageLease::new(cache_ref.clone());
+        lease.evict(2 * PAGE_SIZE_U64);
+        let data = vec![1; page_size * 4];
+        assert_eq!(
+            lease.cache_pages(data.chunks_exact(page_size), 0),
+            data.len()
+        );
+        for page in 0..4 {
+            assert_eq!(cache_ref.is_cached(lease.id(), page), page >= 2);
+        }
+        cache_ref.cache.read().check_residency();
     }
 
     #[test]
