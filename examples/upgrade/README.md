@@ -30,7 +30,7 @@ are registered, the node can replace that connection with a classical one.
 A node that starts or restarts in epoch `A` or later tracks only post-quantum peer sets, so it
 accepts only post-quantum handshakes.
 
-One `marshal` holds the certificates of both schemes, so a validator that restarts after the
+One `marshal` holds the certificates of all three schemes, so a validator that restarts after the
 upgrade recovers. A node that joins late syncs every block from genesis and verifies the epochs
 before `A` under the classical scheme, so that sync is only as strong as the classical scheme. A
 node that must not depend on it starts `marshal` from a finalization of epoch `A` or later

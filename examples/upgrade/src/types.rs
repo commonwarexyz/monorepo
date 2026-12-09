@@ -46,10 +46,10 @@ pub mod multi_scheme {
 /// Active cryptographic era of an epoch.
 ///
 /// ```text
-///                   Classical                     MlDsa                          FnDsa
-///   handshake       SAKE V0, X25519, Ed25519      SAKE V2(0), ML-KEM-768, ML-DSA SAKE V2(1), ML-KEM-768, FnDsa
-///   records         CUPS V0                       CUPS V1                        CUPS V1
-///   certificates    BLS12-381 multisig            ML-DSA-65                      FN-DSA-512
+///                   Classical                  MlDsa                            FnDsa
+///   handshake       SAKE V0, X25519, Ed25519   SAKE V2(0), ML-KEM-768, ML-DSA   SAKE V2(1), ML-KEM-768, FN-DSA
+///   records         CUPS V0                    CUPS V1                          CUPS V1
+///   certificates    BLS12-381 multisig         ML-DSA-65                        FN-DSA-512
 /// ```
 pub use multi_scheme::{Certificate, Era, Scheme};
 

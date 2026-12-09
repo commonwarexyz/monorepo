@@ -141,8 +141,8 @@ where
     let partition_prefix = format!("upgrade-{name}");
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
 
-    // Start the network. It holds the handshakes of both eras from the start, and the tracked
-    // peer sets select the one each connection runs.
+    // Start the network. It holds the handshakes of all three eras from the start, and the
+    // tracked peer sets select the one each connection runs.
     let participants = u32::try_from(network.validators.len()).expect("validators must fit in u32");
     let mut p2p_config = lookup::Config::local(
         Observed::new(keys.handshake(), network.clone(), connections),
@@ -202,7 +202,7 @@ where
     .await;
 
     // Open the archives. A stored finalization decodes under the scheme the schedule names for
-    // its epoch, so one archive holds the certificates of both schemes.
+    // its epoch, so one archive holds the certificates of all three schemes.
     let provider = network.provider(epochs.schedule());
     let finalizations_by_height = prunable::Archive::init(
         context.child("finalizations_by_height"),

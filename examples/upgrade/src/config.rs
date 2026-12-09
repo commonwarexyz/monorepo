@@ -35,13 +35,13 @@ pub type MlDsaPublicKey = ml_dsa::PublicKey<MlDsa65>;
 /// ML-DSA certificate scheme over participants named by `P`.
 pub type MlDsaScheme<P> = scheme::ml_dsa::Scheme<P, MlDsa65>;
 
-/// FnDsa key for authenticating handshakes and signing consensus votes.
+/// FN-DSA key for authenticating handshakes and signing consensus votes.
 pub type FnDsaPrivateKey = fn_dsa::PrivateKey<FnDsa512>;
 
 /// Public key of a [FnDsaPrivateKey].
 pub type FnDsaPublicKey = fn_dsa::PublicKey<FnDsa512>;
 
-/// FnDsa certificate scheme over participants named by `P`.
+/// FN-DSA certificate scheme over participants named by `P`.
 pub type FnDsaScheme<P> = scheme::fn_dsa::Scheme<P, FnDsa512>;
 
 /// KEM of the post-quantum handshakes.

@@ -326,7 +326,7 @@ fn upgrade(seed: u64) -> String {
                 running
                     .iter()
                     .all(|&index| world.tip(index) < world.last(REJOIN_EPOCH - 1)),
-                "running validators must stay below the last block before REJOIN_EPOCH through                  the poll that finds every pair upgraded"
+                "running validators must stay below the last block before REJOIN_EPOCH through the poll that finds every pair upgraded"
             );
             if upgraded {
                 break;
@@ -378,8 +378,8 @@ fn upgrade(seed: u64) -> String {
             "no classical handshake may complete after the sample"
         );
 
-        // Every node stores certificates of both schemes, each in the epochs of its era, and
-        // all of them hold the same chain.
+        // Every node stores certificates of both tested schemes (Classical and ML-DSA), each in
+        // the epochs of its era, and all of them hold the same chain.
         let mut digests = Vec::new();
         for &index in &nodes {
             let seen = world.check_finalizations(index, target).await;

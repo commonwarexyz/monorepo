@@ -70,7 +70,7 @@ struct Validator {
     #[arg(long, default_value_t = 2)]
     upgrade_epoch: u64,
 
-    /// Pick Classical, ML-DSA, or FnDsa dynamically at each epoch boundary from the finalized
+    /// Pick Classical, ML-DSA, or FN-DSA dynamically at each epoch boundary from the finalized
     /// boundary block digest instead of a single fixed upgrade.
     #[arg(long, default_value_t = false)]
     random: bool,

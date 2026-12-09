@@ -50,7 +50,7 @@
 //!        | subchannel e                      |             |
 //!   +----v---------------------------+       |             |
 //!   | Simplex engine of epoch e      |       |             |
-//!   | BLS12-381 / ML-DSA-65 / FnDsa |       |             |
+//!   | BLS12-381 / ML-DSA-65 / FN-DSA |       |             |
 //!   +----+----------------------+----+       |             |
 //!        | certificates         | propose, verify          |
 //!   +----v-----+           +----v-----------------+        |

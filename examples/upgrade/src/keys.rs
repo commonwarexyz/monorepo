@@ -37,6 +37,12 @@ pub type Suite = cups::Suite<multi::Suite>;
 /// Upgrader that connects to each peer under the [Suite] a peer set registers for it.
 pub type Handshake = Cups<Multi<PublicKey>, ChaCha20Poly1305>;
 
+/// SAKE V2 scheme byte for [Era::MlDsa].
+const ML_DSA_SCHEME: u8 = 0;
+
+/// SAKE V2 scheme byte for [Era::FnDsa].
+const FN_DSA_SCHEME: u8 = 1;
+
 /// Private keys of one node.
 ///
 /// ```text
@@ -44,7 +50,7 @@ pub type Handshake = Cups<Multi<PublicKey>, ChaCha20Poly1305>;
 ///   Ed25519      always            Classical       -
 ///   BLS12-381    -                 -               Classical
 ///   ML-DSA-65    -                 MlDsa           MlDsa
-///   FN-DSA-512   -                 FnDsa          FnDsa
+///   FN-DSA-512   -                 FnDsa           FnDsa
 /// ```
 #[derive(Clone)]
 pub struct Keys {
@@ -95,8 +101,8 @@ impl Keys {
             MAX_HANDSHAKE_AGE,
         )
         .with(self.identity.clone(), sake::X25519, sake::Version::V0)
-        .with(self.ml_dsa.clone(), KEM, sake::Version::V2(0))
-        .with(self.fn_dsa.clone(), KEM, sake::Version::V2(1));
+        .with(self.ml_dsa.clone(), KEM, sake::Version::V2(ML_DSA_SCHEME))
+        .with(self.fn_dsa.clone(), KEM, sake::Version::V2(FN_DSA_SCHEME));
         Cups::new(handshake, cups::Version::V1)
     }
 }
@@ -129,11 +135,11 @@ impl Identity {
                 version: Some(cups::Version::V0),
             },
             Era::MlDsa => cups::Suite {
-                handshake: multi::Suite::labeled(self.ml_dsa.clone(), &KEM, 0),
+                handshake: multi::Suite::labeled(self.ml_dsa.clone(), &KEM, ML_DSA_SCHEME),
                 version: Some(cups::Version::V1),
             },
             Era::FnDsa => cups::Suite {
-                handshake: multi::Suite::labeled(self.fn_dsa.clone(), &KEM, 1),
+                handshake: multi::Suite::labeled(self.fn_dsa.clone(), &KEM, FN_DSA_SCHEME),
                 version: Some(cups::Version::V1),
             },
         }
