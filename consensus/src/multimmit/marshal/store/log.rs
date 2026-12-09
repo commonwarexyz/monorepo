@@ -895,7 +895,7 @@ where
         }
         debug_assert!(
             !self.open_journals.contains(&segment),
-            "segment {segment} still has an open journal; cold-opening would hit BlobAlreadyOpen"
+            "cold-opened segment {segment} must not have an open journal"
         );
         if !self.opening.insert(segment) {
             return Access::Opening;
