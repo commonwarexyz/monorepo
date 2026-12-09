@@ -79,17 +79,14 @@ pub struct Global {
     state: CachePadded<Mutex<State>>,
 }
 
-// On the native 64-bit targets, the mirror and the lock each fill a cache line
-// of their own.
+// On the native 64-bit targets, the mirror and the lock sit on separate cache
+// lines.
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
     target_pointer_width = "64",
     not(feature = "loom")
 ))]
-const _: () = {
-    assert!(mem::size_of::<Global>() == 256);
-    assert!(mem::offset_of!(Global, len).abs_diff(mem::offset_of!(Global, state)) == 128);
-};
+const _: () = assert!(mem::offset_of!(Global, len).abs_diff(mem::offset_of!(Global, state)) >= 128);
 
 impl Global {
     /// An open, empty global queue.

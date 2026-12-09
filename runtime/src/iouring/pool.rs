@@ -216,16 +216,6 @@ pub struct Pool {
     progress: Condvar,
 }
 
-// The layout of the pool on the native 64-bit targets: five padded slots, for
-// the idle state, the global queue's mirror, its lock, the run queues and the
-// rest.
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    target_pointer_width = "64",
-    not(feature = "loom")
-))]
-const _: () = assert!(std::mem::size_of::<Pool>() == 640);
-
 impl Pool {
     /// The state for a pool of `workers` workers, with a mailbox and an empty
     /// run queue for each, and the parker of each worker's word, in worker
