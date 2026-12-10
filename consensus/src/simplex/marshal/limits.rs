@@ -68,7 +68,7 @@ mod tests {
     use commonware_cryptography::{
         Committable, Sha256 as Sha256Hasher,
         bls12381::primitives::variant::{MinPk, MinSig},
-        certificate::{Scheme as _, Scoped, Verifier as _, mocks::Fixture},
+        certificate::{Scoped, Verifier as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256,
     };
