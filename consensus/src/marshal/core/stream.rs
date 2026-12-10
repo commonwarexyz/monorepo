@@ -154,7 +154,6 @@ impl<E: Context> Stream<E> {
     }
 
     /// Buffers `height` as an in-flight local anchor. The next [`Self::sync`] makes it durable.
-    #[commonware_macros::stability(ALPHA)]
     pub(super) fn set_pending_anchor(&mut self, height: Height) {
         self.metadata.put(PENDING_ANCHOR_KEY, UInt(height.get()));
         self.synced = false;

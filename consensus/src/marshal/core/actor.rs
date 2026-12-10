@@ -259,6 +259,10 @@ where
                     anchor_height.get() < u64::MAX,
                     "anchor height must have a successor"
                 );
+
+                // Persist a pending marker before writing the anchor block so a crash
+                // mid-install finishes advancing on restart without walking back from
+                // an uncertified local anchor.
                 let advances =
                     last_processed_height.is_none_or(|existing| existing < anchor_height);
                 if advances {
@@ -268,6 +272,8 @@ where
                         .await
                         .expect("pending anchor metadata must sync");
                 }
+
+                // Store and sync the local anchor block in finalized storage.
                 (finalized_blocks, _) = Self::ensure_local_anchor(
                     finalized_blocks,
                     anchor,
@@ -275,6 +281,9 @@ where
                     &config.strategy,
                 )
                 .await;
+
+                // Buffer the advanced processed height and clear the pending marker.
+                // The metadata sync below persists both updates together.
                 let processed = if advances {
                     stream.acknowledge(anchor_height);
                     stream.clear_pending_anchor();
@@ -308,6 +317,9 @@ where
         if derived > stream.cutoff() {
             stream.set_cutoff(derived);
         }
+
+        // Flush any buffered pending-anchor recovery, anchor advancement, or raised
+        // round floor in one sync. No-op when nothing was buffered.
         stream = stream
             .sync()
             .await
@@ -1054,13 +1066,6 @@ where
                     .install_floor(finalization, resolver, buffer, waiters, application)
                     .await;
             }
-            #[cfg(not(any(
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            )))] // ALPHA
             Message::SetAnchor { anchor, ack, .. } => {
                 self = self
                     .install_anchor(anchor, resolver, buffer, application)
@@ -1329,7 +1334,6 @@ where
     }
 
     /// Stores a locally trusted anchor block and advances the processed floor without pruning.
-    #[commonware_macros::stability(ALPHA)]
     async fn install_anchor<Buf, R>(
         mut self: Box<Self>,
         anchor: V::Block,
@@ -1346,6 +1350,10 @@ where
             height.get() < u64::MAX,
             "anchor height must have a successor"
         );
+
+        // Persist a pending marker before writing the anchor block so a crash
+        // mid-install finishes advancing on restart without walking back from
+        // an uncertified local anchor.
         let existing_processed = self.floor.processed().map(Processed::height);
         let advances = existing_processed.is_none_or(|existing| height > existing);
         if advances {
@@ -1356,6 +1364,8 @@ where
                 .await
                 .expect("failed to sync pending anchor");
         }
+
+        // Store the local anchor block in finalized storage.
         let synced;
         (self.finalized_blocks, synced) = Self::ensure_local_anchor(
             self.finalized_blocks,
@@ -1396,6 +1406,7 @@ where
             .await
             .expect("failed to sync anchor metadata");
 
+        // Repair any gaps now reachable above the anchor and dispatch ready blocks.
         let repaired;
         (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await;
         if repaired {

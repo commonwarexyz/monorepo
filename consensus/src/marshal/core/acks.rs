@@ -49,7 +49,6 @@ impl<A: Acknowledgement> PendingAcks<A> {
     }
 
     /// Drops pending acks at or below `height` while preserving queued acks strictly above it.
-    #[commonware_macros::stability(ALPHA)]
     pub(super) fn retain_above(&mut self, height: Height) {
         if self
             .current

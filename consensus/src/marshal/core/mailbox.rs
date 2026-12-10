@@ -222,13 +222,8 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         finalization: Finalization<S, V::Commitment>,
     },
     /// Installs a locally trusted, already-processed anchor block without pruning.
-    #[cfg(not(any(
-        commonware_stability_BETA,
-        commonware_stability_GAMMA,
-        commonware_stability_DELTA,
-        commonware_stability_EPSILON,
-        commonware_stability_RESERVED
-    )))] // ALPHA
+    // Constructed only by the ALPHA-gated Mailbox::set_anchor.
+    #[allow(dead_code)]
     SetAnchor {
         /// The span carried with this request.
         span: Span,
@@ -364,15 +359,8 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::HintFinalized { span, .. }
             | Self::HintNotarized { span, .. }
             | Self::SetFloor { span, .. }
+            | Self::SetAnchor { span, .. }
             | Self::Prune { span, .. } => span,
-            #[cfg(not(any(
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            )))] // ALPHA
-            Self::SetAnchor { span, .. } => span,
         }
     }
 
@@ -395,13 +383,6 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             Self::Verified { .. } => "verified",
             Self::Certified { .. } => "certified",
             Self::SetFloor { .. } => "set_floor",
-            #[cfg(not(any(
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            )))] // ALPHA
             Self::SetAnchor { .. } => "set_anchor",
             Self::Prune { .. } => "prune",
             Self::Notarization { .. } => "notarization",
@@ -444,18 +425,11 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::Forward { .. }
             | Self::Prepared { .. }
             | Self::SetFloor { .. }
+            | Self::SetAnchor { .. }
             | Self::Prune { .. }
             | Self::Notarization { .. }
             | Self::Finalization { .. }
             | Self::Certification { .. } => false,
-            #[cfg(not(any(
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            )))] // ALPHA
-            Self::SetAnchor { .. } => false,
         }
     }
 
@@ -478,18 +452,11 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::Verified { .. }
             | Self::Certified { .. }
             | Self::SetFloor { .. }
+            | Self::SetAnchor { .. }
             | Self::Prune { .. }
             | Self::Notarization { .. }
             | Self::Finalization { .. }
             | Self::Certification { .. } => false,
-            #[cfg(not(any(
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            )))] // ALPHA
-            Self::SetAnchor { .. } => false,
         }
     }
 }
