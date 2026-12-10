@@ -1,30 +1,33 @@
-use commonware_cryptography::PublicKey;
-use commonware_utils::ordered::Set as OrderedSet;
+use commonware_utils::{
+    Array,
+    ordered::{Map as OrderedMap, Set as OrderedSet},
+};
 use std::ops::Deref;
 
 // Use chunk size of 1 to minimize encoded size.
 type BitMap = commonware_utils::bitmap::BitMap<1>;
 
-/// Ordered list of peers with a bitmap of gossip knowledge per slot.
+/// Ordered map of peers to suites with a bitmap of gossip knowledge per slot.
 ///
 /// This is distinct from [`commonware_utils::ordered::Set`], which is only the ordered keys.
-pub struct BitSet<P: PublicKey> {
-    /// The list of peers, sorted and deduplicated.
-    ordered: OrderedSet<P>,
+pub struct BitSet<N: Array, S> {
+    /// The peers and their suites, sorted and deduplicated by peer name.
+    ordered: OrderedMap<N, S>,
 
     /// For each peer, whether I know their peer info or not.
     knowledge: BitMap,
 }
 
-impl<P: PublicKey> BitSet<P> {
-    /// Creates a new [BitSet] for the given index.
-    pub fn new(ordered: OrderedSet<P>) -> Self {
+impl<N: Array, S> BitSet<N, S> {
+    /// Creates a new [BitSet] for the given peer-to-suite map.
+    pub fn new(ordered: OrderedMap<N, S>) -> Self {
         let knowledge = BitMap::zeroes(ordered.len() as u64);
         Self { ordered, knowledge }
     }
 
     /// Marks the given peer as known or unknown.
-    pub fn update(&mut self, peer: &P, known: bool) -> bool {
+    #[cfg(test)]
+    pub fn update(&mut self, peer: &N, known: bool) -> bool {
         if let Some(idx) = self.ordered.position(peer) {
             self.knowledge.set(idx as u64, known);
             return true;
@@ -32,13 +35,23 @@ impl<P: PublicKey> BitSet<P> {
         false
     }
 
-    /// Same as [`BitSet::update`] for the peer at `index` in the ordered list.
+    /// Marks the peer at `index` in the ordered list as known or unknown.
     pub fn update_at(&mut self, index: usize, known: bool) -> bool {
         if index < self.ordered.len() {
             self.knowledge.set(index as u64, known);
             return true;
         }
         false
+    }
+
+    /// Returns the suite registered for the peer at `index`.
+    pub fn suite(&self, index: usize) -> &S {
+        &self.ordered.values()[index]
+    }
+
+    /// Iterates over each peer and its suite in sorted order.
+    pub fn iter_pairs(&self) -> impl Iterator<Item = (&N, &S)> {
+        self.ordered.iter_pairs()
     }
 
     /// Returns the number of peers in the set.
@@ -52,28 +65,28 @@ impl<P: PublicKey> BitSet<P> {
     }
 }
 
-impl<'a, P: PublicKey> IntoIterator for &'a BitSet<P> {
-    type Item = &'a P;
-    type IntoIter = std::slice::Iter<'a, P>;
+impl<'a, N: Array, S> IntoIterator for &'a BitSet<N, S> {
+    type Item = &'a N;
+    type IntoIter = std::slice::Iter<'a, N>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.ordered.iter()
+        self.ordered.keys().iter()
     }
 }
 
-impl<P: PublicKey> std::ops::Index<usize> for BitSet<P> {
-    type Output = P;
+impl<N: Array, S> std::ops::Index<usize> for BitSet<N, S> {
+    type Output = N;
 
     fn index(&self, index: usize) -> &Self::Output {
-        &self.ordered[index]
+        &self.ordered.keys()[index]
     }
 }
 
-impl<P: PublicKey> Deref for BitSet<P> {
-    type Target = OrderedSet<P>;
+impl<N: Array, S> Deref for BitSet<N, S> {
+    type Target = OrderedSet<N>;
 
     fn deref(&self) -> &Self::Target {
-        &self.ordered
+        self.ordered.keys()
     }
 }
 
@@ -82,6 +95,11 @@ mod tests {
     use super::*;
     use commonware_cryptography::{Signer, ed25519};
     use std::collections::HashSet;
+
+    fn new_set(peers: Vec<ed25519::PublicKey>) -> BitSet<ed25519::PublicKey, ()> {
+        let ordered: Vec<_> = peers.into_iter().map(|peer| (peer, ())).collect();
+        BitSet::new(ordered.try_into().unwrap())
+    }
 
     fn create_test_peers() -> Vec<ed25519::PublicKey> {
         vec![
@@ -102,12 +120,12 @@ mod tests {
     #[test]
     fn test_set_initialization_and_sorting() {
         let peers = create_test_peers();
-        let set = BitSet::new(peers.try_into().unwrap());
+        let set = new_set(peers);
 
         let expected_peers = expected_sorted_peers();
         assert_eq!(set.len(), 3, "BitSet length should be 3");
         assert_eq!(
-            set.ordered.as_ref(),
+            set.ordered.keys().as_ref(),
             expected_peers,
             "Peers should be sorted"
         );
@@ -129,7 +147,7 @@ mod tests {
     #[test]
     fn test_update_knowledge_single_peer() {
         let peers = create_test_peers();
-        let mut set = BitSet::new(peers.try_into().unwrap());
+        let mut set = new_set(peers);
         let peer_to_update = ed25519::PrivateKey::from_seed(3).public_key();
         let non_existent_peer = ed25519::PrivateKey::from_seed(4).public_key();
 
@@ -181,7 +199,7 @@ mod tests {
     #[test]
     fn test_update_at_matches_update_by_peer() {
         let peers = create_test_peers();
-        let mut set = BitSet::new(peers.try_into().unwrap());
+        let mut set = new_set(peers);
         let middle = ed25519::PrivateKey::from_seed(2).public_key();
 
         assert!(set.update_at(1, true));
@@ -199,7 +217,7 @@ mod tests {
     #[test]
     fn test_update_multiple_peers() {
         let peers = create_test_peers();
-        let mut set = BitSet::new(peers.try_into().unwrap());
+        let mut set = new_set(peers);
         let peer1 = ed25519::PrivateKey::from_seed(2).public_key();
         let peer2 = ed25519::PrivateKey::from_seed(3).public_key();
         let peer3 = ed25519::PrivateKey::from_seed(1).public_key();
@@ -225,22 +243,22 @@ mod tests {
     #[test]
     fn test_len() {
         let peers = create_test_peers();
-        let set = BitSet::new(peers.try_into().unwrap());
+        let set = new_set(peers);
         assert_eq!(set.len(), 3);
 
         let single_peer = vec![ed25519::PrivateKey::from_seed(10).public_key()];
-        let single_set = BitSet::new(single_peer.try_into().unwrap());
+        let single_set = new_set(single_peer);
         assert_eq!(single_set.len(), 1);
 
         let empty_peers: Vec<ed25519::PublicKey> = vec![];
-        let empty_set = BitSet::new(empty_peers.try_into().unwrap());
+        let empty_set = new_set(empty_peers);
         assert_eq!(empty_set.len(), 0);
     }
 
     #[test]
     fn test_knowledge_reflects_updates_and_cloning() {
         let peers = create_test_peers();
-        let mut set = BitSet::new(peers.try_into().unwrap());
+        let mut set = new_set(peers);
         let peer1 = ed25519::PrivateKey::from_seed(2).public_key();
         let peer2 = ed25519::PrivateKey::from_seed(3).public_key();
 
@@ -282,7 +300,7 @@ mod tests {
     #[test]
     fn test_into_iterator() {
         let peers_data = create_test_peers();
-        let set = BitSet::new(peers_data.try_into().unwrap());
+        let set = new_set(peers_data);
 
         let expected_peers = expected_sorted_peers();
         let iterated_peers: Vec<&ed25519::PublicKey> = set.into_iter().collect();
@@ -304,7 +322,7 @@ mod tests {
     #[test]
     fn test_index() {
         let peers = create_test_peers();
-        let set = BitSet::new(peers.try_into().unwrap());
+        let set = new_set(peers);
         let expected_peers = expected_sorted_peers();
 
         assert_eq!(set[0], expected_peers[0]);
@@ -316,14 +334,14 @@ mod tests {
     #[should_panic]
     fn test_index_out_of_bounds_positive() {
         let peers: Vec<ed25519::PublicKey> = vec![ed25519::PrivateKey::from_seed(1).public_key()];
-        let set = BitSet::new(peers.try_into().unwrap());
+        let set = new_set(peers);
         let _ = set[1];
     }
 
     #[test]
     fn test_empty_set_behavior() {
         let peers: Vec<ed25519::PublicKey> = Vec::new();
-        let mut set = BitSet::new(peers.try_into().unwrap());
+        let mut set = new_set(peers);
 
         assert_eq!(set.len(), 0);
         assert_eq!(set.knowledge(), BitMap::zeroes(0));
@@ -341,11 +359,11 @@ mod tests {
     #[test]
     fn test_single_peer_set() {
         let peers = vec![ed25519::PrivateKey::from_seed(42).public_key()];
-        let mut set = BitSet::new(peers.try_into().unwrap());
+        let mut set = new_set(peers);
 
         assert_eq!(set.len(), 1);
         assert_eq!(
-            set.ordered.as_ref(),
+            set.ordered.keys().as_ref(),
             vec![ed25519::PrivateKey::from_seed(42).public_key()]
         );
         assert_eq!(

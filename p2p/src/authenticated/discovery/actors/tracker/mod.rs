@@ -1,7 +1,10 @@
 //! Tracker
 
-use crate::{Ingress, authenticated::discovery::types::Info};
-use commonware_cryptography::PublicKey;
+use crate::{
+    Ingress,
+    authenticated::discovery::types::{KnownSuites, Myself},
+};
+use commonware_utils::Array;
 use std::{num::NonZeroUsize, time::Duration};
 
 mod actor;
@@ -21,11 +24,14 @@ pub use metadata::Metadata;
 pub use reservation::Reservation;
 
 #[derive(Clone, Debug)]
-pub struct Config<C: PublicKey, S> {
-    pub myself: Info<C>,
+pub struct Config<N: Array, S> {
+    pub myself: Myself<N, S>,
+    /// Shared map of tracked named suites per peer, read by peer actors when verifying
+    /// incoming named address records.
+    pub known: KnownSuites<N, S>,
     /// Each bootstrapper with its configured address and the suite it is reached under until a
     /// tracked peer set first names it.
-    pub bootstrappers: Vec<(C, Ingress, S)>,
+    pub bootstrappers: Vec<(N, Ingress, S)>,
     pub allow_private_ips: bool,
     pub allow_dns: bool,
     pub mailbox_size: NonZeroUsize,

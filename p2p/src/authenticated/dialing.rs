@@ -976,6 +976,14 @@ impl<N: Eq + Hash, M> Mailboxes<N, M> {
         }
     }
 
+    /// Returns the mailbox of the connection of `name` held in `slot`, if kept.
+    pub fn get(&self, name: &N, slot: Slot) -> Option<&M> {
+        match slot {
+            Slot::Session => self.sessions.get(name),
+            Slot::Replacement => self.replacements.get(name),
+        }
+    }
+
     /// Removes and returns the mailbox of the connection of `name` held in `slot`, if kept.
     pub fn remove(&mut self, name: &N, slot: Slot) -> Option<M> {
         match slot {

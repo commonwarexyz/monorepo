@@ -5,25 +5,24 @@ use crate::{
             ConnectResult, Decision, DialStatus, Dialing, Local, Pair, ReserveResult, Slot, Status,
             Teardown,
         },
-        discovery::types::Info,
+        discovery::types::Signed,
     },
 };
-use commonware_cryptography::PublicKey;
 use commonware_runtime::Clock;
-use commonware_utils::SystemTimeExt;
+use commonware_utils::Array;
 use rand_core::Rng;
 use std::time::{Duration, SystemTime};
 use tracing::trace;
 
 /// Represents information known about a peer's address.
 #[derive(Clone, Debug)]
-pub enum Address<C: PublicKey> {
+pub enum Address<N: Array> {
     /// Peer address is not yet known.
     /// Can be upgraded to `Discovered`.
     Unknown,
 
     /// Peer is the local node.
-    Myself(Info<C>),
+    Myself,
 
     /// Address is provided during initialization.
     /// Can be upgraded to `Discovered`.
@@ -31,15 +30,22 @@ pub enum Address<C: PublicKey> {
 
     /// Discovered this peer's address from other peers.
     ///
-    /// The `usize` indicates the number of times dialing this record has failed.
-    Discovered(Info<C>, usize),
+    /// Holds the record with the highest timestamp stored for the peer under any suite, which the
+    /// peer is dialed at. Only a record with a strictly higher timestamp replaces it, and it stays
+    /// when the suite it was verified under is evicted. The `usize` indicates the number of times
+    /// dialing this record has failed.
+    Discovered(Signed<N>, usize),
 }
 
 /// Represents a record of a peer's address and associated information.
 #[derive(Clone, Debug)]
-pub struct Record<C: PublicKey, S> {
+pub struct Record<N: Array, S> {
     /// Address state of the peer.
-    address: Address<C>,
+    address: Address<N>,
+
+    /// The newest record verified under each suite the peer is accepted under, at most one per
+    /// suite. A record is shared only for a set that registers its suite.
+    records: Vec<(S, Signed<N>)>,
 
     /// Suite each tracked peer set registers for the peer, oldest set first.
     suites: Vec<(u64, S)>,
@@ -50,8 +56,8 @@ pub struct Record<C: PublicKey, S> {
     /// stays until its replacement is installed ([Self::refresh]).
     fallback: Option<S>,
 
-    /// The connection with the peer and the connection reserved to replace it.
-    sessions: Sessions<S>,
+    /// The connections with the peer and the order it is dialed in.
+    dialing: Dialing<S>,
 
     /// Number of primary peer sets this peer is part of.
     primary_sets: usize,
@@ -61,15 +67,9 @@ pub struct Record<C: PublicKey, S> {
 
     /// If `true`, the record should persist even if the peer is not part of any peer sets.
     persistent: bool,
-
-    /// The earliest time we are willing to reserve this peer again.
-    next_reservable_at: SystemTime,
-
-    /// The earliest time we are willing to dial this peer.
-    next_dial_at: SystemTime,
 }
 
-impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
+impl<N: Array, S: Clone + PartialEq> Record<N, S> {
     /// Create a new record with an unknown address.
     pub const fn unknown() -> Self {
         Self {
@@ -81,15 +81,13 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
             primary_sets: 0,
             secondary_sets: 0,
             persistent: false,
-            next_reservable_at: SystemTime::UNIX_EPOCH,
-            next_dial_at: SystemTime::UNIX_EPOCH,
         }
     }
 
-    /// Create a new record with the local node's information.
-    pub const fn myself(info: Info<C>) -> Self {
+    /// Create a new record for the local node.
+    pub const fn myself() -> Self {
         Self {
-            address: Address::Myself(info),
+            address: Address::Myself,
             suites: Vec::new(),
             fallback: None,
             records: Vec::new(),
@@ -97,8 +95,6 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
             primary_sets: 0,
             secondary_sets: 0,
             persistent: true,
-            next_reservable_at: SystemTime::UNIX_EPOCH,
-            next_dial_at: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -108,45 +104,64 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
     pub fn bootstrapper(ingress: impl Into<Ingress>, suite: S) -> Self {
         Self {
             address: Address::Bootstrapper(ingress.into()),
+            records: Vec::new(),
             suites: Vec::new(),
             fallback: Some(suite),
             dialing: Dialing::new(),
             primary_sets: 0,
             secondary_sets: 0,
             persistent: true,
-            next_reservable_at: SystemTime::UNIX_EPOCH,
-            next_dial_at: SystemTime::UNIX_EPOCH,
         }
     }
 
-    /// Attempt to update the [Info] of a discovered peer.
+    /// Attempt to update the [Signed] record of a discovered peer with `info`, verified under
+    /// `suite`.
     ///
+    /// The record keeps `info` under `suite` if the peer is accepted under `suite` and `info`
+    /// is strictly newer than the one held under `suite`. The peer is then dialed at `info` if it
+    /// is strictly newer than the record it is dialed at, and the count of failed dials restarts.
     /// Returns true if the update was successful.
-    pub fn update(&mut self, info: Info<C>) -> bool {
-        match &self.address {
-            Address::Myself(_) => false,
-            Address::Unknown | Address::Bootstrapper(_) => {
-                self.address = Address::Discovered(info, 0);
-                true
-            }
-            Address::Discovered(prev, _) => {
-                // Ensure the new info is more recent.
-                let existing_ts = prev.timestamp;
-                let incoming_ts = info.timestamp;
-                if existing_ts >= incoming_ts {
-                    let peer = info.public_key;
-                    trace!(
-                        ?peer,
-                        ?existing_ts,
-                        ?incoming_ts,
-                        "peer discovery not updated"
-                    );
-                    return false;
-                }
-                self.address = Address::Discovered(info, 0);
-                true
+    pub fn update(&mut self, suite: S, mut info: Signed<N>) -> bool {
+        if matches!(self.address, Address::Myself) {
+            return false;
+        }
+        if !self.accepts(&suite) {
+            let peer = info.public_key();
+            trace!(?peer, "peer discovery under a suite no longer accepted");
+            return false;
+        }
+
+        // Ensure the new info is more recent than the one held under its suite.
+        let held = self.records.iter_mut().find(|(held, _)| *held == suite);
+        if let Some((_, prev)) = &held {
+            let existing_ts = prev.timestamp();
+            let incoming_ts = info.timestamp();
+            if existing_ts >= incoming_ts {
+                let peer = info.public_key();
+                trace!(
+                    ?peer,
+                    ?existing_ts,
+                    ?incoming_ts,
+                    "peer discovery not updated"
+                );
+                return false;
             }
         }
+        info.detach_signature();
+        match held {
+            Some((_, prev)) => *prev = info.clone(),
+            None => self.records.push((suite, info.clone())),
+        }
+
+        // Dial the peer at the newest record stored for it, whatever its suite.
+        let newer = match &self.address {
+            Address::Discovered(dialed, _) => info.timestamp() > dialed.timestamp(),
+            _ => true,
+        };
+        if newer {
+            self.address = Address::Discovered(info, 0);
+        }
+        true
     }
 
     /// Increase the count of primary peer sets this peer is part of.
@@ -189,7 +204,24 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
         self.refresh();
     }
 
-    /// Mark a connected connection stale if the peer is no longer accepted under its suite.
+    /// Mark a connected connection stale, and drop a record held for sharing, if the peer is no
+    /// longer accepted under its peer suite. The record the peer is dialed at stays.
+    ///
+    /// A connected connection of a bootstrapper is never marked stale here. Its peer suite is a
+    /// suite a tracked set registers, the bootstrapper's suite, or a suite of the bootstrapper
+    /// that a set replaced. A replaced suite admits no new connection ([Self::suites]) and its
+    /// pair ranks behind every candidate. So the connection is replaced under the new suite as
+    /// that of any other peer, and it closes once its replacement is installed:
+    ///
+    /// ```text
+    ///   bootstrapper suite     connections        dialed
+    ///   b0, configured         (a, b0)            nothing
+    ///   b1, a set names it     (a, b0)            (a, b1). b0 admits no new connection
+    ///   b1                     (a, b0) (a, b1)    the router installs (a, b1), (a, b0) closes
+    ///   b1                     (a, b1)            nothing. b0 is forgotten
+    /// ```
+    ///
+    /// A replacement that cannot connect yet leaves the old connection open.
     fn refresh(&mut self) {
         let accepted = self.suites();
         if self.fallback.is_none() {
@@ -249,29 +281,25 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
         self.dialing.target(&self.suites, self.suite(), local)
     }
 
-    /// Return the pairs the peer may complete a handshake under at `now`, most preferred first:
-    /// a suite the peer authenticates under with the own suite it must dial, or `None` for any
-    /// key the local node holds.
-    ///
-    /// A peer without a connection may use any suite it is accepted under. A peer whose
-    /// connection runs under another suite than the latest may use any suite preferred over it,
-    /// to replace that connection.
-    pub fn open(&self) -> Vec<S> {
-        self.sessions.open(&self.suites()).to_vec()
+    /// Return the pairs the peer may complete a handshake under at `now` ([Dialing::admitted]).
+    #[cfg(test)]
+    pub fn admitted(&self, now: SystemTime, local: &Local<'_, S>) -> Vec<(S, Option<S>)> {
+        self.dialing
+            .admitted(now, &self.suites(), &self.suites, self.suite(), local)
     }
 
-    /// Return the suites to start a handshake with the peer under at `now`, most preferred
-    /// first.
-    ///
-    /// These are the suites [Self::open] lists. For a peer with a connection, nothing is
-    /// admitted while [Self::cooling] is true: [Self::reserve] would turn the replacement down
-    /// after the handshake, when its dialer may already have moved traffic to it.
-    pub fn admitted(&self, now: SystemTime, local: &Local<'_, S>) -> Vec<(S, Option<S>)> {
-        let suites = self.suites();
-        if !matches!(self.status(), Status::Inert) && self.cooling(now) {
-            return Vec::new();
-        }
-        self.sessions.open(&suites).to_vec()
+    /// Return what the listener is told for the peer before it answers a handshake
+    /// ([Dialing::decide]).
+    pub fn decide(&self, now: SystemTime, local: &Local<'_, S>) -> Decision<S> {
+        self.dialing
+            .decide(now, &self.suites(), &self.suites, self.suite(), local)
+    }
+
+    /// Notes the candidates once a peer set is registered and the sets it evicts are gone
+    /// ([Dialing::reorder]).
+    pub fn reorder(&mut self, local: &Local<'_, S>) {
+        let latest = self.suite().cloned();
+        self.dialing.reorder(&self.suites, latest.as_ref(), local);
     }
 
     /// Returns `true` if a reservation must wait at `now` for its cooldown ([Dialing::cooling]).
@@ -285,13 +313,8 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
         self.primary_sets > 0 || self.persistent
     }
 
-    /// Attempt to reserve a connection with the peer under `pair` for reservation `id`: for a
-    /// handshake the listener answered under `decision`, or for a dial if `decision` is `None`.
-    ///
-    /// Checks that the peer is not ourselves, that it is inert or that `suite` may replace its
-    /// connection, and that `suite` does not have to wait for the cooldown ([Self::cooling]). On
-    /// success, computes a jittered `next_dial_at` and sets `next_reservable_at` to
-    /// `now + interval`.
+    /// Attempt to reserve a connection with the peer under `pair` for reservation `id`
+    /// ([Dialing::reserve]). The local node is never reserved.
     pub fn reserve(
         &mut self,
         context: &mut (impl Rng + Clock),
@@ -300,9 +323,7 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
         pair: Pair<S>,
         decision: Option<&Decision<S>>,
     ) -> ReserveResult {
-        if matches!(self.address, Address::Myself(_))
-            || !self.sessions.reservable(&self.suites(), &suite)
-        {
+        if matches!(self.address, Address::Myself) {
             return ReserveResult::Unavailable;
         }
         let accepted = self.suites();
@@ -334,7 +355,7 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
     /// checked against the existing record to ensure that we correctly attribute the failure.
     pub fn dial_failure(&mut self, ingress: &Ingress) {
         if let Address::Discovered(info, fails) = &mut self.address
-            && &info.ingress == ingress
+            && info.ingress() == ingress
         {
             *fails += 1;
         }
@@ -356,7 +377,7 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
     /// Only `Myself` cannot be blocked. Actual blocked status is tracked
     /// by the Directory via PrioritySet.
     pub const fn is_blockable(&self) -> bool {
-        !matches!(self.address, Address::Myself(_))
+        !matches!(self.address, Address::Myself)
     }
 
     /// Returns whether the peer's connection and its replacement should be torn down.
@@ -379,6 +400,30 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
         self.primary_sets
     }
 
+    /// Return the pair to dial the peer under next ([Self::target]), or `None` if the peer is
+    /// not dialed: it is not an outbound target, no valid address is known for it, or no
+    /// candidate may be dialed.
+    pub fn outbound(
+        &self,
+        allow_private_ips: bool,
+        allow_dns: bool,
+        local: &Local<'_, S>,
+    ) -> Option<Pair<S>> {
+        // Rule the peer out by its role and address before building its candidates.
+        if !self.is_outbound_target() {
+            return None;
+        }
+        let ingress = match (&self.address, self.discovered()) {
+            (Address::Bootstrapper(ingress), _) => ingress,
+            (_, Some(info)) => info.ingress(),
+            _ => return None,
+        };
+        if !ingress.is_valid(allow_private_ips, allow_dns) {
+            return None;
+        }
+        self.target(local)
+    }
+
     /// Check whether this record is dialable at the given time.
     ///
     /// Returns [DialStatus::Now] if the peer can be dialed immediately,
@@ -389,62 +434,67 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
         now: SystemTime,
         allow_private_ips: bool,
         allow_dns: bool,
+        local: &Local<'_, S>,
     ) -> DialStatus {
-        if !self.sessions.available(self.suite()) || !self.is_outbound_target() {
+        if self.outbound(allow_private_ips, allow_dns, local).is_none() {
             return DialStatus::Unavailable;
         }
-        let ingress = match &self.address {
-            Address::Bootstrapper(ingress) => ingress,
-            Address::Discovered(info, _) => &info.ingress,
-            _ => return DialStatus::Unavailable,
-        };
-        if !ingress.is_valid(allow_private_ips, allow_dns) {
-            return None;
-        }
+        self.dialing.dialable(now)
     }
 
-    /// Returns `true` if this peer is acceptable (can accept an incoming connection from them).
-    ///
-    /// A peer is acceptable if:
-    /// - The peer is eligible (in a peer set, not ourselves)
-    /// - We are not already connected or reserved, or our connection is replaceable
-    pub fn acceptable(&self) -> bool {
-        self.eligible() && self.sessions.available(self.suite())
-    }
-
-    /// Return the ingress address of the peer, if known.
+    /// Return the address to dial the peer at, if known.
     pub const fn ingress(&self) -> Option<&Ingress> {
         match &self.address {
-            Address::Unknown => None,
-            Address::Myself(info) => Some(&info.ingress),
+            Address::Unknown | Address::Myself => None,
             Address::Bootstrapper(ingress) => Some(ingress),
-            Address::Discovered(info, _) => Some(&info.ingress),
+            Address::Discovered(info, _) => Some(info.ingress()),
         }
     }
 
-    /// Get the peer information if it is sharable. The information is considered sharable if it is
-    /// known and we are connected to the peer.
-    pub fn sharable(&self) -> Option<Info<C>> {
+    /// Returns the newest legacy keyed record held under any suite.
+    pub fn keyed_record(&self) -> Option<&Signed<N>> {
+        self.records
+            .iter()
+            .filter(|(_, info)| matches!(info, Signed::Keyed(_)))
+            .max_by_key(|(_, info)| info.timestamp())
+            .map(|(_, info)| info)
+    }
+
+    /// Returns the discovered record the peer is dialed at: the one with the highest timestamp
+    /// stored for it under any suite.
+    pub const fn discovered(&self) -> Option<&Signed<N>> {
         match &self.address {
-            Address::Unknown => None,
-            Address::Myself(info) => Some(info),
-            Address::Bootstrapper(_) => None,
-            Address::Discovered(info, _) => (self.status() == Status::Active).then_some(info),
+            Address::Discovered(info, _) => Some(info),
+            _ => None,
         }
-        .cloned()
     }
 
-    /// Returns `true` if we want to ask for updated peer information for this peer.
+    /// Get the peer information verified under `suite` if it is sharable. The information is
+    /// considered sharable if it is held under `suite` and we are connected to the peer.
+    pub fn sharable(&self, suite: &S) -> Option<Signed<N>> {
+        self.records
+            .iter()
+            .find(|(held, _)| held == suite)
+            .filter(|_| self.status() == Status::Active)
+            .map(|(_, info)| info.clone())
+    }
+
+    /// Returns `true` if we want to ask for updated peer information for this peer, for a peer set
+    /// that registers `suite` for it.
     ///
     /// - Returns `false` for `Myself` addresses.
-    /// - Returns `true` for addresses for which we don't have peer info.
-    /// - Returns `true` for addresses for which we do have peer info if-and-only-if we have failed to
-    ///   dial at least `min_fails` times.
-    pub fn want(&self, min_fails: usize) -> bool {
-        match self.address {
-            Address::Myself(_) => false,
+    /// - Returns `true` for addresses for which we don't have peer info, or none verified under
+    ///   `suite`.
+    /// - Returns `true` for addresses for which we do have peer info under `suite` if-and-only-if
+    ///   we are not connected and have failed to dial at least `min_fails` times.
+    pub fn want(&self, suite: &S, min_fails: usize) -> bool {
+        match &self.address {
+            Address::Myself => false,
             Address::Unknown | Address::Bootstrapper(_) => true,
-            Address::Discovered(_, fails) => self.status() != Status::Active && fails >= min_fails,
+            Address::Discovered(_, fails) => {
+                !self.records.iter().any(|(held, _)| held == suite)
+                    || (self.status() != Status::Active && *fails >= min_fails)
+            }
         }
     }
 
@@ -464,7 +514,7 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
     ///   persistent
     pub const fn eligible(&self) -> bool {
         match self.address {
-            Address::Myself(_) => false,
+            Address::Myself => false,
             Address::Bootstrapper(_) | Address::Unknown | Address::Discovered(_, _) => {
                 self.primary_sets > 0 || self.secondary_sets > 0 || self.persistent
             }
@@ -477,27 +527,39 @@ mod tests {
     use crate::authenticated::discovery::types;
     use commonware_cryptography::secp256r1::standard::{PrivateKey, PublicKey};
     use commonware_runtime::{Runner, deterministic};
+    use rstest::rstest;
     use std::net::SocketAddr;
 
     const NAMESPACE: &[u8] = b"test";
+
+    /// Returns the suites of a local node that no peer set names, under a handshake in which
+    /// every two suites pair.
+    fn local<S: Clone + PartialEq>() -> Local<'static, S> {
+        Local::new(&[], &[], |_, _| true)
+    }
+
+    /// Returns the pair of a dial under `peer` that leaves the own suite to the handshake.
+    fn pair<S>(peer: S) -> Pair<S> {
+        Pair { own: None, peer }
+    }
 
     // Helper function to create signed peer info for testing
     fn create_peer_info<S>(
         signer_seed: u64,
         socket: SocketAddr,
         timestamp: u64,
-    ) -> Info<S::PublicKey>
+    ) -> Signed<S::PublicKey>
     where
         S: commonware_cryptography::PrivateKey,
     {
         let signer = S::from_seed(signer_seed);
-        types::Info::sign(
+        Signed::Keyed(types::Info::sign(
             signer.public_key(),
             NAMESPACE,
             socket,
             timestamp,
             |namespace, message| signer.sign(namespace, message),
-        )
+        ))
     }
 
     // Common test sockets
@@ -508,21 +570,27 @@ mod tests {
         SocketAddr::from(([127, 0, 0, 1], 8081))
     }
 
-    // Helper function to compare the contents of two Info instances
+    // Helper function to compare the contents of two Signed instances
     fn peer_info_contents_are_equal<S: commonware_cryptography::PublicKey>(
-        actual: &Info<S>,
-        expected: &Info<S>,
+        actual: &Signed<S>,
+        expected: &Signed<S>,
     ) -> bool {
-        actual.ingress == expected.ingress
-            && actual.timestamp == expected.timestamp
-            && actual.public_key == expected.public_key
-            && actual.signature == expected.signature
+        match (actual, expected) {
+            (Signed::Keyed(a), Signed::Keyed(b)) => {
+                a.ingress == b.ingress
+                    && a.timestamp == b.timestamp
+                    && a.public_key == b.public_key
+                    && a.signature == b.signature
+            }
+            (Signed::Named(a), Signed::Named(b)) => a == b,
+            _ => false,
+        }
     }
 
-    // Helper function to compare an Option<&Info<S>> with a &Info<S>
+    // Helper function to compare an Option<&Signed<S>> with a &Signed<S>
     fn compare_optional_peer_info<S: commonware_cryptography::PublicKey>(
-        actual_opt: Option<&Info<S>>,
-        expected: &Info<S>,
+        actual_opt: Option<&Signed<S>>,
+        expected: &Signed<S>,
     ) -> bool {
         actual_opt.is_some_and(|actual| peer_info_contents_are_equal(actual, expected))
     }
@@ -542,30 +610,24 @@ mod tests {
         assert_eq!(record.primary_sets, 0);
         assert!(!record.persistent);
         assert!(record.ingress().is_none());
-        assert!(record.sharable().is_none());
+        assert!(record.sharable(&()).is_none());
         assert_eq!(record.status(), Status::Inert);
-        assert!(record.want(0), "Should want info for unknown peer");
+        assert!(record.want(&(), 0), "Should want info for unknown peer");
         assert!(record.deletable());
         assert!(!record.eligible());
     }
 
     #[test]
     fn test_myself_initial_state() {
-        let my_info = create_peer_info::<PrivateKey>(0, test_socket(), 100);
-        let record = Record::<PublicKey, ()>::myself(my_info.clone());
-        assert!(
-            matches!(&record.address, Address::Myself(info) if peer_info_contents_are_equal(info, &my_info))
-        );
+        let record = Record::<PublicKey, ()>::myself();
+        assert!(matches!(&record.address, Address::Myself));
         assert_eq!(record.status(), Status::Inert);
         assert_eq!(record.primary_sets, 0);
         assert!(record.persistent);
-        assert_eq!(record.ingress(), Some(&my_info.ingress));
-        assert!(compare_optional_peer_info(
-            record.sharable().as_ref(),
-            &my_info
-        ));
+        assert!(record.ingress().is_none());
+        assert!(record.sharable(&()).is_none());
         assert_eq!(record.status(), Status::Inert);
-        assert!(!record.want(0), "Should not want info for myself");
+        assert!(!record.want(&(), 0), "Should not want info for myself");
         assert!(!record.deletable());
         assert!(!record.eligible());
     }
@@ -580,9 +642,9 @@ mod tests {
         assert_eq!(record.primary_sets, 0);
         assert!(record.persistent);
         assert_eq!(record.ingress(), Some(&ingress));
-        assert!(record.sharable().is_none());
+        assert!(record.sharable(&()).is_none());
         assert_eq!(record.status(), Status::Inert);
-        assert!(record.want(0), "Should want info for bootstrapper");
+        assert!(record.want(&(), 0), "Should want info for bootstrapper");
         assert!(!record.deletable());
         assert!(record.eligible());
     }
@@ -593,13 +655,14 @@ mod tests {
         let mut record = tracked();
         let peer_info = create_peer_info::<PrivateKey>(1, socket, 1000);
 
-        assert!(record.update(peer_info.clone()));
-        assert_eq!(record.ingress(), Some(&peer_info.ingress));
+        assert!(record.update((), peer_info.clone()));
+        assert_eq!(record.ingress(), Some(peer_info.ingress()));
         assert!(
-            matches!(&record.address, Address::Discovered(info, 0) if peer_info_contents_are_equal(info, &peer_info)),
+            matches!(&record.address, Address::Discovered(_, 0))
+                && compare_optional_peer_info(record.discovered(), &peer_info),
             "Address should be Discovered with 0 failures"
         );
-        assert!(record.sharable().is_none(), "Info not sharable yet");
+        assert!(record.sharable(&()).is_none(), "Info not sharable yet");
         assert!(!record.persistent);
     }
 
@@ -610,13 +673,14 @@ mod tests {
         let peer_info = create_peer_info::<PrivateKey>(2, socket, 1000);
 
         assert!(record.persistent, "Should start as persistent");
-        assert!(record.update(peer_info.clone()));
-        assert_eq!(record.ingress(), Some(&peer_info.ingress));
+        assert!(record.update((), peer_info.clone()));
+        assert_eq!(record.ingress(), Some(peer_info.ingress()));
         assert!(
-            matches!(&record.address, Address::Discovered(info, 0) if peer_info_contents_are_equal(info, &peer_info)),
+            matches!(&record.address, Address::Discovered(_, 0))
+                && compare_optional_peer_info(record.discovered(), &peer_info),
             "Address should be Discovered with 0 failures"
         );
-        assert!(record.sharable().is_none());
+        assert!(record.sharable(&()).is_none());
         assert!(record.persistent, "Should remain persistent after update");
     }
 
@@ -627,12 +691,13 @@ mod tests {
         let peer_info_old = create_peer_info::<PrivateKey>(3, socket, 1000);
         let peer_info_new = create_peer_info::<PrivateKey>(3, socket, 2000);
 
-        assert!(record.update(peer_info_old));
-        assert!(record.update(peer_info_new.clone()));
+        assert!(record.update((), peer_info_old));
+        assert!(record.update((), peer_info_new.clone()));
 
-        assert_eq!(record.ingress(), Some(&peer_info_new.ingress));
+        assert_eq!(record.ingress(), Some(peer_info_new.ingress()));
         assert!(
-            matches!(&record.address, Address::Discovered(info, 0) if peer_info_contents_are_equal(info, &peer_info_new)),
+            matches!(&record.address, Address::Discovered(_, 0))
+                && compare_optional_peer_info(record.discovered(), &peer_info_new),
             "Address should contain newer info"
         );
     }
@@ -645,33 +710,132 @@ mod tests {
         let peer_info_older = create_peer_info::<PrivateKey>(5, socket, 500);
         let peer_info_equal = create_peer_info::<PrivateKey>(5, socket, 1000);
 
-        assert!(record.update(peer_info_current.clone()));
+        assert!(record.update((), peer_info_current.clone()));
 
-        assert!(!record.update(peer_info_older));
+        assert!(!record.update((), peer_info_older));
         assert!(
-            matches!(&record.address, Address::Discovered(info, 0) if peer_info_contents_are_equal(info, &peer_info_current)),
+            matches!(&record.address, Address::Discovered(_, 0))
+                && compare_optional_peer_info(record.discovered(), &peer_info_current),
             "Address should not update with older info"
         );
 
-        assert!(!record.update(peer_info_equal));
+        assert!(!record.update((), peer_info_equal));
         assert!(
-            matches!(&record.address, Address::Discovered(info, 0) if peer_info_contents_are_equal(info, &peer_info_current)),
+            matches!(&record.address, Address::Discovered(_, 0))
+                && compare_optional_peer_info(record.discovered(), &peer_info_current),
             "Address should not update with equal timestamp info"
         );
     }
 
+    /// Checks that a record is kept per suite while a tracked set registers that suite, and that a
+    /// bootstrapper keeps the record held under the suite of the last set that names it once that
+    /// set is evicted.
+    #[test]
+    fn test_records_follow_their_suites() {
+        let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
+        record.register(0, 1);
+        record.register(1, 2);
+
+        // A record under a suite no set registers is refused, and one under each other is held.
+        let old = create_peer_info::<PrivateKey>(1, test_socket2(), 100);
+        let new = create_peer_info::<PrivateKey>(1, test_socket2(), 200);
+        assert!(!record.update(0, old.clone()));
+        assert!(record.update(1, old.clone()));
+        assert!(record.update(2, new.clone()));
+        assert!(compare_optional_peer_info(record.discovered(), &new));
+
+        // Evicting the set of a suite drops the record held under it.
+        record.unregister(0);
+        assert!(!record.update(1, old));
+        assert_eq!(record.records.len(), 1);
+
+        // Evicting the last set keeps its suite and the record held under it.
+        record.unregister(1);
+        assert_eq!(record.suites(), [2]);
+        assert_eq!(record.records.len(), 1);
+        assert!(compare_optional_peer_info(record.discovered(), &new));
+    }
+
+    /// Checks that a bootstrapper keeps the address it learned when a set first names it under
+    /// another suite. The record learned under its configured suite is dropped and no longer
+    /// shared, and the set asks for one under its own suite.
+    #[test]
+    fn test_bootstrapper_keeps_learned_address_when_its_suite_changes() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
+            let learned = create_peer_info::<PrivateKey>(1, test_socket2(), 100);
+            assert!(record.update(0, learned.clone()));
+            assert_eq!(record.ingress(), Some(learned.ingress()));
+
+            // A set names it under another suite, which drops the only record held.
+            record.register(0, 1);
+            assert_eq!(record.ingress(), Some(learned.ingress()));
+            assert!(record.records.is_empty());
+            assert!(record.want(&1, 1));
+            assert_eq!(
+                record.reserve(&mut context, Duration::ZERO, 0, pair(1), None),
+                ReserveResult::Reserved
+            );
+            assert_eq!(record.connect(0), ConnectResult::Session);
+            assert!(record.sharable(&0).is_none());
+            assert!(record.sharable(&1).is_none());
+        });
+    }
+
+    /// Checks that failed dials count against the dial address and restart when a strictly newer
+    /// record replaces it, whatever suite that record was verified under. A record with the same
+    /// timestamp leaves both.
+    #[test]
+    fn test_failed_dials_follow_the_dial_address() {
+        let mut record = Record::<PublicKey, u8>::unknown();
+        record.register(0, 1);
+        record.register(1, 2);
+        let x = create_peer_info::<PrivateKey>(1, test_socket(), 100);
+        let x_ingress = x.ingress().clone();
+        assert!(record.update(2, x));
+        record.dial_failure(&x_ingress);
+        record.dial_failure(&x_ingress);
+        assert!(matches!(&record.address, Address::Discovered(_, 2)));
+        assert!(record.want(&2, 2));
+
+        // A failure at another address does not count.
+        let y = create_peer_info::<PrivateKey>(1, test_socket2(), 100);
+        let y_ingress = y.ingress().clone();
+        record.dial_failure(&y_ingress);
+        assert!(matches!(&record.address, Address::Discovered(_, 2)));
+
+        // A record with the same timestamp at another address is held for its suite and leaves
+        // the dial address and the count.
+        assert!(record.update(1, y));
+        assert_eq!(record.ingress(), Some(&x_ingress));
+        assert!(matches!(&record.address, Address::Discovered(_, 2)));
+
+        // A newer record under the older suite moves the dial address and restarts the count.
+        let newer = create_peer_info::<PrivateKey>(1, test_socket2(), 200);
+        assert!(record.update(1, newer));
+        assert_eq!(record.ingress(), Some(&y_ingress));
+        assert!(matches!(&record.address, Address::Discovered(_, 0)));
+        assert!(!record.want(&2, 2));
+
+        // Failures count against the new address alone.
+        record.dial_failure(&x_ingress);
+        assert!(matches!(&record.address, Address::Discovered(_, 0)));
+        record.dial_failure(&y_ingress);
+        assert!(matches!(&record.address, Address::Discovered(_, 1)));
+    }
+
     #[test]
     fn test_update_myself() {
-        let my_info = create_peer_info::<PrivateKey>(0, test_socket(), 100);
-        let mut record_myself = Record::<_, ()>::myself(my_info.clone());
+        let mut record_myself = Record::<PublicKey, ()>::myself();
+        record_myself.register(0, ());
         let other_info = create_peer_info::<PrivateKey>(1, test_socket2(), 200);
         let newer_my_info = create_peer_info::<PrivateKey>(0, test_socket(), 300);
 
         // Cannot update Myself record with other info or newer self info
-        assert!(!record_myself.update(other_info));
-        assert!(!record_myself.update(newer_my_info));
+        assert!(!record_myself.update((), other_info));
+        assert!(!record_myself.update((), newer_my_info));
         assert!(
-            matches!(&record_myself.address, Address::Myself(info) if peer_info_contents_are_equal(info, &my_info)),
+            matches!(&record_myself.address, Address::Myself),
             "Myself record should remain unchanged"
         );
     }
@@ -686,18 +850,20 @@ mod tests {
         let peer_info_pk1_ts1000 = create_peer_info::<PrivateKey>(10, socket, 1000);
         let peer_info_pk2_ts2000 = create_peer_info::<PrivateKey>(11, socket, 2000);
 
-        assert!(record.update(peer_info_pk1_ts1000.clone()));
+        assert!(record.update((), peer_info_pk1_ts1000.clone()));
         assert!(
-            matches!(&record.address, Address::Discovered(info, 0) if peer_info_contents_are_equal(info, &peer_info_pk1_ts1000))
+            matches!(&record.address, Address::Discovered(_, 0))
+                && compare_optional_peer_info(record.discovered(), &peer_info_pk1_ts1000)
         );
 
         // Update should succeed based on newer timestamp, even if PK differs (though context matters)
         assert!(
-            record.update(peer_info_pk2_ts2000.clone()),
+            record.update((), peer_info_pk2_ts2000.clone()),
             "Update should succeed based on newer timestamp"
         );
         assert!(
-            matches!(&record.address, Address::Discovered(info, 0) if peer_info_contents_are_equal(info, &peer_info_pk2_ts2000))
+            matches!(&record.address, Address::Discovered(_, 0))
+                && compare_optional_peer_info(record.discovered(), &peer_info_pk2_ts2000)
         );
     }
 
@@ -714,7 +880,7 @@ mod tests {
         // Test Discovered (not persistent)
         let peer_info = create_peer_info::<PrivateKey>(7, test_socket(), 1000);
         let mut record_disc = tracked();
-        assert!(record_disc.update(peer_info));
+        assert!(record_disc.update((), peer_info));
         assert!(record_disc.deletable());
         record_disc.increment_primary(); // primary_sets = 1
         assert!(!record_disc.deletable());
@@ -730,8 +896,7 @@ mod tests {
         assert!(!record_boot.deletable()); // Still persistent
 
         // Test Myself (persistent)
-        let my_info = create_peer_info::<PrivateKey>(0, test_socket(), 100);
-        let mut record_myself = Record::<_, ()>::myself(my_info);
+        let mut record_myself = Record::<PublicKey, ()>::myself();
         assert!(!record_myself.deletable()); // Persistent
         record_myself.increment_primary(); // primary_sets = 1
         assert!(!record_myself.deletable());
@@ -749,10 +914,8 @@ mod tests {
 
     #[test]
     fn test_is_blockable() {
-        let my_info = create_peer_info::<PrivateKey>(0, test_socket(), 100);
-
         // Myself is not blockable
-        let record_myself = Record::<_, ()>::myself(my_info);
+        let record_myself = Record::<PublicKey, ()>::myself();
         assert!(!record_myself.is_blockable());
 
         // Bootstrapper is blockable
@@ -766,7 +929,7 @@ mod tests {
         // Discovered is blockable
         let peer_info = create_peer_info::<PrivateKey>(1, test_socket(), 1000);
         let mut record_disc = tracked();
-        assert!(record_disc.update(peer_info));
+        assert!(record_disc.update((), peer_info));
         assert!(record_disc.is_blockable());
     }
 
@@ -789,7 +952,7 @@ mod tests {
             );
             assert_eq!(record.status(), Status::Reserved);
 
-            record.connect();
+            record.connect(());
             assert_eq!(record.status(), Status::Active);
 
             assert_eq!(
@@ -828,7 +991,7 @@ mod tests {
             record.decrement_primary();
             assert!(record.needs_teardown());
 
-            record.connect();
+            record.connect(());
             assert!(record.needs_teardown());
 
             record.release(0, false);
@@ -840,7 +1003,7 @@ mod tests {
     #[should_panic]
     fn test_connect_when_not_reserved_panics_from_inert() {
         let mut record = tracked();
-        record.connect(); // Should panic
+        record.connect(()); // Should panic
     }
 
     #[test]
@@ -869,18 +1032,15 @@ mod tests {
 
             // Unknown: Not sharable
             let record_unknown = tracked();
-            assert!(record_unknown.sharable().is_none());
+            assert!(record_unknown.sharable(&()).is_none());
 
-            // Myself: Sharable
-            let record_myself = Record::<_, ()>::myself(peer_info_data.clone());
-            assert!(compare_optional_peer_info(
-                record_myself.sharable().as_ref(),
-                &peer_info_data
-            ));
+            // Myself: Not sharable, as the directory signs the local record
+            let record_myself = Record::<PublicKey, ()>::myself();
+            assert!(record_myself.sharable(&()).is_none());
 
             // Bootstrapper (no Info yet): Not sharable
             let record_boot = Record::<PublicKey, ()>::bootstrapper(socket, ());
-            assert!(record_boot.sharable().is_none());
+            assert!(record_boot.sharable(&()).is_none());
 
             // Discovered but not Active: Not sharable
             let mut record_disc = tracked();
@@ -890,15 +1050,15 @@ mod tests {
             assert!(record_disc.sharable(&()).is_none()); // Status Reserved
 
             // Discovered and Active: Sharable
-            record_disc.connect();
+            record_disc.connect(());
             assert!(compare_optional_peer_info(
-                record_disc.sharable().as_ref(),
+                record_disc.sharable(&()).as_ref(),
                 &peer_info_data
             ));
 
             // Released after Active: Not sharable
             record_disc.release(0, false);
-            assert!(record_disc.sharable().is_none());
+            assert!(record_disc.sharable(&()).is_none());
         });
     }
 
@@ -912,7 +1072,7 @@ mod tests {
                 ReserveResult::Reserved
             );
             assert_eq!(record.status(), Status::Reserved);
-            record.connect();
+            record.connect(());
             assert_eq!(record.status(), Status::Active);
             record.release(0, false);
             assert_eq!(record.status(), Status::Inert);
@@ -931,7 +1091,7 @@ mod tests {
         assert!(matches!(record.address, Address::Unknown));
 
         // Discover
-        assert!(record.update(peer_info));
+        assert!(record.update((), peer_info));
         assert!(matches!(&record.address, Address::Discovered(_, 0)));
 
         // Fail dial 1
@@ -971,56 +1131,59 @@ mod tests {
             let min_fails = 2;
 
             // Unknown and Bootstrapper always want info
-            assert!(tracked().want(min_fails));
-            assert!(Record::<PublicKey, ()>::bootstrapper(socket, ()).want(min_fails));
+            assert!(tracked().want(&(), min_fails));
+            assert!(Record::<PublicKey, ()>::bootstrapper(socket, ()).want(&(), min_fails));
 
             // Myself never wants info
-            assert!(!Record::<_, ()>::myself(peer_info.clone()).want(min_fails));
+            assert!(!Record::<PublicKey, ()>::myself().want(&(), min_fails));
 
             let mut record_disc = tracked();
-            assert!(record_disc.update(peer_info));
+            assert!(record_disc.update((), peer_info));
 
             // Status Inert
             assert!(
-                !record_disc.want(min_fails),
+                !record_disc.want(&(), min_fails),
                 "Should not want when fails=0 < min_fails"
             );
             record_disc.dial_failure(&ingress); // fails = 1
             assert!(
-                !record_disc.want(min_fails),
+                !record_disc.want(&(), min_fails),
                 "Should not want when fails=1 < min_fails"
             );
             record_disc.dial_failure(&ingress); // fails = 2
             assert!(
-                record_disc.want(min_fails),
+                record_disc.want(&(), min_fails),
                 "Should want when fails=2 >= min_fails"
             );
 
             // Status Reserved
             record_disc.reserve(&mut context, Duration::ZERO, 0, pair(()), None);
             assert!(
-                record_disc.want(min_fails),
+                record_disc.want(&(), min_fails),
                 "Should still want when Reserved and fails >= min_fails"
             );
 
             // Status Active
-            record_disc.connect();
-            assert!(!record_disc.want(min_fails), "Should not want when Active");
+            record_disc.connect(());
+            assert!(
+                !record_disc.want(&(), min_fails),
+                "Should not want when Active"
+            );
 
             // Status Inert again (after release)
             record_disc.release(0, false);
-            assert!(record_disc.want(min_fails));
+            assert!(record_disc.want(&(), min_fails));
 
             // Reset failures
             record_disc.dial_success(); // Reset failures
             assert!(
-                !record_disc.want(min_fails),
+                !record_disc.want(&(), min_fails),
                 "Should not want when Inert and fails=0"
             );
             record_disc.dial_failure(&ingress); // fails = 1
-            assert!(!record_disc.want(min_fails));
+            assert!(!record_disc.want(&(), min_fails));
             record_disc.dial_failure(&ingress); // fails = 2
-            assert!(record_disc.want(min_fails));
+            assert!(record_disc.want(&(), min_fails));
         });
     }
 
@@ -1030,10 +1193,10 @@ mod tests {
             let peer_info = create_peer_info::<PrivateKey>(14, test_socket(), 100);
 
             // Persistent records are never deletable regardless of sets count
-            assert!(!Record::<_, ()>::myself(peer_info.clone()).deletable());
+            assert!(!Record::<PublicKey, ()>::myself().deletable());
             assert!(!Record::<PublicKey, ()>::bootstrapper(test_socket(), ()).deletable());
             let mut record_pers = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
-            assert!(record_pers.update(peer_info));
+            assert!(record_pers.update((), peer_info));
             assert!(!record_pers.deletable());
 
             // Non-persistent records depend on sets count and status
@@ -1048,7 +1211,7 @@ mod tests {
             record.reserve(&mut context, Duration::ZERO, 0, pair(()), None); // status = Reserved
             assert!(!record.deletable()); // status != Inert
 
-            record.connect(); // status = Active
+            record.connect(()); // status = Active
             assert!(!record.deletable()); // status != Inert
 
             record.release(0, false); // status = Inert
@@ -1064,12 +1227,12 @@ mod tests {
         let peer_info = create_peer_info::<PrivateKey>(16, test_socket(), 100);
 
         // Myself is never eligible
-        assert!(!Record::<_, ()>::myself(peer_info.clone()).eligible());
+        assert!(!Record::<PublicKey, ()>::myself().eligible());
 
         // Persistent records (Bootstrapper) are allowed even with sets=0
         assert!(Record::<PublicKey, ()>::bootstrapper(test_socket(), ()).eligible());
         let mut record_pers = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
-        assert!(record_pers.update(peer_info.clone()));
+        assert!(record_pers.update((), peer_info.clone()));
         assert!(record_pers.eligible());
 
         // Non-persistent records (Unknown, Discovered) require sets > 0
@@ -1081,7 +1244,7 @@ mod tests {
         assert!(!record_unknown.eligible());
 
         let mut record_disc = tracked();
-        assert!(record_disc.update(peer_info));
+        assert!(record_disc.update((), peer_info));
         assert!(!record_disc.eligible()); // primary_sets = 0, !persistent
         record_disc.increment_primary(); // primary_sets = 1
         assert!(record_disc.eligible()); // primary_sets > 0
@@ -1291,6 +1454,303 @@ mod tests {
                 record.reserve(&mut context, Duration::MAX, 0, pair(()), None),
                 ReserveResult::RateLimited
             );
+        });
+    }
+
+    /// Returns a record of a peer that tracked sets register under `suites`, as (index, suite),
+    /// with the address of a bootstrapper so it can be dialed.
+    fn registered(suites: &[(u64, u8)]) -> Record<PublicKey, u8> {
+        let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
+        for (index, suite) in suites {
+            record.register(*index, *suite);
+        }
+        record.increment_primary();
+        record
+    }
+
+    /// Returns the pair of a connection under suite `suite` at both ends.
+    const fn both(suite: u8) -> Pair<u8> {
+        Pair {
+            own: Some(suite),
+            peer: suite,
+        }
+    }
+
+    /// Checks that each failed dial moves the next dial to the next candidate and the last one
+    /// wraps to the first, also when the peer claimed to dial while the dial was reserved, and
+    /// that a connection returns it to the first candidate.
+    #[test]
+    fn test_dial_position_follows_failures_and_connections() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // Sets 0 and 1 register both ends under 1 and 2: the candidates are (2, 2), (1, 1).
+            let own = [(0, 1), (1, 2)];
+            let local = Local::new(&own, &[], |_, _| true);
+            let mut record = registered(&own);
+            let now = context.current();
+            let mut dial = |record: &mut Record<PublicKey, u8>, id: u64| {
+                let pair = record.target(&local).unwrap();
+                assert_eq!(
+                    record.reserve(&mut context, Duration::ZERO, id, pair.clone(), None),
+                    ReserveResult::Reserved
+                );
+                pair
+            };
+
+            // Each failed dial moves to the next candidate, and the last wraps to the first.
+            for (id, expected) in [(0, 2), (1, 1), (2, 2)] {
+                assert_eq!(dial(&mut record, id), both(expected));
+                assert!(record.release(id, true));
+            }
+
+            // A dial that fails after a claim of the peer arrived while it was reserved moves too.
+            // The decision for the claim changes nothing.
+            assert_eq!(dial(&mut record, 3), both(1));
+            assert!(record.decide(now, &local).pairs.is_empty());
+            assert!(record.release(3, true));
+            assert_eq!(record.target(&local), Some(both(2)));
+
+            // A connection returns the next dial to the first candidate, also once it closes.
+            // The dial that connects runs under the second candidate, so the first one is next
+            // only because the connection returned the dial order to its start.
+            assert_eq!(dial(&mut record, 4), both(2));
+            assert!(record.release(4, true));
+            assert_eq!(dial(&mut record, 5), both(1));
+            assert_eq!(record.connect(1), ConnectResult::Session);
+            assert!(record.release(5, true));
+            assert_eq!(record.target(&local), Some(both(2)));
+            assert_eq!(dial(&mut record, 6), both(2));
+            assert!(record.release(6, true));
+            assert_eq!(record.target(&local), Some(both(1)));
+        });
+    }
+
+    /// Checks that a peer with a connection is dialed only under the candidates ahead of the
+    /// pair of that connection, whatever the number of failed dials, and not at all once it is
+    /// connected under the first candidate.
+    #[test]
+    fn test_replacement_dials_only_candidates_ahead_of_the_link() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // The candidates are (3, 3), (2, 2), (1, 1). Connect under (2, 2).
+            let own = [(0, 1), (1, 2), (2, 3)];
+            let local = Local::new(&own, &[], |_, _| true);
+            let mut record = registered(&own);
+            assert_eq!(
+                record.reserve(&mut context, Duration::ZERO, 0, both(2), None),
+                ReserveResult::Reserved
+            );
+            assert_eq!(record.connect(2), ConnectResult::Session);
+
+            // Every failed replacement dial tries (3, 3) again.
+            for id in 1..4 {
+                let pair = record.target(&local).unwrap();
+                assert_eq!(pair, both(3));
+                assert_eq!(
+                    record.reserve(&mut context, Duration::ZERO, id, pair, None),
+                    ReserveResult::Reserved
+                );
+                assert!(!record.release(id, true));
+            }
+
+            // Under (3, 3) nothing is ahead, so the peer is not dialed.
+            assert_eq!(
+                record.reserve(&mut context, Duration::ZERO, 4, both(3), None),
+                ReserveResult::Reserved
+            );
+            assert_eq!(record.connect(3), ConnectResult::Replacement);
+            assert!(record.release(0, true));
+            assert_eq!(record.target(&local), None);
+            let now = context.current();
+            assert_eq!(
+                record.dialable(now, true, true, &local),
+                DialStatus::Unavailable
+            );
+        });
+    }
+
+    /// Checks the order of dials across peer sets: a pair that several sets register is tried
+    /// once, sets that change the candidates start again at the first, and sets that leave them
+    /// as they were keep the position.
+    #[test]
+    fn test_dial_order_follows_the_candidates() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let own = [(0, 1), (1, 1), (2, 2), (3, 3), (4, 3)];
+            let mut record = registered(&own[..3]);
+            let mut fail = |record: &mut Record<PublicKey, u8>, local: &Local<'_, u8>, id| {
+                let pair = record.target(local).unwrap();
+                assert_eq!(
+                    record.reserve(&mut context, Duration::ZERO, id, pair.clone(), None),
+                    ReserveResult::Reserved
+                );
+                assert!(record.release(id, true));
+                pair
+            };
+
+            // Sets 0 and 1 register the same pair, which is tried once in each round.
+            let local = Local::new(&own[..3], &[], |_, _| true);
+            record.reorder(&local);
+            let tried: Vec<_> = (0..4).map(|id| fail(&mut record, &local, id)).collect();
+            assert_eq!(tried, [both(2), both(1), both(2), both(1)]);
+
+            // Set 3 adds a pair, so the next dial starts again at the first candidate.
+            assert_eq!(fail(&mut record, &local, 4), both(2));
+            record.register(3, 3);
+            let local = Local::new(&own[..4], &[], |_, _| true);
+            record.reorder(&local);
+            assert_eq!(fail(&mut record, &local, 5), both(3));
+
+            // Set 4 repeats set 3, so the candidates and the position stay.
+            record.register(4, 3);
+            let local = Local::new(&own, &[], |_, _| true);
+            record.reorder(&local);
+            assert_eq!(record.target(&local), Some(both(2)));
+        });
+    }
+
+    /// Checks that each registration that changes the candidates returns the next dial to the
+    /// first, also when the next registration changes them back before a dial.
+    ///
+    /// ```text
+    ///   sets 0, 1     candidates (2, 2) (1, 1)     the dial of (2, 2) fails, (1, 1) is next
+    ///   set 2         candidates (1, 1) (2, 2)     (1, 1) is next as the first candidate
+    ///   set 3         candidates (2, 2) (1, 1)     (2, 2) is next
+    /// ```
+    #[test]
+    fn test_dial_order_restarts_at_each_registration_that_changes_it() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // The dial of the preferred pair fails, so the older pair is next.
+            let own = [(0, 1), (1, 2), (2, 1), (3, 2)];
+            let local = Local::new(&own[..2], &[], |_, _| true);
+            let mut record = registered(&own[..2]);
+            record.reorder(&local);
+            assert_eq!(record.target(&local), Some(both(2)));
+            assert_eq!(
+                record.reserve(&mut context, Duration::ZERO, 0, both(2), None),
+                ReserveResult::Reserved
+            );
+            assert!(record.release(0, true));
+            assert_eq!(record.target(&local), Some(both(1)));
+
+            // Set 2 prefers the older pair and set 3 the newer one again.
+            for (sets, expected) in [(3, both(1)), (4, both(2))] {
+                let (index, suite) = own[sets - 1];
+                record.register(index, suite);
+                let local = Local::new(&own[..sets], &[], |_, _| true);
+                record.reorder(&local);
+                assert_eq!(record.target(&local), Some(expected));
+            }
+        });
+    }
+
+    /// Checks that a connection whose own suite no tracked set registers is not dialed again on
+    /// account of that suite: a node that no set names ranks any own suite with the first
+    /// candidate, and the suite it last registered only chooses the key of a dial.
+    #[test]
+    fn test_link_under_an_unregistered_own_suite_is_not_replaced() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // The local node is not named and last registered suite 5. The peer has suite 1.
+            let last = [5];
+            let local = Local::new(&[], &last, |_, _| true);
+            let mut record = registered(&[(0, 1)]);
+            let link = Pair {
+                own: Some(7),
+                peer: 1,
+            };
+            let interval = Duration::from_secs(1);
+            assert_eq!(
+                record.reserve(&mut context, interval, 0, link, None),
+                ReserveResult::Reserved
+            );
+            assert_eq!(record.connect(7), ConnectResult::Session);
+            assert_eq!(record.target(&local), None);
+            let later = context.current() + interval;
+            assert_eq!(
+                record.dialable(later, true, true, &local),
+                DialStatus::Unavailable
+            );
+            assert!(record.admitted(later, &local).is_empty());
+        });
+    }
+
+    /// Checks that a listener decides once: a pair it admitted to replace the connection is
+    /// reserved after the handshake under that decision, although a set registered meanwhile
+    /// ranks it behind and a later claim with the same name was told nothing. The pair is
+    /// refused under a decision taken after that set, and under the first decision once another
+    /// connection took over in between. A pair admitted while connected is reserved as the
+    /// connection if the old one closed.
+    #[test]
+    fn test_listener_decides_once() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let interval = Duration::from_secs(1);
+            let own = [(0, 1), (1, 2)];
+            let later = [(0, 1), (1, 2), (2, 1)];
+            let (local, ranked) = (
+                Local::new(&own, &[], |_, _| true),
+                Local::new(&later, &[], |_, _| true),
+            );
+
+            // Returns a record connected under (1, 1) whose candidates are (2, 2) then (1, 1),
+            // after the cooldown.
+            let connected = |context: &mut deterministic::Context| {
+                let mut record = registered(&own);
+                assert_eq!(
+                    record.reserve(context, interval, 0, both(1), None),
+                    ReserveResult::Reserved
+                );
+                assert_eq!(record.connect(1), ConnectResult::Session);
+                record
+            };
+            let mut decided = connected(&mut context);
+            let mut taken_over = connected(&mut context);
+            let mut closed = connected(&mut context);
+            context.sleep(interval).await;
+            let now = context.current();
+            let first = decided.decide(now, &local);
+            assert_eq!(first.pairs, [(2, Some(2))]);
+            for record in [&taken_over, &closed] {
+                assert_eq!(record.decide(now, &local), first);
+            }
+
+            // Set 2 registers (1, 1) again, which ranks ahead of (2, 2) now. A second claim is
+            // told nothing.
+            for record in [&mut decided, &mut taken_over, &mut closed] {
+                record.register(2, 1);
+            }
+            let second = decided.decide(now, &ranked);
+            assert!(second.pairs.is_empty());
+
+            // The handshake answered under the first decision is reserved and connects. One
+            // answered under the second would not be.
+            let mut refused = decided.clone();
+            assert_eq!(
+                refused.reserve(&mut context, interval, 1, both(2), Some(&second)),
+                ReserveResult::Unavailable
+            );
+            assert_eq!(
+                decided.reserve(&mut context, interval, 1, both(2), Some(&first)),
+                ReserveResult::Reserved
+            );
+            assert_eq!(decided.connect(2), ConnectResult::Replacement);
+
+            // A dialed replacement under (2, 2) takes over before the handshake completes.
+            assert_eq!(
+                taken_over.reserve(&mut context, interval, 1, both(2), None),
+                ReserveResult::Reserved
+            );
+            assert_eq!(taken_over.connect(2), ConnectResult::Replacement);
+            assert!(taken_over.release(0, true));
+            context.sleep(interval).await;
+            assert_eq!(
+                taken_over.reserve(&mut context, interval, 2, both(2), Some(&first)),
+                ReserveResult::Unavailable
+            );
+
+            // The connection closed before the handshake completed.
+            assert!(closed.release(0, true));
+            assert_eq!(
+                closed.reserve(&mut context, interval, 1, both(2), Some(&first)),
+                ReserveResult::Reserved
+            );
+            assert_eq!(closed.status(), Status::Reserved);
         });
     }
 }

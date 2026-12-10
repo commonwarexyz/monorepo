@@ -10,7 +10,7 @@ use crate::{
     authenticated::{
         MAX_PAYLOAD_OVERHEAD, Suite,
         channels::{self, Channels},
-        discovery::types::{Info, InfoVerifier},
+        discovery::types::{InfoVerifier, Myself},
         max_size, router,
         stream::Config as StreamConfig,
     },
@@ -45,7 +45,7 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
     channels: Channels<U::Name>,
     tracker: tracker::Actor<E, U::Name, U::Suite>,
     tracker_mailbox: tracker::Mailbox<U::Name, U::Suite>,
-    info_verifier: InfoVerifier<U::Name>,
+    info_verifier: InfoVerifier<U>,
 }
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
@@ -66,8 +66,7 @@ where
     /// # Panics
     ///
     /// Panics if the configured payload limit or the peer discovery message bound exceeds the
-    /// stream limit, or if capacity arithmetic overflows. Panics if the handshake's signatures do
-    /// not verify under its name.
+    /// stream limit, or if capacity arithmetic overflows.
     pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
@@ -108,30 +107,26 @@ where
             persistent_peers,
         );
         let ip_namespace = union(&union(&cfg.namespace, TRACKER_SUFFIX), IP_SUFFIX);
-        let myself = Info::sign(
-            local.clone(),
-            &ip_namespace,
-            cfg.dialable.clone(),
-            context.current().epoch_millis(),
-            |namespace, message| cfg.handshake.sign(namespace, message),
-        );
-
-        // Peers verify this record under the local name, so a handshake that signs with another
-        // key would have every record it sends rejected.
-        assert!(
-            myself.verify(&ip_namespace),
-            "handshake must sign with the key it is named by"
-        );
-        let info_verifier = Info::verifier(
-            local,
+        let handshake = Arc::new(cfg.handshake.clone());
+        let myself = Myself {
+            name: local,
+            ingress: cfg.dialable.clone(),
+            timestamp: context.current().epoch_millis(),
+            namespace: ip_namespace.clone(),
+            keys: handshake.clone(),
+        };
+        let info_verifier = InfoVerifier::from_arc(
+            handshake,
             cfg.peer_gossip_max_count,
             cfg.synchrony_bound,
             ip_namespace,
         );
+
         let (tracker, tracker_mailbox, oracle) = tracker::Actor::new(
             context.child("tracker"),
             tracker::Config {
                 myself,
+                known: info_verifier.known(),
                 bootstrappers: cfg.bootstrappers.clone(),
                 allow_private_ips: cfg.allow_private_ips,
                 allow_dns: cfg.allow_dns,
@@ -143,6 +138,7 @@ where
                 dial_fail_limit: cfg.dial_fail_limit,
                 block_duration: cfg.block_duration,
             },
+            U::pairs,
         );
         let messenger = router::Messenger::unbound();
         let channels = Channels::new(messenger, cfg.max_message_size, max_retained_peers);
@@ -168,9 +164,9 @@ where
     /// # Parameters
     ///
     /// * `channel`: Unique identifier for the channel.
-    /// * `rate`: Per-peer message quota for the channel. Inbound traffic from each connected peer
-    ///   is paced independently. The returned sender applies the same quota independently to each
-    ///   recipient.
+    /// * `rate`: Message quota for the channel. Inbound traffic on each connection is paced
+    ///   independently, so a peer is paced on both of its connections while one replaces the
+    ///   other. The returned sender applies the same quota independently to each recipient.
     ///
     /// # Backpressure
     ///
@@ -329,9 +325,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Ingress, Manager, authenticated::discovery::actors::peer};
+    use crate::{
+        Ingress, Manager,
+        authenticated::discovery::{actors::peer, types::Info},
+    };
     use commonware_codec::Encode;
-    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
+    use commonware_cryptography::{
+        ChaCha20Poly1305, Signer,
+        ed25519::{PrivateKey, PublicKey},
+    };
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_stream::{Entry as _, SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
     use commonware_utils::{NZUsize, ordered::Set};
@@ -346,6 +348,16 @@ mod tests {
             let local = signer.public_key();
             let peer = peer_signer.public_key();
             let address = SocketAddr::from(([127, 0, 0, 1], 7000));
+            let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(signer.clone(), sake::X25519),
+            );
+            let legacy =
+                upgrader.keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
             let cfg = Config::local(
                 upgrader,
                 b"discovery-test",
@@ -363,26 +375,25 @@ mod tests {
             let ingress = Ingress::from(address);
             let message = (ingress, timestamp).encode();
             let namespace = b"discovery-test_TRACKER_IP";
+            let peer_sig = crate::authenticated::discovery::types::RawSignature(
+                peer_signer.sign(namespace, &message).encode().into(),
+            );
             let peer_info = Info {
                 ingress: address.into(),
                 timestamp,
                 public_key: peer.clone(),
-                signature: peer_signer.sign(namespace, &message),
+                signature: peer_sig,
             };
             assert!(
                 network
                     .info_verifier
-                    .validate(&context, &[peer_info])
+                    .validate_peers(&context, &[peer_info])
                     .is_ok()
             );
 
             // Check that the greeting uses the upgrader's identity and the gossip namespace.
             network.tracker.start();
-            let keyed = SakeCupsSuite::keyed::<commonware_cryptography::ed25519::PublicKey, _>(
-                sake::X25519,
-                sake::Version::V1,
-                cups::Version::V1,
-            );
+            let keyed = legacy.suite(&());
             let mut oracle = oracle;
             oracle.track(
                 0,
@@ -390,19 +401,61 @@ mod tests {
             );
             let _reservation = network
                 .tracker_mailbox
-                .listen(peer.clone(), keyed)
+                .accept(peer.clone(), keyed.clone(), keyed.clone())
                 .await
                 .unwrap();
             let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));
             let greeting = network
                 .tracker_mailbox
-                .connect(peer, mailbox, false)
+                .connect(peer, keyed, mailbox, false)
                 .await
                 .unwrap();
+            let crate::authenticated::discovery::types::Signed::Keyed(greeting) = greeting else {
+                panic!("expected keyed greeting");
+            };
             assert_eq!(greeting.public_key, local);
             assert_eq!(greeting.ingress, address.into());
             assert_eq!(greeting.timestamp, timestamp);
-            assert_eq!(greeting.signature, signer.sign(namespace, &message));
+            assert_eq!(
+                greeting.signature.encode(),
+                signer.sign(namespace, &message).encode()
+            );
+        });
+    }
+
+    /// Checks that a network reaches a bootstrapper that no tracked peer set names under its
+    /// configured suite.
+    #[test]
+    fn test_bootstrapper_uses_configured_suite() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let boot = PrivateKey::from_seed(1).public_key();
+            let address = SocketAddr::from(([127, 0, 0, 1], 7000));
+            let cfg = Config::test(
+                PrivateKey::from_seed(0),
+                address,
+                vec![(
+                    boot.clone(),
+                    SocketAddr::from(([127, 0, 0, 1], 7001)).into(),
+                )],
+                64 * 1024,
+            );
+            let (network, _oracle) = Network::new(context.child("network"), cfg);
+            network.tracker.start();
+            let keyed = SakeCupsSuite::keyed::<PublicKey, _>(
+                sake::X25519,
+                sake::Legacy::V1,
+                cups::Version::V1,
+            );
+            assert_eq!(
+                network.tracker_mailbox.acceptable(boot.clone()).await.pairs,
+                [(keyed.clone(), None)]
+            );
+            let (_reservation, suite) = network
+                .tracker_mailbox
+                .dial(boot)
+                .await
+                .expect("bootstrapper must reserve");
+            assert_eq!(suite.peer, keyed);
         });
     }
 

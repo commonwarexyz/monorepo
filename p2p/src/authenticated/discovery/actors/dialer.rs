@@ -12,14 +12,13 @@ use crate::authenticated::{
     },
     stream::Config as StreamConfig,
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::{select, select_loop};
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network, Resolver, SinkOf, Spawner, StreamOf, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::SystemTimeExt;
+use commonware_utils::{Array, SystemTimeExt};
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_core::CryptoRng;
 use std::{sync::Arc, time::Duration};
@@ -31,6 +30,7 @@ type SupervisorMailbox<E, U> = Mailbox<
         <U as Upgrader>::Sender<StreamOf<E>, SinkOf<E>>,
         <U as Upgrader>::Receiver<StreamOf<E>, SinkOf<E>>,
         <U as Upgrader>::Name,
+        <U as Upgrader>::Suite,
     >,
 >;
 
@@ -59,7 +59,7 @@ pub struct Config<U: Upgrader> {
 /// Actor responsible for dialing peers and establishing outgoing connections.
 pub struct Actor<E: Spawner + Clock + Network + Resolver + Metrics, U: Upgrader>
 where
-    U::Name: PublicKey,
+    U::Name: Array,
 {
     context: ContextCell<E>,
 
@@ -78,7 +78,7 @@ where
 
 impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::Name: PublicKey,
+    U::Name: Array,
     U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
@@ -99,7 +99,7 @@ where
     /// registered for the peer and the own suite to authenticate with.
     fn dial_peer(
         &mut self,
-        reservation: Reservation<U::Name>,
+        reservation: Reservation<U::Name, U::Suite>,
         pair: Pair<U::Suite>,
         supervisor: &mut SupervisorMailbox<E, U>,
     ) {
@@ -152,7 +152,7 @@ where
                             sink,
                         )
                         .await;
-                    let connection = match connection {
+                    let (own, send, recv) = match connection {
                         Ok(connection) => connection,
                         Err(err) => {
                             debug!(?err, ?peer, ?pair, "failed to upgrade connection");
@@ -162,7 +162,7 @@ where
                     debug!(?peer, ?ingress, "upgraded connection");
 
                     // Start peer to handle messages
-                    let _ = supervisor.spawn(connection, reservation);
+                    let _ = supervisor.spawn((send, recv), reservation, pair.peer, own);
                 };
 
                 select! {
@@ -309,7 +309,7 @@ mod tests {
                 Releaser::new(releaser),
             );
             let (mut supervisor, _supervisor_rx) =
-                Mailbox::<spawner::Message<_, _, PublicKey>>::new(
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
                     context.child("supervisor_mailbox"),
                     NZUsize!(1),
                 );
@@ -339,7 +339,7 @@ mod tests {
                 panic!("Unexpected releaser message");
             };
 
-            assert_eq!(metadata.public_key(), &peer);
+            assert_eq!(metadata.name(), &peer);
             assert!(
                 context.current().duration_since(start).unwrap() >= dial_timeout,
                 "Reservation released before the dial timeout"
@@ -396,10 +396,11 @@ mod tests {
                 .collect();
 
             // Create a supervisor that just drops spawn messages
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -420,14 +421,18 @@ mod tests {
                             });
                         }
                         Some(tracker::Message::Dial {
-                            public_key,
+                            name,
                             reservation,
                         }) => {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake::Version::V1, cups::Version::V1);
-                            let metadata = Metadata::Dialer(public_key, ingress);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Legacy::V1,
+                                cups::Version::V1,
+                            );
+                            let metadata = Metadata::Dialer(name, ingress);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let pair = Pair {
                                 own: None,
@@ -486,10 +491,11 @@ mod tests {
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -571,10 +577,11 @@ mod tests {
                 .map(|i| PrivateKey::from_seed(i).public_key())
                 .collect();
 
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -593,14 +600,18 @@ mod tests {
                             });
                         }
                         Some(tracker::Message::Dial {
-                            public_key,
+                            name,
                             reservation,
                         }) => {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake::Version::V1, cups::Version::V1);
-                            let metadata = Metadata::Dialer(public_key, ingress);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Legacy::V1,
+                                cups::Version::V1,
+                            );
+                            let metadata = Metadata::Dialer(name, ingress);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let pair = Pair {
                                 own: None,
@@ -658,10 +669,11 @@ mod tests {
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -730,10 +742,11 @@ mod tests {
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
