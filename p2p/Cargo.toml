@@ -36,6 +36,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 commonware-conformance.workspace = true
+commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-ml-kem = { workspace = true, features = ["std"] }
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }
