@@ -1691,6 +1691,7 @@ mod tests {
 
     #[test]
     fn test_opaque_participant_names() {
+        // Generate signing keys paired with opaque FixedBytes<32> participant names.
         let mut rng = test_rng();
         let keys: Vec<Private> = (0..4).map(|_| Private::random(&mut rng)).collect();
         let participants: BiMap<FixedBytes<32>, <MinSig as Variant>::Public> = keys
@@ -1703,6 +1704,8 @@ mod tests {
             })
             .try_collect()
             .unwrap();
+
+        // Construct signer schemes and verify member lookup by opaque name.
         let schemes: Vec<Scheme<FixedBytes<32>, MinSig>> = keys
             .into_iter()
             .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
@@ -1713,6 +1716,8 @@ mod tests {
             &FixedBytes::new([0u8; 32]),
         );
         assert!(member.is_some());
+
+        // Sign, assemble, and verify a certificate with a quorum of opaque-named signers.
         let subject = TestSubject {
             message: Bytes::from_static(MESSAGE),
         };

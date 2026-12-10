@@ -153,9 +153,9 @@ impl<N: Array> SafeTip<N> {
     /// Returns `None` if the new tip is not higher than the old tip.
     ///
     /// Otherwise, returns the old tip.
-    pub fn update(&mut self, public_key: N, new: Height) -> Option<Height> {
+    pub fn update(&mut self, validator: N, new: Height) -> Option<Height> {
         // Update the tip for the given validator. Return early if the validator is not in the set.
-        let &old = self.tips.get(&public_key)?;
+        let &old = self.tips.get(&validator)?;
 
         // If the new tip is not higher than the old tip, this is a no-op.
         if old >= new {
@@ -163,7 +163,7 @@ impl<N: Array> SafeTip<N> {
         }
 
         // Update the tip for the given validator
-        self.tips.insert(public_key, new);
+        self.tips.insert(validator, new);
 
         // Update the heaps. Since the value is strictly increasing, there are three cases, which we
         // check in order-of-preference:

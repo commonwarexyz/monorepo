@@ -115,12 +115,12 @@ where
     }
 }
 
-impl<B, K> Buffer<Standard<B>> for buffered::Mailbox<K, B>
+impl<B, N> Buffer<Standard<B>> for buffered::Mailbox<N, B>
 where
     B: Block + Codec,
-    K: Array,
+    N: Array,
 {
-    type Name = K;
+    type Name = N;
 
     async fn find_by_digest(&self, digest: B::Digest) -> Option<Digested<B>> {
         self.get(digest).await
@@ -141,7 +141,7 @@ where
         self.subscribe_by_digest(commitment)
     }
 
-    fn send(&self, _round: Round, block: Digested<B>, recipients: Recipients<K>) {
+    fn send(&self, _round: Round, block: Digested<B>, recipients: Recipients<N>) {
         self.broadcast(recipients, block);
     }
 }

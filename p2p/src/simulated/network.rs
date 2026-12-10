@@ -746,13 +746,13 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
     /// tracked through the network-wide manager.
     ///
     /// Returns the socket address of the peer.
-    async fn ensure_peer_exists(&mut self, public_key: &N) -> SocketAddr {
-        if !self.peers.contains_key(public_key) {
+    async fn ensure_peer_exists(&mut self, name: &N) -> SocketAddr {
+        if !self.peers.contains_key(name) {
             // Create peer
             let socket = self.get_next_socket();
             let peer = Peer::new(
                 self.context.child("peer"),
-                public_key.clone(),
+                name.clone(),
                 socket,
                 self.max_frame_size,
                 self.network_tracker.fork(),
@@ -760,11 +760,11 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
             .await;
 
             // Once ready, add to peers
-            self.peers.insert(public_key.clone(), peer);
+            self.peers.insert(name.clone(), peer);
 
             socket
         } else {
-            self.peers.get(public_key).unwrap().socket
+            self.peers.get(name).unwrap().socket
         }
     }
 
@@ -1397,7 +1397,7 @@ impl<N: Array> Peer<N> {
     /// `tracker` holds the peer sets that the peer starts with.
     async fn new<E: Spawner + RNetwork + Metrics + Clock>(
         context: E,
-        public_key: N,
+        name: N,
         socket: SocketAddr,
         max_frame_size: u32,
         tracker: Tracker<N>,
@@ -1426,7 +1426,7 @@ impl<N: Array> Peer<N> {
                     // Register channel
                     let (receiver_tx, receiver_rx) = mpsc::unbounded_channel();
                     if mailboxes.insert(channel, (receiver_tx, guard)).is_some() {
-                        warn!(?public_key, ?channel, "overwriting existing channel");
+                        warn!(?name, ?channel, "overwriting existing channel");
                     }
                     result_tx.send(receiver_rx).unwrap();
                 },
@@ -1442,7 +1442,7 @@ impl<N: Array> Peer<N> {
                         }
                         None => {
                             trace!(
-                                recipient = ?public_key,
+                                recipient = ?name,
                                 channel,
                                 reason = "missing channel",
                                 "dropping message",

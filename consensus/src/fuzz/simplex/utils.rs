@@ -62,9 +62,9 @@ const fn ring(n: usize, i: usize, j: usize) -> bool {
     i.abs_diff(j) == 1 || i.abs_diff(j) == n - 1
 }
 
-pub async fn link_peers<P: Array, E: Clock>(
-    oracle: &mut Oracle<P, E>,
-    validators: &[P],
+pub async fn link_peers<N: Array, E: Clock>(
+    oracle: &mut Oracle<N, E>,
+    validators: &[N],
     action: Action,
     filter: Option<fn(usize, usize, usize) -> bool>,
 ) {
@@ -93,15 +93,15 @@ pub async fn link_peers<P: Array, E: Clock>(
     }
 }
 
-pub async fn register<P: Array, E: Clock>(
-    oracle: &mut Oracle<P, E>,
-    validators: &[P],
+pub async fn register<N: Array, E: Clock>(
+    oracle: &mut Oracle<N, E>,
+    validators: &[N],
 ) -> HashMap<
-    P,
+    N,
     (
-        (Sender<P, E>, Receiver<P>),
-        (Sender<P, E>, Receiver<P>),
-        (Sender<P, E>, Receiver<P>),
+        (Sender<N, E>, Receiver<N>),
+        (Sender<N, E>, Receiver<N>),
+        (Sender<N, E>, Receiver<N>),
     ),
 > {
     let mut registrations = HashMap::new();

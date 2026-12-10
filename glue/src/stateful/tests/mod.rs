@@ -96,7 +96,7 @@ mod single_db_app;
 
 const NUM_VALIDATORS: u32 = 5;
 
-fn delay_first<P: Array>(participants: &[P], view: u64) -> Crash<P> {
+fn delay_first<N: Array>(participants: &[N], view: u64) -> Crash<N> {
     Crash::DelayRound {
         participants: vec![participants[0].clone()],
         round: Round::new(Epoch::zero(), View::new(view)),
@@ -437,9 +437,9 @@ fn storage_fault_config() -> deterministic::FaultConfig {
     deterministic::FaultConfig::default().sync(probability!(0.01))
 }
 
-fn default_storage_fault_schedule<P>(restart_order: impl IntoIterator<Item = P>) -> Schedule<P>
+fn default_storage_fault_schedule<N>(restart_order: impl IntoIterator<Item = N>) -> Schedule<N>
 where
-    P: Array,
+    N: Array,
 {
     storage_fault_schedule(
         restart_order,
@@ -449,14 +449,14 @@ where
     )
 }
 
-fn storage_fault_schedule<P>(
-    restart_order: impl IntoIterator<Item = P>,
+fn storage_fault_schedule<N>(
+    restart_order: impl IntoIterator<Item = N>,
     fault_at: Duration,
     clear_at: Duration,
     restart_at: Duration,
-) -> Schedule<P>
+) -> Schedule<N>
 where
-    P: Array,
+    N: Array,
 {
     let mut schedule = Schedule::new()
         .at(fault_at, Action::SetStorageFault(storage_fault_config()))
@@ -617,9 +617,9 @@ where
         .property(BlockAgreementAtHeight::new(150))
 }
 
-fn state_sync_partitioned_restart_schedule<P>(participants: &[P], late_joiner: P) -> Schedule<P>
+fn state_sync_partitioned_restart_schedule<N>(participants: &[N], late_joiner: N) -> Schedule<N>
 where
-    P: Array,
+    N: Array,
 {
     let dead_link = Link {
         latency: Duration::from_secs(1),

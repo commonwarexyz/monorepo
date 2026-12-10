@@ -28,16 +28,16 @@ impl<D: Digest, N: Array> Relay<D, N> {
     }
 
     /// Registers a new recipient that receives all broadcasts.
-    pub fn register(&self, public_key: N) -> mpsc::UnboundedReceiver<(D, Bytes)> {
+    pub fn register(&self, name: N) -> mpsc::UnboundedReceiver<(D, Bytes)> {
         let (sender, receiver) = mpsc::unbounded_channel();
         {
             let mut recipients = self.recipients.lock();
-            match recipients.entry(public_key.clone()) {
+            match recipients.entry(name.clone()) {
                 Entry::Vacant(vacant) => {
                     vacant.insert(vec![sender]);
                 }
                 Entry::Occupied(mut occupied) => {
-                    warn!(?public_key, "duplicate registration");
+                    warn!(?name, "duplicate registration");
                     occupied.get_mut().push(sender);
                 }
             }
