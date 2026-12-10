@@ -525,22 +525,22 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// Panics if `N >= Self::U64_LANES`.
     fn u64_insert<const N: usize>(self, value: Self::U64, lane: u64) -> Self::U64;
 
-    /// Reinterprets bytes as 16-bit words: `r[i] = value[2*i] + value[2*i+1] * 2^8`.
+    /// Reinterprets bytes as 16-bit lanes: `r[i] = value[2*i] + value[2*i+1] * 2^8`.
     ///
-    /// Bytes within each word are little-endian on every backend.
+    /// Bytes within each 16-bit lane are little-endian on every backend.
     fn u8_as_u16(self, value: Self::U8) -> Self::U16;
 
-    /// Reinterprets 16-bit words as bytes: `r[2*i+j] = (value[i] >> (8*j)) mod 2^8`.
+    /// Reinterprets 16-bit lanes as bytes: `r[2*i+j] = (value[i] >> (8*j)) mod 2^8`.
     ///
     /// Inverse of [`Self::u8_as_u16`].
     fn u16_as_u8(self, value: Self::U16) -> Self::U8;
 
-    /// Reinterprets 16-bit words as words: `r[i] = value[2*i] + value[2*i+1] * 2^16`.
+    /// Reinterprets 16-bit lanes as words: `r[i] = value[2*i] + value[2*i+1] * 2^16`.
     ///
-    /// The even 16-bit word of each pair is the low half.
+    /// The even 16-bit lane of each pair is the low half.
     fn u16_as_u32(self, value: Self::U16) -> Self::U32;
 
-    /// Reinterprets words as 16-bit words: `r[2*i] = value[i] mod 2^16` and
+    /// Reinterprets words as 16-bit lanes: `r[2*i] = value[i] mod 2^16` and
     /// `r[2*i+1] = value[i] >> 16`.
     ///
     /// Inverse of [`Self::u16_as_u32`].

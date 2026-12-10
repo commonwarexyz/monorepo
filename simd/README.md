@@ -209,14 +209,15 @@ fn hex<S: Simd>(simd: S, input: &[u8], output: &mut [u8]) {
 }
 ```
 
-### 16-bit Operations
+### 16-bit Lanes
 
 Kernels on 16-bit coefficients, such as number-theoretic transforms, can use the
 common `u16` instructions: wrapping `u16_add`, `u16_sub`, and `u16_mul`, the high
 half of the unsigned product with `u16_mul_high`, `u16_min`, the bitwise
 `u16_and` and `u16_xor`, and the shifts `u16_shl` and `u16_shr`.
 `u16_mul_add_pairs` multiplies lanes as signed integers and adds adjacent
-products into `u32` lanes. The NEON profile adds `u16_doubling_mul_high`.
+products into `u32` lanes. The NEON profile, and with it Armv9, adds
+`u16_doubling_mul_high` (SQDMULH).
 
 ### Operations
 
