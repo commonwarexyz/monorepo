@@ -28,8 +28,11 @@
 //!
 //! A certificate can form for a block this validator was never asked to verify. Certification
 //! then fetches the block and verifies it under its embedded context, so the application can be
-//! asked to verify more than one block of a round. Certifying a block stops the verification of
-//! any conflicting block of its round, since at most one block of a round is notarized.
+//! asked to verify more than one block of a round. When `Scheme::TRANSFER.notarizations()` is
+//! `true`, certifying a block stops the verification of any conflicting block of its round because
+//! at most one block of a round is notarized. When `Scheme::TRANSFER.notarizations()` is `false`,
+//! sibling gates of the round stay live until finalization because consensus can certify more than
+//! one payload in a round.
 //!
 //! A validator whose verification stays pending has already voted to notarize the block but
 //! withholds its finalize vote. Peers that voted to finalize cannot nullify the view, so once
@@ -112,6 +115,7 @@ use crate::{
     },
     simplex::{
         Plan,
+        scheme::{Scheme as SimplexScheme, transfer_notarizations},
         types::{Activity, Context},
     },
     types::{Epocher, Round, View},
@@ -166,8 +170,8 @@ use tracing::{Instrument as _, debug, info_span};
 /// before voting. If a validator crashes after voting but before certification, they lose their in-memory
 /// certification gate task. When recovering, validators extract context from a [`CertifiableBlock`].
 ///
-/// _This embedded context is trustworthy because the notarizing quorum (which contains at least f+1 honest
-/// validators) verified that the block's context matched the consensus context before voting._
+/// _This embedded context is trustworthy because at least one honest validator verified that the
+/// block's context matched the consensus context before voting to notarize it._
 pub struct Deferred<E, S, A, B, ES>
 where
     S: Scheme,
@@ -347,11 +351,11 @@ where
         // No in-progress task means we never verified this proposal locally. We can use the
         // block's embedded context to help complete finalization when Byzantine validators
         // withhold their finalize votes. If a Byzantine proposer embedded a malicious context,
-        // the f+1 honest validators from the notarizing quorum will verify against the proper
+        // every honest validator that notarized it verifies against the proper
         // context and reject the mismatch, preventing a 2f+1 finalization quorum.
         //
         // We must fetch here rather than only wait for local broadcast delivery. A Byzantine
-        // leader can send a proposal to just f+1 honest validators, collect enough honest
+        // leader can send a proposal to a subset of honest validators, collect enough honest
         // notarize votes to form a notarization, and leave the remaining honest validators
         // without the block. Those validators need the notarized round to recover the block
         // and certify; otherwise they can remain stuck if the Byzantine validators stop
@@ -365,7 +369,7 @@ where
         );
         let block_rx = self
             .marshal
-            .subscribe_by_digest(digest, DigestFallback::FetchByRound { round });
+            .subscribe_by_commitment(digest, CommitmentFallback::FetchByRound { round });
         let marshaled = self.clone();
         let epocher = self.epocher.clone();
         let (mut tx, rx) = oneshot::channel();
@@ -421,9 +425,8 @@ where
                 // which expects a caller-started subscription. Certify does not
                 // carry the consensus context, so the parent round comes from
                 // the block's embedded context. That context is trustworthy
-                // because the digest is notarized and the notarizing quorum's
-                // f+1 honest validators verified it against the consensus
-                // context before voting.
+                // because the digest is notarized and at least one honest validator
+                // verified it against the consensus context before voting.
                 let (parent_view, parent_commitment) = embedded_context.parent;
                 let parent_request = marshaled.marshal.subscribe_by_commitment(
                     parent_commitment,
@@ -733,7 +736,7 @@ where
                 // Before casting a notarize vote, ensure the block's embedded context matches
                 // the consensus context.
                 //
-                // The notarize quorum is guaranteed to have at least f+1 honest validators who will
+                // Any notarized candidate has at least one honest validator (f+1 when notarizations transfer) that will
                 // verify against this context, so a Byzantine proposer cannot embed a malicious
                 // context. The other f honest validators who did not vote will later use the
                 // block-embedded context to help finalize if Byzantine validators withhold their
@@ -796,7 +799,7 @@ where
 impl<E, S, A, B, ES> CertifiableAutomaton for Deferred<E, S, A, B, ES>
 where
     E: Spawner + Metrics + Clock,
-    S: Scheme,
+    S: SimplexScheme<B::Digest>,
     A: Application<
             E,
             Block = B,
@@ -848,9 +851,12 @@ where
     #[tracing::instrument(name = "marshal.deferred.certify", level = "info", skip_all, fields(round = %round, digest = %digest))]
     async fn certify(&mut self, round: Round, digest: Self::Digest) -> oneshot::Receiver<bool> {
         // Attempt to retrieve the existing certification gate task for this round/digest.
-        let task = self.gates.claim(round, digest, |block, ack| {
-            self.marshal.verified_deferred(round, block, ack)
-        });
+        let task = self.gates.claim_with(
+            round,
+            digest,
+            transfer_notarizations::<B::Digest, S>(),
+            |block, ack| self.marshal.verified_deferred(round, block, ack),
+        );
         if let Some(task) = task {
             return self.certify_from_existing_task(round, digest, task);
         }

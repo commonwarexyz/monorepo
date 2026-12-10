@@ -2041,6 +2041,37 @@ mod tests {
         });
     }
 
+    // A notarized block put twice at one round is stored once. The handle of the second put
+    // resolves and covers the first write.
+    #[test_traced("WARN")]
+    fn test_cache_put_notarized_twice_stores_one_copy() {
+        let executor = deterministic::Runner::timed(Duration::from_secs(10));
+        executor.start(|context| async move {
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("cache"),
+                cache::Config {
+                    partition_prefix: "test-cache-put-notarized-twice".to_string(),
+                    prunable_items_per_section: NZU64!(10),
+                    replay_buffer: NonZeroUsize::new(1024).unwrap(),
+                    key_write_buffer: NonZeroUsize::new(1024).unwrap(),
+                    value_write_buffer: NonZeroUsize::new(1024).unwrap(),
+                    key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                },
+                (),
+            )
+            .await;
+            let block = ready(make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100));
+            let digest = block.digest();
+            let round = Round::new(Epoch::zero(), View::new(1));
+
+            let (mgr, first) = mgr.put_notarized(round, digest, &block).await;
+            let (mgr, second) = mgr.put_notarized(round, digest, &block).await;
+            second.await.expect("second put syncs");
+            first.await.expect("first put syncs");
+            assert_eq!(mgr.notarized_at(round).await.len(), 1);
+        });
+    }
+
     // A floor finalization cached at epoch 64 before its anchor block arrives
     // is the cache's first write, so it records the epoch range (0, 64).
     // Reopening the cache must open only the epoch that holds data.

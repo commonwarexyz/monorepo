@@ -449,6 +449,13 @@ mod test {
         }
     }
 
+    impl<D: commonware_cryptography::Digest> commonware_consensus::simplex::scheme::Scheme<D>
+        for MaybeEnumerableScheme
+    {
+        const TRANSFER: commonware_consensus::simplex::scheme::Transfer =
+            <Scheme as commonware_consensus::simplex::scheme::Scheme<D>>::TRANSFER;
+    }
+
     impl certificate::Scheme for MaybeEnumerableScheme {
         type Signature = <Scheme as certificate::Scheme>::Signature;
 

@@ -382,33 +382,13 @@ where
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
     ) -> (Self, Handle<()>) {
-        let view = round.view().get();
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                // Deduplicate against this view only: the same digest may legitimately
-                // be stored again at a later view (boundary re-proposal), and each view
-                // needs its own copy to survive per-view retention pruning.
-                let exists = match cache.verified_blocks.has_at(view, &digest).await {
-                    Ok(exists) => exists,
-                    Err(e) => panic!("failed to check verified blocks: {e}"),
-                };
                 let handle;
-                if exists {
-                    (cache.verified_blocks, handle) = Self::handle_start_result(
-                        cache.verified_blocks.start_sync().await,
-                        round,
-                        "verified",
-                    );
-                } else {
-                    let stored: V::StoredBlock = block.clone().into();
-                    let result = cache
-                        .verified_blocks
-                        .put_multi_start_sync(view, digest, &stored)
+                (cache.verified_blocks, handle) =
+                    Self::put_once_at_view(cache.verified_blocks, round, digest, block, "verified")
                         .await;
-                    (cache.verified_blocks, handle) =
-                        Self::handle_start_result(result, round, "verified");
-                }
                 (cache, handle)
             })
             .await;
@@ -416,6 +396,7 @@ where
     }
 
     /// Add a block to the height-indexed certified archive, whether or not the block is certified.
+    /// Returns whether the archive holds the block after the call.
     ///
     /// A block whose epoch lies below the epoch floor is not stored, because that epoch has been
     /// pruned. A block whose epoch lies above the epoch ceiling is not stored, because storing the
@@ -427,14 +408,15 @@ where
         height: Height,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> Self {
+    ) -> (Self, bool) {
         // Startup checks each epoch from the floor to the ceiling for persisted archives, so an
         // epoch derived from a possibly unchecked height must not raise the ceiling.
         let (_, ceiling) = self.get_metadata();
         if epoch > ceiling {
-            return self;
+            return (self, false);
         }
-        (self, _) = self
+        let stored;
+        (self, stored) = self
             .with_epoch(epoch, |mut cache| async move {
                 // A digest determines its height, so scoping the dedup to this height
                 // is exact and avoids fetching values.
@@ -454,32 +436,68 @@ where
                 (cache, ())
             })
             .await;
-        self
+        (self, stored.is_some())
     }
 
     /// Add a notarized block to the prunable archive and start syncing it.
+    ///
+    /// Some consensus engines can notarize multiple candidates in one view. Entries are
+    /// stored with multi-put semantics deduplicated by `(view, digest)`, so a second
+    /// candidate at the same view is persisted alongside the first and a duplicate put
+    /// returns the covering sync handle.
     pub(crate) async fn put_notarized(
         mut self,
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
     ) -> (Self, Handle<()>) {
-        let view = round.view().get();
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                let stored: V::StoredBlock = block.clone().into();
-                let result = cache
-                    .notarized_blocks
-                    .put_start_sync(view, digest, &stored)
-                    .await;
                 let handle;
-                (cache.notarized_blocks, handle) =
-                    Self::handle_start_result(result, round, "notarized");
+                (cache.notarized_blocks, handle) = Self::put_once_at_view(
+                    cache.notarized_blocks,
+                    round,
+                    digest,
+                    block,
+                    "notarized",
+                )
+                .await;
                 (cache, handle)
             })
             .await;
         (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+    }
+
+    /// Stores `block` under `digest` at the view of `round` in `archive` with multi-put
+    /// semantics, one copy for each `(view, digest)`, and starts syncing. If the archive holds
+    /// `digest` at this view already, the returned handle covers its earlier write.
+    ///
+    /// A digest is deduplicated against this view only: the same digest can be stored again at a
+    /// later view (a boundary re-proposal), and each view needs its own copy to survive per-view
+    /// retention pruning.
+    async fn put_once_at_view(
+        archive: prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        block: &V::Block,
+        name: &'static str,
+    ) -> (
+        prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
+        Handle<()>,
+    ) {
+        let view = round.view().get();
+        let exists = match archive.has_at(view, &digest).await {
+            Ok(exists) => exists,
+            Err(e) => panic!("failed to check {name} blocks: {e}"),
+        };
+        if exists {
+            Self::handle_start_result(archive.start_sync().await, round, name)
+        } else {
+            let stored: V::StoredBlock = block.clone().into();
+            let result = archive.put_multi_start_sync(view, digest, &stored).await;
+            Self::handle_start_result(result, round, name)
+        }
     }
 
     /// Returns a handle covering every write accepted by the round's verified-block
@@ -630,6 +648,20 @@ where
             .get(Identifier::Index(round.view().get()))
             .await
             .expect("failed to get verified block")
+    }
+
+    /// Returns every block that the notarized archive holds at `round`.
+    #[cfg(test)]
+    pub(crate) async fn notarized_at(&self, round: Round) -> Vec<V::StoredBlock> {
+        let Some(cache) = self.caches.get(&round.epoch()) else {
+            return Vec::new();
+        };
+        cache
+            .notarized_blocks
+            .get_all(round.view().get())
+            .await
+            .expect("failed to get notarized blocks")
+            .unwrap_or_default()
     }
 
     /// Get a finalization from the prunable archive by block digest.

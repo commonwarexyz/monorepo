@@ -222,7 +222,8 @@
 //!   its block is written, so at startup marshal restores the cached finalization of the highest
 //!   such block that has one. A finalization delivered by the resolver is not cached, and marshal
 //!   does not request one. Its block waits until its height is hinted again with
-//!   [`core::Mailbox::hint_finalized`] or a finalization at or above its height is stored.
+//!   [`core::Mailbox::hint_finalized`] (when `TRANSFER.finalizations()` is `true`) or a finalization at or above
+//!   its height is stored.
 //!
 //! After a restart that follows an interrupted sync:
 //!
@@ -240,10 +241,44 @@
 //! never receive a finalization of its own. [`core::Mailbox::get_finalization`] can return `None`
 //! for such a block even after marshal delivers it.
 //!
+//! ## Certificate Transferability
+//!
+//! Each simplex [`Scheme`](crate::simplex::scheme::Scheme) declares through
+//! [`Transfer`](crate::simplex::scheme::Transfer) which of its certificates a peer can verify
+//! without counting the votes itself: `Transfer::All` (finalizations and notarizations),
+//! `Transfer::Finalizations` (finalizations only) or `Transfer::Nothing` (neither). Marshal
+//! trusts the certificates of local reports from consensus under every value. It requests,
+//! verifies and serves a certificate from or to a peer only if its kind transfers, and it adapts
+//! along `TRANSFER.finalizations()` and `TRANSFER.notarizations()` independently. The schemes of
+//! [`crate::simplex::scheme`] set `Transfer::All`.
+//!
+//! | Area | `Transfer::All` | `Transfer::Finalizations` | `Transfer::Nothing` |
+//! |---|---|---|---|
+//! | Local reports | Single notarization per view, every certificate verifies | Multiple notarizations and certifications per view, finalization certificates verify and notarization certificates do not | Multiple notarizations and certifications per view, no certificate verifies |
+//! | Sibling certification gates (`notarizations()`) | `certify` drops other gates of the same round | Sibling gates of the same round stay live until claimed or pruned | Sibling gates of the same round stay live until claimed or pruned |
+//! | `CommitmentFallback::FetchByRound` and `hint_notarized` (`notarizations()`) | Fetches `Key::Notarized { round }` (served once notarized) | Fetches `Key::Block(commitment)` with the same round bound (served by any peer holding the block) | Fetches `Key::Block(commitment)` with the same round bound (served by any peer holding the block) |
+//! | `DigestFallback::FetchByRound` (`notarizations()`) | Fetches `Key::Notarized { round }` | Issues no network fetch and waits for local availability only | Issues no network fetch and waits for local availability only |
+//! | Gap repair (`finalizations()`) | Parent walkback plus up to `max_repair` parallel `Key::Finalized { height }` | Parent walkback plus up to `max_repair` parallel `Key::Finalized { height }` | Serial parent walkback via `Key::Block` only (`get_finalization` is `None` for walked ancestors, round floor holds until processed reaches head) |
+//! | Serving `Key::Finalized` / `Key::Notarized` | Serves both to peers | Serves `Key::Finalized` and answers `Key::Notarized` as unavailable without faulting the requester | Answers both as unavailable without faulting the requester |
+//! | `hint_finalized` (`finalizations()`) | Issues targeted `Key::Finalized { height }` | Issues targeted `Key::Finalized { height }` | Does nothing |
+//! | `Start::Floor` and `set_floor` (`finalizations()`) | Verifies certificate via `provider.scoped(epoch)` (panics if invalid or missing) | Verifies certificate via `provider.scoped(epoch)` (panics if invalid or missing) | Logs a warning and installs without verification or provider lookup (unserved block stalls forever, too-high round permanently denies fetches below it) |
+//! | `get_finalization` | Returns a verifiable finalization when stored for that height | Returns a verifiable finalization when stored for that height (`None` on uncertified walked ancestors) | Returns the stored finalization, which no peer can verify (`None` on walked ancestors) |
+//! | Stored block above every finalization | Released by `hint_finalized` or a later finalization | Released by `hint_finalized` or a later finalization | Released only by a later finalization or a floor |
+//!
+//! ### Epoch Boundaries
+//!
+//! When `TRANSFER.finalizations()` is `false`, marshal cannot learn the finality of a height
+//! from peers. A lagging node learns that the last block of an epoch is final only from the
+//! consensus engine of that epoch, so an orchestrator must keep a finished epoch's engine and
+//! Marshal wrapper running (without pruning the boundary block) while peers may still need to
+//! cross that boundary. A node further behind than the oldest running epoch needs a trusted floor
+//! installed out of band via [`Start::Floor`] or [`core::Mailbox::set_floor`].
+//!
 //! ## Limitations and Future Work
 //!
 //! - Only works with [crate::simplex] rather than general consensus.
-//! - Assumes at-most one notarization per view, incompatible with some consensus protocols.
+//! - When `Scheme::TRANSFER.notarizations()` is `true` (`Transfer::All`), assumes at most one
+//!   notarization per view.
 //! - Uses [`broadcast::buffered`](`commonware_broadcast::buffered`) for broadcasting and receiving
 //!   uncertified blocks from the network.
 
@@ -273,6 +308,9 @@ mod conformance;
 
 #[cfg(test)]
 pub mod mocks;
+
+#[cfg(test)]
+mod transfer_tests;
 
 /// An identifier for a block request.
 pub enum Identifier<D: Digest> {
