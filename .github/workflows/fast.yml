@@ -652,26 +652,44 @@ jobs:
         COOLDOWN_BASE_REF: ${{ github.event.pull_request.base.ref }}
       run: just cooldown
 
+  # Pull requests verify Cargo.lock resolution via `cargo metadata --locked` (Clippy already
+  # type-checks all targets). Merge queue and main also link all targets in the test profile on a
+  # 16-core runner, sharing compile units with Tests-Build.
   Lock:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'ubuntu-latest-16' }}
     timeout-minutes: 30
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
+      if: github.event_name != 'pull_request'
       uses: ./.github/actions/swap
     - name: Clear disk space
+      if: github.event_name != 'pull_request'
       uses: ./.github/actions/disk
     - name: Run setup
       uses: ./.github/actions/setup
       with:
-        kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
-        kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
-        kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
-        kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+        rust-cache-enabled: ${{ github.event_name != 'pull_request' }}
+        kache-r2-bucket: ${{ github.event_name != 'pull_request' && secrets.SCCACHE_R2_BUCKET || '' }}
+        kache-r2-endpoint: ${{ github.event_name != 'pull_request' && secrets.SCCACHE_R2_ENDPOINT || '' }}
+        kache-r2-access-key-id: ${{ github.event_name != 'pull_request' && secrets.SCCACHE_R2_ACCESS_KEY_ID || '' }}
+        kache-r2-secret-access-key: ${{ github.event_name != 'pull_request' && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || '' }}
+    - name: Verify Cargo.lock (pull request)
+      if: github.event_name == 'pull_request'
+      run: |
+        cargo metadata --locked --format-version 1 > /dev/null
+        if ! git diff --exit-code Cargo.lock; then
+          echo "ERROR: Cargo.lock is out of date!"
+          echo "Please update Cargo.lock locally and commit the change."
+          exit 1
+        fi
+        echo "✓ Cargo.lock is up to date"
     - name: Build entire workspace
-      run: cargo build --workspace --all-targets
+      if: github.event_name != 'pull_request'
+      run: cargo build --workspace --all-targets --profile test --locked
     - name: Check Cargo.lock unchanged
+      if: github.event_name != 'pull_request'
       run: |
         if ! git diff --exit-code Cargo.lock; then
           echo "ERROR: Cargo.lock was modified during build!"
