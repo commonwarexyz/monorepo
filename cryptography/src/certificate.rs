@@ -76,7 +76,10 @@ pub use crate::ed25519::certificate as ed25519;
 pub use crate::secp256r1::certificate as secp256r1;
 use crate::{Digest, PublicKey};
 #[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
+#[doc(hidden)]
+pub use alloc::vec::Vec;
+#[cfg(not(feature = "std"))]
+use alloc::{collections::BTreeSet, sync::Arc, vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read,
@@ -90,7 +93,10 @@ use core::{fmt::Debug, hash::Hash};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, SeedableRng};
 #[cfg(feature = "std")]
-use std::{collections::BTreeSet, sync::Arc, vec::Vec};
+#[doc(hidden)]
+pub use std::vec::Vec;
+#[cfg(feature = "std")]
+use std::{collections::BTreeSet, sync::Arc};
 use thiserror::Error;
 
 /// The scheme's own place in the participant set.
@@ -2564,6 +2570,92 @@ mod tests {
         assert_eq!(max_listed_size(1, exact_max), usize::MAX);
         assert_eq!(max_listed_size(1, exact_max + 1), usize::MAX);
         assert_eq!(max_listed_size(1, usize::MAX), usize::MAX);
+    }
+
+    /// Regression test: exported certificate macros must expand without `Vec` in scope.
+    #[no_implicit_prelude]
+    #[allow(dead_code)]
+    mod no_vec_in_scope {
+        use ::bytes;
+        use ::commonware_codec;
+        use ::commonware_parallel;
+        use ::commonware_utils;
+        use ::core::prelude::rust_2021::*;
+        use ::rand_core;
+
+        #[derive(Clone, Debug)]
+        pub struct EmptyNamespace;
+
+        impl crate::certificate::Namespace for EmptyNamespace {
+            fn derive(_namespace: &[u8]) -> Self {
+                Self
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        pub struct EmptySubject;
+
+        impl crate::certificate::Subject for EmptySubject {
+            type Namespace = EmptyNamespace;
+
+            fn namespace<'a>(&self, _derived: &'a Self::Namespace) -> &'a [u8] {
+                b""
+            }
+
+            fn message(&self) -> bytes::Bytes {
+                bytes::Bytes::new()
+            }
+        }
+
+        mod ed25519 {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_ed25519!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
+        }
+
+        #[cfg(feature = "bls12381")]
+        mod bls12381_multisig {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_bls12381_multisig!(
+                EmptySubject,
+                EmptyNamespace,
+                commonware_utils::N3f1
+            );
+        }
+
+        mod secp256r1 {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_secp256r1!(
+                EmptySubject,
+                EmptyNamespace,
+                commonware_utils::N3f1
+            );
+        }
+
+        #[cfg(feature = "mocks")]
+        mod mock {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_mock!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
+        }
     }
 
     #[cfg(feature = "arbitrary")]

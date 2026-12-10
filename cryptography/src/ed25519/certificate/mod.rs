@@ -795,7 +795,9 @@ macro_rules! impl_certificate_ed25519 {
             commonware_stability_RESERVED
         )))] // ALPHA
         impl $crate::certificate::Aggregator for Scheme {
-            type Aggregate = Vec<commonware_codec::types::lazy::Lazy<$crate::ed25519::Signature>>;
+            type Aggregate = $crate::certificate::Vec<
+                commonware_codec::types::lazy::Lazy<$crate::ed25519::Signature>,
+            >;
 
             fn aggregate<'a, I>(
                 &self,
@@ -812,7 +814,7 @@ macro_rules! impl_certificate_ed25519 {
                 rng: &mut R,
                 items: &[$crate::certificate::Item<'_, '_, Self, D>],
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> Vec<bool>
+            ) -> $crate::certificate::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,

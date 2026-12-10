@@ -850,7 +850,7 @@ macro_rules! impl_certificate_mock {
             const ALLOW_INVALID: bool,
         > $crate::certificate::Aggregator for Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
-            type Aggregate = ::std::vec::Vec<
+            type Aggregate = $crate::certificate::Vec<
                 commonware_codec::types::lazy::Lazy<commonware_utils::sequence::U64>,
             >;
 
@@ -869,7 +869,7 @@ macro_rules! impl_certificate_mock {
                 _rng: &mut R,
                 items: &[$crate::certificate::Item<'_, '_, Self, D>],
                 _strategy: &impl commonware_parallel::Strategy,
-            ) -> ::std::vec::Vec<bool>
+            ) -> $crate::certificate::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
