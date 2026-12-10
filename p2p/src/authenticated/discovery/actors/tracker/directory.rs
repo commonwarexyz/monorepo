@@ -2,7 +2,7 @@ use super::{Metadata, Reservation, bit_set::BitSet, metrics::Metrics, record::Re
 use crate::{
     Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
-        Named,
+        Keyed,
         dialing::{
             ConnectResult, DialStatus, Dialable, ReserveResult, Slot, Status, Teardown, earliest,
         },
@@ -99,7 +99,7 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     metrics: Metrics<C>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Directory<E, C, S> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Keyed<C>> Directory<E, C, S> {
     /// Create a new set of records using the given bootstrappers and local node information.
     ///
     /// A bootstrapper is reached under the suite that follows from its name while no tracked
@@ -114,7 +114,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
         // Create the list of peers and add the bootstrappers.
         let mut peers = HashMap::new();
         for (peer, ingress) in bootstrappers {
-            let suite = S::named(&peer);
+            let suite = S::keyed(&peer);
             peers.insert(peer, Record::bootstrapper(ingress, suite));
         }
 

@@ -27,7 +27,7 @@
 //! set, so two peers that register a new suite at different times stay connected.
 //!
 //! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
-//! follows from each peer's name ([`Named`]), and so does a bootstrapper that no tracked set
+//! follows from each peer's name ([`Keyed`]), and so does a bootstrapper that no tracked set
 //! names. With [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key
 //! it is named by.
 //!

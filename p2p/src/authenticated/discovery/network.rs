@@ -389,7 +389,12 @@ mod tests {
             oracle.track(0, Set::try_from([local.clone(), peer.clone()]).unwrap());
             let _reservation = network
                 .tracker_mailbox
-                .listen(peer.clone(), SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519))
+                .listen(
+                    peer.clone(),
+                    SakeCupsSuite::keyed::<commonware_cryptography::ed25519::PublicKey, _>(
+                        sake::X25519,
+                    ),
+                )
                 .await
                 .unwrap();
             let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));

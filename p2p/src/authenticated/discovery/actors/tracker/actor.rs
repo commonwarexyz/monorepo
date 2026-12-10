@@ -6,7 +6,7 @@ use super::{
 use crate::{
     PeerSetUpdate,
     authenticated::{
-        Named,
+        Keyed,
         dialing::{ConnectResult, Slot},
         discovery::actors::{peer, tracker::ingress::Releaser},
     },
@@ -58,7 +58,7 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     blocked_subscribers: Vec<ring::Sender<Set<C>>>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Actor<E, C, S> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Keyed<C>> Actor<E, C, S> {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
     pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C, S>, Oracle<C, S>) {
         let public_key = cfg.myself.public_key.clone();

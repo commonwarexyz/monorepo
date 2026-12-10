@@ -342,8 +342,13 @@ mod tests {
             let signer = PrivateKey::from_seed(2);
             let peer = peer_signer.public_key();
             let local = signer.public_key();
-            let ((_, mut peer_receiver), spawner_connection) =
-                connections(&context, peer_signer, signer, SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)).await;
+            let ((_, mut peer_receiver), spawner_connection) = connections(
+                &context,
+                peer_signer,
+                signer,
+                SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+            )
+            .await;
             let (mut spawner, mut tracker_receiver, _router_receiver, releaser, _handle) =
                 setup(context.child("setup"), local);
             let reservation =
@@ -685,9 +690,10 @@ mod tests {
     /// Returns a suite that names the peer by its key, distinct for each `suite`.
     fn keyed(suite: u8) -> Suite {
         cups::Suite {
-            handshake: sake::Suite::Keyed {
-                version: Some(sake::Version::V2(suite)),
-            },
+            handshake: sake::Suite::keyed::<PublicKey, _>(
+                sake::X25519,
+                Some(sake::Version::V2(suite)),
+            ),
             version: None,
         }
     }
