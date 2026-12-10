@@ -111,7 +111,11 @@ mod tests {
             [78, 196, 120]
         );
         assert_eq!(
-            [MlDsa44Simd::W1_BITS, MlDsa65Simd::W1_BITS, MlDsa87Simd::W1_BITS],
+            [
+                MlDsa44Simd::W1_BITS,
+                MlDsa65Simd::W1_BITS,
+                MlDsa87Simd::W1_BITS
+            ],
             [6, 4, 4]
         );
     }

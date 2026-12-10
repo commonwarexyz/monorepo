@@ -404,10 +404,7 @@ macro_rules! variant {
 }
 
 /// Implementation of FIPS 204 that [MlDsa44], [MlDsa65], and [MlDsa87] run.
-#[cfg(all(
-    feature = "std",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
 type Platform = crate::aws_lc::AwsLc;
 
 /// Implementation of FIPS 204 that [MlDsa44], [MlDsa65], and [MlDsa87] run.
