@@ -42,6 +42,7 @@ use commonware_consensus_fuzz_core::{
     progress::{self, HealMode, Phase, Watch},
     simplex::Simplex,
     slow, state_bounds,
+    yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_cryptography::{
     Digest, Digested, Hasher as _, PublicKey, Sha256,
@@ -352,14 +353,14 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>> TwinsMarshal<P, A> for SelectedMarshal
     }
 }
 
-type Finalizations<P> = immutable::Archive<
-    deterministic::Context,
-    Sha256Digest,
-    Finalization<SchemeOf<P>, Sha256Digest>,
->;
-type FinalizedBlocks<P> = immutable::Archive<deterministic::Context, Sha256Digest, Arc<B<P>>>;
+/// The runtime of every storage-owning part of a node: its durability operations
+/// wait [`yielding_sync::turns`] turns, zero outside a crash run.
+type StorageContext = YieldingSyncContext<deterministic::Context>;
+type Finalizations<P> =
+    immutable::Archive<StorageContext, Sha256Digest, Finalization<SchemeOf<P>, Sha256Digest>>;
+type FinalizedBlocks<P> = immutable::Archive<StorageContext, Sha256Digest, Arc<B<P>>>;
 type MarshalActor<P> = Actor<
-    deterministic::Context,
+    StorageContext,
     Standard<B<P>>,
     ConstantProvider<SchemeOf<P>, Epoch>,
     Finalizations<P>,
@@ -651,7 +652,10 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     broadcast_engine.start((broadcast_sender, broadcast_receiver));
 
     let finalizations_by_height = immutable::Archive::init(
-        context.child("finalizations_by_height"),
+        YieldingSyncContext::new(
+            context.child("finalizations_by_height"),
+            yielding_sync::turns(),
+        ),
         immutable::Config {
             metadata_partition: format!(
                 "{}-finalizations-by-height-metadata",
@@ -690,7 +694,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     .await
     .expect("failed to initialize finalizations by height archive");
     let finalized_blocks = immutable::Archive::init(
-        context.child("finalized_blocks"),
+        YieldingSyncContext::new(context.child("finalized_blocks"), yielding_sync::turns()),
         immutable::Config {
             metadata_partition: format!("{}-finalized-blocks-metadata", config.partition_prefix),
             freezer_table_partition: format!(
@@ -724,7 +728,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     .expect("failed to initialize finalized blocks archive");
 
     let (actor, mailbox, floor) = Actor::init(
-        context.child("actor"),
+        YieldingSyncContext::new(context.child("actor"), yielding_sync::turns()),
         finalizations_by_height,
         finalized_blocks,
         config,
@@ -894,7 +898,7 @@ where
     X: Blocker<PublicKey = PublicKeyOf<P>>,
 {
     let engine = Engine::new(
-        context.child("engine"),
+        YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
         config::Config {
             blocker,
             scheme,

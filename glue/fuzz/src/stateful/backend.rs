@@ -14,7 +14,10 @@
 //! Every backend uses a fixed-size QMDB variant, which covers the adapter
 //! class without multiplying the search space.
 
-use super::{Digest, IO_BUFFER_SIZE, QMDB_INIT_BUFFER, QMDB_INIT_CACHE, QMDB_INIT_CONCURRENCY};
+use super::{
+    Digest, IO_BUFFER_SIZE, QMDB_INIT_BUFFER, QMDB_INIT_CACHE, QMDB_INIT_CONCURRENCY,
+    yielding_sync::YieldingSyncContext,
+};
 #[cfg(any(
     feature = "stateful-cert-mock-restarts",
     feature = "stateful-cert-mock-restarts-db",
@@ -73,8 +76,9 @@ const LOG_BLOB_ITEMS: NonZeroU64 = NZU64!(7);
 /// Witness entries per journal section of the compact adapters.
 const WITNESS_SECTION_ITEMS: NonZeroU64 = NZU64!(7);
 
-/// The runtime every database runs under.
-type Runtime = deterministic::Context;
+/// The runtime every database runs under: the deterministic runtime, with
+/// syncs that wait the turns of the driver's [`super::yielding_sync::scope`].
+pub(super) type Runtime = YieldingSyncContext<deterministic::Context>;
 
 /// The resolver mailbox the stateful actor hands a backend's database.
 pub(super) type Resolver<B> =
@@ -781,7 +785,7 @@ mod keyless_backend {
 ))]
 mod tests {
     use super::*;
-    use crate::stateful::{PAGE_CACHE_SIZE, PAGE_SIZE};
+    use crate::stateful::{PAGE_CACHE_SIZE, PAGE_SIZE, yielding_sync};
     use commonware_codec::{DecodeExt as _, Encode as _};
     use commonware_cryptography::Digest as _;
     use commonware_glue::stateful::db::DatabaseSet;
@@ -795,7 +799,7 @@ mod tests {
     ) -> (StateCommitment, Digest, bool) {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let databases = Databases::<B>::init(
-            context.child("db"),
+            YieldingSyncContext::new(context.child("db"), yielding_sync::turns()),
             B::config(&format!("backend-test-{}", B::NAME), page_cache),
             None,
         )
@@ -913,7 +917,7 @@ mod tests {
             async fn check<B: Backend>(context: &deterministic::Context) {
                 let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
                 let databases = Databases::<B>::init(
-                    context.child("db"),
+                    YieldingSyncContext::new(context.child("db"), yielding_sync::turns()),
                     B::config(&format!("initial-{}", B::NAME), page_cache),
                     None,
                 )

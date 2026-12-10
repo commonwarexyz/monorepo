@@ -28,7 +28,7 @@ use commonware_cryptography::{
 };
 use commonware_utils::sync::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Debug,
     num::NonZeroUsize,
     sync::{
@@ -516,6 +516,84 @@ pub(crate) struct Restart {
     /// The height the recovered marshal dispatches first: one above its
     /// processed height, or 0 when it had processed nothing.
     pub(crate) from: Height,
+}
+
+/// The heights a crashed marshal may recover as its first dispatch.
+///
+/// `min_durable` is the highest processed height known durable at the crash: the
+/// processed height the actor answered before the cut (the actor syncs its progress
+/// before it serves a call), or, when the incarnation delivered more than
+/// `max_pending_acks` distinct heights, the one `max_pending_acks` below its newest
+/// (the actor syncs an acknowledged height before it dispatches past the window).
+/// `max_acked` is the highest height the application acknowledged: an
+/// acknowledgement only signals the actor, which syncs it later, so it bounds what
+/// may be durable from above and not from below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryBracket {
+    min_durable: Option<Height>,
+    max_acked: Option<Height>,
+}
+
+/// The highest height an application acknowledged, given the blocks it was
+/// handed (in order) and how many of the last ones it still holds: it
+/// acknowledges oldest first.
+pub(crate) fn max_acked<D>(delivered: &[(Height, D)], pending: usize) -> Option<Height> {
+    let acked = delivered.len().saturating_sub(pending);
+    delivered[..acked].iter().map(|(height, _)| *height).max()
+}
+
+/// The height an incarnation that was handed `delivered` (in any order) must
+/// have synced as processed: with at most `window` blocks unacknowledged,
+/// marshal hands out a new height only after it synced the acknowledgement (or
+/// floor) that freed a slot, so every distinct height `window` below the highest
+/// one is durable. `None` when it was handed `window` distinct heights or fewer.
+pub(crate) fn backpressure_floor<D>(
+    delivered: &[(Height, D)],
+    window: NonZeroUsize,
+) -> Option<Height> {
+    let distinct: BTreeSet<Height> = delivered.iter().map(|(height, _)| *height).collect();
+    distinct.iter().rev().nth(window.get()).copied()
+}
+
+impl RecoveryBracket {
+    /// The bracket of an incarnation that answered `processed` before the cut,
+    /// delivered `delivered` (in order) and left the last `pending` of them
+    /// unacknowledged at the crash.
+    pub(crate) fn new<D>(
+        processed: Option<Height>,
+        delivered: &[(Height, D)],
+        pending: usize,
+        max_pending_acks: NonZeroUsize,
+    ) -> Self {
+        Self {
+            min_durable: processed.max(backpressure_floor(delivered, max_pending_acks)),
+            max_acked: max_acked(delivered, pending),
+        }
+    }
+
+    /// Invariant: recovery_bracket
+    ///
+    /// The first height node `idx` dispatches after its crash, `from`, is at least
+    /// one above `min_durable` (0 when nothing was durable) and at most one above
+    /// `max_acked` (0 when nothing was acknowledged).
+    pub(crate) fn check(&self, idx: usize, from: Height, stack: &str) {
+        let lowest = self.min_durable.map_or(Height::zero(), Height::next);
+        assert!(
+            from >= lowest,
+            "Invariant violation: node{idx} recovered height {} is below its durable processed \
+             height {:?}; stack={stack}",
+            from.get(),
+            self.min_durable.map(Height::get),
+        );
+        let highest = self.max_acked.map_or(Height::zero(), Height::next);
+        assert!(
+            from <= highest,
+            "Invariant violation: node{idx} recovered height {} is above its highest \
+             acknowledged delivery {:?}; stack={stack}",
+            from.get(),
+            self.max_acked.map(Height::get),
+        );
+    }
 }
 
 /// Run block-ordering and agreement invariants.
@@ -1519,5 +1597,70 @@ mod tests {
         );
         invariant.record_proposal(0, Round::zero(), digest(0xA));
         invariant.check_certify_agreement(0, Round::zero(), digest(0xA), false);
+    }
+
+    /// Heights `0..=last`, delivered in order.
+    fn delivered_through(last: u64) -> Vec<(Height, Sha256Digest)> {
+        (0..=last)
+            .map(|height| (Height::new(height), digest(height as u8)))
+            .collect()
+    }
+
+    #[test]
+    fn recovery_bracket_accepts_every_height_between_its_bounds() {
+        // Heights 0..=5 delivered, the last two unacknowledged: 3 is the highest
+        // acknowledged height; with a window of two, 3 is also durable.
+        let bracket = RecoveryBracket::new(None, &delivered_through(5), 2, NZUsize!(2));
+        bracket.check(0, Height::new(4), "test");
+        // A processed height answered before the cut raises the lower bound.
+        let bracket =
+            RecoveryBracket::new(Some(Height::new(1)), &delivered_through(3), 1, NZUsize!(8));
+        for from in 2..=3 {
+            bracket.check(0, Height::new(from), "test");
+        }
+    }
+
+    #[test]
+    fn recovery_bracket_accepts_a_crash_before_any_delivery() {
+        let bracket = RecoveryBracket::new(None, &delivered_through(0)[..0], 0, NZUsize!(1));
+        bracket.check(0, Height::zero(), "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "node0 recovered height 0 is below its durable processed height Some(3)"
+    )]
+    fn recovery_bracket_rejects_a_restart_from_zero_after_a_durable_height() {
+        let bracket =
+            RecoveryBracket::new(Some(Height::new(3)), &delivered_through(5), 0, NZUsize!(8));
+        bracket.check(0, Height::zero(), "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "node0 recovered height 2 is below its durable processed height Some(3)"
+    )]
+    fn recovery_bracket_rejects_a_height_below_the_backpressure_floor() {
+        // Heights 0..=5 with a window of two: dispatching 5 needed 3 synced.
+        let bracket = RecoveryBracket::new(None, &delivered_through(5), 2, NZUsize!(2));
+        bracket.check(0, Height::new(2), "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "node0 recovered height 5 is above its highest acknowledged delivery Some(3)"
+    )]
+    fn recovery_bracket_rejects_a_height_past_the_acknowledged_ones() {
+        let bracket = RecoveryBracket::new(None, &delivered_through(5), 2, NZUsize!(2));
+        bracket.check(0, Height::new(5), "test");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "node0 recovered height 1 is above its highest acknowledged delivery None"
+    )]
+    fn recovery_bracket_rejects_processing_without_an_acknowledgement() {
+        let bracket = RecoveryBracket::new(None, &delivered_through(0), 1, NZUsize!(1));
+        bracket.check(0, Height::new(1), "test");
     }
 }

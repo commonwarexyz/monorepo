@@ -265,6 +265,8 @@ pub(super) struct Startup {
     pub(super) sync_height: Option<Height>,
     /// The round of the floor the plan carries, when it chose to sync.
     pub(super) floor_round: Option<Round>,
+    /// The processed height marshal recovered from its storage.
+    pub(super) marshal_processed: Option<Height>,
 }
 
 /// The pruning bound a run was configured with.
@@ -856,6 +858,125 @@ pub(super) fn check_state_sync(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
     (sync_starts, synced_nodes)
 }
 
+/// I13: across every start that does not choose peer state sync, an engine
+/// resumes at or above what was durable before it and at or below what it
+/// had in flight.
+///
+/// Durable in marshal before a start: the previous start's marshal processed
+/// height and, when the previous incarnation did not sync and was handed more
+/// than `window` distinct heights, its height `window` below the highest one,
+/// since marshal syncs its processed height before it hands out a block for
+/// the slot an acknowledgement frees. Durable in all: that and the previous
+/// start's sync height. The sync height is the stateful actor's own record,
+/// which it can persist before marshal syncs the acknowledgement that matches
+/// it (genesis when nothing was processed, or a completed peer sync), so it
+/// bounds the pair of heights but not marshal's alone. In flight: the
+/// previous start's sync height and every height applied before the start,
+/// since the application acknowledges a block only after applying it; genesis
+/// is acknowledged without being applied, so it counts once anything was
+/// delivered. After a start that chose peer sync, the sync height this start
+/// recovered counts too: the sync acknowledges the blocks its anchor covers
+/// without applying them, and records completion at or above that anchor. An
+/// engine that was handed nothing and holds neither a sync height nor such an
+/// anchor has processed nothing, and holds at most the genesis sync height.
+/// Both bounds also hold the first delivery after the start: one above
+/// marshal's durable height at least, one above the in-flight height at most.
+pub(super) fn check_durability_bracket(nodes: &[CorrectNode<'_>], window: usize) {
+    for (engine, observations) in nodes {
+        check_restart_bracket(*engine, &observations.timeline(), window);
+    }
+}
+
+fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
+    let shown = |height: Option<Height>| height.map(Height::get);
+    let mut previous: Option<Startup> = None;
+    let mut incarnation: BTreeSet<Height> = BTreeSet::new();
+    let mut delivered = false;
+    let mut max_applied: Option<Height> = None;
+    let mut first: Option<(Height, Height)> = None;
+    for (index, event) in timeline.iter().enumerate() {
+        match event {
+            Event::Startup(startup) => {
+                first = None;
+                if let Some(previous) = previous.filter(|_| !startup.should_sync) {
+                    let backpressure = (!previous.should_sync && incarnation.len() > window)
+                        .then(|| incarnation.iter().rev().nth(window).copied())
+                        .flatten();
+                    let marshal_durable = previous.marshal_processed.max(backpressure);
+                    let durable = previous.sync_height.max(marshal_durable);
+                    assert!(
+                        startup.sync_height.max(startup.marshal_processed) >= durable,
+                        "I13 violated: engine{engine} started at event {index} from sync height \
+                         {:?} and marshal processed height {:?}, below its durable height {:?}",
+                        shown(startup.sync_height),
+                        shown(startup.marshal_processed),
+                        shown(durable),
+                    );
+                    assert!(
+                        startup.marshal_processed >= marshal_durable,
+                        "I13 violated: engine{engine} started at event {index} from marshal \
+                         processed height {:?}, below its durable marshal height {:?}",
+                        shown(startup.marshal_processed),
+                        shown(marshal_durable),
+                    );
+                    let sync_anchor = startup.sync_height.filter(|_| previous.should_sync);
+                    let in_flight =
+                        if !delivered && previous.sync_height.is_none() && sync_anchor.is_none() {
+                            assert!(
+                                startup.marshal_processed.is_none()
+                                    && startup.sync_height <= Some(Height::zero()),
+                                "I13 violated: engine{engine} started at event {index} from sync \
+                             height {:?} and marshal processed height {:?} but was never \
+                             handed a block",
+                                shown(startup.sync_height),
+                                shown(startup.marshal_processed),
+                            );
+                            None
+                        } else {
+                            let ceiling = previous
+                                .sync_height
+                                .max(sync_anchor)
+                                .unwrap_or_else(Height::zero)
+                                .max(max_applied.unwrap_or_else(Height::zero));
+                            assert!(
+                                startup.marshal_processed <= Some(ceiling)
+                                    && startup.sync_height <= Some(ceiling),
+                                "I13 violated: engine{engine} started at event {index} from sync \
+                             height {:?} and marshal processed height {:?}, above its in-flight \
+                             height {}",
+                                shown(startup.sync_height),
+                                shown(startup.marshal_processed),
+                                ceiling.get(),
+                            );
+                            Some(ceiling)
+                        };
+                    first = Some((
+                        marshal_durable.map_or_else(Height::zero, Height::next),
+                        in_flight.map_or_else(Height::zero, Height::next),
+                    ));
+                }
+                previous = Some(*startup);
+                incarnation.clear();
+            }
+            Event::Delivered(height, _) => {
+                if let Some((lowest, highest)) = first.take() {
+                    assert!(
+                        (lowest..=highest).contains(height),
+                        "I13 violated: engine{engine} first delivery after the start before \
+                         event {index} is height {}, outside [{}, {}]",
+                        height.get(),
+                        lowest.get(),
+                        highest.get(),
+                    );
+                }
+                delivered = true;
+                incarnation.insert(*height);
+            }
+            Event::Applied(applied) => max_applied = max_applied.max(Some(applied.height)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,6 +1024,7 @@ mod tests {
                 resumed: false,
                 sync_height: None,
                 floor_round: Some(Round::new(Epoch::zero(), View::new(1))),
+                marshal_processed: None,
             }));
         }
         timeline.extend(
@@ -911,6 +1033,227 @@ mod tests {
                 .map(|(height, digest)| Event::Delivered(*height, *digest)),
         );
         timeline
+    }
+
+    /// A start that does not sync, with what its plan and marshal recovered.
+    fn start(sync_height: Option<u64>, processed: Option<u64>) -> Event {
+        Event::Startup(Startup {
+            requested: false,
+            should_sync: false,
+            resumed: false,
+            sync_height: sync_height.map(Height::new),
+            floor_round: None,
+            marshal_processed: processed.map(Height::new),
+        })
+    }
+
+    /// A start that chose peer sync to a floor at `view`.
+    fn synced(view: u64) -> Event {
+        Event::Startup(Startup {
+            requested: true,
+            should_sync: true,
+            resumed: false,
+            sync_height: None,
+            floor_round: Some(Round::new(Epoch::zero(), View::new(view))),
+            marshal_processed: None,
+        })
+    }
+
+    fn handed(height: u64) -> Event {
+        Event::Delivered(Height::new(height), digest(b"block"))
+    }
+
+    fn applied_at(height: u64) -> Event {
+        Event::Applied(AppliedEvent {
+            height: Height::new(height),
+            max_applied: Height::new(height),
+            new_max: true,
+            oldest_retained: None,
+        })
+    }
+
+    /// One incarnation handed genesis and heights 1..=4 and applied 1..=4,
+    /// then restarted from `restarted` and was handed `first`; the values of
+    /// a recorded restart run are `(Some(0), Some(4))` and 5.
+    fn bracket(restarted: (Option<u64>, Option<u64>), first: u64) -> Vec<Event> {
+        let mut timeline = vec![start(None, None), handed(0)];
+        for height in 1..=4 {
+            timeline.extend([handed(height), applied_at(height)]);
+        }
+        timeline.extend([start(restarted.0, restarted.1), handed(first)]);
+        timeline
+    }
+
+    #[test]
+    fn durability_bracket_accepts_a_recorded_restart() {
+        check_restart_bracket(0, &bracket((Some(0), Some(4)), 5), 2);
+        // The backpressure floor is height 2, two below the highest delivery.
+        check_restart_bracket(0, &bracket((Some(0), Some(2)), 3), 2);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "I13 violated: engine0 started at event 10 from sync height Some(0) and \
+                               marshal processed height Some(1), below its durable height Some(2)"
+    )]
+    fn durability_bracket_rejects_a_height_below_backpressure() {
+        check_restart_bracket(0, &bracket((Some(0), Some(1)), 2), 2);
+    }
+
+    /// Marshal's own durable height binds marshal alone, so a sync height at
+    /// the backpressure floor does not cover a marshal height below it.
+    #[test]
+    #[should_panic(
+        expected = "I13 violated: engine0 started at event 10 from marshal processed height \
+                               Some(1), below its durable marshal height Some(2)"
+    )]
+    fn durability_bracket_rejects_a_marshal_height_below_the_floor() {
+        check_restart_bracket(0, &bracket((Some(2), Some(1)), 2), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "below its durable height Some(2)")]
+    fn durability_bracket_rejects_a_lost_processed_height() {
+        check_restart_bracket(0, &bracket((None, None), 0), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "above its in-flight height 4")]
+    fn durability_bracket_rejects_an_unapplied_processed_height() {
+        check_restart_bracket(0, &bracket((Some(0), Some(5)), 6), 2);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "first delivery after the start before event 11 is height 2, outside \
+                               [3, 5]"
+    )]
+    fn durability_bracket_rejects_a_first_delivery_below_the_floor() {
+        check_restart_bracket(0, &bracket((Some(0), Some(4)), 2), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "is height 6, outside [3, 5]")]
+    fn durability_bracket_rejects_a_first_delivery_past_the_applied_heights() {
+        check_restart_bracket(0, &bracket((Some(0), Some(4)), 6), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "marshal processed height Some(0) but was never handed a block")]
+    fn durability_bracket_rejects_processing_without_a_delivery() {
+        check_restart_bracket(0, &[start(None, None), start(None, Some(0))], 2);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "from sync height Some(3) and marshal processed height None but \
+                               was never handed a block"
+    )]
+    fn durability_bracket_rejects_a_sync_height_without_a_delivery() {
+        check_restart_bracket(0, &[start(None, None), start(Some(3), None)], 2);
+    }
+
+    /// The first start records genesis as its sync height at once, while
+    /// marshal syncs genesis processed only after its acknowledgement; two
+    /// crashes before that sync (a recorded restart run) restart from sync
+    /// height 0 with nothing processed, and genesis is delivered again.
+    #[test]
+    fn durability_bracket_accepts_a_genesis_sync_height_ahead_of_marshal() {
+        let timeline = [
+            start(None, None),
+            handed(0),
+            start(Some(0), None),
+            handed(0),
+            start(Some(0), None),
+            handed(0),
+            handed(1),
+        ];
+        check_restart_bracket(0, &timeline, 2);
+        let undelivered = [
+            start(None, None),
+            start(Some(0), None),
+            start(Some(0), None),
+            handed(0),
+        ];
+        check_restart_bracket(0, &undelivered, 2);
+    }
+
+    /// A completed peer sync records its height before marshal syncs the
+    /// acknowledgement of that height; two crashes before that sync (a
+    /// recorded state-sync run) restart from sync height 6 with marshal
+    /// processed height 5, and height 6 is delivered again.
+    #[test]
+    fn durability_bracket_accepts_a_sync_height_ahead_of_marshal() {
+        let timeline = [
+            synced(5),
+            handed(4),
+            handed(5),
+            handed(6),
+            applied_at(6),
+            start(Some(6), Some(5)),
+            handed(6),
+            start(Some(6), Some(5)),
+            handed(6),
+            handed(7),
+        ];
+        check_restart_bracket(0, &timeline, 2);
+    }
+
+    /// A sync can complete at its anchor before marshal hands that block out,
+    /// and marshal may or may not have synced the floor below it.
+    #[test]
+    fn durability_bracket_accepts_a_sync_completed_before_any_delivery() {
+        check_restart_bracket(0, &[synced(9), start(Some(8), Some(7)), handed(8)], 2);
+        check_restart_bracket(0, &[synced(9), start(Some(8), None), handed(8)], 2);
+    }
+
+    /// Marshal's own durable height binds a node that peer synced too.
+    #[test]
+    #[should_panic(expected = "from marshal processed height Some(7), below its durable \
+                               marshal height Some(8)")]
+    fn durability_bracket_rejects_a_lost_marshal_height_after_a_sync() {
+        let timeline = [
+            synced(9),
+            handed(8),
+            start(Some(8), Some(8)),
+            handed(9),
+            start(Some(8), Some(7)),
+        ];
+        check_restart_bracket(0, &timeline, 2);
+    }
+
+    /// Genesis is acknowledged without being applied, so after a delivery of
+    /// genesis alone marshal may hold it processed.
+    #[test]
+    fn durability_bracket_accepts_genesis_processed_unapplied() {
+        let timeline = [
+            start(None, None),
+            handed(0),
+            start(Some(0), Some(0)),
+            handed(1),
+        ];
+        check_restart_bracket(0, &timeline, 2);
+        check_restart_bracket(0, &[start(None, None), start(None, None), handed(0)], 2);
+    }
+
+    /// A joiner whose sync completed at its anchor, with every pending block
+    /// covered and nothing applied, restarts from that anchor.
+    #[test]
+    fn durability_bracket_accepts_a_restart_after_a_covering_sync() {
+        let timeline = [
+            synced(9),
+            handed(7),
+            handed(8),
+            start(Some(8), Some(8)),
+            handed(9),
+        ];
+        check_restart_bracket(0, &timeline, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "above its in-flight height 8")]
+    fn durability_bracket_rejects_a_height_past_a_covering_sync() {
+        check_restart_bracket(0, &[synced(9), handed(8), start(Some(8), Some(9))], 2);
     }
 
     #[test]
@@ -995,6 +1338,7 @@ mod tests {
             resumed: false,
             sync_height: Some(Height::new(6)),
             floor_round: None,
+            marshal_processed: None,
         }));
         timeline.extend(deliveries(false, &[entry(9, b"i")]));
         check_in_order(0, &timeline);
@@ -1202,6 +1546,7 @@ mod tests {
             resumed: false,
             sync_height: None,
             floor_round: Some(Round::new(Epoch::zero(), View::new(1))),
+            marshal_processed: None,
         }
     }
 

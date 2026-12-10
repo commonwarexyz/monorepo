@@ -28,10 +28,11 @@ use super::{
     TIP_UPDATE_DELAY,
     backend::{
         Any, Backend, Current, ImmutableCompact, ImmutableStandard, KeylessCompact,
-        KeylessStandard, Transition, u64_to_digest,
+        KeylessStandard, Runtime, Transition, u64_to_digest,
     },
     input::{DatabaseKind, SetShape, StatefulDbSyncFuzzInput},
     runner::{self, Reportable},
+    yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_consensus::types::{Epoch, Height, Round, View};
 use commonware_glue::stateful::db::{
@@ -61,9 +62,6 @@ use std::{
 
 /// Label this driver reports under.
 const TARGET: &str = "glue-stateful-db-sync";
-
-/// The runtime every set runs under.
-type Runtime = deterministic::Context;
 
 /// The state transition the serving set applies.
 const SERVED_BUMP: u64 = 1;
@@ -673,6 +671,9 @@ async fn run<S: Shape>(
     input: StatefulDbSyncFuzzInput,
     entropy: Vec<u8>,
 ) -> DbSyncReport {
+    // Every set runs under the backend runtime; this driver turns no
+    // suspension on, so its syncs complete in the poll that starts them.
+    let context = YieldingSyncContext::new(context, yielding_sync::turns());
     let mut rng = FuzzRng::new(entropy);
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     let sync_config = SyncEngineConfig {

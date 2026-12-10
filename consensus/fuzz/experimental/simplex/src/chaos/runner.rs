@@ -38,7 +38,10 @@ use crate::{
 };
 use commonware_consensus::{
     Handoff, IndexSubscription as ViewReceiver, Monitor as _,
-    simplex::mocks::{relay, reporter::Reporter},
+    simplex::{
+        elector::Config as ElectorConfig,
+        mocks::{relay, reporter::Reporter},
+    },
     types::{Epoch, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
@@ -195,6 +198,40 @@ impl<P: PublicKey> Connectivity<P> {
     }
 }
 
+/// Judges the voter journal of `mv` at a durable restart, after both of its handles
+/// were aborted and awaited, when syncs suspend (`yielding_sync::turns() > 0`):
+/// `summary` (its retained reporter) must hold nothing that is not durable
+/// ([`invariants::check_reported_votes_durable`]), and the journal must not lose
+/// ground against the read of its previous durable restart
+/// ([`ManagedValidator::advance_journal_frontier`]).
+pub(crate) async fn check_durable_restart<P, R, L>(
+    mv: &mut ManagedValidator<P, R>,
+    summary: &Reporter<deterministic::Context, P::Scheme, L, Sha256Digest>,
+    context: &deterministic::Context,
+) where
+    P: Simplex,
+    R: Clone,
+    L: ElectorConfig<P::Scheme>,
+{
+    if yielding_sync::turns() == 0 {
+        return;
+    }
+    let journaled = journaled_votes::<P>(
+        context
+            .child("durability")
+            .with_attribute("public_key", mv.validator()),
+        mv.scheme(),
+        mv.partition(),
+        // Every durable restart ends in `adopt`, which bumps the generation, so
+        // the pair (`public_key`, generation) names one read per run and depends
+        // only on the run itself.
+        u64::from(mv.generation()),
+    )
+    .await;
+    invariants::check_reported_votes_durable(mv.validator(), summary, &journaled);
+    mv.advance_journal_frontier(&journaled);
+}
+
 /// Durable restart: abort both handles (no-op after a crash), wait `downtime`,
 /// re-register (overwriting mailboxes disconnects the dead incarnation), and
 /// rebuild on the SAME partition with the RETAINED reporter, so the engine
@@ -211,21 +248,8 @@ pub(crate) async fn restart_durable<P: Simplex>(
     downtime: Duration,
 ) {
     lifecycle::abort_tasks(mv).await;
-    if yielding_sync::turns() > 0 {
-        let journaled = journaled_votes::<P>(
-            context
-                .child("durability")
-                .with_attribute("public_key", mv.validator()),
-            mv.scheme(),
-            mv.partition(),
-            // Every durable restart ends in `adopt`, which bumps the generation, so
-            // the pair (`public_key`, generation) names one read per run and depends
-            // only on the run itself.
-            u64::from(mv.generation()),
-        )
-        .await;
-        invariants::check_reported_votes_durable(mv.validator(), mv.reporter().inner(), &journaled);
-    }
+    let reporter = mv.reporter();
+    check_durable_restart(mv, reporter.inner(), context).await;
     if !downtime.is_zero() {
         context.sleep(downtime).await;
     }

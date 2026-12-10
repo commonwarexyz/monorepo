@@ -5,9 +5,14 @@
 //! every [`Blob::sync`], and every [`Blob::write_at`] with [`WriteOptions::SYNC`], return
 //! `Pending` a fixed number of times before the wrapped blob receives the call. An abort that
 //! lands inside that wait leaves the wrapped blob untouched, as a crash during a real sync does.
+//! A [`Blob::start_sync`] returns at once and syncs in a task of its own after the same wait, so
+//! the caller runs on while the sync is in flight, and an abort of the task that owns the blob
+//! drops that sync unmade.
 //!
 //! The number of turns comes from a thread-local mode set with [`scope`]. With zero turns the
-//! wrapper forwards every call in the same poll.
+//! wrapper forwards every call in the same poll. A waiting operation stays ready, so the
+//! deterministic executor never skips idle time while one waits, and every turn costs one
+//! executor iteration, which advances the clock by one cycle.
 
 use commonware_runtime::{
     Blob, BlobVersion, Clock, Error, Handle, IoBufs, IoBufsMut, Metrics, Name, ReadOptions,
@@ -17,7 +22,7 @@ use commonware_runtime::{
 };
 use governor::clock::{Clock as GovernorClock, ReasonablyRealtime};
 use rand::{TryCryptoRng, TryRng};
-use std::{cell::Cell, future::Future, ops::RangeInclusive, time::SystemTime};
+use std::{cell::Cell, future::Future, ops::RangeInclusive, sync::Arc, time::SystemTime};
 
 /// Scheduler turns a durability operation waits before it reaches the wrapped blob, in the
 /// drivers that turn the mode on.
@@ -189,8 +194,11 @@ impl<E: Spawner> Spawner for YieldingSyncContext<E> {
     }
 }
 
-impl<E: Storage> Storage for YieldingSyncContext<E> {
-    type Blob = YieldingSyncBlob<E::Blob>;
+impl<E> Storage for YieldingSyncContext<E>
+where
+    E: Storage + Spawner,
+{
+    type Blob = YieldingSyncBlob<E::Blob, E>;
 
     async fn open_versioned(
         &self,
@@ -199,9 +207,12 @@ impl<E: Storage> Storage for YieldingSyncContext<E> {
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        // Only a blob that defers its started syncs needs a context to spawn them from.
+        let context = (self.turns > 0).then(|| self.inner.child("yielding_sync"));
         Ok((
             YieldingSyncBlob {
-                inner,
+                inner: Arc::new(inner),
+                context,
                 turns: self.turns,
             },
             len,
@@ -222,20 +233,39 @@ impl<E: Storage> Storage for YieldingSyncContext<E> {
 ///
 /// [`Blob::sync`] and a [`Blob::write_at`] whose options contain [`WriteOptions::SYNC`] return
 /// `Pending` exactly `turns` times before the wrapped blob receives any call; a future dropped
-/// during that wait makes no call. Every other method, `start_sync` included, forwards at once.
-pub struct YieldingSyncBlob<B> {
-    inner: B,
+/// during that wait makes no call.
+///
+/// With `turns > 0`, [`Blob::start_sync`] completes in the poll that starts it: it spawns a task
+/// from a child of the context the blob was opened with, and that task waits `turns` turns and then
+/// calls [`Blob::sync`] on the wrapped blob. The returned handle resolves with that sync's
+/// result, and the task runs on when the handle is dropped. The task is a descendant of the task
+/// that owns the opening context, so aborting that task drops a sync still waiting, and the
+/// wrapped blob stays unsynced. With `turns == 0` it forwards to the wrapped blob's `start_sync`.
+///
+/// Every other method forwards at once.
+pub struct YieldingSyncBlob<B, E> {
+    inner: Arc<B>,
+    context: Option<E>,
     turns: u32,
 }
 
-impl<B> YieldingSyncBlob<B> {
-    /// Wraps `inner`; its durability operations wait `turns` turns.
-    pub const fn new(inner: B, turns: u32) -> Self {
-        Self { inner, turns }
+impl<B, E> YieldingSyncBlob<B, E> {
+    /// Wraps `inner`; its durability operations wait `turns` turns, and a started sync runs in a
+    /// task spawned from a child of `context`.
+    pub fn new(inner: B, context: E, turns: u32) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            context: Some(context),
+            turns,
+        }
     }
 }
 
-impl<B: Blob> Blob for YieldingSyncBlob<B> {
+impl<B, E> Blob for YieldingSyncBlob<B, E>
+where
+    B: Blob,
+    E: Spawner,
+{
     async fn read_at_buf(
         &self,
         offset: u64,
@@ -277,7 +307,16 @@ impl<B: Blob> Blob for YieldingSyncBlob<B> {
     }
 
     async fn start_sync(&self) -> Handle<()> {
-        self.inner.start_sync().await
+        let Some(context) = self.context.as_ref().filter(|_| self.turns > 0) else {
+            return self.inner.start_sync().await;
+        };
+        let inner = self.inner.clone();
+        let turns = self.turns;
+        let sync = context.child("start_sync").spawn(move |_| async move {
+            suspend(turns).await;
+            inner.sync().await
+        });
+        Handle::from_future(async move { sync.await? })
     }
 }
 
@@ -286,7 +325,7 @@ mod tests {
     use super::*;
     use commonware_runtime::{Runner as _, deterministic};
     use futures::poll;
-    use std::{panic, pin::pin, sync::Arc, task::Poll};
+    use std::{panic, pin::pin, task::Poll, time::Duration};
 
     /// Polls `future` to completion and returns how many times it was `Pending`.
     async fn pendings<F: Future>(future: F) -> (usize, F::Output) {
@@ -305,7 +344,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             for turns in [0u32, 1, 2, 32] {
                 let (inner, _) = context.open("yielding", b"blob").await.unwrap();
-                let blob = YieldingSyncBlob::new(inner, turns);
+                let blob = YieldingSyncBlob::new(inner, context.child("blob"), turns);
                 let (waits, result) =
                     pendings(blob.write_at(0, b"abcd".to_vec(), WriteOptions::SYNC)).await;
                 result.unwrap();
@@ -333,7 +372,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let (inner, _) = context.open("yielding", b"blob").await.unwrap();
             let inner = Arc::new(inner);
-            let blob = YieldingSyncBlob::new(inner.clone(), 2);
+            let blob = YieldingSyncBlob::new(inner.clone(), context.child("blob"), 2);
             {
                 let mut write = pin!(blob.write_at(0, b"abcd".to_vec(), WriteOptions::SYNC));
                 assert!(poll!(write.as_mut()).is_pending());
@@ -345,6 +384,92 @@ mod tests {
             assert!(
                 inner.read_at(0, 4, ReadOptions::default()).await.is_err(),
                 "a dropped wait must not reach the wrapped blob"
+            );
+        });
+    }
+
+    /// Reads the durable content of `name` through a fresh open, once every task that held the
+    /// blob has dropped it.
+    async fn durable(context: &deterministic::Context, name: &[u8]) -> Vec<u8> {
+        for _ in 0..16 {
+            match context.open("yielding", name).await {
+                Ok((blob, len)) => {
+                    let read = blob
+                        .read_at(0, len as usize, ReadOptions::default())
+                        .await
+                        .unwrap();
+                    return read.coalesce().as_ref().to_vec();
+                }
+                Err(Error::BlobAlreadyOpen(..)) => reschedule().await,
+                Err(error) => panic!("reopen failed: {error}"),
+            }
+        }
+        panic!("blob still open after 16 passes");
+    }
+
+    #[test]
+    fn start_sync_returns_at_once_and_syncs_after_the_turns() {
+        deterministic::Runner::default().start(|context| async move {
+            for (turns, name) in [(0u32, b"zero".as_slice()), (1, b"one"), (32, b"many")] {
+                let (inner, _) = context.open("yielding", name).await.unwrap();
+                let blob = YieldingSyncBlob::new(inner, context.child("blob"), turns);
+                blob.write_at(0, b"abcd".to_vec(), WriteOptions::default())
+                    .await
+                    .unwrap();
+                let started = context.current();
+                let (waits, handle) = pendings(blob.start_sync()).await;
+                assert_eq!(waits, 0, "start_sync, turns {turns}");
+                handle.await.unwrap();
+                // Each turn is one executor iteration, so one cycle of the clock.
+                let elapsed = context.current().duration_since(started).unwrap();
+                assert!(
+                    elapsed >= Duration::from_millis(u64::from(turns))
+                        && elapsed <= Duration::from_millis(u64::from(turns) + 2),
+                    "turns {turns} took {elapsed:?}"
+                );
+                drop(blob);
+                assert_eq!(durable(&context, name).await, b"abcd", "turns {turns}");
+            }
+        });
+    }
+
+    #[test]
+    fn dropped_start_sync_handle_still_syncs() {
+        deterministic::Runner::default().start(|context| async move {
+            let (inner, _) = context.open("yielding", b"blob").await.unwrap();
+            let blob = YieldingSyncBlob::new(inner, context.child("blob"), 4);
+            blob.write_at(0, b"abcd".to_vec(), WriteOptions::default())
+                .await
+                .unwrap();
+            drop(blob.start_sync().await);
+            drop(blob);
+            let content = durable(&context, b"blob").await;
+            assert_eq!(content, b"abcd");
+        });
+    }
+
+    #[test]
+    fn aborted_owner_drops_a_waiting_start_sync() {
+        deterministic::Runner::default().start(|context| async move {
+            let (started, mut started_rx) = futures::channel::mpsc::unbounded();
+            let owner = context.child("owner").spawn(move |owner| async move {
+                let storage = YieldingSyncContext::new(owner.child("storage"), 1_000);
+                let (blob, _) = storage.open("yielding", b"blob").await.unwrap();
+                blob.write_at(0, b"abcd".to_vec(), WriteOptions::default())
+                    .await
+                    .unwrap();
+                let handle = blob.start_sync().await;
+                started.unbounded_send(()).unwrap();
+                handle.await.unwrap();
+                futures::future::pending::<()>().await;
+            });
+            futures::StreamExt::next(&mut started_rx).await.unwrap();
+            owner.abort();
+            assert!(owner.await.is_err());
+            let content = durable(&context, b"blob").await;
+            assert!(
+                content.is_empty(),
+                "an aborted start_sync must leave the blob unsynced"
             );
         });
     }

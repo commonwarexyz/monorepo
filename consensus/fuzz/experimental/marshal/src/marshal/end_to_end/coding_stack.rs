@@ -50,6 +50,7 @@ use commonware_consensus_fuzz_core::{
     clog,
     continuation::{MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     simplex::Simplex,
+    yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_cryptography::{
     Digest as _, Digested, Digestible, Hasher, Sha256,
@@ -565,7 +566,10 @@ where
     ));
 
     let finalizations_by_height = immutable::Archive::init(
-        context.child("finalizations_by_height"),
+        YieldingSyncContext::new(
+            context.child("finalizations_by_height"),
+            yielding_sync::turns(),
+        ),
         immutable::Config {
             metadata_partition: format!(
                 "{}-finalizations-by-height-metadata",
@@ -604,7 +608,7 @@ where
     .await
     .expect("failed to initialize finalizations by height archive");
     let finalized_blocks = immutable::Archive::init(
-        context.child("finalized_blocks"),
+        YieldingSyncContext::new(context.child("finalized_blocks"), yielding_sync::turns()),
         immutable::Config {
             metadata_partition: format!("{}-finalized-blocks-metadata", config.partition_prefix),
             freezer_table_partition: format!(
@@ -638,7 +642,7 @@ where
     .expect("failed to initialize finalized blocks archive");
 
     let (actor, mailbox, floor) = Actor::init(
-        context.child("actor"),
+        YieldingSyncContext::new(context.child("actor"), yielding_sync::turns()),
         finalizations_by_height,
         finalized_blocks,
         config,
@@ -1080,7 +1084,7 @@ where
     X: Blocker<PublicKey = PublicKeyOf<P>>,
 {
     let engine = Engine::new(
-        context.child("engine"),
+        YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
         config::Config {
             blocker,
             scheme,

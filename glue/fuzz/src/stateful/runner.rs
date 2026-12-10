@@ -573,7 +573,10 @@ where
         cluster: &Cluster<M>,
         downtime: Duration,
     ) {
+        // Wait until every task of the old engine is gone, and with it every
+        // sync it started, before the same partitions reopen.
         self.handle.abort();
+        let _ = (&mut self.handle).await;
         commonware_runtime::Clock::sleep(context, downtime).await;
         self.handle = spawn::<B, M, EC>(
             context,
@@ -717,6 +720,7 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
     let (retention_checks, prunes) =
         invariants::check_retention(&correct, retention_window::<B, M>(prune, genesis));
     let (sync_starts, synced_nodes) = invariants::check_state_sync(&correct);
+    invariants::check_durability_bracket(&correct, MAX_PENDING_ACKS.get());
     let (chain_heights, unlinked_anchors) =
         invariants::check_chain_of_blocks(&correct, genesis.digest());
     let counts = Counts {

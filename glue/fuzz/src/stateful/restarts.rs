@@ -18,6 +18,7 @@ use super::{
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
     stack::round_robin,
+    yielding_sync,
 };
 use commonware_consensus::types::View;
 use commonware_macros::select;
@@ -53,6 +54,8 @@ pub(super) fn execute<B: Backend>(
 ) -> RunReport {
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    // Every engine restarts, so its syncs wait and a crash can land in one.
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     deterministic::Runner::new(config).start(|context| run::<B>(context, target, input, entropy))
 }
 

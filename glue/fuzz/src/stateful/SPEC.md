@@ -419,6 +419,9 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 3. **Measurement.** The run ends when every correct node applies the required heights or the bounded
    timeout expires. I1-I4 and I9 are checked using the same observations and predicates as
    before. A stalled run is not a liveness failure.
+4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
+   storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
+   task before the partitions reopen; I13 is checked.
 
 ### 7.3 Probe target
 
@@ -446,6 +449,8 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 4. **Measurement.** The run ends when every node, the joiner included, has applied the required
    heights, or the bounded timeout expires. I1-I4, I9, and I10 are checked. A joiner whose
    sync stalls because the serving nodes pruned what it needed is a healthy timeout.
+5. **Durability.** As in §7.2: syncs wait 16 scheduler turns, a restart awaits the aborted
+   engine, and I13 is checked.
 
 ### 7.5 Database-set target
 
@@ -555,6 +560,28 @@ and to every cluster target.
   database resolver handed to the network in a cluster target MUST fit
   `stateful::db::p2p::max_payload_size` for the resolver's configuration. An application sizes
   its network from these limits, so a larger payload is one the network refuses.
+- **I13 — Durability bracket across a restart.** In the restart, database-adapter, and state-sync
+  targets, at every start after the first that does not choose peer state sync, the node MUST
+  resume at or above what was durable and at or below what was in flight. `Applied` is recorded
+  before the database's durability barrier and before the acknowledgement, so it is in flight,
+  not durable; genesis (height 0) is acknowledged through redelivery without being applied.
+  `marshal_durable` is the higher of the previous start's recovered marshal processed height and,
+  when the previous incarnation did not sync and was delivered strictly more than
+  `W = MAX_PENDING_ACKS` distinct heights, its `(len - W)`-th delivered height; `min_durable` is
+  the higher of `marshal_durable` and the previous start's sync height. The sync height is the
+  stateful actor's own record, which it may persist before marshal syncs the matching
+  acknowledgement (genesis when nothing was processed, or a completed peer sync), so it bounds
+  the pair but not marshal alone. The higher of the start's sync height and marshal processed
+  height MUST be at least `min_durable`, and the marshal processed height MUST be at least
+  `marshal_durable`. The sync anchor is this start's sync height when the previous start chose
+  peer state sync (a sync acknowledges the blocks its anchor covers without applying them). If
+  the node was never delivered a block, the previous start carried no sync height and this start
+  has no sync anchor, the marshal processed height MUST be absent and the sync height at most 0,
+  and there is no `max_inflight`. Otherwise `max_inflight` is the highest of the previous start's
+  sync height, the sync anchor, every height applied before the start, and 0; the marshal
+  processed height and the sync height MUST be at most `max_inflight`. The first delivery after
+  the start MUST be at least `marshal_durable + 1`, or 0 when `marshal_durable` is absent, and at
+  most `max_inflight + 1`, or 0 when there is no `max_inflight`.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;

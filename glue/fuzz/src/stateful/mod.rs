@@ -55,6 +55,8 @@
 //!   marshal with, shared with the DKG probe driver.
 //! - `invariants` records what each engine delivered, committed, and verified,
 //!   and holds the checks.
+//! - `yielding_sync` wraps every engine's storage so the restart drivers can
+//!   crash a node while a sync is in flight.
 
 // A target-specific feature deliberately leaves shared generic support unused.
 #![cfg_attr(not(feature = "stateful-all"), allow(dead_code))]
@@ -91,6 +93,7 @@ mod state_sync;
     feature = "stateful-cert-mock-twins-coding"
 ))]
 mod twins;
+mod yielding_sync;
 
 use commonware_consensus::simplex::{mocks::scheme::Scheme as MockScheme, types::Context};
 use commonware_cryptography::{ed25519, sha256};

@@ -1,7 +1,11 @@
 //! Fuzz driver for marshal with prunable finalized archives.
 
 use crate::{
-    marshal::end_to_end::twins::{PublicKeyOf, SchemeOf},
+    marshal::end_to_end::{
+        invariants::{backpressure_floor, max_acked},
+        node_task,
+        twins::{PublicKeyOf, SchemeOf},
+    },
     scenarios::recording_resolver::{RecordingResolver, init_injectable},
 };
 use arbitrary::Arbitrary;
@@ -28,7 +32,11 @@ use commonware_consensus::{
     simplex::types::{Activity, Finalization, Finalize, Proposal},
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
-use commonware_consensus_fuzz_core::{SimplexCertificateMock, simplex::Simplex as _};
+use commonware_consensus_fuzz_core::{
+    SimplexCertificateMock,
+    simplex::Simplex as _,
+    yielding_sync::{self, YieldingSyncContext},
+};
 use commonware_cryptography::{
     Digested, Digestible,
     certificate::{ConstantProvider, Verifier as _},
@@ -38,7 +46,7 @@ use commonware_p2p::{Recipients, simulated::Oracle};
 use commonware_parallel::Sequential;
 use commonware_resolver::Outcome;
 use commonware_runtime::{
-    Clock, Handle, Runner, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock, Handle, Runner, Supervisor as _, buffer::paged::CacheRef, deterministic, reschedule,
     telemetry::metrics::histogram::Timed,
 };
 use commonware_storage::{
@@ -48,6 +56,7 @@ use commonware_storage::{
 use commonware_utils::{FuzzRng, NZU64, NZUsize, non_empty, vec::NonEmptyVec};
 use futures::StreamExt as _;
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     sync::{
         Arc,
@@ -103,10 +112,13 @@ impl Reporter for StoreApplication {
 
 /// Certificate-mock port of the harness prunable-validator setup: identical
 /// wiring, with the BLS scheme replaced by the certificate mock and the
-/// resolver built around a handler the harness keeps.
-#[allow(clippy::type_complexity)]
+/// resolver built around a handler the harness keeps. The archives and the
+/// actor run under `storage`, so aborting the task that owns it stops every
+/// sync they started; the last element is the height the actor starts from.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 async fn setup_prunable_validator_cert_mock(
     context: deterministic::Context,
+    storage: deterministic::Context,
     oracle: &Oracle<K, deterministic::Context>,
     validator: K,
     schemes: &[CertScheme],
@@ -119,6 +131,7 @@ async fn setup_prunable_validator_cert_mock(
     StoreApplication,
     Handle<()>,
     StoreResolver,
+    Option<Height>,
 ) {
     let control = oracle.control(validator.clone());
     let provider = ConstantProvider::new(schemes[0].clone());
@@ -129,7 +142,7 @@ async fn setup_prunable_validator_cert_mock(
         mailbox_size: MAILBOX_SIZE,
         view_retention: VIEW_RETENTION,
         max_repair: NZUsize!(10),
-        max_pending_acks: NZUsize!(1),
+        max_pending_acks: MAX_PENDING_ACKS,
         block_codec_config: (),
         partition_prefix: partition_prefix.to_string(),
         prunable_items_per_section: NZU64!(10),
@@ -162,7 +175,10 @@ async fn setup_prunable_validator_cert_mock(
     broadcast_engine.start(network);
 
     let finalizations_by_height = prunable::Archive::init(
-        context.child("finalizations_by_height"),
+        YieldingSyncContext::new(
+            storage.child("finalizations_by_height"),
+            yielding_sync::turns(),
+        ),
         prunable::Config {
             translator: EightCap,
             metadata_partition: format!("{partition_prefix}-finalizations-by-height-metadata"),
@@ -181,7 +197,7 @@ async fn setup_prunable_validator_cert_mock(
     .expect("failed to initialize finalizations by height archive");
 
     let finalized_blocks = prunable::Archive::init(
-        context.child("finalized_blocks"),
+        YieldingSyncContext::new(storage.child("finalized_blocks"), yielding_sync::turns()),
         prunable::Config {
             translator: EightCap,
             metadata_partition: format!("{partition_prefix}-finalized-blocks-metadata"),
@@ -199,8 +215,8 @@ async fn setup_prunable_validator_cert_mock(
     .await
     .expect("failed to initialize finalized blocks archive");
 
-    let (actor, mailbox, _) = Actor::init(
-        context.child("actor"),
+    let (actor, mailbox, floor) = Actor::init(
+        YieldingSyncContext::new(storage.child("actor"), yielding_sync::turns()),
         finalizations_by_height,
         finalized_blocks,
         config,
@@ -217,7 +233,144 @@ async fn setup_prunable_validator_cert_mock(
         )
     };
 
-    (mailbox, buffer, application, handle, resolver)
+    let processed = floor.processed().map(|processed| processed.height());
+    (mailbox, buffer, application, handle, resolver, processed)
+}
+
+/// What the driver knows of the actor's durable state, across restarts.
+#[derive(Debug, Default)]
+struct RestartLedger {
+    /// Every height an application was handed, with its block's digest.
+    delivered: BTreeMap<Height, D>,
+    /// The highest height an application acknowledged.
+    max_acked: Option<Height>,
+    /// The parent of the highest floor anchor the driver set: a floor moves the
+    /// processed height to just below its anchor with no acknowledgement.
+    max_floor: Option<Height>,
+    /// The highest height the driver asked to prune below (an archive keeps
+    /// that height). A floor prunes below its anchor's parent.
+    max_prune: Option<Height>,
+    /// The highest processed height known durable: the actor answered or
+    /// recovered it (it answers only a synced height, and never lowers it), or
+    /// a stopped incarnation's backpressure implies it.
+    durable: Option<Height>,
+}
+
+impl RestartLedger {
+    /// Asks the actor for its processed height and records the answer as
+    /// durable.
+    async fn processed(&mut self, mailbox: &Mailbox<CertScheme, StoreVariant>) -> Option<Height> {
+        let processed = mailbox
+            .get_processed()
+            .await
+            .map(|processed| processed.height());
+        self.durable = self.durable.max(processed);
+        processed
+    }
+
+    fn prune(&mut self, height: Height) {
+        self.max_prune = self.max_prune.max(Some(height));
+    }
+
+    fn floor(&mut self, anchor: Height) {
+        let parent = Height::new(anchor.get().saturating_sub(1));
+        self.max_floor = self.max_floor.max(Some(parent));
+        self.prune(parent);
+    }
+
+    /// Records what the application of a stopped actor was handed and
+    /// acknowledged, and the processed height its backpressure implies.
+    ///
+    /// Invariant: store_delivered_blocks_survive (redelivery). A height is
+    /// finalized once, so a height handed again after a restart carries the
+    /// same block.
+    fn stopped(&mut self, application: &StoreApplication) {
+        self.record(
+            application.inner.delivered(),
+            application.inner.pending_ack_heights().len(),
+        );
+    }
+
+    /// [`Self::stopped`] for an application handed `delivered` (in order) that
+    /// left the last `pending` of them unacknowledged.
+    fn record(&mut self, delivered: Vec<(Height, D)>, pending: usize) {
+        self.max_acked = self.max_acked.max(max_acked(&delivered, pending));
+        self.durable = self
+            .durable
+            .max(backpressure_floor(&delivered, MAX_PENDING_ACKS));
+        for (height, digest) in delivered {
+            if let Some(earlier) = self.delivered.insert(height, digest) {
+                assert_eq!(
+                    earlier,
+                    digest,
+                    "Invariant violation: the store actor handed another block at height {} \
+                     than before",
+                    height.get(),
+                );
+            }
+        }
+    }
+
+    /// Invariant: store_restart_bracket
+    ///
+    /// The restarted actor starts from a processed height at or above the
+    /// durable one (the highest any earlier actor answered or recovered, or a
+    /// stopped incarnation's backpressure implies), and at or below the highest
+    /// height an application acknowledged, a floor reached, or that durable
+    /// height. Returns the durable height.
+    fn check_processed(&mut self, after: Option<Height>) -> Option<Height> {
+        let before = self.durable;
+        assert!(
+            after >= before,
+            "Invariant violation: the restarted store actor starts from processed height \
+             {:?}, below the durable processed height {:?} before the restart",
+            after.map(Height::get),
+            before.map(Height::get),
+        );
+        let highest = before.max(self.max_acked).max(self.max_floor);
+        assert!(
+            after <= highest,
+            "Invariant violation: the restarted store actor starts from processed height \
+             {:?}, above every acknowledged delivery ({:?}), floor anchor ({:?}) and the \
+             durable processed height before the restart ({:?})",
+            after.map(Height::get),
+            self.max_acked.map(Height::get),
+            self.max_floor.map(Height::get),
+            before.map(Height::get),
+        );
+        self.durable = after;
+        before
+    }
+
+    /// Invariant: store_delivered_blocks_survive
+    ///
+    /// A block is handed to the application only after a sync covers it, so
+    /// every delivered height above genesis and at or above every prune
+    /// request is still served by height, with the same digest, after a
+    /// restart.
+    async fn check_blocks(&self, mailbox: &Mailbox<CertScheme, StoreVariant>) -> Vec<Height> {
+        let lowest = self.max_prune.unwrap_or_default().max(Height::new(1));
+        let mut survived = Vec::new();
+        for (&height, &digest) in self.delivered.range(lowest..) {
+            let Some(block) = mailbox.get_block(height).await else {
+                panic!(
+                    "Invariant violation: the restarted store actor lost the block it \
+                     delivered at height {} (prune requests reach {:?})",
+                    height.get(),
+                    self.max_prune.map(Height::get),
+                );
+            };
+            assert_eq!(
+                block.digest(),
+                digest,
+                "Invariant violation: the restarted store actor serves another block at \
+                 delivered height {}",
+                height.get(),
+            );
+            survived.push(height);
+        }
+        survived
+    }
 }
 
 const NUM_BLOCKS: u64 = 16;
@@ -226,6 +379,9 @@ const FORCED_OPS: usize = 29;
 /// its meaning.
 const MAX_OPS: usize = 98;
 const EVENT_SETTLE: Duration = Duration::from_millis(20);
+/// Blocks the actor hands the application before it waits for an
+/// acknowledgement.
+const MAX_PENDING_ACKS: NonZeroUsize = NZUsize!(1);
 /// Views of verified blocks the actor keeps below an earlier finalization.
 const VIEW_RETENTION: ViewDelta = ViewDelta::new(10);
 /// How long one ancestry step may wait for the next block.
@@ -238,6 +394,10 @@ const MAX_ANCESTRY_STEPS: usize = NUM_BLOCKS as usize + 2;
 const MAILBOX_SIZE: NonZeroUsize = NZUsize!(100);
 /// Settle periods the driver waits for a block the actor owes the application.
 const DISPATCH_STEPS: usize = 5;
+/// Turns each sync of the actor's archives waits. Every turn is one executor
+/// iteration, and so one millisecond of the runtime's clock: two chained syncs
+/// still fit in one `EVENT_SETTLE`, so the driver's timed waits hold.
+const STORE_SYNC_TURNS: u32 = 8;
 
 fn block_idx(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<u8> {
     u.int_in_range(0..=((NUM_BLOCKS - 1) as u8))
@@ -336,7 +496,12 @@ pub enum StoreOp {
         block_idx: u8,
         annotation: DeliverAnnotation,
     },
-    Restart,
+    /// Stops the actor and reopens its archives. A graceful restart first lets
+    /// the actor drain its mailbox for one settle period; an `abrupt` one stops
+    /// it at once, so a sync it started may not finish.
+    Restart {
+        abrupt: bool,
+    },
     ObserveApplication,
     DirectPutBlock {
         block_idx: u8,
@@ -490,7 +655,8 @@ impl Arbitrary<'_> for StoreOp {
                 block_idx: block_idx(u)?,
                 clamp: u.arbitrary()?,
             },
-            92..=96 => Self::Restart,
+            92..=94 => Self::Restart { abrupt: false },
+            95..=96 => Self::Restart { abrupt: true },
             97..=101 => Self::ObserveApplication,
             102..=109 => Self::DirectPutBlock {
                 block_idx: block_idx(u)?,
@@ -630,7 +796,7 @@ impl Arbitrary<'_> for MarshalActorStoreInput {
             StoreOp::DirectLastCertificate,
             StoreOp::DirectPruneCertificates { block_idx: 15 },
             StoreOp::DirectPutCertificate { block_idx: 0 },
-            StoreOp::Restart,
+            StoreOp::Restart { abrupt: false },
             StoreOp::ObserveApplication,
             StoreOp::GetVerified { block_idx: 0 },
             StoreOp::Ancestry {
@@ -758,6 +924,9 @@ impl StoreModel {
 pub(crate) struct StoreHooks {
     /// Leaves `verified_ever` unset for this block index after its seed.
     pub(crate) suppress_verified_ever: Option<usize>,
+    /// Before each restart's checks, records a delivery of this height with
+    /// this digest, as if the application had been handed it.
+    pub(crate) forge_delivery: Option<(Height, D)>,
 }
 
 /// How an `Ancestry` walk ended.
@@ -808,6 +977,15 @@ pub(crate) enum StoreEvent {
     VerifiedQuery {
         round: Round,
         returned: Option<D>,
+    },
+    /// A restart passed its checks: the processed height answered before it
+    /// and the one the new actor starts from, and the delivered heights it
+    /// found again.
+    Restarted {
+        abrupt: bool,
+        before: Option<Height>,
+        after: Option<Height>,
+        survived: Vec<Height>,
     },
 }
 
@@ -874,9 +1052,12 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
     let hooks = hooks.clone();
+    // Every input restarts the actor, so its syncs always suspend.
+    let _suspend = yielding_sync::scope(STORE_SYNC_TURNS);
 
     executor.start(|mut context| async move {
         let mut trace = StoreTrace::default();
+        let mut ledger = RestartLedger::default();
         let mut model = StoreModel::default();
         let mut newest_floor: Option<View> = None;
         let (participants, schemes) =
@@ -934,8 +1115,10 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
         .await
         .expect("failed to initialize direct blocks archive");
 
+        let (mut node, storage) = node_task(&context).await;
         let setup = setup_prunable_validator_cert_mock(
             context.child("validator"),
+            storage,
             &oracle,
             validator.clone(),
             &schemes,
@@ -959,11 +1142,16 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
         trace.record(|| StoreEvent::TimedRegistered { label: "ancestry" });
         let clock = Arc::new(ancestry_context);
 
-        let steps = input.ops.into_iter().flat_map(|op| match op {
-            StoreOp::LagFloor { waiting } => lag_floor_steps(waiting),
-            op => vec![op],
-        });
-        for (op_index, op) in steps.enumerate() {
+        let mut steps = input
+            .ops
+            .into_iter()
+            .flat_map(|op| match op {
+                StoreOp::LagFloor { waiting } => lag_floor_steps(waiting),
+                op => vec![op],
+            })
+            .enumerate()
+            .peekable();
+        while let Some((op_index, op)) = steps.next() {
             match op {
                 StoreOp::LagFloor { .. } => unreachable!("expanded into its steps"),
                 StoreOp::SeedBlock { block_idx } => {
@@ -986,10 +1174,10 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                     if newest_floor.is_some_and(|floor| floor <= view)
                         && application.inner.pending_ack_heights().is_empty()
                     {
-                        let processed = mailbox
-                            .get_processed()
+                        let processed = ledger
+                            .processed(&mailbox)
                             .await
-                            .map_or(Height::zero(), |processed| processed.height());
+                            .unwrap_or_else(Height::zero);
                         if block.height() <= processed
                             && mailbox.get_block(&block.digest()).await.is_some()
                             && mailbox.get_block(processed.next()).await.is_some()
@@ -1004,10 +1192,10 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                         let mut resumed = false;
                         for _ in 0..DISPATCH_STEPS {
                             context.sleep(EVENT_SETTLE).await;
-                            let now = mailbox
-                                .get_processed()
+                            let now = ledger
+                                .processed(&mailbox)
                                 .await
-                                .map_or(Height::zero(), |processed| processed.height());
+                                .unwrap_or_else(Height::zero);
                             if now > processed || application.inner.delivered().len() > delivered {
                                 resumed = true;
                                 break;
@@ -1087,12 +1275,13 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                 StoreOp::Prune { block_idx, clamp } => {
                     let mut height = Height::new(block_index(block_idx) as u64 + 1);
                     if clamp {
-                        let processed = mailbox
-                            .get_processed()
+                        let processed = ledger
+                            .processed(&mailbox)
                             .await
-                            .map_or(Height::zero(), |processed| processed.height());
+                            .unwrap_or_else(Height::zero);
                         height = height.min(processed);
                     }
+                    ledger.prune(height);
                     mailbox.prune(height);
                 }
                 StoreOp::SetFloor {
@@ -1107,6 +1296,7 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                     };
                     model.finalization(block_index(block_idx), finalization.round());
                     newest_floor = newest_floor.max(Some(finalization.round().view()));
+                    ledger.floor(block.height());
                     mailbox.set_floor(finalization);
                 }
                 StoreOp::HintFinalized { block_idx, targets } => {
@@ -1119,8 +1309,12 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                         let idx = (start + i) % NUM_BLOCKS as usize;
                         let height = canonical[idx].height();
                         match i % 8 {
-                            5 => mailbox.prune(height),
+                            5 => {
+                                ledger.prune(height);
+                                mailbox.prune(height);
+                            }
                             6 => {
+                                ledger.floor(height);
                                 model.finalization(idx, finalizations[idx].round());
                                 newest_floor =
                                     newest_floor.max(Some(finalizations[idx].round().view()));
@@ -1180,10 +1374,10 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                         .fetches()
                         .iter()
                         .any(|(fetched, _)| *fetched == key);
-                    let processed_before = mailbox
-                        .get_processed()
+                    let processed_before = ledger
+                        .processed(&mailbox)
                         .await
-                        .map_or(Height::zero(), |processed| processed.height());
+                        .unwrap_or_else(Height::zero);
                     let held_before = mailbox.get_block(&block.digest()).await.is_some();
                     let verdict = if requested {
                         let verdict = resolver.deliver(
@@ -1211,10 +1405,10 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                         // served by digest; one at or below the floor is not
                         // admitted.
                         let returned = mailbox.get_block(&block.digest()).await;
-                        let processed = mailbox
-                            .get_processed()
+                        let processed = ledger
+                            .processed(&mailbox)
                             .await
-                            .map_or(Height::zero(), |processed| processed.height());
+                            .unwrap_or_else(Height::zero);
                         if block.height() > processed {
                             let returned =
                                 returned.expect("delivered block above the floor is held");
@@ -1228,17 +1422,35 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                         }
                     }
                 }
-                StoreOp::Restart => {
+                StoreOp::Restart { abrupt } => {
+                    // An abrupt restart asks the actor nothing: an answer waits
+                    // for the syncs the actor is in, so asking would let them
+                    // finish before the abort.
+                    if !abrupt {
+                        ledger.processed(&mailbox).await;
+                    }
                     drop(mailbox);
-                    drop(application);
-                    // Let the actor exit on its closed mailbox, then abort it if it is
-                    // still busy so its archives are released before the same
-                    // partitions reopen.
-                    context.sleep(EVENT_SETTLE).await;
+                    if !abrupt {
+                        // Let the actor exit on its closed mailbox before it is
+                        // aborted.
+                        context.sleep(EVENT_SETTLE).await;
+                    }
+                    // Stop the actor and every sync its archives started, so the
+                    // same partitions reopen with only what was synced.
+                    node.abort();
                     actor_handle.abort();
                     let _ = actor_handle.await;
+                    let _ = node.await;
+                    // The executor drops the node's aborted tasks in one more pass.
+                    reschedule().await;
+                    ledger.stopped(&application);
+                    ledger.delivered.extend(hooks.forge_delivery);
+                    drop(application);
+                    let storage;
+                    (node, storage) = node_task(&context).await;
                     let setup = setup_prunable_validator_cert_mock(
                         context.child("validator_restart"),
+                        storage,
                         &oracle,
                         validator.clone(),
                         &schemes,
@@ -1251,13 +1463,21 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                     mailbox = setup.0;
                     actor_handle = setup.3;
                     resolver = setup.4;
+                    let durable = ledger.check_processed(setup.5);
+                    let survived = ledger.check_blocks(&mailbox).await;
+                    trace.record(|| StoreEvent::Restarted {
+                        abrupt,
+                        before: durable,
+                        after: setup.5,
+                        survived,
+                    });
                     model.verified_since_restart = [false; NUM_BLOCKS as usize];
                     newest_floor = None;
                 }
                 StoreOp::ObserveApplication => {
                     let _ = application.inner.tip();
                     let _ = application.inner.blocks();
-                    let _ = mailbox.get_processed().await;
+                    ledger.processed(&mailbox).await;
                 }
                 StoreOp::DirectPutBlock { block_idx } => {
                     let block = canonical[block_index(block_idx)].clone();
@@ -1553,7 +1773,11 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                 op: op_index,
                 model: model.clone(),
             });
-            context.sleep(EVENT_SETTLE).await;
+            // An abrupt restart lands on whatever the last operation left in
+            // flight.
+            if !matches!(steps.peek(), Some((_, StoreOp::Restart { abrupt: true }))) {
+                context.sleep(EVENT_SETTLE).await;
+            }
         }
         trace.release_clocks();
         trace
@@ -1619,6 +1843,225 @@ mod tests {
                     "selector {selector}, byte {waiting}: {op:?}"
                 );
             }
+        }
+    }
+
+    /// One restart of a run: whether it was abrupt, the processed height before
+    /// and after it, and the delivered heights whose blocks it found.
+    type RestartRow = (bool, Option<u64>, Option<u64>, Vec<u64>);
+
+    /// The restarts of a run and what their checks found.
+    fn restarts(events: &[StoreEvent]) -> Vec<RestartRow> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StoreEvent::Restarted {
+                    abrupt,
+                    before,
+                    after,
+                    survived,
+                } => Some((
+                    *abrupt,
+                    before.map(Height::get),
+                    after.map(Height::get),
+                    survived.iter().map(|height| height.get()).collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Finalizes blocks 1..=4, then restarts abruptly one mailbox round trip
+    /// after the last report, while its sync is in flight; holds
+    /// acknowledgements, finalizes blocks 5..=6 and restarts abruptly the same
+    /// way; then a clamped prune and a graceful restart.
+    fn bracket_ops() -> Vec<StoreOp> {
+        let mut ops = seeds(0..=3);
+        ops.extend(finalizations(0..=3));
+        ops.push(StoreOp::GetBlock {
+            block_idx: 3,
+            by_digest: true,
+        });
+        ops.push(StoreOp::Restart { abrupt: true });
+        ops.push(StoreOp::HoldAcks { hold: true });
+        ops.extend(seeds(4..=5));
+        ops.extend(finalizations(4..=5));
+        ops.push(StoreOp::GetBlock {
+            block_idx: 5,
+            by_digest: true,
+        });
+        ops.push(StoreOp::Restart { abrupt: true });
+        ops.push(StoreOp::Prune {
+            block_idx: 1,
+            clamp: true,
+        });
+        ops.push(StoreOp::Restart { abrupt: false });
+        ops
+    }
+
+    /// Each restart starts at or above its durable processed height (answered,
+    /// recovered, or implied by backpressure) and finds every delivered block
+    /// above the prune request again. The values are those of a real run.
+    #[test]
+    fn restarts_keep_processed_and_delivered_blocks() {
+        let buffered = vec![
+            (true, Some(3), Some(3), vec![1, 2, 3, 4]),
+            (true, Some(4), Some(4), vec![1, 2, 3, 4, 5]),
+            (false, Some(6), Some(6), vec![2, 3, 4, 5, 6]),
+        ];
+        assert_eq!(restarts(&run_ops(bracket_ops(), false)), buffered);
+        let unbuffered = vec![
+            (true, Some(2), Some(3), vec![1, 2, 3]),
+            (true, Some(3), Some(3), vec![1, 2, 3, 4]),
+            (false, Some(6), Some(6), vec![2, 3, 4, 5, 6]),
+        ];
+        assert_eq!(restarts(&run_ops(bracket_ops(), true)), unbuffered);
+    }
+
+    /// Runs `bracket_ops` with a delivery the actor never stored, or stored
+    /// as another block, recorded before each restart's checks.
+    fn forged_bracket_run(height: u64, digest: D) {
+        run_store(
+            MarshalActorStoreInput {
+                raw_bytes: vec![0],
+                ops: bracket_ops(),
+                unbuffered: false,
+            },
+            &StoreHooks {
+                forge_delivery: Some((Height::new(height), digest)),
+                ..StoreHooks::default()
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost the block it delivered at height 12")]
+    fn store_bracket_rejects_a_lost_block() {
+        forged_bracket_run(12, make_chain()[11].digest());
+    }
+
+    #[test]
+    #[should_panic(expected = "serves another block at delivered height 2")]
+    fn store_bracket_rejects_another_block() {
+        forged_bracket_run(2, make_chain()[5].digest());
+    }
+
+    #[test]
+    #[should_panic(expected = "below the durable processed height Some(5)")]
+    fn store_bracket_rejects_a_rolled_back_processed_height() {
+        durable_at(Some(5)).check_processed(Some(Height::new(4)));
+    }
+
+    #[test]
+    #[should_panic(expected = "starts from processed height None, below")]
+    fn store_bracket_rejects_a_lost_processed_height() {
+        durable_at(Some(0)).check_processed(None);
+    }
+
+    #[test]
+    #[should_panic(expected = "above every acknowledged delivery (Some(6))")]
+    fn store_bracket_rejects_an_unacknowledged_processed_height() {
+        let mut ledger = RestartLedger {
+            max_acked: Some(Height::new(6)),
+            max_floor: Some(Height::new(4)),
+            ..durable_at(Some(5))
+        };
+        ledger.check_processed(Some(Height::new(7)));
+    }
+
+    #[test]
+    fn store_bracket_admits_acknowledged_and_floor_heights() {
+        for after in [5, 6, 8, 9] {
+            let mut ledger = RestartLedger {
+                max_acked: Some(Height::new(6)),
+                max_floor: Some(Height::new(9)),
+                ..durable_at(Some(5))
+            };
+            assert_eq!(
+                ledger.check_processed(Some(Height::new(after))),
+                Some(Height::new(5))
+            );
+            assert_eq!(ledger.durable, Some(Height::new(after)));
+        }
+        RestartLedger::default().check_processed(None);
+    }
+
+    fn durable_at(height: Option<u64>) -> RestartLedger {
+        RestartLedger {
+            durable: height.map(Height::new),
+            ..RestartLedger::default()
+        }
+    }
+
+    /// The application acknowledges oldest first, so only the blocks it still
+    /// holds are unacknowledged; a floor prunes below its anchor's parent.
+    #[test]
+    fn store_ledger_counts_acknowledgements_floors_and_prunes() {
+        let mut ledger = RestartLedger::default();
+        ledger.floor(Height::new(7));
+        ledger.prune(Height::new(3));
+        assert_eq!(ledger.max_floor, Some(Height::new(6)));
+        assert_eq!(ledger.max_prune, Some(Height::new(6)));
+        let delivered: Vec<(Height, u8)> = [1, 2, 3, 3, 4]
+            .into_iter()
+            .map(|height| (Height::new(height), 0))
+            .collect();
+        assert_eq!(max_acked(&delivered, 2), Some(Height::new(3)));
+        assert_eq!(max_acked(&delivered, 5), None);
+        assert_eq!(max_acked(&delivered, 0), Some(Height::new(4)));
+        assert_eq!(
+            backpressure_floor(&delivered, MAX_PENDING_ACKS),
+            Some(Height::new(3))
+        );
+        assert_eq!(backpressure_floor(&delivered, NZUsize!(4)), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "handed another block at height 2 than before")]
+    fn store_bracket_rejects_another_block_after_a_restart() {
+        let chain = make_chain();
+        let mut ledger = RestartLedger::default();
+        ledger.record(
+            vec![
+                (Height::new(1), chain[0].digest()),
+                (Height::new(2), chain[1].digest()),
+            ],
+            0,
+        );
+        ledger.record(vec![(Height::new(2), chain[1].digest())], 0);
+        ledger.record(vec![(Height::new(2), chain[2].digest())], 0);
+    }
+
+    /// An incarnation handed heights 1 to 3, one at a time, synced 2 before it
+    /// handed out 3; an abrupt restart asks nothing, and still must keep 2.
+    #[test]
+    #[should_panic(
+        expected = "starts from processed height Some(1), below the durable processed height \
+                    Some(2)"
+    )]
+    fn store_bracket_rejects_a_height_below_backpressure() {
+        let chain = make_chain();
+        let delivered = (1..=3)
+            .map(|height| (Height::new(height), chain[height as usize - 1].digest()))
+            .collect();
+        let mut ledger = RestartLedger::default();
+        ledger.record(delivered, 0);
+        ledger.check_processed(Some(Height::new(1)));
+    }
+
+    /// The restart band keeps its bytes: three of its five selectors restart
+    /// gracefully, two abruptly.
+    #[test]
+    fn restart_selector_band() {
+        for selector in 92..=96u8 {
+            let bytes = [selector, 0xFF];
+            let mut u = arbitrary::Unstructured::new(&bytes);
+            let op = StoreOp::arbitrary(&mut u).unwrap();
+            assert_eq!(u.len(), 1, "selector {selector} consumed another byte");
+            assert!(
+                matches!(op, StoreOp::Restart { abrupt } if abrupt == (selector >= 95)),
+                "selector {selector}: {op:?}",
+            );
         }
     }
 
@@ -1854,7 +2297,7 @@ mod tests {
                 block_idx: 5,
                 by_digest: true,
             },
-            StoreOp::Restart,
+            StoreOp::Restart { abrupt: false },
             StoreOp::ObserveApplication,
             StoreOp::GetInfo {
                 block_idx: 0,
@@ -1954,7 +2397,7 @@ mod tests {
                 block_idx: 2,
                 count: 179,
             },
-            StoreOp::Restart,
+            StoreOp::Restart { abrupt: false },
             StoreOp::SeedBlock { block_idx: 0 },
             StoreOp::ObserveApplication,
         ]);

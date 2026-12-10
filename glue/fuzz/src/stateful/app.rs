@@ -25,7 +25,8 @@
 use super::{
     Ctx, Digest, PublicKey, Scheme,
     backend::{
-        Backend, Batches, Databases, MerkleizedBatches, Readers, StateCommitment, Transition,
+        Backend, Batches, Databases, MerkleizedBatches, Readers, Runtime, StateCommitment,
+        Transition,
     },
     invariants::{Applied, EngineObservations},
     marshal::Marshal,
@@ -43,7 +44,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest as _, Digestible, Hasher, Sha256};
 use commonware_glue::stateful::{Application, Finality, Input, Proposed};
-use commonware_runtime::{BufMut, Clock as _, deterministic};
+use commonware_runtime::{BufMut, Clock as _};
 use commonware_utils::FuzzRng;
 use futures::StreamExt;
 use rand::RngExt as _;
@@ -231,7 +232,7 @@ impl<B: Backend, M: Marshal> CorrectApp<B, M> {
     }
 }
 
-impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<B, M> {
+impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
     type SigningScheme = Scheme;
     type Context = Ctx<M>;
     type Block = Block<M>;
@@ -250,11 +251,11 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
 
     async fn propose(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         _input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, deterministic::Context>> {
+    ) -> Option<Proposed<Self, Runtime>> {
         let mut ancestry = Box::pin(ancestry);
         let parent = ancestry.next().await?;
         let height = Height::new(parent.height().get() + 1);
@@ -278,7 +279,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
     /// only the sync targets, so the full commitment is checked here.
     async fn process(
         &mut self,
-        _context: (deterministic::Context, Self::Context),
+        _context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         _finality: Finality,
@@ -303,7 +304,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
 
     async fn capture(
         &mut self,
-        _context: (deterministic::Context, Self::Context),
+        _context: (Runtime, Self::Context),
         _block: &Self::Block,
         _batches: &MerkleizedBatches<B>,
         _readers: Readers<B>,
@@ -312,7 +313,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
 
     async fn finalized(
         &mut self,
-        _context: (deterministic::Context, Self::Context),
+        _context: (Runtime, Self::Context),
         block: &Self::Block,
         _captured: Self::Captured,
         readers: Readers<B>,
@@ -440,17 +441,17 @@ impl<B: Backend, M: Marshal> FaultyApp<B, M> {
     }
 }
 
-impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B, M> {
+impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
     type SigningScheme = Scheme;
     type Context = Ctx<M>;
     type Block = Block<M>;
     type Databases = Databases<B>;
-    type Captured = <CorrectApp<B, M> as Application<deterministic::Context>>::Captured;
+    type Captured = <CorrectApp<B, M> as Application<Runtime>>::Captured;
     type Provider = ();
     type Input = ();
 
     fn sync_targets(block: &Self::Block) -> super::backend::SyncTarget<B> {
-        <CorrectApp<B, M> as Application<deterministic::Context>>::sync_targets(block)
+        <CorrectApp<B, M> as Application<Runtime>>::sync_targets(block)
     }
 
     async fn genesis(&mut self) -> Self::Block {
@@ -459,11 +460,11 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B
 
     async fn propose(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, deterministic::Context>> {
+    ) -> Option<Proposed<Self, Runtime>> {
         match self.schedule.at(context.1.round.view()) {
             Fault::DeclineProposal => None,
             Fault::DivergentProposal => {
@@ -500,7 +501,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B
 
     async fn process(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         finality: Finality,
@@ -525,7 +526,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B
 
     async fn capture(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         block: &Self::Block,
         batches: &MerkleizedBatches<B>,
         readers: Readers<B>,
@@ -535,7 +536,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B
 
     async fn finalized(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         block: &Self::Block,
         captured: Self::Captured,
         readers: Readers<B>,

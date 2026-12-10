@@ -30,7 +30,7 @@
     feature = "stateful-probe"
 ))]
 use super::MAILBOX_SIZE;
-use super::{Ctx, Digest, EPOCH_LENGTH, PublicKey, Scheme, app::Block};
+use super::{Ctx, Digest, EPOCH_LENGTH, PublicKey, Scheme, app::Block, backend::Runtime};
 use commonware_actor::Feedback;
 use commonware_codec::Read;
 use commonware_consensus::{
@@ -101,7 +101,7 @@ pub(super) trait Marshal: Clone + Send + Sync + 'static {
 
     /// Wrap the erased stateful mailbox into the Simplex automaton, relay, and reporter.
     fn automaton(
-        context: deterministic::Context,
+        context: Runtime,
         application: ErasedApplication<Self>,
         marshal: MarshalMailbox<Scheme, Self::Variant>,
         buffer: Self::Buffer,
@@ -123,7 +123,7 @@ impl<M: Marshal> ErasedApplication<M> {
     /// Erase `application`, which is the stateful actor's mailbox.
     pub(super) fn new(
         application: impl ConsensusApplication<
-            deterministic::Context,
+            Runtime,
             SigningScheme = Scheme,
             Context = Ctx<M>,
             Block = Block<M>,
@@ -140,7 +140,7 @@ impl<M: Marshal> Clone for ErasedApplication<M> {
     }
 }
 
-impl<M: Marshal> ConsensusApplication<deterministic::Context> for ErasedApplication<M> {
+impl<M: Marshal> ConsensusApplication<Runtime> for ErasedApplication<M> {
     type SigningScheme = Scheme;
     type Context = Ctx<M>;
     type Block = Block<M>;
@@ -148,7 +148,7 @@ impl<M: Marshal> ConsensusApplication<deterministic::Context> for ErasedApplicat
 
     async fn prepare(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         _input: Self::Input,
     ) -> Handoff<Digested<Self::Block>> {
@@ -157,7 +157,7 @@ impl<M: Marshal> ConsensusApplication<deterministic::Context> for ErasedApplicat
 
     async fn propose(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         _input: Self::Input,
     ) -> Option<Digested<Self::Block>> {
@@ -166,7 +166,7 @@ impl<M: Marshal> ConsensusApplication<deterministic::Context> for ErasedApplicat
 
     async fn verify(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
     ) -> bool {
         self.0.verify(context, BoxedAncestry::new(ancestry)).await
@@ -177,19 +177,19 @@ impl<M: Marshal> ConsensusApplication<deterministic::Context> for ErasedApplicat
 trait DynApplication<M: Marshal>: Send {
     fn prepare(
         &mut self,
-        context: (deterministic::Context, Ctx<M>),
+        context: (Runtime, Ctx<M>),
         ancestry: BoxedAncestry<Block<M>>,
     ) -> BoxFuture<'static, Handoff<Digested<Block<M>>>>;
 
     fn propose(
         &mut self,
-        context: (deterministic::Context, Ctx<M>),
+        context: (Runtime, Ctx<M>),
         ancestry: BoxedAncestry<Block<M>>,
     ) -> BoxFuture<'static, Option<Digested<Block<M>>>>;
 
     fn verify(
         &mut self,
-        context: (deterministic::Context, Ctx<M>),
+        context: (Runtime, Ctx<M>),
         ancestry: BoxedAncestry<Block<M>>,
     ) -> BoxFuture<'static, bool>;
 
@@ -200,7 +200,7 @@ impl<M, A> DynApplication<M> for A
 where
     M: Marshal,
     A: ConsensusApplication<
-            deterministic::Context,
+            Runtime,
             SigningScheme = Scheme,
             Context = Ctx<M>,
             Block = Block<M>,
@@ -212,7 +212,7 @@ where
     // consensus would have made anyway.
     fn prepare(
         &mut self,
-        context: (deterministic::Context, Ctx<M>),
+        context: (Runtime, Ctx<M>),
         ancestry: BoxedAncestry<Block<M>>,
     ) -> BoxFuture<'static, Handoff<Digested<Block<M>>>> {
         let mut application = self.clone();
@@ -221,7 +221,7 @@ where
 
     fn propose(
         &mut self,
-        context: (deterministic::Context, Ctx<M>),
+        context: (Runtime, Ctx<M>),
         ancestry: BoxedAncestry<Block<M>>,
     ) -> BoxFuture<'static, Option<Digested<Block<M>>>> {
         let mut application = self.clone();
@@ -230,7 +230,7 @@ where
 
     fn verify(
         &mut self,
-        context: (deterministic::Context, Ctx<M>),
+        context: (Runtime, Ctx<M>),
         ancestry: BoxedAncestry<Block<M>>,
     ) -> BoxFuture<'static, bool> {
         let mut application = self.clone();
@@ -330,7 +330,7 @@ mod standard {
         type Variant = StandardVariant<Block<Self>>;
         type Buffer = buffered::Mailbox<PublicKey, Block<Self>>;
         type Automaton = Deferred<
-            deterministic::Context,
+            Runtime,
             Scheme,
             ErasedApplication<Self>,
             Block<Self>,
@@ -379,7 +379,7 @@ mod standard {
         }
 
         fn automaton(
-            context: deterministic::Context,
+            context: Runtime,
             application: ErasedApplication<Self>,
             marshal: MarshalMailbox<Scheme, Self::Variant>,
             _buffer: Self::Buffer,
@@ -446,7 +446,7 @@ mod coding {
         type Variant = CodingVariant<Block<Self>, Erasure, Sha256, PublicKey>;
         type Buffer = shards::Mailbox<Block<Self>, Erasure, Sha256>;
         type Automaton = Marshaled<
-            deterministic::Context,
+            Runtime,
             ErasedApplication<Self>,
             Block<Self>,
             Erasure,
@@ -514,7 +514,7 @@ mod coding {
         }
 
         fn automaton(
-            context: deterministic::Context,
+            context: Runtime,
             application: ErasedApplication<Self>,
             marshal: MarshalMailbox<Scheme, Self::Variant>,
             buffer: Self::Buffer,

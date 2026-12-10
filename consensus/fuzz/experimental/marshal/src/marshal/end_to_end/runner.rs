@@ -82,7 +82,8 @@ use super::{
     crash, gray,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
     invariants::{
-        self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, Restart,
+        self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, RecoveryBracket,
+        Restart,
     },
     poison_tape,
     ring::{NoWorkload, StandardWorkload},
@@ -102,6 +103,7 @@ use commonware_consensus::{
     Block, CertifiableBlock as _, Handoff, Reporter, Viewable as _,
     marshal::{
         Start,
+        core::{Mailbox, Variant},
         mocks::{
             application::Application,
             block::ready,
@@ -112,7 +114,7 @@ use commonware_consensus::{
         Floor,
         elector::{Config as ElectorConfig, Elector, Mode as _},
         scheme::Scheme as SimplexScheme,
-        types::Activity,
+        types::{Activity, Finalization},
     },
     types::{Epoch, Height, Participant, Round, TermLength, View, ViewDelta},
 };
@@ -122,19 +124,20 @@ use commonware_consensus_fuzz_core::{
         Channel, Hook, ReplicaTap, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized,
         tap_reporter,
     },
+    durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
     gray_failure::GrayController,
-    journaled_votes,
+    journaled_votes, journaled_votes_with_digest,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     progress::{self, HealMode, Phase, TargetPolicy},
-    release_voter_journal,
     simplex::Simplex,
     slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
     utils::{Partition, SetPartition, apply_partition},
+    yielding_sync,
 };
 use commonware_cryptography::{
-    Committable as _, Digestible as _,
-    certificate::{ConstantProvider, Scheme as _},
+    Committable as _, Digest, Digestible,
+    certificate::{ConstantProvider, Scheme as CertificateScheme},
     sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Link};
@@ -152,6 +155,7 @@ use commonware_utils::{
 };
 use rand::RngExt as _;
 use std::{
+    collections::BTreeSet,
     fmt,
     num::NonZeroUsize,
     sync::Arc,
@@ -442,7 +446,9 @@ pub(super) fn delivered<B: Block>(apps: &[(usize, Application<B>)], node: usize)
 /// Spawns the task of one incarnation of a node and returns it with a context
 /// under it. Every task spawned from that context, at any depth, descends from
 /// the returned task, so aborting the task stops the whole incarnation.
-async fn node_task(context: &deterministic::Context) -> (Handle<()>, deterministic::Context) {
+pub(crate) async fn node_task(
+    context: &deterministic::Context,
+) -> (Handle<()>, deterministic::Context) {
     let (sender, receiver) = oneshot::channel();
     let task = context.child("node").spawn(move |context| async move {
         sender.send_lossy(context);
@@ -450,6 +456,196 @@ async fn node_task(context: &deterministic::Context) -> (Handle<()>, determinist
     });
     let parent = receiver.await.expect("the node task sends its context");
     (task, parent)
+}
+
+/// The signer index of an honest node's `scheme`.
+fn signer_of<P: Simplex>(scheme: &SchemeOf<P>) -> Participant {
+    scheme
+        .me()
+        .and_then(|me| me.signer())
+        .expect("an honest node holds signing material")
+}
+
+/// Whether a sync started by `read` has finished by `crashed`: it waits
+/// [`yielding_sync::turns`] executor iterations, plus one to start and one to
+/// finish, and each iteration while it waits advances the clock one cycle.
+fn sync_settled(read: SystemTime, crashed: SystemTime) -> bool {
+    crashed >= read + deterministic::Config::new().cycle() * (yielding_sync::turns() + 2)
+}
+
+/// What a crash victim's marshal answered before the cut: its processed height,
+/// the finalizations it returned for its delivered heights, and when.
+struct Observed<S: CertificateScheme, C: Digest> {
+    processed: Option<Height>,
+    finalizations: Vec<(Height, Finalization<S, C>)>,
+    at: SystemTime,
+}
+
+impl<S: CertificateScheme, C: Digest> Observed<S, C> {
+    /// Reads the victim's `mailbox` for every height its `application` was delivered.
+    async fn read<V, A>(
+        context: &deterministic::Context,
+        mailbox: &Mailbox<S, V>,
+        application: &Application<A>,
+    ) -> Self
+    where
+        V: Variant<Commitment = C>,
+        A: Block,
+    {
+        let processed = mailbox
+            .get_processed()
+            .await
+            .map(|processed| processed.height());
+        let mut finalizations = Vec::new();
+        let delivered: BTreeSet<Height> = application
+            .delivered()
+            .into_iter()
+            .map(|(height, _)| height)
+            .collect();
+        for height in delivered {
+            if let Some(finalization) = mailbox.get_finalization(height).await {
+                finalizations.push((height, finalization));
+            }
+        }
+        Self {
+            processed,
+            finalizations,
+            at: context.current(),
+        }
+    }
+
+    /// What of the observation binds the node that was aborted at `crashed`.
+    ///
+    /// The actor starts a sync of every write in the arm that makes it, but a
+    /// finalization written after its block was dispatched may still be in flight
+    /// when it is read. A started sync waits [`yielding_sync::turns`] executor
+    /// iterations, plus one to start and one to finish, and while it waits it is
+    /// ready, so every iteration advances the clock by exactly one cycle. The
+    /// finalizations are claimed only when that much time passed between the read
+    /// and the abort. Both stacks keep finalizations in immutable archives, whose
+    /// started sync is the archive default: it awaits the whole sync, two chained
+    /// barriers, before the actor goes on, so the guard is conservative there. An
+    /// archive whose started sync runs in the background would need the guard to
+    /// cover every barrier that sync chains, a multiple of the turns.
+    fn at_crash<A: Block>(
+        self,
+        crashed: SystemTime,
+        application: &Application<A>,
+        max_pending_acks: NonZeroUsize,
+    ) -> AtCrash<S, C, A::Digest> {
+        let delivered = application.delivered();
+        let bracket = RecoveryBracket::new(
+            self.processed,
+            &delivered,
+            application.pending_ack_heights().len(),
+            max_pending_acks,
+        );
+        let finalizations = if sync_settled(self.at, crashed) {
+            self.finalizations
+        } else {
+            Vec::new()
+        };
+        AtCrash {
+            bracket,
+            delivered,
+            finalizations,
+        }
+    }
+}
+
+/// Applies a planted [`seams::CrashPlant::UnjournaledVote`] to what a crash victim
+/// reported: its last own notarize vote again, a thousand views later.
+#[cfg(test)]
+fn plant_reported<D: Ord + Copy>(
+    reported: &Mutex<ReportedArtifacts<D>>,
+    plant: Option<seams::CrashPlant>,
+) {
+    if plant == Some(seams::CrashPlant::UnjournaledVote) {
+        let mut reported = reported.lock();
+        let (view, payload) = *reported
+            .notarizes
+            .last()
+            .expect("the node voted before its crash");
+        reported
+            .notarizes
+            .insert((View::new(view.get() + 1000), payload));
+    }
+}
+
+/// What a crash victim's marshal must recover: see [`RecoveryBracket`], its delivered
+/// blocks, and the finalizations it returned before the cut.
+struct AtCrash<S: CertificateScheme, C: Digest, D> {
+    bracket: RecoveryBracket,
+    delivered: Vec<(Height, D)>,
+    finalizations: Vec<(Height, Finalization<S, C>)>,
+}
+
+impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
+    /// Applies a planted [`seams::CrashPlant`] to what [`Self::check`] compares, at a
+    /// height above every one the run reaches.
+    #[cfg(test)]
+    fn plant(&mut self, plant: Option<seams::CrashPlant>) {
+        let beyond = Height::new(u64::from(u32::MAX));
+        match plant {
+            Some(seams::CrashPlant::LostBlock) => {
+                let (_, digest) = *self
+                    .delivered
+                    .last()
+                    .expect("the node delivered a block before its crash");
+                self.delivered.push((beyond, digest));
+            }
+            Some(seams::CrashPlant::LostFinalization) => {
+                let (_, finalization) = self
+                    .finalizations
+                    .first()
+                    .cloned()
+                    .expect("the node returned a finalization before its crash");
+                self.finalizations.push((beyond, finalization));
+            }
+            _ => {}
+        }
+    }
+
+    /// Invariant: crash_recovers_durable_state
+    ///
+    /// Checks the restarted node `idx` that dispatches `from` first, through its new
+    /// `mailbox`, before the cut heals: `from` is inside the [`RecoveryBracket`];
+    /// every block it delivered above genesis is in its archive with the delivered
+    /// digest (the actor dispatches a block only after a sync covers its write); and
+    /// every finalization it returned before the cut is still returned. The archives
+    /// of these stacks are immutable, so nothing was pruned.
+    async fn check<V>(&self, idx: usize, from: Height, mailbox: &Mailbox<S, V>, stack: &str)
+    where
+        V: Variant<Commitment = C>,
+        V::Block: Digestible<Digest = D>,
+    {
+        self.bracket.check(idx, from, stack);
+        let mut seen = BTreeSet::new();
+        for (height, digest) in &self.delivered {
+            if height.is_zero() || !seen.insert(*height) {
+                continue;
+            }
+            let restored = mailbox.get_block(*height).await.map(|block| block.digest());
+            assert!(
+                restored == Some(*digest),
+                "Invariant violation: node{idx} lost the block it delivered at height {} \
+                 across its crash: {restored:?}; stack={stack}",
+                height.get(),
+            );
+        }
+        for (height, finalization) in &self.finalizations {
+            let restored = mailbox.get_finalization(*height).await;
+            assert!(
+                restored.as_ref().is_some_and(|restored| {
+                    restored.round() == finalization.round()
+                        && restored.proposal.payload == finalization.proposal.payload
+                }),
+                "Invariant violation: node{idx} lost the finalization it returned at height {} \
+                 before its crash; stack={stack}",
+                height.get(),
+            );
+        }
+    }
 }
 
 /// Crypto: `P` (target uses `SimplexCertificateMock`). Marshal: standard,
@@ -645,6 +841,11 @@ where
     } else {
         liveness
     };
+    // In a crash run the syncs of every node suspend, so the crash can land while
+    // one is in flight; other runs keep their schedule.
+    let _suspend = crash::armed()
+        .is_some()
+        .then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
 
     executor.start(|mut context| async move {
         if let Some(poison) = poison.as_ref().filter(|poison| poison.has_ledger()) {
@@ -784,7 +985,10 @@ where
                                   tap: Option<&Arc<ReplicaTap<P>>>,
                                   application: Option<Application<B<P>>>,
                                   header_mismatch: HeaderMismatchInvariant<P, FaultyConfig>,
-                                  ack_delay: Duration| {
+                                  ack_delay: Duration,
+                                  durability: Option<
+            Arc<Mutex<ReportedArtifacts<Sha256Digest>>>,
+        >| {
             let validator = &participants[idx];
             let scheme = schemes[idx].clone();
             let (vote, certificate, resolver) = channels;
@@ -880,6 +1084,10 @@ where
                 Some(poison) => Recorded::Ledger(LedgerReporter::new(reporter, Some(poison))),
                 None => Recorded::Plain(reporter),
             };
+            let reporter = DurabilityTap::new(
+                reporter,
+                durability.map(|reported| (signer_of::<P>(&scheme), reported)),
+            );
             let (vote_sender, vote_receiver) = vote;
             let (certificate_sender, certificate_receiver) = certificate;
             drop(start_engine_with::<P, _, _, _, _>(
@@ -900,7 +1108,7 @@ where
                 ),
                 resolver,
             ));
-            (node.application, node.dispatch_from)
+            (node.application, node.dispatch_from, node.mailbox)
         };
 
         // The crashed node, once built: its task, its sink and its header check.
@@ -974,7 +1182,8 @@ where
                 Some(plan) if plan.victim == idx => {
                     let (node, parent) = node_task(&context).await;
                     let header_mismatch = header_mismatch();
-                    let (application, _) = start_honest(
+                    let reported = Arc::new(Mutex::new(ReportedArtifacts::default()));
+                    let (application, _, mailbox) = start_honest(
                         &mut oracle,
                         &parent,
                         idx,
@@ -983,9 +1192,16 @@ where
                         None,
                         header_mismatch.clone(),
                         plan.ack_delay,
+                        Some(reported.clone()),
                     )
                     .await;
-                    crashed = Some((node, application.clone(), header_mismatch));
+                    crashed = Some((
+                        node,
+                        application.clone(),
+                        header_mismatch,
+                        mailbox,
+                        reported,
+                    ));
                     application
                 }
                 _ => {
@@ -998,6 +1214,7 @@ where
                         None,
                         header_mismatch(),
                         ack_delay,
+                        None,
                     )
                     .await
                     .0
@@ -1014,29 +1231,45 @@ where
         // sink behind the cut, before GST. Its new incarnation's first delivery is
         // recorded as a restart.
         let mut restarts = Vec::new();
-        if let (Some(plan), Some((node, application, header_mismatch))) = (crash, crashed) {
+        if let (Some(plan), Some((node, application, header_mismatch, mailbox, reported))) =
+            (crash, crashed)
+        {
             let idx = plan.victim;
             context.sleep(plan.start).await;
+            let before = Observed::read(&context, &mailbox, &application).await;
+            // A mailbox of an aborted actor would keep the requests queued to it, and
+            // their callers waiting, alive.
+            drop(mailbox);
             apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
             context.sleep(plan.isolate).await;
+            let crashed_at = context.current();
             node.abort();
             let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
             // all in one pass. The read waits, a pass at a time, until the voter
             // journal is free; one more pass then frees the rest of the node's storage.
-            let _ = journaled_votes::<P>(
+            let journaled = journaled_votes::<P>(
                 context.child("crash"),
                 &schemes[idx],
                 &format!("marshal-liveness-{idx}"),
                 0,
             )
             .await;
+            #[cfg(test)]
+            let plant = seams::take_crash_plant();
+            #[cfg(test)]
+            plant_reported(&reported, plant);
+            check_reported_durable(&participants[idx], &reported.lock(), &journaled);
             reschedule().await;
+            #[allow(unused_mut, reason = "planted into by tests")]
+            let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
+            #[cfg(test)]
+            crashed.plant(plant);
             context.sleep(plan.down).await;
             let (_node, parent) = node_task(&context).await;
             let channels = register_engine_networks::<P>(&oracle, participants[idx].clone()).await;
             let at = application.delivered().len();
-            let (_, from) = start_honest(
+            let (_, from, mailbox) = start_honest(
                 &mut oracle,
                 &parent,
                 idx,
@@ -1045,8 +1278,11 @@ where
                 Some(application),
                 header_mismatch,
                 Duration::ZERO,
+                None,
             )
             .await;
+            crashed.check(idx, from, &mailbox, &stack_label).await;
+            drop(mailbox);
             #[cfg(test)]
             seams::push(seams::Event::Restarted(
                 context.current().epoch(),
@@ -1439,10 +1675,34 @@ pub(crate) mod seams {
         },
     }
 
+    /// A fault planted into what a crash run's checks compare, after the abort and
+    /// before they run.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum CrashPlant {
+        /// The node delivered a block at a height it never stored.
+        LostBlock,
+        /// The node returned a finalization at a height it never finalized.
+        LostFinalization,
+        /// The node reported an own notarize vote, at a view above every one it
+        /// voted in, that its journal never held.
+        UnjournaledVote,
+    }
+
     thread_local! {
         static RAISED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static HELD_LOOKUP: RefCell<Option<(usize, Duration)>> = const { RefCell::new(None) };
+        static CRASH_PLANT: RefCell<Option<CrashPlant>> = const { RefCell::new(None) };
+    }
+
+    /// Plants `plant` into the next crash of a run on this thread.
+    pub(crate) fn plant_crash(plant: CrashPlant) {
+        CRASH_PLANT.with(|planted| *planted.borrow_mut() = Some(plant));
+    }
+
+    /// The fault planted into this crash, once.
+    pub(super) fn take_crash_plant() -> Option<CrashPlant> {
+        CRASH_PLANT.with(|planted| planted.borrow_mut().take())
     }
 
     /// Makes the held-block probe of this thread's next run keep the first
@@ -1473,10 +1733,11 @@ pub(crate) mod seams {
         TRACE.with(|trace| trace.borrow_mut().clear());
     }
 
-    /// Clears the forced misses, the held lookup and the trace.
+    /// Clears the forced misses, the held lookup, the crash plant and the trace.
     pub(crate) fn reset() {
         force_phase2_miss(Vec::new());
         HELD_LOOKUP.with(|held| *held.borrow_mut() = None);
+        CRASH_PLANT.with(|planted| *planted.borrow_mut() = None);
     }
 
     /// Takes the steps recorded on this thread so far.
@@ -1772,6 +2033,10 @@ where
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
+    // In a crash run the syncs of every node suspend, as in the standard stack.
+    let _suspend = crash::armed()
+        .is_some()
+        .then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
 
     executor.start(|mut context| async move {
         let (participants, schemes) = P::setup(
@@ -1888,9 +2153,11 @@ where
                    tap: Option<&Arc<ReplicaTap<P>>>,
                    application: Option<Application<CodingB<P>>>,
                    header_mismatch: HeaderMismatchInvariant<P, FaultyConfig, CommitmentOf<P>>,
-                   ack_delay: Duration| {
+                   ack_delay: Duration,
+                   durability: Option<Arc<Mutex<ReportedArtifacts<CommitmentOf<P>>>>>| {
                 let validator = &participants[idx];
                 let scheme = schemes[idx].clone();
+                let durability = durability.map(|reported| (signer_of::<P>(&scheme), reported));
                 let validator_ctx = parent
                     .child("validator")
                     .with_attribute("public_key", validator);
@@ -1928,6 +2195,7 @@ where
                     node.application.clone(),
                     node.shards.clone(),
                     node.dispatch_from,
+                    node.mailbox.clone(),
                 );
 
                 let application = DigestLookups::<P, _>::new(
@@ -1969,7 +2237,7 @@ where
                     tap_elector(tap, P::elector(input.term_length, input.optimistic_views)),
                     observed,
                     marshaled.clone(),
-                    tap_finalized(tap, marshaled),
+                    DurabilityTap::new(tap_finalized(tap, marshaled), durability),
                     genesis_commitment,
                     input.forwarding,
                     (vote_sender, gate(tap, vote_receiver, Channel::Vote)),
@@ -2060,10 +2328,11 @@ where
             // Honest validator, behind the runner's taps under a continuation.
             let tap = runner.as_ref().and_then(|runner| runner.tap(idx));
             let channels = register_engine_networks::<P>(&oracle, validator.clone()).await;
-            let (application, shards, _) = match crash {
+            let (application, shards, _, _) = match crash {
                 Some(plan) if plan.victim == idx => {
                     let (node, parent) = node_task(&context).await;
                     let header_mismatch = header_mismatch();
+                    let reported = Arc::new(Mutex::new(ReportedArtifacts::default()));
                     let built = start_honest(
                         &mut oracle,
                         &parent,
@@ -2073,9 +2342,16 @@ where
                         None,
                         header_mismatch.clone(),
                         plan.ack_delay,
+                        Some(reported.clone()),
                     )
                     .await;
-                    crashed = Some((node, built.0.clone(), header_mismatch));
+                    crashed = Some((
+                        node,
+                        built.0.clone(),
+                        header_mismatch,
+                        built.3.clone(),
+                        reported,
+                    ));
                     built
                 }
                 _ => {
@@ -2088,6 +2364,7 @@ where
                         None,
                         header_mismatch(),
                         ack_delay,
+                        None,
                     )
                     .await
                 }
@@ -2157,9 +2434,15 @@ where
         // incarnation's first delivery is recorded as a restart.
         let mut restarts = Vec::new();
         let gst = crash.map(|_| context.current() + FAULT_PHASE);
-        if let (Some(plan), Some((node, application, header_mismatch))) = (crash, crashed) {
+        if let (Some(plan), Some((node, application, header_mismatch, mailbox, reported))) =
+            (crash, crashed)
+        {
             let idx = plan.victim;
             context.sleep(plan.start).await;
+            let before = Observed::read(&context, &mailbox, &application).await;
+            // A mailbox of an aborted actor would keep the requests queued to it, and
+            // their callers waiting, alive.
+            drop(mailbox);
             apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
             context.sleep(plan.isolate).await;
             // The shard checks judge the node's first incarnation now: RB-2 on the
@@ -2175,23 +2458,34 @@ where
                 honest,
                 coding_disrupter::check_no_dropped_shards_so_far,
             );
+            let crashed_at = context.current();
             node.abort();
             let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
             // all in one pass. The wait goes a pass at a time until the voter
             // journal is free; one more pass then frees the rest of the node's storage.
-            release_voter_journal::<SchemeOf<P>, CommitmentOf<P>>(
+            let journaled = journaled_votes_with_digest::<SchemeOf<P>, CommitmentOf<P>>(
                 context.child("crash"),
                 &schemes[idx],
                 &format!("engine-{}", participants[idx]),
+                0,
             )
             .await;
+            #[cfg(test)]
+            let plant = seams::take_crash_plant();
+            #[cfg(test)]
+            plant_reported(&reported, plant);
+            check_reported_durable(&participants[idx], &reported.lock(), &journaled);
             reschedule().await;
+            #[allow(unused_mut, reason = "planted into by tests")]
+            let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
+            #[cfg(test)]
+            crashed.plant(plant);
             context.sleep(plan.down).await;
             let (_node, parent) = node_task(&context).await;
             let channels = register_engine_networks::<P>(&oracle, participants[idx].clone()).await;
             let at = application.delivered().len();
-            let (_, shards, from) = start_honest(
+            let (_, shards, from, mailbox) = start_honest(
                 &mut oracle,
                 &parent,
                 idx,
@@ -2200,8 +2494,11 @@ where
                 Some(application),
                 header_mismatch,
                 Duration::ZERO,
+                None,
             )
             .await;
+            crashed.check(idx, from, &mailbox, &stack_label).await;
+            drop(mailbox);
             // The new shard engine starts with an empty cache, so RB-2 judges it
             // only on votes logged from now on.
             let first_vote = leader_log.lock().finalized.len();
@@ -2420,6 +2717,20 @@ mod tests {
         (honest, end, restarts)
     }
 
+    /// A started sync has settled once its turns and two more cycles passed
+    /// since the read: two cycles with no turns, 34 with 32.
+    #[test]
+    fn sync_settled_waits_the_turns_and_two_cycles() {
+        let read = SystemTime::UNIX_EPOCH;
+        let ms = Duration::from_millis;
+        assert!(!sync_settled(read, read + ms(1)));
+        assert!(sync_settled(read, read + ms(2)));
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        assert!(!sync_settled(read, read));
+        assert!(!sync_settled(read, read + ms(33)));
+        assert!(sync_settled(read, read + ms(34)));
+    }
+
     /// Aborting a node task stops every task spawned under the context it
     /// hands out, at any depth.
     #[test]
@@ -2538,6 +2849,97 @@ mod tests {
         let after = tip(&delivered[restart.at..]);
         assert!(before.get() > 0, "no state before the crash: {delivered:?}");
         assert!(after > before && after.get() >= 5, "{delivered:?}");
+    }
+
+    /// The run of [`restarted_node_catches_up_after_gst`] with `plant` planted
+    /// into its crash.
+    fn planted_crash_run(plant: seams::CrashPlant) {
+        let input = MarshalDisrupterInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..smoke_input(vec![0], 5)
+        };
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+        );
+        seams::reset();
+        seams::plant_crash(plant);
+        let _ = Crashed {
+            inner: input,
+            crash: Some(crash),
+        }
+        .run(|input| run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None));
+    }
+
+    #[test]
+    #[should_panic(expected = "lost the block it delivered at height 4294967295 across its crash")]
+    fn crash_check_rejects_a_lost_block() {
+        planted_crash_run(seams::CrashPlant::LostBlock);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "lost the finalization it returned at height 4294967295 before its crash"
+    )]
+    fn crash_check_rejects_a_lost_finalization() {
+        planted_crash_run(seams::CrashPlant::LostFinalization);
+    }
+
+    #[test]
+    #[should_panic(expected = "reported its own notarize vote in view")]
+    fn crash_check_rejects_an_unjournaled_vote() {
+        planted_crash_run(seams::CrashPlant::UnjournaledVote);
+    }
+
+    /// The coding crash run judges the journal of commitments, and the restarted
+    /// node's archives, the same way.
+    #[test]
+    fn coding_crash_check_rejects_each_plant() {
+        let input = MarshalDisrupterInput {
+            height_offset: HeightOffset::One,
+            ..smoke_input(vec![9], 3)
+        };
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        for (plant, expected) in [
+            (
+                seams::CrashPlant::LostBlock,
+                "lost the block it delivered at height 4294967295 across its crash",
+            ),
+            (
+                seams::CrashPlant::LostFinalization,
+                "lost the finalization it returned at height 4294967295 before its crash",
+            ),
+            (
+                seams::CrashPlant::UnjournaledVote,
+                "reported its own notarize vote in view",
+            ),
+        ] {
+            let input = input.clone();
+            let panic = std::panic::catch_unwind(move || {
+                seams::reset();
+                seams::plant_crash(plant);
+                let _ = Crashed {
+                    inner: input,
+                    crash: Some(crash),
+                }
+                .run(|input| {
+                    run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None)
+                });
+            })
+            .expect_err("a planted fault fails the run");
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            assert!(message.contains(expected), "{plant:?}: {message}");
+        }
+        seams::reset();
     }
 
     /// A slow application leaves deliveries unacknowledged at the crash, on
@@ -2826,9 +3228,11 @@ mod tests {
     /// A forged-height coding crash run whose probe keeps the crashed node's
     /// first answer that holds a block until `hold`, when given.
     fn forged_crash_run(hold: Option<Duration>) -> ForgedCrash {
+        // A seed whose run gives the restarted node's shard engine holds of its own,
+        // which the hold tests below need.
         let input = MarshalDisrupterInput {
             height_offset: HeightOffset::One,
-            ..smoke_input(vec![0], 3)
+            ..smoke_input(vec![9], 3)
         };
         let crash = crash(
             Duration::from_secs(2),

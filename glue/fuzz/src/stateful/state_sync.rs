@@ -26,6 +26,7 @@ use super::{
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
     stack::round_robin,
+    yielding_sync,
 };
 use commonware_consensus::types::View;
 use commonware_glue::stateful::db::SyncEngineConfig;
@@ -52,6 +53,9 @@ pub fn fuzz_stateful_cert_mock_state_sync(input: StatefulStateSyncFuzzInput) {
 pub fn run_stateful_state_sync(input: StatefulStateSyncFuzzInput) -> RunReport {
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    // Restarts may interrupt the joiner, so every sync waits and a crash can
+    // land in one.
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     deterministic::Runner::new(config).start(|context| run(context, input, entropy))
 }
 
