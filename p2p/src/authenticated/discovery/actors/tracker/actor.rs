@@ -2439,7 +2439,10 @@ mod tests {
                 None,
                 false,
             );
-            mailbox.peers(vec![(info2, ()), (info3, ())]);
+            mailbox.peers(vec![
+                (types::Signed::Keyed(info2), ()),
+                (types::Signed::Keyed(info3), ()),
+            ]);
             context.sleep(Duration::from_millis(10)).await;
             let _r2 = connect_to_peer(&mailbox, &pk2, new_peer_mailbox()).await;
             let _r3 = connect_to_peer(&mailbox, &pk3, new_peer_mailbox()).await;

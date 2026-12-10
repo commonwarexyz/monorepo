@@ -32,7 +32,7 @@ struct Gossip<N: Array, G> {
     receiver: mailbox::UnreliableReceiver<Message<N, G>>,
     bit_vec: Counter,
     peers: Counter,
-    keyed_peers: Counter,
+    named_peers: Counter,
 }
 
 impl<N: Array, G: Write + EncodeSize + Send + 'static> connection::Control for Gossip<N, G> {
@@ -50,7 +50,7 @@ impl<N: Array, G: Write + EncodeSize + Send + 'static> connection::Control for G
         let (counter, payload) = match msg {
             Message::BitVec(bit_vec) => (&self.bit_vec, types::Payload::BitVec(bit_vec)),
             Message::Peers(peers) => (&self.peers, types::Payload::Peers(peers)),
-            Message::NamedPeers(peers) => (&self.keyed_peers, types::Payload::NamedPeers(peers)),
+            Message::NamedPeers(peers) => (&self.named_peers, types::Payload::NamedPeers(peers)),
         };
         counter.inc();
         payload.encode_iobufs()
@@ -145,8 +145,8 @@ where
             receiver: self.control,
             bit_vec: sent_messages.get_or_create_owned(&metrics::Message::new_bit_vec(&peer)),
             peers: sent_messages.get_or_create_owned(&metrics::Message::new_peers(&peer)),
-            keyed_peers: sent_messages
-                .get_or_create_owned(&metrics::Message::new_keyed_peers(&peer)),
+            named_peers: sent_messages
+                .get_or_create_owned(&metrics::Message::new_named_peers(&peer)),
         };
         let inbox = Inbox::new(
             peer.clone(),
@@ -178,8 +178,8 @@ where
             RateLimiter::direct_with_clock(rate, self.context.child("peers_rate_limiter"));
         let label = metrics::Message::new_peers(&peer);
         let peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
-        let received_keyed_peers =
-            received.get_or_create_owned(&metrics::Message::new_keyed_peers(&peer));
+        let received_named_peers =
+            received.get_or_create_owned(&metrics::Message::new_named_peers(&peer));
 
         // Send/Receive messages from the peer
         let send_handler = self.context.child("sender").spawn({
@@ -332,7 +332,7 @@ where
                         types::Payload::NamedPeers(peers) => {
                             // Rate limit every Peers or NamedPeers message after the first
                             peers_throttle
-                                .receive_as(&received_keyed_peers, first_peers_received)
+                                .receive_as(&received_named_peers, first_peers_received)
                                 .await;
                             first_peers_received = true;
 
@@ -1775,7 +1775,7 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::named::<PublicKey, _>(
+                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
                                 sake::X25519
                             )])
                         },
@@ -1791,7 +1791,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::named::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
                     local_stream,
                     local_sink,
                 )
@@ -1821,9 +1821,9 @@ mod tests {
                 peer_actor
                     .run(
                         local_pk,
-                        SakeCupsSuite::named::<PublicKey, _>(sake::X25519),
+                        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
                         0,
-                        my_greeting,
+                        types::Signed::Keyed(my_greeting),
                         (StalledSender(Some(entered_tx)), remote_receiver),
                         tracker,
                         channels,
