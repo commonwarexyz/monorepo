@@ -93,6 +93,11 @@ where
             let Some(mut remainder) = aggregate(signature) else {
                 return Prepared::Settled(false);
             };
+            // Wire decoding rejects the identity signature; reject it here too before any
+            // subtraction so in-memory and decoded aggregates agree for every known mask.
+            if remainder == V::Signature::zero() {
+                return Prepared::Settled(false);
+            }
             let mut remaining = Vec::with_capacity(terms.len());
             for term in terms.iter() {
                 let Some(known) = term.known else {
