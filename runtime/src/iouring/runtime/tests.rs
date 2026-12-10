@@ -1257,6 +1257,19 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
     });
 }
 
+/// Spin until `flag` is set or the test's timeout passes. Returns whether it
+/// was set.
+pub(super) fn wait_for(flag: &AtomicBool) -> bool {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while !flag.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+    true
+}
+
 /// An identity no request has, so neither its cancellation nor its forward
 /// makes the worker that applies it ready.
 pub(super) fn stale_waiter() -> WaiterId {

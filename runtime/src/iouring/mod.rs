@@ -7,9 +7,11 @@
 //!
 //! A task woken while idle is first queued on the pool worker that woke it,
 //! and one woken during its poll is first requeued on its poller. Tasks
-//! spawned or woken from outside the pool, and tasks spawned on a worker with
-//! other work queued when the pool has more than one worker, go to the global
-//! queue that any worker takes from.
+//! spawned or woken from outside the pool go to the global queue that any
+//! worker takes from. When the pool has more than one worker, so do tasks
+//! spawned on a worker with other work queued, and every spawn of a poll after
+//! its first. The second also moves the first there if it is still queued
+//! alone, and the pair wakes up to two parked workers.
 //!
 //! Each worker has a bounded run queue. A push into a full run queue sends its
 //! newest half and the new task to the global queue, or only the new task

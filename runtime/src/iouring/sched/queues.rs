@@ -4,10 +4,11 @@
 //! [`Global`] owns the queue and the atomic mirror of its length. Its methods
 //! store the mirror under the queue's lock. After a successful push, the
 //! [pool](super::pool) calls
-//! [`Idle::notify_global`](super::idle::Idle::notify_global), which fences
-//! before looking for a published worker to wake. The pool discards what a
-//! closed queue refuses or a close takes. See the pool's Global queue section
-//! for the protocol.
+//! [`Idle::notify_global`](super::idle::Idle::notify_global), or
+//! [`Idle::notify_global_n`](super::idle::Idle::notify_global_n) for a pair of
+//! spawns, which fences before looking for a published worker to wake. The
+//! pool discards what a closed queue refuses or a close takes. See the pool's
+//! Global queue section for the protocol.
 //!
 //! [`Queues`] holds the global queue with the shared end of every worker's run
 //! queue, a [`LocalQueue`]. Each worker takes the owner's end of its own, its
