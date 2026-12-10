@@ -2224,11 +2224,14 @@ dependencies = [
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
+ "commonware-invariants",
  "commonware-macros",
+ "commonware-simd",
  "commonware-utils",
  "criterion",
  "rand_core 0.10.1",
  "rstest",
+ "sha3",
  "zeroize",
 ]
 

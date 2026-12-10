@@ -19,8 +19,10 @@ arbitrary = { workspace = true, optional = true }
 commonware-codec.workspace = true
 commonware-cryptography.workspace = true
 commonware-macros.workspace = true
+commonware-simd.workspace = true
 commonware-utils.workspace = true
 rand_core.workspace = true
+sha3 = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
@@ -29,12 +31,15 @@ zeroize.workspace = true
 aws-lc-sys = { workspace = true, features = ["all-bindings"] }
 
 [dev-dependencies]
+arbitrary = { workspace = true, features = ["derive"] }
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-conformance.workspace = true
 commonware-formatting.workspace = true
+commonware-invariants.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
 criterion.workspace = true
 rstest.workspace = true
+sha3.workspace = true
 
 [lib]
 bench = false
@@ -53,10 +58,12 @@ arbitrary = [
 	"dep:arbitrary",
 	"std",
 ]
+fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "dep:sha3", "std" ]
 std = [
 	"commonware-codec/std",
 	"commonware-cryptography/std",
 	"commonware-macros/std",
+	"commonware-simd/std",
 	"commonware-utils/std",
 	"zeroize/std",
 ]
