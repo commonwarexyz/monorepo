@@ -139,7 +139,9 @@ where
     /// - Serving data to other peers by requesting it from the `Producer`
     ///
     /// The resolver treats an accepted submission that does not include the selected peer as a
-    /// failed submission. It accepts a response only from the selected peer.
+    /// failed submission. It accepts a response only from the selected peer. If the sender
+    /// consistently rejects one request by its content, later requests to the same peer can
+    /// remain pending indefinitely.
     pub fn start<NetS: Sender<PublicKey = P>, NetR: Receiver<PublicKey = P>>(
         mut self,
         network: (NetS, NetR),
