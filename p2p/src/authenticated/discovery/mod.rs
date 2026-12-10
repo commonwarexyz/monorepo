@@ -132,7 +132,7 @@
 //! - `public_key`: The peer's name.
 //! - `signature`: Fixed-width signature over `(ingress, timestamp)` read from the name's key type.
 //!
-//! Each keyed `NamedInfo` adds a 1-byte `scheme` tag and a length-prefixed `signature` over
+//! Each named `NamedInfo` adds a 1-byte `scheme` tag and a length-prefixed `signature` over
 //! `(public_key, ingress, timestamp, scheme)` in a domain-separated namespace.
 //!
 //! If the receiver doesn't know any addresses the sender is unaware of, it sends no response. The
@@ -3075,7 +3075,7 @@ mod tests {
     fn test_suite_follows_from_the_name() {
         let signer = ed25519::PrivateKey::from_seed(0);
 
-        // A stock upgrader gives every Ed25519 name the suite Named gives it.
+        // A stock upgrader gives every Ed25519 name the suite Keyed gives it.
         let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
         for seed in 0..4 {
             let name = ed25519::PrivateKey::from_seed(seed).public_key();

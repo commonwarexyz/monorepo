@@ -457,9 +457,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
 
             // A record under a suite the handshake cannot read or represent is of no use, so it is
             // never asked for.
-            let usable = self.myself.keys.supports(suite)
-                && (self.myself.keys.is_keyed(peer, suite)
-                    || self.myself.keys.scheme(suite).is_some());
+            let usable =
+                self.myself.keys.is_keyed(peer, suite) || self.myself.keys.scheme(suite).is_some();
             let known = !usable || !record.want(suite, self.dial_fail_limit);
             assert!(
                 entry.primary.update(peer, known),
@@ -3288,12 +3287,8 @@ mod tests {
             key.verify(namespace, message, signature)
         }
 
-        fn supports(&self, suite: &u8) -> bool {
-            *suite != 3
-        }
-
         fn is_keyed(&self, name: &PublicKey, suite: &u8) -> bool {
-            self.supports(suite) && PrivateKey::from_seed(u64::from(*suite)).public_key() == *name
+            *suite != 3 && PrivateKey::from_seed(u64::from(*suite)).public_key() == *name
         }
 
         fn local_is_keyed(&self, _: &u8) -> bool {
@@ -3301,7 +3296,7 @@ mod tests {
         }
 
         fn scheme(&self, suite: &u8) -> Option<u8> {
-            self.supports(suite).then_some(*suite)
+            (*suite != 3).then_some(*suite)
         }
     }
 
@@ -3420,9 +3415,6 @@ mod tests {
     fn test_init_syncs_known_suites_for_bootstrappers() {
         struct NamedSuite;
         impl types::Keys<PublicKey, u8, Signature> for NamedSuite {
-            fn supports(&self, _: &u8) -> bool {
-                true
-            }
             fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<Signature> {
                 None
             }

@@ -99,7 +99,7 @@ impl<P> Kind<P> {
 /// Decodes the key a peer is named by from the encoding of its name.
 ///
 /// Fails unless the key encodes back to the same bytes, so no two names yield one key.
-fn named<P: DecodeExt<()> + Encode>(name: &[u8]) -> Result<P, CodecError> {
+fn decode_key<P: DecodeExt<()> + Encode>(name: &[u8]) -> Result<P, CodecError> {
     let key = P::decode(Copying(name))?;
     if key.encode().as_ref() != name {
         return Err(CodecError::Invalid(
@@ -211,7 +211,7 @@ impl Suite {
     /// Returns the key the peer named `peer` must hold under `mode`.
     fn peer_key(&self, mode: &dyn Mode, peer: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
         match &self.kind {
-            Kind::Keyed { .. } => mode.named(peer),
+            Kind::Keyed { .. } => mode.decode_key(peer),
             Kind::Named { key, .. } => Ok(key.typed.clone()),
         }
     }
@@ -294,7 +294,7 @@ trait Mode: Send + Sync {
 
     /// Decodes the key a peer named `name` is named by, as the public key type of this
     /// configuration.
-    fn named(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error>;
+    fn decode_key(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error>;
 
     /// Returns the public key type of this configuration.
     fn key_type(&self) -> TypeId;
@@ -394,8 +394,8 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
         self.signer.public_key().encode().as_ref() == name
     }
 
-    fn named(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
-        Ok(Arc::new(named::<S::PublicKey>(name)?))
+    fn decode_key(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
+        Ok(Arc::new(decode_key::<S::PublicKey>(name)?))
     }
 
     fn key_type(&self) -> TypeId {
@@ -678,7 +678,7 @@ impl<N: Array> Sake<N> {
         let Some(mode) = self.keyed_mode() else {
             return false;
         };
-        let Ok(key) = mode.named(&name.encode()) else {
+        let Ok(key) = mode.decode_key(&name.encode()) else {
             return false;
         };
         mode.verify(key.as_ref(), namespace, message, signature.0.as_ref())
@@ -728,7 +728,7 @@ impl<N: Array> Sake<N> {
         let [(_, mode)] = self.modes.as_slice() else {
             return None;
         };
-        mode.named(&name.encode()).ok()?;
+        mode.decode_key(&name.encode()).ok()?;
         Some(mode.keyed_suite())
     }
 }
@@ -1484,7 +1484,7 @@ mod test {
         type Versions = (Option<sake::Version>, Option<cups::Version>);
         const OLD: Versions = (Some(sake::Version::V0), Some(cups::Version::V0));
         const NEW: Versions = (Some(sake::Version::V1), Some(cups::Version::V1));
-        const NAMED: Versions = (Some(sake::Version::V2(0)), Some(cups::Version::V1));
+        const KEYED_V2: Versions = (Some(sake::Version::V2(0)), Some(cups::Version::V1));
         const CONFIGURED: Versions = (None, None);
         let cases: [(Versions, &[Versions]); 9] = [
             (NEW, &[NEW, OLD]),
@@ -1492,10 +1492,10 @@ mod test {
             (OLD, &[OLD, NEW]),
             (CONFIGURED, &[NEW, OLD]),
             (OLD, &[NEW, CONFIGURED]),
-            (NAMED, &[NAMED, NEW]),
-            (NAMED, &[NEW, NAMED]),
-            (NEW, &[NAMED, NEW]),
-            (NEW, &[NEW, NAMED]),
+            (KEYED_V2, &[KEYED_V2, NEW]),
+            (KEYED_V2, &[NEW, KEYED_V2]),
+            (NEW, &[KEYED_V2, NEW]),
+            (NEW, &[NEW, KEYED_V2]),
         ];
 
         // Read an unset version as the configured V0.
@@ -1904,7 +1904,7 @@ mod test {
     fn label() -> Digest {
         (0u64..)
             .map(|seed| Sha256::hash(&[&seed.to_be_bytes()]))
-            .find(|name| named::<PublicKey>(name.as_ref()).is_err())
+            .find(|name| decode_key::<PublicKey>(name.as_ref()).is_err())
             .unwrap()
     }
 
@@ -1950,7 +1950,7 @@ mod test {
     /// Checks that a name yields a key only if the key encodes back to the name. `Lenient`
     /// ignores the top bit of its one byte, so two names decode to each value.
     #[test]
-    fn test_named_rejects_a_second_encoding() {
+    fn test_decode_key_rejects_a_second_encoding() {
         #[derive(Debug, PartialEq)]
         struct Lenient(u8);
 
@@ -1972,9 +1972,9 @@ mod test {
             const SIZE: usize = 1;
         }
 
-        assert_eq!(named::<Lenient>(&[0x01]).unwrap(), Lenient(0x01));
+        assert_eq!(decode_key::<Lenient>(&[0x01]).unwrap(), Lenient(0x01));
         assert!(matches!(
-            named::<Lenient>(&[0x81]),
+            decode_key::<Lenient>(&[0x81]),
             Err(CodecError::Invalid("Suite", _))
         ));
     }
@@ -1986,9 +1986,9 @@ mod test {
         let key = PrivateKey::from_seed(1).public_key();
         let other = PrivateKey::from_seed(2).public_key();
         let keyed = Kind::<PublicKey>::Keyed { version: None };
-        assert_eq!(named::<PublicKey>(&key.encode()).unwrap(), key);
+        assert_eq!(decode_key::<PublicKey>(&key.encode()).unwrap(), key);
         assert_eq!(keyed.version(|| true, V1).unwrap(), V1);
-        assert!(named::<PublicKey>(label().as_ref()).is_err());
+        assert!(decode_key::<PublicKey>(label().as_ref()).is_err());
         let labeled = Kind::Named {
             key: other,
             scheme: 0,

@@ -286,17 +286,11 @@ where
                                 debug!(?peer, greeting_pk = ?info.public_key, "greeting public key mismatch");
                                 return Err(Error::GreetingMismatch);
                             }
-                            let suites = self
-                                .info_verifier
+                            self.info_verifier
                                 .validate_named_greeting(&context, &info, &suite)
                                 .map_err(Error::Types)?;
 
-                            tracker.peers(
-                                suites
-                                    .into_iter()
-                                    .map(|suite| (types::Signed::Named(info.clone()), suite))
-                                    .collect(),
-                            );
+                            tracker.peers(vec![(types::Signed::Named(info), suite.clone())]);
                             continue;
                         }
                         _ if !greeting_received => {
@@ -1252,7 +1246,7 @@ mod tests {
         <TestUpgrader as StreamUpgrader>::Receiver<mocks::Stream, mocks::Sink>,
     );
 
-    /// A running peer actor: its control mailbox and data relay, its shared keyed-suites map,
+    /// A running peer actor: its control mailbox and data relay, its shared named-suites map,
     /// the tracker's end of its tracker mailbox, and the task that runs its connection.
     type Running = (
         (Mailbox<PublicKey, Signature>, Relay<EncodedData>),
@@ -1447,13 +1441,13 @@ mod tests {
     }
 
     /// Returns the next records the actor hands the tracker, which must be verified under the
-    /// keys their names are.
-    async fn named(
+    /// keys that identify them.
+    async fn keyed(
         tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite, Signature>>,
     ) -> Vec<types::Info<PublicKey, Signature>> {
         match filed(tracker).await {
             Filed::Keyed(peers) => peers,
-            filed => panic!("expected records verified under their names, got {filed:?}"),
+            filed => panic!("expected records verified under their keys, got {filed:?}"),
         }
     }
 
@@ -1472,7 +1466,7 @@ mod tests {
         assert_eq!(tracked_suite, suite);
     }
 
-    /// Checks that `tracked` holds keyed `info` alone, under `suite`.
+    /// Checks that `tracked` holds named `info` alone, under `suite`.
     fn assert_tracked_named(
         tracked: &[(types::Signed<PublicKey, Signature>, Suite)],
         info: &types::NamedInfo<PublicKey>,
@@ -1485,17 +1479,17 @@ mod tests {
         assert_eq!(tracked_suite, suite);
     }
 
-    /// Checks that `named` holds `info` alone.
-    fn assert_named(
-        named: &[types::Info<PublicKey, Signature>],
+    /// Checks that `keyed` holds `info` alone.
+    fn assert_keyed(
+        keyed: &[types::Info<PublicKey, Signature>],
         info: &types::Info<PublicKey, Signature>,
     ) {
-        let [named] = named else {
-            panic!("expected one record, got {}", named.len());
+        let [keyed] = keyed else {
+            panic!("expected one record, got {}", keyed.len());
         };
-        assert_eq!(named.public_key, info.public_key);
-        assert_eq!(named.timestamp, info.timestamp);
-        assert_eq!(named.signature, info.signature);
+        assert_eq!(keyed.public_key, info.public_key);
+        assert_eq!(keyed.timestamp, info.timestamp);
+        assert_eq!(keyed.signature, info.signature);
     }
 
     /// Connects a remote peer named by its key to a peer actor and greets it. Returns the
@@ -1537,7 +1531,7 @@ mod tests {
         }
     }
 
-    /// Checks that a keyed connection accepts a `NamedGreeting` signed by the connection suite's
+    /// Checks that a named connection accepts a `NamedGreeting` signed by the connection suite's
     /// key with matching scheme, and rejects a wrong key, wrong scheme, or legacy `Greeting`.
     #[rstest]
     #[case::suite_key(true, 0, false)]
@@ -1607,7 +1601,7 @@ mod tests {
             let info = record(&context, third.public_key(), &signer);
             send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
             if valid {
-                assert_named(&named(&mut tracker).await, &info);
+                assert_keyed(&keyed(&mut tracker).await, &info);
                 return;
             }
             let result = handle.await.unwrap();
@@ -1731,8 +1725,8 @@ mod tests {
             let info = record(&context, leaving.public_key(), &leaving);
             send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
             select! {
-                peers = named(&mut tracker) => {
-                    assert_named(&peers, &info);
+                peers = keyed(&mut tracker) => {
+                    assert_keyed(&peers, &info);
                 },
                 result = handle => {
                     panic!("the connection closed on an honest reply: {result:?}");

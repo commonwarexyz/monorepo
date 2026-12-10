@@ -481,8 +481,8 @@ impl Mode for Counting {
         self.inner.keyed(name)
     }
 
-    fn named(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
-        self.inner.named(name)
+    fn decode_key(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
+        self.inner.decode_key(name)
     }
 
     fn key_type(&self) -> TypeId {

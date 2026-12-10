@@ -325,10 +325,10 @@ impl Read for BitVec {
 }
 
 /// A self-delimited signed message from a peer attesting to its own ingress address under a
-/// keyed suite.
+/// named suite.
 ///
 /// Unlike legacy [Info], the wire record carries the suite's scheme byte and a length-prefixed
-/// signature, and the signature covers `(public_key, ingress, timestamp, scheme)` in the keyed
+/// signature, and the signature covers `(public_key, ingress, timestamp, scheme)` in the named
 /// discovery namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedInfo<N: Array> {
@@ -680,9 +680,6 @@ pub trait Keys<N, S, G>: Send + Sync + 'static {
     /// gives the peer named `name`.
     fn verify(&self, name: &N, suite: &S, namespace: &[u8], message: &[u8], signature: &G) -> bool;
 
-    /// Returns whether a signature made under `suite` can be read ([Records::signature_cfg]).
-    fn supports(&self, suite: &S) -> bool;
-
     /// Returns whether the key `suite` gives the peer named `name` is `name` itself
     /// ([Records::is_keyed]).
     fn is_keyed(&self, name: &N, suite: &S) -> bool;
@@ -709,10 +706,6 @@ impl<U: Upgrader> Keys<U::Name, U::Suite, U::Signature> for U {
         signature: &U::Signature,
     ) -> bool {
         Records::verify(self, name, suite, namespace, message, signature)
-    }
-
-    fn supports(&self, suite: &U::Suite) -> bool {
-        Records::signature_cfg(self, suite).is_some()
     }
 
     fn is_keyed(&self, name: &U::Name, suite: &U::Suite) -> bool {
@@ -747,7 +740,7 @@ pub struct Myself<N: Array, S, G> {
 }
 
 impl<N: Array, S: 'static, G: Encode + 'static> Myself<N, S, G> {
-    /// Signs a legacy named [Info] with the local key of the configuration `suite` selects.
+    /// Signs a legacy keyed [Info] with the local key of the configuration `suite` selects.
     fn sign_keyed(&self, suite: &S) -> Option<Info<N, G>> {
         let message = (self.ingress.clone(), self.timestamp).encode();
         let signature = self.keys.sign(suite, &self.namespace, &message)?;
@@ -868,10 +861,6 @@ impl<P: Signer, S> Keys<P::PublicKey, S, P::Signature> for Keyed<P> {
         name.verify(namespace, message, signature)
     }
 
-    fn supports(&self, _: &S) -> bool {
-        true
-    }
-
     fn is_keyed(&self, _: &P::PublicKey, _: &S) -> bool {
         true
     }
@@ -905,10 +894,6 @@ impl<P: Signer> Keys<P::PublicKey, u8, P::Signature> for Parity<P> {
         signature: &P::Signature,
     ) -> bool {
         self.0.verify(name, suite, namespace, message, signature)
-    }
-
-    fn supports(&self, _: &u8) -> bool {
-        true
     }
 
     fn is_keyed(&self, _: &P::PublicKey, suite: &u8) -> bool {
@@ -1020,7 +1005,7 @@ impl<U: Upgrader> InfoVerifier<U> {
 
     /// Validate a `NamedPeers` message.
     ///
-    /// Legacy `named` entries must verify under the key each peer's name is. Each `keyed` entry
+    /// Legacy `keyed` entries must verify under the key each peer's name is. Each `named` entry
     /// is checked against all currently tracked named suites for `(public_key, scheme)`: entries
     /// matching no tracked suite are skipped, while entries matching at least one suite must
     /// verify under at least one of them or the whole message is rejected.
@@ -1103,17 +1088,13 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// Validate a `NamedGreeting` under the connection's `suite`.
     ///
     /// Rejects the greeting unless `suite` is named with matching scheme byte and verifies the
-    /// signature. Returns `suite` along with any other tracked named suites for the same
-    /// `(public_key, scheme)` that also verify the record.
+    /// signature.
     pub fn validate_named_greeting(
         &self,
         clock: &impl Clock,
         info: &NamedInfo<U::Name>,
         suite: &U::Suite,
-    ) -> Result<Vec<U::Suite>, Error>
-    where
-        U::Suite: Clone + PartialEq,
-    {
+    ) -> Result<(), Error> {
         self.check(clock, &info.public_key, info.timestamp)?;
         if self.handshake.is_keyed(&info.public_key, suite)
             || self.handshake.scheme(suite) != Some(info.scheme)
@@ -1125,15 +1106,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         if !self.verify_named_with_suite(info, suite, message.as_ref()) {
             return Err(Error::InvalidSignature);
         }
-        let mut suites = vec![suite.clone()];
-        for candidate in self.matching_suites(&info.public_key, info.scheme) {
-            if candidate != *suite
-                && self.verify_named_with_suite(info, &candidate, message.as_ref())
-            {
-                suites.push(candidate);
-            }
-        }
-        Ok(suites)
+        Ok(())
     }
 
     /// Returns currently tracked named suites for `(peer, scheme)`, newest set first.
@@ -1508,7 +1481,7 @@ mod tests {
         ));
 
         // Pure named messages decode without a keyed signature configuration.
-        let no_named = PayloadConfig {
+        let no_keyed = PayloadConfig {
             max_bit_vec: 8,
             max_peers: 4,
             max_data_length: 0,
@@ -1520,15 +1493,15 @@ mod tests {
             named: vec![info],
         })
         .encode();
-        assert!(Payload::<PublicKey, Signature>::decode_cfg(named_only, &no_named).is_ok());
+        assert!(Payload::<PublicKey, Signature>::decode_cfg(named_only, &no_keyed).is_ok());
 
         // Keyed entries inside NamedPeers require a keyed signature configuration.
-        let with_named = Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
+        let with_keyed = Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
             keyed: vec![signed_peer_info(&mut rng)],
             named: Vec::new(),
         })
         .encode();
-        assert!(Payload::<PublicKey, Signature>::decode_cfg(with_named, &no_named).is_err());
+        assert!(Payload::<PublicKey, Signature>::decode_cfg(with_keyed, &no_keyed).is_err());
     }
 
     #[test]
@@ -2104,9 +2077,9 @@ mod tests {
             else {
                 panic!("expected NamedPeers");
             };
-            let (named, keyed) = verifier.validate_named_peers(&context, decoded).unwrap();
-            assert_eq!(named.len(), 1);
-            assert!(keyed.is_empty());
+            let (keyed, named) = verifier.validate_named_peers(&context, decoded).unwrap();
+            assert_eq!(keyed.len(), 1);
+            assert!(named.is_empty());
 
             // Tracking name_2 under scheme 1 verifies both records.
             verifier
@@ -2118,9 +2091,9 @@ mod tests {
             else {
                 panic!("expected NamedPeers");
             };
-            let (named, keyed) = verifier.validate_named_peers(&context, decoded).unwrap();
-            assert_eq!(named.len(), 1);
+            let (keyed, named) = verifier.validate_named_peers(&context, decoded).unwrap();
             assert_eq!(keyed.len(), 1);
+            assert_eq!(named.len(), 1);
 
             // Transplanting second's signature onto name_1 (even with the same key registered!)
             // fails because the signature binds public_key.

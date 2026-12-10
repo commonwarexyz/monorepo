@@ -2029,15 +2029,13 @@ mod tests {
         });
     }
 
-    /// Checks the form of the reply to a bit vector. If the suite of every record in it names its
-    /// peer by its key (here an even suite), the reply is the records alone. If the suite of one
-    /// does not, whichever it is, the reply names the peer set of the bit vector. A record received
-    /// as verified under its name is held under the suites that name the peer by its key and under
-    /// no other.
+    /// Checks the form of the reply to a bit vector. If every record in it is keyed (here an even
+    /// suite), the reply is legacy `Peers`. If any record is named, whichever it is, the reply is
+    /// `NamedPeers`. A keyed record is held under keyed suites and no other.
     #[rstest]
-    #[case::peer_by_a_label(2, 1)]
-    #[case::local_by_a_label(1, 2)]
-    fn test_reply_names_its_set_unless_every_record_verifies_under_its_name(
+    #[case::named_peer(2, 1)]
+    #[case::named_local(1, 2)]
+    fn test_reply_uses_named_peers_unless_every_record_is_keyed(
         #[case] local_suite: u8,
         #[case] peer_suite: u8,
     ) {
@@ -2097,7 +2095,7 @@ mod tests {
                 };
                 assert_eq!(peers.len(), 1);
                 assert_eq!(peers[0].public_key, local);
-                let keyed = types::NamedInfo::sign(
+                let named = types::NamedInfo::sign(
                     pk.clone(),
                     IP_NAMESPACE,
                     SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 2001),
@@ -2105,7 +2103,7 @@ mod tests {
                     1,
                     |namespace, message| peer_signer.sign(namespace, message),
                 );
-                mailbox.peers(vec![(types::Signed::Named(keyed), 1)]);
+                mailbox.peers(vec![(types::Signed::Named(named), 1)]);
             }
 
             // Set 1 answers with NamedPeers containing one legacy keyed record and one named record.

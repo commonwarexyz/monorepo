@@ -900,13 +900,13 @@ mod tests {
     #[case::other_label(1, 3, false)]
     #[case::keyed_after_label(1, 2, false)]
     fn test_peer_set_refutes_the_bootstrapper_suite(
-        #[case] named: u8,
+        #[case] fallback: u8,
         #[case] registered: u8,
         #[case] kept: bool,
     ) {
         let mut record =
-            Record::<PublicKey, u8, Signature>::bootstrapper(test_socket(), Some(named));
-        assert_eq!(record.suites(), [named]);
+            Record::<PublicKey, u8, Signature>::bootstrapper(test_socket(), Some(fallback));
+        assert_eq!(record.suites(), [fallback]);
 
         // While the set is tracked, its suite alone is accepted.
         record.refute(&registered, |suite| suite.is_multiple_of(2));
@@ -915,8 +915,8 @@ mod tests {
 
         // Once it is evicted, the bootstrapper suite is accepted again only if it was kept.
         record.unregister(0);
-        assert_eq!(record.suite(), kept.then_some(&named));
-        assert_eq!(record.suites(), Vec::from_iter(kept.then_some(named)));
+        assert_eq!(record.suite(), kept.then_some(&fallback));
+        assert_eq!(record.suites(), Vec::from_iter(kept.then_some(fallback)));
     }
 
     /// Checks that the count of failed dials restarts when registering or evicting a set changes
