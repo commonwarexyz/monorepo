@@ -2232,6 +2232,7 @@ dependencies = [
  "rand_core 0.10.1",
  "rstest",
  "sha3",
+ "subtle",
  "zeroize",
 ]
 

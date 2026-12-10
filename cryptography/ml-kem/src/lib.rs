@@ -58,8 +58,12 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-// The implementation of this crate. Nothing outside its tests runs it yet.
-commonware_macros::stability_scope!(WIP {
+// The implementation of this crate. Nothing outside its tests runs it yet. It names the parameter
+// sets, so it builds where they do.
+commonware_macros::stability_scope!(WIP, cfg(all(
+    any(feature = "std", test),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)) {
     #[allow(dead_code)]
     mod native;
 });
