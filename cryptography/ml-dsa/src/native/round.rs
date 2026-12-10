@@ -224,7 +224,7 @@ pub mod fuzz {
 
     use super::*;
     use crate::{
-        MlDsa44, MlDsa65,
+        MlDsa44Simd, MlDsa65Simd,
         native::{
             backends,
             poly::{N, fuzz::polys},
@@ -358,8 +358,8 @@ pub mod fuzz {
             let len = u.int_in_range(0..=2)?;
             let (r, z) = (polys(u, len, Q)?, polys(u, len, Q)?);
             match self {
-                Self::Narrow => check::<MlDsa44>(r, z),
-                Self::Wide => check::<MlDsa65>(r, z),
+                Self::Narrow => check::<MlDsa44Simd>(r, z),
+                Self::Wide => check::<MlDsa65Simd>(r, z),
             }
             Ok(())
         }
@@ -398,15 +398,15 @@ pub mod fuzz {
                     *coefficient = 2;
                 }
             }
-            check::<MlDsa44>(r.clone(), z.clone());
-            check::<MlDsa65>(r.clone(), z.clone());
+            check::<MlDsa44Simd>(r.clone(), z.clone());
+            check::<MlDsa65Simd>(r.clone(), z.clone());
 
             // Swap the two numbers, which sets the hints that were clear.
             for coefficient in z.iter_mut().flat_map(|z| &mut z.0) {
                 *coefficient ^= 3;
             }
-            check::<MlDsa44>(r.clone(), z.clone());
-            check::<MlDsa65>(r, z);
+            check::<MlDsa44Simd>(r.clone(), z.clone());
+            check::<MlDsa65Simd>(r, z);
         }
 
         #[test]

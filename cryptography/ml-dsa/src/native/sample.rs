@@ -340,7 +340,7 @@ pub mod fuzz {
     //! the `sha3` crate.
 
     use super::*;
-    use crate::{MlDsa44, MlDsa65, MlDsa87, native::backends};
+    use crate::{MlDsa44Simd, MlDsa65Simd, MlDsa87Simd, native::backends};
     use arbitrary::{Arbitrary, Unstructured};
     use core::marker::PhantomData;
     use sha3::{
@@ -543,9 +543,9 @@ pub mod fuzz {
         /// Runs the check on inputs drawn from `u`.
         pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
             match self {
-                Self::MlDsa44 => Expand::<MlDsa44, 4, 4>::arbitrary(u)?.check(),
-                Self::MlDsa65 => Expand::<MlDsa65, 6, 5>::arbitrary(u)?.check(),
-                Self::MlDsa87 => Expand::<MlDsa87, 8, 7>::arbitrary(u)?.check(),
+                Self::MlDsa44 => Expand::<MlDsa44Simd, 4, 4>::arbitrary(u)?.check(),
+                Self::MlDsa65 => Expand::<MlDsa65Simd, 6, 5>::arbitrary(u)?.check(),
+                Self::MlDsa87 => Expand::<MlDsa87Simd, 8, 7>::arbitrary(u)?.check(),
             }
             Ok(())
         }

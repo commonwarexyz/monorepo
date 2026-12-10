@@ -1,18 +1,21 @@
 //! ML-DSA (FIPS 204) implementation of the [commonware_cryptography::Verifier] and
 //! [commonware_cryptography::Signer] traits.
 //!
-//! Three implementations of FIPS 204 back the crate, chosen by stability level and target. All of
-//! them derive the same keys and signatures from the same inputs and accept the same signatures.
+//! Three implementations of FIPS 204 back the crate, and the type of a [Variant] names the one it
+//! runs. All of them derive the same keys and signatures from the same inputs and accept the same
+//! signatures, and the encodings of keys and signatures are the same for every variant of a
+//! parameter set.
 //!
 //! ```text
-//!   build                      backend                                    needs
-//!   ------------------------   ----------------------------------------   -----
-//!   WIP                        this crate, on commonware-simd             alloc
-//!   ALPHA, x86_64 or aarch64   aws-lc                                     std
-//!   ALPHA, any other target    the pure Rust ml-dsa crate (RustCrypto)    alloc
+//!   variants                                target              implementation     builds
+//!   -------------------------------------   -----------------   ----------------   -----------------
+//!   MlDsa44, MlDsa65, MlDsa87               x86_64 or aarch64   aws-lc             ALPHA, with std
+//!   MlDsa44, MlDsa65, MlDsa87               any other           the ml-dsa crate   ALPHA, with alloc
+//!   MlDsa44Simd, MlDsa65Simd, MlDsa87Simd   any                 this crate         WIP, with alloc
 //! ```
 //!
-//! Builds inside this repository include `WIP`, and dependents build at `ALPHA`.
+//! The `ml-dsa` crate is the pure Rust implementation of RustCrypto. Builds inside this repository
+//! include `WIP`, and dependents build at `ALPHA`.
 //!
 //! The implementation of this crate computes on the vector instructions of `commonware-simd`. With
 //! the `std` feature it detects the CPU when it runs. On x86-64 it uses 512-bit vectors if the CPU
@@ -21,14 +24,15 @@
 //! words. Without `std` it uses the instructions that the build enables. All of them give the same
 //! keys and signatures for the same inputs.
 //!
-//! Each type is generic over a [Variant], which selects the parameter set. Sizes are in bytes:
+//! Each type is generic over a [Variant], which selects the parameter set and its implementation.
+//! Sizes are in bytes:
 //!
 //! ```text
-//!   variant   NIST category   private key   public key   signature
-//!   -------   -------------   -----------   ----------   ---------
-//!   MlDsa44               2            32         1312        2420
-//!   MlDsa65               3            32         1952        3309
-//!   MlDsa87               5            32         2592        4627
+//!   parameter set   NIST category   private key   public key   signature
+//!   -------------   -------------   -----------   ----------   ---------
+//!   ML-DSA-44                   2            32         1312        2420
+//!   ML-DSA-65                   3            32         1952        3309
+//!   ML-DSA-87                   5            32         2592        4627
 //! ```
 //!
 //! A private key encodes as the FIPS 204 seed `xi`, and decoding expands it. A public key encodes
@@ -57,7 +61,7 @@
 //! # Zeroization
 //!
 //! Clones of a private key share one expansion, and the last clone to drop zeroizes the seed and
-//! the secret parts of the expansion. The pure Rust backend does not wipe the intermediate values
+//! the secret parts of the expansion. The `ml-dsa` crate does not wipe the intermediate values
 //! of key generation and signing from the stack. In the implementation of this crate, key
 //! generation and signing zeroize the buffers that hold
 //! seeds, private vectors, masks, and values computed from a mask. Signing leaves only what a
@@ -70,8 +74,7 @@
 //! # #[cfg(all(
 //! #     any(
 //! #         feature = "std",
-//! #         not(any(target_arch = "x86_64", target_arch = "aarch64")),
-//! #         all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+//! #         not(any(target_arch = "x86_64", target_arch = "aarch64"))
 //! #     ),
 //! #     not(any(
 //! #         commonware_stability_BETA,
@@ -134,49 +137,29 @@ extern crate alloc;
 // `ALPHA` scope, which excludes the levels above `ALPHA`, that is
 // `all(commonware_stability_WIP, not(commonware_stability_ALPHA))`.
 
-// The implementation of this crate. Builds that include `WIP` sign and verify with it.
+// The implementation of this crate, which the `Simd` variants run.
 commonware_macros::stability_scope!(WIP {
     mod native;
-    use native::Native as Selected;
 
     #[cfg(feature = "fuzz")]
     pub mod fuzz;
 });
 
-// Without the implementation of this crate, x86_64 and aarch64 sign and verify with aws-lc, which
-// needs `std`, and other targets with the `ml-dsa` crate. Tests compare the implementation of this
-// crate with both.
+// aws-lc, which the other variants run on x86_64 and aarch64. It needs `std`.
 commonware_macros::stability_scope!(ALPHA, cfg(all(
     feature = "std",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    any(test, not(commonware_stability_WIP), commonware_stability_ALPHA)
+    any(target_arch = "x86_64", target_arch = "aarch64")
 )) {
     mod aws_lc;
 });
-commonware_macros::stability_scope!(ALPHA, cfg(all(
-    feature = "std",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    any(not(commonware_stability_WIP), commonware_stability_ALPHA)
-)) {
-    use aws_lc::AwsLc as Selected;
-});
+
+// The `ml-dsa` crate, which the other variants run on any other target. Tests also run it on
+// x86_64 and aarch64, through variants of their own.
 commonware_macros::stability_scope!(ALPHA, cfg(any(
     test,
-    all(
-        not(any(target_arch = "x86_64", target_arch = "aarch64")),
-        any(not(commonware_stability_WIP), commonware_stability_ALPHA)
-    )
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
 )) {
     mod rustcrypto;
-});
-commonware_macros::stability_scope!(ALPHA, cfg(all(
-    any(
-        not(any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(test, not(feature = "std"))
-    ),
-    any(not(commonware_stability_WIP), commonware_stability_ALPHA)
-)) {
-    use rustcrypto::RustCrypto as Selected;
 });
 
 // Modules containing #[macro_export] macros must use verbose cfg.
@@ -205,5 +188,16 @@ commonware_macros::stability_scope!(ALPHA, cfg(any(
     all(commonware_stability_WIP, not(commonware_stability_ALPHA))
 )) {
     mod scheme;
-    pub use scheme::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, PublicKey, Signature, Variant};
+    pub use scheme::{PrivateKey, PublicKey, Signature, Variant};
+});
+
+commonware_macros::stability_scope!(ALPHA, cfg(any(
+    feature = "std",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+)) {
+    pub use scheme::{MlDsa44, MlDsa65, MlDsa87};
+});
+
+commonware_macros::stability_scope!(WIP {
+    pub use scheme::{MlDsa44Simd, MlDsa65Simd, MlDsa87Simd};
 });

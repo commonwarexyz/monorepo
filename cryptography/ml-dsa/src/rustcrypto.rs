@@ -1,9 +1,14 @@
 //! Pure Rust implementation of FIPS 204 from the [ml-dsa](https://crates.io/crates/ml-dsa) crate.
 
-use crate::{
-    MlDsa44, MlDsa65, MlDsa87,
-    scheme::{SEED_LENGTH, private::Backend},
+use crate::scheme::{SEED_LENGTH, private::Backend};
+// The variants that run this implementation: those of the crate on targets without aws-lc, and
+// those of the tests on the others.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::scheme::{
+    MlDsa44RustCrypto as MlDsa44, MlDsa65RustCrypto as MlDsa65, MlDsa87RustCrypto as MlDsa87,
 };
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use crate::{MlDsa44, MlDsa65, MlDsa87};
 use ::ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsaParams, Seed, Signature,
     VerifyingKey,

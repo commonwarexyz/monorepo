@@ -45,13 +45,13 @@
 //! agree. A plan also compares the output with a reference: the same computation written from
 //! FIPS 204 one coefficient at a time, or the `sha3` crate. The plan of `dsa` has no reference. It
 //! checks that a signature verifies and that a signature with one bit flipped does not, and the
-//! tests of the crate compare whole keys and signatures with the ACVP vectors of NIST, with aws-lc,
-//! and with the `ml-dsa` crate.
+//! tests of the crate compare whole keys and signatures with the ACVP vectors of NIST and with
+//! known answers that every implementation of the crate must give.
 //!
 //! The tests of a module run its plans from a fixed seed, and the fuzz target of the crate runs
 //! them on the inputs of the fuzzer.
 use crate::{
-    MlDsa44, MlDsa65, MlDsa87,
+    MlDsa44Simd, MlDsa65Simd, MlDsa87Simd,
     scheme::{SEED_LENGTH, private::Backend},
 };
 #[cfg(not(feature = "std"))]
@@ -185,6 +185,6 @@ macro_rules! impl_backend {
     };
 }
 
-impl_backend!(MlDsa44, 4, 4);
-impl_backend!(MlDsa65, 6, 5);
-impl_backend!(MlDsa87, 8, 7);
+impl_backend!(MlDsa44Simd, 4, 4);
+impl_backend!(MlDsa65Simd, 6, 5);
+impl_backend!(MlDsa87Simd, 8, 7);

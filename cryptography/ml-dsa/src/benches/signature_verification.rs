@@ -1,5 +1,7 @@
 use commonware_cryptography::{Signer as _, Verifier as _};
 use commonware_cryptography_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, Variant};
+#[cfg(commonware_stability_WIP)]
+use commonware_cryptography_ml_dsa::{MlDsa44Simd, MlDsa65Simd, MlDsa87Simd};
 use commonware_math::algebra::Random as _;
 use commonware_utils::test_rng;
 use criterion::{Criterion, criterion_group};
@@ -25,6 +27,12 @@ fn bench_all(c: &mut Criterion) {
     bench_signature_verification::<MlDsa44>("MlDsa44", c);
     bench_signature_verification::<MlDsa65>("MlDsa65", c);
     bench_signature_verification::<MlDsa87>("MlDsa87", c);
+    #[cfg(commonware_stability_WIP)]
+    {
+        bench_signature_verification::<MlDsa44Simd>("MlDsa44Simd", c);
+        bench_signature_verification::<MlDsa65Simd>("MlDsa65Simd", c);
+        bench_signature_verification::<MlDsa87Simd>("MlDsa87Simd", c);
+    }
 }
 
 criterion_group!(benches, bench_all);
