@@ -22,41 +22,41 @@ env:
 jobs:
   # Draft pull requests skip this workflow; it runs once the pull request is ready for review.
   # Use workflow_dispatch to run it on a draft branch.
+  # Selects the jobs that a pull request needs. Every other event runs everything.
+  Plan:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      test-filter: ${{ steps.plan.outputs.test-filter }}
+      miri: ${{ steps.plan.outputs.miri }}
+      conformance: ${{ steps.plan.outputs.conformance }}
+      fuzz: ${{ steps.plan.outputs.fuzz }}
+      fuzz-matrix: ${{ steps.plan.outputs.fuzz-matrix }}
+      benchmarks: ${{ steps.plan.outputs.benchmarks }}
+      benchmarks-matrix: ${{ steps.plan.outputs.benchmarks-matrix }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # The merge commit and its parents, so that the plan can compare it with the base branch.
+        fetch-depth: 2
+    - name: Plan
+      id: plan
+      uses: ./.github/actions/plan
+
+  # Matrix rows live in .github/ci-plan.toml under [matrix.benchmarks].
   Benchmarks:
     name: "Benchmarks (${{ matrix.package }}${{ matrix.test_flags && format(', {0}', matrix.test_flags) }}) (partition: ${{ matrix.partition || '1/1' }})"
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: Plan
+    if: needs.Plan.outputs.benchmarks == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        include:
-          - package: commonware-cryptography
-            test_flags: ""
-          - package: commonware-cryptography-curve25519
-            test_flags: ""
-          - package: commonware-storage
-            test_flags: "--features test-traits"
-            partition: "1/4"
-          - package: commonware-storage
-            test_flags: "--features test-traits"
-            partition: "2/4"
-          - package: commonware-storage
-            test_flags: "--features test-traits"
-            partition: "3/4"
-          - package: commonware-storage
-            test_flags: "--features test-traits"
-            partition: "4/4"
-          - package: commonware-coding
-            test_flags: ""
-            partition: "1/2"
-          - package: commonware-coding
-            test_flags: ""
-            partition: "2/2"
-          - package: commonware-glue
-            test_flags: ""
-          - package: commonware-math
-            test_flags: ""
-          - package: commonware-utils
-            test_flags: ""
+        include: ${{ fromJSON(needs.Plan.outputs.benchmarks-matrix) }}
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,69 +78,16 @@ jobs:
     - name: Test benchmarks
       run: just partition=${{ matrix.partition || '1/1' }} test-benches ${{ matrix.package }} '${{ matrix.test_flags }}'
 
+  # Matrix rows live in .github/ci-plan.toml under [matrix.fuzz].
   Fuzz:
-    name: "Fuzz (${{ matrix.fuzz_dir }}${{ matrix.platform.os && format(', os: {0}', matrix.platform.os) }}) (partition: ${{ matrix.partition || '1/1' }})"
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ matrix.platform.os || 'ubuntu-latest' }}
+    name: "Fuzz (${{ matrix.fuzz_dir }}${{ matrix.os && format(', os: {0}', matrix.os) }}) (partition: ${{ matrix.partition || '1/1' }})"
+    needs: Plan
+    if: needs.Plan.outputs.fuzz == 'true'
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 180
     strategy:
       matrix:
-        # GitHub makes one job for each fuzz_dir and platform pair: simd/fuzz on Linux (the empty
-        # platform) and on Apple Silicon, which has SHA-2 and SHA-3 without SVE. GitHub caps
-        # concurrent macOS jobs, so pull requests leave Apple Silicon out. Each include row names
-        # another fuzz_dir, so it is its own job. A simd/fuzz include row would merge into these.
-        fuzz_dir: [simd/fuzz]
-        platform: >-
-          ${{ fromJSON(github.event_name == 'pull_request' && '[{}]' || '[{}, {"os":"macos-latest","simd-backend":"neon","cpu-features":"neon sha2 sha3"}]') }}
-        include:
-          - fuzz_dir: allocator/fuzz
-          - fuzz_dir: broadcast/fuzz
-          - fuzz_dir: clearing/fuzz
-          - fuzz_dir: codec/fuzz
-          - fuzz_dir: coding/fuzz
-          - fuzz_dir: collector/fuzz
-          - fuzz_dir: consensus/fuzz
-            partition: "1/4"
-          - fuzz_dir: consensus/fuzz
-            partition: "2/4"
-          - fuzz_dir: consensus/fuzz
-            partition: "3/4"
-          - fuzz_dir: consensus/fuzz
-            partition: "4/4"
-          - fuzz_dir: cryptography/fuzz
-            partition: "1/4"
-          - fuzz_dir: cryptography/fuzz
-            partition: "2/4"
-          - fuzz_dir: cryptography/fuzz
-            partition: "3/4"
-          - fuzz_dir: cryptography/fuzz
-            partition: "4/4"
-          - fuzz_dir: cryptography/curve25519/fuzz
-          - fuzz_dir: math/fuzz
-          - fuzz_dir: p2p/fuzz
-          - fuzz_dir: parallel/fuzz
-          - fuzz_dir: runtime/fuzz
-          - fuzz_dir: storage/fuzz
-            partition: "1/8"
-          - fuzz_dir: storage/fuzz
-            partition: "2/8"
-          - fuzz_dir: storage/fuzz
-            partition: "3/8"
-          - fuzz_dir: storage/fuzz
-            partition: "4/8"
-          - fuzz_dir: storage/fuzz
-            partition: "5/8"
-          - fuzz_dir: storage/fuzz
-            partition: "6/8"
-          - fuzz_dir: storage/fuzz
-            partition: "7/8"
-          - fuzz_dir: storage/fuzz
-            partition: "8/8"
-          - fuzz_dir: stream/fuzz
-          - fuzz_dir: utils/fuzz
-            partition: "1/2"
-          - fuzz_dir: utils/fuzz
-            partition: "2/2"
+        include: ${{ fromJSON(needs.Plan.outputs.fuzz-matrix) }}
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,7 +99,7 @@ jobs:
       uses: ./.github/actions/setup
       with:
         additional-toolchain: nightly-tools
-        additional-cache-key: ${{ matrix.fuzz_dir }}-${{ matrix.platform.os || 'ubuntu-latest' }}
+        additional-cache-key: ${{ matrix.fuzz_dir }}-${{ matrix.os || 'ubuntu-latest' }}
         rust-cache-save: ${{ startsWith(matrix.partition || '1/1', '1/') }}
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -175,10 +122,10 @@ jobs:
       with:
         tool: just@1.59.0
     - name: Check native SIMD CPU features
-      if: ${{ matrix.platform.cpu-features }}
+      if: ${{ matrix.cpu-features }}
       run: |
         rustc --edition 2024 -O -o "$RUNNER_TEMP/check_cpu_features" .github/scripts/check_cpu_features.rs
-        "$RUNNER_TEMP/check_cpu_features" ${{ matrix.platform.cpu-features }}
+        "$RUNNER_TEMP/check_cpu_features" ${{ matrix.cpu-features }}
     - name: Ensure corpus directory exists
       run: mkdir -p ${{ matrix.fuzz_dir }}/corpus
     - name: Compute fuzz corpus cache key prefix
@@ -197,7 +144,7 @@ jobs:
           ${{ steps.fuzz-corpus-cache-key.outputs.prefix }}-
     - name: Test all targets
       env:
-        COMMONWARE_SIMD_EXPECT_BACKEND: ${{ matrix.platform.simd-backend }}
+        COMMONWARE_SIMD_EXPECT_BACKEND: ${{ matrix.simd-backend }}
       run: just partition=${{ matrix.partition || '1/1' }} fuzz ${{ matrix.fuzz_dir }}
     - name: Save fuzz corpus
       if: success() && github.ref == 'refs/heads/main'
@@ -208,7 +155,8 @@ jobs:
 
   Unsafe:
     name: "Miri Tests (partition: ${{ matrix.partition }}/12)"
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: Plan
+    if: needs.Plan.outputs.miri == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -244,22 +192,31 @@ jobs:
   Unsafe-Tests-Gate:
     name: "Unsafe-Tests"
     runs-on: ubuntu-latest
-    needs: Unsafe
+    needs: [Plan, Unsafe]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     steps:
       - name: Check test results
         run: |
-          if [ "${{ needs.Unsafe.result }}" != "success" ]; then
-            echo "Tests failed or were cancelled"
+          # A job may be skipped only when the plan succeeded and left it out.
+          check() {
+            if [ "$2" = "success" ]; then return; fi
+            if [ "$2" = "skipped" ] && [ "${{ needs.Plan.result }}" = "success" ] && [ "$3" = "false" ]; then
+              echo "$1 is not needed"
+              return
+            fi
+            echo "$1 failed or was cancelled"
             exit 1
-          fi
+          }
+          check Plan "${{ needs.Plan.result }}" true
+          check Unsafe "${{ needs.Unsafe.result }}" "${{ needs.Plan.outputs.miri }}"
           echo "All tests passed successfully!"
 
   # Each architecture builds the conformance tests once, checks that every fixture still has a
   # test, and archives the tests for the partitions below.
   Conformance-Build:
     name: "Breaking Changes (${{ matrix.name }}) (build)"
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: Plan
+    if: needs.Plan.outputs.conformance == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -288,7 +245,14 @@ jobs:
     - name: Check conformance fixtures
       run: just check-conformance-fixtures
     - name: Build and archive conformance tests
-      run: cargo nextest archive --features arbitrary --archive-file "$RUNNER_TEMP/conformance.tar.zst"
+      env:
+        TEST_FILTER: ${{ needs.Plan.outputs.test-filter }}
+      run: |
+        args=(--features arbitrary --archive-file "$RUNNER_TEMP/conformance.tar.zst")
+        if [ -n "$TEST_FILTER" ]; then
+          args+=(-E "$TEST_FILTER")
+        fi
+        cargo nextest archive "${args[@]}"
     - name: Upload conformance tests
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -304,7 +268,8 @@ jobs:
     # encoding differences. The tests read and update each crate's conformance.toml at the build
     # job's checkout path, which is the same for every job on a runner image.
     name: "Breaking Changes (${{ matrix.name }}) (partition: ${{ matrix.partition }}/8)"
-    needs: Conformance-Build
+    needs: [Plan, Conformance-Build]
+    if: needs.Plan.outputs.conformance == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -331,23 +296,42 @@ jobs:
         name: conformance-${{ matrix.name }}
         path: ${{ runner.temp }}
     - name: Run conformance tests
-      run: >-
-        cargo-nextest nextest run --archive-file "$RUNNER_TEMP/conformance.tar.zst"
-        --workspace-remap "$GITHUB_WORKSPACE" --profile conformance
-        --partition slice:${{ matrix.partition }}/8
+      env:
+        TEST_FILTER: ${{ needs.Plan.outputs.test-filter }}
+      # A partition of a filtered run can hold no tests.
+      run: |
+        args=(
+          --archive-file "$RUNNER_TEMP/conformance.tar.zst"
+          --workspace-remap "$GITHUB_WORKSPACE"
+          --profile conformance
+          --partition "slice:${{ matrix.partition }}/8"
+        )
+        if [ -n "$TEST_FILTER" ]; then
+          args+=(-E "$TEST_FILTER" --no-tests=warn)
+        fi
+        cargo-nextest nextest run "${args[@]}"
     - name: Check fixtures are unchanged
       run: git diff --exit-code
 
   Conformance-Gate:
     name: "Breaking Changes"
     runs-on: ubuntu-latest
-    needs: conformance
+    needs: [Plan, Conformance-Build, conformance]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     steps:
       - name: Check conformance results
         run: |
-          if [ "${{ needs.conformance.result }}" != "success" ]; then
-            echo "Conformance tests failed or were cancelled"
+          # A job may be skipped only when the plan succeeded and left it out.
+          check() {
+            if [ "$2" = "success" ]; then return; fi
+            if [ "$2" = "skipped" ] && [ "${{ needs.Plan.result }}" = "success" ] && [ "$3" = "false" ]; then
+              echo "$1 is not needed"
+              return
+            fi
+            echo "$1 failed or was cancelled"
             exit 1
-          fi
+          }
+          check Plan "${{ needs.Plan.result }}" true
+          check Conformance-Build "${{ needs.Conformance-Build.result }}" "${{ needs.Plan.outputs.conformance }}"
+          check conformance "${{ needs.conformance.result }}" "${{ needs.Plan.outputs.conformance }}"
           echo "All conformance tests passed successfully!"

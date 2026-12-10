@@ -33,7 +33,37 @@ env:
   PANDOC_VERSION: 3.8.2.1
 
 jobs:
+  # Selects the jobs that a pull request needs. Every other event runs everything.
+  Plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      test-filter: ${{ steps.plan.outputs.test-filter }}
+      rust: ${{ steps.plan.outputs.rust }}
+      tests: ${{ steps.plan.outputs.tests }}
+      bcmalloc: ${{ steps.plan.outputs.bcmalloc }}
+      tests-subset: ${{ steps.plan.outputs.tests-subset }}
+      tests-subset-matrix: ${{ steps.plan.outputs.tests-subset-matrix }}
+      build: ${{ steps.plan.outputs.build }}
+      build-matrix: ${{ steps.plan.outputs.build-matrix }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # The merge commit and its parents, so that the plan can compare it with the base branch.
+        fetch-depth: 2
+    - name: Plan
+      id: plan
+      uses: ./.github/actions/plan
+    - name: Test the plan
+      run: python3 .github/scripts/test_plan_ci.py
+
   Lint:
+    needs: Plan
+    if: needs.Plan.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -80,29 +110,33 @@ jobs:
   Lint-Gate:
     name: "Lints"
     runs-on: ubuntu-latest
-    needs: [Lint, lint-toml, zepter]
+    needs: [Plan, Lint, lint-toml, zepter]
     if: always()
     steps:
       - name: Check lint results
         run: |
-          if [ "${{ needs.Lint.result }}" != "success" ]; then
-            echo "Lint failed"
+          # A job may be skipped only when the plan succeeded and left it out.
+          check() {
+            if [ "$2" = "success" ]; then return; fi
+            if [ "$2" = "skipped" ] && [ "${{ needs.Plan.result }}" = "success" ] && [ "$3" = "false" ]; then
+              echo "$1 is not needed"
+              return
+            fi
+            echo "$1 failed or was cancelled"
             exit 1
-          fi
-          if [ "${{ needs.lint-toml.result }}" != "success" ]; then
-            echo "lint-toml failed"
-            exit 1
-          fi
-          if [ "${{ needs.zepter.result }}" != "success" ]; then
-            echo "zepter failed"
-            exit 1
-          fi
+          }
+          check Plan "${{ needs.Plan.result }}" true
+          check Lint "${{ needs.Lint.result }}" "${{ needs.Plan.outputs.rust }}"
+          check lint-toml "${{ needs.lint-toml.result }}" true
+          check zepter "${{ needs.zepter.result }}" true
           echo "All lints passed!"
 
   # The fast and slow nextest profiles only select which tests run, so one build of each
   # operating system's test binaries, on a larger runner, serves all of its partitions.
   Tests-Build:
     name: "Tests (os: ${{ matrix.os }}) (build)"
+    needs: Plan
+    if: needs.Plan.outputs.tests == 'true'
     runs-on: ${{ matrix.os == 'macos-latest' && 'macos-latest-5' || 'ubuntu-latest-16' }}
     timeout-minutes: 180
     strategy:
@@ -127,7 +161,14 @@ jobs:
       with:
         tool: cargo-nextest@0.9.152
     - name: Build and archive tests
-      run: cargo nextest archive --archive-file "$RUNNER_TEMP/tests.tar.zst"
+      env:
+        TEST_FILTER: ${{ needs.Plan.outputs.test-filter }}
+      run: |
+        args=(--archive-file "$RUNNER_TEMP/tests.tar.zst")
+        if [ -n "$TEST_FILTER" ]; then
+          args+=(-E "$TEST_FILTER")
+        fi
+        cargo nextest archive "${args[@]}"
     - name: Upload tests
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -143,7 +184,8 @@ jobs:
   # partition cancels the others.
   Tests:
     name: "Tests (os: ${{ matrix.os }}, suite: ${{ matrix.shard.suite }}) (partition: ${{ matrix.shard.partition }}/${{ matrix.shard.partitions }})"
-    needs: Tests-Build
+    needs: [Plan, Tests-Build]
+    if: needs.Plan.outputs.tests == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -191,196 +233,32 @@ jobs:
         name: tests-${{ matrix.os }}
         path: ${{ runner.temp }}
     - name: Run tests
-      run: >-
-        cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst"
-        --workspace-remap "$GITHUB_WORKSPACE" --profile ${{ matrix.shard.profile }}
-        --partition slice:${{ matrix.shard.partition }}/${{ matrix.shard.partitions }} --verbose
+      env:
+        TEST_FILTER: ${{ needs.Plan.outputs.test-filter }}
+      # A partition of a filtered run can hold no tests.
+      run: |
+        args=(
+          --archive-file "$RUNNER_TEMP/tests.tar.zst"
+          --workspace-remap "$GITHUB_WORKSPACE"
+          --profile "${{ matrix.shard.profile }}"
+          --partition "slice:${{ matrix.shard.partition }}/${{ matrix.shard.partitions }}"
+          --verbose
+        )
+        if [ -n "$TEST_FILTER" ]; then
+          args+=(-E "$TEST_FILTER" --no-tests=warn)
+        fi
+        cargo-nextest nextest run "${args[@]}"
 
+  # Matrix rows live in .github/ci-plan.toml under [matrix.tests-subset].
   Tests-Subset:
     name: "Tests-Subset (os: ${{ matrix.os }}, package: ${{ matrix.package }}, flags: \"${{ matrix.flags }}\"${{ matrix.rustflags && format(', rustflags: \"{0}\"', matrix.rustflags) || '' }}, cpu: \"${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || matrix.qemu && format('native, else qemu -cpu {0}', matrix.qemu) || 'native' }}${{ matrix.cpu-features && format(' [{0}]', matrix.cpu-features) || '' }}\")${{ matrix.partition && format(' (partition: {0})', matrix.partition) || '' }}"
+    needs: Plan
+    if: needs.Plan.outputs.tests-subset == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       matrix:
-        # GitHub makes one job for each os and flags pair. Each include row then adds its keys to
-        # every pair whose values it matches, where a missing os or flags matches any, or becomes its
-        # own job when it matches none. So the two rows without an os add their package on every OS
-        # in the list, and every other row, whose flags differ, is one standalone job that runs on
-        # every event. New standalone rows must set flags to a value outside the list above (omitting
-        # flags merges into and overwrites the base jobs), and naming macos-latest bypasses the PR
-        # filter.
-        os: *os
-        flags:
-          - &runtime-external "--features commonware-runtime/external"
-          - &bcmalloc-api "--features commonware-allocator/bcmalloc-metrics,commonware-allocator/bcmalloc-allocator-api"
-        include:
-          - package: commonware-runtime
-            flags: *runtime-external
-          # The allocator metrics and their integration tests only compile with
-          # their features, which the workspace test build leaves off. Each test
-          # binary installs one allocator, so the other's metrics stay unregistered.
-          - os: ubuntu-latest
-            package: commonware-runtime
-            flags: "--features commonware-runtime/mimalloc,commonware-runtime/bcmalloc"
-          # The block-count regression test only reaches the 16-bit limit with
-          # the largest slice.
-          - os: ubuntu-latest
-            package: commonware-allocator
-            flags: "--features commonware-allocator/large-objects-4mb"
-          # bcmalloc's metrics and Allocator implementations only compile with
-          # their features, which the workspace test build leaves off.
-          - package: commonware-allocator
-            flags: *bcmalloc-api
-          # Ice Lake-SP has SHA-NI, AVX-512, IFMA, VNNI, GFNI, VAES, and VPCLMULQDQ. SDE emulates
-          # AVX-512 slowly on runners without it, so the SDE rows split their tests in two.
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            sde: icx
-            simd-backend: x86_v4c
-            cpu-features: "avx2 bmi2 adx sha avx512f avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
-            partition: 1/2
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            sde: icx
-            simd-backend: x86_v4c
-            cpu-features: "avx2 bmi2 adx sha avx512f avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
-            partition: 2/2
-            skip-cache-save: true
-          # Skylake-SP has AVX-512 without SHA-NI, IFMA, VNNI, GFNI, VAES, or VPCLMULQDQ.
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            sde: skx
-            simd-backend: x86_v3
-            cpu-features: "avx2 bmi2 adx avx512f avx512bw avx512vl"
-            partition: 1/2
-            skip-cache-save: true
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            sde: skx
-            simd-backend: x86_v3
-            cpu-features: "avx2 bmi2 adx avx512f avx512bw avx512vl"
-            partition: 2/2
-            skip-cache-save: true
-          # Zen 2 has AVX2 and SHA-NI without AVX-512, VAES, or VPCLMULQDQ. QEMU emulates it on
-          # every runner without that exact feature set, so the full row splits its tests in two.
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            qemu: EPYC-Rome
-            simd-backend: x86_v3
-            cpu-features: "avx2 bmi2 adx sha"
-            partition: 1/2
-            skip-cache-save: true
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            qemu: EPYC-Rome
-            simd-backend: x86_v3
-            cpu-features: "avx2 bmi2 adx sha"
-            partition: 2/2
-            skip-cache-save: true
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib -p commonware-cryptography-curve25519"
-            rustflags: "-C target-feature=+avx2,+sha"
-            static-features: "avx2 sha !avx512f"
-            qemu: EPYC-Rome
-            cpu-features: "avx2 bmi2 adx sha"
-          # Broadwell has AVX2, BMI2, and ADX without SHA-NI or AVX-512. Its full row splits its
-          # tests in two as well.
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            qemu: Broadwell
-            simd-backend: x86_v3
-            cpu-features: "avx2 bmi2 adx"
-            partition: 1/2
-            skip-cache-save: true
-          - os: ubuntu-latest
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            qemu: Broadwell
-            simd-backend: x86_v3
-            cpu-features: "avx2 bmi2 adx"
-            partition: 2/2
-            skip-cache-save: true
-          # Neoverse N2 has SHA-3 and SVE2.
-          - os: ubuntu-26.04-arm
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            qemu: neoverse-n2
-            simd-backend: arm_v9
-            cpu-features: "neon sha2 sha3 sve sve2"
-          - os: ubuntu-26.04-arm
-            package: commonware-cryptography
-            flags: "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib -p commonware-cryptography-curve25519"
-            rustflags: "-C target-feature=+sha2,+sve2"
-            static-features: "sha2 sve2 !sha3"
-            qemu: neoverse-n2
-            cpu-features: "neon sha2 sha3 sve sve2"
-          # Neoverse N1 has SHA-2 without SHA-3 or SVE.
-          - os: ubuntu-26.04-arm
-            package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
-            qemu: neoverse-n1
-            simd-backend: neon
-            cpu-features: "neon sha2"
-            skip-cache-save: true
-          - os: ubuntu-26.04-arm
-            package: commonware-cryptography
-            flags: "--cargo-profile release --no-default-features --lib -p commonware-cryptography-curve25519"
-            static-features: "!sha2 !sha3 !sve2"
-            qemu: neoverse-n1
-            cpu-features: "neon sha2"
-          # Isolate SIMD so other packages cannot re-enable std.
-          - os: ubuntu-latest
-            package: commonware-simd
-            flags: "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib"
-            rustflags: "-C target-feature=+avx512f,+avx512bw,+gfni,+avx512ifma,+sha"
-            static-features: "avx512f avx512bw gfni avx512ifma sha"
-            sde: icx
-            cpu-features: "avx2 bmi2 adx sha avx512f avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
-            simd-backend: x86_v4c
-          - os: ubuntu-latest
-            package: commonware-simd
-            flags: "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib"
-            rustflags: "-C target-feature=+avx2"
-            static-features: "avx2 !avx512f"
-            qemu: Broadwell
-            cpu-features: "avx2 bmi2 adx"
-            simd-backend: x86_v3
-          - os: ubuntu-26.04-arm
-            package: commonware-simd
-            flags: "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib"
-            rustflags: "-C target-feature=+neon,+sha2,+sve,+sve2"
-            static-features: "neon sha2 sve sve2"
-            qemu: neoverse-n2
-            cpu-features: "neon sha2 sha3 sve sve2"
-            simd-backend: arm_v9
-          - os: ubuntu-26.04-arm
-            package: commonware-simd
-            flags: "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib"
-            rustflags: "-C target-feature=+neon,+sha2"
-            static-features: "neon sha2 !sve !sve2"
-            qemu: neoverse-n1
-            cpu-features: "neon sha2"
-            simd-backend: neon
-          - os: ubuntu-26.04-arm
-            package: commonware-simd
-            flags: "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib"
-            static-features: "neon !sha2 !sve !sve2"
-            qemu: neoverse-n1
-            cpu-features: "neon sha2"
-            simd-backend: scalar
-          # Test each package with a std feature without std, one package at a time.
-          - os: ubuntu-latest
-            package: all
-            flags: "--no-default-features"
-            no-std: true
+        include: ${{ fromJSON(needs.Plan.outputs.tests-subset-matrix) }}
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -475,6 +353,8 @@ jobs:
 
   Stability:
     name: "Stability (${{ matrix.level }})"
+    needs: Plan
+    if: needs.Plan.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -506,6 +386,8 @@ jobs:
 
   Unstable-Public:
     name: "Unstable Public"
+    needs: Plan
+    if: needs.Plan.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -531,6 +413,8 @@ jobs:
       run: just unstable-public
 
   Bcmalloc:
+    needs: Plan
+    if: needs.Plan.outputs.bcmalloc == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -559,31 +443,28 @@ jobs:
   Tests-Gate:
     name: "Fast-Tests"
     runs-on: ubuntu-latest
-    needs: [Tests, Tests-Subset, Stability, Unstable-Public, Bcmalloc]
+    needs: [Plan, Tests-Build, Tests, Tests-Subset, Stability, Unstable-Public, Bcmalloc]
     if: always()
     steps:
       - name: Check test results
         run: |
-          if [ "${{ needs.Tests.result }}" != "success" ]; then
-            echo "Tests failed"
+          # A job may be skipped only when the plan succeeded and left it out.
+          check() {
+            if [ "$2" = "success" ]; then return; fi
+            if [ "$2" = "skipped" ] && [ "${{ needs.Plan.result }}" = "success" ] && [ "$3" = "false" ]; then
+              echo "$1 is not needed"
+              return
+            fi
+            echo "$1 failed or was cancelled"
             exit 1
-          fi
-          if [ "${{ needs.Tests-Subset.result }}" != "success" ]; then
-            echo "Tests-Subset failed"
-            exit 1
-          fi
-          if [ "${{ needs.Stability.result }}" != "success" ]; then
-            echo "Stability checks failed"
-            exit 1
-          fi
-          if [ "${{ needs.Unstable-Public.result }}" != "success" ]; then
-            echo "Unstable-Public check failed"
-            exit 1
-          fi
-          if [ "${{ needs.Bcmalloc.result }}" != "success" ]; then
-            echo "Bcmalloc checks failed"
-            exit 1
-          fi
+          }
+          check Plan "${{ needs.Plan.result }}" true
+          check Tests-Build "${{ needs.Tests-Build.result }}" "${{ needs.Plan.outputs.tests }}"
+          check Tests "${{ needs.Tests.result }}" "${{ needs.Plan.outputs.tests }}"
+          check Tests-Subset "${{ needs.Tests-Subset.result }}" "${{ needs.Plan.outputs.tests-subset }}"
+          check Stability "${{ needs.Stability.result }}" "${{ needs.Plan.outputs.rust }}"
+          check Unstable-Public "${{ needs.Unstable-Public.result }}" "${{ needs.Plan.outputs.rust }}"
+          check Bcmalloc "${{ needs.Bcmalloc.result }}" "${{ needs.Plan.outputs.bcmalloc }}"
           echo "All tests passed!"
 
   # Outside pull requests, the macOS slow tests run in the Tests job from the same build as the
@@ -592,15 +473,24 @@ jobs:
   Slow-Tests-Gate:
     name: "Slow-Tests"
     runs-on: ubuntu-latest
-    needs: Tests
+    needs: [Plan, Tests-Build, Tests]
     if: always()
     steps:
       - name: Check test results
         run: |
-          if [ "${{ needs.Tests.result }}" != "success" ]; then
-            echo "Tests failed or were cancelled"
+          # A job may be skipped only when the plan succeeded and left it out.
+          check() {
+            if [ "$2" = "success" ]; then return; fi
+            if [ "$2" = "skipped" ] && [ "${{ needs.Plan.result }}" = "success" ] && [ "$3" = "false" ]; then
+              echo "$1 is not needed"
+              return
+            fi
+            echo "$1 failed or was cancelled"
             exit 1
-          fi
+          }
+          check Plan "${{ needs.Plan.result }}" true
+          check Tests-Build "${{ needs.Tests-Build.result }}" "${{ needs.Plan.outputs.tests }}"
+          check Tests "${{ needs.Tests.result }}" "${{ needs.Plan.outputs.tests }}"
           echo "All tests passed successfully!"
 
   Dependencies:
@@ -820,42 +710,18 @@ jobs:
       - name: Lint feature propagation
         run: zepter run check
 
+  # Matrix rows live in .github/ci-plan.toml under [matrix.build].
   build:
     name: "Build (toolchain: ${{ matrix.toolchain }}, partition: ${{ matrix.partition.name }})"
+    needs: Plan
+    if: needs.Plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     continue-on-error: ${{ matrix.toolchain == 'nightly' }}
     strategy:
       fail-fast: false
       matrix:
-        toolchain:
-          - msrv
-          - stable
-          - nightly
-        # commonware-runtime has the largest feature powerset of any crate,
-        # so it is checked apart from `rest` (every other crate), in two
-        # partitions that fix the tokio-console feature on or off and
-        # enumerate the powerset of the remaining features. tokio-console
-        # changes tokio's features, so each partition builds one tokio
-        # variant. commonware-allocator's mimalloc and bcmalloc features
-        # configure separate modules, so it is also checked apart, in one
-        # partition per module with the other module's features off. The union
-        # of the partitions is the full workspace powerset (`just hack check`)
-        # less combinations of the two allocator modules. The `Allocator`
-        # trait behind bcmalloc-allocator-api needs Rust 1.100, above the
-        # workspace minimum, so the msrv build skips that feature.
-        partition:
-          - name: runtime-0
-            args: -p commonware-runtime --features tokio-console
-          - name: runtime-1
-            args: -p commonware-runtime --exclude-features tokio-console
-          - name: allocator-mimalloc
-            args: -p commonware-allocator --exclude-features bcmalloc,bcmalloc-allocator-api,bcmalloc-metrics,fuzz,loom
-          - name: allocator-bcmalloc
-            args: -p commonware-allocator --exclude-features default,mimalloc,large-objects-1mb,large-objects-2mb,large-objects-4mb,local-dynamic-tls
-            msrv-args: ",bcmalloc-allocator-api"
-          - name: rest
-            args: --workspace --exclude commonware-runtime --exclude commonware-allocator
+        include: ${{ fromJSON(needs.Plan.outputs.build-matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -897,13 +763,21 @@ jobs:
   Build-Gate:
     name: "Builds"
     runs-on: ubuntu-latest
-    needs: build
+    needs: [Plan, build]
     if: always()
     steps:
       - name: Check build results
         run: |
-          if [ "${{ needs.build.result }}" != "success" ]; then
-            echo "Builds failed or were cancelled"
+          # A job may be skipped only when the plan succeeded and left it out.
+          check() {
+            if [ "$2" = "success" ]; then return; fi
+            if [ "$2" = "skipped" ] && [ "${{ needs.Plan.result }}" = "success" ] && [ "$3" = "false" ]; then
+              echo "$1 is not needed"
+              return
+            fi
+            echo "$1 failed or was cancelled"
             exit 1
-          fi
+          }
+          check Plan "${{ needs.Plan.result }}" true
+          check build "${{ needs.build.result }}" "${{ needs.Plan.outputs.build }}"
           echo "All builds passed successfully!"
