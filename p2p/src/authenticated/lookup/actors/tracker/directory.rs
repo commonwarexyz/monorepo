@@ -3,7 +3,9 @@ use crate::{
     Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
         Suite,
-        dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, earliest},
+        dialing::{
+            ConnectResult, DialStatus, Dialable, ReserveResult, Slot, Status, Teardown, earliest,
+        },
         lookup::actors::tracker::ingress::Releaser,
     },
     types::Address,
@@ -116,21 +118,53 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         }
     }
 
-    /// Releases a peer.
-    pub fn release(&mut self, metadata: Metadata<N>) {
+    /// Releases reservation `id` of a peer.
+    ///
+    /// Returns `true` if this released the peer's connection, and `false` if it released a
+    /// replacement. A replacement left behind becomes the peer's connection.
+    pub fn release(&mut self, metadata: Metadata<N>, id: u64) -> bool {
         let peer = metadata.public_key();
         let Some(record) = self.peers.get_mut(peer) else {
-            return;
+            return false;
         };
-        record.release();
-        self.metrics.connected.remove_by(peer);
         self.metrics.reserved.dec();
+        if !record.release(id) {
+            // A replacement taken by the dialer did not become the peer's connection.
+            if matches!(metadata, Metadata::Dialer(_)) {
+                self.metrics
+                    .replacement_failures
+                    .get_or_create_by(peer)
+                    .inc();
+            }
+            return false;
+        }
+        if record.status() != Status::Active {
+            self.metrics.connected.remove_by(peer);
+        }
         self.delete_if_needed(peer);
+        true
+    }
+
+    /// Returns whether the peer's session and replacement must be closed because the peer is
+    /// blocked or not tracked, or because the connection is stale.
+    pub fn teardown(&self, peer: &N) -> Teardown {
+        if self.is_blocked(peer) {
+            return Teardown::ALL;
+        }
+        self.peers.get(peer).map_or(Teardown::ALL, Record::teardown)
+    }
+
+    /// Returns which of the peer's connections reservation `id` holds, or `None` if the peer
+    /// does not hold it.
+    pub fn slot(&self, peer: &N, id: u64) -> Option<Slot> {
+        self.peers.get(peer)?.slot(id)
     }
 
     /// Marks the reserved connection of a peer as connected.
     ///
-    /// Returns [ConnectResult::Rejected] if the reservation was invalidated.
+    /// Returns [ConnectResult::Replacement] if the peer was already connected. The new
+    /// connection then replaces the old one once the old one is released. Returns
+    /// [ConnectResult::Rejected] if the reservation was invalidated.
     ///
     /// # Panics
     ///
@@ -302,9 +336,10 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     /// Attempt to reserve a peer for the dialer.
     ///
     /// Returns the reservation with the address to dial and the suite to dial it under. The suite
-    /// is the one the peer's latest peer set registers.
-    /// Returns `None` if the peer is no longer dialable or cannot be reserved. The dialer works
-    /// from a [Self::dialable] snapshot that may predate changes to the peer's record.
+    /// is the one the peer's latest peer set registers. A peer connected under another suite is
+    /// dialed again to replace that connection. Returns `None` if the peer is not dialable or
+    /// cannot be reserved. The dialer works from a [Self::dialable] snapshot that may predate
+    /// changes to the peer's record.
     pub fn dial(&mut self, peer: &N) -> Option<(Reservation<N>, Ingress, S)> {
         let record = self.peers.get(peer)?;
 
@@ -327,8 +362,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         // check may be stale if the peer's address changed or its suite was evicted. The
         // reservation enforces the cooldown and counts a reservation it turns down for it.
         let record = self.peers.get(peer)?;
-        if !record.acceptable(source_ip, self.bypass_ip_check) || !record.suites().contains(&suite)
-        {
+        if !record.acceptable(source_ip, self.bypass_ip_check) {
             return None;
         }
         self.reserve(Metadata::Listener(peer.clone()), suite)
@@ -432,16 +466,21 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     /// Returns the suites to accept this peer under, from its latest peer set to its oldest, or
     /// none if the peer is not acceptable (we cannot accept an incoming connection from them).
     ///
+    /// A connected peer is accepted again only under a suite preferred over the one its
+    /// connection runs under, to replace that connection, and not under a suite that must wait
+    /// for the cooldown ([Record::cooling]).
+    ///
     /// Checks eligibility (peer set membership), blocked status, egress IP match (if not bypass_ip_check),
     /// and connection status.
     pub fn acceptable(&self, peer: &N, source_ip: IpAddr) -> Vec<S> {
         if self.is_blocked(peer) {
             return Vec::new();
         }
+        let now = self.context.current();
         self.peers
             .get(peer)
             .filter(|record| record.acceptable(source_ip, self.bypass_ip_check))
-            .map(Record::suites)
+            .map(|record| record.admitted(now))
             .unwrap_or_default()
     }
 
@@ -519,7 +558,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         // Reserve
         let record = self.peers.get_mut(peer).unwrap();
         let id = self.reservations;
-        match record.reserve(&mut self.context, self.peer_connection_cooldown, suite) {
+        match record.reserve(&mut self.context, self.peer_connection_cooldown, id, suite) {
             ReserveResult::Reserved => {
                 self.reservations += 1;
                 self.metrics.reserved.inc();
@@ -736,7 +775,7 @@ mod tests {
             assert_eq!(kill_peers, Set::try_from([pk_1.clone()]).unwrap());
             let record = directory.peers.get(&pk_1).unwrap();
             assert!(!record.deletable());
-            directory.release(reservation.metadata().clone());
+            directory.release(reservation.metadata().clone(), reservation.id());
             assert!(!directory.peers.contains_key(&pk_1));
             assert_eq!(reservation.metadata().public_key(), &pk_1);
         });
@@ -1198,7 +1237,7 @@ mod tests {
                 Some(Ingress::Socket(new_addr))
             );
             assert_eq!(directory.all().primary, [pk_1.clone()].try_into().unwrap());
-            directory.release(reservation.metadata().clone());
+            directory.release(reservation.metadata().clone(), reservation.id());
             assert_eq!(directory.dialable().peers, vec![pk_1.clone()]);
             assert_eq!(directory.dial(&pk_1).unwrap().1, Ingress::Socket(new_addr));
             assert!(directory.listenable().contains(&new_addr.ip()));
@@ -1327,13 +1366,92 @@ mod tests {
                 Some(connected_at)
             );
 
-            directory.release(super::Metadata::Listener(pk_1.clone()));
+            directory.release(super::Metadata::Listener(pk_1.clone()), _reservation.id());
 
             let metrics = context.encode();
             assert_eq!(
                 metric_value(&metrics, "directory_connected", &pk_1.to_string()),
                 None
             );
+        });
+    }
+
+    /// Checks that the replacement failures of a peer count only the replacements we dialed that
+    /// were released while the peer kept its connection.
+    #[test]
+    fn test_replacement_failures_metric_counts_released_replacement_dials() {
+        let runtime = deterministic::Runner::default();
+        let my_pk = ed25519::PrivateKey::from_seed(0).public_key();
+        let cooldown = Duration::from_millis(100);
+        let config = super::Config {
+            allow_private_ips: true,
+            allow_dns: true,
+            bypass_ip_check: false,
+            max_sets: NZUsize!(2),
+            peer_connection_cooldown: cooldown,
+            block_duration: Duration::from_secs(100),
+        };
+
+        let pk_1 = ed25519::PrivateKey::from_seed(1).public_key();
+        let addr_1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1235);
+
+        runtime.start(|context| async move {
+            let mut directory = Directory::<_, _, u8>::init(
+                context.child("directory"),
+                my_pk,
+                config,
+                new_releaser(context.child("releaser")),
+            );
+            let suited = |suite: u8| {
+                let peers: Map<_, _> = [(pk_1.clone(), addr(addr_1))].try_into().unwrap();
+                TrackedPeers::from(peers).map(|_, address| (address, suite))
+            };
+            let failures = || {
+                metric_value(
+                    &context.encode(),
+                    "directory_replacement_failures_total",
+                    &pk_1.to_string(),
+                )
+            };
+
+            // A dial released while the peer has no connection is not a replacement.
+            directory.track(0, suited(1)).unwrap();
+            let (first, _, _) = directory.dial(&pk_1).expect("peer must reserve");
+            assert!(directory.release(first.metadata().clone(), first.id()));
+            assert_eq!(failures(), None);
+
+            // Dial the peer under suite 1 and connect.
+            context.sleep(cooldown * 2).await;
+            let (old, _, _) = directory.dial(&pk_1).expect("peer must reserve");
+            assert_eq!(directory.connect(&pk_1), super::ConnectResult::Session);
+
+            // A replacement we dialed under suite 2 is released next to the connection.
+            directory.track(1, suited(2)).unwrap();
+            context.sleep(cooldown * 2).await;
+            let (failed, _, suite) = directory
+                .dial(&pk_1)
+                .expect("peer must reserve a replacement");
+            assert_eq!(suite, 2);
+            assert!(!directory.release(failed.metadata().clone(), failed.id()));
+            assert_eq!(failures(), Some(1));
+
+            // A replacement the peer dialed is released next to the connection.
+            context.sleep(cooldown * 2).await;
+            let inbound = directory
+                .listen(&pk_1, addr_1.ip(), 2)
+                .expect("peer must reserve a replacement");
+            assert!(!directory.release(inbound.metadata().clone(), inbound.id()));
+            assert_eq!(failures(), Some(1));
+
+            // A replacement we dialed becomes the connection and is released as one.
+            context.sleep(cooldown * 2).await;
+            let (new, _, _) = directory
+                .dial(&pk_1)
+                .expect("peer must reserve a replacement");
+            assert_eq!(directory.connect(&pk_1), super::ConnectResult::Replacement);
+            assert!(directory.release(old.metadata().clone(), old.id()));
+            assert!(directory.release(new.metadata().clone(), new.id()));
+            assert_eq!(failures(), Some(1));
         });
     }
 
@@ -2257,8 +2375,9 @@ mod tests {
             let reservation = directory.dial(&pk_1).expect("first dial should succeed");
 
             // Release the reservation.
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(super::Metadata::Dialer(pk_1.clone()));
+            directory.release(super::Metadata::Dialer(pk_1.clone()), id);
 
             // Immediate re-dial is rate-limited.
             assert!(
@@ -2311,8 +2430,9 @@ mod tests {
             // Reserve and release.
             let reservation = directory.dial(&pk_1).expect("first dial should succeed");
             let reserved_at = context.current();
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(super::Metadata::Dialer(pk_1.clone()));
+            directory.release(super::Metadata::Dialer(pk_1.clone()), id);
 
             // next_query_at reflects the jittered next_dial_at (between 1x and 2x interval).
             let interval = cooldown;

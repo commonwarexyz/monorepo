@@ -66,6 +66,18 @@ pub enum Message<N: Array, S> {
         responder: oneshot::Sender<()>,
     },
 
+    /// Notify the tracker that this end's router has installed connection `id` with a peer.
+    ///
+    /// If reservation `id` holds the peer's replacement and the tracker still holds that
+    /// replacement, the tracker closes the connection it replaces.
+    Routed {
+        /// The public key of the peer.
+        public_key: N,
+
+        /// The reservation of the connection.
+        id: u64,
+    },
+
     /// Request a list of dialable peers.
     Dialable {
         /// One-shot channel to send the dialable peers and next query deadline.
@@ -75,8 +87,8 @@ pub enum Message<N: Array, S> {
     /// Request a reservation for a particular peer to dial.
     ///
     /// The tracker will respond with an [`Option<(Reservation<N>, Ingress, S)>`], which will be
-    /// `None` if the reservation cannot be granted (e.g., if the peer is already connected,
-    /// blocked or already has an active reservation).
+    /// `None` if the reservation cannot be granted (e.g., if the peer is already connected under
+    /// its latest suite, blocked or already has an active reservation).
     Dial {
         /// The public key of the peer to reserve.
         public_key: N,
@@ -101,8 +113,9 @@ pub enum Message<N: Array, S> {
     /// Request a reservation for a particular peer.
     ///
     /// The tracker will respond with an [`Option<Reservation<N>>`], which will be `None` if  the
-    /// reservation cannot be granted (e.g., if the peer is already connected, blocked or already
-    /// has an active reservation).
+    /// reservation cannot be granted (e.g., if the peer is already connected and the suite is not
+    /// preferred over the one it is connected under, blocked or already has an active
+    /// reservation).
     Listen {
         /// The public key of the peer to reserve.
         public_key: N,
@@ -121,6 +134,9 @@ pub enum Message<N: Array, S> {
     Release {
         /// The metadata of the reservation to release.
         metadata: Metadata<N>,
+
+        /// The identifier of the reservation to release.
+        id: u64,
     },
 }
 
@@ -153,6 +169,11 @@ impl<N: Array, S: Suite> Mailbox<N, S> {
             responder,
         });
         receiver.await.is_ok()
+    }
+
+    /// Send a `Routed` message to the tracker.
+    pub(crate) fn routed(&self, public_key: N, id: u64) -> Feedback {
+        self.0.enqueue(Message::Routed { public_key, id })
     }
 
     /// Request dialable peers from the tracker.
@@ -215,7 +236,7 @@ impl<N: Array, S: Suite> Mailbox<N, S> {
 /// The tracker's suite type is erased so a reservation names only its peer.
 #[derive(Clone)]
 pub struct Releaser<N: Array> {
-    release: Arc<dyn Fn(Metadata<N>) -> Feedback + Send + Sync>,
+    release: Arc<dyn Fn(Metadata<N>, u64) -> Feedback + Send + Sync>,
 }
 
 impl<N: Array> fmt::Debug for Releaser<N> {
@@ -228,13 +249,15 @@ impl<N: Array> Releaser<N> {
     /// Create a new releaser.
     pub(crate) fn new<S: Suite>(sender: mailbox::Sender<Message<N, S>>) -> Self {
         Self {
-            release: Arc::new(move |metadata| sender.enqueue(Message::Release { metadata })),
+            release: Arc::new(move |metadata, id| {
+                sender.enqueue(Message::Release { metadata, id })
+            }),
         }
     }
 
     /// Release a reservation.
-    pub fn release(&mut self, metadata: Metadata<N>) -> Feedback {
-        (self.release)(metadata)
+    pub fn release(&mut self, metadata: Metadata<N>, id: u64) -> Feedback {
+        (self.release)(metadata, id)
     }
 }
 
