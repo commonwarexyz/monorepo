@@ -119,7 +119,14 @@ impl Global {
     /// Whether the mirrored length is zero, read without the lock.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len.load(Ordering::Acquire) == 0
+        self.len() == 0
+    }
+
+    /// The mirrored length, read without the lock. Acquire, so a length a
+    /// take stored shows the runnables it moved into the taker's run queue.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
     }
 
     /// Append `runnables` under one lock and store the new length before
@@ -265,30 +272,19 @@ impl Queues {
     /// leave insufficient room even in an empty destination.
     ///
     /// A lone runnable is taken only if a spawn queued it.
-    ///
-    /// Also reports whether `ready` and the victim's run queue were both
-    /// empty when read after the steal, as a steal of the only runnable its
-    /// victim held leaves them. The victim's owner can pop or queue between
-    /// the claim and those reads, so the report need not match what the
-    /// claim took.
     #[inline]
-    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> Option<(Runnable, bool)> {
+    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> Option<Runnable> {
         let workers = self.locals.len();
         (0..workers)
             .map(|offset| (start + offset) % workers)
             .filter(|&victim| victim != index as usize)
-            .find_map(|victim| {
-                let runnable = self.locals[victim].steal_into(ready)?;
-                Some((
-                    runnable,
-                    ready.is_empty() && self.locals[victim].is_drained(),
-                ))
-            })
+            .find_map(|victim| self.locals[victim].steal_into(ready))
     }
 
     /// Whether the global queue or a run queue, any worker's, holds work that
-    /// a woken worker could take: a global runnable or a stealable backlog.
-    /// The answer is a snapshot.
+    /// a woken worker could take: more than `mine` global runnables, which the
+    /// caller is about to take from, or a stealable backlog. The answer is a
+    /// snapshot.
     ///
     /// A take queues its share in the taker's run queue with neither a kick
     /// nor a fence, so this reads the global queue's length first, as a look
@@ -298,8 +294,8 @@ impl Queues {
     /// that emptied the queue, and of every earlier take. Read after the run
     /// queues, a zero could follow a stale tail and miss that share. A nonzero
     /// length reports work anyway.
-    pub fn has_work(&self) -> bool {
-        !self.global.is_empty() || self.locals.iter().any(LocalQueue::is_stealable)
+    pub fn has_work(&self, mine: usize) -> bool {
+        self.global.len() > mine || self.locals.iter().any(LocalQueue::is_stealable)
     }
 
     /// Whether a run queue other than worker `index`'s holds an unclaimed

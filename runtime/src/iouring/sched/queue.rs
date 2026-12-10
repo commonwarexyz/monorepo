@@ -412,14 +412,6 @@ impl<T> Queue<T> {
         gap == 0 && claim_count(available, word) > 0
     }
 
-    /// Whether the queue held no value when read, as [`Self::is_stealable`]
-    /// reads it. The answer is a snapshot.
-    pub fn is_drained(&self) -> bool {
-        let (real, _) = unpack(self.0.head.load(Ordering::Acquire));
-        let word = self.0.tail.load(Ordering::Acquire);
-        (word as u32).wrapping_sub(real as u32) == 0
-    }
-
     /// Claim half the unclaimed backlog, rounded down, returning its oldest
     /// value to the caller and moving the rest into `into`. A lone value is
     /// claimed only if it was pushed marked.
