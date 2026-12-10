@@ -623,7 +623,8 @@ where
 
 /// One term of an aggregate: a signer and the subject it attested to.
 ///
-/// `known` may carry an attestation by `signer` for `subject` that the caller already verified.
+/// `known` may carry an attestation that the caller already verified for this exact scheme
+/// configuration (derived namespace and participant-to-key mapping), `signer`, and `subject`.
 /// Schemes use it only to skip work (see [`Aggregator`]).
 #[commonware_macros::stability(ALPHA)]
 pub struct Term<'a, S: Scheme, D: Digest> {
@@ -631,7 +632,8 @@ pub struct Term<'a, S: Scheme, D: Digest> {
     pub signer: Participant,
     /// Subject the signer attested to.
     pub subject: S::Subject<'a, D>,
-    /// An attestation by `signer` for `subject` that the caller already verified.
+    /// An attestation that the caller already verified for this exact scheme configuration
+    /// (derived namespace and participant-to-key mapping), `signer`, and `subject`.
     pub known: Option<&'a Attestation<S>>,
 }
 
@@ -730,15 +732,17 @@ impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
 ///
 /// # Known Attestations
 ///
-/// A [`Term`] may carry an attestation the caller already verified for that term's signer and
-/// subject. Schemes with unique, additive signatures subtract it from the aggregate, and an
-/// aggregate whose terms are all known must reduce to the identity. Schemes that list signatures
-/// skip verifying a listed signature equal to the known one and verify any other. An item whose
+/// A [`Term`] may carry an attestation the caller already verified for this exact scheme
+/// configuration (derived namespace and participant-to-key mapping), signer, and subject.
+/// Schemes with unique, additive signatures subtract it from the aggregate, and an aggregate
+/// whose terms are all known must reduce to the identity. Schemes that list signatures skip
+/// verifying a listed signature equal to the known one and verify any other. An item whose
 /// known attestation names another signer or carries a malformed signature is invalid.
 ///
 /// Schemes trust known attestations, so callers must attach only attestations they verified for
-/// that exact signer and subject. Under that condition a verdict does not depend on which terms
-/// carry one: a known attestation saves work but never makes an invalid item valid.
+/// this exact scheme configuration (derived namespace and participant-to-key mapping), signer,
+/// and subject. Under that condition a verdict does not depend on which terms carry one: a
+/// known attestation saves work but never makes an invalid item valid.
 ///
 /// # Example
 ///

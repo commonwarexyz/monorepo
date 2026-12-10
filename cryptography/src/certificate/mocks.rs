@@ -406,6 +406,7 @@ where
     }
 
     /// Returns the signers of a certificate this ledger assembled, or `None` for an unknown one.
+    #[commonware_macros::stability(ALPHA)]
     pub fn certificate_signers(&self, certificate: &U64) -> Option<Signers> {
         let inner = self.shared.0.lock();
         inner
@@ -659,6 +660,13 @@ macro_rules! impl_certificate_mock {
 
             /// Returns the signers of a certificate this scheme's ledger assembled, or `None` for
             /// an unknown one.
+            #[cfg(not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            )))] // ALPHA
             #[allow(dead_code)]
             pub fn certificate_signers(
                 &self,
