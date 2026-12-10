@@ -20,7 +20,7 @@
 //! of one. The permutation is the same for every function, so the eight states can belong to
 //! different functions. [super::stream] gives a state to each computation of ML-KEM.
 use commonware_simd::Simd;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::ZeroizeOnDrop;
 
 /// Rate in bytes of SHAKE128.
 pub const SHAKE128: usize = 168;
@@ -140,7 +140,10 @@ pub struct States {
 
 impl Drop for States {
     fn drop(&mut self) {
-        self.words.as_flattened_mut().zeroize();
+        // The barrier makes the compiler keep the store, which fills whole vectors. The
+        // implementation of `zeroize` for a slice would store one word at a time.
+        self.words = [[0; STATES]; WORDS];
+        zeroize::optimization_barrier(self);
     }
 }
 

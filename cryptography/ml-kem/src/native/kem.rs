@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec};
 use commonware_simd::Simd;
-use subtle::{ConditionallySelectable as _, ConstantTimeEq as _};
+use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Length in bytes of a seed, of a hash of an encapsulation key, and of a shared secret.
@@ -135,6 +135,28 @@ fn noise<'a>(
         .iter_mut()
         .zip(first..)
         .map(move |(poly, nonce)| Stream::noise(seed, nonce, eta, poly))
+}
+
+/// Returns whether `a` and `b` hold the same bytes. The time taken does not depend on the bytes.
+///
+/// # Panics
+///
+/// Panics if `a` and `b` differ in length.
+fn equal(a: &[u8], b: &[u8]) -> Choice {
+    assert_eq!(a.len(), b.len());
+
+    // Gather the differences between all the bytes in one word, eight bytes at a time. Comparing
+    // the bytes one pair at a time would put a barrier against the optimizer after each pair.
+    let (a_words, a_rest) = a.as_chunks::<8>();
+    let (b_words, b_rest) = b.as_chunks::<8>();
+    let mut differences = 0;
+    for (a, b) in a_words.iter().zip(b_words) {
+        differences |= u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
+    }
+    for (a, b) in a_rest.iter().zip(b_rest) {
+        differences |= u64::from(a ^ b);
+    }
+    differences.ct_eq(&0)
 }
 
 /// Expands the seed `d || z` into a decapsulation key, and writes the encapsulation key to `ek`
@@ -362,7 +384,7 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
 
     // Return the secret of the sender if the two ciphertexts agree, and the secret of a rejected
     // ciphertext if not. Neither the comparison nor the choice branches on a secret.
-    let accept = ct.ct_eq(expected);
+    let accept = equal(ct, expected);
     let mut output = Zeroizing::new([0; SEED]);
     for ((output, secret), rejection) in output.iter_mut().zip(secret).zip(&*rejection) {
         *output = u8::conditional_select(rejection, secret, accept);

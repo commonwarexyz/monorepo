@@ -24,9 +24,10 @@ impl Poly {
 
 impl Zeroize for Poly {
     fn zeroize(&mut self) {
-        // A slice zeroizes in one loop. An array would zeroize one element at a time, with a
-        // barrier against the optimizer after each.
-        self.0.as_mut_slice().zeroize();
+        // The barrier makes the compiler keep the store, which fills whole vectors. The
+        // implementation of `zeroize` for a slice would store one coefficient at a time.
+        self.0 = [0; N];
+        zeroize::optimization_barrier(self);
     }
 }
 
