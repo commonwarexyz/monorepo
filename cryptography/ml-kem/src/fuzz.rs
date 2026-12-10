@@ -15,7 +15,7 @@ pub enum Plan {
     Ntt(crate::native::ntt::fuzz::Plan),
     /// Exercise polynomial arithmetic.
     Poly(crate::native::poly::fuzz::Plan),
-    /// Exercise the expansions of seeds.
+    /// Exercise the kernels that expand the matrix and the noise.
     Sample(crate::native::sample::fuzz::Plan),
     /// Exercise computations that share permutations.
     Stream(crate::native::stream::fuzz::Plan),

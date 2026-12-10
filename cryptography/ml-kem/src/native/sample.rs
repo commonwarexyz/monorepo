@@ -509,14 +509,14 @@ impl<'a> Noise<'a> {
 
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz {
-    //! Checks of the expansions against the algorithms of FIPS 203, each written over one stream
-    //! of the `sha3` crate.
+    //! Checks of the kernels against the algorithms of FIPS 203, on drawn bytes.
+    //!
+    //! A check gives a kernel its bytes directly, since the output of a SHAKE function would
+    //! hide them from the draws. The checks of [crate::native::stream] run whole streams against
+    //! [reference_matrix] and [reference_noise].
 
     use super::*;
-    use crate::native::{
-        backends,
-        stream::{self, Stream},
-    };
+    use crate::native::backends;
     use arbitrary::{Arbitrary, Unstructured};
     use sha3::{
         Shake128, Shake256,
@@ -546,21 +546,61 @@ pub mod fuzz {
         poly
     }
 
-    /// FIPS 203, Algorithm 8, on the output of `PRF(seed, nonce)`, one bit at a time.
+    /// FIPS 203, Algorithm 8, one bit at a time: a coefficient from every `2 * eta` bits of
+    /// `bytes`.
+    fn reference_binomial(bytes: &[u8], eta: usize) -> Vec<u16> {
+        let bit = |position: usize| u16::from((bytes[position / 8] >> (position % 8)) & 1);
+        (0..4 * bytes.len() / eta)
+            .map(|i| {
+                let x: u16 = (0..eta).map(|j| bit(2 * i * eta + j)).sum();
+                let y: u16 = (0..eta).map(|j| bit(2 * i * eta + eta + j)).sum();
+                (x + Q - y) % Q
+            })
+            .collect()
+    }
+
+    /// FIPS 203, Algorithm 8, on the output of `PRF(seed, nonce)`.
     pub fn reference_noise(seed: &[u8; 32], nonce: u8, eta: usize) -> Poly {
         let mut shake = Shake256::default();
         shake.update(seed);
         shake.update(&[nonce]);
         let mut bytes = vec![0; 64 * eta];
         shake.finalize_xof().read(&mut bytes);
-        let bit = |position: usize| u16::from((bytes[position / 8] >> (position % 8)) & 1);
         let mut poly = Poly::ZERO;
-        for (i, coefficient) in poly.0.iter_mut().enumerate() {
-            let x: u16 = (0..eta).map(|j| bit(2 * i * eta + j)).sum();
-            let y: u16 = (0..eta).map(|j| bit(2 * i * eta + eta + j)).sum();
-            *coefficient = (x + Q - y) % Q;
-        }
+        poly.0.copy_from_slice(&reference_binomial(&bytes, eta));
         poly
+    }
+
+    /// Draws the words that give `coefficients` coefficients of noise, each from two sums of
+    /// `eta` bits. The bits of the coefficients must fill whole words.
+    ///
+    /// The draws favor sums of zero and of `eta`. They give the coefficients furthest from zero,
+    /// next to each other with either sign, where a borrow between two differences would show.
+    fn sums(
+        u: &mut Unstructured<'_>,
+        coefficients: usize,
+        eta: usize,
+    ) -> arbitrary::Result<Vec<u64>> {
+        let ones = (1u8 << eta) - 1;
+        let mut bytes = vec![0u8; coefficients * eta / 4];
+        for sum in 0..2 * coefficients {
+            let bits = match u.int_in_range(0..=3u8)? {
+                0 => 0,
+                1 => ones,
+                _ => u.int_in_range(0..=ones)?,
+            };
+            for bit in 0..eta {
+                let position = sum * eta + bit;
+                bytes[position / 8] |= ((bits >> bit) & 1) << (position % 8);
+            }
+        }
+        let (words, _) = bytes.as_chunks::<8>();
+        Ok(words.iter().map(|word| u64::from_le_bytes(*word)).collect())
+    }
+
+    /// Returns the bytes of `words`, in the order that a state holds them.
+    fn bytes(words: &[u64]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
 
     /// Runs [RejectUniform] on one block, with room for `room` coefficients.
@@ -583,74 +623,43 @@ pub mod fuzz {
         }
     }
 
-    /// Runs the [Matrix] streams of a matrix of `K` rows.
-    struct Expand<const K: usize>([u8; 32]);
+    /// Runs [binomial2] on the words of a polynomial.
+    struct Binomial2(Vec<u64>);
 
-    impl<S: Simd, const K: usize> Operation<S> for &Expand<K> {
-        type Output = Vec<[Poly; K]>;
+    impl<S: Simd> Operation<S> for &Binomial2 {
+        type Output = Poly;
 
-        fn portable(self, simd: S) -> Self::Output {
-            let mut a = vec![[const { Poly::ZERO }; K]; K];
-            stream::run(
-                simd,
-                a.as_flattened_mut()
-                    .iter_mut()
-                    .zip(0..)
-                    .map(|(poly, index)| {
-                        Stream::matrix(&self.0, index / K as u8, index % K as u8, poly)
-                    }),
-            );
-            a
+        fn portable(self, simd: S) -> Poly {
+            let mut poly = Poly::ZERO;
+            binomial2(simd, &self.0, &mut poly);
+            poly
         }
     }
 
-    impl<const K: usize> Expand<K> {
-        /// Checks every polynomial of the matrix on every backend against Algorithm 7.
-        fn check(self) {
-            let a = backends::run!(&self);
-            for (row, polys) in a.iter().enumerate() {
-                for (column, poly) in polys.iter().enumerate() {
-                    assert_eq!(poly, &reference_matrix(&self.0, row as u8, column as u8));
-                }
-            }
+    /// Runs [binomial3] on groups of three words.
+    struct Binomial3(Vec<u64>);
+
+    impl<S: Simd> Operation<S> for &Binomial3 {
+        type Output = Vec<u16>;
+
+        fn portable(self, simd: S) -> Vec<u16> {
+            let mut coefficients = vec![0; 32 * self.0.len() / 3];
+            binomial3(simd, &self.0, &mut coefficients);
+            coefficients
         }
     }
 
-    /// Runs [Noise] streams with consecutive nonces.
-    struct Expansion {
-        seed: [u8; 32],
-        first: u8,
-        eta: usize,
-        polys: usize,
-    }
-
-    impl<S: Simd> Operation<S> for &Expansion {
-        type Output = Vec<Poly>;
-
-        fn portable(self, simd: S) -> Vec<Poly> {
-            let mut polys = vec![Poly::ZERO; self.polys];
-            stream::run(
-                simd,
-                polys
-                    .iter_mut()
-                    .zip(self.first..)
-                    .map(|(poly, nonce)| Stream::noise(&self.seed, nonce, self.eta, poly)),
-            );
-            polys
-        }
-    }
-
-    /// A check of the expansions on every backend.
+    /// A check of the kernels on every backend.
     #[derive(Debug, Arbitrary)]
     pub enum Plan {
         /// Check the rejection of the candidates of one block against a loop over them. The
         /// candidates favor the values next to `q`, and the room for coefficients ends before,
         /// at, and after the last candidate to keep.
         Reject,
-        /// Check the streams of a matrix against Algorithm 7.
-        Matrix,
-        /// Check streams of noise against Algorithm 8.
-        Noise,
+        /// Check [binomial2] against Algorithm 8.
+        Binomial2,
+        /// Check [binomial3] against Algorithm 8, on one to five groups of three words.
+        Binomial3,
     }
 
     impl Plan {
@@ -658,9 +667,14 @@ pub mod fuzz {
         pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
             match self {
                 Self::Reject => {
+                    // Draw the room before the candidates, so that a short input still varies it.
+                    // The room is any number, or the number of candidates to keep, or one away
+                    // from that number.
                     let mut candidates = [0u16; 2 * SHAKE128 / 3];
+                    let any = u.int_in_range(0..=candidates.len() + 1)?;
+                    let offset = *u.choose(&[None, Some(-1), Some(0), Some(1)])?;
                     for candidate in &mut candidates {
-                        *candidate = match u.int_in_range(0..=7)? {
+                        *candidate = match u.int_in_range(0..=7u8)? {
                             0 => Q - 1,
                             1 => Q,
                             2 => 0,
@@ -668,6 +682,14 @@ pub mod fuzz {
                             _ => u.int_in_range(0..=0xfff)?,
                         };
                     }
+                    let kept: Vec<u16> = candidates
+                        .into_iter()
+                        .filter(|&candidate| candidate < Q)
+                        .collect();
+                    let room =
+                        offset.map_or(any, |offset| kept.len().saturating_add_signed(offset));
+
+                    // Pack each pair of candidates into three bytes, and the bytes into words.
                     let mut bytes = [0; SHAKE128];
                     for (pair, bytes) in candidates
                         .as_chunks::<2>()
@@ -680,37 +702,19 @@ pub mod fuzz {
                     }
                     let block = bytes.as_chunks::<8>().0;
                     let block = core::array::from_fn(|word| u64::from_le_bytes(block[word]));
-                    let room = u.int_in_range(0..=candidates.len() + 1)?;
                     let coefficients = backends::run!(&Reject { block, room });
-                    let expected: Vec<u16> = candidates
-                        .into_iter()
-                        .filter(|&candidate| candidate < Q)
-                        .take(room)
-                        .collect();
-                    assert_eq!(coefficients, expected);
+                    assert_eq!(coefficients, kept[..room.min(kept.len())]);
                 }
-                Self::Matrix => {
-                    let rho = u.arbitrary()?;
-                    match u.int_in_range(2..=4)? {
-                        2 => Expand::<2>(rho).check(),
-                        3 => Expand::<3>(rho).check(),
-                        _ => Expand::<4>(rho).check(),
-                    }
+                Self::Binomial2 => {
+                    let words = sums(u, N, 2)?;
+                    let poly = backends::run!(&Binomial2(words.clone()));
+                    assert_eq!(poly.0.as_slice(), reference_binomial(&bytes(&words), 2));
                 }
-                Self::Noise => {
-                    let expansion = Expansion {
-                        seed: u.arbitrary()?,
-                        first: u.int_in_range(0..=16)?,
-                        eta: u.int_in_range(2..=3)?,
-                        polys: u.int_in_range(0..=9)?,
-                    };
-                    let polys = backends::run!(&expansion);
-                    for (poly, nonce) in polys.iter().zip(expansion.first..) {
-                        assert_eq!(
-                            poly,
-                            &reference_noise(&expansion.seed, nonce, expansion.eta)
-                        );
-                    }
+                Self::Binomial3 => {
+                    let groups = u.int_in_range(1..=BLOCK_WORDS / 3)?;
+                    let words = sums(u, 32 * groups, 3)?;
+                    let coefficients = backends::run!(&Binomial3(words.clone()));
+                    assert_eq!(coefficients, reference_binomial(&bytes(&words), 3));
                 }
             }
             Ok(())
@@ -731,19 +735,19 @@ pub mod fuzz {
         }
 
         #[test]
-        fn minifuzz_matrix() {
+        fn minifuzz_binomial2() {
             minifuzz::Builder::default()
                 .with_seed(0)
-                .with_search_limit(64)
-                .test(|u| Plan::Matrix.run(u));
+                .with_search_limit(1024)
+                .test(|u| Plan::Binomial2.run(u));
         }
 
         #[test]
-        fn minifuzz_noise() {
+        fn minifuzz_binomial3() {
             minifuzz::Builder::default()
                 .with_seed(0)
-                .with_search_limit(256)
-                .test(|u| Plan::Noise.run(u));
+                .with_search_limit(1024)
+                .test(|u| Plan::Binomial3.run(u));
         }
     }
 }
