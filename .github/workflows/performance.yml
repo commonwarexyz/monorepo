@@ -63,13 +63,30 @@ jobs:
           run-id: ${{ steps.baseline.outputs.run_id }}
           github-token: ${{ github.token }}
 
+      - name: Get Ubuntu version
+        id: os-version
+        run: |
+          . /etc/os-release
+          echo "version_id=${VERSION_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Gungraun apt archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gungraun-apt
+          key: gungraun-apt-${{ runner.os }}-${{ runner.arch }}-${{ steps.os-version.outputs.version_id }}-clang-valgrind
+
       - name: Install Gungraun dependencies
         run: |
+          mkdir -p "$RUNNER_TEMP/gungraun-apt/partial"
           sudo apt-get update
           sudo apt-get install --assume-yes --no-install-recommends \
+            -o "Dir::Cache::archives=$RUNNER_TEMP/gungraun-apt" \
+            -o "APT::Keep-Downloaded-Packages=true" \
             clang \
             libclang-dev \
             valgrind
+          sudo rm -f "$RUNNER_TEMP/gungraun-apt/lock"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/gungraun-apt"
 
       - name: Run setup
         uses: ./.github/actions/setup
