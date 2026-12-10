@@ -1,22 +1,30 @@
-//! Epoch-registered Merkle-tree WOTS+C consensus signatures (without fallback).
+//! Epoch-registered Merkle-tree WOTS+C consensus signatures.
 //!
-//! Each validator commits to an epoch of `E::VIEWS` views divided across `E::NUM_ROOTS`
-//! binary Merkle subtrees (`EpochRoots<V, E>`). Every view `v` owns two adjacent leaves:
+//! Each validator commits once per epoch to `E::SLOTS` one-time WOTS+C keys partitioned across
+//! `E::NUM_ROOTS` binary Merkle subtrees (`EpochRoots<V, E>`):
 //!
 //! ```text
-//!   leaf 2*v     = K_notarize(v)                          (WOTS+C public key at counter 2*v)
-//!   leaf 2*v + 1 = H_leaf_b(label, ns_nullify, v,         (Nullify / Finalize preimage leaf)
-//!                           H(N(v)), H(F(v)), K_fin(v))
+//!   EpochRoots<V, E> = (label, [R_0, R_1, ..., R_{NUM_ROOTS - 1}])
+//!
+//!   subtree r (0 <= r < NUM_ROOTS):
+//!            R_r                       (published once per epoch)
+//!           /   \
+//!          *     *                     SUBTREE_HEIGHT levels (16 B per level for N=16)
+//!         / \   / \
+//!     K(s0) K(s1) ... K(s_{B-1})       B = SLOTS / NUM_ROOTS one-time WOTS+C keys
 //! ```
 //!
-//! - **Notarize**: WOTS+C signature under `K_notarize(v)` + Merkle path (448 B with `W256` +
-//!   `Epoch2p16Roots64`).
-//! - **Nullify**: Reveals `N(v), H(F(v)), K_fin(v)` + Merkle path (224 B, zero WOTS+C hashes).
-//! - **Finalize**: Reveals `F(v), H(N(v))` + WOTS+C signature under `K_fin(v)` + Merkle path
-//!   (480 B). In a recovered certificate, only `f + 1` signers retain the full WOTS+C signature
-//!   (binding the exact block digest), while the remaining `f` signers compact to reveal-only
-//!   entries `(F(v), H(N(v)), K_fin(v), path)` (224 B each), yielding 23.7 KB self-contained
-//!   finalization certificates for 67/100 validators.
+//! Each vote (`Notarize`, `Nullify`, or `Finalize`) allocates the next monotonic `slot: u32`,
+//! signs the subject's domain-separated digest under `K(slot)`, and attaches the
+//! `E::SUBTREE_HEIGHT`-hash path to `R_{slot / B}`.
+//!
+//! - **Decoupled from view numbers**: Stable-leader view jumps do not waste signing slots.
+//! - **Top-Bottom sliding memory**: Signers retain only the `E::NUM_ROOTS` published roots, the
+//!   active subtree, and an incrementally built next-subtree leaf buffer (under 300 KiB RAM for
+//!   `Epoch2p23Roots16384`, vs >500 MiB for a materialized full tree).
+//! - **Retry-idempotent and crash-safe**: Active signed digests are cached so timeout retries reuse
+//!   the exact same `(slot, signature)`, and startup journal replay advances `next_slot` past every
+//!   locally produced signature via `recover_signature` and `recover_certificate`.
 
 use crate::{
     scheme::{
@@ -30,7 +38,7 @@ use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, Encode as _, EncodeSize, Error as CodecError, FixedSize, Read,
-    ReadExt, ReadRangeExt, Write, util::max_items_size, varint::UInt,
+    ReadExt, Write,
 };
 use commonware_cryptography::{
     PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
@@ -47,20 +55,23 @@ use commonware_utils::{
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
 };
+#[cfg(not(feature = "std"))]
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use core::{fmt::Debug, hash::Hash, marker::PhantomData};
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 
-const DOMAIN_PREIMAGE: &[u8] = b"_COMMONWARE_WOTS_C_CONSENSUS_PREIMAGE";
-const DOMAIN_PREIMAGE_HASH: &[u8] = b"_COMMONWARE_WOTS_C_CONSENSUS_PREIMAGE_HASH";
-const DOMAIN_LEAF_B: &[u8] = b"_COMMONWARE_WOTS_C_CONSENSUS_LEAF_B";
 const DOMAIN_NODE: &[u8] = b"_COMMONWARE_WOTS_C_CONSENSUS_NODE";
 const DOMAIN_REGISTRATION: &[u8] = b"_COMMONWARE_WOTS_C_CONSENSUS_REGISTRATION";
+const DOMAIN_EMPTY_ROOT: &[u8] = b"_COMMONWARE_WOTS_C_CONSENSUS_EMPTY_ROOT";
 
-const TAG_NOTARIZE: u8 = 0;
-const TAG_NULLIFY: u8 = 1;
-const TAG_FINALIZE: u8 = 2;
+/// Maximum batch size for leaf keygen so temporary per-thread memory stays bounded.
+const KEYGEN_LEAF_CHUNK: usize = 512;
+
+/// Number of recent signed subject digests cached for idempotent retries (e.g., nullify timeouts).
+#[cfg(feature = "std")]
+const RETRY_CACHE_LEN: usize = 64;
 
 /// Epoch Merkle-tree geometry configuration.
 ///
@@ -68,13 +79,13 @@ const TAG_FINALIZE: u8 = 2;
 pub trait EpochConfig:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + sealed::SealedEpoch
 {
-    /// Number of consensus views covered by one epoch tree (power of two).
-    const VIEWS: usize;
+    /// Total number of one-time signing slots covered by one epoch tree (power of two).
+    const SLOTS: usize;
 
-    /// Number of Merkle subtree roots published per validator (power of two, `<= VIEWS`).
+    /// Number of Merkle subtree roots published per validator (power of two, `<= SLOTS`).
     const NUM_ROOTS: usize;
 
-    /// Height of each Merkle subtree (`log2(2 * VIEWS / NUM_ROOTS)`), equal to the Merkle path
+    /// Height of each Merkle subtree (`log2(SLOTS / NUM_ROOTS)`), equal to the Merkle path
     /// length in hashes.
     const SUBTREE_HEIGHT: usize;
 }
@@ -83,157 +94,108 @@ mod sealed {
     pub trait SealedEpoch {}
 }
 
-/// Production multi-root profile: 65,536 views across 64 roots (height 11 -> 176 B Merkle path).
+/// 7-day multi-root production profile: `2^23` (8,388,608) slots across 16,384 roots
+/// (256 KiB/validator for `N = 16`, `SUBTREE_HEIGHT = 9` -> 144 B path, 388 B `W512` vote).
 ///
-/// With `W256` (`N = 16, sig = 272 B`), vote payloads are 448 B notarize, 224 B nullify,
-/// and 480 B finalize.
+/// At 7 blocks/s (2 votes/block = 14 slots/s), covers 6.93 days of continuous consensus.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Epoch2p23Roots16384;
+impl sealed::SealedEpoch for Epoch2p23Roots16384 {}
+impl EpochConfig for Epoch2p23Roots16384 {
+    const SLOTS: usize = 1 << 23;
+    const NUM_ROOTS: usize = 16_384;
+    const SUBTREE_HEIGHT: usize = 9;
+}
+
+/// 7-day compact-root profile: `2^23` (8,388,608) slots across 4,096 roots
+/// (64 KiB/validator for `N = 16`, `SUBTREE_HEIGHT = 11` -> 176 B path, 420 B `W512` vote).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Epoch2p23Roots4096;
+impl sealed::SealedEpoch for Epoch2p23Roots4096 {}
+impl EpochConfig for Epoch2p23Roots4096 {
+    const SLOTS: usize = 1 << 23;
+    const NUM_ROOTS: usize = 4_096;
+    const SUBTREE_HEIGHT: usize = 11;
+}
+
+/// 65,536-slot multi-root profile across 64 roots (1 KiB/validator, `SUBTREE_HEIGHT = 10`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p16Roots64;
 impl sealed::SealedEpoch for Epoch2p16Roots64 {}
 impl EpochConfig for Epoch2p16Roots64 {
-    const VIEWS: usize = 65_536;
+    const SLOTS: usize = 65_536;
     const NUM_ROOTS: usize = 64;
-    const SUBTREE_HEIGHT: usize = 11;
+    const SUBTREE_HEIGHT: usize = 10;
 }
 
-/// Single-root 16,384-view epoch profile (height 15 -> 240 B Merkle path).
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p14Root1;
-impl sealed::SealedEpoch for Epoch2p14Root1 {}
-impl EpochConfig for Epoch2p14Root1 {
-    const VIEWS: usize = 16_384;
-    const NUM_ROOTS: usize = 1;
-    const SUBTREE_HEIGHT: usize = 15;
-}
-
-/// Single-root 65,536-view epoch profile (height 17 -> 272 B Merkle path).
+/// Single-root 65,536-slot profile (`SUBTREE_HEIGHT = 16`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p16Root1;
 impl sealed::SealedEpoch for Epoch2p16Root1 {}
 impl EpochConfig for Epoch2p16Root1 {
-    const VIEWS: usize = 65_536;
+    const SLOTS: usize = 65_536;
     const NUM_ROOTS: usize = 1;
-    const SUBTREE_HEIGHT: usize = 17;
+    const SUBTREE_HEIGHT: usize = 16;
 }
 
-/// Compact 256-view single-root profile (height 9 -> 144 B Merkle path).
+/// Single-root 16,384-slot profile (`SUBTREE_HEIGHT = 14`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Epoch2p14Root1;
+impl sealed::SealedEpoch for Epoch2p14Root1 {}
+impl EpochConfig for Epoch2p14Root1 {
+    const SLOTS: usize = 16_384;
+    const NUM_ROOTS: usize = 1;
+    const SUBTREE_HEIGHT: usize = 14;
+}
+
+/// Medium multi-root test profile: 1,024 slots across 4 roots (`SUBTREE_HEIGHT = 8`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Epoch2p10Roots4;
+impl sealed::SealedEpoch for Epoch2p10Roots4 {}
+impl EpochConfig for Epoch2p10Roots4 {
+    const SLOTS: usize = 1_024;
+    const NUM_ROOTS: usize = 4;
+    const SUBTREE_HEIGHT: usize = 8;
+}
+
+/// Compact 256-slot single-root profile (`SUBTREE_HEIGHT = 8`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p8Root1;
 impl sealed::SealedEpoch for Epoch2p8Root1 {}
 impl EpochConfig for Epoch2p8Root1 {
-    const VIEWS: usize = 256;
+    const SLOTS: usize = 256;
     const NUM_ROOTS: usize = 1;
-    const SUBTREE_HEIGHT: usize = 9;
+    const SUBTREE_HEIGHT: usize = 8;
 }
 
-/// Small multi-root profile: 64 views across 4 roots (height 5 -> 80 B Merkle path).
+/// Small multi-root profile: 64 slots across 4 roots (`SUBTREE_HEIGHT = 4`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p6Roots4;
 impl sealed::SealedEpoch for Epoch2p6Roots4 {}
 impl EpochConfig for Epoch2p6Roots4 {
-    const VIEWS: usize = 64;
+    const SLOTS: usize = 64;
     const NUM_ROOTS: usize = 4;
-    const SUBTREE_HEIGHT: usize = 5;
+    const SUBTREE_HEIGHT: usize = 4;
 }
 
-/// Minimal multi-root profile: 16 views across 2 roots (height 4 -> 64 B Merkle path).
+/// Minimal multi-root profile: 16 slots across 2 roots (`SUBTREE_HEIGHT = 3`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p4Roots2;
 impl sealed::SealedEpoch for Epoch2p4Roots2 {}
 impl EpochConfig for Epoch2p4Roots2 {
-    const VIEWS: usize = 16;
+    const SLOTS: usize = 16;
     const NUM_ROOTS: usize = 2;
-    const SUBTREE_HEIGHT: usize = 4;
+    const SUBTREE_HEIGHT: usize = 3;
 }
 
-/// Classification of consensus vote slots for WOTS+C two-leaf views.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum VoteKind {
-    /// Notarize vote (authenticated by leaf `2*v`, WOTS+C key `K_notarize(v)`).
-    Notarize,
-    /// Nullify vote (authenticated by leaf `2*v + 1`, preimage `N(v)` reveal).
-    Nullify,
-    /// Finalize vote (authenticated by leaf `2*v + 1`, preimage `F(v)` + `K_fin(v)` WOTS+C).
-    Finalize,
-}
-
-/// Extension of [Subject] exposing the view number, vote kind, and nullify namespace needed
-/// to bind consensus WOTS+C votes to their Merkle leaves.
-pub trait ViewSubject: Subject {
-    /// Consensus view number covered by this subject.
-    fn view(&self) -> u64;
-
-    /// Vote kind (notarize, nullify, or finalize).
-    fn vote_kind(&self) -> VoteKind;
-
-    /// Derived nullify namespace used to domain-separate `leaf_B` across protocols and instances.
-    fn nullify_namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8];
+#[inline(always)]
+const fn slots_per_root<E: EpochConfig>() -> usize {
+    E::SLOTS / E::NUM_ROOTS
 }
 
 // ============================================================================
-// Merkle & Leaf Derivation Helpers
+// Merkle Helpers
 // ============================================================================
-
-#[inline]
-fn derive_preimage<V: Variant>(
-    seed: &[u8; SEED_LEN],
-    label: &Label,
-    view: u64,
-    is_finalize: bool,
-) -> PublicKey<V> {
-    let tag = [u8::from(is_finalize)];
-    let raw = <V::Suite as HashSuite>::hash_n(
-        &[DOMAIN_PREIMAGE, seed, label, &view.to_le_bytes(), &tag],
-        V::N,
-    );
-    PublicKey::decode(Copying(&raw[..V::N])).expect("hash output matches PublicKey size")
-}
-
-#[inline]
-fn hash_preimage<V: Variant>(
-    label: &Label,
-    view: u64,
-    is_finalize: bool,
-    preimage: &PublicKey<V>,
-) -> PublicKey<V> {
-    let tag = [u8::from(is_finalize)];
-    let raw = <V::Suite as HashSuite>::hash_n(
-        &[
-            DOMAIN_PREIMAGE_HASH,
-            label,
-            &view.to_le_bytes(),
-            &tag,
-            preimage.as_ref(),
-        ],
-        V::N,
-    );
-    PublicKey::decode(Copying(&raw[..V::N])).expect("hash output matches PublicKey size")
-}
-
-#[inline]
-fn hash_leaf_b<V: Variant>(
-    label: &Label,
-    nullify_ns: &[u8],
-    view: u64,
-    h_n: &PublicKey<V>,
-    h_f: &PublicKey<V>,
-    k_fin: &PublicKey<V>,
-) -> [u8; MAX_N] {
-    let ns_len = (nullify_ns.len() as u64).to_le_bytes();
-    <V::Suite as HashSuite>::hash_n(
-        &[
-            DOMAIN_LEAF_B,
-            label,
-            &ns_len,
-            nullify_ns,
-            &view.to_le_bytes(),
-            h_n.as_ref(),
-            h_f.as_ref(),
-            k_fin.as_ref(),
-        ],
-        V::N,
-    )
-}
 
 #[inline]
 fn hash_merkle_node<V: Variant>(
@@ -259,24 +221,26 @@ fn hash_merkle_node<V: Variant>(
 }
 
 #[inline]
+fn empty_subtree_root<V: Variant>(label: &Label, root_idx: u32) -> PublicKey<V> {
+    let raw =
+        <V::Suite as HashSuite>::hash_n(&[DOMAIN_EMPTY_ROOT, label, &root_idx.to_le_bytes()], V::N);
+    PublicKey::decode(Copying(&raw[..V::N])).expect("hash output matches PublicKey size")
+}
+
+#[inline]
 fn verify_merkle_path<V: Variant, E: EpochConfig>(
     roots: &EpochRoots<V, E>,
-    view: u64,
-    is_leaf_b: bool,
+    slot: u32,
     leaf: &[u8],
     path: &[PublicKey<V>],
 ) -> bool {
-    let Some(local_view_u64) = view.checked_sub(roots.start_view) else {
-        return false;
-    };
-    if local_view_u64 >= E::VIEWS as u64 || path.len() != E::SUBTREE_HEIGHT {
+    let slot_usize = slot as usize;
+    if slot_usize >= E::SLOTS || path.len() != E::SUBTREE_HEIGHT {
         return false;
     }
-    let local_view = local_view_u64 as usize;
-    let views_per_root = E::VIEWS / E::NUM_ROOTS;
-    let root_idx = local_view / views_per_root;
-    let view_in_subtree = local_view % views_per_root;
-    let mut idx = (view_in_subtree * 2 + usize::from(is_leaf_b)) as u32;
+    let per_root = slots_per_root::<E>();
+    let root_idx = slot_usize / per_root;
+    let mut idx = (slot_usize % per_root) as u32;
 
     let mut cur = [0u8; MAX_N];
     cur[..V::N].copy_from_slice(&leaf[..V::N]);
@@ -306,17 +270,154 @@ fn verify_merkle_path<V: Variant, E: EpochConfig>(
     cur[..V::N] == *roots.roots[root_idx].as_ref()
 }
 
+/// Packed flat binary Merkle subtree holding `2 * B - 1` nodes of `V::N` bytes each.
+///
+/// Level 0 (the `B = SLOTS / NUM_ROOTS` leaves) occupies indices `0..B`, level 1 occupies
+/// `B..B + B/2`, and the root occupies index `2 * B - 2`.
+#[derive(Clone)]
+struct FlatSubtree<V: Variant, E: EpochConfig> {
+    #[cfg(feature = "std")]
+    root_idx: usize,
+    nodes: Vec<u8>,
+    _marker: PhantomData<(V, E)>,
+}
+
+impl<V: Variant, E: EpochConfig> FlatSubtree<V, E> {
+    /// Builds all internal nodes above `leaves` (length `slots_per_root::<E>() * V::N`).
+    fn from_leaves(label: &Label, root_idx: usize, leaves: Vec<u8>) -> Self {
+        let n = V::N;
+        let per_root = slots_per_root::<E>();
+        debug_assert_eq!(leaves.len(), per_root * n);
+        let total_nodes = 2 * per_root - 1;
+        let mut nodes = vec![0u8; total_nodes * n];
+        nodes[..per_root * n].copy_from_slice(&leaves);
+
+        let mut prev_off = 0usize;
+        let mut prev_len = per_root;
+        for h in 1..=E::SUBTREE_HEIGHT {
+            let cur_off = prev_off + prev_len;
+            let cur_len = prev_len >> 1;
+            for i in 0..cur_len {
+                let left_start = (prev_off + 2 * i) * n;
+                let right_start = (prev_off + 2 * i + 1) * n;
+                let parent = hash_merkle_node::<V>(
+                    label,
+                    root_idx as u32,
+                    h as u8,
+                    i as u32,
+                    &nodes[left_start..left_start + n],
+                    &nodes[right_start..right_start + n],
+                );
+                let dst = (cur_off + i) * n;
+                nodes[dst..dst + n].copy_from_slice(&parent[..n]);
+            }
+            prev_off = cur_off;
+            prev_len = cur_len;
+        }
+        Self {
+            #[cfg(feature = "std")]
+            root_idx,
+            nodes,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Computes every leaf of subtree `root_idx` in bounded SIMD chunks and folds the tree.
+    fn build(seed: &[u8; SEED_LEN], label: Label, root_idx: usize) -> Self {
+        let n = V::N;
+        let per_root = slots_per_root::<E>();
+        let base_slot = (root_idx * per_root) as u64;
+        let mut leaves = vec![0u8; per_root * n];
+        let mut done = 0usize;
+        while done < per_root {
+            let chunk = (per_root - done).min(KEYGEN_LEAF_CHUNK);
+            let pks =
+                PreparedKey::<V>::public_keys_batch(seed, label, base_slot + done as u64, chunk);
+            for (k, pk) in pks.iter().enumerate() {
+                let off = (done + k) * n;
+                leaves[off..off + n].copy_from_slice(pk.as_ref());
+            }
+            done += chunk;
+        }
+        Self::from_leaves(&label, root_idx, leaves)
+    }
+
+    fn root(&self) -> PublicKey<V> {
+        let n = V::N;
+        let start = self.nodes.len() - n;
+        PublicKey::decode(Copying(&self.nodes[start..])).expect("root matches PublicKey size")
+    }
+
+    fn merkle_path(&self, leaf_idx: usize) -> Vec<PublicKey<V>> {
+        let n = V::N;
+        let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
+        let mut idx = leaf_idx;
+        let mut level_off = 0usize;
+        let mut level_len = slots_per_root::<E>();
+        for _ in 0..E::SUBTREE_HEIGHT {
+            let sib = idx ^ 1;
+            let off = (level_off + sib) * n;
+            path.push(
+                PublicKey::decode(Copying(&self.nodes[off..off + n]))
+                    .expect("node matches PublicKey size"),
+            );
+            level_off += level_len;
+            level_len >>= 1;
+            idx >>= 1;
+        }
+        path
+    }
+}
+
+/// Computes only the `PublicKey<V>` root of subtree `root_idx` using bounded working memory.
+fn compute_subtree_root<V: Variant, E: EpochConfig>(
+    seed: &[u8; SEED_LEN],
+    label: Label,
+    root_idx: usize,
+) -> PublicKey<V> {
+    let n = V::N;
+    let per_root = slots_per_root::<E>();
+    let base_slot = (root_idx * per_root) as u64;
+    let mut level = vec![0u8; per_root * n];
+    let mut done = 0usize;
+    while done < per_root {
+        let chunk = (per_root - done).min(KEYGEN_LEAF_CHUNK);
+        let pks = PreparedKey::<V>::public_keys_batch(seed, label, base_slot + done as u64, chunk);
+        for (k, pk) in pks.iter().enumerate() {
+            let off = (done + k) * n;
+            level[off..off + n].copy_from_slice(pk.as_ref());
+        }
+        done += chunk;
+    }
+
+    let mut cur_len = per_root;
+    for h in 1..=E::SUBTREE_HEIGHT {
+        let next_len = cur_len >> 1;
+        for i in 0..next_len {
+            let parent = hash_merkle_node::<V>(
+                &label,
+                root_idx as u32,
+                h as u8,
+                i as u32,
+                &level[2 * i * n..(2 * i + 1) * n],
+                &level[(2 * i + 1) * n..(2 * i + 2) * n],
+            );
+            level[i * n..(i + 1) * n].copy_from_slice(&parent[..n]);
+        }
+        cur_len = next_len;
+    }
+    PublicKey::decode(Copying(&level[..n])).expect("root matches PublicKey size")
+}
+
 // ============================================================================
 // EpochRoots, EpochRegistration, EpochTree
 // ============================================================================
 
-/// Published per-validator epoch Merkle roots (`E::NUM_ROOTS` roots + label + `start_view`).
+/// Published per-validator epoch Merkle roots (`label` + `E::NUM_ROOTS` roots).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EpochRoots<V: Variant, E: EpochConfig> {
     /// Validator's per-epoch randomizer label.
     pub label: Label,
-    /// First consensus view covered by this epoch tree.
-    pub start_view: u64,
     /// `E::NUM_ROOTS` Merkle subtree roots.
     pub roots: Vec<PublicKey<V>>,
     _epoch: PhantomData<E>,
@@ -324,13 +425,12 @@ pub struct EpochRoots<V: Variant, E: EpochConfig> {
 
 impl<V: Variant, E: EpochConfig> EpochRoots<V, E> {
     /// Constructs `EpochRoots` after verifying the root count matches `E::NUM_ROOTS`.
-    pub fn new(label: Label, start_view: u64, roots: Vec<PublicKey<V>>) -> Option<Self> {
+    pub fn new(label: Label, roots: Vec<PublicKey<V>>) -> Option<Self> {
         if roots.len() != E::NUM_ROOTS {
             return None;
         }
         Some(Self {
             label,
-            start_view,
             roots,
             _epoch: PhantomData,
         })
@@ -340,7 +440,6 @@ impl<V: Variant, E: EpochConfig> EpochRoots<V, E> {
 impl<V: Variant, E: EpochConfig> Write for EpochRoots<V, E> {
     fn write(&self, buf: &mut impl BufMut) {
         buf.put_slice(&self.label);
-        self.start_view.write(buf);
         for root in &self.roots {
             root.write(buf);
         }
@@ -352,14 +451,12 @@ impl<V: Variant, E: EpochConfig> Read for EpochRoots<V, E> {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let label = Label::read(buf)?;
-        let start_view = u64::read(buf)?;
         let mut roots = Vec::with_capacity(E::NUM_ROOTS);
         for _ in 0..E::NUM_ROOTS {
             roots.push(PublicKey::read(buf)?);
         }
         Ok(Self {
             label,
-            start_view,
             roots,
             _epoch: PhantomData,
         })
@@ -367,18 +464,34 @@ impl<V: Variant, E: EpochConfig> Read for EpochRoots<V, E> {
 }
 
 impl<V: Variant, E: EpochConfig> FixedSize for EpochRoots<V, E> {
-    const SIZE: usize = crate::scheme::LABEL_LEN + u64::SIZE + E::NUM_ROOTS * PublicKey::<V>::SIZE;
+    const SIZE: usize = crate::LABEL_LEN + E::NUM_ROOTS * PublicKey::<V>::SIZE;
 }
 
-/// Signed epoch registration binding a validator's `EpochRoots<V, E>` to its long-term
-/// identity key (for example, an `SLH-DSA-B-128s` signing key).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg(feature = "arbitrary")]
+impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for EpochRoots<V, E> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let label = u.arbitrary()?;
+        let mut roots = Vec::with_capacity(E::NUM_ROOTS);
+        for _ in 0..E::NUM_ROOTS {
+            roots.push(u.arbitrary()?);
+        }
+        Ok(Self {
+            label,
+            roots,
+            _epoch: PhantomData,
+        })
+    }
+}
+
+/// Identity-signed epoch registration binding a validator's long-term identity key to its
+/// [EpochRoots] for a specific `epoch_id`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct EpochRegistration<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
     /// Epoch identifier.
     pub epoch_id: u64,
-    /// Validator's published Merkle roots for the epoch.
+    /// Validator's published epoch roots.
     pub roots: EpochRoots<V, E>,
-    /// Signature from the validator's persistent identity key.
+    /// Signature over `(epoch_id, roots)` under the validator's identity key (e.g., SLH-DSA-B-128f).
     pub signature: P::Signature,
 }
 
@@ -408,10 +521,10 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochRegistration<P, V, E
         }
     }
 
-    /// Verifies the identity signature over `(epoch_id, roots)` under `namespace`.
-    pub fn verify(&self, public_key: &P, namespace: &[u8]) -> bool {
+    /// Verifies that `identity` signed `(self.epoch_id, self.roots)` under `namespace`.
+    pub fn verify(&self, identity: &P, namespace: &[u8]) -> bool {
         let payload = Self::registration_payload(self.epoch_id, &self.roots);
-        public_key.verify(namespace, &payload, &self.signature)
+        identity.verify(namespace, &payload, &self.signature)
     }
 }
 
@@ -442,706 +555,230 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> FixedSize for EpochRegist
     const SIZE: usize = u64::SIZE + EpochRoots::<V, E>::SIZE + P::Signature::SIZE;
 }
 
-/// Validator's secret epoch tree supporting O(log V) Merkle proofs and 2-table lookahead signing.
+/// Top-Bottom sliding epoch tree for one validator.
+///
+/// Retains only the secret seed, the `E::NUM_ROOTS` published roots, and the active subtree
+/// (built lazily on demand with incremental next-subtree leaf stepping), keeping validator memory
+/// under 300 KiB even for `Epoch2p23Roots16384`.
 pub struct EpochTree<V: Variant, E: EpochConfig> {
     seed: Secret<[u8; SEED_LEN]>,
     label: Label,
-    start_view: u64,
-    nullify_namespace: Vec<u8>,
-    /// `E::NUM_ROOTS` complete binary trees in 1-indexed heap layout (`nodes[r][1]` is root).
-    subtrees: Vec<Vec<[u8; MAX_N]>>,
-    /// Cached `K_fin(v)` public keys (`E::VIEWS * V::N` bytes) for O(1) `Nullify` signing.
-    k_fins: Vec<u8>,
-    roots: EpochRoots<V, E>,
-}
-
-impl<V: Variant, E: EpochConfig> Debug for EpochTree<V, E> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("EpochTree")
-            .field("seed", &self.seed)
-            .field("roots", &self.roots)
-            .finish()
-    }
+    roots: Vec<PublicKey<V>>,
+    active_roots: usize,
+    #[cfg(feature = "std")]
+    initial_subtree: FlatSubtree<V, E>,
+    _epoch: PhantomData<E>,
 }
 
 impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
-    /// Builds all `E::NUM_ROOTS` Merkle subtrees covering `start_view .. start_view + E::VIEWS`.
+    /// Builds all `E::NUM_ROOTS` subtrees sequentially.
+    pub fn build(seed: [u8; SEED_LEN], label: Label) -> Self {
+        Self::build_parallel(seed, label, &commonware_parallel::Sequential)
+    }
+
+    /// Builds all `E::NUM_ROOTS` subtrees in parallel using `strategy`.
+    pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
+        Self::build_prefix(seed, label, E::NUM_ROOTS, strategy)
+    }
+
+    /// Builds the first `active_roots` subtrees genuinely in parallel and fills the remaining
+    /// `active_roots..E::NUM_ROOTS` slots with domain-separated empty commitments.
     ///
-    /// `nullify_namespace` must match the derived nullify namespace of the protocol instance
-    /// (for example `Namespace::new(base).nullify` in Simplex) so `leaf_B` binds to the
-    /// protocol namespace.
-    pub fn build(
+    /// Useful for devnets and benchmarks that exercise the full `EpochRoots<V, E>` wire geometry
+    /// without computing all `E::SLOTS` leaves upfront. Signing beyond
+    /// `active_roots * (E::SLOTS / E::NUM_ROOTS)` slots fails closed (`None`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `active_roots == 0` or `active_roots > E::NUM_ROOTS`.
+    pub fn build_prefix(
         seed: [u8; SEED_LEN],
         label: Label,
-        start_view: u64,
-        nullify_namespace: Vec<u8>,
+        active_roots: usize,
+        strategy: &impl Strategy,
     ) -> Self {
-        let views_per_root = E::VIEWS / E::NUM_ROOTS;
-        let leaves_per_root = views_per_root * 2;
-        debug_assert_eq!(1usize << E::SUBTREE_HEIGHT, leaves_per_root);
+        assert!(
+            active_roots >= 1 && active_roots <= E::NUM_ROOTS,
+            "active_roots must be in 1..=E::NUM_ROOTS"
+        );
+        let initial_subtree = FlatSubtree::<V, E>::build(&seed, label, 0);
+        let mut roots = Vec::with_capacity(E::NUM_ROOTS);
+        roots.push(initial_subtree.root());
 
-        let mut subtrees = Vec::with_capacity(E::NUM_ROOTS);
-        let mut root_pks = Vec::with_capacity(E::NUM_ROOTS);
-        let mut k_fins = vec![0u8; E::VIEWS * V::N];
-
-        for root_idx in 0..E::NUM_ROOTS {
-            let base_local_view = root_idx * views_per_root;
-            let start_counter = (base_local_view * 2) as u64;
-            let pks =
-                PreparedKey::<V>::public_keys_batch(&seed, label, start_counter, leaves_per_root);
-
-            let mut tree = vec![[0u8; MAX_N]; 2 * leaves_per_root];
-            for v_off in 0..views_per_root {
-                let local_view = base_local_view + v_off;
-                let view = start_view.wrapping_add(local_view as u64);
-                let k_not = &pks[v_off * 2];
-                let k_fin = &pks[v_off * 2 + 1];
-                let kf_off = local_view * V::N;
-                k_fins[kf_off..kf_off + V::N].copy_from_slice(k_fin.as_ref());
-
-                let n_pre = derive_preimage::<V>(&seed, &label, view, false);
-                let f_pre = derive_preimage::<V>(&seed, &label, view, true);
-                let h_n = hash_preimage::<V>(&label, view, false, &n_pre);
-                let h_f = hash_preimage::<V>(&label, view, true, &f_pre);
-
-                let leaf_a_pos = leaves_per_root + v_off * 2;
-                tree[leaf_a_pos][..V::N].copy_from_slice(k_not.as_ref());
-                tree[leaf_a_pos + 1] =
-                    hash_leaf_b::<V>(&label, &nullify_namespace, view, &h_n, &h_f, k_fin);
-            }
-
-            // Build internal nodes bottom-up.
-            let mut level_size = leaves_per_root >> 1;
-            let mut height = 1u8;
-            while level_size > 0 {
-                for i in 0..level_size {
-                    let pos = level_size + i;
-                    let left = tree[pos * 2];
-                    let right = tree[pos * 2 + 1];
-                    tree[pos] = hash_merkle_node::<V>(
-                        &label,
-                        root_idx as u32,
-                        height,
-                        i as u32,
-                        &left[..V::N],
-                        &right[..V::N],
-                    );
-                }
-                level_size >>= 1;
-                height += 1;
-            }
-
-            let root_pk = PublicKey::decode(Copying(&tree[1][..V::N]))
-                .expect("Merkle root matches PublicKey size");
-            root_pks.push(root_pk);
-            subtrees.push(tree);
+        if active_roots > 1 {
+            let rest: Vec<usize> = (1..active_roots).collect();
+            let tail_roots =
+                strategy.map_collect_vec(&rest, |&r| compute_subtree_root::<V, E>(&seed, label, r));
+            roots.extend(tail_roots);
         }
-
-        let roots = EpochRoots {
-            label,
-            start_view,
-            roots: root_pks,
-            _epoch: PhantomData,
-        };
+        for r in active_roots..E::NUM_ROOTS {
+            roots.push(empty_subtree_root::<V>(&label, r as u32));
+        }
 
         Self {
             seed: Secret::new(seed),
             label,
-            start_view,
-            nullify_namespace,
-            subtrees,
-            k_fins,
             roots,
-        }
-    }
-
-    /// Returns the public `EpochRoots<V, E>` for this tree.
-    pub fn roots(&self) -> EpochRoots<V, E> {
-        self.roots.clone()
-    }
-
-    /// Returns the authentication path of length `E::SUBTREE_HEIGHT` for `(view, is_leaf_b)`.
-    pub fn merkle_path(&self, view: u64, is_leaf_b: bool) -> Option<Vec<PublicKey<V>>> {
-        let local_view_u64 = view.checked_sub(self.start_view)?;
-        if local_view_u64 >= E::VIEWS as u64 {
-            return None;
-        }
-        let local_view = local_view_u64 as usize;
-        let views_per_root = E::VIEWS / E::NUM_ROOTS;
-        let leaves_per_root = views_per_root * 2;
-        let root_idx = local_view / views_per_root;
-        let view_in_subtree = local_view % views_per_root;
-        let mut pos = leaves_per_root + view_in_subtree * 2 + usize::from(is_leaf_b);
-
-        let tree = &self.subtrees[root_idx];
-        let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-        for _ in 0..E::SUBTREE_HEIGHT {
-            let sib = &tree[pos ^ 1][..V::N];
-            path.push(PublicKey::decode(Copying(sib)).expect("node matches PublicKey size"));
-            pos >>= 1;
-        }
-        Some(path)
-    }
-
-    fn local_counter(&self, view: u64, is_finalize: bool) -> Option<u64> {
-        let local = view.checked_sub(self.start_view)?;
-        if local >= E::VIEWS as u64 {
-            return None;
-        }
-        Some(local * 2 + u64::from(is_finalize))
-    }
-
-    #[cfg(feature = "std")]
-    fn prepare_key(&self, counter: u64) -> PreparedKey<V> {
-        self.seed
-            .expose(|s| PreparedKey::generate(s, self.label, counter))
-    }
-
-    fn preimage(&self, view: u64, is_finalize: bool) -> PublicKey<V> {
-        self.seed
-            .expose(|s| derive_preimage::<V>(s, &self.label, view, is_finalize))
-    }
-
-    fn k_fin(&self, view: u64) -> Option<PublicKey<V>> {
-        let local = view.checked_sub(self.start_view)?;
-        if local >= E::VIEWS as u64 {
-            return None;
-        }
-        let off = (local as usize) * V::N;
-        Some(
-            PublicKey::decode(Copying(&self.k_fins[off..off + V::N]))
-                .expect("cached k_fin matches PublicKey size"),
-        )
-    }
-}
-
-// ============================================================================
-// Lookahead Table Cache (2 tables per view: K_notarize + K_fin)
-// ============================================================================
-
-#[cfg(feature = "std")]
-struct CachedView<V: Variant> {
-    view: u64,
-    notarize: PreparedKey<V>,
-    finalize: PreparedKey<V>,
-}
-
-#[cfg(feature = "std")]
-struct Lookahead<V: Variant> {
-    slots: [Option<CachedView<V>>; 2],
-}
-
-#[cfg(feature = "std")]
-impl<V: Variant> Default for Lookahead<V> {
-    fn default() -> Self {
-        Self {
-            slots: [None, None],
-        }
-    }
-}
-
-struct SignerState<V: Variant, E: EpochConfig> {
-    tree: EpochTree<V, E>,
-    #[cfg(feature = "std")]
-    cache: Mutex<Lookahead<V>>,
-}
-
-impl<V: Variant, E: EpochConfig> Debug for SignerState<V, E> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SignerState")
-            .field("tree", &self.tree)
-            .finish()
-    }
-}
-
-impl<V: Variant, E: EpochConfig> SignerState<V, E> {
-    fn new(tree: EpochTree<V, E>) -> Self {
-        Self {
-            tree,
+            active_roots,
             #[cfg(feature = "std")]
-            cache: Mutex::new(Lookahead::default()),
+            initial_subtree,
+            _epoch: PhantomData,
         }
     }
 
-    /// Precomputes both `K_notarize(view)` and `K_fin(view)` tables into the 2-view lookahead cache.
-    fn prepare_view(&self, view: u64) {
-        #[cfg(feature = "std")]
-        {
-            let Some(c_not) = self.tree.local_counter(view, false) else {
-                return;
-            };
-            let c_fin = c_not + 1;
-            {
-                let guard = self.cache.lock();
-                if guard
-                    .slots
-                    .iter()
-                    .any(|s| s.as_ref().is_some_and(|c| c.view == view))
-                {
-                    return;
-                }
-            }
-            let notarize = self.tree.prepare_key(c_not);
-            let finalize = self.tree.prepare_key(c_fin);
-            let mut guard = self.cache.lock();
-            if guard
-                .slots
-                .iter()
-                .any(|s| s.as_ref().is_some_and(|c| c.view == view))
-            {
-                return;
-            }
-            let slot = if guard.slots[0].is_none() {
-                0
-            } else if guard.slots[1].is_none() {
-                1
-            } else if guard.slots[0].as_ref().unwrap().view <= guard.slots[1].as_ref().unwrap().view
-            {
-                0
-            } else {
-                1
-            };
-            guard.slots[slot] = Some(CachedView {
-                view,
-                notarize,
-                finalize,
-            });
+    /// Reconstructs an `EpochTree` immediately from its `seed` and previously published
+    /// `EpochRoots` without recomputing all `E::NUM_ROOTS` subtrees.
+    ///
+    /// Recomputes subtree `0` and verifies that its root matches `roots.roots[0]`, returning
+    /// `None` on mismatch.
+    pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
+        Self::from_roots_prefix(seed, roots, E::NUM_ROOTS)
+    }
+
+    /// Reconstructs a prefix-built `EpochTree` from `seed` and `roots`, capping signing at
+    /// `active_roots` subtrees.
+    pub fn from_roots_prefix(
+        seed: [u8; SEED_LEN],
+        roots: EpochRoots<V, E>,
+        active_roots: usize,
+    ) -> Option<Self> {
+        if active_roots == 0 || active_roots > E::NUM_ROOTS || roots.roots.len() != E::NUM_ROOTS {
+            return None;
         }
-        #[cfg(not(feature = "std"))]
-        {
-            let _ = view;
+        let initial_subtree = FlatSubtree::<V, E>::build(&seed, roots.label, 0);
+        if initial_subtree.root() != roots.roots[0] {
+            return None;
+        }
+        Some(Self {
+            seed: Secret::new(seed),
+            label: roots.label,
+            roots: roots.roots,
+            active_roots,
+            #[cfg(feature = "std")]
+            initial_subtree,
+            _epoch: PhantomData,
+        })
+    }
+
+    /// Returns the public `EpochRoots` committed to by this tree.
+    pub fn roots(&self) -> EpochRoots<V, E> {
+        EpochRoots {
+            label: self.label,
+            roots: self.roots.clone(),
+            _epoch: PhantomData,
         }
     }
 
-    fn sign_wots(
-        &self,
-        view: u64,
-        is_finalize: bool,
-        msg_digest: &[u8; 32],
-    ) -> Option<Signature<V>> {
-        let counter = self.tree.local_counter(view, is_finalize)?;
-        #[cfg(feature = "std")]
-        {
-            let guard = self.cache.lock();
-            for slot in guard.slots.iter().flatten() {
-                if slot.view == view {
-                    let key = if is_finalize {
-                        &slot.finalize
-                    } else {
-                        &slot.notarize
-                    };
-                    return Some(key.sign_digest(msg_digest));
-                }
-            }
-        }
-        Some(self.tree.seed.expose(|s| {
-            PreparedKey::<V>::sign_stateless_digest(s, self.tree.label, counter, msg_digest)
-        }))
+    /// Returns the number of active subtrees backed by real WOTS+C keys.
+    pub const fn active_roots(&self) -> usize {
+        self.active_roots
+    }
+
+    /// Returns the maximum number of signing slots available in this tree.
+    pub const fn max_slots(&self) -> usize {
+        self.active_roots * slots_per_root::<E>()
     }
 }
 
 // ============================================================================
-// Wire Payloads: VoteSignature (CodecFixed) & Certificate (compact Codec)
+// Wire Payloads: VoteSignature (CodecFixed) & Certificate
 // ============================================================================
 
-/// Unpadded notarize vote payload (`sig + path`, 448 B with `W256` + `Epoch2p16Roots64`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct NotarizePayload<V: Variant, E: EpochConfig> {
-    /// One-time WOTS+C signature under `K_notarize(view)`.
-    pub signature: Signature<V>,
-    /// Merkle authentication path of length `E::SUBTREE_HEIGHT`.
-    pub path: Vec<PublicKey<V>>,
-    _epoch: PhantomData<E>,
-}
-
-impl<V: Variant, E: EpochConfig> NotarizePayload<V, E> {
-    pub const SIZE: usize = Signature::<V>::SIZE + E::SUBTREE_HEIGHT * PublicKey::<V>::SIZE;
-}
-
-impl<V: Variant, E: EpochConfig> Write for NotarizePayload<V, E> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.signature.write(buf);
-        for node in &self.path {
-            node.write(buf);
-        }
-    }
-}
-
-impl<V: Variant, E: EpochConfig> Read for NotarizePayload<V, E> {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let signature = Signature::read(buf)?;
-        let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-        for _ in 0..E::SUBTREE_HEIGHT {
-            path.push(PublicKey::read(buf)?);
-        }
-        Ok(Self {
-            signature,
-            path,
-            _epoch: PhantomData,
-        })
-    }
-}
-
-impl<V: Variant, E: EpochConfig> FixedSize for NotarizePayload<V, E> {
-    const SIZE: usize = Self::SIZE;
-}
-
-/// Unpadded nullify vote payload (`n_preimage + h_f + k_fin + path`, 224 B with `N=16` + height 11).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct NullifyPayload<V: Variant, E: EpochConfig> {
-    /// Secret nullify preimage `N(view)`.
-    pub n_preimage: PublicKey<V>,
-    /// Commitment `H(F(view))`.
-    pub h_f: PublicKey<V>,
-    /// Commitment `K_fin(view)`.
-    pub k_fin: PublicKey<V>,
-    /// Merkle authentication path of length `E::SUBTREE_HEIGHT`.
-    pub path: Vec<PublicKey<V>>,
-    _epoch: PhantomData<E>,
-}
-
-impl<V: Variant, E: EpochConfig> NullifyPayload<V, E> {
-    pub const SIZE: usize = (3 + E::SUBTREE_HEIGHT) * PublicKey::<V>::SIZE;
-}
-
-impl<V: Variant, E: EpochConfig> Write for NullifyPayload<V, E> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.n_preimage.write(buf);
-        self.h_f.write(buf);
-        self.k_fin.write(buf);
-        for node in &self.path {
-            node.write(buf);
-        }
-    }
-}
-
-impl<V: Variant, E: EpochConfig> Read for NullifyPayload<V, E> {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let n_preimage = PublicKey::read(buf)?;
-        let h_f = PublicKey::read(buf)?;
-        let k_fin = PublicKey::read(buf)?;
-        let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-        for _ in 0..E::SUBTREE_HEIGHT {
-            path.push(PublicKey::read(buf)?);
-        }
-        Ok(Self {
-            n_preimage,
-            h_f,
-            k_fin,
-            path,
-            _epoch: PhantomData,
-        })
-    }
-}
-
-impl<V: Variant, E: EpochConfig> FixedSize for NullifyPayload<V, E> {
-    const SIZE: usize = Self::SIZE;
-}
-
-/// Unpadded full finalize payload (`f_preimage + h_n + sig + path`, 480 B with `W256` + height 11).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct FinalizePayload<V: Variant, E: EpochConfig> {
-    /// Secret finalize preimage `F(view)`.
-    pub f_preimage: PublicKey<V>,
-    /// Commitment `H(N(view))`.
-    pub h_n: PublicKey<V>,
-    /// One-time WOTS+C signature under `K_fin(view)`.
-    pub signature: Signature<V>,
-    /// Merkle authentication path of length `E::SUBTREE_HEIGHT`.
-    pub path: Vec<PublicKey<V>>,
-    _epoch: PhantomData<E>,
-}
-
-impl<V: Variant, E: EpochConfig> FinalizePayload<V, E> {
-    pub const SIZE: usize =
-        2 * PublicKey::<V>::SIZE + Signature::<V>::SIZE + E::SUBTREE_HEIGHT * PublicKey::<V>::SIZE;
-}
-
-impl<V: Variant, E: EpochConfig> Write for FinalizePayload<V, E> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.f_preimage.write(buf);
-        self.h_n.write(buf);
-        self.signature.write(buf);
-        for node in &self.path {
-            node.write(buf);
-        }
-    }
-}
-
-impl<V: Variant, E: EpochConfig> Read for FinalizePayload<V, E> {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let f_preimage = PublicKey::read(buf)?;
-        let h_n = PublicKey::read(buf)?;
-        let signature = Signature::read(buf)?;
-        let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-        for _ in 0..E::SUBTREE_HEIGHT {
-            path.push(PublicKey::read(buf)?);
-        }
-        Ok(Self {
-            f_preimage,
-            h_n,
-            signature,
-            path,
-            _epoch: PhantomData,
-        })
-    }
-}
-
-impl<V: Variant, E: EpochConfig> FixedSize for FinalizePayload<V, E> {
-    const SIZE: usize = Self::SIZE;
-}
-
-/// Compact reveal-only finalize entry carried for the remaining `f` signers in a
-/// self-contained finalization certificate (`f_preimage + h_n + k_fin + path`, 224 B).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct CompactFinalizePayload<V: Variant, E: EpochConfig> {
-    /// Secret finalize preimage `F(view)`.
-    pub f_preimage: PublicKey<V>,
-    /// Commitment `H(N(view))`.
-    pub h_n: PublicKey<V>,
-    /// Commitment `K_fin(view)`.
-    pub k_fin: PublicKey<V>,
-    /// Merkle authentication path of length `E::SUBTREE_HEIGHT`.
-    pub path: Vec<PublicKey<V>>,
-    _epoch: PhantomData<E>,
-}
-
-impl<V: Variant, E: EpochConfig> CompactFinalizePayload<V, E> {
-    pub const SIZE: usize = (3 + E::SUBTREE_HEIGHT) * PublicKey::<V>::SIZE;
-}
-
-impl<V: Variant, E: EpochConfig> Write for CompactFinalizePayload<V, E> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.f_preimage.write(buf);
-        self.h_n.write(buf);
-        self.k_fin.write(buf);
-        for node in &self.path {
-            node.write(buf);
-        }
-    }
-}
-
-impl<V: Variant, E: EpochConfig> Read for CompactFinalizePayload<V, E> {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let f_preimage = PublicKey::read(buf)?;
-        let h_n = PublicKey::read(buf)?;
-        let k_fin = PublicKey::read(buf)?;
-        let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-        for _ in 0..E::SUBTREE_HEIGHT {
-            path.push(PublicKey::read(buf)?);
-        }
-        Ok(Self {
-            f_preimage,
-            h_n,
-            k_fin,
-            path,
-            _epoch: PhantomData,
-        })
-    }
-}
-
-impl<V: Variant, E: EpochConfig> FixedSize for CompactFinalizePayload<V, E> {
-    const SIZE: usize = Self::SIZE;
-}
-
-/// Fixed-size individual vote signature implementing `CodecFixed<Cfg = ()>` for
-/// [`commonware_cryptography::certificate::Scheme`].
+/// Fixed-size individual vote signature (`slot || wots_c_sig || merkle_path`).
 ///
-/// `Notarize` and `Nullify` variants are canonically zero-padded to the `Finalize` wire width
-/// (`1 + FinalizePayload::SIZE` = 481 B for `W256` + `Epoch2p16Roots64`). Decoding rejects
-/// non-zero padding bytes.
+/// With `WotsCBlake3W512` (240 B) and `Epoch2p23Roots16384` (`SUBTREE_HEIGHT = 9`, 144 B path),
+/// every vote is `4 + 240 + 144 = 388 B` with zero padding.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum VoteSignature<V: Variant, E: EpochConfig> {
-    /// Notarize vote.
-    Notarize(NotarizePayload<V, E>),
-    /// Nullify vote.
-    Nullify(NullifyPayload<V, E>),
-    /// Finalize vote.
-    Finalize(FinalizePayload<V, E>),
-}
-
-impl<V: Variant, E: EpochConfig> VoteSignature<V, E> {
-    /// Returns the vote kind of this signature.
-    pub const fn kind(&self) -> VoteKind {
-        match self {
-            Self::Notarize(_) => VoteKind::Notarize,
-            Self::Nullify(_) => VoteKind::Nullify,
-            Self::Finalize(_) => VoteKind::Finalize,
-        }
-    }
-}
-
-impl<V: Variant, E: EpochConfig> FixedSize for VoteSignature<V, E> {
-    const SIZE: usize = 1 + FinalizePayload::<V, E>::SIZE;
+pub struct VoteSignature<V: Variant, E: EpochConfig> {
+    /// Monotonic one-time key slot in `0..E::SLOTS`.
+    pub slot: u32,
+    /// One-time WOTS+C signature under `K(slot)`.
+    pub signature: Signature<V>,
+    /// Merkle authentication path of length `E::SUBTREE_HEIGHT`.
+    pub path: Vec<PublicKey<V>>,
+    _epoch: PhantomData<E>,
 }
 
 impl<V: Variant, E: EpochConfig> Write for VoteSignature<V, E> {
     fn write(&self, buf: &mut impl BufMut) {
-        match self {
-            Self::Notarize(p) => {
-                TAG_NOTARIZE.write(buf);
-                p.write(buf);
-                let pad = FinalizePayload::<V, E>::SIZE - NotarizePayload::<V, E>::SIZE;
-                buf.put_bytes(0, pad);
-            }
-            Self::Nullify(p) => {
-                TAG_NULLIFY.write(buf);
-                p.write(buf);
-                let pad = FinalizePayload::<V, E>::SIZE - NullifyPayload::<V, E>::SIZE;
-                buf.put_bytes(0, pad);
-            }
-            Self::Finalize(p) => {
-                TAG_FINALIZE.write(buf);
-                p.write(buf);
-            }
+        self.slot.write(buf);
+        self.signature.write(buf);
+        for node in &self.path {
+            node.write(buf);
         }
     }
-}
-
-fn read_zero_padding(buf: &mut impl Buf, pad: usize) -> Result<(), CodecError> {
-    if buf.remaining() < pad {
-        return Err(CodecError::EndOfBuffer);
-    }
-    let mut scratch = [0u8; 64];
-    let mut rem = pad;
-    while rem > 0 {
-        let take = rem.min(scratch.len());
-        buf.copy_to_slice(&mut scratch[..take]);
-        if scratch[..take].iter().any(|&b| b != 0) {
-            return Err(CodecError::Invalid(
-                "wots_c::consensus::VoteSignature",
-                "non-zero padding",
-            ));
-        }
-        rem -= take;
-    }
-    Ok(())
 }
 
 impl<V: Variant, E: EpochConfig> Read for VoteSignature<V, E> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let tag = u8::read(buf)?;
-        match tag {
-            TAG_NOTARIZE => {
-                let p = NotarizePayload::read(buf)?;
-                read_zero_padding(
-                    buf,
-                    FinalizePayload::<V, E>::SIZE - NotarizePayload::<V, E>::SIZE,
-                )?;
-                Ok(Self::Notarize(p))
-            }
-            TAG_NULLIFY => {
-                let p = NullifyPayload::read(buf)?;
-                read_zero_padding(
-                    buf,
-                    FinalizePayload::<V, E>::SIZE - NullifyPayload::<V, E>::SIZE,
-                )?;
-                Ok(Self::Nullify(p))
-            }
-            TAG_FINALIZE => Ok(Self::Finalize(FinalizePayload::read(buf)?)),
-            _ => Err(CodecError::InvalidEnum(tag)),
+        let slot = u32::read(buf)?;
+        if (slot as usize) >= E::SLOTS {
+            return Err(CodecError::Invalid(
+                "wots_c::consensus::VoteSignature",
+                "slot out of range",
+            ));
         }
+        let signature = Signature::read(buf)?;
+        let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
+        for _ in 0..E::SUBTREE_HEIGHT {
+            path.push(PublicKey::read(buf)?);
+        }
+        Ok(Self {
+            slot,
+            signature,
+            path,
+            _epoch: PhantomData,
+        })
     }
+}
+
+impl<V: Variant, E: EpochConfig> FixedSize for VoteSignature<V, E> {
+    const SIZE: usize = u32::SIZE + Signature::<V>::SIZE + E::SUBTREE_HEIGHT * PublicKey::<V>::SIZE;
 }
 
 #[cfg(feature = "arbitrary")]
 impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for VoteSignature<V, E> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let max_slot = (E::SLOTS - 1) as u32;
+        let slot = u.int_in_range(0..=max_slot)?;
+        let signature = u.arbitrary()?;
         let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
         for _ in 0..E::SUBTREE_HEIGHT {
             path.push(u.arbitrary()?);
         }
-        match u.int_in_range(0u8..=2u8)? {
-            0 => Ok(Self::Notarize(NotarizePayload {
-                signature: u.arbitrary()?,
-                path,
-                _epoch: PhantomData,
-            })),
-            1 => Ok(Self::Nullify(NullifyPayload {
-                n_preimage: u.arbitrary()?,
-                h_f: u.arbitrary()?,
-                k_fin: u.arbitrary()?,
-                path,
-                _epoch: PhantomData,
-            })),
-            _ => Ok(Self::Finalize(FinalizePayload {
-                f_preimage: u.arbitrary()?,
-                h_n: u.arbitrary()?,
-                signature: u.arbitrary()?,
-                path,
-                _epoch: PhantomData,
-            })),
-        }
+        Ok(Self {
+            slot,
+            signature,
+            path,
+            _epoch: PhantomData,
+        })
     }
 }
 
-/// Compact unpadded payload of a consensus WOTS+C [Certificate].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum CertificatePayload<V: Variant, E: EpochConfig> {
-    /// One unpadded notarize payload per signer.
-    Notarize(Vec<NotarizePayload<V, E>>),
-    /// One unpadded nullify payload per signer.
-    Nullify(Vec<NullifyPayload<V, E>>),
-    /// Self-contained finalization: the first `full.len()` signers (at least `f + 1`) carry
-    /// full WOTS+C signatures binding the block digest, and the remaining signers carry
-    /// compact reveal-only entries.
-    Finalize {
-        full: Vec<FinalizePayload<V, E>>,
-        compact: Vec<CompactFinalizePayload<V, E>>,
-    },
-}
-
-/// Compact consensus WOTS+C certificate carrying a signer bitmap and unpadded vote payloads.
+/// Self-contained consensus certificate pairing a signer bitmap with each signer's
+/// [VoteSignature].
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Certificate<V: Variant, E: EpochConfig> {
-    /// Bitmap of contributing participant indices.
+    /// Bitmap of participants who signed this certificate.
     pub signers: Signers,
-    /// Unpadded vote payloads aligned with the ascending indices in `signers`.
-    pub payload: CertificatePayload<V, E>,
+    /// Per-signer vote signatures in ascending participant order matching `signers`.
+    pub signatures: Vec<VoteSignature<V, E>>,
 }
 
 impl<V: Variant, E: EpochConfig> Write for Certificate<V, E> {
     fn write(&self, buf: &mut impl BufMut) {
         self.signers.write(buf);
-        match &self.payload {
-            CertificatePayload::Notarize(entries) => {
-                TAG_NOTARIZE.write(buf);
-                entries.write(buf);
-            }
-            CertificatePayload::Nullify(entries) => {
-                TAG_NULLIFY.write(buf);
-                entries.write(buf);
-            }
-            CertificatePayload::Finalize { full, compact } => {
-                TAG_FINALIZE.write(buf);
-                full.write(buf);
-                compact.write(buf);
-            }
+        for sig in &self.signatures {
+            sig.write(buf);
         }
     }
 }
 
 impl<V: Variant, E: EpochConfig> EncodeSize for Certificate<V, E> {
     fn encode_size(&self) -> usize {
-        self.signers.encode_size()
-            + 1
-            + match &self.payload {
-                CertificatePayload::Notarize(entries) => entries.encode_size(),
-                CertificatePayload::Nullify(entries) => entries.encode_size(),
-                CertificatePayload::Finalize { full, compact } => {
-                    full.encode_size() + compact.encode_size()
-                }
-            }
+        self.signers.encode_size() + self.signatures.len() * VoteSignature::<V, E>::SIZE
     }
 }
 
@@ -1150,136 +787,304 @@ impl<V: Variant, E: EpochConfig> Read for Certificate<V, E> {
 
     fn read_cfg(buf: &mut impl Buf, max_participants: &usize) -> Result<Self, CodecError> {
         let signers = Signers::read_cfg(buf, max_participants)?;
-        if signers.count() == 0 {
+        let count = signers.count();
+        if count == 0 {
             return Err(CodecError::Invalid(
                 "wots_c::consensus::Certificate",
-                "certificate contains no signers",
+                "empty signers",
             ));
         }
-        let tag = u8::read(buf)?;
-        let payload = match tag {
-            TAG_NOTARIZE => {
-                let entries = Vec::<NotarizePayload<V, E>>::read_range(buf, ..=*max_participants)?;
-                if entries.len() != signers.count() {
-                    return Err(CodecError::Invalid(
-                        "wots_c::consensus::Certificate",
-                        "notarize entry count differs from signer count",
-                    ));
-                }
-                CertificatePayload::Notarize(entries)
-            }
-            TAG_NULLIFY => {
-                let entries = Vec::<NullifyPayload<V, E>>::read_range(buf, ..=*max_participants)?;
-                if entries.len() != signers.count() {
-                    return Err(CodecError::Invalid(
-                        "wots_c::consensus::Certificate",
-                        "nullify entry count differs from signer count",
-                    ));
-                }
-                CertificatePayload::Nullify(entries)
-            }
-            TAG_FINALIZE => {
-                let full = Vec::<FinalizePayload<V, E>>::read_range(buf, ..=*max_participants)?;
-                let remaining =
-                    signers
-                        .count()
-                        .checked_sub(full.len())
-                        .ok_or(CodecError::Invalid(
-                            "wots_c::consensus::Certificate",
-                            "finalize full entry count exceeds signer count",
-                        ))?;
-                let compact = Vec::<CompactFinalizePayload<V, E>>::read_range(buf, ..=remaining)?;
-                if compact.len() != remaining {
-                    return Err(CodecError::Invalid(
-                        "wots_c::consensus::Certificate",
-                        "finalize total entry count differs from signer count",
-                    ));
-                }
-                CertificatePayload::Finalize { full, compact }
-            }
-            _ => return Err(CodecError::InvalidEnum(tag)),
-        };
-        Ok(Self { signers, payload })
+        let mut signatures = Vec::with_capacity(count);
+        for _ in 0..count {
+            signatures.push(VoteSignature::read(buf)?);
+        }
+        Ok(Self {
+            signers,
+            signatures,
+        })
     }
 }
 
 #[cfg(feature = "arbitrary")]
 impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for Certificate<V, E> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let signers = Signers::arbitrary(u)?;
-        let count = signers.count();
-        let payload = match u.int_in_range(0u8..=2u8)? {
-            0 => {
-                let mut entries = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-                    for _ in 0..E::SUBTREE_HEIGHT {
-                        path.push(u.arbitrary()?);
-                    }
-                    entries.push(NotarizePayload {
-                        signature: u.arbitrary()?,
-                        path,
-                        _epoch: PhantomData,
-                    });
-                }
-                CertificatePayload::Notarize(entries)
-            }
-            1 => {
-                let mut entries = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-                    for _ in 0..E::SUBTREE_HEIGHT {
-                        path.push(u.arbitrary()?);
-                    }
-                    entries.push(NullifyPayload {
-                        n_preimage: u.arbitrary()?,
-                        h_f: u.arbitrary()?,
-                        k_fin: u.arbitrary()?,
-                        path,
-                        _epoch: PhantomData,
-                    });
-                }
-                CertificatePayload::Nullify(entries)
-            }
-            _ => {
-                let full_count = if count == 0 {
-                    0
-                } else {
-                    u.int_in_range(1..=count)?
-                };
-                let compact_count = count - full_count;
-                let mut full = Vec::with_capacity(full_count);
-                for _ in 0..full_count {
-                    let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-                    for _ in 0..E::SUBTREE_HEIGHT {
-                        path.push(u.arbitrary()?);
-                    }
-                    full.push(FinalizePayload {
-                        f_preimage: u.arbitrary()?,
-                        h_n: u.arbitrary()?,
-                        signature: u.arbitrary()?,
-                        path,
-                        _epoch: PhantomData,
-                    });
-                }
-                let mut compact = Vec::with_capacity(compact_count);
-                for _ in 0..compact_count {
-                    let mut path = Vec::with_capacity(E::SUBTREE_HEIGHT);
-                    for _ in 0..E::SUBTREE_HEIGHT {
-                        path.push(u.arbitrary()?);
-                    }
-                    compact.push(CompactFinalizePayload {
-                        f_preimage: u.arbitrary()?,
-                        h_n: u.arbitrary()?,
-                        k_fin: u.arbitrary()?,
-                        path,
-                        _epoch: PhantomData,
-                    });
-                }
-                CertificatePayload::Finalize { full, compact }
-            }
+        let count = u.int_in_range(1usize..=8usize)?;
+        let signers = Signers::new(count as u32, (0..count as u32).map(Participant::new))
+            .expect("valid signers");
+        let mut signatures = Vec::with_capacity(count);
+        for _ in 0..count {
+            signatures.push(u.arbitrary()?);
+        }
+        Ok(Self {
+            signers,
+            signatures,
+        })
+    }
+}
+
+// ============================================================================
+// Signer State (Sliding Subtrees + Amortized Next-Subtree Builder + Retry Cache)
+// ============================================================================
+
+#[cfg(feature = "std")]
+struct SlidingState<V: Variant, E: EpochConfig> {
+    next_slot: u64,
+    current: FlatSubtree<V, E>,
+    /// Incrementally computed leaves for `current.root_idx + 1` (empty when none in flight).
+    next_root_idx: usize,
+    next_leaves: Vec<u8>,
+    next_built: usize,
+    /// Ring buffer of recent `(msg_digest, VoteSignature)` entries for idempotent retries.
+    retry_cache: Vec<([u8; 32], VoteSignature<V, E>)>,
+    retry_pos: usize,
+}
+
+#[cfg(feature = "std")]
+impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
+    fn new(initial: FlatSubtree<V, E>, active_roots: usize) -> Self {
+        let per_root = slots_per_root::<E>();
+        let next_leaves = if active_roots > 1 {
+            vec![0u8; per_root * V::N]
+        } else {
+            Vec::new()
         };
-        Ok(Self { signers, payload })
+        Self {
+            next_slot: 0,
+            current: initial,
+            next_root_idx: 1,
+            next_leaves,
+            next_built: 0,
+            retry_cache: Vec::with_capacity(RETRY_CACHE_LEN),
+            retry_pos: 0,
+        }
+    }
+
+    fn ensure_subtree(
+        &mut self,
+        seed: &[u8; SEED_LEN],
+        label: Label,
+        roots: &[PublicKey<V>],
+        active_roots: usize,
+        target_root: usize,
+    ) -> bool {
+        if self.current.root_idx == target_root {
+            return true;
+        }
+        let per_root = slots_per_root::<E>();
+        let n = V::N;
+
+        let new_subtree = if target_root == self.next_root_idx && !self.next_leaves.is_empty() {
+            // Finish any unbuilt leaves of the prefetched subtree (usually 0 in steady state).
+            if self.next_built < per_root {
+                let base_slot = (target_root * per_root) as u64;
+                let mut done = self.next_built;
+                while done < per_root {
+                    let chunk = (per_root - done).min(KEYGEN_LEAF_CHUNK);
+                    let pks = PreparedKey::<V>::public_keys_batch(
+                        seed,
+                        label,
+                        base_slot + done as u64,
+                        chunk,
+                    );
+                    for (k, pk) in pks.iter().enumerate() {
+                        let off = (done + k) * n;
+                        self.next_leaves[off..off + n].copy_from_slice(pk.as_ref());
+                    }
+                    done += chunk;
+                }
+            }
+            let leaves = core::mem::take(&mut self.next_leaves);
+            FlatSubtree::<V, E>::from_leaves(&label, target_root, leaves)
+        } else {
+            FlatSubtree::<V, E>::build(seed, label, target_root)
+        };
+
+        if new_subtree.root() != roots[target_root] {
+            return false;
+        }
+
+        self.current = new_subtree;
+        self.next_root_idx = target_root + 1;
+        self.next_built = 0;
+        if self.next_root_idx < active_roots {
+            if self.next_leaves.len() != per_root * n {
+                self.next_leaves = vec![0u8; per_root * n];
+            }
+        } else {
+            self.next_leaves.clear();
+        }
+        true
+    }
+
+    /// Advances the incremental build of `current.root_idx + 1` by one leaf so subtree
+    /// transitions incur zero stall in steady-state consensus.
+    fn step_next_subtree(&mut self, seed: &[u8; SEED_LEN], label: Label, active_roots: usize) {
+        let per_root = slots_per_root::<E>();
+        if self.next_root_idx >= active_roots
+            || self.next_built >= per_root
+            || self.next_leaves.is_empty()
+        {
+            return;
+        }
+        let slot = (self.next_root_idx * per_root + self.next_built) as u64;
+        let pk = PreparedKey::<V>::public_key_only(seed, label, slot);
+        let n = V::N;
+        let off = self.next_built * n;
+        self.next_leaves[off..off + n].copy_from_slice(pk.as_ref());
+        self.next_built += 1;
+    }
+
+    fn cache_get(&self, msg_digest: &[u8; 32]) -> Option<VoteSignature<V, E>> {
+        self.retry_cache
+            .iter()
+            .find(|(d, _)| d == msg_digest)
+            .map(|(_, sig)| sig.clone())
+    }
+
+    fn cache_put(&mut self, msg_digest: [u8; 32], sig: VoteSignature<V, E>) {
+        if self.retry_cache.len() < RETRY_CACHE_LEN {
+            self.retry_cache.push((msg_digest, sig));
+        } else {
+            self.retry_cache[self.retry_pos] = (msg_digest, sig);
+            self.retry_pos = (self.retry_pos + 1) % RETRY_CACHE_LEN;
+        }
+    }
+}
+
+struct SignerState<V: Variant, E: EpochConfig> {
+    index: Participant,
+    seed: Secret<[u8; SEED_LEN]>,
+    label: Label,
+    roots: Vec<PublicKey<V>>,
+    active_roots: usize,
+    max_slots: u64,
+    #[cfg(feature = "std")]
+    sliding: Mutex<SlidingState<V, E>>,
+    #[cfg(not(feature = "std"))]
+    next_slot: AtomicU64,
+    _epoch: PhantomData<E>,
+}
+
+impl<V: Variant, E: EpochConfig> Debug for SignerState<V, E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignerState")
+            .field("index", &self.index)
+            .field("active_roots", &self.active_roots)
+            .field("max_slots", &self.max_slots)
+            .finish()
+    }
+}
+
+impl<V: Variant, E: EpochConfig> SignerState<V, E> {
+    fn new(index: Participant, tree: EpochTree<V, E>) -> Self {
+        let max_slots = tree.max_slots() as u64;
+        let active_roots = tree.active_roots;
+        #[cfg(feature = "std")]
+        let sliding = Mutex::new(SlidingState::new(tree.initial_subtree, active_roots));
+        Self {
+            index,
+            seed: tree.seed,
+            label: tree.label,
+            roots: tree.roots,
+            active_roots,
+            max_slots,
+            #[cfg(feature = "std")]
+            sliding,
+            #[cfg(not(feature = "std"))]
+            next_slot: AtomicU64::new(0),
+            _epoch: PhantomData,
+        }
+    }
+
+    fn sign_digest(&self, msg_digest: &[u8; 32]) -> Option<VoteSignature<V, E>> {
+        #[cfg(feature = "std")]
+        {
+            let mut guard = self.sliding.lock();
+            if let Some(cached) = guard.cache_get(msg_digest) {
+                return Some(cached);
+            }
+            if guard.next_slot >= self.max_slots {
+                return None;
+            }
+            let slot = guard.next_slot as u32;
+            let per_root = slots_per_root::<E>();
+            let root_idx = (slot as usize) / per_root;
+            let leaf_idx = (slot as usize) % per_root;
+
+            let ok = self.seed.expose(|s| {
+                guard.ensure_subtree(s, self.label, &self.roots, self.active_roots, root_idx)
+            });
+            if !ok {
+                return None;
+            }
+            guard.next_slot += 1;
+            let path = guard.current.merkle_path(leaf_idx);
+            let signature = self.seed.expose(|s| {
+                guard.step_next_subtree(s, self.label, self.active_roots);
+                PreparedKey::<V>::sign_stateless_digest(s, self.label, u64::from(slot), msg_digest)
+            });
+            let vote = VoteSignature {
+                slot,
+                signature,
+                path,
+                _epoch: PhantomData,
+            };
+            guard.cache_put(*msg_digest, vote.clone());
+            Some(vote)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let slot_u64 = self.next_slot.fetch_add(1, AtomicOrdering::SeqCst);
+            if slot_u64 >= self.max_slots {
+                return None;
+            }
+            let slot = slot_u64 as u32;
+            let per_root = slots_per_root::<E>();
+            let root_idx = (slot as usize) / per_root;
+            let leaf_idx = (slot as usize) % per_root;
+            let (subtree, signature) = self.seed.expose(|s| {
+                let subtree = FlatSubtree::<V, E>::build(s, self.label, root_idx);
+                let signature =
+                    PreparedKey::<V>::sign_stateless_digest(s, self.label, slot_u64, msg_digest);
+                (subtree, signature)
+            });
+            if subtree.root() != self.roots[root_idx] {
+                return None;
+            }
+            let path = subtree.merkle_path(leaf_idx);
+            Some(VoteSignature {
+                slot,
+                signature,
+                path,
+                _epoch: PhantomData,
+            })
+        }
+    }
+
+    fn recover_slot(&self, slot: u32) {
+        let next = u64::from(slot).saturating_add(1);
+        #[cfg(feature = "std")]
+        {
+            let mut guard = self.sliding.lock();
+            if next > guard.next_slot {
+                guard.next_slot = next;
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.next_slot.fetch_max(next, AtomicOrdering::SeqCst);
+        }
+    }
+
+    fn next_slot(&self) -> u64 {
+        #[cfg(feature = "std")]
+        {
+            self.sliding.lock().next_slot
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.next_slot.load(AtomicOrdering::SeqCst)
+        }
     }
 }
 
@@ -1287,33 +1092,31 @@ impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for Certificate<V, E> 
 // Generic Consensus Scheme
 // ============================================================================
 
-/// Generic consensus WOTS+C scheme over participant identity keys `P`, WOTS+C variant `V`,
-/// epoch geometry `E`, and protocol namespace `N`.
+/// Generic consensus WOTS+C certificate scheme parameterized over identity key `P`,
+/// WOTS+C variant `V`, epoch geometry `E`, and subject namespace `N`.
 #[derive(Clone, Debug)]
 pub struct Generic<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> {
-    /// Ordered map from participant identity keys to their registered epoch roots.
-    pub participants: BiMap<P, EpochRoots<V, E>>,
-    /// Local signer index and epoch tree, when signing is enabled.
-    signer: Option<(Participant, Arc<SignerState<V, E>>)>,
-    /// Precomputed protocol namespaces.
-    pub namespace: N,
+    participants: BiMap<P, EpochRoots<V, E>>,
+    signer: Option<Arc<SignerState<V, E>>>,
+    namespace: N,
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, V, E, N> {
-    /// Creates a signing instance if `tree.roots()` matches a participant in `participants`.
+    /// Creates a signing instance if `tree`'s roots match one of `participants`.
     pub fn signer(
         namespace: &[u8],
         participants: BiMap<P, EpochRoots<V, E>>,
         tree: EpochTree<V, E>,
     ) -> Option<Self> {
         let roots = tree.roots();
-        let idx = participants.values().iter().position(|r| r == &roots)?;
+        let index = participants
+            .values()
+            .iter()
+            .position(|r| r == &roots)
+            .map(Participant::from_usize)?;
         Some(Self {
             participants,
-            signer: Some((
-                Participant::from_usize(idx),
-                Arc::new(SignerState::new(tree)),
-            )),
+            signer: Some(Arc::new(SignerState::new(index, tree))),
             namespace: N::derive(namespace),
         })
     }
@@ -1332,92 +1135,60 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         self.participants.keys()
     }
 
-    /// Returns this instance's signer index, or `None` if it cannot sign.
+    /// Returns this instance's participant index if it holds signing material.
     pub fn signer_index(&self) -> Option<Participant> {
-        self.signer.as_ref().map(|(idx, _)| *idx)
+        self.signer.as_ref().map(|s| s.index)
     }
 
-    /// Precomputes both `K_notarize(view)` and `K_fin(view)` tables for `view` in the
-    /// signer's 2-view lookahead cache.
-    pub fn prepare_view(&self, view: u64) {
-        if let Some((_, ref state)) = self.signer {
-            state.prepare_view(view);
+    /// Returns the next monotonic slot index that will be used by this signer, if any.
+    pub fn next_slot(&self) -> Option<u64> {
+        self.signer.as_ref().map(|s| s.next_slot())
+    }
+
+    /// Advances the local signer's slot counter past `signature.slot` during startup recovery.
+    pub fn recover_signature(&self, signature: &VoteSignature<V, E>) {
+        if let Some(signer) = &self.signer {
+            signer.recover_slot(signature.slot);
         }
     }
 
-    /// Signs a consensus `subject` and returns its attestation.
-    pub fn sign<S>(&self, subject: impl ViewSubject<Namespace = N>) -> Option<Attestation<S>>
+    /// Advances the local signer's slot counter past any signature it contributed to `certificate`.
+    pub fn recover_certificate(&self, certificate: &Certificate<V, E>) {
+        let Some(signer) = &self.signer else {
+            return;
+        };
+        for (participant, sig) in certificate
+            .signers
+            .iter()
+            .zip(certificate.signatures.iter())
+        {
+            if participant == signer.index {
+                signer.recover_slot(sig.slot);
+                break;
+            }
+        }
+    }
+
+    /// Signs `subject` using the next monotonic slot (or returns the cached signature on retry).
+    pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
         S: CertificateScheme<Signature = VoteSignature<V, E>>,
     {
-        let (index, state) = self.signer.as_ref()?;
-        let view = subject.view();
+        let signer = self.signer.as_ref()?;
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
-
-        let vote = match subject.vote_kind() {
-            VoteKind::Notarize => {
-                let path = state.tree.merkle_path(view, false)?;
-                let digest = hash_message_digest::<V::Suite>(ns, &msg);
-                let signature = state.sign_wots(view, false, &digest)?;
-                VoteSignature::Notarize(NotarizePayload {
-                    signature,
-                    path,
-                    _epoch: PhantomData,
-                })
-            }
-            VoteKind::Nullify => {
-                // Ensure the tree's committed nullify namespace matches this scheme's namespace.
-                if state.tree.nullify_namespace.as_slice()
-                    != subject.nullify_namespace(&self.namespace)
-                {
-                    return None;
-                }
-                let path = state.tree.merkle_path(view, true)?;
-                let n_preimage = state.tree.preimage(view, false);
-                let f_preimage = state.tree.preimage(view, true);
-                let h_f = hash_preimage::<V>(&state.tree.label, view, true, &f_preimage);
-                let k_fin = state.tree.k_fin(view)?;
-                VoteSignature::Nullify(NullifyPayload {
-                    n_preimage,
-                    h_f,
-                    k_fin,
-                    path,
-                    _epoch: PhantomData,
-                })
-            }
-            VoteKind::Finalize => {
-                if state.tree.nullify_namespace.as_slice()
-                    != subject.nullify_namespace(&self.namespace)
-                {
-                    return None;
-                }
-                let path = state.tree.merkle_path(view, true)?;
-                let n_preimage = state.tree.preimage(view, false);
-                let f_preimage = state.tree.preimage(view, true);
-                let h_n = hash_preimage::<V>(&state.tree.label, view, false, &n_preimage);
-                let digest = hash_message_digest::<V::Suite>(ns, &msg);
-                let signature = state.sign_wots(view, true, &digest)?;
-                VoteSignature::Finalize(FinalizePayload {
-                    f_preimage,
-                    h_n,
-                    signature,
-                    path,
-                    _epoch: PhantomData,
-                })
-            }
-        };
-
+        let msg_digest = hash_message_digest::<V::Suite>(ns, &msg);
+        let vote = signer.sign_digest(&msg_digest)?;
         Some(Attestation {
-            signer: *index,
+            signer: signer.index,
             signature: vote.into(),
         })
     }
 
-    /// Verifies a single attestation against the signer's registered `EpochRoots`.
+    /// Verifies a single attestation.
     pub fn verify_attestation<S>(
         &self,
-        subject: impl ViewSubject<Namespace = N>,
+        subject: impl Subject<Namespace = N>,
         attestation: &Attestation<S>,
     ) -> bool
     where
@@ -1429,59 +1200,26 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         let Some(vote) = attestation.signature.get() else {
             return false;
         };
-        let view = subject.view();
-        let Some(local) = view.checked_sub(roots.start_view) else {
+        let ns = subject.namespace(&self.namespace);
+        let msg = subject.message();
+        let msg_digest = hash_message_digest::<V::Suite>(ns, &msg);
+        let Some(pk) = vote.signature.recover_public_key_digest(
+            roots.label,
+            u64::from(vote.slot),
+            &msg_digest,
+        ) else {
             return false;
         };
-        if local >= E::VIEWS as u64 {
-            return false;
-        }
-        let nullify_ns = subject.nullify_namespace(&self.namespace);
-
-        match (subject.vote_kind(), vote) {
-            (VoteKind::Notarize, VoteSignature::Notarize(p)) => {
-                let counter = local * 2;
-                let ns = subject.namespace(&self.namespace);
-                let msg = subject.message();
-                let Some(k_not) = p
-                    .signature
-                    .recover_public_key(roots.label, counter, ns, &msg)
-                else {
-                    return false;
-                };
-                verify_merkle_path(roots, view, false, k_not.as_ref(), &p.path)
-            }
-            (VoteKind::Nullify, VoteSignature::Nullify(p)) => {
-                let h_n = hash_preimage::<V>(&roots.label, view, false, &p.n_preimage);
-                let leaf_b =
-                    hash_leaf_b::<V>(&roots.label, nullify_ns, view, &h_n, &p.h_f, &p.k_fin);
-                verify_merkle_path(roots, view, true, &leaf_b, &p.path)
-            }
-            (VoteKind::Finalize, VoteSignature::Finalize(p)) => {
-                let counter = local * 2 + 1;
-                let ns = subject.namespace(&self.namespace);
-                let msg = subject.message();
-                let Some(k_fin) = p
-                    .signature
-                    .recover_public_key(roots.label, counter, ns, &msg)
-                else {
-                    return false;
-                };
-                let h_f = hash_preimage::<V>(&roots.label, view, true, &p.f_preimage);
-                let leaf_b = hash_leaf_b::<V>(&roots.label, nullify_ns, view, &p.h_n, &h_f, &k_fin);
-                verify_merkle_path(roots, view, true, &leaf_b, &p.path)
-            }
-            _ => false,
-        }
+        verify_merkle_path(roots, vote.slot, pk.as_ref(), &vote.path)
     }
 
-    /// Batch-verifies attestations in a single cross-signature SIMD pass.
+    /// Batch-verifies attestations in parallel cross-signature SIMD waves.
     pub fn verify_attestations<S, R, I>(
         &self,
         _rng: &mut R,
-        subject: impl ViewSubject<Namespace = N>,
+        subject: impl Subject<Namespace = N>,
         attestations: I,
-        _strategy: &impl Strategy,
+        strategy: &impl Strategy,
     ) -> Verification<S>
     where
         S: CertificateScheme<Signature = VoteSignature<V, E>>,
@@ -1493,95 +1231,41 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             return Verification::new(Vec::new(), Vec::new());
         }
 
-        let view = subject.view();
-        let kind = subject.vote_kind();
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
-        let nullify_ns = subject.nullify_namespace(&self.namespace);
-
-        // Nullify requires no WOTS+C verification, only fast leaf_B + Merkle path checks.
-        if kind == VoteKind::Nullify {
-            let mut verified = Vec::with_capacity(items.len());
-            let mut invalid = BTreeSet::new();
-            for att in items {
-                let ok = self
-                    .participants
-                    .value(att.signer.into())
-                    .zip(att.signature.get())
-                    .is_some_and(|(roots, vote)| match vote {
-                        VoteSignature::Nullify(p) => {
-                            let h_n = hash_preimage::<V>(&roots.label, view, false, &p.n_preimage);
-                            let leaf_b = hash_leaf_b::<V>(
-                                &roots.label,
-                                nullify_ns,
-                                view,
-                                &h_n,
-                                &p.h_f,
-                                &p.k_fin,
-                            );
-                            verify_merkle_path(roots, view, true, &leaf_b, &p.path)
-                        }
-                        _ => false,
-                    });
-                if ok {
-                    verified.push(att);
-                } else {
-                    invalid.insert(att.signer);
-                }
-            }
-            return Verification::new(verified, invalid.into_iter().collect());
-        }
-
-        // Collect all WOTS+C signatures into one cross-signature SIMD batch.
         let msg_digest = hash_message_digest::<V::Suite>(ns, &msg);
+
         let mut batch_indices = Vec::with_capacity(items.len());
         let mut batch_inputs = Vec::with_capacity(items.len());
         for (i, att) in items.iter().enumerate() {
             let Some(roots) = self.participants.value(att.signer.into()) else {
                 continue;
             };
-            let Some(local) = view.checked_sub(roots.start_view) else {
-                continue;
-            };
-            if local >= E::VIEWS as u64 {
-                continue;
-            }
             let Some(vote) = att.signature.get() else {
                 continue;
             };
-            match (kind, vote) {
-                (VoteKind::Notarize, VoteSignature::Notarize(p)) => {
-                    batch_indices.push(i);
-                    batch_inputs.push((roots.label, local * 2, msg_digest, &p.signature));
-                }
-                (VoteKind::Finalize, VoteSignature::Finalize(p)) => {
-                    batch_indices.push(i);
-                    batch_inputs.push((roots.label, local * 2 + 1, msg_digest, &p.signature));
-                }
-                _ => {}
+            if (vote.slot as usize) >= E::SLOTS || vote.path.len() != E::SUBTREE_HEIGHT {
+                continue;
             }
+            batch_indices.push(i);
+            batch_inputs.push((
+                roots.label,
+                u64::from(vote.slot),
+                msg_digest,
+                &vote.signature,
+            ));
         }
 
-        let recovered = recover_public_keys_batch_digests::<V>(&batch_inputs);
+        let recovered = recover_parallel::<V>(&batch_inputs, strategy);
         let mut ok_flags = vec![false; items.len()];
-        for (slot, &item_idx) in batch_indices.iter().enumerate() {
-            let Some(ref pk) = recovered[slot] else {
+        for (pos, &item_idx) in batch_indices.iter().enumerate() {
+            let Some(ref pk) = recovered[pos] else {
                 continue;
             };
             let att = &items[item_idx];
             let roots = self.participants.value(att.signer.into()).unwrap();
             let vote = att.signature.get().unwrap();
-            ok_flags[item_idx] = match vote {
-                VoteSignature::Notarize(p) => {
-                    verify_merkle_path(roots, view, false, pk.as_ref(), &p.path)
-                }
-                VoteSignature::Finalize(p) => {
-                    let h_f = hash_preimage::<V>(&roots.label, view, true, &p.f_preimage);
-                    let leaf_b = hash_leaf_b::<V>(&roots.label, nullify_ns, view, &p.h_n, &h_f, pk);
-                    verify_merkle_path(roots, view, true, &leaf_b, &p.path)
-                }
-                VoteSignature::Nullify(_) => false,
-            };
+            ok_flags[item_idx] = verify_merkle_path(roots, vote.slot, pk.as_ref(), &vote.path);
         }
 
         let mut verified = Vec::with_capacity(items.len());
@@ -1596,9 +1280,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         Verification::new(verified, invalid.into_iter().collect())
     }
 
-    /// Assembles a candidate certificate without needing `subject` (finalize certificates keep
-    /// all full entries; use [Self::assemble_compact] or [Self::optimistic_assemble] to emit
-    /// `f + 1` full + `f` reveal-only finalize certificates).
+    /// Assembles a candidate certificate from a quorum of unique signers.
     pub fn assemble<S, F, I>(
         &self,
         attestations: NonEmpty<I>,
@@ -1610,7 +1292,6 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     {
         let mut entries: Vec<(Participant, VoteSignature<V, E>)> = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut expected_kind: Option<VoteKind> = None;
 
         for att in attestations {
             if self.participants.value(att.signer.into()).is_none() {
@@ -1622,11 +1303,6 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             let Some(vote) = att.signature.get().cloned() else {
                 return Err(AssemblyError::MalformedSignature(att.signer));
             };
-            match expected_kind {
-                None => expected_kind = Some(vote.kind()),
-                Some(k) if k != vote.kind() => return Err(AssemblyError::RecoveryFailed),
-                Some(_) => {}
-            }
             entries.push((att.signer, vote));
         }
 
@@ -1643,104 +1319,19 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             self.participants.len() as u32,
             entries.iter().map(|(s, _)| *s),
         )?;
+        let signatures = entries.into_iter().map(|(_, v)| v).collect();
 
-        let payload = match expected_kind.expect("non-empty attestations") {
-            VoteKind::Notarize => CertificatePayload::Notarize(
-                entries
-                    .into_iter()
-                    .map(|(_, v)| match v {
-                        VoteSignature::Notarize(p) => p,
-                        _ => unreachable!(),
-                    })
-                    .collect(),
-            ),
-            VoteKind::Nullify => CertificatePayload::Nullify(
-                entries
-                    .into_iter()
-                    .map(|(_, v)| match v {
-                        VoteSignature::Nullify(p) => p,
-                        _ => unreachable!(),
-                    })
-                    .collect(),
-            ),
-            VoteKind::Finalize => CertificatePayload::Finalize {
-                full: entries
-                    .into_iter()
-                    .map(|(_, v)| match v {
-                        VoteSignature::Finalize(p) => p,
-                        _ => unreachable!(),
-                    })
-                    .collect(),
-                compact: Vec::new(),
-            },
-        };
-
-        Ok(Certificate { signers, payload })
+        Ok(Certificate {
+            signers,
+            signatures,
+        })
     }
 
-    /// Assembles a certificate for `subject`, compacting `Finalize` certificates to `f + 1`
-    /// full WOTS+C entries plus `f` reveal-only entries (`23.7 KB` for 67/100 validators).
-    pub fn assemble_compact<S, F, I>(
-        &self,
-        subject: impl ViewSubject<Namespace = N>,
-        attestations: NonEmpty<I>,
-    ) -> Result<Certificate<V, E>, AssemblyError>
-    where
-        S: CertificateScheme<Signature = VoteSignature<V, E>>,
-        F: Faults,
-        I: Iterator<Item = Attestation<S>>,
-    {
-        let mut cert = self.assemble::<S, F, _>(attestations)?;
-        if let CertificatePayload::Finalize {
-            ref mut full,
-            ref mut compact,
-        } = cert.payload
-        {
-            let total = full.len();
-            let n_part = self.participants.len() as u32;
-            let full_needed =
-                ((F::max_faults(n_part) + 1).min(F::quorum(n_part)) as usize).min(total);
-            if total > full_needed {
-                let tail: Vec<FinalizePayload<V, E>> = full.drain(full_needed..).collect();
-                let tail_signers: Vec<Participant> =
-                    cert.signers.iter().skip(full_needed).collect();
-                let view = subject.view();
-                let ns = subject.namespace(&self.namespace);
-                let msg = subject.message();
-                let msg_digest = hash_message_digest::<V::Suite>(ns, &msg);
-
-                let mut batch_inputs = Vec::with_capacity(tail.len());
-                for (signer, p) in tail_signers.iter().zip(tail.iter()) {
-                    let roots = self
-                        .participants
-                        .value((*signer).into())
-                        .ok_or(AssemblyError::UnknownSigner(*signer))?;
-                    let local = view
-                        .checked_sub(roots.start_view)
-                        .ok_or(AssemblyError::RecoveryFailed)?;
-                    batch_inputs.push((roots.label, local * 2 + 1, msg_digest, &p.signature));
-                }
-                let recovered = recover_public_keys_batch_digests::<V>(&batch_inputs);
-                for (p, k_fin_opt) in tail.into_iter().zip(recovered) {
-                    let k_fin = k_fin_opt.ok_or(AssemblyError::RecoveryFailed)?;
-                    compact.push(CompactFinalizePayload {
-                        f_preimage: p.f_preimage,
-                        h_n: p.h_n,
-                        k_fin,
-                        path: p.path,
-                        _epoch: PhantomData,
-                    });
-                }
-            }
-        }
-        Ok(cert)
-    }
-
-    /// Optimistically verifies `pending` in a SIMD batch and assembles a compact certificate.
+    /// Verifies pending attestations in a parallel SIMD batch and assembles a certificate.
     pub fn optimistic_assemble<'a, S, F, R, I, J>(
         &self,
         rng: &mut R,
-        subject: impl ViewSubject<Namespace = N>,
+        subject: impl Subject<Namespace = N>,
         pending: I,
         verified: J,
         strategy: &impl Strategy,
@@ -1752,7 +1343,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         I: IntoIterator<Item = Attestation<S>>,
         J: IntoIterator<Item = &'a Attestation<S>>,
     {
-        let result = self.verify_attestations(rng, subject.clone(), pending, strategy);
+        let result = self.verify_attestations(rng, subject, pending, strategy);
         if !result.invalid.is_empty() {
             return Err(result);
         }
@@ -1765,186 +1356,127 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         ) else {
             return Err(result);
         };
-        self.assemble_compact::<S, F, _>(subject, all)
-            .map_err(|_| result)
+        self.assemble::<S, F, _>(all).map_err(|_| result)
     }
 
-    /// Verifies a recovered certificate in a single cross-signature SIMD pass.
+    /// Verifies a recovered certificate in parallel cross-signature SIMD waves.
     pub fn verify_certificate<F: Faults>(
         &self,
-        subject: impl ViewSubject<Namespace = N>,
+        subject: impl Subject<Namespace = N>,
         certificate: &Certificate<V, E>,
+        strategy: &impl Strategy,
     ) -> bool {
         if certificate.signers.len() != self.participants.len() {
             return false;
         }
         let quorum = self.participants.quorum::<F>() as usize;
-        if certificate.signers.count() < quorum {
+        let count = certificate.signers.count();
+        if count < quorum || certificate.signatures.len() != count {
             return false;
         }
 
-        let view = subject.view();
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
-        let nullify_ns = subject.nullify_namespace(&self.namespace);
+        let msg_digest = hash_message_digest::<V::Suite>(ns, &msg);
+
         let signers: Vec<Participant> = certificate.signers.iter().collect();
-
-        match (subject.vote_kind(), &certificate.payload) {
-            (VoteKind::Notarize, CertificatePayload::Notarize(entries)) => {
-                if entries.len() != signers.len() {
-                    return false;
-                }
-                let msg_digest = hash_message_digest::<V::Suite>(ns, &msg);
-                let mut batch = Vec::with_capacity(entries.len());
-                for (&signer, entry) in signers.iter().zip(entries.iter()) {
-                    let Some(roots) = self.participants.value(signer.into()) else {
-                        return false;
-                    };
-                    let Some(local) = view.checked_sub(roots.start_view) else {
-                        return false;
-                    };
-                    if local >= E::VIEWS as u64 {
-                        return false;
-                    }
-                    batch.push((roots.label, local * 2, msg_digest, &entry.signature));
-                }
-                let recovered = recover_public_keys_batch_digests::<V>(&batch);
-                for ((&signer, entry), pk_opt) in signers.iter().zip(entries.iter()).zip(recovered)
-                {
-                    let Some(pk) = pk_opt else {
-                        return false;
-                    };
-                    let roots = self.participants.value(signer.into()).unwrap();
-                    if !verify_merkle_path(roots, view, false, pk.as_ref(), &entry.path) {
-                        return false;
-                    }
-                }
-                true
+        let mut batch_inputs = Vec::with_capacity(count);
+        for (&signer, vote) in signers.iter().zip(certificate.signatures.iter()) {
+            let Some(roots) = self.participants.value(signer.into()) else {
+                return false;
+            };
+            if (vote.slot as usize) >= E::SLOTS || vote.path.len() != E::SUBTREE_HEIGHT {
+                return false;
             }
-            (VoteKind::Nullify, CertificatePayload::Nullify(entries)) => {
-                if entries.len() != signers.len() {
-                    return false;
-                }
-                for (&signer, entry) in signers.iter().zip(entries.iter()) {
-                    let Some(roots) = self.participants.value(signer.into()) else {
-                        return false;
-                    };
-                    let h_n = hash_preimage::<V>(&roots.label, view, false, &entry.n_preimage);
-                    let leaf_b = hash_leaf_b::<V>(
-                        &roots.label,
-                        nullify_ns,
-                        view,
-                        &h_n,
-                        &entry.h_f,
-                        &entry.k_fin,
-                    );
-                    if !verify_merkle_path(roots, view, true, &leaf_b, &entry.path) {
-                        return false;
-                    }
-                }
-                true
-            }
-            (VoteKind::Finalize, CertificatePayload::Finalize { full, compact }) => {
-                if full.len() + compact.len() != signers.len() {
-                    return false;
-                }
-                let n_part = self.participants.len() as u32;
-                let min_full = (F::max_faults(n_part) + 1).min(F::quorum(n_part)) as usize;
-                if full.len() < min_full {
-                    return false;
-                }
-                let msg_digest = hash_message_digest::<V::Suite>(ns, &msg);
-                let mut batch = Vec::with_capacity(full.len());
-                for (&signer, entry) in signers[..full.len()].iter().zip(full.iter()) {
-                    let Some(roots) = self.participants.value(signer.into()) else {
-                        return false;
-                    };
-                    let Some(local) = view.checked_sub(roots.start_view) else {
-                        return false;
-                    };
-                    if local >= E::VIEWS as u64 {
-                        return false;
-                    }
-                    batch.push((roots.label, local * 2 + 1, msg_digest, &entry.signature));
-                }
-                let recovered = recover_public_keys_batch_digests::<V>(&batch);
-                for ((&signer, entry), pk_opt) in
-                    signers[..full.len()].iter().zip(full.iter()).zip(recovered)
-                {
-                    let Some(k_fin) = pk_opt else {
-                        return false;
-                    };
-                    let roots = self.participants.value(signer.into()).unwrap();
-                    let h_f = hash_preimage::<V>(&roots.label, view, true, &entry.f_preimage);
-                    let leaf_b =
-                        hash_leaf_b::<V>(&roots.label, nullify_ns, view, &entry.h_n, &h_f, &k_fin);
-                    if !verify_merkle_path(roots, view, true, &leaf_b, &entry.path) {
-                        return false;
-                    }
-                }
-                for (&signer, entry) in signers[full.len()..].iter().zip(compact.iter()) {
-                    let Some(roots) = self.participants.value(signer.into()) else {
-                        return false;
-                    };
-                    let h_f = hash_preimage::<V>(&roots.label, view, true, &entry.f_preimage);
-                    let leaf_b = hash_leaf_b::<V>(
-                        &roots.label,
-                        nullify_ns,
-                        view,
-                        &entry.h_n,
-                        &h_f,
-                        &entry.k_fin,
-                    );
-                    if !verify_merkle_path(roots, view, true, &leaf_b, &entry.path) {
-                        return false;
-                    }
-                }
-                true
-            }
-            _ => false,
+            batch_inputs.push((
+                roots.label,
+                u64::from(vote.slot),
+                msg_digest,
+                &vote.signature,
+            ));
         }
-    }
 
-    /// Returns whether signatures are individually attributable.
-    pub const fn is_attributable() -> bool {
+        let recovered = recover_parallel::<V>(&batch_inputs, strategy);
+        for ((&signer, vote), pk_opt) in signers
+            .iter()
+            .zip(certificate.signatures.iter())
+            .zip(recovered)
+        {
+            let Some(pk) = pk_opt else {
+                return false;
+            };
+            let roots = self.participants.value(signer.into()).unwrap();
+            if !verify_merkle_path(roots, vote.slot, pk.as_ref(), &vote.path) {
+                return false;
+            }
+        }
         true
     }
 
-    /// Returns whether this scheme benefits from cross-signature SIMD batch verification.
+    /// Consensus WOTS+C benefits from cross-signature SIMD batch verification.
     pub const fn is_batchable() -> bool {
         true
     }
 
-    /// Returns an upper bound on the encoded size of a certificate for at most `participants`
-    /// participants.
-    pub fn max_certificate_size(participants: u32) -> usize {
-        commonware_utils::bitmap::BitMap::<1>::max_encode_size(u64::from(participants))
-            + 1
-            + max_items_size(participants as usize, FinalizePayload::<V, E>::SIZE)
-            + UInt(participants).encode_size()
+    /// Individual WOTS+C votes are attributable to their signer.
+    pub const fn is_attributable() -> bool {
+        true
     }
 
-    /// Encoding configuration for bounded-size certificate decoding on network payloads.
+    /// Upper bound on the encoded size of a certificate for at most `participants` validators.
+    pub fn max_certificate_size(participants: u32) -> usize {
+        commonware_utils::bitmap::BitMap::<1>::max_encode_size(u64::from(participants))
+            + (participants as usize) * VoteSignature::<V, E>::SIZE
+    }
+
+    /// Bounded certificate codec config matching this scheme's participant count.
     pub const fn certificate_codec_config(&self) -> usize {
         self.participants.len()
     }
 
-    /// Unbounded certificate codec configuration for trusted local storage only.
+    /// Unbounded certificate codec config for trusted local storage.
     pub const fn certificate_codec_config_unbounded() -> usize {
         u32::MAX as usize
     }
 }
 
-/// Generates a protocol-specific consensus WOTS+C signing scheme wrapper named `Scheme`.
+type RecoveryItem<'a, V> = (Label, u64, [u8; 32], &'a Signature<V>);
+
+/// Splits a WOTS+C recovery batch across `strategy` when large enough to amortize dispatch.
+fn recover_parallel<V: Variant>(
+    items: &[RecoveryItem<'_, V>],
+    strategy: &impl Strategy,
+) -> Vec<Option<PublicKey<V>>> {
+    if items.len() < 8 {
+        return recover_public_keys_batch_digests::<V>(items);
+    }
+    let chunk_size = items.len().div_ceil(8).max(4);
+    let chunks: Vec<&[RecoveryItem<'_, V>]> = items.chunks(chunk_size).collect();
+    let results = strategy.map_collect_vec(&chunks, |chunk| {
+        recover_public_keys_batch_digests::<V>(chunk)
+    });
+    let mut out = Vec::with_capacity(items.len());
+    for part in results {
+        out.extend(part);
+    }
+    out
+}
+
+// ============================================================================
+// Macro to Generate Protocol-Specific Consensus WOTS+C Schemes
+// ============================================================================
+
+/// Generates a consensus WOTS+C [commonware_cryptography::certificate::Scheme] wrapper for a
+/// protocol's `Subject`, `Namespace`, and `Faults`.
 #[macro_export]
 macro_rules! impl_certificate_wots_c {
     ($subject:ty, $namespace:ty, $faults:ty) => {
-        /// Consensus WOTS+C signing scheme.
+        /// Protocol-specific consensus WOTS+C signing and verification scheme.
         #[derive(Clone, Debug)]
         pub struct Scheme<
             P: commonware_cryptography::PublicKey,
-            V: $crate::Variant = $crate::WotsCBlake3W256,
-            E: $crate::consensus::EpochConfig = $crate::consensus::Epoch2p16Roots64,
+            V: $crate::Variant,
+            E: $crate::consensus::EpochConfig,
         > {
             generic: $crate::consensus::Generic<P, V, E, $namespace>,
         }
@@ -1982,26 +1514,9 @@ macro_rules! impl_certificate_wots_c {
                 }
             }
 
-            /// Precomputes both `K_notarize(view)` and `K_fin(view)` tables for `view` into
-            /// the signer's lookahead cache.
-            pub fn prepare_view(&self, view: u64) {
-                self.generic.prepare_view(view);
-            }
-
-            /// Assembles a self-contained compact certificate for `subject`.
-            pub fn assemble_compact<'a, D: commonware_cryptography::Digest, I>(
-                &self,
-                subject: $subject,
-                attestations: commonware_utils::iter::NonEmpty<I>,
-            ) -> Result<
-                $crate::consensus::Certificate<V, E>,
-                commonware_cryptography::certificate::AssemblyError,
-            >
-            where
-                I: Iterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
-            {
-                self.generic
-                    .assemble_compact::<Self, $faults, _>(subject, attestations)
+            /// Returns the next monotonic slot index that will be used by this signer, if any.
+            pub fn next_slot(&self) -> Option<u64> {
+                self.generic.next_slot()
             }
         }
 
@@ -2021,13 +1536,14 @@ macro_rules! impl_certificate_wots_c {
                 _rng: &mut R,
                 subject: Self::Subject<'_, D>,
                 certificate: &Self::Certificate,
-                _strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl commonware_parallel::Strategy,
             ) -> bool
             where
                 R: rand_core::CryptoRng,
                 D: commonware_cryptography::Digest,
             {
-                self.generic.verify_certificate::<$faults>(subject, certificate)
+                self.generic
+                    .verify_certificate::<$faults>(subject, certificate, strategy)
             }
 
             fn is_batchable() -> bool {
@@ -2140,6 +1656,14 @@ macro_rules! impl_certificate_wots_c {
                 self.generic.assemble::<Self, $faults, _>(attestations)
             }
 
+            fn recover_signature(&self, signature: &Self::Signature) {
+                self.generic.recover_signature(signature);
+            }
+
+            fn recover_certificate(&self, certificate: &Self::Certificate) {
+                self.generic.recover_certificate(certificate);
+            }
+
             fn is_attributable() -> bool {
                 $crate::consensus::Generic::<P, V, E, $namespace>::is_attributable()
             }
@@ -2150,7 +1674,10 @@ macro_rules! impl_certificate_wots_c {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha3W16, WotsCSha256W256};
+    use crate::{
+        WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W512, WotsCSha3W16, WotsCSha256W256,
+        WotsCSha256W512,
+    };
     use bytes::Bytes;
     use commonware_codec::Decode as _;
     use commonware_cryptography::{
@@ -2181,276 +1708,338 @@ mod tests {
     }
 
     #[derive(Clone, Debug)]
-    pub struct TestSubject<'a, D: Digest> {
-        view: u64,
-        kind: VoteKind,
-        digest: &'a D,
+    pub enum TestSubject<'a, D: Digest> {
+        Notarize { view: u64, payload: &'a D },
+        Nullify { view: u64 },
+        Finalize { view: u64, payload: &'a D },
     }
 
     impl<D: Digest> Subject for TestSubject<'_, D> {
         type Namespace = TestNs;
 
         fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
-            match self.kind {
-                VoteKind::Notarize => &derived.notarize,
-                VoteKind::Nullify => &derived.nullify,
-                VoteKind::Finalize => &derived.finalize,
+            match self {
+                Self::Notarize { .. } => &derived.notarize,
+                Self::Nullify { .. } => &derived.nullify,
+                Self::Finalize { .. } => &derived.finalize,
             }
         }
 
         fn message(&self) -> Bytes {
-            let mut out = self.view.to_le_bytes().to_vec();
-            if self.kind != VoteKind::Nullify {
-                out.extend_from_slice(self.digest.as_ref());
+            match self {
+                Self::Notarize { view, payload } | Self::Finalize { view, payload } => {
+                    let mut out = Vec::with_capacity(8 + D::SIZE);
+                    out.extend_from_slice(&view.to_le_bytes());
+                    out.extend_from_slice(payload.as_ref());
+                    Bytes::from(out)
+                }
+                Self::Nullify { view } => Bytes::copy_from_slice(&view.to_le_bytes()),
             }
-            Bytes::from(out)
-        }
-    }
-
-    impl<D: Digest> ViewSubject for TestSubject<'_, D> {
-        fn view(&self) -> u64 {
-            self.view
-        }
-
-        fn vote_kind(&self) -> VoteKind {
-            self.kind
-        }
-
-        fn nullify_namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
-            &derived.nullify
         }
     }
 
     impl_certificate_wots_c!(TestSubject<'a, D>, TestNs, N3f1);
 
-    type TestCommittee<V, E> = (
-        Vec<Scheme<ed25519::PublicKey, V, E>>,
-        Scheme<ed25519::PublicKey, V, E>,
-    );
+    struct TestSetup<V: Variant, E: EpochConfig> {
+        schemes: Vec<Scheme<ed25519::PublicKey, V, E>>,
+        verifier: Scheme<ed25519::PublicKey, V, E>,
+        seeds_roots: Vec<([u8; SEED_LEN], EpochRoots<V, E>)>,
+        participants: BiMap<ed25519::PublicKey, EpochRoots<V, E>>,
+    }
 
-    fn build_committee<V: Variant, E: EpochConfig>(
-        n: usize,
-        ns: &[u8],
-        start_view: u64,
-    ) -> TestCommittee<V, E> {
+    fn setup<V: Variant, E: EpochConfig>(n: usize) -> TestSetup<V, E> {
         let mut rng = TestRng::new(42);
-        let derived = TestNs::derive(ns);
-        let mut pairs = Vec::with_capacity(n);
+        let ns = b"test-wots-c-consensus";
+        let mut pks = Vec::with_capacity(n);
         let mut trees = Vec::with_capacity(n);
+        let mut seeds_roots = Vec::with_capacity(n);
         for _ in 0..n {
-            let id = ed25519::PrivateKey::random(&mut rng).public_key();
+            let sk = ed25519::PrivateKey::random(&mut rng);
+            let pk = sk.public_key();
             let mut seed = [0u8; SEED_LEN];
-            let mut label = [0u8; crate::scheme::LABEL_LEN];
+            let mut label = [0u8; crate::LABEL_LEN];
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
-            let tree = EpochTree::<V, E>::build(seed, label, start_view, derived.nullify.clone());
-            pairs.push((id, tree.roots()));
+            let tree = EpochTree::<V, E>::build(seed, label);
+            seeds_roots.push((seed, tree.roots()));
+            pks.push((pk, tree.roots()));
             trees.push(tree);
         }
-        let participants = BiMap::try_from(pairs).unwrap();
-        let schemes = trees
-            .into_iter()
-            .map(|t| Scheme::signer(ns, participants.clone(), t).unwrap())
-            .collect();
-        let verifier = Scheme::verifier(ns, participants);
-        (schemes, verifier)
+        let participants = BiMap::try_from(pks).unwrap();
+        let mut schemes = Vec::with_capacity(n);
+        for tree in trees {
+            schemes.push(Scheme::signer(ns, participants.clone(), tree).unwrap());
+        }
+        let verifier = Scheme::verifier(ns, participants.clone());
+        TestSetup {
+            schemes,
+            verifier,
+            seeds_roots,
+            participants,
+        }
     }
 
     #[rstest]
+    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
     #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
     #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
+    #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
     #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
     #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
-    fn consensus_notarize_nullify_finalize_and_compact_cert<V: Variant>(
-        #[case] _v: PhantomData<V>,
-    ) {
+    fn full_lifecycle_sliding_and_certificates<V: Variant>(#[case] _v: PhantomData<V>) {
         let mut rng = TestRng::new(7);
-        let ns = b"test-consensus";
-        let (schemes, verifier) = build_committee::<V, Epoch2p4Roots2>(7, ns, 100);
-        let digest = Sha256Digest::random(&mut rng);
+        let TestSetup {
+            schemes, verifier, ..
+        } = setup::<V, Epoch2p6Roots4>(4);
+        let payload = Sha256Digest::from([0xAAu8; 32]);
+        let wrong_payload = Sha256Digest::from([0xBBu8; 32]);
 
-        // Precompute lookahead tables for view 105 (spans into subtree 0) and view 112 (subtree 1).
-        for s in &schemes {
-            s.prepare_view(105);
-            s.prepare_view(112);
-        }
-
-        for view in [105u64, 112u64] {
-            for kind in [VoteKind::Notarize, VoteKind::Nullify, VoteKind::Finalize] {
-                let subj = TestSubject {
-                    view,
-                    kind,
-                    digest: &digest,
-                };
-                let atts: Vec<_> = schemes[..5]
-                    .iter()
-                    .map(|s| s.sign(subj.clone()).unwrap())
-                    .collect();
-
-                // Individual & batch attestation verification
-                for att in &atts {
-                    assert!(verifier.verify_attestation(&mut rng, subj.clone(), att, &Sequential));
-                }
-                let batch =
-                    verifier.verify_attestations(&mut rng, subj.clone(), atts.clone(), &Sequential);
-                assert_eq!(batch.verified.len(), 5);
-                assert!(batch.invalid.is_empty());
-
-                // Optimistic assembly compacts Finalize into f+1=3 full + 2 compact entries.
-                let cert = verifier
-                    .optimistic_assemble(&mut rng, subj.clone(), atts, [], &Sequential)
-                    .ok()
-                    .expect("optimistic_assemble should succeed");
-                if kind == VoteKind::Finalize {
-                    match &cert.payload {
-                        CertificatePayload::Finalize { full, compact } => {
-                            assert_eq!(full.len(), 3);
-                            assert_eq!(compact.len(), 2);
-                        }
-                        _ => panic!("expected Finalize certificate"),
-                    }
-                }
-
-                // Codec round-trip & certificate verification
-                let encoded = cert.encode();
-                let decoded = Certificate::<V, Epoch2p4Roots2>::decode_cfg(
-                    encoded,
-                    &verifier.certificate_codec_config(),
-                )
-                .unwrap();
-                assert_eq!(decoded, cert);
-                assert!(verifier.verify_certificate(&mut rng, subj.clone(), &decoded, &Sequential));
-
-                // Wrong digest fails for Notarize & Finalize; wrong view fails for all three.
-                let other_digest = Sha256Digest::random(&mut rng);
-                if kind != VoteKind::Nullify {
-                    let wrong_d = TestSubject {
-                        view,
-                        kind,
-                        digest: &other_digest,
-                    };
-                    assert!(!verifier.verify_certificate(&mut rng, wrong_d, &decoded, &Sequential));
-                }
-                let wrong_v = TestSubject {
-                    view: view + 1,
-                    kind,
-                    digest: &digest,
-                };
-                assert!(!verifier.verify_certificate(&mut rng, wrong_v, &decoded, &Sequential));
-            }
-        }
-
-        // Cross-namespace rejection for all three vote kinds (including Nullify!).
-        let wrong_ns_verifier = Scheme::<ed25519::PublicKey, V, Epoch2p4Roots2>::verifier(
-            b"other-namespace",
-            verifier.generic.participants.clone(),
-        );
-        for kind in [VoteKind::Notarize, VoteKind::Nullify, VoteKind::Finalize] {
-            let subj = TestSubject {
-                view: 105,
-                kind,
-                digest: &digest,
+        // Exercise signing across all 4 subtrees (64 slots total: 21 views * 3 votes = 63 slots)
+        // including large non-contiguous view jumps (stable-leader style).
+        for step in 0..21u64 {
+            let view = step * 1_000_000 + 7;
+            let not_sub = TestSubject::Notarize {
+                view,
+                payload: &payload,
             };
-            let att = schemes[0].sign(subj.clone()).unwrap();
-            assert!(!wrong_ns_verifier.verify_attestation(&mut rng, subj, &att, &Sequential));
+            let not_atts: Vec<_> = schemes[..3]
+                .iter()
+                .map(|s| s.sign(not_sub.clone()).unwrap())
+                .collect();
+            for att in &not_atts {
+                assert!(verifier.verify_attestation(&mut rng, not_sub.clone(), att, &Sequential));
+                assert!(!verifier.verify_attestation(
+                    &mut rng,
+                    TestSubject::Notarize {
+                        view,
+                        payload: &wrong_payload,
+                    },
+                    att,
+                    &Sequential,
+                ));
+            }
+            let cert = verifier
+                .optimistic_assemble(&mut rng, not_sub.clone(), not_atts, &[], &Sequential)
+                .ok()
+                .unwrap();
+            let encoded = cert.encode();
+            assert!(
+                encoded.len()
+                    <= Scheme::<ed25519::PublicKey, V, Epoch2p6Roots4>::max_certificate_size(4)
+            );
+            let decoded = Certificate::<V, Epoch2p6Roots4>::decode_cfg(
+                encoded,
+                &verifier.certificate_codec_config(),
+            )
+            .unwrap();
+            assert!(verifier.verify_certificate(&mut rng, not_sub.clone(), &decoded, &Sequential));
+            assert!(!verifier.verify_certificate(
+                &mut rng,
+                TestSubject::Notarize {
+                    view: view + 1,
+                    payload: &payload,
+                },
+                &decoded,
+                &Sequential,
+            ));
+
+            // Nullify + Finalize also consume sequential slots and verify cleanly.
+            let nul_sub = TestSubject::<Sha256Digest>::Nullify { view };
+            let nul_atts: Vec<_> = schemes[..3]
+                .iter()
+                .map(|s| s.sign(nul_sub.clone()).unwrap())
+                .collect();
+            let nul_cert = verifier
+                .optimistic_assemble(&mut rng, nul_sub.clone(), nul_atts, &[], &Sequential)
+                .ok()
+                .unwrap();
+            assert!(verifier.verify_certificate(&mut rng, nul_sub, &nul_cert, &Sequential));
+
+            let fin_sub = TestSubject::Finalize {
+                view,
+                payload: &payload,
+            };
+            let fin_atts: Vec<_> = schemes[..3]
+                .iter()
+                .map(|s| s.sign(fin_sub.clone()).unwrap())
+                .collect();
+            let fin_cert = verifier
+                .optimistic_assemble(&mut rng, fin_sub.clone(), fin_atts, &[], &Sequential)
+                .ok()
+                .unwrap();
+            assert!(verifier.verify_certificate(&mut rng, fin_sub, &fin_cert, &Sequential));
         }
 
-        // Out-of-range view returns None on sign.
-        let oob = TestSubject {
-            view: 116,
-            kind: VoteKind::Notarize,
-            digest: &digest,
-        };
-        assert!(schemes[0].sign(oob).is_none());
+        // 63 slots used; slot 63 succeeds, slot 64 fails closed (None).
+        let last_sub = TestSubject::<Sha256Digest>::Nullify { view: 99_999_999 };
+        let att = schemes[0].sign(last_sub).unwrap();
+        assert_eq!(att.signature.get().unwrap().slot, 63);
+        assert!(
+            schemes[0]
+                .sign(TestSubject::<Sha256Digest>::Nullify { view: 100_000_000 })
+                .is_none()
+        );
     }
 
     #[test]
-    fn epoch_registration_with_slh_dsa_blake3() {
+    fn retry_idempotency_and_crash_recovery() {
         let mut rng = TestRng::new(99);
+        let ns = b"test-wots-c-consensus";
+        let TestSetup {
+            schemes,
+            verifier,
+            seeds_roots,
+            participants,
+        } = setup::<WotsCBlake3W512, Epoch2p6Roots4>(4);
+
+        // Retrying the exact same subject returns the identical (slot, signature) without
+        // burning additional slots.
+        let nul = TestSubject::<Sha256Digest>::Nullify { view: 42 };
+        let a1 = schemes[0].sign(nul.clone()).unwrap();
+        let a2 = schemes[0].sign(nul.clone()).unwrap();
+        assert_eq!(a1, a2);
+        assert_eq!(schemes[0].next_slot(), Some(1));
+
+        // Sign through slot 20 (crossing into subtree 1).
+        for v in 1..=20u64 {
+            let _ = schemes[0]
+                .sign(TestSubject::<Sha256Digest>::Nullify { view: v })
+                .unwrap();
+        }
+        let att20 = schemes[0]
+            .sign(TestSubject::<Sha256Digest>::Nullify { view: 100 })
+            .unwrap();
+        assert_eq!(att20.signature.get().unwrap().slot, 21);
+
+        // Simulate restart from seed + published EpochRoots via from_roots and recover_signature.
+        let (seed0, roots0) = &seeds_roots[0];
+        let tree_restarted =
+            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::from_roots(*seed0, roots0.clone())
+                .expect("from_roots matches");
+        let restarted = Scheme::signer(ns, participants.clone(), tree_restarted).unwrap();
+        restarted.recover_signature(att20.signature.get().unwrap());
+        assert_eq!(restarted.next_slot(), Some(22));
+
+        // Next signature jumps straight to subtree 1, slot 22, and verifies cleanly.
+        let post_restart = TestSubject::<Sha256Digest>::Nullify { view: 101 };
+        let att22 = restarted.sign(post_restart.clone()).unwrap();
+        assert_eq!(att22.signature.get().unwrap().slot, 22);
+        assert!(verifier.verify_attestation(&mut rng, post_restart, &att22, &Sequential));
+
+        // Also verify recover_certificate advances past a certificate we signed.
+        let cert_sub = TestSubject::<Sha256Digest>::Nullify { view: 500 };
+        let mut atts = vec![restarted.sign(cert_sub.clone()).unwrap()];
+        for s in &schemes[1..3] {
+            atts.push(s.sign(cert_sub.clone()).unwrap());
+        }
+        let cert = verifier
+            .assemble(non_empty![@atts.into_iter()], &Sequential)
+            .unwrap();
+        let tree_restarted2 =
+            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::from_roots(*seed0, roots0.clone())
+                .unwrap();
+        let restarted2 = Scheme::signer(ns, participants, tree_restarted2).unwrap();
+        restarted2.recover_certificate(&cert);
+        assert_eq!(restarted2.next_slot(), Some(24));
+    }
+
+    #[test]
+    fn from_roots_rejects_mismatched_seed_and_prefix_caps_slots() {
+        let mut rng = TestRng::new(123);
+        let mut seed = [0u8; SEED_LEN];
+        let mut label = [0u8; crate::LABEL_LEN];
+        rng.fill_bytes(&mut seed);
+        rng.fill_bytes(&mut label);
+
+        // Prefix build with 2 of 4 active roots (32 active slots out of 64).
+        let tree =
+            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::build_prefix(seed, label, 2, &Sequential);
+        let roots = tree.roots();
+        assert_eq!(roots.roots.len(), 4);
+        assert_eq!(tree.max_slots(), 32);
+
+        // Wrong seed rejected by from_roots.
+        let mut bad_seed = seed;
+        bad_seed[0] ^= 1;
+        assert!(
+            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::from_roots(bad_seed, roots.clone())
+                .is_none()
+        );
+
+        // Matching seed reconstructs cleanly and fails closed at slot 32.
+        let sk = ed25519::PrivateKey::random(&mut rng);
+        let participants = BiMap::try_from(vec![(sk.public_key(), roots.clone())]).unwrap();
+        let rebuilt =
+            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::from_roots_prefix(seed, roots, 2)
+                .unwrap();
+        let scheme = Scheme::signer(b"prefix-test", participants, rebuilt).unwrap();
+        for v in 0..32u64 {
+            let att = scheme
+                .sign(TestSubject::<Sha256Digest>::Nullify { view: v })
+                .unwrap();
+            assert!(scheme.verify_attestation(
+                &mut rng,
+                TestSubject::<Sha256Digest>::Nullify { view: v },
+                &att,
+                &Sequential,
+            ));
+        }
+        assert!(
+            scheme
+                .sign(TestSubject::<Sha256Digest>::Nullify { view: 32 })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wire_sizes_match_w512_256kib_spec() {
+        assert_eq!(
+            EpochRoots::<WotsCBlake3W512, Epoch2p23Roots16384>::SIZE,
+            16 + 16_384 * 16
+        );
+        assert_eq!(
+            VoteSignature::<WotsCBlake3W512, Epoch2p23Roots16384>::SIZE,
+            4 + 240 + 9 * 16
+        );
+        assert_eq!(
+            VoteSignature::<WotsCBlake3W512, Epoch2p23Roots16384>::SIZE,
+            388
+        );
+    }
+
+    #[test]
+    fn slh_dsa_epoch_registration_roundtrip() {
+        let mut rng = TestRng::new(55);
         let id_sk = SlhKey::<SlhDsaBlake3_128f>::random(&mut rng);
         let id_pk = id_sk.public_key();
-        let tree = EpochTree::<WotsCBlake3W256, Epoch2p4Roots2>::build(
-            [0x55; SEED_LEN],
-            [0x66; crate::scheme::LABEL_LEN],
-            0,
-            b"reg-ns_NUL".to_vec(),
+        let tree = EpochTree::<WotsCBlake3W512, Epoch2p4Roots2>::build([3u8; 32], [4u8; 16]);
+        let reg = EpochRegistration::<_, WotsCBlake3W512, Epoch2p4Roots2>::sign(
+            &id_sk,
+            b"reg-ns",
+            7,
+            tree.roots(),
         );
-        let reg = EpochRegistration::sign(&id_sk, b"epoch-reg", 7, tree.roots());
         let encoded = reg.encode();
+        assert_eq!(
+            encoded.len(),
+            EpochRegistration::<
+                commonware_cryptography_slh_dsa::PublicKey<SlhDsaBlake3_128f>,
+                WotsCBlake3W512,
+                Epoch2p4Roots2,
+            >::SIZE
+        );
         let decoded = EpochRegistration::<
             commonware_cryptography_slh_dsa::PublicKey<SlhDsaBlake3_128f>,
-            WotsCBlake3W256,
+            WotsCBlake3W512,
             Epoch2p4Roots2,
         >::decode(encoded)
         .unwrap();
-        assert_eq!(decoded, reg);
-        assert!(decoded.verify(&id_pk, b"epoch-reg"));
+        assert_eq!(decoded.epoch_id, 7);
+        assert!(decoded.verify(&id_pk, b"reg-ns"));
         assert!(!decoded.verify(&id_pk, b"wrong-ns"));
-    }
 
-    #[test]
-    fn exact_production_wire_sizes() {
-        // Verify exact #6022 sizes for W256 (N=16, sig=272 B) + Epoch2p16Roots64 (H=11, 176 B path):
-        assert_eq!(
-            NotarizePayload::<WotsCBlake3W256, Epoch2p16Roots64>::SIZE,
-            448
-        );
-        assert_eq!(
-            NullifyPayload::<WotsCBlake3W256, Epoch2p16Roots64>::SIZE,
-            224
-        );
-        assert_eq!(
-            FinalizePayload::<WotsCBlake3W256, Epoch2p16Roots64>::SIZE,
-            480
-        );
-        assert_eq!(
-            CompactFinalizePayload::<WotsCBlake3W256, Epoch2p16Roots64>::SIZE,
-            224
-        );
-        assert_eq!(
-            VoteSignature::<WotsCBlake3W256, Epoch2p16Roots64>::SIZE,
-            481
-        );
-
-        // 100 validators (f=33, quorum=67): 34 full + 33 compact finalize = 23,712 B.
-        assert_eq!(
-            34 * FinalizePayload::<WotsCBlake3W256, Epoch2p16Roots64>::SIZE
-                + 33 * CompactFinalizePayload::<WotsCBlake3W256, Epoch2p16Roots64>::SIZE,
-            23_712
-        );
-    }
-
-    #[test]
-    fn assemble_without_subject_and_reject_mixed_kinds() {
-        let mut rng = TestRng::new(13);
-        let (schemes, verifier) = build_committee::<WotsCBlake3W16, Epoch2p4Roots2>(4, b"ns", 0);
-        let d = Sha256Digest::random(&mut rng);
-        let s_not = TestSubject {
-            view: 3,
-            kind: VoteKind::Notarize,
-            digest: &d,
-        };
-        let s_nul = TestSubject {
-            view: 3,
-            kind: VoteKind::Nullify,
-            digest: &d,
-        };
-        let a0 = schemes[0].sign(s_not.clone()).unwrap();
-        let a1 = schemes[1].sign(s_not.clone()).unwrap();
-        let a2_nul = schemes[2].sign(s_nul).unwrap();
-        assert_eq!(
-            verifier.assemble(non_empty![a0.clone(), a1.clone(), a2_nul], &Sequential),
-            Err(AssemblyError::RecoveryFailed)
-        );
-        let a2 = schemes[2].sign(s_not.clone()).unwrap();
-        let cert = verifier
-            .assemble(non_empty![a0.clone(), a1.clone(), a2.clone()], &Sequential)
-            .unwrap();
-        assert!(verifier.verify_certificate(&mut rng, s_not.clone(), &cert, &Sequential));
-        let compact = verifier
-            .assemble_compact(s_not.clone(), non_empty![a0, a1, a2])
-            .unwrap();
-        assert!(verifier.verify_certificate(&mut rng, s_not, &compact, &Sequential));
+        let other_pk = SlhKey::<SlhDsaBlake3_128f>::random(&mut rng).public_key();
+        assert!(!decoded.verify(&other_pk, b"reg-ns"));
     }
 
     #[cfg(feature = "arbitrary")]
@@ -2459,10 +2048,12 @@ mod tests {
         use commonware_codec::conformance::CodecConformance;
 
         commonware_conformance::conformance_tests! {
-            CodecConformance<VoteSignature<WotsCBlake3W256, Epoch2p16Roots64>> => 64,
+            CodecConformance<EpochRoots<WotsCBlake3W512, Epoch2p4Roots2>> => 64,
+            CodecConformance<VoteSignature<WotsCBlake3W512, Epoch2p4Roots2>> => 64,
+            CodecConformance<Certificate<WotsCBlake3W512, Epoch2p4Roots2>> => 64,
+            CodecConformance<EpochRoots<WotsCBlake3W256, Epoch2p4Roots2>> => 64,
+            CodecConformance<VoteSignature<WotsCBlake3W256, Epoch2p4Roots2>> => 64,
             CodecConformance<Certificate<WotsCBlake3W256, Epoch2p4Roots2>> => 64,
-            CodecConformance<VoteSignature<WotsCBlake3W16, Epoch2p6Roots4>> => 64,
-            CodecConformance<Certificate<WotsCBlake3W16, Epoch2p4Roots2>> => 64,
         }
     }
 }

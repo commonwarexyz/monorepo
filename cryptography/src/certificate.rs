@@ -486,6 +486,19 @@ pub trait Scheme: Verifier {
     where
         I: Iterator<Item = Attestation<Self>> + Send;
 
+    /// Notifies the scheme of a locally produced signature replayed from durable storage during
+    /// startup recovery.
+    ///
+    /// Stateless schemes ignore this; stateful one-time signature schemes advance their slot
+    /// counter past the replayed signature so restarted signers never reuse a key.
+    fn recover_signature(&self, _signature: &Self::Signature) {}
+
+    /// Notifies the scheme of a certificate replayed during startup recovery.
+    ///
+    /// Stateful one-time signature schemes inspect whether they signed the certificate and
+    /// advance their slot counter past any locally produced signature it contains.
+    fn recover_certificate(&self, _certificate: &Self::Certificate) {}
+
     /// Returns whether per-participant fault evidence can be safely exposed.
     ///
     /// Schemes where individual signatures can be safely reported as fault evidence should
@@ -1800,6 +1813,14 @@ mod tests {
                 non_empty![@attestations.into_iter().map(Self::inner)],
                 strategy,
             )
+        }
+
+        fn recover_signature(&self, signature: &Self::Signature) {
+            self.inner.recover_signature(signature);
+        }
+
+        fn recover_certificate(&self, certificate: &Self::Certificate) {
+            self.inner.recover_certificate(certificate);
         }
 
         fn is_attributable() -> bool {

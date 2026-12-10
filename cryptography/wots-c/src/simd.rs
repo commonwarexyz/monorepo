@@ -32,7 +32,8 @@ pub struct ChainJob {
     pub(crate) steps: u32,
 }
 
-/// Evaluates whether the `n`-byte digest (encoding `l` digits of width `w`) hits `target_sum`.
+/// Evaluates whether the `n`-byte digest (encoding `l` digits of width `w`, plus any forced
+/// trailing zero bits) satisfies the target sum.
 #[inline(always)]
 pub(crate) fn digits_sum_matches(digest: &[u8], n: usize, w: usize, target_sum: u32) -> bool {
     let mut sum = 0u32;
@@ -40,6 +41,29 @@ pub(crate) fn digits_sum_matches(digest: &[u8], n: usize, w: usize, target_sum: 
         for &b in &digest[..n] {
             sum += u32::from(b & 0x0f) + u32::from(b >> 4);
         }
+    } else if w == 512 {
+        debug_assert_eq!(n, 16);
+        let w0 = u32::from_le_bytes(digest[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(digest[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(digest[8..12].try_into().unwrap());
+        let w3 = u32::from_le_bytes(digest[12..16].try_into().unwrap());
+        if (w3 >> 30) != 0 {
+            return false;
+        }
+        sum = (w0 & 0x1ff)
+            + ((w0 >> 9) & 0x1ff)
+            + ((w0 >> 18) & 0x1ff)
+            + (((w0 >> 27) | (w1 << 5)) & 0x1ff)
+            + ((w1 >> 4) & 0x1ff)
+            + ((w1 >> 13) & 0x1ff)
+            + ((w1 >> 22) & 0x1ff)
+            + (((w1 >> 31) | (w2 << 1)) & 0x1ff)
+            + ((w2 >> 8) & 0x1ff)
+            + ((w2 >> 17) & 0x1ff)
+            + (((w2 >> 26) | (w3 << 6)) & 0x1ff)
+            + ((w3 >> 3) & 0x1ff)
+            + ((w3 >> 12) & 0x1ff)
+            + ((w3 >> 21) & 0x1ff);
     } else {
         for &b in &digest[..n] {
             sum += u32::from(b);
@@ -49,8 +73,11 @@ pub(crate) fn digits_sum_matches(digest: &[u8], n: usize, w: usize, target_sum: 
 }
 
 /// Extracts the `l` WOTS+C digits from an `n`-byte digest into `out[..l]`.
+///
+/// Returns `None` when `w == 512` and the two forced trailing zero bits (bits 126..128) are
+/// nonzero.
 #[inline]
-pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16]) -> u32 {
+pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16]) -> Option<u32> {
     let mut sum = 0u32;
     if w == 16 {
         for (i, &b) in digest[..n].iter().enumerate() {
@@ -60,6 +87,35 @@ pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16])
             out[2 * i + 1] = hi;
             sum += u32::from(lo) + u32::from(hi);
         }
+    } else if w == 512 {
+        debug_assert_eq!(n, 16);
+        let w0 = u32::from_le_bytes(digest[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(digest[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(digest[8..12].try_into().unwrap());
+        let w3 = u32::from_le_bytes(digest[12..16].try_into().unwrap());
+        if (w3 >> 30) != 0 {
+            return None;
+        }
+        let raw = [
+            w0 & 0x1ff,
+            (w0 >> 9) & 0x1ff,
+            (w0 >> 18) & 0x1ff,
+            ((w0 >> 27) | (w1 << 5)) & 0x1ff,
+            (w1 >> 4) & 0x1ff,
+            (w1 >> 13) & 0x1ff,
+            (w1 >> 22) & 0x1ff,
+            ((w1 >> 31) | (w2 << 1)) & 0x1ff,
+            (w2 >> 8) & 0x1ff,
+            (w2 >> 17) & 0x1ff,
+            ((w2 >> 26) | (w3 << 6)) & 0x1ff,
+            (w3 >> 3) & 0x1ff,
+            (w3 >> 12) & 0x1ff,
+            (w3 >> 21) & 0x1ff,
+        ];
+        for (i, d) in raw.into_iter().enumerate() {
+            out[i] = d as u16;
+            sum += d;
+        }
     } else {
         for (i, &b) in digest[..n].iter().enumerate() {
             let d = u16::from(b);
@@ -67,7 +123,7 @@ pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16])
             sum += u32::from(d);
         }
     }
-    sum
+    Some(sum)
 }
 
 // ============================================================================
@@ -602,9 +658,48 @@ fn b3_compress_xof64_from_r0_arm_v9<S: ArmV9, const NZ: usize>(
     out
 }
 
-/// Computes the per-lane WOTS+C digit sum directly in SIMD registers (no memory spill on miss).
+/// Computes the per-lane WOTS+C residual `diff` in SIMD registers (`diff == 0` iff the
+/// candidate satisfies both the target sum and any forced zero bits; `diff < 65_536`).
 #[inline(always)]
-fn simd_digit_sums<S: Simd>(simd: S, words: &[S::U32], w: usize) -> S::U32 {
+fn simd_digit_diff<S: Simd>(simd: S, words: &[S::U32], w: usize, target_v: S::U32) -> S::U32 {
+    if w == 512 {
+        let m9 = simd.u32_splat(0x1FF);
+        let d0 = simd.u32_and(words[0], m9);
+        let d1 = simd.u32_and(simd.u32_shr::<9>(words[0]), m9);
+        let d2 = simd.u32_and(simd.u32_shr::<18>(words[0]), m9);
+        let d3 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<27>(words[0]), simd.u32_shl::<5>(words[1])),
+            m9,
+        );
+        let d4 = simd.u32_and(simd.u32_shr::<4>(words[1]), m9);
+        let d5 = simd.u32_and(simd.u32_shr::<13>(words[1]), m9);
+        let d6 = simd.u32_and(simd.u32_shr::<22>(words[1]), m9);
+        let d7 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<31>(words[1]), simd.u32_shl::<1>(words[2])),
+            m9,
+        );
+        let d8 = simd.u32_and(simd.u32_shr::<8>(words[2]), m9);
+        let d9 = simd.u32_and(simd.u32_shr::<17>(words[2]), m9);
+        let d10 = simd.u32_and(
+            simd.u32_or(simd.u32_shr::<26>(words[2]), simd.u32_shl::<6>(words[3])),
+            m9,
+        );
+        let d11 = simd.u32_and(simd.u32_shr::<3>(words[3]), m9);
+        let d12 = simd.u32_and(simd.u32_shr::<12>(words[3]), m9);
+        let d13 = simd.u32_and(simd.u32_shr::<21>(words[3]), m9);
+        let sum = simd.u32_add(
+            simd.u32_add(
+                simd.u32_add(simd.u32_add(d0, d1), simd.u32_add(d2, d3)),
+                simd.u32_add(simd.u32_add(d4, d5), simd.u32_add(d6, d7)),
+            ),
+            simd.u32_add(
+                simd.u32_add(simd.u32_add(d8, d9), simd.u32_add(d10, d11)),
+                simd.u32_add(d12, d13),
+            ),
+        );
+        let top2 = simd.u32_shr::<30>(words[3]);
+        return simd.u32_or(simd.u32_xor(sum, target_v), top2);
+    }
     let mask_ff = simd.u32_splat(0x00FF_00FF);
     let mask_ffff = simd.u32_splat(0x0000_FFFF);
     let mut s_lo = simd.u32_splat(0);
@@ -626,20 +721,14 @@ fn simd_digit_sums<S: Simd>(simd: S, words: &[S::U32], w: usize) -> S::U32 {
         }
     }
     let s = simd.u32_add(s_lo, s_hi);
-    simd.u32_add(simd.u32_and(s, mask_ffff), simd.u32_shr::<16>(s))
+    let sum = simd.u32_add(simd.u32_and(s, mask_ffff), simd.u32_shr::<16>(s));
+    simd.u32_xor(sum, target_v)
 }
 
-/// Produces a byte mask that is nonzero iff any lane of `sum` equals `target_v`
-/// (both values are strictly below `65_536`).
+/// Produces a byte mask that is nonzero iff any lane of `diff` equals zero
+/// (every lane is strictly below `65_536`).
 #[inline(always)]
-fn simd_u16_eq_mask<S: Simd>(
-    simd: S,
-    sum: S::U32,
-    target_v: S::U32,
-    hi_ff: S::U32,
-    zero_u8: S::U8,
-) -> S::U8 {
-    let diff = simd.u32_xor(sum, target_v);
+fn simd_u16_zero_mask<S: Simd>(simd: S, diff: S::U32, hi_ff: S::U32, zero_u8: S::U8) -> S::U8 {
     let folded = simd.u32_or(simd.u32_or(diff, simd.u32_shr::<8>(diff)), hi_ff);
     simd.u8_eq(simd.u32_as_u8(folded), zero_u8)
 }
@@ -685,29 +774,29 @@ macro_rules! impl_blake3_grind_body {
             loop {
                 m[15] = $simd.u32_add($simd.u32_splat(block_ctr_base), lane_offsets);
                 let out = $xof_fn::<S, 12>($simd, &r0_cols, &key, &m);
-                let s0 = simd_digit_sums($simd, &out[0..4], $self.w);
-                let s1 = simd_digit_sums($simd, &out[4..8], $self.w);
-                let s2 = simd_digit_sums($simd, &out[8..12], $self.w);
-                let s3 = simd_digit_sums($simd, &out[12..16], $self.w);
+                let d0 = simd_digit_diff($simd, &out[0..4], $self.w, target_v);
+                let d1 = simd_digit_diff($simd, &out[4..8], $self.w, target_v);
+                let d2 = simd_digit_diff($simd, &out[8..12], $self.w, target_v);
+                let d3 = simd_digit_diff($simd, &out[12..16], $self.w, target_v);
                 let any = $simd.u8_or(
                     $simd.u8_or(
-                        simd_u16_eq_mask($simd, s0, target_v, hi_ff, zero_u8),
-                        simd_u16_eq_mask($simd, s1, target_v, hi_ff, zero_u8),
+                        simd_u16_zero_mask($simd, d0, hi_ff, zero_u8),
+                        simd_u16_zero_mask($simd, d1, hi_ff, zero_u8),
                     ),
                     $simd.u8_or(
-                        simd_u16_eq_mask($simd, s2, target_v, hi_ff, zero_u8),
-                        simd_u16_eq_mask($simd, s3, target_v, hi_ff, zero_u8),
+                        simd_u16_zero_mask($simd, d2, hi_ff, zero_u8),
+                        simd_u16_zero_mask($simd, d3, hi_ff, zero_u8),
                     ),
                 );
                 if $simd.u8_any(any) {
-                    let mut sums = [[0u32; MAX_U32_LANES]; 4];
-                    $simd.u32_store(s0, &mut sums[0]);
-                    $simd.u32_store(s1, &mut sums[1]);
-                    $simd.u32_store(s2, &mut sums[2]);
-                    $simd.u32_store(s3, &mut sums[3]);
+                    let mut diffs = [[0u32; MAX_U32_LANES]; 4];
+                    $simd.u32_store(d0, &mut diffs[0]);
+                    $simd.u32_store(d1, &mut diffs[1]);
+                    $simd.u32_store(d2, &mut diffs[2]);
+                    $simd.u32_store(d3, &mut diffs[3]);
                     for lane in 0..lanes {
-                        for (j, chunk_sums) in sums.iter().enumerate() {
-                            if chunk_sums[lane] == $self.target_sum {
+                        for (j, chunk_diffs) in diffs.iter().enumerate() {
+                            if chunk_diffs[lane] == 0 {
                                 let mut digest = [0u8; MAX_N];
                                 let mut row = [0u32; MAX_U32_LANES];
                                 let base_w = j * 4;
@@ -729,19 +818,19 @@ macro_rules! impl_blake3_grind_body {
             loop {
                 m[15] = $simd.u32_add($simd.u32_splat(block_ctr_base), lane_offsets);
                 let out = $xof_fn::<S, 8>($simd, &r0_cols, &key, &m);
-                let s0 = simd_digit_sums($simd, &out[0..out_words_n], $self.w);
-                let s1 = simd_digit_sums($simd, &out[8..8 + out_words_n], $self.w);
+                let d0 = simd_digit_diff($simd, &out[0..out_words_n], $self.w, target_v);
+                let d1 = simd_digit_diff($simd, &out[8..8 + out_words_n], $self.w, target_v);
                 let any = $simd.u8_or(
-                    simd_u16_eq_mask($simd, s0, target_v, hi_ff, zero_u8),
-                    simd_u16_eq_mask($simd, s1, target_v, hi_ff, zero_u8),
+                    simd_u16_zero_mask($simd, d0, hi_ff, zero_u8),
+                    simd_u16_zero_mask($simd, d1, hi_ff, zero_u8),
                 );
                 if $simd.u8_any(any) {
-                    let mut sums = [[0u32; MAX_U32_LANES]; 2];
-                    $simd.u32_store(s0, &mut sums[0]);
-                    $simd.u32_store(s1, &mut sums[1]);
+                    let mut diffs = [[0u32; MAX_U32_LANES]; 2];
+                    $simd.u32_store(d0, &mut diffs[0]);
+                    $simd.u32_store(d1, &mut diffs[1]);
                     for lane in 0..lanes {
-                        for (j, chunk_sums) in sums.iter().enumerate() {
-                            if chunk_sums[lane] == $self.target_sum {
+                        for (j, chunk_diffs) in diffs.iter().enumerate() {
+                            if chunk_diffs[lane] == 0 {
                                 let mut digest = [0u8; MAX_N];
                                 let mut row = [0u32; MAX_U32_LANES];
                                 let base_w = j * 8;

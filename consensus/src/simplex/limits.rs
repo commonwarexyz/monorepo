@@ -193,13 +193,11 @@ mod tests {
 
     #[test]
     fn widest_encodings_wots_c() {
-        let start_view = u64::MAX - (16 - 1);
         for participants in PARTICIPANTS {
-            check(wots_c::fixture_at::<WotsCBlake3W16, Epoch2p4Roots2, _>(
+            check(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
                 &mut test_rng(),
                 NAMESPACE,
                 participants,
-                start_view,
             ));
         }
     }
