@@ -56,7 +56,7 @@
 //! names (`Array`) to addresses (`Address`).
 //!
 //! On startup, the application supplies the initial set of peers. When the suite follows from a
-//! peer's name (`S: Named<N>`), the [`Oracle`] implements
+//! peer's name (`S: Keyed<N>`), the [`Oracle`] implements
 //! [`AddressableManager`](crate::AddressableManager) which provides two ways to update peer addresses:
 //!
 //! - [`AddressableManager::track`](crate::AddressableManager::track): Track a new peer set at a
@@ -84,7 +84,7 @@
 //! under the suite of the latest set that names it and accepted under the suite of any tracked
 //! set, so two peers that register a new suite at different times stay connected. Addresses
 //! registered through [`AddressableManager::track`](crate::AddressableManager::track) carry the
-//! suite that follows from each peer's name ([`Named`]).
+//! suite that follows from each peer's name ([`Keyed`]).
 //!
 //! A connection keeps running under an older suite while a tracked set registers that suite for
 //! the peer. Once the last such set is evicted, the connection closes. The next dial to the peer

@@ -2,7 +2,7 @@ use super::Reservation;
 use crate::{
     BlockedSubscription, Ingress, PeerSetSubscription, TrackedPeers,
     authenticated::{
-        Named, Suite,
+        Keyed, Suite,
         dialing::Dialable,
         lookup::actors::{peer, tracker::Metadata},
     },
@@ -246,7 +246,7 @@ impl<N: Array> Releaser<N> {
 ///
 /// `S` is the [Upgrader::Suite](commonware_stream::Upgrader::Suite) of the network's handshake.
 /// [`AddressableManager::track`](crate::AddressableManager::track) registers every peer under the
-/// suite that follows from its name ([`Named`]). [`Self::track_suites`] names the suite of each
+/// suite that follows from its name ([`Keyed`]). [`Self::track_suites`] names the suite of each
 /// peer.
 ///
 /// `S` defaults to the suite of a [SakeCups](commonware_stream::SakeCups) network whose peers are
@@ -349,12 +349,12 @@ impl<N: Array, S: Suite> crate::Provider for Oracle<N, S> {
     }
 }
 
-impl<N: Array, S: Named<N>> crate::AddressableManager for Oracle<N, S> {
+impl<N: Array, S: Keyed<N>> crate::AddressableManager for Oracle<N, S> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
         R: Into<TrackedPeers<Map<Self::Name, Address>>> + Send,
     {
-        let peers = peers.into().map(|peer, address| (address, S::named(peer)));
+        let peers = peers.into().map(|peer, address| (address, S::keyed(peer)));
         self.track_suites(index, peers)
     }
 
