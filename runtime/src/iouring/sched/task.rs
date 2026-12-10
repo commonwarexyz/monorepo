@@ -70,12 +70,12 @@
 //! can send it to the global queue, and another worker can steal it.
 
 use super::{
-    mailbox::{Mailbox, Message},
-    pool::Pool,
-    queue,
-    runtime::{Local, Panics},
+    local::Local,
+    pool::{Origin, Pool},
+    sync::UnsafeCell,
     tasks::{Links, Tasks},
 };
+use crate::iouring::panics::Panics;
 use crossbeam_utils::CachePadded;
 use std::{
     future::Future,
@@ -85,40 +85,16 @@ use std::{
     ops::Deref,
     pin::Pin,
     ptr::{self, NonNull},
-    sync::{Arc, Weak},
-    task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker},
+    sync::Weak,
+    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     thread,
 };
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
-        pub use loom::cell::UnsafeCell;
         use loom::sync::atomic::{AtomicUsize, Ordering, fence};
     } else {
         use std::sync::atomic::{AtomicUsize, Ordering, fence};
-
-        /// Wrapper around [`std::cell::UnsafeCell`], replaced by loom's cell in
-        /// loom builds.
-        #[derive(Default)]
-        #[repr(transparent)]
-        pub struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
-
-        impl<T> UnsafeCell<T> {
-            /// Wrap `value`.
-            pub const fn new(value: T) -> Self {
-                Self(std::cell::UnsafeCell::new(value))
-            }
-
-            /// Run `f` with a pointer for reading the value.
-            pub fn with<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
-                f(self.0.get())
-            }
-
-            /// Run `f` with a pointer for writing the value.
-            pub fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
-                f(self.0.get())
-            }
-        }
     }
 }
 
@@ -193,7 +169,7 @@ enum AfterWake {
 /// Transitions exchange with acquire-release ordering, so writes made before a
 /// wake are visible to the poll it causes, and a poll's writes are visible to
 /// the next poll and to teardown. A sleep's poll that skips its timers' lock
-/// relies on the former (see [`super::sleep`]).
+/// relies on the former (see [`super::timers`]).
 struct State(
     /// Lifecycle, cancellation flag, and counted references packed into one word.
     AtomicUsize,
@@ -490,7 +466,7 @@ struct Vtable {
 /// Type-erased front of every task allocation.
 ///
 /// Header pointers passed to the vtable, [`Task::from_raw`], [`Header::links`],
-/// or the waker functions must derive from the pointer `Task::new` leaked,
+/// or the waker functions must derive from the pointer `Task::allocate` leaked,
 /// which every `Task` and task waker carries. A pointer made from a `&Header`
 /// covers only the header, so reaching the rest of the cell or freeing it
 /// through that pointer is undefined behavior, even at the same address.
@@ -604,7 +580,7 @@ impl<F: Future<Output = ()> + Send + 'static> Cell<F> {
     ///
     /// # Safety
     ///
-    /// `header` must point to a `Cell<F>` allocated by [`Task::new`], with
+    /// `header` must point to a `Cell<F>` allocated by [`Task::allocate`], with
     /// the allocation's provenance, that nothing references any more.
     unsafe fn dealloc(header: NonNull<Header>) {
         let cell = header.cast::<Self>();
@@ -617,8 +593,8 @@ impl<F: Future<Output = ()> + Send + 'static> Cell<F> {
         let present = unsafe { cell.as_ref().future.with(|future| (*future).is_some()) };
         assert!(!present, "task freed with its future still present");
 
-        // SAFETY: `Task::new` leaked exactly this box, and the last reference
-        // is gone.
+        // SAFETY: `Task::allocate` leaked exactly this box, and the last
+        // reference is gone.
         drop(unsafe { Box::from_raw(cell.as_ptr()) });
     }
 }
@@ -632,7 +608,7 @@ pub struct Task(
     NonNull<Header>,
 );
 
-// SAFETY: `Task::new` requires `F: Send`, and the header (including its
+// SAFETY: `Task::allocate` requires `F: Send`, and the header (including its
 // `Weak<Pool>`) is `Send + Sync`. Only the thread that wins the running state,
 // clears a nonrunning task, or frees the cell accesses the future, and only the
 // holder of the task's shard lock in the task set accesses its links.
@@ -668,17 +644,61 @@ impl Drop for Task {
             fence(Ordering::Acquire);
 
             // SAFETY: the last reference is gone, so nothing else reaches the
-            // cell, and the vtable frees the allocation `new` made.
+            // cell, and the vtable frees the allocation `allocate` made.
             unsafe { (self.vtable.dealloc)(self.0) };
         }
     }
 }
 
 impl Task {
+    /// Allocate a task run by the pool behind `pool`, insert it into `tasks`,
+    /// then deliver its first runnable. Outside tests this is the only way to
+    /// create a task and deliver its first runnable, so every runnable a worker
+    /// receives belongs to a task that the set accepted first. From that
+    /// insertion on, teardown of the set can clear the task, also before its
+    /// first runnable is delivered or polled. That runnable is then stale and
+    /// is discarded where it turns up.
+    ///
+    /// Returns the new task if the set has closed. The caller clears its
+    /// future outside worker borrows.
+    pub fn register<F>(future: F, tasks: &Tasks, pool: Weak<Pool>) -> Result<(), Self>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (task, runnable) = Self::allocate(future, tasks, pool);
+
+        // The factory runs after the spawn's open check, so the set checks
+        // closure again. Insertion precedes delivery, so a runnable the closed
+        // global queue refuses belongs to a task that teardown clears. A
+        // refused task goes back to its caller to clear, so its runnable may be
+        // discarded.
+        if let Err(task) = tasks.insert(task) {
+            runnable.discard();
+            return Err(task);
+        }
+
+        #[cfg(test)]
+        tests::after_insert();
+
+        runnable.start();
+        Ok(())
+    }
+
+    /// Allocate a task for `tasks` to retain, without retaining it or
+    /// delivering its first runnable, for tests that place runnables
+    /// themselves.
+    #[cfg(test)]
+    pub fn new<F>(future: F, tasks: &Tasks, pool: Weak<Pool>) -> (Self, Runnable)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self::allocate(future, tasks, pool)
+    }
+
     /// Allocate a task for `tasks` to retain, run by the pool behind `pool`,
     /// with its first poll queued. Returns the reference for the set to take
     /// over, and the task's first runnable.
-    pub fn new<F>(future: F, tasks: &Tasks, pool: Weak<Pool>) -> (Self, Runnable)
+    fn allocate<F>(future: F, tasks: &Tasks, pool: Weak<Pool>) -> (Self, Runnable)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -702,14 +722,14 @@ impl Task {
     /// Whether `waker` is a task's waker, whose data pointer is its task's
     /// header.
     ///
-    /// Sleeps use this to match a task waker's identity by its address,
-    /// without the lock that guards their stored waker (see
-    /// [`super::sleep`]). A header outlives every reference to its task. The
-    /// cell is freed only after its last reference is released, by a thread
-    /// that has acquired every earlier release, and the allocator orders a
-    /// free before any later allocation at the same address. So a new task's
-    /// waker can share a consumed waker's identity only after everything that
-    /// preceded the consumption.
+    /// Sleeps use this to match a task waker's identity by its address, without
+    /// the lock that guards their stored waker (see [`super::timers`]). A
+    /// header outlives every reference to its task. The cell is freed only
+    /// after its last reference is released, by a thread that has acquired
+    /// every earlier release, and the allocator orders a free before any later
+    /// allocation at the same address. So a new task's waker can share a
+    /// consumed waker's identity only after everything that preceded the
+    /// consumption.
     pub fn is_waker(waker: &Waker) -> bool {
         ptr::eq(waker.vtable(), &WAKER_VTABLE)
     }
@@ -758,12 +778,14 @@ impl Task {
         let this = ManuallyDrop::new(self);
 
         match this.state.notify_by_value() {
-            AfterWake::Schedule => Runnable(ManuallyDrop::into_inner(this)).schedule(),
+            AfterWake::Schedule => {
+                Runnable(ManuallyDrop::into_inner(this)).schedule();
+            }
             AfterWake::Done => {}
             AfterWake::Dealloc => {
-                // SAFETY: the exchange released the last reference and
-                // acquired every earlier release, so nothing else reaches the
-                // cell, and the vtable frees the allocation `new` made.
+                // SAFETY: the exchange released the last reference and acquired
+                // every earlier release, so nothing else reaches the cell, and
+                // the vtable frees the allocation `allocate` made.
                 unsafe { (this.vtable.dealloc)(this.0) };
             }
         }
@@ -790,9 +812,9 @@ impl Task {
             return;
         }
 
-        // SAFETY: `self` keeps the cell alive and carries the pointer `new`
-        // leaked. The state left IDLE or QUEUED for COMPLETE, so no poll is
-        // running and none can start.
+        // SAFETY: `self` keeps the cell alive and carries the pointer
+        // `allocate` leaked. The state left IDLE or QUEUED for COMPLETE, so no
+        // poll is running and none can start.
         unsafe { (self.vtable.drop_future)(self.0) };
     }
 }
@@ -801,7 +823,7 @@ impl Task {
 ///
 /// A runnable comes only from allocation or from a wake that finds the task
 /// idle, and a pending poll during which a wake arrived hands its own runnable
-/// back. It leaves through [`spawn`](Self::spawn), [`schedule`](Self::schedule),
+/// back. It leaves through its delivery to a worker or the global queue,
 /// [`poll`](Self::poll), or [`discard`](Self::discard).
 ///
 /// A lost runnable leaves its task queued with no runnable to poll it, so a
@@ -810,58 +832,58 @@ impl Task {
 /// only when its task is complete, or when another reference is obliged to
 /// clear the task: the closed task set's, which teardown drains, or the
 /// [`Task`] a refused registration returns to its caller.
-#[must_use = "a runnable must be spawned, scheduled, polled, or discarded"]
+#[must_use = "a runnable must be delivered, polled, or discarded"]
 pub struct Runnable(
     /// Task reference carrying the exclusive right to start its next poll.
     Task,
 );
 
 impl Runnable {
-    /// Deliver a woken task's runnable to the current worker's run queue when
-    /// that worker belongs to the task's pool and is not closing, and to the
-    /// pool's global queue otherwise. Local delivery can still export the
-    /// runnable through an overflow in [`Pool::enqueue`]. The caller must hold
-    /// no `Local` borrow, since scheduling can borrow the current worker.
-    pub fn schedule(self) {
+    /// Deliver the runnable for `origin`, a new task's first or a woken task's.
+    /// When the current worker belongs to the task's pool and is not closing,
+    /// [`Pool::place`] offers the runnable to its run queue: a woken runnable
+    /// is always admitted, a new task's first only when nothing else is queued
+    /// there or the pool has one worker, and an admitted runnable is handed to
+    /// [`Pool::enqueue`], whose documentation says where it ends up. Otherwise,
+    /// or when refused, it goes to the pool's global queue after the borrow,
+    /// and the push wakes a parked worker. The caller must hold no `Local`
+    /// borrow, since delivery can borrow the current worker.
+    #[inline]
+    fn deliver(self, origin: Origin) {
         // Polls and destructors run without the local borrow, so a wake from
         // inside one can take it here. A closing worker polls nothing more, so
         // its wakes go to the global queue. Another worker runs them from
         // there, and once the queue has closed they are discarded.
         let owner = self.0.owner;
-        let refused = Local::with_current(|local| match local {
-            Some(local) if local.serves(owner) => {
-                local.enqueue(self);
-                None
-            }
-            _ => Some(self),
-        });
+        let refused =
+            Local::with_current(
+                |local| match local.and_then(|local| local.seat_for(owner)) {
+                    Some((ready, pool)) => pool.place(ready, origin, self).err(),
+                    None => Some(self),
+                },
+            );
 
+        // Outside the borrow.
         if let Some(runnable) = refused {
             runnable.push_global();
         }
     }
 
-    /// Deliver a new task's first runnable. The current worker keeps it when
-    /// that worker belongs to the task's pool, is not closing, and either has
-    /// nothing else queued or is the pool's only worker. Otherwise it goes to
-    /// the pool's global queue, and the push wakes a parked worker to start it.
-    /// Local delivery can still export the runnable through an overflow in
-    /// [`Pool::enqueue`]. The caller must hold no `Local` borrow.
-    pub fn spawn(self) {
-        let owner = self.0.owner;
-        let refused = Local::with_current(|local| match local {
-            Some(local)
-                if local.serves(owner) && (local.ready().is_empty() || local.workers() == 1) =>
-            {
-                local.enqueue(self);
-                None
-            }
-            _ => Some(self),
-        });
+    /// Deliver a woken task's runnable. Both wakers call this one function.
+    fn schedule(self) {
+        self.deliver(Origin::Wake);
+    }
 
-        if let Some(runnable) = refused {
-            runnable.push_global();
-        }
+    /// Deliver a new task's first runnable. Registration calls this one
+    /// function.
+    fn start(self) {
+        self.deliver(Origin::Spawn);
+    }
+
+    /// Deliver a new task's first runnable, as registration does.
+    #[cfg(test)]
+    pub fn spawn(self) {
+        self.start();
     }
 
     /// Push the runnable into its pool's global queue.
@@ -874,9 +896,7 @@ impl Runnable {
             self.discard();
             return;
         };
-        if let Err(runnable) = pool.push(self) {
-            runnable.discard();
-        }
+        pool.inject(self);
     }
 
     /// Poll the task, containing panics.
@@ -907,9 +927,9 @@ impl Runnable {
             let mut cx = Context::from_waker(&waker);
 
             // SAFETY: the runnable's reference keeps the cell alive, and its
-            // pointer is the one `new` leaked. `start_poll` granted this thread
-            // exclusive access to the future until the state leaves RUNNING or
-            // NOTIFIED below.
+            // pointer is the one `allocate` leaked. `start_poll` granted this
+            // thread exclusive access to the future until the state leaves
+            // RUNNING or NOTIFIED below.
             unsafe { (task.vtable.poll)(task.0, &mut cx) }
         });
 
@@ -1048,157 +1068,46 @@ unsafe fn waker_drop(ptr: *const ()) {
     drop(unsafe { task(ptr) });
 }
 
-thread_local! {
-    /// The data and vtable of the waker that this thread's worker polls its
-    /// root with, `None` while no worker drives a root on this thread.
-    /// Loom runs every modeled thread on one OS thread, so under the loom
-    /// feature the record is visible to all of them, and a model may poll
-    /// with the root's waker only on the thread that installed it.
-    static ROOT: std::cell::Cell<Option<(*const (), &'static RawWakerVTable)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Waker for the root future, which the worker pins on its stack.
-///
-/// A wake must run without a `Local` borrow. It borrows the current worker's
-/// `Local` to compare that worker's mailbox with its own, and on the owning
-/// worker borrows it mutably to mark the root ready.
-pub struct RootWaker {
-    /// Worker polling the root, without extending its lifetime.
-    mailbox: Weak<Mailbox>,
-}
-
-impl RootWaker {
-    /// Allocate a waker that notifies the root of the worker behind `mailbox`.
-    pub fn new(mailbox: Weak<Mailbox>) -> Arc<Self> {
-        Arc::new(Self { mailbox })
-    }
-
-    /// Record `waker` as the one that this thread's worker polls its root
-    /// with, until the returned scope drops. `waker` must be built from that
-    /// worker's [`RootWaker`], and the worker must poll its root only inside
-    /// the scope. Panics if this thread already holds a record.
-    pub fn install(waker: &Waker) -> RootScope<'_> {
-        assert!(ROOT.get().is_none(), "nested io_uring root scope");
-        ROOT.set(Some((waker.data(), waker.vtable())));
-        RootScope(PhantomData)
-    }
-
-    /// Whether `waker` is the one that this thread's worker polls its root
-    /// with, which holds only inside that worker's [`RootScope`], for the
-    /// recorded waker and its clones.
-    ///
-    /// Sleeps use this, as they use [`Task::is_waker`], to match a waker's
-    /// identity by its address without the lock that guards their stored
-    /// waker (see [`super::sleep`]). A root waker's data is the shared
-    /// allocation of its [`RootWaker`], which serves one root for life and
-    /// which every clone keeps alive. That allocation is freed only after its
-    /// last reference is released, by a thread that has acquired every
-    /// earlier release, and the allocator orders a free before any later
-    /// allocation at the same address. So another waker can share a consumed
-    /// clone's identity only after everything that preceded the consumption.
-    ///
-    /// A wake of this waker also orders the root poll that it schedules after
-    /// itself, as a task's wake does through its state, although a root has
-    /// none. The scope's thread alone polls the root and marks it ready. A
-    /// wake on that thread sets the root's flag in [`Local`]. A wake on any
-    /// other thread sends [`Message::WakeRoot`] under the lock of the
-    /// worker's mailbox, and the scope's thread takes the message under the
-    /// same lock before it sets the flag. A poll on that thread with this
-    /// waker therefore either follows the take, and observes everything that
-    /// the waking thread wrote before the wake, or precedes it, and the
-    /// worker polls the root again afterwards unless it stops driving the
-    /// root first. A worker that has stopped ignores or discards the wake,
-    /// and its scope has ended, so no poll matches this waker any more.
-    #[inline]
-    pub fn is_current(waker: &Waker) -> bool {
-        ROOT.get().is_some_and(|(data, vtable)| {
-            ptr::eq(waker.data(), data) && ptr::eq(waker.vtable(), vtable)
-        })
-    }
-}
-
-/// The record of a thread's root waker (see [`RootWaker::install`]), cleared
-/// on drop.
-#[must_use = "the record ends when the scope drops"]
-pub struct RootScope<'a>(
-    /// Borrows the waker, so that its allocation outlives the record, and
-    /// keeps the scope on the thread that holds the record.
-    PhantomData<(&'a Waker, *const ())>,
-);
-
-impl Drop for RootScope<'_> {
-    fn drop(&mut self) {
-        ROOT.set(None);
-    }
-}
-
-impl Wake for RootWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if let Some(local) = Local::owner(&self.mailbox) {
-            let mut local = local.borrow_mut();
-
-            // Local wakes update readiness without a mailbox round trip.
-            if !local.closing {
-                local.root_ready = true;
-            }
-
-            return;
-        }
-
-        if let Some(mailbox) = self.mailbox.upgrade() {
-            // Sleeps rely on the inbox lock here to order the root's next
-            // poll after this thread's writes (see `RootWaker::is_current`).
-            let _ = mailbox.send(Message::WakeRoot);
-        }
-    }
-}
-
-/// One pool worker's run queue, the [`queue::Owner`] of a bounded
-/// [`LocalQueue`] in the pool. Only that worker pushes into it and pops from
-/// it, and the pool's other workers steal from it.
-///
-/// [`LocalQueue`]: super::pool::LocalQueue
-pub type Ready = queue::Owner<Runnable>;
-
-impl Ready {
-    /// Discard every unclaimed runnable at teardown. One under a thief's claim
-    /// is left to the thief.
-    ///
-    /// The task set is closed, so teardown clears each runnable's task or
-    /// already has. Releasing these references runs no user code.
-    pub fn discard(&mut self) {
-        while let Some(runnable) = self.pop() {
-            runnable.discard();
-        }
-    }
-}
-
 /// Task lifecycle, reference, layout, and destruction contracts, also run by Miri.
 #[cfg(test)]
 #[commonware_macros::test_group("miri")]
 pub mod tests {
     use super::*;
     use crate::{
-        iouring::{pool::LocalQueue, queue::Push},
+        iouring::sched::{
+            queue::Push,
+            queues::{LocalQueue, Ready},
+        },
         utils::extract_panic_message,
     };
     use commonware_utils::sync::Mutex;
     use std::{
+        cell::RefCell,
         future::{pending, poll_fn},
         marker::PhantomPinned,
         panic::{AssertUnwindSafe, catch_unwind},
         ptr,
         sync::{
-            Barrier,
+            Arc, Barrier,
             atomic::{AtomicUsize, Ordering},
         },
         thread,
     };
+
+    thread_local! {
+        /// Callback run once by this thread's next registration, after the set
+        /// retains the task and before its first runnable is delivered.
+        pub static AFTER_INSERT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Run the callback a test installed for the window between retention and
+    /// delivery of the first runnable.
+    pub fn after_insert() {
+        // A spawn from a TLS destructor can run after this key is destroyed.
+        if let Some(callback) = AFTER_INSERT.try_with(RefCell::take).ok().flatten() {
+            callback();
+        }
+    }
 
     /// Record when a task's captured state is destroyed.
     struct DropCount(Arc<AtomicUsize>);
@@ -1413,7 +1322,7 @@ pub mod tests {
             let set = Tasks::new(1);
             let (task, runnable) = Task::new(future, &set, Weak::new());
             let cell = task.as_ptr().cast::<Cell<F>>();
-            // SAFETY: the task's reference keeps the cell alive, and `new`
+            // SAFETY: the task's reference keeps the cell alive, and `allocate`
             // leaked a `Cell<F>` at this pointer.
             let expected = unsafe { ptr::addr_of!((*cell.as_ptr()).links) };
             // SAFETY: the task's reference keeps the cell alive.
@@ -1686,7 +1595,7 @@ pub mod tests {
 
         // The set retains the task, and its first runnable goes to the global
         // queue.
-        assert!(set.register(pending(), Arc::downgrade(&pool)).is_ok());
+        assert!(Task::register(pending(), &set, Arc::downgrade(&pool)).is_ok());
         assert_eq!(set.live(), 1);
         let mut runnables = scheduled(&pool);
         assert_eq!(runnables.len(), 1);
@@ -1697,10 +1606,10 @@ pub mod tests {
         // A closed queue or a dropped pool discards the runnable, and the set
         // keeps the task until teardown clears it.
         pool.close();
-        assert!(set.register(pending(), Arc::downgrade(&pool)).is_ok());
+        assert!(Task::register(pending(), &set, Arc::downgrade(&pool)).is_ok());
         let gone = Arc::downgrade(&pool);
         drop(pool);
-        assert!(set.register(pending(), gone).is_ok());
+        assert!(Task::register(pending(), &set, gone).is_ok());
         assert_eq!(set.live(), 3);
 
         // Closing hands out each task with the set's reference as its only
@@ -1709,11 +1618,12 @@ pub mod tests {
         assert_eq!(retained.len(), 3);
         assert!(retained.iter().all(|task| refs(task) == 1));
         let guard = DropCount(drops.clone());
-        let registered = set.register(
+        let registered = Task::register(
             async move {
                 let _guard = guard;
                 pending::<()>().await;
             },
+            &set,
             Weak::new(),
         );
         let Err(rejected) = registered else {
@@ -2088,16 +1998,19 @@ pub mod tests {
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
     use super::{
-        AfterPending, AfterPoll, Panics, Pool, REF_ONE, REFS, Ready, Runnable, State, Task, Tasks,
+        AfterPending, AfterPoll, Panics, Pool, REF_ONE, REFS, Runnable, State, Task, Tasks,
         tests::queue,
     };
     use crate::iouring::{
-        idle::{
-            Park, Searcher,
-            tests::{WakePoint, on_wake_point},
+        engine::park::Parker,
+        sched::{
+            idle::{
+                Park, Searcher,
+                tests::{WakePoint, on_wake_point},
+            },
+            queue::{CAPACITY, STEALABLE},
+            queues::Ready,
         },
-        park::Parker,
-        queue::{CAPACITY, STEALABLE},
     };
     use loom::{
         sync::{
@@ -2782,7 +2695,7 @@ mod loom_tests {
                     reach(&gate, 2);
                     await_stage(&gate, 3);
                     assert_eq!(pool.idle().search_count(), 2);
-                    pool.kick();
+                    pool.idle().kick();
                     assert!(pool.idle().is_idle(3));
                 }
             });
@@ -3188,7 +3101,7 @@ mod loom_tests {
                 let pool = std::sync::Arc::downgrade(&pool);
                 let future = pending(&drops);
                 move || {
-                    if let Err(task) = set.register(future, pool) {
+                    if let Err(task) = Task::register(future, &set, pool) {
                         task.clear();
                     }
                 }

@@ -10,6 +10,9 @@ permissions:
 jobs:
   All:
     runs-on: ubuntu-latest
+    # The crates.io token belongs to the publish environment, which only main may use. A copy of
+    # this workflow on any other branch does not get it.
+    environment: publish
     # Verify each package in the view consumers build. RUSTFLAGS replaces the rustflags in
     # .cargo/config.toml, which would otherwise let a package that depends on WIP code pass.
     env:

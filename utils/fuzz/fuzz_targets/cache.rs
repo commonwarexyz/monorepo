@@ -1,7 +1,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use commonware_utils::cache::Cache;
+use commonware_utils::cache::{Cache, SlotEntry};
 use libfuzzer_sys::fuzz_target;
 use std::{
     collections::{HashMap, HashSet},
@@ -100,7 +100,11 @@ fn run(plan: Plan) {
                 let before: Vec<Option<u8>> =
                     (0..cap).map(|slot| cache.key_at(slot).copied()).collect();
                 let len = cache.len();
-                let (slot, stored, prior) = cache.get_or_insert_mut_with_prior_key(k, || v);
+                let SlotEntry {
+                    slot,
+                    value: stored,
+                    prior,
+                } = cache.get_or_insert_mut_with_prior_key(k, || v);
                 *stored = v;
                 assert_eq!(prior, before[slot]);
                 assert_eq!(cache.key_at(slot), Some(&k));

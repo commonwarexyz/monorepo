@@ -1,23 +1,30 @@
-//! Runtime configuration, task placement, worker reservations, pool, search
-//! and park, and cleanup tests, with hooks that pause a pool worker at a point
-//! of its park or at an overflow of its run queue.
+//! Runtime configuration, task placement, worker reservations, pool, search and
+//! park, and cleanup tests, with hooks that pause a pool worker at a point of
+//! its park.
 
 use super::{
     super::{
-        driver::{
-            MAX_FLUSHES,
-            tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
+        engine::{
+            driver::{
+                MAX_FLUSHES,
+                tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
+            },
+            park::{Unparker, tests::waiting},
+            request::{RecvRequest, Request, RequestOutput, SyncRequest},
+            waiter::{Observer, WaiterId},
         },
-        idle::tests::{WakePoint, on_wake_point},
         operation::{Operation, start_sync},
-        park::{Unparker, tests::waiting},
-        queue::CAPACITY,
-        request::{RecvRequest, Request, RequestOutput, SyncRequest},
+        sched::{
+            idle::tests::{WakePoint, on_wake_point},
+            pool::tests::on_next_overflow,
+            queue::CAPACITY,
+            task::{
+                Task,
+                tests::{AFTER_INSERT, cancelled},
+            },
+            timers,
+        },
         slab::Id,
-        sleep,
-        task::{Task, tests::cancelled},
-        tasks::tests::AFTER_INSERT,
-        waiter::{Observer, WaiterId},
         wheel::BUDGET,
     },
     *,
@@ -27,7 +34,7 @@ use crate::{
     Resolver as _, Runner as _, Sink as _, Storage as _, Stream as _, WriteOptions,
     utils::{extract_panic_message, reschedule},
 };
-use commonware_utils::sync::OwnedAsyncMutexGuard;
+use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{
     FutureExt,
     executor::block_on,
@@ -43,8 +50,9 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     panic::panic_any,
     process::Command,
+    ptr,
     sync::{
-        OnceLock,
+        OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -402,12 +410,26 @@ thread_local! {
     /// Whether this thread's worker offered, in its current turn, to defer
     /// kernel service to its wait, and whether its service deferred it.
     static KERNEL_SERVICE: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+
+    /// Turns of this thread's worker that have run their own service, the
+    /// current one included once it has.
+    static TURN: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Record whether the calling worker's current turn offered to defer kernel
-/// service to its wait, and whether its service deferred it.
+/// Record that the calling worker's current turn ran its own service, whether
+/// the turn offered to defer kernel service to its wait, and whether that
+/// service deferred it. A catch-up service is not recorded, so it belongs to
+/// the turn that owed it.
 pub fn record_kernel_service(offered: bool, deferred: bool) {
     KERNEL_SERVICE.set((offered, deferred));
+    TURN.set(TURN.get() + 1);
+}
+
+/// The calling worker's current turn, counted from one at each turn's own
+/// service. The turn's polls come before that service, so they still read the
+/// turn before.
+fn turn() -> usize {
+    TURN.get()
 }
 
 /// Whether the calling worker's current turn offered to defer kernel service
@@ -437,7 +459,8 @@ pub enum ParkPoint {
 /// the worker's index, and the point.
 type ParkHook = (usize, u32, ParkPoint, Box<dyn FnOnce() + Send>);
 
-/// Whether a park hook was ever installed, so parks otherwise skip the lock.
+/// Whether a park hook is installed, so parks otherwise skip the lock. Set and
+/// cleared under the hook list's lock.
 static PARK_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Callbacks each run once by one pool worker at one point of its park.
@@ -448,9 +471,8 @@ static PARK_HOOKS: Mutex<Vec<ParkHook>> = Mutex::new(Vec::new());
 /// any borrow of the worker's local state, so it may borrow that state or
 /// install another hook.
 fn on_next_park(pool: &Pool, index: u32, point: ParkPoint, hook: impl FnOnce() + Send + 'static) {
-    PARK_HOOKS
-        .lock()
-        .push((ptr::from_ref(pool).addr(), index, point, Box::new(hook)));
+    let mut hooks = PARK_HOOKS.lock();
+    hooks.push((ptr::from_ref(pool).addr(), index, point, Box::new(hook)));
     PARK_HOOKS_ARMED.store(true, Ordering::Release);
 }
 
@@ -463,23 +485,36 @@ pub fn when_current_worker_waits(hook: impl FnOnce() + Send + 'static) {
         panic!("only a pool worker waits idle");
     };
 
-    on_next_park(&local.shared.pool, index, ParkPoint::BeforeWait, hook);
+    on_next_park(local.pool(), index, ParkPoint::BeforeWait, hook);
 }
 
-/// Remove the hook installed for this worker at this point of its park, if
-/// any, and run it once the hook list is unlocked. The caller holds no borrow
-/// of the worker's local state.
-pub fn at_park(pool: &Pool, index: u32, point: ParkPoint) {
+/// Remove the hook installed for the calling pool worker at this point of its
+/// park, if any, and run it once the hook list is unlocked and the worker's
+/// local state is no longer borrowed. The caller holds no borrow of that state.
+/// Does nothing on a dedicated worker.
+pub fn at_park(point: ParkPoint) {
     if !PARK_HOOKS_ARMED.load(Ordering::Acquire) {
         return;
     }
-    let key = ptr::from_ref(pool).addr();
     let hook = {
+        let local = Local::current().expect("a park hook runs on a worker");
+        let local = local.borrow();
+        let Role::Pool(index) = local.role() else {
+            return;
+        };
+        let key = ptr::from_ref(local.pool()).addr();
         let mut hooks = PARK_HOOKS.lock();
-        hooks
+        let hook = hooks
             .iter()
             .position(|hook| hook.0 == key && hook.1 == index && hook.2 == point)
-            .map(|at| hooks.swap_remove(at).3)
+            .map(|at| hooks.swap_remove(at).3);
+
+        // Under the lock, so a concurrent registration sets the flag after this
+        // clears it.
+        if hooks.is_empty() {
+            PARK_HOOKS_ARMED.store(false, Ordering::Release);
+        }
+        hook
     };
     if let Some(hook) = hook {
         hook();
@@ -490,47 +525,6 @@ thread_local! {
     /// Callback run once by this thread's runner after the pool has closed and
     /// before the supervision tree is aborted.
     static BEFORE_ABORT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-}
-
-/// A callback for a pool's next run queue overflow, keyed by the pool's
-/// address.
-type OverflowHook = (usize, Box<dyn FnOnce() + Send>);
-
-/// Whether an overflow hook was ever installed, so overflows otherwise skip
-/// the lock.
-static OVERFLOW_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
-
-/// Callbacks each run once by the worker whose run queue overflows next.
-static OVERFLOW_HOOKS: Mutex<Vec<OverflowHook>> = Mutex::new(Vec::new());
-
-/// Run `hook` when a run queue of `pool` next overflows, after it hands over
-/// its newest half and before the batch reaches the global queue. The hook runs
-/// on the overflowing worker's thread once the hook list is unlocked, but while
-/// that worker's local state is borrowed, so it must not reach that state.
-fn on_next_overflow(pool: &Pool, hook: impl FnOnce() + Send + 'static) {
-    OVERFLOW_HOOKS
-        .lock()
-        .push((ptr::from_ref(pool).addr(), Box::new(hook)));
-    OVERFLOW_HOOKS_ARMED.store(true, Ordering::Release);
-}
-
-/// Remove the hook installed for this pool's next overflow, if any, and run it
-/// once the hook list is unlocked.
-pub fn before_overflow(pool: &Pool) {
-    if !OVERFLOW_HOOKS_ARMED.load(Ordering::Acquire) {
-        return;
-    }
-    let key = ptr::from_ref(pool).addr();
-    let hook = {
-        let mut hooks = OVERFLOW_HOOKS.lock();
-        hooks
-            .iter()
-            .position(|hook| hook.0 == key)
-            .map(|at| hooks.swap_remove(at).1)
-    };
-    if let Some(hook) = hook {
-        hook();
-    }
 }
 
 /// Whether worker `index` of `pool` is published idle and waits for a wake,
@@ -835,6 +829,24 @@ impl ArcWake for WakeAndWait {
     }
 }
 
+/// A callback that records the thread it starts on and that thread's turn, then
+/// runs `then`.
+struct InTurn {
+    /// Where the callback started, once it has.
+    started: Mutex<Option<(ThreadId, usize)>>,
+    /// The callback proper.
+    then: Arc<WakeAndWait>,
+}
+
+impl ArcWake for InTurn {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.started
+            .lock()
+            .get_or_insert((thread::current().id(), turn()));
+        ArcWake::wake_by_ref(&this.then);
+    }
+}
+
 /// Wakes the recorded tasks it holds when dropped, then waits a bounded time
 /// for one of them to run, recording whether it did. It never panics, since
 /// it runs while its worker unwinds.
@@ -913,15 +925,24 @@ enum CatchUp {
     AfterSearch,
 }
 
-/// A worker returns its search count before the catch-up service at `catch_up`,
-/// because its callbacks run user code.
+/// A worker that goes round again at `catch_up` runs the kernel service its
+/// turn deferred before its next polls, and returns its search count before
+/// that catch-up service, because its callbacks run user code.
 ///
 /// Worker one, holding a count and with a receive pending in its io_uring ring,
 /// reaches the service with a timer, already due, that a hook registers after
-/// the turn's own service, so only the catch-up service collects it. The
-/// timer's callback wakes two idle tasks into worker one's run queue and blocks
-/// until worker two, parked, has run one of them, while the root holds worker
-/// zero. A count held across the callback would keep worker two asleep.
+/// the turn's own service, so on worker one only the catch-up service can
+/// collect it in this turn, although a peer can rescue it first. The timer's
+/// callback wakes two idle tasks into worker one's run queue and blocks until
+/// worker two, parked, has run one of them, while the root holds worker zero. A
+/// count held across the callback would keep worker two asleep.
+///
+/// The hook also checks that the turn deferred its kernel service, and the
+/// callback must start in that same turn. A worker that went round without the
+/// catch-up would poll first and collect the timer in its next turn's own
+/// service. Returning the count wakes worker two, which can rescue the timer
+/// before worker one's catch-up reaches it. The callback then starts on worker
+/// two, and that run says nothing about the catch-up.
 fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
     Runner::new(config().with_worker_threads(3)).start(|context| async move {
         let pool = context.shared.pool.clone();
@@ -931,6 +952,11 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         let backlog = Recorded::spawn(&context, 2);
         let woken = Recorded::spawn(&context, 2);
         let trigger = WakeAndWait::new(&woken);
+        let callback = Arc::new(InTurn {
+            started: Mutex::new(None),
+            then: trigger.clone(),
+        });
+        let owed = Arc::new(Mutex::new(None));
         every_worker_waits(&pool).await;
 
         // Worker one holds a receive in its io_uring ring, so its idle turns
@@ -957,18 +983,26 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         );
 
         // Register a timer on worker one after the turn's own service, already
-        // due when it is inserted, so only the catch-up service collects it.
+        // due when it is inserted, so on worker one only the catch-up service
+        // can collect it in this turn, although a peer can rescue it first. The
+        // turn deferred its kernel service to the wait it will not reach, so it
+        // owes the catch-up.
         let register = {
-            let trigger = trigger.clone();
+            let (callback, owed) = (callback.clone(), owed.clone());
             move || {
-                let waker = waker(trigger);
+                assert_eq!(
+                    kernel_service(),
+                    (true, true),
+                    "the turn must defer its kernel service"
+                );
+                *owed.lock() = Some((thread::current().id(), turn()));
+                let waker = waker(callback);
                 let local = Local::current().unwrap();
                 {
                     let mut local = local.borrow_mut();
-                    let at = local.timers.insert_due(waker);
-                    local.timers_next = local.timers_next.min(at);
+                    local.timers_mut().insert_due(waker);
                 }
-                assert!(local.borrow().deferred.is_empty());
+                assert!(!local.borrow().has_deferred());
             }
         };
         match catch_up {
@@ -1024,6 +1058,18 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
 
         // The root stays in its poll until the callback has finished.
         spin_until(|| trigger.is_done(), "the callback must finish");
+
+        // The catch-up service collected the timer in the turn that owed it, so
+        // before worker one polled again, unless a peer rescued the timer first
+        // and ran the callback on its own thread.
+        let (owner_thread, owed_turn) = owed.lock().expect("worker one must register the timer");
+        let (ran_thread, started_turn) = callback.started.lock().expect("the callback must start");
+        if ran_thread == owner_thread {
+            assert_eq!(
+                started_turn, owed_turn,
+                "the catch-up service must run in the turn that owes it"
+            );
+        }
         for task in backlog.tasks.into_iter().chain(woken.tasks) {
             task.await.unwrap();
         }
@@ -2507,8 +2553,7 @@ fn test_service_error_preserves_completions_before_cleanup() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         Runner::new(config()).start(|_| async move {
             *operation.lock() = Some(Operation::register(request));
-            let _fault =
-                fail_after_completion(Local::current().unwrap().borrow().driver.as_ref().unwrap());
+            let _fault = fail_after_completion(Local::current().unwrap().borrow().driver());
 
             // Keep the observer alive beyond root destruction so cleanup must
             // preserve its terminal resources before closing local observation.
@@ -2723,12 +2768,12 @@ fn test_shutdown_cancels_tasks_before_destruction() {
                         let pool = Arc::downgrade(&shared.pool);
                         if matches!(placement, Placement::Foreign) {
                             thread::spawn(move || {
-                                assert!(shared.tasks.register(future, pool).is_ok())
+                                assert!(Task::register(future, &shared.tasks, pool).is_ok())
                             })
                             .join()
                             .unwrap();
                         } else {
-                            assert!(shared.tasks.register(future, pool).is_ok());
+                            assert!(Task::register(future, &shared.tasks, pool).is_ok());
                         }
 
                         handles.push(handle);
@@ -2892,7 +2937,7 @@ fn test_teardown_drops_every_future_before_closing_timers() {
             // still registered unless teardown has already closed its timers.
             let local = Local::current().expect("future dropped off its worker");
 
-            if !local.borrow().timers.is_closed() {
+            if !local.borrow().timers().shared().is_closed() {
                 self.early.fetch_add(1, Ordering::Relaxed);
             }
 
@@ -3356,9 +3401,7 @@ fn test_callback_generated_work_prevents_parking() {
                 Local::current()
                     .unwrap()
                     .borrow_mut()
-                    .deferred
-                    .drops
-                    .push(Waker::from(Arc::new(Self {
+                    .defer_drop(Waker::from(Arc::new(Self {
                         remaining: self.remaining - 1,
                         work: Some(work),
                     })));
@@ -3406,7 +3449,7 @@ fn test_callback_generated_work_prevents_parking() {
 
                                 // Longer chains leave a fresh batch after both normal
                                 // callback passes. All progress is local to this worker.
-                                local.deferred.drops.push(Waker::from(Arc::new(Callback {
+                                local.defer_drop(Waker::from(Arc::new(Callback {
                                     remaining,
                                     work: Some(work),
                                 })));
@@ -3478,119 +3521,110 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
     // or the watchdog releases it.
     let (directory, file) = make_file("cleanup_released_wakers");
     let permit = Arc::new(Mutex::new(Some(
-        file.durability.clone().try_lock_owned().unwrap(),
+        file.gate().clone().try_lock_owned().unwrap(),
     )));
     let released = Arc::new(AtomicBool::new(false));
-    let waited = Runner::new(config().with_worker_threads(1)).start(|_| async {
-        // Two sleeps wait on worker zero's timers. Dropping the first releases
-        // a waker that drops the second, whose waker releases the permit.
-        let last = Waker::from(Arc::new(ReleasePermit {
-            permit: permit.clone(),
-            released: released.clone(),
-        }));
+    let waited = Runner::new(config().with_worker_threads(1)).start(|context| {
+        let shared = context.shared;
+        async {
+            // Two sleeps wait on worker zero's timers. Dropping the first
+            // releases a waker that drops the second, whose waker releases the
+            // permit.
+            let last = Waker::from(Arc::new(ReleasePermit {
+                permit: permit.clone(),
+                released: released.clone(),
+            }));
 
-        let mut second = Sleep::new(Duration::from_secs(60));
-        assert!(
-            Pin::new(&mut second)
-                .poll(&mut TaskContext::from_waker(&last))
-                .is_pending()
-        );
-
-        drop(last);
-        let middle = Waker::from(Arc::new(DropSleep(Mutex::new(Some(second)))));
-        let mut first = Sleep::new(Duration::from_secs(60));
-        assert!(
-            Pin::new(&mut first)
-                .poll(&mut TaskContext::from_waker(&middle))
-                .is_pending()
-        );
-
-        drop(middle);
-
-        // A dedicated worker retains a sync that waits for the permit, then
-        // cleans up with the first sleep's drop in its callback batch.
-        let shared = Local::current().unwrap().borrow().shared.clone();
-        let file = file.clone();
-        let permit = permit.clone();
-        let released = released.clone();
-        thread::spawn(move || {
-            let (mut worker, output) = Worker::run(
-                shared,
-                Role::Dedicated,
-                Parker::new(),
-                || async {
-                    let local = Local::current().unwrap();
-                    let mut local = local.borrow_mut();
-                    let Local {
-                        driver,
-                        now,
-                        deferred,
-                        ..
-                    } = &mut *local;
-                    driver.as_mut().unwrap().admit(
-                        Request::Sync(SyncRequest::new(file)),
-                        Observer::Orphaned,
-                        *now,
-                        deferred,
-                    );
-                },
-                None,
-            )
-            .unwrap();
-
-            assert!(output.is_some());
-
-            // Queue the ring wait against a fresh observation and run the
-            // startup task work, so the only wake left for a blocking wait is
-            // the permit's release.
-            worker.service(false);
-            let seen = worker.parker.observe();
-            let parked = worker.local.borrow_mut().driver.as_mut().unwrap().park(
-                &worker.parker,
-                seen,
-                Some(Instant::now()),
+            let mut second = Sleep::new(Duration::from_secs(60));
+            assert!(
+                Pin::new(&mut second)
+                    .poll(&mut TaskContext::from_waker(&last))
+                    .is_pending()
             );
-            parked.unwrap();
-            worker.service(false);
 
-            {
-                let local = worker.local.borrow();
-                let driver = local.driver.as_ref().unwrap();
-                assert!(!driver.is_empty());
-                assert!(!driver.has_pending_submissions());
-            }
+            drop(last);
+            let middle = Waker::from(Arc::new(DropSleep(Mutex::new(Some(second)))));
+            let mut first = Sleep::new(Duration::from_secs(60));
+            assert!(
+                Pin::new(&mut first)
+                    .poll(&mut TaskContext::from_waker(&middle))
+                    .is_pending()
+            );
 
-            worker
-                .local
-                .borrow_mut()
-                .deferred
-                .drops
-                .push(Waker::from(Arc::new(DropSleep(Mutex::new(Some(first))))));
+            drop(middle);
 
-            // Without the release, cleanup would wait for the sync forever.
-            // Free the permit after a generous delay so a failure ends.
-            let watchdog = thread::spawn(move || {
-                let deadline = Instant::now() + TEST_TIMEOUT;
+            // A dedicated worker retains a sync that waits for the permit, then
+            // cleans up with the first sleep's drop in its callback batch.
+            let file = file.clone();
+            let permit = permit.clone();
+            let released = released.clone();
+            thread::spawn(move || {
+                let (mut worker, output) = Worker::run(
+                    shared,
+                    Role::Dedicated,
+                    Parker::new(),
+                    || async {
+                        Local::current()
+                            .unwrap()
+                            .borrow_mut()
+                            .admit(Request::Sync(SyncRequest::new(file)), Observer::Orphaned);
+                    },
+                    None,
+                )
+                .unwrap();
 
-                while !released.load(Ordering::SeqCst) {
-                    if Instant::now() >= deadline {
-                        drop(permit.lock().take());
-                        return false;
-                    }
+                assert!(output.is_some());
 
-                    thread::sleep(Duration::from_millis(1));
+                // Queue the ring wait against a fresh observation and run the
+                // startup task work, so the only wake left for a blocking wait
+                // is the permit's release.
+                worker.service(false);
+                let seen = worker.parker.observe();
+                let parked =
+                    worker
+                        .local
+                        .borrow_mut()
+                        .park(&worker.parker, seen, Some(Instant::now()));
+                parked.unwrap();
+                worker.service(false);
+
+                {
+                    let local = worker.local.borrow();
+                    let driver = local.driver();
+                    assert!(!driver.is_empty());
+                    assert!(!driver.has_pending_submissions());
                 }
 
-                true
-            });
+                worker
+                    .local
+                    .borrow_mut()
+                    .defer_drop(Waker::from(Arc::new(DropSleep(Mutex::new(Some(first))))));
 
-            worker.cleanup();
+                // Without the release, cleanup would wait for the sync forever.
+                // Free the permit after a generous delay so a failure ends.
+                let watchdog = thread::spawn(move || {
+                    let deadline = Instant::now() + TEST_TIMEOUT;
 
-            assert!(worker.take_panic().is_none());
-            watchdog.join().unwrap()
-        })
-        .join()
-        .unwrap()
+                    while !released.load(Ordering::SeqCst) {
+                        if Instant::now() >= deadline {
+                            drop(permit.lock().take());
+                            return false;
+                        }
+
+                        thread::sleep(Duration::from_millis(1));
+                    }
+
+                    true
+                });
+
+                worker.cleanup();
+
+                assert!(worker.take_panic().is_none());
+                watchdog.join().unwrap()
+            })
+            .join()
+            .unwrap()
+        }
     });
 
     // Remove the file, then check that a released waker, not the watchdog,
@@ -3625,7 +3659,7 @@ fn test_final_callbacks_finish_before_tls_removal() {
     impl Drop for Callback {
         fn drop(&mut self) {
             let local = Local::current().expect("callback ran after TLS removal");
-            assert!(local.try_borrow_mut().unwrap().closing);
+            assert!(local.try_borrow_mut().unwrap().is_closing());
 
             // Public callbacks cannot register another timer on a closed worker.
             let mut sleep = Sleep::new(Duration::from_secs(60));
@@ -4125,9 +4159,7 @@ fn test_remote_driver_failure_interrupts_root_even_when_task_panics_are_caught()
             |context| async move {
                 keeper.keep(&context);
                 let _ = spawn_elsewhere(&context, async move {
-                    let _fault = fail_after_completion(
-                        Local::current().unwrap().borrow().driver.as_ref().unwrap(),
-                    );
+                    let _fault = fail_after_completion(Local::current().unwrap().borrow().driver());
                     Operation::register(request).await.unwrap();
                     pending::<()>().await;
                 });
@@ -4617,7 +4649,7 @@ fn test_expiry_backlog_keeps_pace_with_long_polls() {
                     polls.fetch_add(1, Ordering::Relaxed);
 
                     if drained.load(Ordering::Relaxed) {
-                        let current = sleep::tests::turn();
+                        let current = timers::tests::turn();
                         run = if current == turn { run + 1 } else { 1 };
                         turn = current;
                         longest = longest.max(run);
@@ -4787,7 +4819,7 @@ fn test_deadline_backlog_keeps_pace_with_long_polls() {
                         let in_flight = || {
                             let local = Local::current().unwrap();
                             let local = local.borrow();
-                            in_flight(local.driver.as_ref().unwrap())
+                            in_flight(local.driver())
                         };
                         while in_flight() < REQUESTS {
                             assert!(Instant::now() < deadline, "the storm missed its deadline");
@@ -4904,7 +4936,7 @@ fn test_deadline_backlog_keeps_pace_with_extra_completions() {
                     let in_flight = || {
                         let local = Local::current().unwrap();
                         let local = local.borrow();
-                        in_flight(local.driver.as_ref().unwrap())
+                        in_flight(local.driver())
                     };
                     while in_flight() < REQUESTS + EXTRA {
                         assert!(Instant::now() < deadline, "the storm missed its deadline");
@@ -5282,7 +5314,7 @@ fn test_claim_without_mail_takes_nothing_and_keeps_kernel_service_deferred() {
 #[test]
 fn test_permit_released_after_drive_service_is_polled_before_waiting() {
     let (directory, file) = make_file("drive_permit");
-    let permit = file.durability.clone().try_lock_owned().unwrap();
+    let permit = file.gate().clone().try_lock_owned().unwrap();
     let rescued = Arc::new(AtomicBool::new(false));
     Runner::new(config()).start({
         let rescued = rescued.clone();
@@ -5325,7 +5357,7 @@ fn test_permit_released_after_drive_service_is_polled_before_waiting() {
 #[test]
 fn test_permit_released_after_cleanup_service_is_polled_before_waiting() {
     let (directory, file) = make_file("cleanup_permit");
-    let permit = file.durability.clone().try_lock_owned().unwrap();
+    let permit = file.gate().clone().try_lock_owned().unwrap();
     let rescued = Arc::new(AtomicBool::new(false));
     let (stopped, progress) = mpsc::channel();
     let watchdog = Arc::new(Mutex::new(None));
@@ -5396,10 +5428,7 @@ fn test_wake_from_a_destructor_during_teardown_leaves_no_runnable() {
                 });
                 let shared = context.shared.clone();
                 assert!(
-                    shared
-                        .tasks
-                        .register(future, Arc::downgrade(&shared.pool))
-                        .is_ok()
+                    Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool)).is_ok()
                 );
             }
             while slots.iter().any(|slot| slot.lock().is_none()) {
