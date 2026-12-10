@@ -1,17 +1,15 @@
+use super::multi::{self, Multi};
 use crate::utils::codec::{Error as FrameError, recv_frame, send_frame};
 use commonware_codec::{
     Copying, DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::{
     Kem, PublicKey, Signer,
-    handshake::sake::{
-        Ack, Context, Error as HandshakeError, Names, Syn, SynAck, Version, X25519, dial_end,
-        dial_start, listen_end, listen_start,
-    },
+    handshake::sake::{Error as HandshakeError, Version, X25519},
     transcript::Transcript,
 };
 use commonware_formatting::hex;
-use commonware_runtime::{Buf as _, Clock, IoBuf, IoBufMut, Sink, Stream};
+use commonware_runtime::{Buf as _, Clock, IoBufMut, Sink, Stream};
 use commonware_utils::{Array, DurationExt, SystemTimeExt, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{future::Future, ops::Range, time::Duration};
@@ -140,17 +138,6 @@ impl<P: PublicKey> Suite<P> {
             Self::Named { key, .. } => Ok(key.clone()),
         }
     }
-
-    /// Returns the key the peer named `name` must hold and the version to run with it. `keyed`
-    /// says whether the local peer is named by its key.
-    fn resolve(
-        self,
-        name: &[u8],
-        keyed: bool,
-        configured: Version,
-    ) -> Result<(P, Version), CodecError> {
-        Ok((self.key(name)?, self.version(|| keyed, configured)?))
-    }
 }
 
 /// Decodes the key a peer is named by from the encoding of its name.
@@ -242,76 +229,21 @@ impl<S: Signer, K> Sake<S, K, S::PublicKey> {
 }
 
 impl<S: Signer, K: Kem, N> Sake<S, K, N> {
-    /// Returns the local time and the peer timestamps accepted around it, as [window] does.
-    fn window(&self, clock: &impl Clock) -> (u64, Range<u64>) {
-        window(clock, self.synchrony_bound, self.max_handshake_age)
+    /// Converts a typed [Suite] into the corresponding [multi::Suite] for this configuration.
+    fn multi_suite(kem: K, suite: Suite<S::PublicKey>) -> multi::Suite {
+        match suite {
+            Suite::Keyed { version } => multi::Suite::keyed::<S::PublicKey, K>(kem, version),
+            Suite::Labeled { key, scheme } => multi::Suite::labeled(key, kem, scheme),
+        }
     }
 
-    /// Returns the SAKE context for a handshake with the holder of `key` in `namespace` at
-    /// `version`, checked against the [window](Self::window) read for it.
-    fn context<P>(
-        self,
-        (current_time, ok_timestamps): (u64, Range<u64>),
-        namespace: &[u8],
-        key: P,
-        version: Version,
-    ) -> Context<S, P, K> {
-        Context::new(
-            namespace,
-            current_time,
-            ok_timestamps,
+    /// Lowers this single-configuration handshake into a one-configuration [Multi].
+    fn into_multi(self) -> Multi<N> {
+        Multi::new(self.name, self.synchrony_bound, self.max_handshake_age).with(
             self.signer,
-            key,
-            version,
+            self.kem,
+            self.version,
         )
-    }
-}
-
-/// What a dialer settles before it sends anything.
-struct Dial<S: Signer, K, N> {
-    /// Local name, sent as the cleartext prelude.
-    name: N,
-
-    /// Encoding of the local name.
-    dialer: IoBuf,
-
-    /// Encoding of the name the peer is dialed under.
-    listener: IoBuf,
-
-    /// Key the peer must hold.
-    key: S::PublicKey,
-
-    /// SAKE version to run.
-    version: Version,
-
-    /// The handshake without its name.
-    handshake: Sake<S, K, ()>,
-}
-
-impl<S: Signer, K: Kem, N: Array> Sake<S, K, N> {
-    /// Settles what a dial to `peer` under `suite` runs.
-    ///
-    /// A future stores a value it borrows across every later await. The names and the suite are
-    /// borrowed in this function, so the dial future stores only what [Dial] carries.
-    fn dialing(self, peer: N, suite: Suite<S::PublicKey>) -> Result<Dial<S, K, N>, CodecError> {
-        let (dialer, listener) = (self.name.encode(), peer.encode());
-        let keyed = dialer == self.signer.public_key().encode();
-        let (key, version) = suite.resolve(&listener, keyed, self.version)?;
-        Ok(Dial {
-            name: self.name,
-            dialer: dialer.into(),
-            listener: listener.into(),
-            key,
-            version,
-            handshake: Sake {
-                name: (),
-                signer: self.signer,
-                kem: self.kem,
-                synchrony_bound: self.synchrony_bound,
-                max_handshake_age: self.max_handshake_age,
-                version: self.version,
-            },
-        })
     }
 }
 
@@ -456,44 +388,15 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
         I: Stream,
         O: Sink,
     {
-        // Resolve the suite before anything is sent, so a suite that cannot be resolved fails
-        // the dial without a write.
-        let Dial {
-            name,
-            dialer,
-            listener,
-            key,
-            version,
-            handshake,
-        } = self.dialing(peer, suite)?;
-
-        // Send the local name, followed under V2 by the scheme byte, as a cleartext prelude. The
-        // listener passes the name to its bouncer and binds the key an accepted suite gives it
-        // into its SAKE context.
-        send_claim(sink, name, version).await?;
-
-        // SAKE V2 commits the name the peer is dialed under and the local name, each as its
-        // encoding.
-        let names = Names::new(dialer.as_ref(), listener.as_ref());
-        let window = window(
-            &context,
-            handshake.synchrony_bound,
-            handshake.max_handshake_age,
-        );
-        let sake = handshake.context(window, namespace, key, version);
-        let (state, syn) = dial_start(context, sake, names);
-        send_handshake_frame(sink, syn).await?;
-
-        let syn_ack = recv_handshake_frame::<SynAck<S::Signature, K>, _>(stream).await?;
-
-        let (ack, transcript) = dial_end(state, syn_ack)?;
-        send_handshake_frame(sink, ack).await?;
-        Ok(transcript)
+        let suite = Self::multi_suite(self.kem.clone(), suite);
+        self.into_multi()
+            .dial(context, namespace, peer, suite, stream, sink)
+            .await
     }
 
     async fn listen<E, I, O, B, F, T>(
         self,
-        mut context: E,
+        context: E,
         namespace: &[u8],
         bouncer: B,
         stream: &mut I,
@@ -507,77 +410,23 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
         F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
         T: Send,
     {
-        // Consult the bouncer on the unauthenticated claim before any handshake work. Only a
-        // successful `listen_end` authenticates it.
-        let (peer, claimed) = recv_claim::<N, _>(stream).await?;
-        let Some(suites) = bouncer(peer.clone()).await else {
-            return Err(Error::PeerRejected(peer.encode().to_vec()));
-        };
-
-        // Keep the accepted suites that run the claimed scheme. A V2 dialer claims its scheme
-        // byte, and a V0 or V1 dialer claims none. When no suite matches, the first suite that
-        // cannot be resolved explains the failure.
-        let (dialer, listener) = (peer.encode(), self.name.encode());
-        let keyed = listener == self.signer.public_key().encode();
-        let mut matching = Vec::new();
-        let mut unresolved = None;
-        for (suite, value) in suites {
-            match suite.clone().resolve(&dialer, keyed, self.version) {
-                Ok((key, version)) if scheme(version) == claimed => {
-                    matching.push((suite, value, key, version));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    unresolved.get_or_insert(err);
-                }
-            }
-        }
-        if matching.is_empty() {
-            return Err(unresolved.map_or(Error::UnacceptedScheme(claimed), Error::UnableToDecode));
-        }
-
-        // The dialer ran one of the matching suites without saying which, and every suite sends a
-        // Syn of the same size. Start under the first suite the Syn verifies under.
-        //
-        // Read the clock only after the Syn arrives, so the acceptance window and the SynAck
-        // timestamp reflect when the Syn is checked. Read it once, so every suite checks the
-        // Syn against the same window.
-        let max_size = u32::try_from(Syn::<S::Signature, K>::SIZE)
-            .expect("handshake frame size must fit in u32");
-        let syn = recv_frame(stream, max_size).await?.coalesce();
-        let window = self.window(&context);
-        let names = Names::new(&listener, &dialer);
-        let mut tried = Vec::new();
-        let mut started = None;
-        let mut rejected = None;
-        for (suite, value, key, version) in matching {
-            let attempt = (key.clone(), version);
-            if tried.contains(&attempt) {
-                continue;
-            }
-            let msg1 = Syn::<S::Signature, K>::decode(syn.clone())?;
-            let sake = self
-                .clone()
-                .context(window.clone(), namespace, key, version);
-            tried.push(attempt);
-            match listen_start(&mut context, sake, names, msg1) {
-                Ok(start) => {
-                    started = Some((suite, value, start));
-                    break;
-                }
-                Err(err) => {
-                    rejected.get_or_insert(Error::HandshakeError(err));
-                }
-            }
-        }
-        let Some((suite, value, (state, syn_ack))) = started else {
-            return Err(rejected.expect("a matching suite must be tried"));
-        };
-        send_handshake_frame(sink, syn_ack).await?;
-
-        let ack = recv_handshake_frame::<Ack, _>(stream).await?;
-
-        let transcript = listen_end(state, ack)?;
+        let kem = self.kem.clone();
+        let (peer, _, (suite, value), transcript) = self
+            .into_multi()
+            .listen(
+                context,
+                namespace,
+                move |peer| async move {
+                    let suites = bouncer(peer).await?;
+                    Some(suites.map_into(|(suite, value)| {
+                        let multi_suite = Self::multi_suite(kem.clone(), suite.clone());
+                        (multi_suite, (suite, value))
+                    }))
+                },
+                stream,
+                sink,
+            )
+            .await?;
         Ok((peer, suite, value, transcript))
     }
 }
@@ -598,6 +447,7 @@ mod test {
     use commonware_cryptography::{
         ChaCha20Poly1305, Hasher as _, Sha256, Signer,
         ed25519::{PrivateKey, PublicKey},
+        handshake::sake::{Context, Names, dial_start, listen_start},
         sha256::Digest,
     };
     use commonware_runtime::{
@@ -1579,26 +1429,17 @@ mod test {
         let key = PrivateKey::from_seed(1).public_key();
         let other = PrivateKey::from_seed(2).public_key();
         let keyed = Suite::<PublicKey>::Keyed { version: None };
-        assert_eq!(
-            keyed.clone().resolve(&key.encode(), true, V1).unwrap(),
-            (key.clone(), V1)
-        );
-        assert!(keyed.resolve(label().as_ref(), true, V1).is_err());
+        assert_eq!(keyed.key(&key.encode()).unwrap(), key);
+        assert_eq!(keyed.version(|| true, V1).unwrap(), V1);
+        assert!(keyed.key(label().as_ref()).is_err());
         let named_suite = Suite::Named {
             key: other.clone(),
             scheme: 0,
         };
-        assert_eq!(
-            named_suite
-                .clone()
-                .resolve(&key.encode(), true, V1)
-                .unwrap(),
-            (other.clone(), V2(0))
-        );
-        assert_eq!(
-            named_suite.resolve(label().as_ref(), false, V1).unwrap(),
-            (other, V2(0))
-        );
+        assert_eq!(named_suite.key(&key.encode()).unwrap(), other);
+        assert_eq!(named_suite.version(|| true, V1).unwrap(), V2(0));
+        assert_eq!(named_suite.key(label().as_ref()).unwrap(), other);
+        assert_eq!(named_suite.version(|| false, V1).unwrap(), V2(0));
     }
 
     /// Checks that two peers named by their keys connect under V0, and that any pair with a
@@ -2054,15 +1895,24 @@ mod test {
                 upgrader(listener_signer, sake::Version::V1, cups::Version::V1);
             let dialer_name = dialer_handshake.name().encode();
             let listener_name = listener_public_key.encode();
-            let dialer_context = dialer_handshake.handshake.clone().context(
-                dialer_handshake.handshake.window(&context),
+            let (now, ok_timestamps) = window(
+                &context,
+                dialer_handshake.handshake.synchrony_bound,
+                dialer_handshake.handshake.max_handshake_age,
+            );
+            let dialer_context = Context::<_, _, X25519>::new(
                 NAMESPACE,
+                now,
+                ok_timestamps.clone(),
+                dialer_handshake.handshake.signer.clone(),
                 listener_public_key.clone(),
                 sake::Version::V1,
             );
-            let listener_context = listener_handshake.handshake.clone().context(
-                listener_handshake.handshake.window(&context),
+            let listener_context = Context::<_, _, X25519>::new(
                 NAMESPACE,
+                now,
+                ok_timestamps,
+                listener_handshake.handshake.signer.clone(),
                 dialer_handshake.name(),
                 sake::Version::V1,
             );

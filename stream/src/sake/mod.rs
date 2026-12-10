@@ -61,12 +61,27 @@
 
 use commonware_macros::stability_scope;
 
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+pub mod multi;
+#[cfg(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+))]
+mod multi;
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
 pub use protocol::{Error, Sake, Suite};
 
 stability_scope!(ALPHA {
-    pub mod multi;
     pub use multi::Multi;
 });
 
