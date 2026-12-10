@@ -1,7 +1,7 @@
 use super::{Error, Receiver, Sender};
 use crate::{
-    Address, AddressedPeerSet, BlockedSubscription, Channel, PeerSetSubscription, Recipients,
-    TrackedPeers,
+    Address, AddressedPeerSet, BlockedSubscription, Channel, PeerSet, PeerSetSubscription,
+    Recipients, TrackedPeers,
 };
 use commonware_actor::Feedback;
 use commonware_runtime::{Clock, IoBuf, Quota};
@@ -386,11 +386,18 @@ impl<N: Array, E: Clock> crate::Provider for Manager<N, E> {
 }
 
 impl<N: Array, E: Clock> crate::Manager for Manager<N, E> {
+    type Suite = ();
+
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Set<Self::Name>>> + Send,
+        R: Into<PeerSet<Self::Name, Self::Suite>> + Send,
     {
-        self.oracle.track(self.owner.clone(), id, peers.into())
+        let peers = peers.into().into_inner();
+        self.oracle.track(
+            self.owner.clone(),
+            id,
+            TrackedPeers::new(peers.primary.into_keys(), peers.secondary.into_keys()),
+        )
     }
 }
 

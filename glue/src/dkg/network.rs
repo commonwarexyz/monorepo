@@ -157,7 +157,11 @@ pub trait Manager: Provider {
 }
 
 /// Key-only peer managers ignore the directory and never fail.
-impl<M: P2pManager> Manager for M {
+///
+/// Only managers whose `Suite` is the unit type are covered. A network with
+/// real suites implements [`Manager`] itself and registers each peer set under
+/// one entry.
+impl<M: P2pManager<Suite = ()>> Manager for M {
     type Directory = Unit;
     type Error = Infallible;
 
@@ -266,7 +270,7 @@ mod tests {
     use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
     use commonware_macros::test_traced;
     use commonware_p2p::{
-        AddressedPeerSet, PeerSetSubscription, Receiver as _, Recipients, Sender as _,
+        AddressedPeerSet, PeerSet, PeerSetSubscription, Receiver as _, Recipients, Sender as _,
         authenticated::lookup,
     };
     use commonware_runtime::{
@@ -322,11 +326,17 @@ mod tests {
     }
 
     impl P2pManager for TestManager {
+        type Suite = ();
+
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Set<Self::Name>>> + Send,
+            R: Into<PeerSet<Self::Name, Self::Suite>> + Send,
         {
-            self.tracked.lock().push((id, peers.into()));
+            let peers = peers.into().into_inner();
+            self.tracked.lock().push((
+                id,
+                TrackedPeers::new(peers.primary.into_keys(), peers.secondary.into_keys()),
+            ));
             self.feedback
         }
     }

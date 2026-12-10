@@ -61,7 +61,8 @@ use commonware_p2p::{
 use commonware_parallel::Sequential;
 use commonware_runtime::{Quota, Runner, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_stream::{
-    cups::Cups,
+    Entry as _,
+    cups::{self, Cups},
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, TryCollect, ordered::Set, union};
@@ -137,7 +138,21 @@ fn main() {
         .expect("public keys are unique");
     let max_peers_per_set = authenticated::peer_set_limit(&validators, &signer.public_key());
 
+    // Configure the handshake and the registry entry every peer runs: peers named by their
+    // Ed25519 keys at SAKE V1 and CUPS V1.
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+        Sake::new(
+            signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(signer.clone(), sake::X25519),
+    );
+    let legacy =
+        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+
     // Configure bootstrappers (if provided)
+    let suite = legacy.suite(&());
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -149,7 +164,7 @@ fn main() {
             let verifier = ed25519::PrivateKey::from_seed(bootstrapper_key).public_key();
             let bootstrapper_address =
                 SocketAddr::from_str(parts[1]).expect("Bootstrapper address not well-formed");
-            bootstrapper_identities.push((verifier, bootstrapper_address.into()));
+            bootstrapper_identities.push((verifier, bootstrapper_address.into(), suite.clone()));
         }
     }
 
@@ -166,14 +181,7 @@ fn main() {
     let participants = u32::try_from(validators.len()).expect("validator count must fit in u32");
     let payload = simplex::max_payload_size::<application::Scheme, sha256::Digest>(participants);
     let p2p_cfg = discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer.clone(), sake::X25519),
-        ),
+        upgrader,
         &union(APPLICATION_NAMESPACE, b"_P2P"),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -192,7 +200,7 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, validators.clone());
+        oracle.track(0, legacy.peers(validators.clone()));
 
         // Register consensus channels
         //

@@ -276,6 +276,7 @@ impl Suite {
     /// Returns the suite of a peer named by its key of type `P` that runs the KEM `K` at
     /// `version`, as a [Keyed] entry makes it. No handshake checks that it holds a signer for
     /// the suite, so only tests build a suite this way. The KEM value only names its type.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn keyed<P: PublicKey, K: Kem>(_kem: K, version: Legacy) -> Self {
         Self::of::<P, K>(Kind::Keyed { version })
     }
@@ -284,6 +285,7 @@ impl Suite {
     /// at SAKE V2 with `scheme`, as a [Named] entry makes it. No handshake checks that it
     /// holds a signer for the suite, so only tests build a suite this way. The KEM value only
     /// names its type.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn named<P: PublicKey, K: Kem>(key: P, _kem: K, scheme: u8) -> Self {
         Self::of::<P, K>(Kind::Named {
             key: Key::new(key),

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        Keyed, MAX_PAYLOAD_OVERHEAD,
+        MAX_PAYLOAD_OVERHEAD, Suite,
         channels::{self, Channels},
         discovery::types::{Info, InfoVerifier},
         max_size, router,
@@ -43,18 +43,14 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
     max_peer_set_size: u64,
 
     channels: Channels<U::Name>,
-    tracker: tracker::Actor<E, U::Name>,
-    tracker_mailbox: tracker::Mailbox<U::Name>,
+    tracker: tracker::Actor<E, U::Name, U::Suite>,
+    tracker_mailbox: tracker::Mailbox<U::Name, U::Suite>,
     info_verifier: InfoVerifier<U::Name>,
 }
 
-#[expect(
-    private_bounds,
-    reason = "Keyed is a crate-internal bridge that only SakeCupsSuite and () implement"
-)]
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
-    U::Suite: Keyed<U::Name>,
+    U::Suite: Suite,
 {
     /// Create a new instance of an `authenticated` network.
     ///
@@ -70,8 +66,9 @@ where
     /// # Panics
     ///
     /// Panics if the configured payload limit or the peer discovery message bound exceeds the
-    /// stream limit, or if capacity arithmetic overflows.
-    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name>) {
+    /// stream limit, or if capacity arithmetic overflows. Panics if the handshake's signatures do
+    /// not verify under its name.
+    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(
@@ -101,7 +98,7 @@ where
         let persistent_peers = Set::from_iter_dedup(
             cfg.bootstrappers
                 .iter()
-                .map(|(peer, _)| peer.clone())
+                .map(|(peer, _, _)| peer.clone())
                 .filter(|peer| peer != &local),
         )
         .len();
@@ -117,6 +114,13 @@ where
             cfg.dialable.clone(),
             context.current().epoch_millis(),
             |namespace, message| cfg.handshake.sign(namespace, message),
+        );
+
+        // Peers verify this record under the local name, so a handshake that signs with another
+        // key would have every record it sends rejected.
+        assert!(
+            myself.verify(&ip_namespace),
+            "handshake must sign with the key it is named by"
         );
         let info_verifier = Info::verifier(
             local,
@@ -329,8 +333,8 @@ mod tests {
     use commonware_codec::Encode;
     use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_stream::{cups::Cups, sake, sake::Sake};
-    use commonware_utils::NZUsize;
+    use commonware_stream::{Entry as _, SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
+    use commonware_utils::{NZUsize, ordered::Set};
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
     #[test]
@@ -343,14 +347,7 @@ mod tests {
             let peer = peer_signer.public_key();
             let address = SocketAddr::from(([127, 0, 0, 1], 7000));
             let cfg = Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(
-                    Sake::new(
-                        signer.public_key(),
-                        Duration::from_secs(5),
-                        Duration::from_secs(10),
-                    )
-                    .with(signer.clone(), sake::X25519),
-                ),
+                upgrader,
                 b"discovery-test",
                 address,
                 address,
@@ -360,7 +357,7 @@ mod tests {
                 NZUsize!(1_000),
             );
             let timestamp = context.current().epoch_millis();
-            let (network, mut oracle) = Network::new(context.child("network"), cfg);
+            let (network, oracle) = Network::new(context.child("network"), cfg);
 
             // Accept a peer record signed in the gossip namespace.
             let ingress = Ingress::from(address);
@@ -381,8 +378,21 @@ mod tests {
 
             // Check that the greeting uses the upgrader's identity and the gossip namespace.
             network.tracker.start();
-            oracle.track(0, Set::try_from([local.clone(), peer.clone()]).unwrap());
-            let _reservation = network.tracker_mailbox.listen(peer.clone()).await.unwrap();
+            let keyed = SakeCupsSuite::keyed::<commonware_cryptography::ed25519::PublicKey, _>(
+                sake::X25519,
+                sake::Version::V1,
+                cups::Version::V1,
+            );
+            let mut oracle = oracle;
+            oracle.track(
+                0,
+                legacy.peers(Set::try_from([local.clone(), peer.clone()]).unwrap()),
+            );
+            let _reservation = network
+                .tracker_mailbox
+                .listen(peer.clone(), keyed)
+                .await
+                .unwrap();
             let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));
             let greeting = network
                 .tracker_mailbox

@@ -233,7 +233,7 @@ pub struct Discovery;
 impl NetworkScheme for Discovery {
     type Sender = discovery::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = discovery::Receiver<ed25519::PublicKey>;
-    type Oracle = discovery::Oracle<ed25519::PublicKey>;
+    type Oracle = discovery::Oracle<ed25519::PublicKey, SakeCupsSuite>;
 
     async fn create_network(
         mut context: Context,
@@ -252,6 +252,7 @@ impl NetworkScheme for Discovery {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer.topo.base_port).into(),
+                legacy(&peer.info.signer).suite(&()),
             )]
         } else {
             Vec::new()
@@ -259,14 +260,7 @@ impl NetworkScheme for Discovery {
 
         // Create config with recommended defaults
         let mut config = discovery::Config::recommended(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    peer.info.signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(peer.info.signer.clone(), sake::X25519),
-            ),
+            handshake(&peer.info.signer),
             b"fuzz_namespace",
             peer.info.address,
             peer.info.address,
@@ -297,7 +291,7 @@ impl NetworkScheme for Discovery {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, subset);
+            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -326,7 +320,7 @@ impl NetworkScheme for Discovery {
             .map(|&id| topo.peers[id as usize].public_key.clone())
             .try_collect()
             .expect("public keys are unique");
-        let _ = oracle.track(index, peer_pks);
+        let _ = oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_pks));
     }
 }
 

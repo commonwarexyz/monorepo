@@ -28,6 +28,7 @@ commonware_macros::stability_scope!(BETA {
     /// and the SAKE and CUPS versions to run with it.
     pub type SakeCupsSuite = cups::Suite<sake::Suite>;
 
+    #[cfg(any(test, feature = "test-utils"))]
     impl SakeCupsSuite {
         /// Returns the suite of a peer named by its key of type `P` that runs the KEM `K` at
         /// `sake` and `cups`, as the entry of [SakeCups::keyed] makes it. No handshake checks

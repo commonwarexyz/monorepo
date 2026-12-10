@@ -6,8 +6,8 @@ use commonware_runtime::Quota;
 use commonware_stream::Upgrader;
 #[cfg(test)]
 use commonware_stream::{
-    SakeCups,
-    cups::Cups,
+    SakeCups, SakeCupsSuite,
+    cups::{self, Cups},
     sake::{self, Sake},
 };
 use commonware_utils::{NZU32, NZUsize, Widen};
@@ -17,8 +17,9 @@ use std::{
     time::Duration,
 };
 
-/// Known peer and its accompanying ingress address that will be dialed on startup.
-pub type Bootstrapper<P> = (P, Ingress);
+/// Known peer, its ingress address, and the suite used to connect to it until a tracked peer set
+/// first names it.
+pub type Bootstrapper<N, S> = (N, Ingress, S);
 
 /// Configuration for the peer-to-peer instance.
 ///
@@ -45,8 +46,8 @@ where
     /// Dialable ingress address of the peer.
     pub dialable: Ingress,
 
-    /// Peers dialed on startup.
-    pub bootstrappers: Vec<Bootstrapper<U::Name>>,
+    /// Peers dialed without being discovered first ([Bootstrapper]).
+    pub bootstrappers: Vec<Bootstrapper<U::Name, U::Suite>>,
 
     /// Whether or not to allow DNS-based ingress addresses.
     ///
@@ -184,7 +185,7 @@ where
         namespace: &[u8],
         listen: SocketAddr,
         dialable: impl Into<Ingress>,
-        bootstrappers: Vec<Bootstrapper<U::Name>>,
+        bootstrappers: Vec<Bootstrapper<U::Name, U::Suite>>,
         max_peers_per_set: NonZeroUsize,
         max_message_size: u32,
         mailbox_size: NonZeroUsize,
@@ -230,7 +231,7 @@ where
         namespace: &[u8],
         listen: SocketAddr,
         dialable: impl Into<Ingress>,
-        bootstrappers: Vec<Bootstrapper<U::Name>>,
+        bootstrappers: Vec<Bootstrapper<U::Name, U::Suite>>,
         max_peers_per_set: NonZeroUsize,
         max_message_size: u32,
         mailbox_size: NonZeroUsize,
@@ -270,9 +271,19 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
     pub fn test<C: Signer<PublicKey = P>>(
         signer: C,
         listen: SocketAddr,
-        bootstrappers: Vec<Bootstrapper<P>>,
+        bootstrappers: Vec<(P, Ingress)>,
         max_message_size: u32,
     ) -> Self {
+        let bootstrappers = bootstrappers
+            .into_iter()
+            .map(|(peer, ingress)| {
+                (
+                    peer,
+                    ingress,
+                    SakeCupsSuite::keyed::<P, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1),
+                )
+            })
+            .collect();
         let mut config = Self::local(
             Cups::<_, ChaCha20Poly1305>::new(
                 Sake::new(

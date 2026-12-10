@@ -324,17 +324,235 @@ stability_scope!(BETA {
         }
     }
 
-    impl<N: Array> From<TrackedPeers<Set<N>>> for TrackedPeers<Map<N, ()>> {
-        /// Registers nothing for each peer.
+    /// A peer set as [Manager::track] takes it: its primary and secondary peers, each with the
+    /// suite the network connects to it under. It is the immutable record of one ID.
+    ///
+    /// A network without suites (`Suite = ()`) takes the names alone, as a [`Set<N>`] of primary
+    /// peers or a [TrackedPeers] of sets. A network with suites takes the peers bound to one
+    /// registry entry ([Entry::peers]), and the entry makes the suite of every peer from the key
+    /// the set gives it. A set therefore cannot mix entries, and there is no way to pass a suite
+    /// per peer:
+    ///
+    /// ```text
+    ///   entry                       peers                            suite of each peer
+    ///   named (label for a key)     Map<N, Key> or TrackedPeers      entry.suite(key)
+    ///   keyed (name is the key)     Set<N> or TrackedPeers           entry.suite(&())
+    /// ```
+    ///
+    /// # Examples
+    ///
+    /// A named entry takes the key of each peer, and a keyed entry takes names alone:
+    ///
+    /// ```
+    /// use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    /// use commonware_p2p::{Manager, TrackedPeers};
+    /// use commonware_stream::{Entry as _, SakeCups, SakeCupsSuite, cups, sake};
+    /// use commonware_utils::ordered::{Map, Set};
+    ///
+    /// type Name = ed25519::PublicKey;
+    ///
+    /// fn track<M: Manager<Name = Name, Suite = SakeCupsSuite>>(
+    ///     oracle: &mut M,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     keys: Map<Name, ed25519::PublicKey>,
+    ///     names: Set<Name>,
+    /// ) {
+    ///     let named =
+    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     oracle.track(9, named.peers(keys));
+    ///
+    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+    ///         sake::X25519,
+    ///         sake::Legacy::V1,
+    ///         cups::Version::V1,
+    ///     );
+    ///     oracle.track(10, legacy.peers(TrackedPeers::new(names.clone(), Set::default())));
+    ///     oracle.track(11, legacy.peers(names));
+    /// }
+    /// ```
+    ///
+    /// # Sets that do not compile
+    ///
+    /// Each block that fails to compile follows a block that compiles and differs from it only in
+    /// the cause of the failure.
+    ///
+    /// The keys of a set are of the key type of its entry, so a set cannot give its peers keys of
+    /// two types:
+    ///
+    /// ```
+    /// # use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    /// # use commonware_p2p::Manager;
+    /// # use commonware_stream::{Entry as _, SakeCups, SakeCupsSuite, cups, sake};
+    /// # use commonware_utils::ordered::{Map, Set};
+    /// # type Name = ed25519::PublicKey;
+    /// fn track<M: Manager<Name = Name, Suite = SakeCupsSuite>>(
+    ///     oracle: &mut M,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     keys: Map<Name, ed25519::PublicKey>,
+    /// ) {
+    ///     let named =
+    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     oracle.track(9, named.peers(keys));
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0271
+    /// # use commonware_cryptography::{
+    /// #     ChaCha20Poly1305, ed25519, secp256r1::standard as secp256r1,
+    /// # };
+    /// # use commonware_p2p::Manager;
+    /// # use commonware_stream::{Entry as _, SakeCups, SakeCupsSuite, cups, sake};
+    /// # use commonware_utils::ordered::{Map, Set};
+    /// # type Name = ed25519::PublicKey;
+    /// fn track<M: Manager<Name = Name, Suite = SakeCupsSuite>>(
+    ///     oracle: &mut M,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     keys: Map<Name, secp256r1::PublicKey>,
+    /// ) {
+    ///     let named =
+    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     oracle.track(9, named.peers(keys));
+    /// }
+    /// ```
+    ///
+    /// A keyed entry takes names alone, as the name of each peer is its key:
+    ///
+    /// ```
+    /// # use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    /// # use commonware_p2p::Manager;
+    /// # use commonware_stream::{Entry as _, SakeCups, SakeCupsSuite, cups, sake};
+    /// # use commonware_utils::ordered::{Map, Set};
+    /// # type Name = ed25519::PublicKey;
+    /// fn track<M: Manager<Name = Name, Suite = SakeCupsSuite>>(
+    ///     oracle: &mut M,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     names: Set<Name>,
+    /// ) {
+    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+    ///         sake::X25519,
+    ///         sake::Legacy::V1,
+    ///         cups::Version::V1,
+    ///     );
+    ///     oracle.track(10, legacy.peers(names));
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0271
+    /// # use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    /// # use commonware_p2p::Manager;
+    /// # use commonware_stream::{Entry as _, SakeCups, SakeCupsSuite, cups, sake};
+    /// # use commonware_utils::ordered::{Map, Set};
+    /// # type Name = ed25519::PublicKey;
+    /// fn track<M: Manager<Name = Name, Suite = SakeCupsSuite>>(
+    ///     oracle: &mut M,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     keys: Map<Name, ed25519::PublicKey>,
+    /// ) {
+    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+    ///         sake::X25519,
+    ///         sake::Legacy::V1,
+    ///         cups::Version::V1,
+    ///     );
+    ///     oracle.track(10, legacy.peers(keys));
+    /// }
+    /// ```
+    ///
+    /// A network with suites takes the peers of a set bound to an entry, never a suite per peer:
+    ///
+    /// ```
+    /// # use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    /// # use commonware_p2p::Manager;
+    /// # use commonware_stream::{Entry as _, SakeCups, SakeCupsSuite, cups, sake};
+    /// # use commonware_utils::ordered::{Map, Set};
+    /// # type Name = ed25519::PublicKey;
+    /// fn track<M: Manager<Name = Name, Suite = SakeCupsSuite>>(
+    ///     oracle: &mut M,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     keys: Map<Name, ed25519::PublicKey>,
+    /// ) {
+    ///     let named =
+    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     oracle.track(9, named.peers(keys));
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0277
+    /// # use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    /// # use commonware_p2p::Manager;
+    /// # use commonware_stream::{Entry as _, SakeCups, SakeCupsSuite, cups, sake};
+    /// # use commonware_utils::ordered::{Map, Set};
+    /// # type Name = ed25519::PublicKey;
+    /// fn track<M: Manager<Name = Name, Suite = SakeCupsSuite>>(
+    ///     oracle: &mut M,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     suites: Map<Name, SakeCupsSuite>,
+    /// ) {
+    ///     oracle.track(9, suites);
+    /// }
+    /// ```
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PeerSet<N: Array, S> {
+        peers: TrackedPeers<Map<N, S>>,
+    }
+
+    impl<N: Array, S> PeerSet<N, S> {
+        /// Returns the peer set with the suite of each peer as given.
+        pub(crate) const fn from_suites(peers: TrackedPeers<Map<N, S>>) -> Self {
+            Self { peers }
+        }
+
+        /// Returns the primary and secondary peers, each with its suite.
+        pub fn into_inner(self) -> TrackedPeers<Map<N, S>> {
+            self.peers
+        }
+    }
+
+    impl<N: Array> From<Set<N>> for PeerSet<N, ()> {
+        fn from(primary: Set<N>) -> Self {
+            TrackedPeers::primary(primary).into()
+        }
+    }
+
+    impl<N: Array> From<TrackedPeers<Set<N>>> for PeerSet<N, ()> {
         fn from(peers: TrackedPeers<Set<N>>) -> Self {
-            peers.map_peers(|_| ())
+            Self::from_suites(peers.map_peers(|_| ()))
+        }
+    }
+
+    impl<N: Array, E: Entry> From<Peers<E, Map<N, E::Key>>> for PeerSet<N, E::Suite> {
+        fn from(peers: Peers<E, Map<N, E::Key>>) -> Self {
+            let (entry, primary) = peers.into_parts();
+            entry.peers(TrackedPeers::primary(primary)).into()
+        }
+    }
+
+    impl<N: Array, E: Entry> From<Peers<E, TrackedPeers<Map<N, E::Key>>>> for PeerSet<N, E::Suite> {
+        fn from(peers: Peers<E, TrackedPeers<Map<N, E::Key>>>) -> Self {
+            let (entry, peers) = peers.into_parts();
+            Self::from_suites(peers.map(|_, key| entry.suite(&key)))
+        }
+    }
+
+    impl<N: Array, E: Entry<Key = ()>> From<Peers<E, Set<N>>> for PeerSet<N, E::Suite> {
+        fn from(peers: Peers<E, Set<N>>) -> Self {
+            let (entry, primary) = peers.into_parts();
+            entry.peers(TrackedPeers::primary(primary)).into()
+        }
+    }
+
+    impl<N: Array, E: Entry<Key = ()>> From<Peers<E, TrackedPeers<Set<N>>>>
+        for PeerSet<N, E::Suite>
+    {
+        fn from(peers: Peers<E, TrackedPeers<Set<N>>>) -> Self {
+            let (entry, peers) = peers.into_parts();
+            Self::from_suites(peers.map_peers(|_| entry.suite(&())))
         }
     }
 
     /// A peer set as [AddressableManager::track] takes it: its primary and secondary peers, each
     /// with its [Address] and the suite the network connects to it under.
     ///
-    /// It is built with the address of each peer next to its key:
+    /// It is built as [PeerSet] is, with the address of each peer next to its key:
     ///
     /// ```text
     ///   entry                       peers                                       suite of each peer
@@ -460,6 +678,9 @@ stability_scope!(BETA {
 
     /// Interface for managing peer set membership (where peer addresses are not known).
     pub trait Manager: Provider {
+        /// Handshake suite registered for each peer.
+        type Suite;
+
         /// Track a primary and secondary peer set with the given ID.
         ///
         /// The peer set ID passed to this function should be strictly managed, ideally matching the epoch
@@ -468,7 +689,37 @@ stability_scope!(BETA {
         ///
         /// For good connectivity, all peers must track the same peer sets at the same ID.
         ///
-        /// Callers may pass either a list of primary peers or a [`TrackedPeers`] value containing both primary and secondary peers.
+        /// An ID is an immutable record. Every node registers the same members under it and, in a
+        /// network with suites, the same registry entry and one key per peer. A key or entry
+        /// change takes a new ID. A later ID may use an earlier entry or key again.
+        ///
+        /// Callers may pass either a set of primary peers or a [`TrackedPeers`] value containing
+        /// both primary and secondary peers ([`PeerSet`]). A network with suites takes them bound
+        /// to one registry entry, which gives each peer its [`Suite`](Self::Suite):
+        ///
+        /// ```text
+        ///   let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+        ///       X25519, sake::Legacy::V1, cups::Version::V1,
+        ///   );
+        ///   oracle.track(7, legacy.peers(names));    // names only: the name is the key
+        ///   let fn_dsa = handshake.named::<fn_dsa::PublicKey, _>(MlKem768, 1, cups::Version::V1);
+        ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, Key>
+        /// ```
+        ///
+        /// The types make every set use one entry and give each peer one key. A node holds all of
+        /// its keys from the start, and a key serves every entry of its key type and KEM. Caller
+        /// errors that remain:
+        ///
+        /// - An entry the node was not started with panics when the application creates it from
+        ///   its handshake. An entry value belongs to the node whose handshake created it.
+        /// - Two entries that share a scheme byte make the application's registry inconsistent.
+        ///   Nothing detects it.
+        /// - A set that names a key the node does not hold never panics. Only the handshakes and
+        ///   signatures that need that key fail.
+        /// - Peers never named together in a tracked set have no assurance of connecting.
+        ///
+        /// The network keeps no peer set across a restart. After a restart, the application
+        /// registers the sets it tracks again.
         ///
         /// Overlapping keys in [`TrackedPeers`] are allowed; they are deduplicated as primary only.
         ///
@@ -486,7 +737,7 @@ stability_scope!(BETA {
         /// often both gossiping data to them and answering requests from them).
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Set<Self::Name>>> + Send;
+            R: Into<PeerSet<Self::Name, Self::Suite>> + Send;
     }
 
     /// Interface for managing peer set membership (where peer addresses are known).
