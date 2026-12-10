@@ -58,34 +58,70 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-// The implementation of this crate. Nothing outside its tests runs it yet. It names the parameter
-// sets, so it builds where they do.
-commonware_macros::stability_scope!(WIP, cfg(all(
-    any(feature = "std", test),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)) {
-    #[allow(dead_code)]
+#[cfg(all(
+    not(feature = "std"),
+    any(
+        test,
+        all(
+            commonware_stability_WIP,
+            not(any(
+                commonware_stability_ALPHA,
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            ))
+        )
+    )
+))]
+extern crate alloc;
+
+// A build includes `WIP` when it sets `commonware_stability_WIP` and no higher level. Within an
+// `ALPHA` scope, which excludes the levels above `ALPHA`, that is
+// `all(commonware_stability_WIP, not(commonware_stability_ALPHA))`.
+
+// The implementation of this crate. Builds that include `WIP` run it.
+commonware_macros::stability_scope!(WIP {
     mod native;
+    use native::Native as Selected;
+
+    #[cfg(feature = "fuzz")]
+    pub mod fuzz;
 });
 
+// Without the implementation of this crate, x86_64 and aarch64 run aws-lc, which needs `std`, and
+// other targets have no implementation. Tests compare the implementation of this crate with
+// aws-lc.
 commonware_macros::stability_scope!(ALPHA, cfg(all(
     any(feature = "std", test),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(test, not(commonware_stability_WIP), commonware_stability_ALPHA)
 )) {
     mod aws_lc;
-    mod scheme;
+});
+commonware_macros::stability_scope!(ALPHA, cfg(all(
+    any(feature = "std", test),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(not(commonware_stability_WIP), commonware_stability_ALPHA)
+)) {
     use aws_lc::AwsLc as Selected;
+});
+
+commonware_macros::stability_scope!(ALPHA, cfg(any(
+    all(
+        any(feature = "std", test),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+)) {
+    mod scheme;
     pub use scheme::{
         Ciphertext, DecapsulationKey, EncapsulationKey, MlKem512, MlKem768, MlKem1024, Variant,
     };
 });
 
-commonware_macros::stability_scope!(ALPHA, cfg(all(
-    test,
-    feature = "arbitrary",
-    feature = "std",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)) {
+commonware_macros::stability_scope!(ALPHA, cfg(all(test, feature = "arbitrary")) {
     mod conformance {
         use super::*;
         use commonware_codec::conformance::CodecConformance;

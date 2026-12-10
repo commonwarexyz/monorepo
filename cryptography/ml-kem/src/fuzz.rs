@@ -1,0 +1,34 @@
+//! Fuzzing operations for this crate.
+
+use arbitrary::{Arbitrary, Unstructured};
+
+/// A fuzzing operation.
+#[derive(Debug, Arbitrary)]
+pub enum Plan {
+    /// Exercise the encodings and the compression of polynomials.
+    Encode(crate::native::encode::fuzz::Plan),
+    /// Exercise the SHA-3 and SHAKE functions.
+    Keccak(crate::native::keccak::fuzz::Plan),
+    /// Exercise key generation, encapsulation, and decapsulation.
+    Kem(crate::native::kem::fuzz::Plan),
+    /// Exercise the number-theoretic transform.
+    Ntt(crate::native::ntt::fuzz::Plan),
+    /// Exercise polynomial arithmetic.
+    Poly(crate::native::poly::fuzz::Plan),
+    /// Exercise the expansions of seeds.
+    Sample(crate::native::sample::fuzz::Plan),
+}
+
+impl Plan {
+    /// Runs the fuzzing operation using the remaining input.
+    pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+        match self {
+            Self::Encode(plan) => plan.run(u),
+            Self::Keccak(plan) => plan.run(u),
+            Self::Kem(plan) => plan.run(u),
+            Self::Ntt(plan) => plan.run(u),
+            Self::Poly(plan) => plan.run(u),
+            Self::Sample(plan) => plan.run(u),
+        }
+    }
+}

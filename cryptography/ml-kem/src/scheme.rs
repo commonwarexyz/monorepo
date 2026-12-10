@@ -1,4 +1,6 @@
 use super::Selected;
+#[cfg(not(feature = "std"))]
+use alloc::vec;
 use commonware_codec::{DecodeExt as _, FixedSize};
 use commonware_cryptography::{Kem, Secret};
 use commonware_utils::{Array, sequence::FixedBytes};
@@ -373,6 +375,87 @@ mod tests {
                 .and_then(|dk| V::decapsulate(dk, &ct))
                 .is_none()
         );
+    }
+
+    /// Returns the bytes of a secret.
+    fn exposed(secret: Secret<[u8; SHARED_SECRET_LENGTH]>) -> [u8; SHARED_SECRET_LENGTH] {
+        secret.expose(|secret| *secret)
+    }
+
+    /// Checks that aws-lc and the implementation that this build selects agree on every output:
+    /// keys, ciphertexts, the secret of a ciphertext, and the secret of a ciphertext with one bit
+    /// flipped. Both must also apply the modulus check at the same coefficient: they reject an
+    /// encapsulation key with one coefficient equal to `q` and accept it with `q - 1` there.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[rstest]
+    #[case::ml_kem_512(MlKem512)]
+    #[case::ml_kem_768(MlKem768)]
+    #[case::ml_kem_1024(MlKem1024)]
+    fn backends_agree<V: Variant>(#[case] _kem: V)
+    where
+        crate::aws_lc::AwsLc: Backend<V>,
+    {
+        type AwsLc = crate::aws_lc::AwsLc;
+        let mut rng = test_rng();
+        for _ in 0..64 {
+            let mut key_seed = [0u8; KEY_SEED_LENGTH];
+            rng.fill_bytes(&mut key_seed);
+            let mut m = [0u8; ENCAPSULATION_SEED_LENGTH];
+            rng.fill_bytes(&mut m);
+
+            // Key generation.
+            let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
+            let dk =
+                <AwsLc as Backend<V>>::encode(&<AwsLc as Backend<V>>::generate(&key_seed, &mut ek));
+            let mut selected_ek = vec![0u8; ek.len()];
+            let selected_dk = V::Backend::generate(&key_seed, &mut selected_ek);
+            assert_eq!(selected_ek, ek);
+            assert_eq!(V::Backend::encode(&selected_dk), dk);
+
+            // Encapsulation.
+            let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
+            let sent = exposed(<AwsLc as Backend<V>>::encapsulate(&ek, &m, &mut ct).unwrap());
+            let mut selected_ct = vec![0u8; ct.len()];
+            let selected_sent = V::Backend::encapsulate(&ek, &m, &mut selected_ct).unwrap();
+            assert_eq!(selected_ct, ct);
+            assert_eq!(exposed(selected_sent), sent);
+
+            // Decapsulation of the ciphertext, and of the ciphertext with one bit flipped.
+            let mut modified = ct.clone();
+            let bit = rng.next_u64() as usize % (8 * ct.len());
+            modified[bit / 8] ^= 1 << (bit % 8);
+            for (ct, valid) in [(&ct, true), (&modified, false)] {
+                let received = exposed(
+                    <AwsLc as Backend<V>>::decapsulate(
+                        <AwsLc as Backend<V>>::decode(&dk).unwrap(),
+                        ct,
+                    )
+                    .unwrap(),
+                );
+                let selected =
+                    V::Backend::decapsulate(V::Backend::decode(&dk).unwrap(), ct).unwrap();
+                assert_eq!(exposed(selected), received);
+                assert_eq!(received == sent, valid);
+            }
+
+            // The modulus check. Coefficient `i` takes the 12 bits from bit `12 * i` on.
+            let coefficient = rng.next_u64() as usize % ((ek.len() - 32) * 8 / 12);
+            for (value, accepted) in [(3329u16, false), (3328, true)] {
+                let mut ek = ek.clone();
+                for bit in 0..12 {
+                    let position = 12 * coefficient + bit;
+                    ek[position / 8] &= !(1 << (position % 8));
+                    ek[position / 8] |= ((value >> bit) as u8 & 1) << (position % 8);
+                }
+                let outcome = <AwsLc as Backend<V>>::encapsulate(&ek, &m, &mut ct).map(exposed);
+                let selected = V::Backend::encapsulate(&ek, &m, &mut selected_ct).map(exposed);
+                assert_eq!(outcome.is_some(), accepted);
+                assert_eq!(selected, outcome);
+                if accepted {
+                    assert_eq!(selected_ct, ct);
+                }
+            }
+        }
     }
 
     /// Checks key generation from `d || z` against NIST ACVP vectors.
