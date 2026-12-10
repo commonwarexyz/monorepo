@@ -959,7 +959,7 @@ mod tests {
         },
         certificate::{
             Aggregator as _, Attestation, Membership, Scheme as _, Term, Verifier as _,
-            aggregator_tests::Suite,
+            mocks::Suite,
         },
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
