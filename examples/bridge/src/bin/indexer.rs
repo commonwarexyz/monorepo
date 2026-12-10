@@ -26,7 +26,7 @@ use commonware_formatting::from_hex;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Listener, Network, Runner, Spawner, Supervisor as _, tokio};
 use commonware_stream::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
     utils::Timeout,
@@ -243,14 +243,12 @@ fn main() {
         let mut listener = context.bind(socket).await.expect("failed to bind listener");
         let upgrader = Timeout::new(
             Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer,
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(60),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    signer.public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(60),
+                )
+                .with(signer, sake::X25519),
             ),
             Duration::from_secs(5),
         );
@@ -261,15 +259,25 @@ fn main() {
                 continue;
             };
 
-            let (peer, mut sender, mut receiver) = match upgrader
+            let (peer, _, _, mut sender, mut receiver) = match upgrader
                 .clone()
                 .listen(
                     context.child("listener"),
                     INDEXER_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     |peer| {
-                        let out = validators.position(&peer).is_some();
-                        async move { out }
+                        let out: Vec<_> = validators
+                            .position(&peer)
+                            .map(|_| {
+                                SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Legacy::V1,
+                                    cups::Version::V1,
+                                )
+                            })
+                            .into_iter()
+                            .collect();
+                        async move { out.into() }
                     },
                     stream,
                     sink,

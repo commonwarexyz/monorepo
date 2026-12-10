@@ -268,7 +268,7 @@ mod tests {
         Clock as _, Quota, Runner as _, Spawner as _, Supervisor as _, deterministic,
     };
     use commonware_stream::{
-        cups::{self, Cups},
+        cups::Cups,
         sake::{self, Sake},
     };
     use commonware_utils::{NZU32, NZUsize, channel::mpsc, sync::Mutex};
@@ -497,14 +497,12 @@ mod tests {
                 context.child("dealer"),
                 lookup::Config::local(
                     Cups::<_, ChaCha20Poly1305>::new(
-                        Sake {
-                            signer: dealer_signer,
-                            kem: sake::X25519,
-                            synchrony_bound: Duration::from_secs(5),
-                            max_handshake_age: Duration::from_secs(10),
-                            version: sake::Version::V1,
-                        },
-                        cups::Version::V1,
+                        Sake::new(
+                            dealer_signer.public_key(),
+                            Duration::from_secs(5),
+                            Duration::from_secs(10),
+                        )
+                        .with(dealer_signer, sake::X25519),
                     ),
                     b"_COMMONWARE_GLUE_DKG_LOOKUP_TEST",
                     dealer_socket,
@@ -517,14 +515,12 @@ mod tests {
                 context.child("participant"),
                 lookup::Config::local(
                     Cups::<_, ChaCha20Poly1305>::new(
-                        Sake {
-                            signer: participant_signer,
-                            kem: sake::X25519,
-                            synchrony_bound: Duration::from_secs(5),
-                            max_handshake_age: Duration::from_secs(10),
-                            version: sake::Version::V1,
-                        },
-                        cups::Version::V1,
+                        Sake::new(
+                            participant_signer.public_key(),
+                            Duration::from_secs(5),
+                            Duration::from_secs(10),
+                        )
+                        .with(participant_signer, sake::X25519),
                     ),
                     b"_COMMONWARE_GLUE_DKG_LOOKUP_TEST",
                     participant_socket,

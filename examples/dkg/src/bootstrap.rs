@@ -13,7 +13,7 @@ use crate::{
 use clap::Args;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{
-    ChaCha20Poly1305, bls12381::primitives::variant::MinSig, ed25519::PublicKey,
+    ChaCha20Poly1305, Signer as _, bls12381::primitives::variant::MinSig, ed25519::PublicKey,
 };
 use commonware_glue::dkg::{
     SecretStore as _, bootstrap,
@@ -25,7 +25,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Handle, Strategizer, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_stream::{
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZU32, NZUsize, sequence::Unit};
@@ -67,14 +67,12 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
 
     let p2p_config = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: node.signer.clone(),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
+            Sake::new(
+                node.signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(node.signer.clone(), sake::X25519),
         ),
         &[NAMESPACE, b"_P2P"].concat(),
         node.listen,
@@ -206,9 +204,7 @@ fn write_genesis_to_sibling_validators(
 mod tests {
     use super::*;
     use crate::config::{self, PeerConfig};
-    use commonware_cryptography::{
-        Signer as _, bls12381::dkg::feldman_desmedt::deal, ed25519::PrivateKey,
-    };
+    use commonware_cryptography::{bls12381::dkg::feldman_desmedt::deal, ed25519::PrivateKey};
     use commonware_math::algebra::Random;
     use commonware_utils::{N3f1, ordered::Set, test_rng};
 
