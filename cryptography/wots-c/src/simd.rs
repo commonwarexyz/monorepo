@@ -301,6 +301,126 @@ fn b3_hoisted_r0_columns<S: Simd>(simd: S, key: &[S::U32; 8], iv: &[S::U32; 8]) 
     v
 }
 
+#[inline(always)]
+fn b3_hoisted_r0_columns_arm_v9<S: ArmV9>(
+    simd: S,
+    key: &[S::U32; 8],
+    iv: &[S::U32; 8],
+) -> [S::U32; 16] {
+    let zero = simd.u32_splat(0);
+    let flags = B3_FLAG_KEYED_HASH | B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT;
+    let mut v = [
+        key[0],
+        key[1],
+        key[2],
+        key[3],
+        key[4],
+        key[5],
+        key[6],
+        key[7],
+        iv[0],
+        iv[1],
+        iv[2],
+        iv[3],
+        zero,
+        zero,
+        simd.u32_splat(64),
+        simd.u32_splat(flags),
+    ];
+    b3_g_arm_v9(simd, &mut v, 0, 4, 8, 12, zero, zero);
+    b3_g_arm_v9(simd, &mut v, 1, 5, 9, 13, zero, zero);
+    b3_g_arm_v9(simd, &mut v, 2, 6, 10, 14, zero, zero);
+    b3_g_arm_v9(simd, &mut v, 3, 7, 11, 15, zero, zero);
+    v
+}
+
+#[inline(always)]
+fn b3_compress_from_r0_portable<S: Simd>(
+    simd: S,
+    r0_cols: &[S::U32; 16],
+    m: &[S::U32; 16],
+    out_words: usize,
+) -> [S::U32; 8] {
+    let mut v = *r0_cols;
+    b3_g_portable(simd, &mut v, 0, 5, 10, 15, m[8], m[9]);
+    b3_g_portable(simd, &mut v, 1, 6, 11, 12, m[10], m[11]);
+    b3_g_portable(simd, &mut v, 2, 7, 8, 13, m[12], m[13]);
+    b3_g_portable(simd, &mut v, 3, 4, 9, 14, m[14], m[15]);
+    for s in &B3_SCHED[1..] {
+        b3_g_portable(simd, &mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        b3_g_portable(simd, &mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        b3_g_portable(simd, &mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        b3_g_portable(simd, &mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        b3_g_portable(simd, &mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        b3_g_portable(simd, &mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        b3_g_portable(simd, &mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        b3_g_portable(simd, &mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    let zero = simd.u32_splat(0);
+    let mut cv = [zero; 8];
+    for i in 0..out_words {
+        cv[i] = simd.u32_xor(v[i], v[i + 8]);
+    }
+    cv
+}
+
+#[inline(always)]
+fn b3_compress_from_r0_arm_v9<S: ArmV9>(
+    simd: S,
+    r0_cols: &[S::U32; 16],
+    m: &[S::U32; 16],
+    out_words: usize,
+) -> [S::U32; 8] {
+    let mut v = *r0_cols;
+    b3_g_arm_v9(simd, &mut v, 0, 5, 10, 15, m[8], m[9]);
+    b3_g_arm_v9(simd, &mut v, 1, 6, 11, 12, m[10], m[11]);
+    b3_g_arm_v9(simd, &mut v, 2, 7, 8, 13, m[12], m[13]);
+    b3_g_arm_v9(simd, &mut v, 3, 4, 9, 14, m[14], m[15]);
+    for s in &B3_SCHED[1..] {
+        b3_g_arm_v9(simd, &mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        b3_g_arm_v9(simd, &mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        b3_g_arm_v9(simd, &mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        b3_g_arm_v9(simd, &mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        b3_g_arm_v9(simd, &mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        b3_g_arm_v9(simd, &mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        b3_g_arm_v9(simd, &mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        b3_g_arm_v9(simd, &mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    let zero = simd.u32_splat(0);
+    let mut cv = [zero; 8];
+    for i in 0..out_words {
+        cv[i] = simd.u32_xor(v[i], v[i + 8]);
+    }
+    cv
+}
+
+/// Computes the per-lane WOTS+C digit sum directly in SIMD registers (no memory spill on miss).
+#[inline(always)]
+fn simd_digit_sums<S: Simd>(simd: S, words: &[S::U32; 8], out_words_n: usize, w: usize) -> S::U32 {
+    let mask_ff = simd.u32_splat(0x00FF_00FF);
+    let mask_ffff = simd.u32_splat(0x0000_FFFF);
+    let mut s_lo = simd.u32_splat(0);
+    let mut s_hi = simd.u32_splat(0);
+    if w == 16 {
+        let mask_0f = simd.u32_splat(0x0F0F_0F0F);
+        for &word in words.iter().take(out_words_n) {
+            let b = simd.u32_add(
+                simd.u32_and(word, mask_0f),
+                simd.u32_and(simd.u32_shr::<4>(word), mask_0f),
+            );
+            s_lo = simd.u32_add(s_lo, simd.u32_and(b, mask_ff));
+            s_hi = simd.u32_add(s_hi, simd.u32_and(simd.u32_shr::<8>(b), mask_ff));
+        }
+    } else {
+        for &word in words.iter().take(out_words_n) {
+            s_lo = simd.u32_add(s_lo, simd.u32_and(word, mask_ff));
+            s_hi = simd.u32_add(s_hi, simd.u32_and(simd.u32_shr::<8>(word), mask_ff));
+        }
+    }
+    let s = simd.u32_add(s_lo, s_hi);
+    simd.u32_add(simd.u32_and(s, mask_ffff), simd.u32_shr::<16>(s))
+}
+
 struct Blake3GrindOp<'a> {
     base_key: &'a [u8; 32],
     salt_prefix: &'a [u8],
@@ -341,34 +461,69 @@ impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
         let mut ctr_base = 0u32;
         loop {
             m[15] = simd.u32_add(simd.u32_splat(ctr_base), lane_offsets);
-            let mut v = r0_cols;
-            // Round 0 diagonal G calls (words 8..16).
-            b3_g_portable(simd, &mut v, 0, 5, 10, 15, m[8], m[9]);
-            b3_g_portable(simd, &mut v, 1, 6, 11, 12, m[10], m[11]);
-            b3_g_portable(simd, &mut v, 2, 7, 8, 13, m[12], m[13]);
-            b3_g_portable(simd, &mut v, 3, 4, 9, 14, m[14], m[15]);
-            // Rounds 1..7
-            for s in &B3_SCHED[1..] {
-                b3_g_portable(simd, &mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-                b3_g_portable(simd, &mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-                b3_g_portable(simd, &mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-                b3_g_portable(simd, &mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-                b3_g_portable(simd, &mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-                b3_g_portable(simd, &mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-                b3_g_portable(simd, &mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-                b3_g_portable(simd, &mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-            }
-
-            let mut ow = [[0u32; MAX_U32_LANES]; 8];
-            for w in 0..out_words_n {
-                simd.u32_store(simd.u32_xor(v[w], v[w + 8]), &mut ow[w]);
-            }
-            for lane in 0..lanes {
-                let mut digest = [0u8; MAX_N];
-                for (w, row) in ow.iter().enumerate().take(out_words_n) {
-                    digest[w * 4..w * 4 + 4].copy_from_slice(&row[lane].to_le_bytes());
+            let cv = b3_compress_from_r0_portable(simd, &r0_cols, &m, out_words_n);
+            let sum_v = simd_digit_sums(simd, &cv, out_words_n, self.w);
+            let mut sums = [0u32; MAX_U32_LANES];
+            simd.u32_store(sum_v, &mut sums);
+            for (lane, &sum) in sums.iter().enumerate().take(lanes) {
+                if sum == self.target_sum {
+                    let mut digest = [0u8; MAX_N];
+                    let mut row = [0u32; MAX_U32_LANES];
+                    for (w, &cw) in cv.iter().enumerate().take(out_words_n) {
+                        simd.u32_store(cw, &mut row);
+                        digest[w * 4..w * 4 + 4].copy_from_slice(&row[lane].to_le_bytes());
+                    }
+                    return (ctr_base + lane as u32, digest);
                 }
-                if digits_sum_matches(&digest, self.n, self.w, self.target_sum) {
+            }
+            ctr_base = ctr_base.wrapping_add(lanes as u32);
+        }
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
+        let key: [S::U32; 8] = core::array::from_fn(|w| {
+            simd.u32_splat(u32::from_le_bytes(
+                self.base_key[w * 4..w * 4 + 4].try_into().unwrap(),
+            ))
+        });
+        let r0_cols = b3_hoisted_r0_columns_arm_v9(simd, &key, &iv);
+        let zero = simd.u32_splat(0);
+
+        let mut m = [zero; 16];
+        let salt_words = self.n / 4;
+        let salt_start_word = 16 - salt_words;
+        for w in 0..salt_words - 1 {
+            let off = w * 4;
+            m[salt_start_word + w] = simd.u32_splat(u32::from_le_bytes(
+                self.salt_prefix[off..off + 4].try_into().unwrap(),
+            ));
+        }
+
+        let lanes = S::U32_LANES;
+        let lane_offsets_arr: [u32; MAX_U32_LANES] = core::array::from_fn(|i| i as u32);
+        let lane_offsets = simd.u32_load(&lane_offsets_arr);
+        let out_words_n = self.n / 4;
+
+        let mut ctr_base = 0u32;
+        loop {
+            m[15] = simd.u32_add(simd.u32_splat(ctr_base), lane_offsets);
+            let cv = b3_compress_from_r0_arm_v9(simd, &r0_cols, &m, out_words_n);
+            let sum_v = simd_digit_sums(simd, &cv, out_words_n, self.w);
+            let mut sums = [0u32; MAX_U32_LANES];
+            simd.u32_store(sum_v, &mut sums);
+            for (lane, &sum) in sums.iter().enumerate().take(lanes) {
+                if sum == self.target_sum {
+                    let mut digest = [0u8; MAX_N];
+                    let mut row = [0u32; MAX_U32_LANES];
+                    for (w, &cw) in cv.iter().enumerate().take(out_words_n) {
+                        simd.u32_store(cw, &mut row);
+                        digest[w * 4..w * 4 + 4].copy_from_slice(&row[lane].to_le_bytes());
+                    }
                     return (ctr_base + lane as u32, digest);
                 }
             }
@@ -396,13 +551,145 @@ pub(crate) fn blake3_grind_salt(
     })
 }
 
-/// Executes a batch of BLAKE3 chain jobs with identical step counts per wave, optionally
-/// recording every intermediate table entry (`table_out`) during fused SoA keygen.
+/// Executes a batch of BLAKE3 chain jobs with hoisted Round-0 columns (`n <= 28`),
+/// optionally recording every intermediate step into a compact step-major byte table
+/// (`table[(step * total_jobs + job_idx) * n .. +n]`).
 struct Blake3ChainsOp<'a> {
     jobs: &'a mut [ChainJob],
     n: usize,
-    /// Optional flat table of size `jobs.len() * stride * MAX_N` (written when keygenning).
-    table: Option<(&'a mut [[u8; MAX_N]], usize)>,
+    /// Optional SoA u32 table of length `w * val_words * total_jobs`:
+    /// word `w` of `(step, job)` lives at `tbl[(step * val_words + w) * total_jobs + job]`.
+    table: Option<(&'a mut [u32], usize)>,
+}
+
+macro_rules! impl_blake3_chains_body {
+    ($self:ident, $simd:ident, $r0_fn:ident, $from_r0_fn:ident, $full_fn:ident) => {{
+        let iv = core::array::from_fn(|i| $simd.u32_splat(BLAKE3_IV[i]));
+        let flags = B3_FLAG_KEYED_HASH | B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT;
+        let zero = $simd.u32_splat(0);
+        let one = $simd.u32_splat(1);
+        let lanes = S::U32_LANES;
+        let n = $self.n;
+        let val_words = n / 4;
+        let val_start = 15 - val_words;
+        let can_hoist_r0 = n <= 28;
+
+        let mut base = 0;
+        while base < $self.jobs.len() {
+            let active = lanes.min($self.jobs.len() - base);
+            let mut key_w = [[0u32; MAX_U32_LANES]; 8];
+            let mut val_w = [[0u32; MAX_U32_LANES]; 8];
+            let mut pos_arr = [0u32; MAX_U32_LANES];
+            let mut rem = [0u32; MAX_U32_LANES];
+            let mut max_steps = 0u32;
+            let mut min_steps = u32::MAX;
+
+            for lane in 0..active {
+                let job = &$self.jobs[base + lane];
+                for w in 0..8 {
+                    key_w[w][lane] =
+                        u32::from_le_bytes(job.key[w * 4..w * 4 + 4].try_into().unwrap());
+                }
+                for w in 0..val_words {
+                    val_w[w][lane] =
+                        u32::from_le_bytes(job.val[w * 4..w * 4 + 4].try_into().unwrap());
+                }
+                pos_arr[lane] = job.start_pos;
+                rem[lane] = job.steps;
+                if job.steps > max_steps {
+                    max_steps = job.steps;
+                }
+                if job.steps < min_steps {
+                    min_steps = job.steps;
+                }
+            }
+
+            let key_v: [S::U32; 8] = core::array::from_fn(|w| $simd.u32_load(&key_w[w]));
+            let r0_cols = if can_hoist_r0 {
+                $r0_fn($simd, &key_v, &iv)
+            } else {
+                [zero; 16]
+            };
+            let mut cur_val: [S::U32; 8] = core::array::from_fn(|w| {
+                if w < val_words {
+                    $simd.u32_load(&val_w[w])
+                } else {
+                    zero
+                }
+            });
+            let mut pos_v = $simd.u32_load(&pos_arr);
+            if let Some((ref mut tbl, total_jobs)) = $self.table {
+                for w in 0..val_words {
+                    let row = w * total_jobs + base;
+                    if active == lanes {
+                        $simd.u32_store(cur_val[w], &mut tbl[row..row + lanes]);
+                    } else {
+                        tbl[row..row + active].copy_from_slice(&val_w[w][..active]);
+                    }
+                }
+            }
+
+            let mut m = [zero; 16];
+            for step in 0..max_steps {
+                m[val_start..(val_start + val_words)].copy_from_slice(&cur_val[..val_words]);
+                m[15] = pos_v;
+
+                let cv = if can_hoist_r0 {
+                    $from_r0_fn($simd, &r0_cols, &m, val_words)
+                } else {
+                    let mut cv = key_v;
+                    $full_fn($simd, &mut cv, &iv, &m, 64, flags);
+                    cv
+                };
+
+                if step < min_steps {
+                    cur_val[..val_words].copy_from_slice(&cv[..val_words]);
+                } else {
+                    let mut mask_arr = [0u32; MAX_U32_LANES];
+                    for lane in 0..active {
+                        if step < rem[lane] {
+                            mask_arr[lane] = u32::MAX;
+                        }
+                    }
+                    let mask = $simd.u32_load(&mask_arr);
+                    for w in 0..val_words {
+                        cur_val[w] = $simd.u32_select(mask, cv[w], cur_val[w]);
+                    }
+                }
+                pos_v = $simd.u32_add(pos_v, one);
+
+                if let Some((ref mut tbl, total_jobs)) = $self.table {
+                    let step_base = (step + 1) as usize * val_words;
+                    if active == lanes {
+                        for w in 0..val_words {
+                            let row = (step_base + w) * total_jobs + base;
+                            $simd.u32_store(cur_val[w], &mut tbl[row..row + lanes]);
+                        }
+                    } else {
+                        let mut ow = [0u32; MAX_U32_LANES];
+                        for w in 0..val_words {
+                            $simd.u32_store(cur_val[w], &mut ow);
+                            let row = (step_base + w) * total_jobs + base;
+                            tbl[row..row + active].copy_from_slice(&ow[..active]);
+                        }
+                    }
+                }
+            }
+
+            for w in 0..val_words {
+                $simd.u32_store(cur_val[w], &mut val_w[w]);
+            }
+            for lane in 0..active {
+                let job = &mut $self.jobs[base + lane];
+                for w in 0..val_words {
+                    job.val[w * 4..w * 4 + 4].copy_from_slice(&val_w[w][lane].to_le_bytes());
+                }
+                job.start_pos += job.steps;
+                job.steps = 0;
+            }
+            base += lanes;
+        }
+    }};
 }
 
 impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
@@ -410,106 +697,13 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
 
     #[inline(always)]
     fn portable(mut self, simd: S) {
-        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
-        let flags = B3_FLAG_KEYED_HASH | B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT;
-        let zero = simd.u32_splat(0);
-        let one = simd.u32_splat(1);
-        let lanes = S::U32_LANES;
-        let val_words = self.n / 4;
-        let val_start = 15 - val_words;
-
-        let mut base = 0;
-        while base < self.jobs.len() {
-            let active = lanes.min(self.jobs.len() - base);
-            let mut key_w = [[0u32; MAX_U32_LANES]; 8];
-            let mut val_w = [[0u32; MAX_U32_LANES]; 8];
-            let mut pos_arr = [0u32; MAX_U32_LANES];
-            let mut rem = [0u32; MAX_U32_LANES];
-            let mut max_steps = 0u32;
-
-            for lane in 0..active {
-                let job = &self.jobs[base + lane];
-                for w in 0..8 {
-                    key_w[w][lane] = u32::from_le_bytes(job.key[w * 4..w * 4 + 4].try_into().unwrap());
-                }
-                for w in 0..val_words {
-                    val_w[w][lane] = u32::from_le_bytes(job.val[w * 4..w * 4 + 4].try_into().unwrap());
-                }
-                pos_arr[lane] = job.start_pos;
-                rem[lane] = job.steps;
-                if job.steps > max_steps {
-                    max_steps = job.steps;
-                }
-            }
-
-            let key_v: [S::U32; 8] = core::array::from_fn(|w| simd.u32_load(&key_w[w]));
-            let mut cur_val: [S::U32; 8] = core::array::from_fn(|w| {
-                if w < val_words {
-                    simd.u32_load(&val_w[w])
-                } else {
-                    zero
-                }
-            });
-            let mut pos_v = simd.u32_load(&pos_arr);
-
-            // If building a lookup table, record initial position 0 before stepping.
-            if let Some((ref mut tbl, stride)) = self.table {
-                for lane in 0..active {
-                    tbl[(base + lane) * stride] = self.jobs[base + lane].val;
-                }
-            }
-
-            let mut m = [zero; 16];
-            for step in 0..max_steps {
-                m[val_start..(val_start + val_words)].copy_from_slice(&cur_val[..val_words]);
-                m[15] = pos_v;
-
-                let mut cv = key_v;
-                b3_compress_portable(simd, &mut cv, &iv, &m, 64, flags);
-
-                // Selectively update only lanes with remaining steps > step.
-                let mut mask_arr = [0u32; MAX_U32_LANES];
-                for lane in 0..active {
-                    if step < rem[lane] {
-                        mask_arr[lane] = u32::MAX;
-                    }
-                }
-                let mask = simd.u32_load(&mask_arr);
-                for w in 0..val_words {
-                    cur_val[w] = simd.u32_select(mask, cv[w], cur_val[w]);
-                }
-                pos_v = simd.u32_add(pos_v, one);
-
-                if let Some((ref mut tbl, stride)) = self.table {
-                    let mut ow = [[0u32; MAX_U32_LANES]; 8];
-                    for w in 0..val_words {
-                        simd.u32_store(cur_val[w], &mut ow[w]);
-                    }
-                    let tbl_pos = (step + 1) as usize;
-                    for lane in 0..active {
-                        if step < rem[lane] {
-                            let slot = &mut tbl[(base + lane) * stride + tbl_pos];
-                            for w in 0..val_words {
-                                slot[w * 4..w * 4 + 4].copy_from_slice(&ow[w][lane].to_le_bytes());
-                            }
-                        }
-                    }
-                }
-            }
-
-            for w in 0..val_words {
-                simd.u32_store(cur_val[w], &mut val_w[w]);
-            }
-            for lane in 0..active {
-                let job = &mut self.jobs[base + lane];
-                for w in 0..val_words {
-                    job.val[w * 4..w * 4 + 4].copy_from_slice(&val_w[w][lane].to_le_bytes());
-                }
-                job.start_pos += job.steps;
-                job.steps = 0;
-            }
-            base += lanes;
-        }
+        impl_blake3_chains_body!(
+            self,
+            simd,
+            b3_hoisted_r0_columns,
+            b3_compress_from_r0_portable,
+            b3_compress_portable
+        )
     }
 
     #[inline(always)]
@@ -517,123 +711,52 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
     where
         S: ArmV9,
     {
-        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
-        let flags = B3_FLAG_KEYED_HASH | B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT;
-        let zero = simd.u32_splat(0);
-        let one = simd.u32_splat(1);
-        let lanes = S::U32_LANES;
-        let val_words = self.n / 4;
-        let val_start = 15 - val_words;
-
-        let mut base = 0;
-        while base < self.jobs.len() {
-            let active = lanes.min(self.jobs.len() - base);
-            let mut key_w = [[0u32; MAX_U32_LANES]; 8];
-            let mut val_w = [[0u32; MAX_U32_LANES]; 8];
-            let mut pos_arr = [0u32; MAX_U32_LANES];
-            let mut rem = [0u32; MAX_U32_LANES];
-            let mut max_steps = 0u32;
-
-            for lane in 0..active {
-                let job = &self.jobs[base + lane];
-                for w in 0..8 {
-                    key_w[w][lane] = u32::from_le_bytes(job.key[w * 4..w * 4 + 4].try_into().unwrap());
-                }
-                for w in 0..val_words {
-                    val_w[w][lane] = u32::from_le_bytes(job.val[w * 4..w * 4 + 4].try_into().unwrap());
-                }
-                pos_arr[lane] = job.start_pos;
-                rem[lane] = job.steps;
-                if job.steps > max_steps {
-                    max_steps = job.steps;
-                }
-            }
-
-            let key_v: [S::U32; 8] = core::array::from_fn(|w| simd.u32_load(&key_w[w]));
-            let mut cur_val: [S::U32; 8] = core::array::from_fn(|w| {
-                if w < val_words {
-                    simd.u32_load(&val_w[w])
-                } else {
-                    zero
-                }
-            });
-            let mut pos_v = simd.u32_load(&pos_arr);
-
-            if let Some((ref mut tbl, stride)) = self.table {
-                for lane in 0..active {
-                    tbl[(base + lane) * stride] = self.jobs[base + lane].val;
-                }
-            }
-
-            let mut m = [zero; 16];
-            for step in 0..max_steps {
-                m[val_start..(val_start + val_words)].copy_from_slice(&cur_val[..val_words]);
-                m[15] = pos_v;
-
-                let mut cv = key_v;
-                b3_compress_arm_v9(simd, &mut cv, &iv, &m, 64, flags);
-
-                let mut mask_arr = [0u32; MAX_U32_LANES];
-                for lane in 0..active {
-                    if step < rem[lane] {
-                        mask_arr[lane] = u32::MAX;
-                    }
-                }
-                let mask = simd.u32_load(&mask_arr);
-                for w in 0..val_words {
-                    cur_val[w] = simd.u32_select(mask, cv[w], cur_val[w]);
-                }
-                pos_v = simd.u32_add(pos_v, one);
-
-                if let Some((ref mut tbl, stride)) = self.table {
-                    let mut ow = [[0u32; MAX_U32_LANES]; 8];
-                    for w in 0..val_words {
-                        simd.u32_store(cur_val[w], &mut ow[w]);
-                    }
-                    let tbl_pos = (step + 1) as usize;
-                    for lane in 0..active {
-                        if step < rem[lane] {
-                            let slot = &mut tbl[(base + lane) * stride + tbl_pos];
-                            for w in 0..val_words {
-                                slot[w * 4..w * 4 + 4].copy_from_slice(&ow[w][lane].to_le_bytes());
-                            }
-                        }
-                    }
-                }
-            }
-
-            for w in 0..val_words {
-                simd.u32_store(cur_val[w], &mut val_w[w]);
-            }
-            for lane in 0..active {
-                let job = &mut self.jobs[base + lane];
-                for w in 0..val_words {
-                    job.val[w * 4..w * 4 + 4].copy_from_slice(&val_w[w][lane].to_le_bytes());
-                }
-                job.start_pos += job.steps;
-                job.steps = 0;
-            }
-            base += lanes;
-        }
+        impl_blake3_chains_body!(
+            self,
+            simd,
+            b3_hoisted_r0_columns_arm_v9,
+            b3_compress_from_r0_arm_v9,
+            b3_compress_arm_v9
+        )
     }
 }
 
-/// Runs BLAKE3 chain jobs in parallel; for non-table batches, sorts jobs by step count
+/// Runs BLAKE3 chain jobs in parallel; for non-uniform batches, sorts jobs by step count
 /// descending so every SIMD wave groups equal-length chains together for high lane utilization.
 pub(crate) fn blake3_run_chains(
     jobs: &mut [ChainJob],
     n: usize,
-    table: Option<(&mut [[u8; MAX_N]], usize)>,
+    table: Option<(&mut [u32], usize)>,
 ) {
     if jobs.is_empty() {
         return;
     }
-    if table.is_some() || jobs.len() <= 1 {
+    let uniform = jobs.len() <= 1 || jobs.iter().all(|j| j.steps == jobs[0].steps);
+    if table.is_some() || uniform {
         dispatch(Blake3ChainsOp { jobs, n, table });
         return;
     }
-
-    // Sort indices by remaining steps descending to minimize lane divergence per SIMD wave.
+    if jobs.len() <= 32 {
+        let len = jobs.len();
+        let mut order = [0usize; 32];
+        for (i, slot) in order.iter_mut().enumerate().take(len) {
+            *slot = i;
+        }
+        order[..len].sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
+        let mut sorted = [jobs[0]; 32];
+        for i in 0..len {
+            sorted[i] = jobs[order[i]];
+        }
+        dispatch(Blake3ChainsOp {
+            jobs: &mut sorted[..len],
+            n,
+            table: None,
+        });
+        for i in 0..len {
+            jobs[order[i]] = sorted[i];
+        }
+        return;
+    }
     let mut order: Vec<usize> = (0..jobs.len()).collect();
     order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
     let mut sorted: Vec<ChainJob> = order.iter().map(|&idx| jobs[idx]).collect();
@@ -885,7 +1008,7 @@ pub(crate) fn sha256_grind_salt(
 struct Sha256ChainsOp<'a> {
     jobs: &'a mut [ChainJob],
     n: usize,
-    table: Option<(&'a mut [[u8; MAX_N]], usize)>,
+    table: Option<(&'a mut [u32], usize)>,
 }
 
 impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
@@ -941,9 +1064,12 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
                 }
             });
 
-            if let Some((ref mut tbl, stride)) = self.table {
-                for lane in 0..active {
-                    tbl[(base + lane) * stride] = self.jobs[base + lane].val;
+            if let Some((ref mut tbl, total_jobs)) = self.table {
+                for (w, vw) in val_w.iter().enumerate().take(val_words) {
+                    let row = w * total_jobs + base;
+                    for (lane, &word) in vw.iter().enumerate().take(active) {
+                        tbl[row + lane] = word.swap_bytes();
+                    }
                 }
             }
 
@@ -970,18 +1096,14 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
                     cur_val[w] = simd.u32_select(mask, next[w], cur_val[w]);
                 }
 
-                if let Some((ref mut tbl, stride)) = self.table {
-                    let mut ow = [[0u32; MAX_U32_LANES]; 8];
-                    for w in 0..val_words {
-                        simd.u32_store(cur_val[w], &mut ow[w]);
-                    }
-                    let tbl_pos = (step + 1) as usize;
-                    for lane in 0..active {
-                        if step < rem[lane] {
-                            let slot = &mut tbl[(base + lane) * stride + tbl_pos];
-                            for w in 0..val_words {
-                                slot[w * 4..w * 4 + 4].copy_from_slice(&ow[w][lane].to_be_bytes());
-                            }
+                if let Some((ref mut tbl, total_jobs)) = self.table {
+                    let step_base = (step + 1) as usize * val_words;
+                    let mut ow = [0u32; MAX_U32_LANES];
+                    for (w, &cvw) in cur_val.iter().enumerate().take(val_words) {
+                        simd.u32_store(cvw, &mut ow);
+                        let row = (step_base + w) * total_jobs + base;
+                        for (lane, &word) in ow.iter().enumerate().take(active) {
+                            tbl[row + lane] = word.swap_bytes();
                         }
                     }
                 }
@@ -1006,7 +1128,7 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
 pub(crate) fn sha256_run_chains(
     jobs: &mut [ChainJob],
     n: usize,
-    table: Option<(&mut [[u8; MAX_N]], usize)>,
+    table: Option<(&mut [u32], usize)>,
 ) {
     if jobs.is_empty() {
         return;
@@ -1321,9 +1443,15 @@ macro_rules! impl_sha3_chains_body {
                 }
             });
 
-            if let Some((ref mut tbl, stride)) = $self.table {
-                for lane in 0..active {
-                    tbl[(base + lane) * stride] = $self.jobs[base + lane].val;
+            let u32_words = val_words * 2;
+            if let Some((ref mut tbl, total_jobs)) = $self.table {
+                for w in 0..val_words {
+                    let row_lo = (2 * w) * total_jobs + base;
+                    let row_hi = (2 * w + 1) * total_jobs + base;
+                    for lane in 0..active {
+                        tbl[row_lo + lane] = val_w[w][lane] as u32;
+                        tbl[row_hi + lane] = (val_w[w][lane] >> 32) as u32;
+                    }
                 }
             }
 
@@ -1351,18 +1479,16 @@ macro_rules! impl_sha3_chains_body {
                     cur_val[w] = $simd.u64_select(mask, state[w], cur_val[w]);
                 }
 
-                if let Some((ref mut tbl, stride)) = $self.table {
-                    let mut ow = [[0u64; MAX_U64_LANES]; 4];
+                if let Some((ref mut tbl, total_jobs)) = $self.table {
+                    let step_base = (step + 1) as usize * u32_words;
+                    let mut ow = [0u64; MAX_U64_LANES];
                     for w in 0..val_words {
-                        $simd.u64_store(cur_val[w], &mut ow[w]);
-                    }
-                    let tbl_pos = (step + 1) as usize;
-                    for lane in 0..active {
-                        if step < rem[lane] {
-                            let slot = &mut tbl[(base + lane) * stride + tbl_pos];
-                            for w in 0..val_words {
-                                slot[w * 8..w * 8 + 8].copy_from_slice(&ow[w][lane].to_le_bytes());
-                            }
+                        $simd.u64_store(cur_val[w], &mut ow);
+                        let row_lo = (step_base + 2 * w) * total_jobs + base;
+                        let row_hi = (step_base + 2 * w + 1) * total_jobs + base;
+                        for lane in 0..active {
+                            tbl[row_lo + lane] = ow[lane] as u32;
+                            tbl[row_hi + lane] = (ow[lane] >> 32) as u32;
                         }
                     }
                 }
@@ -1387,7 +1513,7 @@ macro_rules! impl_sha3_chains_body {
 struct Sha3ChainsOp<'a> {
     jobs: &'a mut [ChainJob],
     n: usize,
-    table: Option<(&'a mut [[u8; MAX_N]], usize)>,
+    table: Option<(&'a mut [u32], usize)>,
 }
 
 impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
@@ -1418,7 +1544,7 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
 pub(crate) fn sha3_run_chains(
     jobs: &mut [ChainJob],
     n: usize,
-    table: Option<(&mut [[u8; MAX_N]], usize)>,
+    table: Option<(&mut [u32], usize)>,
 ) {
     if jobs.is_empty() {
         return;
