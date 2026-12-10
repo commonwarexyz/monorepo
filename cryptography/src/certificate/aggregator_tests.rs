@@ -49,6 +49,7 @@ where
         self.valid();
         self.mixed();
         self.discharge();
+        self.shared_subject();
         self.codec();
         self.assembly_errors();
         self.empty();
@@ -290,6 +291,59 @@ where
             ),
             vec![false, true, true]
         );
+    }
+
+    /// Aggregates where two signers sign the same subject and a third signs another behave
+    /// consistently across no-known, partial-known, and forged-term cases.
+    fn shared_subject(&self) {
+        let attestations = [self.sign(0, 0), self.sign(1, 0), self.sign(2, 1)];
+        let terms = [
+            Term {
+                signer: attestations[0].signer,
+                subject: (self.subject)(0),
+                known: None,
+            },
+            Term {
+                signer: attestations[1].signer,
+                subject: (self.subject)(0),
+                known: None,
+            },
+            Term {
+                signer: attestations[2].signer,
+                subject: (self.subject)(1),
+                known: None,
+            },
+        ];
+        let aggregate = self.aggregate(&attestations);
+
+        // No-known, partial-known, and all-known all pass.
+        assert!(self.verify_one(&terms, &aggregate));
+        assert!(self.verify_one(&with_known(&terms, &[(0, &attestations[0])]), &aggregate));
+        assert!(self.verify_one(&with_known(&terms, &[(1, &attestations[1])]), &aggregate));
+        assert!(self.verify_one(&with_known(&terms, &[(2, &attestations[2])]), &aggregate));
+        assert!(self.verify_one(
+            &with_known(&terms, &[(0, &attestations[0]), (1, &attestations[1])]),
+            &aggregate,
+        ));
+        assert!(self.verify_one(
+            &with_known(
+                &terms,
+                &[
+                    (0, &attestations[0]),
+                    (1, &attestations[1]),
+                    (2, &attestations[2]),
+                ],
+            ),
+            &aggregate,
+        ));
+
+        // A forged signature on one of the shared-subject terms fails for no-known and partial-known.
+        let wrong = self.sign(1, 2);
+        let forged = self.aggregate([&attestations[0], &wrong, &attestations[2]]);
+        assert!(!self.verify_one(&terms, &forged));
+        assert!(!self.verify_one(&with_known(&terms, &[(0, &attestations[0])]), &forged));
+        assert!(!self.verify_one(&with_known(&terms, &[(1, &attestations[1])]), &forged));
+        assert!(!self.verify_one(&with_known(&terms, &[(2, &attestations[2])]), &forged));
     }
 
     /// Aggregates round trip through their codec within the advertised bounds.

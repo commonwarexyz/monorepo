@@ -267,9 +267,11 @@ pub struct Claim<'a, V: Variant> {
 /// ascending order.
 ///
 /// Claims are randomly scaled so invalid signatures cannot cancel across claims. A claim is
-/// structurally invalid, and reported without entering the batch, if its signature is zero, it
-/// has no terms, one of its public keys is zero or repeated, or its public keys signing one
-/// message sum to zero.
+/// structurally invalid, and reported without entering the batch, if it has no terms or one of its
+/// public keys is zero or repeated. Message groups whose public keys sum to zero contribute
+/// nothing to the pairing equation and are dropped; a claim whose groups all cancel is settled
+/// without a pairing and is valid iff its signature is zero, while a claim with remaining groups
+/// and a zero signature is invalid.
 ///
 /// # Performance
 ///
@@ -295,15 +297,19 @@ where
     let mut invalid = Vec::new();
     let mut pending = Vec::with_capacity(claims.len());
     for (index, claim) in claims.iter().enumerate() {
-        let Some(message_groups) = canonicalize(claim) else {
-            invalid.push(index);
-            continue;
-        };
-        pending.push(CanonicalClaim {
-            index,
-            claim,
-            message_groups,
-        });
+        match canonicalize(claim) {
+            Canonical::Settled(true) => {}
+            Canonical::Settled(false) => invalid.push(index),
+            Canonical::Pending {
+                message_groups,
+                terms,
+            } => pending.push(CanonicalClaim {
+                index,
+                signature: claim.signature,
+                message_groups,
+                terms,
+            }),
+        }
     }
     if pending.is_empty() {
         return invalid;
@@ -317,21 +323,35 @@ where
     invalid
 }
 
-/// A structurally valid claim with its terms grouped by message.
+/// Result of canonicalizing one claim.
 #[stability(ALPHA)]
-struct CanonicalClaim<'c, 'a, V: Variant> {
-    index: usize,
-    claim: &'c Claim<'a, V>,
-    message_groups: Vec<Term<'a, V>>,
+enum Canonical<'a, V: Variant> {
+    /// Verdict decided without a pairing.
+    Settled(bool),
+    /// Non-empty non-zero message groups and the terms that belong to them.
+    Pending {
+        message_groups: Vec<Term<'a, V>>,
+        terms: Vec<Term<'a, V>>,
+    },
 }
 
-/// Groups a claim's terms by message, summing the public keys that sign the same message.
-///
-/// Returns `None` if the claim is structurally invalid (see [`verify_claims`]).
+/// A structurally valid claim with its non-zero message groups and retained terms.
 #[stability(ALPHA)]
-fn canonicalize<'a, V: Variant>(claim: &Claim<'a, V>) -> Option<Vec<Term<'a, V>>> {
-    if claim.signature == V::Signature::zero() || claim.terms.is_empty() {
-        return None;
+struct CanonicalClaim<'a, V: Variant> {
+    index: usize,
+    signature: V::Signature,
+    message_groups: Vec<Term<'a, V>>,
+    terms: Vec<Term<'a, V>>,
+}
+
+/// Groups a claim's terms by message, summing the public keys that sign the same message and
+/// dropping groups whose public keys sum to zero.
+///
+/// See [`verify_claims`] for structural checks and zero-sum settlement.
+#[stability(ALPHA)]
+fn canonicalize<'a, V: Variant>(claim: &Claim<'a, V>) -> Canonical<'a, V> {
+    if claim.terms.is_empty() {
+        return Canonical::Settled(false);
     }
     let mut publics = HashSet::with_capacity(claim.terms.len());
     if claim
@@ -339,7 +359,7 @@ fn canonicalize<'a, V: Variant>(claim: &Claim<'a, V>) -> Option<Vec<Term<'a, V>>
         .iter()
         .any(|term| term.public == V::Public::zero() || !publics.insert(term.public))
     {
-        return None;
+        return Canonical::Settled(false);
     }
 
     let mut groups = claim.terms.clone();
@@ -353,10 +373,36 @@ fn canonicalize<'a, V: Variant>(claim: &Claim<'a, V>) -> Option<Vec<Term<'a, V>>
         current.public += &next.public;
         true
     });
-    if groups.iter().any(|group| group.public == V::Public::zero()) {
-        return None;
+    let had_zero_group = groups.iter().any(|group| group.public == V::Public::zero());
+    if had_zero_group {
+        groups.retain(|group| group.public != V::Public::zero());
     }
-    Some(groups)
+    if groups.is_empty() {
+        return Canonical::Settled(claim.signature == V::Signature::zero());
+    }
+    if claim.signature == V::Signature::zero() {
+        return Canonical::Settled(false);
+    }
+    let terms = if had_zero_group {
+        claim
+            .terms
+            .iter()
+            .filter(|term| {
+                groups
+                    .binary_search_by(|group| {
+                        (group.namespace, group.message).cmp(&(term.namespace, term.message))
+                    })
+                    .is_ok()
+            })
+            .cloned()
+            .collect()
+    } else {
+        claim.terms.clone()
+    };
+    Canonical::Pending {
+        message_groups: groups,
+        terms,
+    }
 }
 
 /// Pending claims with public keys and messages replaced by indices into shared tables.
@@ -386,12 +432,12 @@ struct IndexedClaims<V: Variant> {
 #[stability(ALPHA)]
 impl<V: Variant> IndexedClaims<V> {
     /// Indexes the pending claims and hashes every distinct message once.
-    fn new(pending: &[CanonicalClaim<'_, '_, V>], strategy: &impl Strategy) -> Self {
-        let term_count = pending.iter().map(|claim| claim.claim.terms.len()).sum();
+    fn new(pending: &[CanonicalClaim<'_, V>], strategy: &impl Strategy) -> Self {
+        let term_count = pending.iter().map(|claim| claim.terms.len()).sum();
         let group_count = pending.iter().map(|claim| claim.message_groups.len()).sum();
         // Keys repeat across claims (committee members sign many claims), so distinct keys are
         // usually bounded by the larger of the claim count and the widest claim.
-        let widest = pending.iter().map(|claim| claim.claim.terms.len()).max();
+        let widest = pending.iter().map(|claim| claim.terms.len()).max();
         let public_bound = widest.map_or(0, |widest| widest.max(pending.len()).min(term_count));
         let mut message_indices = HashMap::with_capacity(group_count);
         let mut messages = Vec::with_capacity(group_count);
@@ -413,7 +459,7 @@ impl<V: Variant> IndexedClaims<V> {
                 groups.push((message, group.public));
             }
             group_offsets.push(groups.len());
-            for term in &claim.claim.terms {
+            for term in &claim.terms {
                 let public = *public_indices.entry(term.public).or_insert_with(|| {
                     publics.push(term.public);
                     publics.len() - 1
@@ -428,7 +474,7 @@ impl<V: Variant> IndexedClaims<V> {
         Self {
             publics,
             hms,
-            signatures: pending.iter().map(|claim| claim.claim.signature).collect(),
+            signatures: pending.iter().map(|claim| claim.signature).collect(),
             terms,
             term_offsets,
             groups,
@@ -1061,10 +1107,20 @@ mod tests {
         let pending = claims
             .iter()
             .enumerate()
-            .map(|(index, claim)| CanonicalClaim::<V> {
-                index,
-                claim,
-                message_groups: canonicalize(claim).unwrap(),
+            .map(|(index, claim)| {
+                let Canonical::Pending {
+                    message_groups,
+                    terms,
+                } = canonicalize(claim)
+                else {
+                    panic!("test claim must be pending");
+                };
+                CanonicalClaim::<V> {
+                    index,
+                    signature: claim.signature,
+                    message_groups,
+                    terms,
+                }
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -1223,12 +1279,14 @@ mod tests {
         verify_claims_rejects_duplicate_publics::<MinSig>();
     }
 
-    fn verify_claims_rejects_zero_sum_groups<V: Variant>() {
+    fn verify_claims_drops_zero_sum_groups<V: Variant>() {
         let mut rng = test_rng();
         let (base_private, base_public) = keypair::<_, V>(&mut rng);
         let base_signature = sign_message::<V>(&base_private, CLAIM_NAMESPACE, b"base");
         let (_, cancelling_public) = keypair::<_, V>(&mut rng);
-        let cancelling = Claim::<V> {
+
+        // A zero-sum group contributes nothing to the pairing equation and is dropped.
+        let with_base = Claim::<V> {
             signature: base_signature,
             terms: vec![
                 term(base_public, b"base"),
@@ -1236,13 +1294,65 @@ mod tests {
                 term(-cancelling_public, b"extra"),
             ],
         };
-        assert_eq!(verify_claims(&mut rng, &[cancelling], &Sequential), vec![0]);
+        let mut bad_with_base = with_base.clone();
+        bad_with_base.signature += &V::Signature::generator();
+
+        // When every group cancels, the claim is valid iff its signature is the identity.
+        let all_cancelled_valid = Claim::<V> {
+            signature: V::Signature::zero(),
+            terms: vec![
+                term(cancelling_public, b"extra"),
+                term(-cancelling_public, b"extra"),
+            ],
+        };
+        let all_cancelled_invalid = Claim::<V> {
+            signature: base_signature,
+            terms: vec![
+                term(cancelling_public, b"extra"),
+                term(-cancelling_public, b"extra"),
+            ],
+        };
+
+        // Include extra claims over the same base key to force ByPublic grouping as well.
+        let extra1 = Claim::<V> {
+            signature: sign_message::<V>(&base_private, CLAIM_NAMESPACE, b"m1"),
+            terms: vec![term(base_public, b"m1")],
+        };
+        let extra2 = Claim::<V> {
+            signature: sign_message::<V>(&base_private, CLAIM_NAMESPACE, b"m2"),
+            terms: vec![term(base_public, b"m2")],
+        };
+
+        assert!(verify_claims(&mut rng, core::slice::from_ref(&with_base), &Sequential).is_empty());
+        assert!(
+            verify_claims(
+                &mut rng,
+                core::slice::from_ref(&all_cancelled_valid),
+                &Sequential
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            verify_claims(
+                &mut rng,
+                &[
+                    with_base,
+                    bad_with_base,
+                    all_cancelled_valid,
+                    all_cancelled_invalid,
+                    extra1,
+                    extra2,
+                ],
+                &Sequential,
+            ),
+            vec![1, 3],
+        );
     }
 
     #[test]
-    fn test_verify_claims_rejects_zero_sum_groups() {
-        verify_claims_rejects_zero_sum_groups::<MinPk>();
-        verify_claims_rejects_zero_sum_groups::<MinSig>();
+    fn test_verify_claims_drops_zero_sum_groups() {
+        verify_claims_drops_zero_sum_groups::<MinPk>();
+        verify_claims_drops_zero_sum_groups::<MinSig>();
     }
 
     fn verify_claims_single_claim<V: Variant>() {
