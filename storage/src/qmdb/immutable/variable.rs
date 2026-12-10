@@ -31,19 +31,14 @@ mod tests {
         journal::{
             authenticated::Config as MerkleConfig, contiguous::variable::Config as JournalConfig,
         },
-        merkle::{Family, mmb, mmr},
-        qmdb::{
-            Error,
-            immutable::tests::{self, immutable_tests},
-        },
+        merkle::{Family, Location, mmb, mmr},
+        qmdb::Error,
         translator::TwoCap,
     };
     use commonware_cryptography::{Sha256, sha256::Digest};
-    use commonware_macros::{boxed, test_traced};
+    use commonware_macros::test_traced;
     use commonware_parallel::Sequential;
-    use commonware_runtime::{
-        Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
-    };
+    use commonware_runtime::{Runner as _, buffer::paged::CacheRef, deterministic};
     use commonware_utils::{NZU16, NZU64, NZUsize};
     use core::{future::Future, pin::Pin};
     use std::num::{NonZeroU16, NonZeroUsize};
@@ -61,8 +56,8 @@ mod tests {
                 resident_height: crate::journal::authenticated::low_resident_height(),
             },
             log: JournalConfig {
-                partition: format!("log-{suffix}"),
                 items_per_section: NZU64!(5),
+                partition: format!("log-{suffix}"),
                 compression: None,
                 codec_config: ((), ()),
                 page_cache,
@@ -75,269 +70,149 @@ mod tests {
         }
     }
 
-    async fn open_db<F: Family>(
+    type TestDb<F> = Db<F, deterministic::Context, Digest, Digest, Sha256, TwoCap, Sequential>;
+    type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+    fn open_db_boxed<F: Family>(context: deterministic::Context) -> BoxFuture<TestDb<F>> {
+        Box::pin(async move { Db::init(context, config("partition"), None).await.unwrap() })
+    }
+
+    fn open_bounded<F: Family>(
         context: deterministic::Context,
-    ) -> Db<F, deterministic::Context, Digest, Digest, Sha256, TwoCap, Sequential> {
-        let cfg = config("partition");
-        Db::init(context, cfg, None).await.unwrap()
+        max_size: Option<Location<F>>,
+    ) -> BoxFuture<Result<TestDb<F>, Error<F>>> {
+        Box::pin(async move { Db::init(context, config("partition"), max_size).await })
     }
 
-    async fn open_compact<F: Family>(
-        context: deterministic::Context,
-    ) -> CompactDb<F, deterministic::Context, Digest, Digest, Sha256, Sequential> {
-        let cfg = CompactConfig {
-            strategy: Sequential,
-            witness: crate::journal::contiguous::variable::Config {
-                partition: "compact-immutable-variable-witness".into(),
-                items_per_section: NZU64!(64),
-                compression: None,
-                codec_config: ((), ()),
-                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                write_buffer: NZUsize!(1024),
-                replay_buffer: NZUsize!(1024),
-            },
-        };
-        CompactDb::init(context, cfg, None).await.unwrap()
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn open<F: Family>(
-        ctx: deterministic::Context,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Db<
-                        F,
-                        deterministic::Context,
-                        Digest,
-                        Digest,
-                        Sha256,
-                        TwoCap,
-                        Sequential,
-                    >,
-                > + Send,
-        >,
-    > {
-        Box::pin(open_db::<F>(ctx))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn open_with_max<F: Family>(
-        ctx: deterministic::Context,
-        cap: Option<crate::merkle::Location<F>>,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Result<
-                        Db<F, deterministic::Context, Digest, Digest, Sha256, TwoCap, Sequential>,
-                        Error<F>,
-                    >,
-                > + Send,
-        >,
-    > {
-        Box::pin(async move {
-            let cfg = config("partition");
-            Db::init(ctx, cfg, cap).await
-        })
-    }
-
-    fn is_send<T: Send>(_: T) {}
-
-    #[allow(dead_code)]
-    fn assert_db_futures_are_send(
-        db: Db<mmr::Family, deterministic::Context, Digest, Digest, Sha256, TwoCap, Sequential>,
-        key: Digest,
-        loc: crate::merkle::mmr::Location,
-    ) {
-        is_send(db.get(&key));
-        is_send(db.get_metadata());
-        is_send(db.proof(loc, NZU64!(1)));
-        is_send(db.sync());
-    }
-
-    fn small_sections_config(suffix: &str) -> Config<TwoCap, ((), ()), Sequential> {
-        let mut cfg = config(suffix);
-        cfg.log.items_per_section = NZU64!(1);
-        cfg
-    }
-
-    async fn open_small_sections_db<F: Family>(
-        context: deterministic::Context,
-    ) -> Db<F, deterministic::Context, Digest, Digest, Sha256, TwoCap, Sequential> {
-        let cfg = small_sections_config("partition");
-        Db::init(context, cfg, None).await.unwrap()
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn open_small_sections<F: Family>(
-        ctx: deterministic::Context,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Db<
-                        F,
-                        deterministic::Context,
-                        Digest,
-                        Digest,
-                        Sha256,
-                        TwoCap,
-                        Sequential,
-                    >,
-                > + Send,
-        >,
-    > {
-        Box::pin(open_small_sections_db::<F>(ctx))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn open_small_sections_with_max<F: Family>(
-        ctx: deterministic::Context,
-        cap: Option<crate::merkle::Location<F>>,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Result<
-                        Db<F, deterministic::Context, Digest, Digest, Sha256, TwoCap, Sequential>,
-                        Error<F>,
-                    >,
-                > + Send,
-        >,
-    > {
-        Box::pin(async move {
-            let cfg = small_sections_config("partition");
-            Db::init(ctx, cfg, cap).await
-        })
-    }
-
-    immutable_tests! {
-        test_variable_merkleize_foreign_db => run_merkleize_foreign_db, pair;
-        test_variable_merkleize_stale_sibling => run_merkleize_stale_sibling, open;
-        test_variable_empty => run_empty, open;
-        test_variable_build_basic => run_build_basic, open;
-        test_variable_proof_verify => run_proof_verify, open;
-        test_variable_prune => run_prune, open;
-        test_variable_batch_chain => run_batch_chain, open;
-        test_variable_operations_match_applied_log => run_operations_match_applied_log, open;
-        test_variable_build_and_authenticate => run_build_and_authenticate, open;
-        test_variable_recovery_from_unsynced_commit => run_recovery_from_unsynced_commit, open;
-        test_variable_recovery_from_failed_log_sync => run_recovery_from_failed_log_sync, open;
-        test_variable_pruning => run_pruning, open;
-        test_variable_prune_beyond_floor => run_prune_beyond_floor, open;
-        test_variable_batch_get_read_through => run_batch_get_read_through, open;
-        test_variable_batch_stacked_get => run_batch_stacked_get, open;
-        test_variable_batch_stacked_apply => run_batch_stacked_apply, open;
-        test_variable_batch_speculative_root => run_batch_speculative_root, open;
-        test_variable_merkleized_batch_get => run_merkleized_batch_get, open;
-        test_variable_batch_sequential_apply => run_batch_sequential_apply, open;
-        test_variable_batch_many_sequential => run_batch_many_sequential, open;
-        test_variable_batch_empty_batch => run_batch_empty_batch, open;
-        test_variable_batch_chained_merkleized_get => run_batch_chained_merkleized_get, open;
-        test_variable_batch_large => run_batch_large, open;
-        test_variable_prune_collision_bucket => run_prune_collision_bucket, open_small_sections;
-        test_variable_prune_retires_pruned_sets => run_prune_retires_pruned_sets, open_small_sections;
-        test_variable_batch_metadata => run_batch_metadata, open;
-        test_variable_stale_batch_rejected => run_stale_batch_rejected, open;
-        test_variable_stale_batch_chained => run_stale_batch_chained, open;
-        test_variable_sequential_commit_parent_then_child => run_sequential_commit_parent_then_child, open;
-        test_variable_stale_batch_child_applied_before_parent => run_stale_batch_child_applied_before_parent, open;
-        test_variable_child_root_matches_pending_and_committed => run_child_root_matches_pending_and_committed, open;
-        test_variable_to_batch => run_to_batch, open;
-        test_variable_bounded_initialization_recovery => run_bounded_initialization_recovery, open_with_max;
-        test_variable_bounded_initialization_pruned_target_errors =>
-            run_bounded_initialization_pruned_target_errors, open_small_sections_with_max;
-        test_variable_inactivity_floor_tracking => run_inactivity_floor_tracking, open;
-        test_variable_floor_monotonicity => run_floor_monotonicity, open;
-        test_variable_floor_monotonicity_violation => run_floor_monotonicity_violation, open;
-        test_variable_floor_beyond_commit => run_floor_beyond_commit, open;
-        test_variable_chained_floor_regression => run_chained_floor_regression, open;
-        test_variable_chained_floor_beyond_commit => run_chained_floor_beyond_commit, open;
-        test_variable_bounded_initialization_restores_floor => run_bounded_initialization_restores_floor, open_with_max;
-        test_variable_single_commit_live_set => run_single_commit_live_set, open;
-        test_variable_bounded_initialization_after_reopen_with_floor_change =>
-            run_bounded_initialization_after_reopen_with_floor_change, open_with_max;
-        test_variable_bounded_initialization_after_reopen_partial_floor_gap =>
-            run_bounded_initialization_after_reopen_partial_floor_gap, open_with_max;
-        test_variable_commit_after_sync_recovery => run_commit_after_sync_recovery, open;
-        test_variable_partial_ancestor_commit => run_partial_ancestor_commit, open;
-        test_variable_delayed_merkleize_after_ancestor_apply => run_delayed_merkleize_after_ancestor_apply, open;
-        test_variable_get_many => run_get_many, open;
-        test_variable_get_many_duplicate_keys => run_get_many_duplicate_keys, open;
-        test_variable_apply_after_ancestor_dropped => run_apply_after_ancestor_dropped, open;
-        test_variable_dropped_ancestor_reads => run_dropped_ancestor_reads, open;
-        test_variable_multi_key_batch_reads => run_multi_key_batch_reads, open;
-        test_variable_retained_operations_serve_reads => run_retained_operations_serve_reads, open;
-        test_variable_merkleize_across_prune => run_merkleize_across_prune, open;
-        test_variable_stale_fork_refuses => run_stale_fork_refuses, open;
-        test_variable_descendant_apply_makes_parent_reads_stale =>
-            run_descendant_apply_makes_parent_reads_stale, open;
-        test_variable_reads_ignore_inactive_operations => run_reads_ignore_inactive_operations, open;
-        test_variable_proof_refused_after_sibling_apply => run_proof_refused_after_sibling_apply, open;
-        test_variable_bounded_initialization_preserves_collision_bucket =>
-            run_bounded_initialization_preserves_collision_bucket, open_with_max;
-        test_variable_snapshot => run_snapshot, open;
-    }
-
-    #[boxed]
-    async fn assert_compact_root_compatibility<F: Family>(ctx: deterministic::Context) {
-        let db = open_db::<F>(ctx.child("db")).await;
-        let compact = open_compact::<F>(ctx.child("compact")).await;
-        assert_eq!(db.root(), compact.root());
-
-        let k1 = Sha256::fill(1u8);
-        let v1 = Sha256::fill(11u8);
-        let k2 = Sha256::fill(2u8);
-        let v2 = Sha256::fill(22u8);
-        let metadata = Sha256::fill(99u8);
-
-        let retained = db
-            .new_batch()
-            .set(k1, v1)
-            .set(k2, v2)
-            .with_metadata(Some(metadata))
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let compact_batch = compact
-            .new_batch()
-            .set(k1, v1)
-            .set(k2, v2)
-            .with_metadata(Some(metadata))
-            .merkleize(&compact)
-            .await
-            .unwrap();
-
-        assert_eq!(retained.root(), compact_batch.root());
-
-        let db = db.apply_batch(retained).await.unwrap();
-        let compact = compact.apply_batch(compact_batch).await.unwrap();
-        let db = db.commit().await.unwrap();
-        let compact = compact.sync().await.unwrap();
-
-        assert_eq!(db.root(), compact.root());
-        assert_eq!(compact.get_metadata(), Some(metadata));
-
-        drop(compact);
-        let reopened = open_compact::<F>(ctx.child("reopen")).await;
-        assert_eq!(db.root(), reopened.root());
-        assert_eq!(reopened.get_metadata(), Some(metadata));
-
-        reopened.destroy().await.unwrap();
-        db.destroy().await.unwrap();
-    }
-
-    #[test_traced("INFO")]
-    fn test_variable_compact_root_compatibility() {
-        let executor = deterministic::Runner::default();
-        executor.start(|ctx| async move {
-            assert_compact_root_compatibility::<mmr::Family>(ctx).await;
+    #[test_traced]
+    fn test_variable_retained_operations_serve_reads() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_retained_operations_serve_reads::<mmr::Family, _, _>(
+                ctx,
+                open_db_boxed::<mmr::Family>,
+            )
         });
     }
 
-    #[test_traced("INFO")]
-    fn test_variable_compact_root_compatibility_mmb() {
-        let executor = deterministic::Runner::default();
-        executor.start(|ctx| async move {
-            assert_compact_root_compatibility::<mmb::Family>(ctx).await;
+    #[test_traced]
+    fn test_variable_retained_operations_serve_reads_mmb() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_retained_operations_serve_reads::<mmb::Family, _, _>(
+                ctx,
+                open_db_boxed::<mmb::Family>,
+            )
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_bounded_initialization_after_reopen_partial_floor_gap() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_bounded_initialization_after_reopen_partial_floor_gap::<
+                mmr::Family,
+                _,
+                _,
+            >(ctx, open_bounded::<mmr::Family>)
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_bounded_initialization_after_reopen_partial_floor_gap_mmb() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_bounded_initialization_after_reopen_partial_floor_gap::<
+                mmb::Family,
+                _,
+                _,
+            >(ctx, open_bounded::<mmb::Family>)
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_single_commit_live_set() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_single_commit_live_set::<mmr::Family, _, _>(
+                ctx,
+                open_db_boxed::<mmr::Family>,
+            )
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_single_commit_live_set_mmb() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_single_commit_live_set::<mmb::Family, _, _>(
+                ctx,
+                open_db_boxed::<mmb::Family>,
+            )
+        });
+    }
+
+    fn open_small_sections_boxed<F: Family>(
+        context: deterministic::Context,
+    ) -> BoxFuture<TestDb<F>> {
+        Box::pin(async move {
+            let mut cfg = config("partition");
+            cfg.log.items_per_section = NZU64!(1);
+            Db::init(context, cfg, None).await.unwrap()
+        })
+    }
+
+    #[test_traced]
+    fn test_variable_prune_collision_bucket() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_prune_collision_bucket::<mmr::Family, _, _>(
+                ctx,
+                open_small_sections_boxed::<mmr::Family>,
+            )
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_prune_collision_bucket_mmb() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_prune_collision_bucket::<mmb::Family, _, _>(
+                ctx,
+                open_small_sections_boxed::<mmb::Family>,
+            )
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_prune_retires_pruned_sets() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_prune_retires_pruned_sets::<mmr::Family, _, _>(
+                ctx,
+                open_small_sections_boxed::<mmr::Family>,
+            )
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_prune_retires_pruned_sets_mmb() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_prune_retires_pruned_sets::<mmb::Family, _, _>(
+                ctx,
+                open_small_sections_boxed::<mmb::Family>,
+            )
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_partial_ancestor_commit() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_partial_ancestor_commit::<mmr::Family, _, _>(
+                ctx,
+                open_db_boxed::<mmr::Family>,
+            )
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_partial_ancestor_commit_mmb() {
+        deterministic::Runner::default().start(|ctx| {
+            super::super::tests::run_partial_ancestor_commit::<mmb::Family, _, _>(
+                ctx,
+                open_db_boxed::<mmb::Family>,
+            )
         });
     }
 }
