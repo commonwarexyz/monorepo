@@ -895,7 +895,7 @@ macro_rules! impl_certificate_bls12381_multisig {
                 rng: &mut R,
                 items: &[$crate::certificate::Item<'_, '_, Self, D>],
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> Vec<bool>
+            ) -> $crate::certificate::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
