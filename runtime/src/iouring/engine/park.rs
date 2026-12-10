@@ -5,9 +5,12 @@
 //! still has the value it observed before checking its sources of work.
 //! [`Parker::new`] creates the word with its only [`Parker`], which the worker
 //! keeps to wait, and [`Parker::unparker`] hands out [`Unparker`]s, with which
-//! other threads notify it. An unpark is what this module calls a
-//! notification. [`Idle`](super::idle::Idle) selects which pool worker to
-//! unpark. See [`super::idle`] for the parking sequence.
+//! other threads notify it. An unpark is what this module calls a notification.
+//! The scheduler's [`Idle`] selects which pool worker to unpark. See its [idle]
+//! module for the parking sequence.
+//!
+//! [`Idle`]: crate::iouring::sched::idle::Idle
+//! [idle]: crate::iouring::sched::idle
 //!
 //! Bits 0 and 1 of the word are the waiter bits, one per place the worker can
 //! block: the thread bit while it may block in a thread futex wait, and the
@@ -1090,7 +1093,7 @@ pub mod tests {
 
         mod ring_wait {
             use super::*;
-            use crate::iouring::{
+            use crate::iouring::engine::{
                 driver::RingWait,
                 sys::{CqueueEntry, IoUring},
                 waiter::RING_WAIT,
@@ -1357,9 +1360,11 @@ mod loom_tests {
         *,
     };
     use crate::iouring::{
-        mailbox::{Mailbox, Message},
+        engine::{
+            mailbox::{Mailbox, Message},
+            waiter::WaiterId,
+        },
         slab::Id,
-        waiter::WaiterId,
     };
     use loom::{
         sync::{

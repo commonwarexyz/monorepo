@@ -25,9 +25,13 @@
 use crate::{
     Buf, Error, IoBufMut, IoBufs,
     iouring::{
+        engine::{
+            request::{
+                ConnectRequest, PollRequest, RecvRequest, Request, RequestOutput, SendRequest,
+            },
+            sockaddr::SockAddr,
+        },
         operation::Operation,
-        request::{ConnectRequest, PollRequest, RecvRequest, Request, RequestOutput, SendRequest},
-        sockaddr::SockAddr,
     },
 };
 use std::{

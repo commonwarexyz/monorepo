@@ -16,9 +16,9 @@
 //! never before it, and one expiry pass spends at most one [`BUDGET`] on
 //! firing and refiling slots.
 //!
-//! [`MAX_TIMEOUT`]: super::wheel::MAX_TIMEOUT
+//! [`MAX_TIMEOUT`]: crate::iouring::wheel::MAX_TIMEOUT
 
-use super::wheel::{BUDGET, InstantExt as _, Wheel};
+use crate::iouring::wheel::{BUDGET, InstantExt as _, Wheel};
 use std::time::{Duration, Instant};
 
 /// Resolution of request deadlines in nanoseconds, about a millisecond.
@@ -26,10 +26,10 @@ use std::time::{Duration, Instant};
 /// network timeouts of seconds, and most requests complete long before their
 /// deadlines. Deadlines within one tick share a firing time, so a burst of
 /// them costs its worker one timed wake.
-pub const RESOLUTION: u64 = 1 << 20;
+pub(super) const RESOLUTION: u64 = 1 << 20;
 
 /// Request deadlines of one driver, keyed by waiter slot.
-pub struct Deadlines {
+pub(super) struct Deadlines {
     /// One resident slot per active request with an installed deadline.
     wheel: Wheel<RESOLUTION>,
     /// The instant of the driver's creation, from which the wheel, the
@@ -42,7 +42,7 @@ pub struct Deadlines {
 
 impl Deadlines {
     /// Empty deadlines whose time domain starts at `origin`.
-    pub fn new(origin: Instant) -> Self {
+    pub(super) fn new(origin: Instant) -> Self {
         Self {
             wheel: Wheel::new(0),
             origin,
@@ -52,7 +52,7 @@ impl Deadlines {
 
     /// Install the deadline of the request in waiter slot `slot`, which must
     /// not be resident.
-    pub fn insert(&mut self, slot: u32, deadline: Instant) {
+    pub(super) fn insert(&mut self, slot: u32, deadline: Instant) {
         // The wheel asserts that the slot is not resident, so one waiter
         // installs at most one deadline.
         let nanos = deadline.nanos_since(self.origin);
@@ -76,7 +76,7 @@ impl Deadlines {
     /// was never installed or that expiry already detached. A resident slot
     /// holds the deadline of the request that occupies it, so the caller
     /// resolves that request's full identity before it removes by slot.
-    pub fn remove(&mut self, slot: u32) -> bool {
+    pub(super) fn remove(&mut self, slot: u32) -> bool {
         if !self.wheel.contains(slot) {
             return false;
         }
@@ -96,7 +96,7 @@ impl Deadlines {
     /// firing and refiling them (see [`Wheel::expire`]), and append their
     /// slots to `fired`. Deadlines left due keep [`Self::next_deadline`] at or
     /// before `now`.
-    pub fn expire(&mut self, now: Instant, fired: &mut Vec<u32>) {
+    pub(super) fn expire(&mut self, now: Instant, fired: &mut Vec<u32>) {
         // A bound later than now skips the wheel with one comparison. An
         // early bound left by removals can still cost a pass that fires
         // nothing.
@@ -128,7 +128,7 @@ impl Deadlines {
     /// [`Self::next_deadline`]), so `Some` does not mean that a deadline is
     /// due. A pass that runs out of budget leaves the bound at or before `now`,
     /// so this is `Some` while due deadlines remain.
-    pub fn latest_due(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn latest_due(&self, now: Instant) -> Option<Instant> {
         self.next.filter(|next| *next <= now).map(|_| {
             let ticks = now.nanos_since(self.origin) / RESOLUTION;
             self.origin + Duration::from_nanos(ticks * RESOLUTION)
@@ -138,13 +138,13 @@ impl Deadlines {
     /// A conservative bound on the earliest firing time, or `None` when empty.
     /// New deadlines lower it to their firing time. Removing a deadline can
     /// leave an early bound until the next expiry pass refreshes it.
-    pub const fn next_deadline(&self) -> Option<Instant> {
+    pub(super) const fn next_deadline(&self) -> Option<Instant> {
         self.next
     }
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
     use commonware_utils::TestRng;
     use rand::RngExt as _;
@@ -156,17 +156,17 @@ pub mod tests {
 
     impl Deadlines {
         /// Number of installed deadlines.
-        pub(crate) const fn len(&self) -> usize {
+        pub(in crate::iouring::engine::driver) const fn len(&self) -> usize {
             self.wheel.len()
         }
 
         /// Whether `slot` holds a deadline.
-        pub(crate) fn contains(&self, slot: u32) -> bool {
+        pub(in crate::iouring::engine::driver) fn contains(&self, slot: u32) -> bool {
             self.wheel.contains(slot)
         }
 
         /// The instant at which a deadline installed for `deadline` fires.
-        pub(crate) fn fires_at(&self, deadline: Instant) -> Instant {
+        pub(in crate::iouring::engine::driver) fn fires_at(&self, deadline: Instant) -> Instant {
             let nanos = Wheel::<RESOLUTION>::rounded(deadline.nanos_since(self.origin));
             self.origin.after_nanos(nanos).unwrap()
         }

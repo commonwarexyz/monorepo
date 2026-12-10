@@ -4,23 +4,27 @@
 
 use super::{
     super::{
-        driver::{
-            MAX_FLUSHES,
-            tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
+        engine::{
+            driver::{
+                MAX_FLUSHES,
+                tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
+            },
+            park::{Unparker, tests::waiting},
+            request::{RecvRequest, Request, RequestOutput, SyncRequest},
+            waiter::{Observer, WaiterId},
         },
-        idle::tests::{WakePoint, on_wake_point},
         operation::{Operation, start_sync},
-        park::{Unparker, tests::waiting},
-        pool::tests::on_next_overflow,
-        queue::CAPACITY,
-        request::{RecvRequest, Request, RequestOutput, SyncRequest},
-        slab::Id,
-        sleep,
-        task::{
-            Task,
-            tests::{AFTER_INSERT, cancelled},
+        sched::{
+            idle::tests::{WakePoint, on_wake_point},
+            pool::tests::on_next_overflow,
+            queue::CAPACITY,
+            task::{
+                Task,
+                tests::{AFTER_INSERT, cancelled},
+            },
+            timers,
         },
-        waiter::{Observer, WaiterId},
+        slab::Id,
         wheel::BUDGET,
     },
     *,
@@ -4645,7 +4649,7 @@ fn test_expiry_backlog_keeps_pace_with_long_polls() {
                     polls.fetch_add(1, Ordering::Relaxed);
 
                     if drained.load(Ordering::Relaxed) {
-                        let current = sleep::tests::turn();
+                        let current = timers::tests::turn();
                         run = if current == turn { run + 1 } else { 1 };
                         turn = current;
                         longest = longest.max(run);

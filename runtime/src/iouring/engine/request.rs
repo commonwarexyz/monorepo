@@ -260,7 +260,7 @@ impl Request {
     }
 
     /// Build the next SQE for this request with unset `user_data`.
-    pub fn build_sqe(&mut self) -> SqueueEntry {
+    pub(super) fn build_sqe(&mut self) -> SqueueEntry {
         match self {
             Self::Send(s) => s.build_sqe(),
             Self::Recv(r) => r.build_sqe(),

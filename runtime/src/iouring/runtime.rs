@@ -1,10 +1,28 @@
 //! Worker execution and runner-wide lifecycle.
 //!
-//! A [pool](super::pool) of workers polls ordinary tasks, worker zero on the
-//! calling thread and the others on threads of their own. Dedicated and
-//! blocking tasks each get a separate thread and io_uring ring. All workers
-//! share configuration and services through [`Shared`], while execution state
-//! stays in each worker's [`Local`].
+//! A [pool] of workers polls ordinary tasks, worker zero on the calling thread
+//! and the others on threads of their own. Dedicated and blocking tasks each
+//! get a separate thread and io_uring ring. All workers share configuration and
+//! services through [`Shared`], while execution state stays in each worker's
+//! [`Local`].
+//!
+//! [pool]: super::sched::pool
+//!
+//! ## Layout
+//!
+//! This module holds the runner, each worker's turn (poll, service, park) and
+//! shutdown, and [operation](super::operation) holds the futures that the
+//! storage and network adapters await. Both build on two directories:
+//!
+//! - [engine](super::engine): one worker's ring and the requests on it, the
+//!   deferred callback batch, the mailbox, and the futex parker.
+//! - [sched](super::sched): tasks and their wakers, run queues, the pool and
+//!   its idle protocol, sleep timers, and the state each worker thread owns.
+//!
+//! In production the scheduler depends on the engine. Both use the
+//! [slab](super::slab) and [wheel](super::wheel) containers and the panic
+//! boundary in [panics](super::panics). [spinner](super::spinner) sets the spin
+//! policy of an idle worker.
 //!
 //! ## State and ownership
 //!
@@ -29,7 +47,7 @@
 //!   |     +-- seat (pool workers only)
 //!   |     |     +-- Ready (owner's end of the worker's run queue)
 //!   |     |     `-- Pool (Arc)
-//!   |     +-- sleep::WorkerTimers (this worker's end of its timers)
+//!   |     +-- timers::WorkerTimers (this worker's end of its timers)
 //!   |     |     +-- Timers (Arc, the pool's on a pool worker: sleep
 //!   |     |     |       registrations and their deadlines)
 //!   |     |     `-- cached timers bound, IDs of sleeps dropped here,
@@ -79,7 +97,7 @@
 //! queue, which any pool worker takes from. A wake during a poll requeues the
 //! task on its poller. A queued task can still move, to the global queue when
 //! its run queue overflows or to a worker that steals it, as the
-//! [pool](super::pool) describes.
+//! [pool](super::sched::pool) describes.
 //!
 //! A push that leaves a stealable backlog offers it to a parked worker unless
 //! an existing search count covers finding or handing on that work. A count
@@ -113,7 +131,7 @@
 //! result through a channel. Later polls of a sleep use its registering
 //! worker's timers even on another thread. A drop on that worker queues removal
 //! while the worker is open. Otherwise the drop removes the registration
-//! directly (see [`super::sleep`]). Mailboxes carry root wakes and the
+//! directly (see [`super::sched::timers`]). Mailboxes carry root wakes and the
 //! observation transfers and cancellations of I/O.
 //!
 //! Each turn polls a bounded batch of tasks and checks the root's wake flag,
@@ -124,7 +142,7 @@
 //! kernel task work behind, a pool worker ends its batch once it has polled for
 //! [`BACKLOG_SLICE`] and its run queue has room. A pool worker's service also
 //! expires the due timers of a peer stalled in a long poll (see
-//! [`super::sleep`]).
+//! [`super::sched::timers`]).
 //!
 //! A pool worker looks at the global queue first every
 //! [`Config::with_global_queue_interval`] picks. On other picks it tries the
@@ -137,8 +155,8 @@
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through
-//! [`Searcher`], and every worker waits through the [`Parker`] it starts
-//! with. See [`super::idle`] for parking order.
+//! [`Searcher`], and every worker waits through the [`Parker`] it starts with.
+//! See [`super::sched::idle`] for parking order.
 //!
 //! A held search count suppresses kicks, so a worker returns it before user
 //! code and before another turn without parking. Every drive-loop exit,
@@ -203,17 +221,21 @@
 //! once the pool is joined. Only the first failure is delivered.
 
 use super::{
-    deferred::Deferred,
-    idle::{MAX_WORKERS, Searcher},
-    local::{Local, Role, RootWaker, Scope, Service, Snapshot},
-    mailbox::{Mailbox, Message},
+    engine::{
+        deferred::Deferred,
+        mailbox::{Mailbox, Message},
+        park::Parker,
+    },
     panics::{Panic, Panics},
-    park::Parker,
-    pool::{Pick, Pool, Shift},
-    sleep::Sleep,
+    sched::{
+        idle::{MAX_WORKERS, Searcher},
+        local::{Local, Role, RootWaker, Scope, Service, Snapshot},
+        pool::{Pick, Pool, Shift},
+        task::{AfterPoll, Runnable, Task},
+        tasks::Tasks,
+        timers::Sleep,
+    },
     spinner::{Config as SpinnerConfig, Spinner},
-    task::{AfterPoll, Runnable, Task},
-    tasks::Tasks,
     wheel::MAX_TIMEOUT,
 };
 #[cfg(feature = "external")]
@@ -281,10 +303,10 @@ const BATCH_SIZE: usize = 64;
 ///
 /// Later sleeps can spend the budget on refiles without waking anything.
 /// Remaining due sleeps wait for another pass and fire in the wheel's order
-/// (see [`super::sleep`]). When the expiry sample reaches their deadlines, a
-/// task multiplexing sleeps can complete them on repoll before their
-/// registrations fire. Request deadlines and rescue of a peer's sleeps use
-/// their full expiry budgets without a separate fire cap.
+/// (see [`super::sched::timers`]). When the expiry sample reaches their
+/// deadlines, a task multiplexing sleeps can complete them on repoll before
+/// their registrations fire. Request deadlines and rescue of a peer's sleeps
+/// use their full expiry budgets without a separate fire cap.
 ///
 /// Between two passes the worker polls a batch of up to [`BATCH_SIZE`] tasks,
 /// so with long polls a full batch would hold each further budget back by that
@@ -1671,9 +1693,9 @@ impl Worker {
         self.local.borrow_mut().sample_clock();
 
         // A sleep polled with the root's waker on this thread may skip its
-        // timers' lock, as with a task's waker (see [`super::sleep`]). The
-        // record ends with this loop, on return or unwind, since only this
-        // loop polls the root for the wakes that such a poll relies on.
+        // timers' lock, as with a task's waker (see the timers module). The
+        // record ends with this loop, on return or unwind, since only this loop
+        // polls the root for the wakes that such a poll relies on.
         let _root = RootWaker::install(root_waker);
 
         loop {
@@ -2303,5 +2325,4 @@ impl crate::Runner for Runner {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 pub mod tests;
