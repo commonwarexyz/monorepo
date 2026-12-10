@@ -805,6 +805,17 @@ stability_scope!(BETA {
         /// configured layout range allows it, and returns [Error::BlobLayoutMismatch]
         /// otherwise.
         ///
+        /// # Errors
+        ///
+        /// Returns [`Error::BlobAlreadyOpen`] if a handle to the blob is still alive,
+        /// [`Error::BlobVersionMismatch`] or [`Error::BlobLayoutMismatch`] if the existing header
+        /// is outside the allowed ranges, [`Error::BlobCorrupt`] if the header is invalid,
+        /// [`Error::PartitionNameInvalid`] if the partition name has disallowed characters,
+        /// [`Error::PartitionCreationFailed`] if creating the partition directory fails,
+        /// [`Error::BlobOpenFailed`] / [`Error::BlobResizeFailed`] / [`Error::BlobSyncFailed`]
+        /// if opening or initializing the blob fails, or [`Error::Io`] for out-of-range name
+        /// lengths, header/metadata I/O errors, or injected faults.
+        ///
         /// # Returns
         ///
         /// A tuple of (blob, logical_size, blob_version).
@@ -1084,7 +1095,10 @@ stability_scope!(BETA {
     /// [`Error::BlobResizeFailed`] with the operating system's error. A [`Blob::sync`] or
     /// [`Blob::start_sync`] that the operating system fails returns [`Error::BlobSyncFailed`],
     /// and a write with [`WriteOptions::SYNC`] whose sync fails returns [`Error::BlobSyncFailed`]
-    /// or [`Error::Io`].
+    /// or [`Error::Io`]. Fault injection in the deterministic runtime returns [`Error::Io`] for
+    /// injected failures, and operations that fail without an operating system error (such as
+    /// cancellation, a zero-progress write, or a closed worker) may return [`Error::ReadFailed`],
+    /// [`Error::WriteFailed`], or [`Error::Closed`].
     ///
     /// A write or resize that fails with an error other than [`Error::OffsetOverflow`] may have
     /// changed the blob. A failed [`Blob::sync`], [`Blob::start_sync`] or write with

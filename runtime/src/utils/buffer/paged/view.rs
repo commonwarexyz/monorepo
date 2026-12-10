@@ -218,8 +218,8 @@ impl<B: Blob> View<'_, B> {
     /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         self.checked_end(offset, len)?;
-        std::alloc::Layout::array::<u8>(len).map_err(|_| Error::OffsetOverflow)?;
-        let mut buf = IoBufMut::with_capacity(len);
+        let mut buf =
+            IoBufMut::try_with_alignment(len, NonZeroUsize::MIN).ok_or(Error::OffsetOverflow)?;
         self.fill(&mut buf.chunk_mut()[..len], offset).await?;
         // SAFETY: fill returned Ok, so it wrote all `len` bytes.
         unsafe { buf.advance_mut(len) };

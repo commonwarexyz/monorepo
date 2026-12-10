@@ -597,12 +597,7 @@ fn injected_io_error() -> IoError {
 /// inner blobs do not expose their header size here, so a range ending within a header's length
 /// below that offset still draws a fault.
 fn read_can_fault(offset: u64, len: usize) -> bool {
-    len > 0
-        && std::alloc::Layout::array::<u8>(len).is_ok()
-        && u64::try_from(len)
-            .ok()
-            .and_then(|len| offset.checked_add(len))
-            .is_some_and(|end| end <= i64::MAX as u64)
+    len > 0 && super::read_offset(0, offset, len).is_some()
 }
 
 impl<S: crate::Storage> crate::Storage for Storage<S> {

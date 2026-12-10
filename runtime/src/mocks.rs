@@ -1534,6 +1534,10 @@ impl PendingSyncs {
 
 /// Controls a [WriteFaultContext]: while armed, every non-empty `write_at` within the
 /// signed file extent fails with an injected error. Successful such writes are counted.
+///
+/// Because the wrapper does not inspect the inner blob's header size, a write ending within a
+/// header's length below `i64::MAX` is still faulted rather than returning
+/// [Error::OffsetOverflow].
 #[derive(Clone, Default)]
 pub struct WriteFaults {
     state: Arc<Mutex<WriteFaultState>>,
@@ -1760,6 +1764,9 @@ impl<B: Blob> Blob for SyncFaultBlob<B> {
 /// later one fails with an injected error or never completes.
 ///
 /// A mutating operation is a blob creation, nonempty write, resize, sync, started sync, or removal.
+/// Because the wrapper does not inspect the inner blob's header size, a write or resize ending
+/// within a header's length below `i64::MAX` still counts against the allowance rather than
+/// returning [Error::OffsetOverflow].
 #[derive(Clone, Default)]
 pub struct MutationFaults {
     state: Arc<Mutex<MutationFaultState>>,
