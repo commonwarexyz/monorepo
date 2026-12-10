@@ -170,8 +170,7 @@ impl Unlinked {
 struct Partitions {
     /// The queue of each partition with a waiting or running directory operation. A removal
     /// batch joins every queue it needs under one acquisition of this lock, so any two batches
-    /// take the same relative order in every partition they share and never wait for each
-    /// other.
+    /// take the same relative order in every partition they share and cannot deadlock.
     queues: Mutex<HashMap<String, Weak<AsyncMutex<Queue>>>>,
     /// Partitions whose inherited directory changes are durable. Only the operation holding a
     /// partition's [Turn] reads or changes its entry. Removal retires the entry before
@@ -1335,8 +1334,6 @@ mod tests {
     /// fails with the blob in place when the directory cannot be opened for its sync.
     #[tokio::test]
     async fn test_remove_opens_directory_before_unlink() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let storage_directory = env::temp_dir().join(format!(
             "storage_tokio_remove_dir_first_{}",
             random_suffix()
