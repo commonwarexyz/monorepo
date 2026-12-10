@@ -1532,8 +1532,12 @@ impl PendingSyncs {
     }
 }
 
-/// Controls a [WriteFaultContext]: while armed, every `write_at` fails with an
-/// injected error. Successful writes are counted.
+/// Controls a [WriteFaultContext]: while armed, every non-empty `write_at` within the
+/// signed file extent fails with an injected error. Successful such writes are counted.
+///
+/// Because the wrapper does not inspect the inner blob's header size, a write ending within a
+/// header's length below `i64::MAX` is still faulted rather than returning
+/// [Error::OffsetOverflow].
 #[derive(Clone, Default)]
 pub struct WriteFaults {
     state: Arc<Mutex<WriteFaultState>>,
@@ -1641,6 +1645,15 @@ impl<B: Blob> Blob for WriteFaultBlob<B> {
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> Result<(), Error> {
+        let bufs = bufs.into();
+        let len = bufs.len() as u64;
+        if len == 0
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return self.inner.write_at(offset, bufs, options).await;
+        }
         self.faults.check()?;
         self.inner.write_at(offset, bufs, options).await?;
         self.faults.note();
@@ -1751,6 +1764,9 @@ impl<B: Blob> Blob for SyncFaultBlob<B> {
 /// later one fails with an injected error or never completes.
 ///
 /// A mutating operation is a blob creation, nonempty write, resize, sync, started sync, or removal.
+/// Because the wrapper does not inspect the inner blob's header size, a write or resize ending
+/// within a header's length below `i64::MAX` still counts against the allowance rather than
+/// returning [Error::OffsetOverflow].
 #[derive(Clone, Default)]
 pub struct MutationFaults {
     state: Arc<Mutex<MutationFaultState>>,
@@ -1879,6 +1895,7 @@ impl<E: crate::Storage> crate::Storage for MutationFaultContext<E> {
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        crate::storage::validate_names(partition, Some(name))?;
         // Opening a blob that is not stored creates it. Creation is a mutation.
         let stored = match self.inner.scan(partition).await {
             Ok(names) => names.iter().any(|stored| stored == name),
@@ -1900,6 +1917,7 @@ impl<E: crate::Storage> crate::Storage for MutationFaultContext<E> {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
+        crate::storage::validate_names(partition, name)?;
         self.faults.check().await?;
         self.inner.remove(partition, name).await
     }
@@ -1942,14 +1960,21 @@ impl<B: Blob> Blob for MutationFaultBlob<B> {
         options: WriteOptions,
     ) -> Result<(), Error> {
         let bufs = bufs.into();
-        if !bufs.is_empty() {
+        let len = bufs.len() as u64;
+        if len > 0
+            && offset
+                .checked_add(len)
+                .is_some_and(|end| end <= i64::MAX as u64)
+        {
             self.faults.check().await?;
         }
         self.inner.write_at(offset, bufs, options).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
-        self.faults.check().await?;
+        if len <= i64::MAX as u64 {
+            self.faults.check().await?;
+        }
         self.inner.resize(len).await
     }
 

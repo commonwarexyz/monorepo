@@ -192,7 +192,7 @@ impl crate::Storage for Storage {
                 .open(&path)
                 .map_err(|e| Error::BlobOpenFailed(partition.into(), hex(name), e.into()))?;
 
-            let raw_len = file.metadata().map_err(|_| Error::ReadFailed)?.len();
+            let raw_len = file.metadata()?.len();
 
             // Handle the header. Existing blobs have their header read. New blobs and blobs left
             // torn by an interrupted creation get a fresh header written.
@@ -231,7 +231,7 @@ impl crate::Storage for Storage {
             // With no predecessor work or debt, the captured file's length is final. Otherwise,
             // it is read below once outstanding work settles and any debt is flushed.
             if !owed {
-                logical_len = file.metadata().map_err(|_| Error::ReadFailed)?.len() - data_offset;
+                logical_len = file.metadata()?.len() - data_offset;
             }
 
             let blob = Blob::new(file, self.hold.clone(), data_offset, generation);
@@ -255,8 +255,8 @@ impl crate::Storage for Storage {
 
         let path = self.storage_directory.join(partition);
         let sync_path = if let Some(name) = name {
-            let blob_path = path.join(hex(name));
             // Distinguish a missing blob from other filesystem failures.
+            let blob_path = path.join(hex(name));
             fs::remove_file(blob_path).map_err(|error| match error.kind() {
                 ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
                 _ => Error::Io(error.into()),
@@ -354,10 +354,7 @@ impl Blob {
         let shared = &self.shared;
         let identity = Arc::downgrade(&self.generation);
         shared.settle_predecessor(&identity)?;
-        shared
-            .metadata()
-            .map(|metadata| metadata.len() - self.data_offset)
-            .map_err(|_| Error::ReadFailed)
+        Ok(shared.metadata()?.len() - self.data_offset)
     }
 
     /// Build the ring barrier that covers this open's mutations, returning `None` when clean.
@@ -1016,7 +1013,10 @@ mod tests {
         };
         let path = directory.join("file");
         iouring::Runner::default().start(|_| async {
-            shared::check_kernel_errors(&path, open, |blob| blob.shared.retained_failure()).await;
+            shared::check_kernel_errors(&path, IOVEC_BATCH_SIZE, open, |blob| {
+                (blob.shared.is_dirty(), blob.shared.retained_failure())
+            })
+            .await;
         });
         std::fs::remove_dir_all(directory).unwrap();
     }

@@ -105,11 +105,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     ) -> Result<Option<(u64, BlobVersion, u64)>, Error> {
         let requested = Header::resolve_len(raw_len);
         let mut raw = Vec::with_capacity(requested);
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| Error::ReadFailed)?;
-        file.take(Widen::widen(requested))
-            .read_to_end(&mut raw)
-            .map_err(|_| Error::ReadFailed)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.take(Widen::widen(requested)).read_to_end(&mut raw)?;
 
         // V0's prefix includes mutable payload that may shrink after metadata was read.
         // A complete prefix must retain the original length, which yields the logical size.
@@ -134,14 +131,13 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         // Clear any previous bytes so a partial write cannot splice them into a valid header.
         file.set_len(0)
             .map_err(|e| Error::BlobResizeFailed(partition.clone(), hex(name), e.into()))?;
-        file.seek(SeekFrom::Start(0)).map_err(|_| Error::WriteFailed)?;
+        file.seek(SeekFrom::Start(0))?;
         #[cfg(test)]
         if let Some(len) = generation.pending.test.fail_creation_after.lock().take() {
-            file.write_all(&region[..len.min(region.len())])
-                .map_err(|_| Error::WriteFailed)?;
+            file.write_all(&region[..len.min(region.len())])?;
             return Err(Error::Closed);
         }
-        file.write_all(&region).map_err(|_| Error::WriteFailed)?;
+        file.write_all(&region)?;
         file.sync_all()
             .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()))?;
         Ok((0, blob_version, data_offset))
@@ -176,7 +172,7 @@ stability_scope!(BETA {
     ///
     /// `None` when no buffer can hold `len` bytes, the start overflows `u64`, or the range is not
     /// empty and its end is not an offset a blob can have (see [crate::Blob]).
-    fn read_offset(data_offset: u64, offset: u64, len: usize) -> Option<u64> {
+    pub(crate) fn read_offset(data_offset: u64, offset: u64, len: usize) -> Option<u64> {
         std::alloc::Layout::array::<u8>(len).ok()?;
         let start = data_offset.checked_add(offset)?;
         if len > 0 {
@@ -190,7 +186,7 @@ stability_scope!(BETA {
     /// Validate the names of a namespace operation before it changes the namespace.
     ///
     /// `None` names the whole partition. Enforces the name rules of [crate::Storage].
-    fn validate_names(partition: &str, name: Option<&[u8]>) -> Result<(), crate::Error> {
+    pub(crate) fn validate_names(partition: &str, name: Option<&[u8]>) -> Result<(), crate::Error> {
         if partition.is_empty()
             || !partition
                 .bytes()
@@ -967,8 +963,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
+        let near_limit = i64::MAX as u64 - crate::DEFAULT_BLOB_LAYOUT.data_offset() - 10;
         for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
-            for offset in [0, 6] {
+            for offset in [0, 6, near_limit] {
                 // Attempt to read beyond the written data
                 let result = blob.read_at(offset, 10, options).await;
                 assert!(
@@ -2092,5 +2089,67 @@ pub(crate) mod tests {
             assert!(!output.is_single());
             assert_eq!(output.coalesce(), b"hello world");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_header_io_errors_preserve_code() {
+        let dir =
+            std::env::temp_dir().join(format!("commonware_header_io_err_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blob");
+        std::fs::write(&path, b"payload").unwrap();
+
+        let layouts = crate::DEFAULT_BLOB_LAYOUT..=crate::DEFAULT_BLOB_LAYOUT;
+        let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
+
+        // Reading a header from a write-only descriptor preserves EBADF.
+        let mut write_only = std::fs::File::options().write(true).open(&path).unwrap();
+        let err =
+            super::resolve_header(&mut write_only, 7, &layouts, &versions, "p", b"b").unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::Io(io_err) if io_err.raw_os_error() == Some(libc::EBADF)),
+            "expected Io(EBADF), got {err:?}"
+        );
+
+        // Creating a header on a read-only descriptor fails at set_len with BlobResizeFailed.
+        let mut read_only = std::fs::File::options().read(true).open(&path).unwrap();
+        let pending = Arc::new(super::Pending::default());
+        let (generation, _, _) = pending.admit("p", b"b", false).unwrap();
+        let err =
+            super::create_header(&mut read_only, &layouts, &versions, &generation).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                crate::Error::BlobResizeFailed(_, _, io_err)
+                    if io_err.raw_os_error() == Some(libc::EBADF)
+                        || io_err.raw_os_error() == Some(libc::EINVAL)
+            ),
+            "expected BlobResizeFailed(EBADF/EINVAL), got {err:?}"
+        );
+
+        // Writing a header to a memfd sealed against growth passes set_len and preserves EPERM.
+        #[cfg(target_os = "linux")]
+        {
+            let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+            // SAFETY: The name is a valid C string, and the call creates a new descriptor that
+            // nothing else owns.
+            let fd = unsafe { libc::memfd_create(c"commonware_header_io_err".as_ptr(), flags) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: `fd` is a new descriptor that nothing else owns.
+            let mut sealed = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            // SAFETY: `fd` is the open memfd that `sealed` owns, and it allows sealing.
+            let seal = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
+            assert_eq!(seal, 0, "{}", std::io::Error::last_os_error());
+
+            let err =
+                super::create_header(&mut sealed, &layouts, &versions, &generation).unwrap_err();
+            assert!(
+                matches!(&err, crate::Error::Io(e) if e.raw_os_error() == Some(libc::EPERM)),
+                "expected Io(EPERM), got {err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
