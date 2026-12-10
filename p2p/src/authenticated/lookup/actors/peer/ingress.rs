@@ -1,13 +1,13 @@
-use crate::authenticated::connection::KillSwitch;
+use crate::authenticated::connection::Kill;
 use commonware_utils::channel::oneshot;
 use std::fmt;
 
 #[derive(Clone)]
-pub struct Mailbox(KillSwitch);
+pub struct Mailbox(Kill);
 
 impl Mailbox {
     pub(crate) fn new() -> (Self, oneshot::Receiver<()>) {
-        let (kill, killed) = KillSwitch::new();
+        let (kill, killed) = Kill::new();
         (Self(kill), killed)
     }
 

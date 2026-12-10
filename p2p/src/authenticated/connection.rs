@@ -188,10 +188,10 @@ impl<T: Control> Outbox<T> {
 
 /// One-shot cancellation signal shared by a peer's mailbox handles and its connection loop.
 #[derive(Clone)]
-pub(crate) struct KillSwitch(Arc<Mutex<Option<oneshot::Sender<()>>>>);
+pub(crate) struct Kill(Arc<Mutex<Option<oneshot::Sender<()>>>>);
 
-impl KillSwitch {
-    /// Creates a switch and the receiver passed to [`wait`].
+impl Kill {
+    /// Creates a kill signal and the receiver passed to [`wait`].
     pub(crate) fn new() -> (Self, oneshot::Receiver<()>) {
         let (sender, receiver) = oneshot::channel();
         (Self(Arc::new(Mutex::new(Some(sender)))), receiver)
