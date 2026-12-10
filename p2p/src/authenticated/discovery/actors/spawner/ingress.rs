@@ -57,7 +57,7 @@ mod tests {
     };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{
-        SakeCups, Upgrader,
+        SakeCups, SakeCupsSuite, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -70,21 +70,19 @@ mod tests {
     const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 
     type Sender =
-        <SakeCups<PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<mocks::Stream, mocks::Sink>;
+        <SakeCups<PublicKey, ChaCha20Poly1305> as Upgrader>::Sender<mocks::Stream, mocks::Sink>;
     type Receiver =
-        <SakeCups<PrivateKey, ChaCha20Poly1305> as Upgrader>::Receiver<mocks::Stream, mocks::Sink>;
+        <SakeCups<PublicKey, ChaCha20Poly1305> as Upgrader>::Receiver<mocks::Stream, mocks::Sink>;
     type Connection = (Sender, Receiver);
 
-    fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PrivateKey, ChaCha20Poly1305>> {
+    fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PublicKey, ChaCha20Poly1305>> {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(10),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519),
         );
         Timeout::new(handshake, Duration::from_secs(10))
     }
@@ -107,12 +105,18 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async move {
+                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]
+                        },
                         remote_stream,
                         remote_sink,
                     )
                     .await
-                    .map(|(peer, sender, receiver)| {
+                    .map(|(peer, _, sender, receiver)| {
                         assert_eq!(peer, expected);
                         (sender, receiver)
                     })
@@ -125,6 +129,11 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 remote_pk,
+                SakeCupsSuite::keyed::<PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
                 local_stream,
                 local_sink,
             )

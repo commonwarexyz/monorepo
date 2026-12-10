@@ -1,12 +1,15 @@
 #![no_main]
 
 use commonware_codec::FixedSize;
-use commonware_cryptography::{ChaCha20Poly1305, Cipher, Signer, ed25519::PrivateKey};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Cipher, Signer,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_runtime::{
     Handle, Runner as _, Sink as _, Spawner, Stream as _, Supervisor as _, deterministic, mocks,
 };
 use commonware_stream::{
-    SakeCups, Upgrader as StreamUpgrader,
+    SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
     cups::{self, Cups},
     sake::{self, Sake, X25519},
     utils::{
@@ -60,15 +63,13 @@ impl<'a> arbitrary::Arbitrary<'a> for Message {
     }
 }
 
-/// Sending half of an [Upgrader] connection over mock channels.
+/// Sending half of a [StreamUpgrader] connection over mock channels.
 type Sender =
-    <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
 
-/// Receiving half of an [Upgrader] connection over mock channels.
-type Receiver = <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<
-    mocks::Stream,
-    mocks::Sink,
->;
+/// Receiving half of a [StreamUpgrader] connection over mock channels.
+type Receiver =
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<mocks::Stream, mocks::Sink>;
 
 #[derive(Debug)]
 pub struct FuzzInput {
@@ -113,7 +114,8 @@ fn fuzz(input: FuzzInput) {
             setup_corruption,
             messages,
         } = input;
-        let layout = Cups::<(), ChaCha20Poly1305>::new((), cups);
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(X25519, sake, cups);
+        let listener_suite = suite.clone();
         let dialer_signer = PrivateKey::from_seed(42);
         let listener_signer = PrivateKey::from_seed(24);
 
@@ -123,26 +125,22 @@ fn fuzz(input: FuzzInput) {
         let (mut adversary_l_sink, dialer_stream) = mocks::Channel::init();
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: dialer_signer.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(1),
-                max_handshake_age: Duration::from_secs(1),
-                version: sake,
-            },
-            cups,
+            Sake::new(
+                dialer_signer.public_key(),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .with(dialer_signer.clone(), X25519),
         );
         let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(1));
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: listener_signer.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(1),
-                max_handshake_age: Duration::from_secs(1),
-                version: sake,
-            },
-            cups,
+            Sake::new(
+                listener_signer.public_key(),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .with(listener_signer.clone(), X25519),
         );
         let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(1));
 
@@ -153,6 +151,7 @@ fn fuzz(input: FuzzInput) {
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     listener_signer.public_key(),
+                    suite,
                     dialer_stream,
                     dialer_sink,
                 )
@@ -164,7 +163,7 @@ fn fuzz(input: FuzzInput) {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { true },
+                    |_| async move { vec![listener_suite] },
                     listener_stream,
                     listener_sink,
                 )
@@ -248,7 +247,7 @@ fn fuzz(input: FuzzInput) {
             return;
         }
         let (mut d_sender, mut d_receiver) = d_res.unwrap();
-        let (_, mut l_sender, mut l_receiver) = l_res.unwrap();
+        let (_, _, mut l_sender, mut l_receiver) = l_res.unwrap();
         let (
             sent_corrupted_data,
             mut adversary_d_stream,
@@ -294,7 +293,10 @@ fn fuzz(input: FuzzInput) {
                     sender.send(data.clone()).await.unwrap();
 
                     // Intercept the resulting record from the wire.
-                    let record = a_in.recv(layout.record_len(data.len())).await.unwrap();
+                    let record = a_in
+                        .recv(cups.record_len::<ChaCha20Poly1305>(data.len()))
+                        .await
+                        .unwrap();
 
                     // Forward the exact record unchanged.
                     a_out.send(record).await.unwrap();
@@ -334,7 +336,10 @@ fn fuzz(input: FuzzInput) {
                     sender.send(vec![0u8]).await.unwrap();
 
                     // Adversary intercepts and drops that record.
-                    let _ = a_in.recv(layout.record_len(1)).await.unwrap();
+                    let _ = a_in
+                        .recv(cups.record_len::<ChaCha20Poly1305>(1))
+                        .await
+                        .unwrap();
 
                     // Adversary injects forged unauthenticated bytes instead. A forged version 1
                     // header is padded to full size so the receiver has a header to reject.
@@ -344,7 +349,10 @@ fn fuzz(input: FuzzInput) {
                         }
                         cups::Version::V1 => {
                             let mut forged = data;
-                            forged.resize(forged.len().max(layout.header_len(0)), 0);
+                            forged.resize(
+                                forged.len().max(cups.header_len::<ChaCha20Poly1305>(0)),
+                                0,
+                            );
                             a_out.send(forged).await.unwrap();
                         }
                     }
@@ -390,7 +398,7 @@ fn fuzz(input: FuzzInput) {
                     // Send a legitimate record and intercept it.
                     sender.send(data.clone()).await.unwrap();
                     let mut record: Vec<u8> = a_in
-                        .recv(layout.record_len(data.len()))
+                        .recv(cups.record_len::<ChaCha20Poly1305>(data.len()))
                         .await
                         .unwrap()
                         .coalesce()
@@ -400,7 +408,7 @@ fn fuzz(input: FuzzInput) {
                     // same span, and any version 1 byte may change because its header is
                     // authenticated before the payload is requested.
                     let start = match cups {
-                        cups::Version::V0 => layout.header_len(data.len()),
+                        cups::Version::V0 => cups.header_len::<ChaCha20Poly1305>(data.len()),
                         cups::Version::V1 => 0,
                     };
                     let target = start + index % (record.len() - start);

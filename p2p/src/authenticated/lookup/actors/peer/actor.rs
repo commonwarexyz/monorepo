@@ -196,7 +196,7 @@ mod tests {
         mocks, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
-        SakeCups, Upgrader as _,
+        SakeCups, SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -244,16 +244,14 @@ mod tests {
         }
     }
 
-    fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S, ChaCha20Poly1305>> {
+    fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S::PublicKey, ChaCha20Poly1305>> {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(10),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519),
         );
         Timeout::new(handshake, Duration::from_secs(10))
     }
@@ -294,12 +292,18 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Version::V1,
+                                    cups::Version::V1,
+                                )]
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -312,6 +316,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )
@@ -424,12 +433,18 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Version::V1,
+                                    cups::Version::V1,
+                                )]
+                            },
                             remote_stream,
                             CountingSink::new(remote_sink, sends),
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -442,6 +457,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )
@@ -575,12 +595,18 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Version::V1,
+                                    cups::Version::V1,
+                                )]
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(_, sender, receiver)| (sender, receiver))
+                        .map(|(_, _, sender, receiver)| (sender, receiver))
                 }
             });
             let (mut local_sender, _local_receiver) = local_handshake
@@ -589,6 +615,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk,
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )

@@ -13,7 +13,7 @@ use commonware_runtime::{
     deterministic::{self, Context},
 };
 use commonware_stream::{
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{
@@ -239,14 +239,12 @@ impl NetworkScheme for Discovery {
         // Create config with recommended defaults
         let mut config = discovery::Config::recommended(
             Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: peer.info.signer.clone(),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    peer.info.signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(peer.info.signer.clone(), sake::X25519),
             ),
             b"fuzz_namespace",
             peer.info.address,
@@ -326,14 +324,12 @@ impl NetworkScheme for Lookup {
         // Create the lookup config without bootstrappers, since addresses are registered directly
         let mut config = lookup::Config::recommended(
             Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: peer.info.signer.clone(),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    peer.info.signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(peer.info.signer.clone(), sake::X25519),
             ),
             b"fuzz_namespace",
             peer.info.address,

@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox as SpawnerMailbox,
+    Keyed, Mailbox as SpawnerMailbox,
     lookup::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -89,6 +89,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::Name: PublicKey,
+    U::Suite: Keyed<U::Name>,
 {
     pub fn new(context: E, cfg: Config<U>, updates: Updates) -> Self {
         // Create metrics
@@ -149,19 +150,29 @@ where
         let connection = stream
             .listen(
                 context,
-                |peer| tracker.acceptable(peer, source_ip),
+                |peer| {
+                    let suite = U::Suite::keyed(&peer);
+                    let acceptable = tracker.acceptable(peer, source_ip);
+                    async move {
+                        if acceptable.await {
+                            vec![suite]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                },
                 raw_stream,
                 sink,
             )
             .await;
-        let (peer, send, recv) = match connection {
+        let (peer, suite, send, recv) = match connection {
             Ok(connection) => connection,
             Err(err) => {
                 debug!(?err, ?address, "failed to upgrade connection");
                 return;
             }
         };
-        debug!(?peer, ?address, "completed handshake");
+        debug!(?peer, ?address, ?suite, "completed handshake");
 
         // Attempt to claim the connection
         let Some(reservation) = tracker.listen(peer.clone(), source_ip).await else {
@@ -328,7 +339,7 @@ mod tests {
         Error as RuntimeError, Runner as _, Stream, Supervisor as _, deterministic,
     };
     use commonware_stream::{
-        cups::{self, Cups},
+        cups::Cups,
         sake::{self, Sake},
         utils::Timeout,
     };
@@ -366,14 +377,12 @@ mod tests {
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: PrivateKey::from_seed(1),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    PrivateKey::from_seed(1).public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                )
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let (updates_tx, updates_rx) = Mailbox::new();
@@ -540,14 +549,12 @@ mod tests {
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: PrivateKey::from_seed(1),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    PrivateKey::from_seed(1).public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                )
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let (_updates_tx, updates_rx) = Mailbox::new();
@@ -631,14 +638,12 @@ mod tests {
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: PrivateKey::from_seed(1),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    PrivateKey::from_seed(1).public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                )
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let (_updates_tx, updates_rx) = Mailbox::new();
@@ -722,14 +727,12 @@ mod tests {
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: PrivateKey::from_seed(1),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    PrivateKey::from_seed(1).public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                )
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let (updates_tx, updates_rx) = Mailbox::new();

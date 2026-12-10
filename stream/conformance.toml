@@ -13,3 +13,7 @@ hash = "7bde2bb15485121462b64166f2cc35466a912f2f5494de57fd5169662b39db7d"
 ["commonware_stream::sake::conformance::SakeV1CupsV0"]
 n_cases = 256
 hash = "46ada4282fe948c6eab39e36f9b7c757473bb2486141e66748301535cc0cacd4"
+
+["commonware_stream::sake::conformance::SakeV2CupsV1"]
+n_cases = 256
+hash = "d0d96dc0a0f8a19dbc026eacecaef1a34155aa72003f519456966607534d6251"

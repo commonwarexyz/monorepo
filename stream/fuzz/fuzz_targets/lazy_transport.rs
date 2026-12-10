@@ -1,9 +1,12 @@
 #![no_main]
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Signer,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
-    SakeCups, Upgrader as StreamUpgrader,
+    SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
     cups::{self, Cups},
     sake::{self, Sake, X25519},
     utils::Timeout,
@@ -15,15 +18,13 @@ use std::{cell::RefCell, time::Duration};
 static NAMESPACE: &[u8] = b"lazy_fuzz_transport";
 const MAX_MESSAGE_SIZE: u32 = 1023 * 1024; // ~1MB buffer
 
-/// Sending half of an [Upgrader] connection over mock channels.
+/// Sending half of a [StreamUpgrader] connection over mock channels.
 type Sender =
-    <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
 
-/// Receiving half of an [Upgrader] connection over mock channels.
-type Receiver = <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<
-    mocks::Stream,
-    mocks::Sink,
->;
+/// Receiving half of a [StreamUpgrader] connection over mock channels.
+type Receiver =
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<mocks::Stream, mocks::Sink>;
 
 struct TransportPair {
     dialer_sender: Sender,
@@ -41,27 +42,25 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
         let (dialer_sink, listener_stream) = mocks::Channel::init();
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(X25519, sake, cups);
+        let listener_suite = suite.clone();
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: dialer_signer.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(3),
-                max_handshake_age: Duration::from_secs(5),
-                version: sake,
-            },
-            cups,
+            Sake::new(
+                dialer_signer.public_key(),
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            )
+            .with(dialer_signer.clone(), X25519),
         );
         let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(2));
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: listener_signer.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(3),
-                max_handshake_age: Duration::from_secs(5),
-                version: sake,
-            },
-            cups,
+            Sake::new(
+                listener_signer.public_key(),
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            )
+            .with(listener_signer.clone(), X25519),
         );
         let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(2));
 
@@ -71,7 +70,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { true },
+                    |_| async move { vec![listener_suite] },
                     listener_stream,
                     listener_sink,
                 )
@@ -84,13 +83,14 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 listener_signer.public_key(),
+                suite,
                 dialer_stream,
                 dialer_sink,
             )
             .await
             .unwrap();
 
-        let (listener_peer, _, listener_receiver) = listener_handle.await.unwrap().unwrap();
+        let (listener_peer, _, _, listener_receiver) = listener_handle.await.unwrap().unwrap();
         assert_eq!(listener_peer, dialer_signer.public_key());
 
         TransportPair {

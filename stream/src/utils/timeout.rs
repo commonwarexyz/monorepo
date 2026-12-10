@@ -25,22 +25,21 @@ pub enum TimeoutError<E> {
 /// ```
 /// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519::PrivateKey};
 /// use commonware_stream::{
-///     cups::{self, Cups},
+///     cups::Cups,
 ///     sake::{self, Sake},
 ///     utils::Timeout,
 /// };
 /// use std::time::Duration;
 ///
+/// let signer = PrivateKey::from_seed(0);
 /// let upgrader = Timeout::new(
 ///     Cups::<_, ChaCha20Poly1305>::new(
-///         Sake {
-///             signer: PrivateKey::from_seed(0),
-///             kem: sake::X25519,
-///             synchrony_bound: Duration::from_secs(5),
-///             max_handshake_age: Duration::from_secs(10),
-///             version: sake::Version::V1,
-///         },
-///         cups::Version::V1,
+///         Sake::new(
+///             signer.public_key(),
+///             Duration::from_secs(5),
+///             Duration::from_secs(10),
+///         )
+///         .with(signer, sake::X25519),
 ///     ),
 ///     Duration::from_secs(5),
 /// );
@@ -62,6 +61,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
     const MAX_SIZE: u32 = U::MAX_SIZE;
 
     type Name = U::Name;
+    type Suite = U::Suite;
     type Error = TimeoutError<U::Error>;
     type Sender<I: Stream, O: Sink> = U::Sender<I, O>;
     type Receiver<I: Stream, O: Sink> = U::Receiver<I, O>;
@@ -76,6 +76,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         namespace: &[u8],
         max_message_size: u32,
         peer: Self::Name,
+        suite: Self::Suite,
         stream: I,
         sink: O,
     ) -> impl Future<Output = Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>> + Send
@@ -84,11 +85,17 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         I: Stream,
         O: Sink,
     {
-        // Construct the attempt before wrapping it so it can consume a non-Send peer.
+        // Construct the attempt before wrapping it so it can consume a non-Send peer or suite.
         let timeout = context.sleep(self.timeout);
-        let attempt = self
-            .upgrader
-            .dial(context, namespace, max_message_size, peer, stream, sink);
+        let attempt = self.upgrader.dial(
+            context,
+            namespace,
+            max_message_size,
+            peer,
+            suite,
+            stream,
+            sink,
+        );
         async move {
             select! {
                 result = attempt => result.map_err(TimeoutError::Upgrade),
@@ -106,14 +113,22 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         stream: I,
         sink: O,
     ) -> impl Future<
-        Output = Result<(Self::Name, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>,
+        Output = Result<
+            (
+                Self::Name,
+                Self::Suite,
+                Self::Sender<I, O>,
+                Self::Receiver<I, O>,
+            ),
+            Self::Error,
+        >,
     > + Send
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(Self::Name) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Vec<Self::Suite>> + Send,
     {
         let timeout = context.sleep(self.timeout);
         let attempt =

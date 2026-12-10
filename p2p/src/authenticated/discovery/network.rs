@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD,
+        Keyed, MAX_PAYLOAD_OVERHEAD,
         channels::{self, Channels},
         discovery::types::{Info, InfoVerifier},
         max_size, router,
@@ -48,7 +48,14 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
     info_verifier: InfoVerifier<U::Name>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U> {
+#[expect(
+    private_bounds,
+    reason = "Keyed is a crate-internal bridge that only SakeCupsSuite and () implement"
+)]
+impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
+where
+    U::Suite: Keyed<U::Name>,
+{
     /// Create a new instance of an `authenticated` network.
     ///
     /// # Parameters
@@ -322,7 +329,7 @@ mod tests {
     use commonware_codec::Encode;
     use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
+    use commonware_stream::{cups::Cups, sake, sake::Sake};
     use commonware_utils::NZUsize;
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
@@ -337,14 +344,12 @@ mod tests {
             let address = SocketAddr::from(([127, 0, 0, 1], 7000));
             let cfg = Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(
-                    Sake {
-                        signer: signer.clone(),
-                        kem: sake::X25519,
-                        synchrony_bound: Duration::from_secs(5),
-                        max_handshake_age: Duration::from_secs(10),
-                        version: sake::Version::V1,
-                    },
-                    cups::Version::V1,
+                    Sake::new(
+                        signer.public_key(),
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    )
+                    .with(signer.clone(), sake::X25519),
                 ),
                 b"discovery-test",
                 address,

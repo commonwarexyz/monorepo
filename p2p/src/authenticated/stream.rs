@@ -36,12 +36,13 @@ impl<U: Upgrader> Config<U> {
         }
     }
 
-    /// Authenticates an outbound connection to `peer`.
+    /// Authenticates an outbound connection to `peer` under `suite`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn dial<C, I, O>(
         &self,
         context: C,
         peer: U::Name,
+        suite: U::Suite,
         stream: I,
         sink: O,
     ) -> impl Future<Output = Result<(U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
@@ -55,12 +56,13 @@ impl<U: Upgrader> Config<U> {
             &self.namespace,
             self.max_message_size,
             peer,
+            suite,
             stream,
             sink,
         )
     }
 
-    /// Authenticates an inbound connection accepted by `bouncer`.
+    /// Authenticates an inbound connection under one of the suites `bouncer` returns.
     ///
     /// The bouncer may receive an unverified identity claim. Only a successful handshake
     /// authenticates the returned peer.
@@ -71,13 +73,15 @@ impl<U: Upgrader> Config<U> {
         bouncer: B,
         stream: I,
         sink: O,
-    ) -> impl Future<Output = Result<(U::Name, U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
+    ) -> impl Future<
+        Output = Result<(U::Name, U::Suite, U::Sender<I, O>, U::Receiver<I, O>), U::Error>,
+    > + Send
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(U::Name) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Vec<U::Suite>> + Send,
     {
         self.upgrader.clone().listen(
             context,
@@ -93,30 +97,31 @@ impl<U: Upgrader> Config<U> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{ChaCha20Poly1305, ed25519::PrivateKey};
+    use commonware_cryptography::{
+        ChaCha20Poly1305,
+        ed25519::{PrivateKey, PublicKey},
+    };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
-    use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
+    use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
     use std::time::Duration;
 
     const NAMESPACE: &[u8] = b"test_namespace";
     const LIMIT: u32 = 1024;
 
-    fn upgrader(seed: u64) -> SakeCups<PrivateKey, ChaCha20Poly1305> {
+    fn upgrader(seed: u64) -> SakeCups<PublicKey, ChaCha20Poly1305> {
         Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: PrivateKey::from_seed(seed),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
+            Sake::new(
+                PrivateKey::from_seed(seed).public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(PrivateKey::from_seed(seed), sake::X25519),
         )
     }
 
     #[test]
     fn test_max_message_size_within_limit() {
-        for max_message_size in [0, SakeCups::<PrivateKey, ChaCha20Poly1305>::MAX_SIZE] {
+        for max_message_size in [0, SakeCups::<PublicKey, ChaCha20Poly1305>::MAX_SIZE] {
             Config::new(upgrader(0), NAMESPACE, max_message_size);
         }
     }
@@ -127,7 +132,7 @@ mod tests {
         Config::new(
             upgrader(0),
             NAMESPACE,
-            SakeCups::<PrivateKey, ChaCha20Poly1305>::MAX_SIZE + 1,
+            SakeCups::<PublicKey, ChaCha20Poly1305>::MAX_SIZE + 1,
         );
     }
 
@@ -149,7 +154,13 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async { true },
+                        |_| async move {
+                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]
+                        },
                         listener_stream,
                         listener_sink,
                     )
@@ -157,12 +168,17 @@ mod tests {
                 let (mut sender, _) = config
                     .dial(
                         context.child("dialer"),
-                        listener_key,
+                        listener_key.clone(),
+                        SakeCupsSuite::keyed::<PublicKey, _>(
+                            sake::X25519,
+                            sake::Version::V1,
+                            cups::Version::V1,
+                        ),
                         dialer_stream,
                         dialer_sink,
                     )
                     .await?;
-                let (_, _, mut receiver) = listen.await??;
+                let (_, _, _, mut receiver) = listen.await??;
 
                 // A message at the forwarded limit reaches the listener.
                 sender.send(vec![0; LIMIT as usize]).await?;
