@@ -110,7 +110,7 @@ mod tests {
     );
 
     use crate::certificate::{
-        Aggregator as _, Term,
+        Aggregator, Item, Term,
         aggregator_tests::{Suite, malformed},
     };
 
@@ -152,12 +152,17 @@ mod tests {
             })
             .collect();
         let mut aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
-        assert!(verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+        let verify = |rng: &mut _,
+                      terms: &[Term<'_, TestScheme, Sha256Digest>],
+                      aggregate: &<TestScheme as Aggregator>::Aggregate| {
+            verifier.verify_aggregates(rng, &[Item::Aggregate { terms, aggregate }], &Sequential)[0]
+        };
+        assert!(verify(&mut rng, &terms, &aggregate));
 
         aggregate[1] = malformed::<TestScheme>();
-        assert!(!verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+        assert!(!verify(&mut rng, &terms, &aggregate));
         terms[1].known = Some(&attestations[1]);
-        assert!(!verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+        assert!(!verify(&mut rng, &terms, &aggregate));
     }
 
     #[cfg(feature = "arbitrary")]

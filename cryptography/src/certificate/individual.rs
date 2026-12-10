@@ -298,7 +298,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         S: Scheme<Signature = K::Signature>,
         I: Iterator<Item = &'a Attestation<S>>,
     {
-        list_signatures(self.participants.len(), attestations)
+        list_signatures(self.participants.keys(), attestations)
     }
 
     /// Verifies attestations and aggregates over any subjects one signature at a time, and returns
@@ -320,7 +320,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
             .iter()
             .map(|item| {
                 stage_listed(
-                    self.participants.len(),
+                    self.participants.keys(),
                     item,
                     |signer, subject, signature| {
                         self.participants
