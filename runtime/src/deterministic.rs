@@ -2738,6 +2738,70 @@ mod tests {
     }
 
     #[test]
+    fn test_crash_replay_releases_multichunk_owner_outside_storage_locks() {
+        struct Owner<B> {
+            data: Vec<u8>,
+            _blob: B,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl<B> AsRef<[u8]> for Owner<B> {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+
+        impl<B> Drop for Owner<B> {
+            fn drop(&mut self) {
+                self.released.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_in_run = released.clone();
+        let cfg = Config::default().with_storage_fault_config(FaultConfig::in_call_order().write(
+            WriteConfig {
+                failure_rate: probability!(0.0),
+                retention_rate: probability!(1.0),
+                mode: PartialWriteMode::Prefix,
+            },
+        ));
+        let ((), checkpoint) = Runner::new(cfg).start_and_recover(move |context| async move {
+            let (a, _) = context.open("partition", b"a").await.unwrap();
+            let (b, _) = context.open("partition", b"b").await.unwrap();
+
+            // Multi-chunk retained write whose first chunk owns the last handle to blob b.
+            // During crash replay, advancing past the first chunk must not drop Owner(b) while
+            // memory::Storage locks are held.
+            let payload = crate::IoBufs::from(vec![
+                crate::IoBuf::from(Bytes::from_owner(Owner {
+                    data: b"head".to_vec(),
+                    _blob: b,
+                    released: released_in_run,
+                })),
+                crate::IoBuf::from(b"tail".as_slice()),
+            ]);
+            a.write_at(0, payload, WriteOptions::default())
+                .await
+                .unwrap();
+            drop(a);
+        });
+        assert!(released.load(Ordering::SeqCst));
+        Runner::from(checkpoint).start(|context| async move {
+            let (a, len) = context.open("partition", b"a").await.unwrap();
+            assert_eq!(len, 8);
+            assert_eq!(
+                a.read_at(0, 8, ReadOptions::default())
+                    .await
+                    .unwrap()
+                    .coalesce()
+                    .as_ref(),
+                b"headtail"
+            );
+        });
+    }
+
+    #[test]
     fn test_recover_retained_successful_resize() {
         let retained_resize = [u64::MAX, 0];
         // The script covers fault draws only, so mutations apply in call order.

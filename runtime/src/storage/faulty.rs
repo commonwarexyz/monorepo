@@ -255,11 +255,6 @@ impl Config {
         self
     }
 
-    /// No faults, with every mutation taking effect when it is first polled, in call order, and a
-    /// dropped open's unsynced mutations discarded when the blob opens again.
-    ///
-    /// The real backends promise neither. Use it only for tests that pin a single outcome, such as
-    /// storage format conformance, rather than the behavior of a backend.
     const fn with_rates(reorder_rate: Probability, reopen_flush_rate: Probability) -> Self {
         Self {
             open_rate: None,
@@ -274,6 +269,11 @@ impl Config {
         }
     }
 
+    /// No faults, with every mutation taking effect when it is first polled, in call order, and a
+    /// dropped open's unsynced mutations discarded when the blob opens again.
+    ///
+    /// The real backends promise neither. Use it only for tests that pin a single outcome, such as
+    /// storage format conformance, rather than the behavior of a backend.
     pub const fn in_call_order() -> Self {
         Self::with_rates(probability!(0.0), probability!(0.0))
     }

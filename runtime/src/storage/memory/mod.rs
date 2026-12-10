@@ -11,7 +11,10 @@ use commonware_utils::{
 use std::{
     collections::BTreeMap,
     ops::{Range, RangeInclusive},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub mod open;
@@ -437,6 +440,8 @@ pub struct Blob {
     data_offset: u64,
     /// Namespace generation captured when this handle was opened.
     generation: u64,
+    /// Whether unsynced mutations may have diverged live contents from durable storage.
+    dirty: AtomicBool,
 }
 
 impl Drop for Blob {
@@ -444,7 +449,8 @@ impl Drop for Blob {
         if Arc::strong_count(&self.content) <= 1 {
             return;
         }
-        let live = self.content.read();
+        let dirty = self.dirty.load(Ordering::Acquire);
+        let live = dirty.then(|| self.content.read());
         let generations = self.generations.lock();
         let partitions = self.partitions.lock();
         let mut retained = self.retained.lock();
@@ -463,11 +469,12 @@ impl Drop for Blob {
         if !is_admitted {
             return;
         }
-        let clean_or_stale = generations.current.get(&key) != Some(&self.generation)
+        let clean_or_stale = !dirty
+            || generations.current.get(&key) != Some(&self.generation)
             || partitions
                 .get(&self.partition)
                 .and_then(|blobs| blobs.get(&self.name))
-                .is_none_or(|durable| *durable == *live);
+                .is_none_or(|durable| *durable == **live.as_ref().unwrap());
         if clean_or_stale {
             retained.admitted.remove(&key);
         }
@@ -493,6 +500,7 @@ impl Blob {
             content,
             data_offset,
             generation,
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -570,6 +578,7 @@ impl Blob {
                 hex(&self.name),
             ))?;
         *content = new_content;
+        self.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -598,6 +607,7 @@ impl Blob {
 
             self.sync_range_inner(range, buf.as_ref())
         } else {
+            self.dirty.store(true, Ordering::Release);
             Ok(())
         }
     }
@@ -647,13 +657,12 @@ impl Blob {
         content: &[u8],
         offset: u64,
         len: usize,
-        mut bufs: IoBufsMut,
-    ) -> Result<IoBufsMut, crate::Error> {
+        bufs: &mut IoBufsMut,
+    ) -> Result<(), crate::Error> {
         // SAFETY: `len` bytes are filled via copy_from_slice below.
         unsafe { bufs.set_len(len) };
         self.read_from(content, offset, len, |bytes| {
             bufs.copy_from_slice(bytes);
-            bufs
         })
     }
 
@@ -664,6 +673,9 @@ impl Blob {
         mut bufs: IoBufs,
         mut keep: impl FnMut() -> bool,
     ) -> Result<(), crate::Error> {
+        // Keep chunk owners alive until after the namespace locks drop, since advancing a
+        // multi-chunk buffer drops emptied chunks whose owners may drop another blob handle.
+        let _keep = bufs.clone();
         let len = bufs.remaining();
         let end = offset
             .checked_add(self.data_offset)
@@ -754,8 +766,11 @@ impl crate::Blob for Blob {
         bufs: impl Into<IoBufsMut> + Send,
         _options: ReadOptions,
     ) -> Result<IoBufsMut, crate::Error> {
-        let bufs = bufs.into();
-        self.read_into(&self.content.read(), offset, len, bufs)
+        let mut bufs = bufs.into();
+        let content = self.content.read();
+        let result = self.read_into(&content, offset, len, &mut bufs);
+        drop(content);
+        result.map(|()| bufs)
     }
 
     async fn write_at(
@@ -775,7 +790,9 @@ impl crate::Blob for Blob {
 
     async fn resize(&self, len: u64) -> Result<(), crate::Error> {
         let len = self.resize_len(len)?;
-        resize_vec(&mut self.content.write(), len);
+        let mut content = self.content.write();
+        resize_vec(&mut content, len);
+        self.dirty.store(true, Ordering::Release);
         Ok(())
     }
 
