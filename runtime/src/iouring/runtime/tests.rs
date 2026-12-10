@@ -19,7 +19,7 @@ use super::{
         operation::{Operation, start_sync},
         sched::{
             idle::tests::{WakePoint, on_wake_point},
-            pool::tests::on_next_overflow,
+            pool::{MIN_SPAN, tests::on_next_overflow},
             queue::CAPACITY,
             task::{
                 Task,
@@ -4638,9 +4638,11 @@ fn test_busy_worker_takes_a_share_of_the_global_queue_every_interval() {
     }
 }
 
-/// A busy worker takes from the global queue on exactly every configured
-/// interval. A task queued there just after one take runs after the interval's
-/// other polls, none of them at 1.
+/// A busy worker takes from the global queue at least every configured
+/// interval. A task queued there just after one take runs after at most the
+/// interval's other polls, none of them at 1. The chain's polls spawn threads,
+/// so they are long enough for pacing to bring the looks forward, but never
+/// closer than every other poll.
 #[test]
 fn test_busy_worker_checks_the_global_queue_every_interval() {
     /// Tasks in the chain of foreign spawns.
@@ -4668,15 +4670,17 @@ fn test_busy_worker_checks_the_global_queue_every_interval() {
             yielder.await.unwrap();
 
             // The first task waits for wherever the countdown stood. Each later
-            // one is queued while its predecessor polls, so it waits exactly
-            // one interval. The runner's metrics task sleeps for ten seconds
-            // after its first poll, so it takes none of those polls.
+            // one is queued while its predecessor polls, so it waits at most
+            // one interval, and at least the shortest paced countdown. The
+            // runner's metrics task sleeps for ten seconds after its first
+            // poll, so it takes none of those polls.
             assert_eq!(records.len(), CHAIN);
+            let shortest = interval.min(MIN_SPAN) as usize - 1;
             for pair in records.windows(2) {
-                assert_eq!(
-                    pair[1] - pair[0],
-                    interval as usize - 1,
-                    "interval {interval}"
+                let waited = pair[1] - pair[0];
+                assert!(
+                    (shortest..interval as usize).contains(&waited),
+                    "interval {interval}: waited {waited}"
                 );
             }
         });

@@ -148,13 +148,15 @@
 //! expires the due timers of a peer stalled in a long poll (see
 //! [`super::sched::timers`]).
 //!
-//! A pool worker looks at the global queue first every
-//! [`Config::with_global_queue_interval`] picks. On other picks it tries the
-//! global queue if its run queue is empty and the global mirror is nonzero.
-//! Taking a share returns one runnable to poll next and queues the rest in the
-//! run queue, no more than it has room for and no more than would fill it to
-//! half. Before those limits, a worker whose run queue holds two or more
-//! runnables and whose interval is above 1 aims for at least
+//! A pool worker looks at the global queue first at most every
+//! [`Config::with_global_queue_interval`] picks, and about every 200 us of
+//! polling when its polls are long, and such a look takes only one runnable if
+//! its run queue holds at most one. On other picks it tries the global queue if
+//! its run queue is empty and the global mirror is nonzero. Taking a share
+//! returns one runnable to poll next and queues the rest in the run queue, no
+//! more than it has room for and no more than would fill it to half. Before
+//! those limits, a worker whose run queue holds two or more runnables and whose
+//! interval is above 1 aims for at least
 //! [`BUSY_SHARE`](super::sched::pool::BUSY_SHARE). A pool worker that finds
 //! both queues empty after a service pass tries to steal before parking, or
 //! relies on workers already holding search counts when the search cap refuses
@@ -406,8 +408,12 @@ impl Config {
         self
     }
 
-    /// Set how often a busy pool worker looks at the global queue first: every
-    /// `interval`th poll. Defaults to 31.
+    /// Set how often a busy pool worker looks at the global queue first: at
+    /// most every `interval`th poll. Defaults to 31.
+    ///
+    /// A worker whose polls are long looks sooner, about every 200 us of
+    /// polling but at most every other poll, so global work waits about as long
+    /// behind long polls as behind short ones.
     ///
     /// Must be nonzero. A smaller interval starts tasks in the global queue
     /// sooner at the cost of more synchronization. At 1, a busy worker checks
@@ -1602,7 +1608,8 @@ impl Worker {
     }
 
     /// Take the next runnable to poll, as `shift` picks it: a share of the
-    /// pool's global queue every [`Config::with_global_queue_interval`] calls,
+    /// pool's global queue on a forced pick, at most
+    /// [`Config::with_global_queue_interval`] calls apart (see [`Shift`]),
     /// otherwise the oldest runnable in this worker's run queue, otherwise a
     /// share of the global queue. A take on an interval above 1 while the run
     /// queue holds two or more runnables aims for at least
@@ -1626,7 +1633,7 @@ impl Worker {
     /// unborrowed pool worker of `shift`'s pool.
     #[inline(never)]
     #[must_use]
-    fn take_global(local: &RefCell<Local>, shift: &Shift<'_>) -> Option<Runnable> {
+    fn take_global(local: &RefCell<Local>, shift: &mut Shift<'_>) -> Option<Runnable> {
         shift.take_global(local.borrow_mut().ready_mut())
     }
 
