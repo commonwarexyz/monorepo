@@ -434,7 +434,7 @@ impl Checksum {
     /// Encode a whole checksum slot (`[len: u16][crc: u32]`) in its storage representation.
     ///
     /// A page footer holds two slots; recovery treats the one with the larger `len` as
-    /// authoritative. A `len` of 0 is never authoritative.
+    /// authoritative. A `len` of 0 is never valid.
     fn slot_bytes(len: u16, crc: u32) -> [u8; CHECKSUM_SLOT_SIZE] {
         let mut bytes = [0; CHECKSUM_SLOT_SIZE];
         let mut buf = bytes.as_mut_slice();

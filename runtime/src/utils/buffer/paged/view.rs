@@ -8,6 +8,7 @@
 
 use super::{WarmError, cache::PageLease, tip::Buffer};
 use crate::{Blob, Error, IoBufMut, IoBufs};
+use bytes::{BufMut as _, buf::UninitSlice};
 use commonware_utils::Widen;
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -22,7 +23,7 @@ pub(super) enum Tail<'a> {
 
 impl<'a> Tail<'a> {
     /// Copy an in-bounds range relative to the start of the tail.
-    fn copy_into(self, mut offset: usize, dst: &mut [u8]) {
+    fn copy_into(self, mut offset: usize, dst: &mut UninitSlice) {
         let tail = match self {
             Self::Sealed(tail) => tail,
             Self::Buffered(buffer) => {
@@ -75,8 +76,8 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
     /// Copy a range at or beyond the previous range's end and advance past it.
     ///
     /// The range must fit within the tail. Empty destinations do not advance the cursor.
-    fn copy_into(&mut self, offset: usize, mut dst: &mut [u8]) {
-        if dst.is_empty() {
+    fn copy_into(&mut self, offset: usize, mut dst: &mut UninitSlice) {
+        if dst.len() == 0 {
             return;
         }
         let mut skip = offset
@@ -88,7 +89,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
         }
         self.chunk = &self.chunk[skip..];
         self.position = offset + dst.len();
-        while !dst.is_empty() {
+        while dst.len() != 0 {
             if self.chunk.is_empty() {
                 self.chunk = self.chunks.next().expect("tail read out of bounds");
                 continue;
@@ -124,13 +125,24 @@ impl<B: Blob> Clone for View<'_, B> {
 impl<B: Blob> Copy for View<'_, B> {}
 
 impl<B: Blob> View<'_, B> {
+    /// Returns the end of the `len` bytes at `offset`, or the error a read of them returns when
+    /// they do not all lie in the view.
+    fn checked_end(&self, offset: u64, len: usize) -> Result<u64, Error> {
+        let end = offset
+            .checked_add(Widen::widen(len))
+            .ok_or(Error::OffsetOverflow)?;
+        if end > self.size {
+            return Err(Error::BlobInsufficientLength);
+        }
+        Ok(end)
+    }
+
     /// Copy any in-memory tail overlap into `buf`, returning the remaining prefix length.
-    fn copy_tail_overlap(&self, buf: &mut [u8], offset: u64) -> usize {
+    fn copy_tail_overlap(&self, buf: &mut UninitSlice, offset: u64) -> usize {
         let tail_start = self.tail_offset.max(offset);
         let prefix_len = (tail_start - offset) as usize;
         let tail_offset = (tail_start - self.tail_offset) as usize;
-        let (_, tail_buf) = buf.split_at_mut(prefix_len);
-        self.tail.copy_into(tail_offset, tail_buf);
+        self.tail.copy_into(tail_offset, &mut buf[prefix_len..]);
         prefix_len
     }
 
@@ -138,15 +150,13 @@ impl<B: Blob> View<'_, B> {
     /// `buf.len()` bytes were satisfied from the page cache and/or the in-memory tail. When `false`
     /// is returned, the contents of `buf` are unspecified.
     pub fn try_read_sync_into(&self, buf: &mut [u8], offset: u64) -> bool {
-        let Some(end_offset) = offset.checked_add(buf.len() as u64) else {
+        let Ok(end_offset) = self.checked_end(offset, buf.len()) else {
             return false;
         };
-        if end_offset > self.size {
-            return false;
-        }
         if buf.is_empty() {
             return true;
         }
+        let buf = UninitSlice::new(buf);
 
         if end_offset <= self.tail_offset {
             return self.lease.read_cached(buf, offset) == buf.len();
@@ -165,12 +175,13 @@ impl<B: Blob> View<'_, B> {
 
     /// Reads bytes starting at `offset` into `buf`.
     pub async fn read_into(&self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
-        let end_offset = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(Error::OffsetOverflow)?;
-        if end_offset > self.size {
-            return Err(Error::BlobInsufficientLength);
-        }
+        self.fill(UninitSlice::new(buf), offset).await
+    }
+
+    /// Writes the bytes starting at `offset` into `buf`, which may be uninitialized. On `Ok`,
+    /// every byte of `buf` was written.
+    async fn fill(&self, buf: &mut UninitSlice, offset: u64) -> Result<(), Error> {
+        let end_offset = self.checked_end(offset, buf.len())?;
 
         // Copy any suffix from the in-memory tail, leaving the prefix below `tail_offset` to be
         // served from the page cache or blob.
@@ -202,10 +213,11 @@ impl<B: Blob> View<'_, B> {
 
     /// Read exactly `len` immutable bytes starting at `offset`.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
+        self.checked_end(offset, len)?;
         let mut buf = IoBufMut::with_capacity(len);
-        // SAFETY: read_into below initializes all `len` bytes.
-        unsafe { buf.set_len(len) };
-        self.read_into(buf.as_mut(), offset).await?;
+        self.fill(&mut buf.chunk_mut()[..len], offset).await?;
+        // SAFETY: fill returned Ok, so it wrote all `len` bytes.
+        unsafe { buf.advance_mut(len) };
         Ok(buf.into())
     }
 
@@ -213,6 +225,11 @@ impl<B: Blob> View<'_, B> {
     ///
     /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns an
     /// error if no bytes are available at the given offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bufs` has less capacity than the number of bytes read, the smaller of `len` and
+    /// the bytes available at `offset`.
     pub async fn read_up_to(
         &self,
         offset: u64,
@@ -228,9 +245,11 @@ impl<B: Blob> View<'_, B> {
         if available == 0 {
             return Err(Error::BlobInsufficientLength);
         }
-        // SAFETY: read_into below fills all `available` bytes.
-        unsafe { bufs.set_len(available) };
-        self.read_into(bufs.as_mut(), offset).await?;
+        bufs.clear();
+        self.fill(&mut bufs.chunk_mut()[..available], offset)
+            .await?;
+        // SAFETY: fill returned Ok, so it wrote the first `available` bytes.
+        unsafe { bufs.advance_mut(available) };
         Ok((bufs, available))
     }
 
@@ -407,13 +426,13 @@ fn split_read_ranges<'a>(
         } else if offset >= tail_offset {
             // Entirely within the tail bytes.
             let src = (offset - tail_offset) as usize;
-            cursor.copy_into(src, slot);
+            cursor.copy_into(src, UninitSlice::new(slot));
         } else {
             // Straddles the boundary: copy the suffix from the tail bytes, record the prefix
             // for a cache/blob read.
             let prefix_len = (tail_offset - offset) as usize;
             let (prefix, suffix) = slot.split_at_mut(prefix_len);
-            cursor.copy_into(0, suffix);
+            cursor.copy_into(0, UninitSlice::new(suffix));
             cache_ranges.push((prefix, offset));
         }
     }
@@ -456,6 +475,37 @@ mod tests {
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(103);
     const BUFFER_SIZE: usize = PAGE_SIZE.get() as usize * 2;
+
+    #[test]
+    fn test_read_at_checks_range_before_allocating() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(1));
+            let (blob, size) = context
+                .open("test_partition", b"read_bounds")
+                .await
+                .unwrap();
+            let writer = Writer::new(blob, size, BUFFER_SIZE, cache).await.unwrap();
+            assert!(matches!(
+                writer.read_at(0, usize::MAX).await,
+                Err(super::Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                writer.read_at(u64::MAX, 1).await,
+                Err(super::Error::OffsetOverflow)
+            ));
+
+            // A sealed snapshot reads through the same view.
+            let (_, sealed) = writer.snapshot().await.unwrap();
+            assert!(matches!(
+                sealed.read_at(0, usize::MAX).await,
+                Err(super::Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                sealed.read_at(u64::MAX, 1).await,
+                Err(super::Error::OffsetOverflow)
+            ));
+        });
+    }
 
     #[test]
     fn test_reads_cross_buffer_chunks_and_cache() {

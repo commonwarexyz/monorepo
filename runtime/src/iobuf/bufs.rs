@@ -1028,7 +1028,9 @@ impl IoBufsMut {
     ///
     /// # Safety
     ///
-    /// Caller must initialize all `len` bytes before the buffer is read.
+    /// Caller must initialize all `len` bytes before the buffer is read. As
+    /// for [`IoBufMut::set_len`], making a slice over them counts as a read.
+    /// [`Self::copy_from_slice`] makes none.
     ///
     /// # Panics
     ///
@@ -1063,8 +1065,14 @@ impl IoBufsMut {
         );
         let mut offset = 0;
         self.for_each_chunk_mut(|buf| {
+            // Write through the pointer, without a slice over `0..len`: those
+            // bytes may be ones that `set_len` exposed and nothing has written.
             let len = buf.len();
-            buf.as_mut().copy_from_slice(&src[offset..offset + len]);
+            let chunk = &src[offset..offset + len];
+            // SAFETY: `buf` uniquely owns `len` writable bytes at its start,
+            // `chunk` holds exactly `len` bytes, and a borrowed slice cannot
+            // overlap a uniquely borrowed buffer.
+            unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), buf.as_mut_ptr(), len) };
             offset += len;
         });
     }
@@ -4116,7 +4124,7 @@ mod tests {
 
     #[test]
     fn test_iobufsmut_set_len() {
-        // SAFETY: we don't read the uninitialized bytes.
+        // SAFETY: Length queries do not read bytes. Initialize each nonempty chunk before borrowing it.
         unsafe {
             // Single buffer
             let mut bufs = IoBufsMut::from(IoBufMut::with_capacity(16));
@@ -4129,6 +4137,7 @@ mod tests {
                 IoBufMut::with_capacity(10),
             ]);
             bufs.set_len(12);
+            bufs.copy_from_slice(&[0; 12]);
             assert_eq!(bufs.len(), 12);
             assert_eq!(bufs.chunk().len(), 5);
             bufs.advance(5);
@@ -4143,6 +4152,7 @@ mod tests {
                 IoBufMut::with_capacity(2),
             ]);
             bufs.set_len(18);
+            bufs.copy_from_slice(&[0; 18]);
             assert_eq!(bufs.chunk().len(), 3);
             bufs.advance(3);
             assert_eq!(bufs.chunk().len(), 15);
@@ -4153,6 +4163,7 @@ mod tests {
             let mut bufs =
                 IoBufsMut::from(vec![IoBufMut::with_capacity(4), IoBufMut::with_capacity(4)]);
             bufs.set_len(8);
+            bufs.copy_from_slice(&[0; 8]);
             assert_eq!(bufs.chunk().len(), 4);
             bufs.advance(4);
             assert_eq!(bufs.chunk().len(), 4);

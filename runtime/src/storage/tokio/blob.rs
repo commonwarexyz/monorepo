@@ -5,6 +5,7 @@ use crate::{
         hold::{Held, Hold},
     },
 };
+use bytes::{BufMut as _, buf::UninitSlice};
 use cfg_if::cfg_if;
 use commonware_formatting::hex;
 use commonware_utils::{
@@ -27,6 +28,26 @@ use std::{
     },
 };
 use tokio::task;
+
+cfg_if! {
+    if #[cfg(any(
+        all(target_os = "linux", not(target_env = "musl")),
+        target_os = "android",
+        target_os = "hurd",
+    ))] {
+        // The ordinary pread can have a 32-bit offset on these targets.
+        use libc::pread64 as pread;
+    } else {
+        use libc::pread;
+    }
+}
+
+// The most bytes one positioned read requests. Apple rejects a count above INT_MAX.
+const READ_LIMIT: usize = if cfg!(target_vendor = "apple") {
+    libc::c_int::MAX as usize
+} else {
+    libc::ssize_t::MAX as usize
+};
 
 // Linux rejects more than IOV_MAX (1024) iovecs with EINVAL. Use the maximum so storage writes
 // span as few submissions as possible.
@@ -299,25 +320,39 @@ impl Blob {
         self.shared.tracker.skipped()
     }
 
+    /// Read the `len` bytes at `offset` into a new buffer, through its spare capacity.
+    fn read_owned_at(
+        cache: Cache,
+        file: &Shared,
+        offset: u64,
+        len: usize,
+    ) -> Result<IoBufMut, Error> {
+        let mut buf = IoBufMut::with_capacity(len);
+        Self::read_exact_at(cache, file, &mut buf.chunk_mut()[..len], offset)?;
+        // SAFETY: read_exact_at returned Ok, so it wrote all `len` bytes.
+        unsafe { buf.advance_mut(len) };
+        Ok(buf)
+    }
+
     #[cfg(target_os = "linux")]
     fn read_exact_at(
         mut cache: Cache,
         file: &Shared,
-        mut buf: &mut [u8],
+        mut buf: &mut UninitSlice,
         mut offset: u64,
     ) -> Result<(), Error> {
         if !cache.is_disabled(&file.dont_cache_supported) {
-            file.read_exact_at(buf, offset)?;
+            Self::pread_exact(file, buf, offset)?;
             return Ok(());
         }
 
-        while !buf.is_empty() {
+        while buf.len() != 0 {
             let iovec = libc::iovec {
                 iov_base: buf.as_mut_ptr().cast(),
                 iov_len: buf.len(),
             };
             // SAFETY: `file` owns a valid fd for this call. `iovec` describes the exclusive
-            // writable slice borrowed for the duration of the syscall.
+            // writable destination borrowed for the duration of the syscall.
             let ret = unsafe {
                 libc::preadv2(
                     file.as_raw_fd(),
@@ -333,7 +368,7 @@ impl Blob {
                     continue;
                 }
                 if cache.retry_cached(&file.dont_cache_supported, &err, true) {
-                    file.read_exact_at(buf, offset)?;
+                    Self::pread_exact(file, buf, offset)?;
                     return Ok(());
                 }
                 return Err(err.into());
@@ -343,8 +378,8 @@ impl Blob {
             if bytes_read == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
-            let (_, unread) = buf.split_at_mut(bytes_read);
-            buf = unread;
+            let read = buf;
+            buf = &mut read[bytes_read..];
             offset = offset
                 .checked_add(bytes_read as u64)
                 .ok_or(Error::OffsetOverflow)?;
@@ -353,8 +388,47 @@ impl Blob {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn read_exact_at(_: Cache, file: &Shared, buf: &mut [u8], offset: u64) -> Result<(), Error> {
-        file.read_exact_at(buf, offset)?;
+    fn read_exact_at(
+        _: Cache,
+        file: &Shared,
+        buf: &mut UninitSlice,
+        offset: u64,
+    ) -> Result<(), Error> {
+        Self::pread_exact(file, buf, offset)?;
+        Ok(())
+    }
+
+    /// Fill `buf` from `offset` through the page cache, as [FileExt::read_exact_at] fills an
+    /// initialized slice. Fails with [std::io::ErrorKind::UnexpectedEof] if the file ends first.
+    fn pread_exact(file: &File, mut buf: &mut UninitSlice, mut offset: u64) -> std::io::Result<()> {
+        while buf.len() != 0 {
+            // SAFETY: `file` owns a valid fd for this call, and `buf` is the exclusive writable
+            // destination of at least the requested count for the duration of the syscall. As in
+            // the standard library, an offset past the largest signed one turns negative and the
+            // kernel rejects it.
+            let ret = unsafe {
+                pread(
+                    file.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len().min(READ_LIMIT),
+                    offset as _,
+                )
+            };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ret == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            let bytes_read = ret as usize;
+            let read = buf;
+            buf = &mut read[bytes_read..];
+            offset += bytes_read as u64;
+        }
         Ok(())
     }
 
@@ -482,11 +556,7 @@ impl crate::Blob for Blob {
 
                 // Otherwise read the range through the page cache into a new buffer, with the
                 // RWF_DONTCACHE hint until the kernel or filesystem rejects it.
-                let mut buf = IoBufMut::with_capacity(len);
-                // SAFETY: read_exact_at fills all `len` bytes before the buffer is returned.
-                unsafe { buf.set_len(len) };
-                Self::read_exact_at(Cache::Disabled, &file, buf.as_mut(), offset)?;
-                Ok(buf.into())
+                Ok(Self::read_owned_at(Cache::Disabled, &file, offset, len)?.into())
             })
             .await
             .map_err(|_| Error::ReadFailed)?;
@@ -504,7 +574,8 @@ impl crate::Blob for Blob {
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
         let mut bufs = bufs.into();
-        // SAFETY: `len` bytes are filled below before the buffers are returned.
+        // SAFETY: the buffers are returned only once all `len` bytes are written, through
+        // UninitSlice or copy_from_slice, neither of which makes a slice over them.
         unsafe { bufs.set_len(len) };
         let offset = offset
             .checked_add(self.data_offset)
@@ -531,14 +602,14 @@ impl crate::Blob for Blob {
 
             // Otherwise read the range through the page cache.
             if let Some(buf) = bufs.as_single_mut() {
-                // Read directly into the single buffer (zero-copy).
-                Self::read_exact_at(cache, &file, buf.as_mut(), offset)?;
+                // Read directly into the single buffer (zero-copy), through its capacity.
+                buf.clear();
+                Self::read_exact_at(cache, &file, &mut buf.chunk_mut()[..len], offset)?;
+                // SAFETY: read_exact_at returned Ok, so it wrote all `len` bytes.
+                unsafe { buf.advance_mut(len) };
             } else {
                 // Read into a temporary contiguous buffer and copy back to preserve structure.
-                let mut temp = IoBufMut::with_capacity(len);
-                // SAFETY: `len` bytes are filled via read_exact_at below.
-                unsafe { temp.set_len(len) };
-                Self::read_exact_at(cache, &file, temp.as_mut(), offset)?;
+                let temp = Self::read_owned_at(cache, &file, offset, len)?;
                 bufs.copy_from_slice(temp.as_ref());
             }
             Ok(bufs)
@@ -595,11 +666,8 @@ impl crate::Blob for Blob {
         let reads = offsets
             .into_iter()
             .map(|(offset, len)| {
-                let mut bufs: IoBufsMut = IoBufMut::with_capacity(len).into();
-                // SAFETY: `len` bytes are filled via read_exact_at before the buffers are exposed.
-                unsafe { bufs.set_len(len) };
                 if len == 0 {
-                    return Handle::ready(Ok(bufs));
+                    return Handle::ready(Ok(IoBufMut::default().into()));
                 }
                 let cache = if options.contains(ReadOptions::DONT_CACHE) {
                     Cache::Disabled
@@ -609,11 +677,8 @@ impl crate::Blob for Blob {
                 let (tx, rx) = oneshot::channel();
                 let file = self.shared.clone();
                 task::spawn_blocking(move || {
-                    let buf = bufs
-                        .as_single_mut()
-                        .expect("the read destination must hold exactly one buffer");
-                    let result = Self::read_exact_at(cache, &file, buf.as_mut(), offset);
-                    let _ = tx.send(result.map(|()| bufs));
+                    let result = Self::read_owned_at(cache, &file, offset, len);
+                    let _ = tx.send(result.map(Into::into));
                 });
                 Handle::from_receiver(rx)
             })
@@ -825,6 +890,53 @@ mod tests {
             Storage::new(Config::new(directory.clone(), layouts)),
             directory,
         )
+    }
+
+    /// Positioned reads write a new buffer through its spare capacity, at an offset past the
+    /// largest 32-bit one, with and without the page cache. A read the file ends before fails
+    /// with an [std::io::ErrorKind::UnexpectedEof] error.
+    ///
+    /// Miri runs the page-cache reads only, since it cannot call `preadv2`.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn test_positioned_read_into_spare_capacity() {
+        let (storage, directory) = storage_for_reopen_test("positioned_read", Layout::ALL);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(directory.join("file"))
+            .unwrap();
+        let generation = storage
+            .pending
+            .admit("partition", b"file", false)
+            .unwrap()
+            .0;
+
+        // A sparse file whose only data lies past the largest 32-bit offset.
+        let offset = 1u64 << 32;
+        file.write_all_at(b"data", offset).unwrap();
+        let blob = Blob::new(file, 0, storage.hold.clone(), generation);
+
+        let caches: &[fn() -> Cache] = if cfg!(miri) {
+            &[|| Cache::Enabled]
+        } else {
+            &[|| Cache::Enabled, || Cache::Disabled]
+        };
+        for cache in caches {
+            let buf = Blob::read_owned_at(cache(), &blob.shared, offset, 4).unwrap();
+            assert_eq!(buf.as_ref(), b"data");
+            let buf = Blob::read_owned_at(cache(), &blob.shared, offset + 1, 0).unwrap();
+            assert!(buf.is_empty());
+            assert!(matches!(
+                Blob::read_owned_at(cache(), &blob.shared, offset, 5),
+                Err(Error::Io(ref err)) if err.kind() == std::io::ErrorKind::UnexpectedEof
+            ));
+        }
+
+        drop(blob);
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// Open `path` read only with `O_DIRECT`.

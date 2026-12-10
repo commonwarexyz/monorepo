@@ -824,6 +824,11 @@ stability_scope!(BETA {
         /// dropped. An implementation may finish reclaiming them after the removal has
         /// returned, so a successful removal does not mean the blob's space is available
         /// again.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::PartitionMissing`] if `name` is `None` and the partition does not
+        /// exist.
         fn remove(
             &self,
             partition: &str,
@@ -831,6 +836,10 @@ stability_scope!(BETA {
         ) -> impl Future<Output = Result<(), Error>> + Send;
 
         /// Return all blobs in a given partition.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::PartitionMissing`] if the partition does not exist.
         fn scan(&self, partition: &str)
         -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send;
 
