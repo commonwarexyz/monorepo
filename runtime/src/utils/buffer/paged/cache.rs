@@ -797,6 +797,9 @@ pub struct CacheRef {
     /// format migration, not a configuration change.
     page_size: NonZeroU16,
 
+    /// The number of pages the page cache's Main section holds, which never changes.
+    main_capacity: usize,
+
     /// The id of the next blob to lease a page-cache identity from this cache.
     next_id: Arc<AtomicU64>,
 
@@ -831,10 +834,12 @@ impl CacheRef {
             );
         }
 
+        let cache = Cache::new(page_size, capacity);
         Self {
             page_size,
+            main_capacity: cache.cache.main_capacity(),
             next_id: Arc::new(AtomicU64::new(0)),
-            cache: Arc::new(RwLock::new(Cache::new(page_size, capacity))),
+            cache: Arc::new(RwLock::new(cache)),
         }
     }
 
@@ -847,8 +852,9 @@ impl CacheRef {
 
     /// The number of pages the page cache's Main section holds, which bounds how many warmed pages
     /// stay cached together until read.
-    pub fn main_capacity(&self) -> usize {
-        self.cache.read().cache.main_capacity()
+    #[inline]
+    pub const fn main_capacity(&self) -> usize {
+        self.main_capacity
     }
 
     /// Returns a unique id for the next blob that will use this page cache. Every id must belong
@@ -1141,6 +1147,7 @@ impl CacheRef {
             let mut unread = Vec::new();
             let mut cache = self.cache.write();
             cache.batches.unregister_retired();
+
             for (examined, (&i, physical)) in pending.iter().zip(physical).enumerate() {
                 if examined > 0 && examined % MISSES_PER_LOCK == 0 {
                     RwLockWriteGuard::bump(&mut cache);
@@ -2990,6 +2997,33 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_warm_joining_batch_outlives_its_starter() {
+        let executor = deterministic::Runner::default();
+        executor.start(|_| async move {
+            let (blob, mut opens) = GatedBlob::new(2);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
+
+            // A batch of both pages starts reading, and a warm of both pages joins it.
+            let mut read = Box::pin(read_first_bytes(&blob, &cache_ref, &[0, 1]));
+            assert!(poll!(read.as_mut()).is_pending());
+            let mut warm = pin!(cache_ref.warm(&blob, 0, &[0, 1]));
+            assert!(poll!(warm.as_mut()).is_pending());
+            assert_eq!(selected(&cache_ref), 2);
+
+            // The read that started the batch is cancelled, and the warm completes the batch
+            // without reading either page again.
+            drop(read);
+            open(&mut opens);
+            assert_eq!(warm.await.unwrap(), 0);
+            for page in 0..2 {
+                assert!(is_cached(&cache_ref, 0, page as u64), "page {page}");
+                assert_eq!(blob.reads_of(page), 1);
+            }
+            assert_idle(&cache_ref);
+        });
+    }
+
+    #[test_traced]
     fn test_joined_read_finishes_before_its_batch() {
         let executor = deterministic::Runner::default();
         executor.start(|_| async move {
@@ -3987,7 +4021,7 @@ mod tests {
                 "resident pages are not read again"
             );
 
-            // Every warmed page and every page resident before the warm is still cached.
+            // Every warmed page and every referenced page of blob 0 is still cached.
             for page in 0..20 {
                 assert!(is_cached(&cache_ref, id, page), "page {page}");
             }
