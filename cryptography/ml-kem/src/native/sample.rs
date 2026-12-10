@@ -325,40 +325,98 @@ fn binomial2<S: Simd>(simd: S, words: &[u64], poly: &mut Poly) {
     }
 }
 
+/// Largest number of words of a block of SHAKE256 that [binomial3] takes at a time.
+const BLOCK_WORDS: usize = WHOLE_WORDS;
+
+/// Number of groups of 24 bits that [binomial3] expands at a time: eight for every three words,
+/// and then enough of zeros to fill the vectors of every backend.
+const BLOCK_GROUPS: usize = (8 * BLOCK_WORDS / 3).next_multiple_of(MAX_LANES / 2);
+
 /// Sets `coefficients` from the bytes of `words`, 32 coefficients from every three words and
 /// each coefficient from six bits (`SamplePolyCBD` with `eta = 3`, FIPS 203, Algorithm 8).
 ///
-/// The coefficients are residues of numbers between -3 and 3, below `q`. The time taken does not
-/// depend on the bytes.
-fn binomial3(words: &[u64], coefficients: &mut [u16]) {
-    let pieces = words
+/// `words` holds a multiple of three words, at most [BLOCK_WORDS]. The coefficients are residues
+/// of numbers between -3 and 3, below `q`. The time taken does not depend on the bytes, and the
+/// function zeroizes its copies of them.
+fn binomial3<S: Simd>(simd: S, words: &[u64], coefficients: &mut [u16]) {
+    // Three bytes give four coefficients. Three words hold eight groups of three bytes, and each
+    // group takes a lane of 32 bits.
+    let mut groups = [0; BLOCK_GROUPS];
+    for (words, groups) in words
         .as_chunks::<3>()
         .0
         .iter()
-        .zip(coefficients.as_chunks_mut::<32>().0);
-    for (words, coefficients) in pieces {
-        // Three words hold eight groups of 24 bits, and a group gives four coefficients. The
-        // first five groups are in the first two words, and the other three start at bit 120.
-        let low = u128::from(words[0]) | u128::from(words[1]) << 64;
-        let high = u128::from(words[1] >> 56) | u128::from(words[2]) << 8;
-        let groups = (0..5)
-            .map(|group| low >> (24 * group))
-            .chain((0..3).map(|group| high >> (24 * group)));
-        for (group, coefficients) in groups.zip(coefficients.as_chunks_mut::<4>().0) {
-            // Add the three bits of each triple, which leaves eight sums of three bits. A
-            // coefficient is one sum minus the next.
-            let bits = group as u32 & 0xff_ffff;
-            let ones = 0x24_9249;
-            let sums = (bits & ones) + ((bits >> 1) & ones) + ((bits >> 2) & ones);
-            for (coefficient, position) in coefficients.iter_mut().zip(0..) {
-                let difference = ((sums >> (6 * position)) & 7) as u16;
-                let difference = difference.wrapping_sub(((sums >> (6 * position + 3)) & 7) as u16);
-
-                // A negative difference has its top bit set, and its residue is `q` more.
-                *coefficient = difference.wrapping_add(Q & (difference >> 15).wrapping_neg());
-            }
-        }
+        .zip(groups.as_chunks_mut::<8>().0)
+    {
+        let [first, second, third] = *words;
+        *groups = [
+            first,
+            first >> 24,
+            first >> 48 | second << 16,
+            second >> 8,
+            second >> 32,
+            second >> 56 | third << 8,
+            third >> 16,
+            third >> 40,
+        ]
+        .map(|group| group as u32 & 0xff_ffff);
     }
+    let mut expanded = [0; 4 * BLOCK_GROUPS];
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            let pieces = groups
+                .chunks_exact(S::U32_LANES)
+                .zip(expanded.chunks_exact_mut(2 * S::U16_LANES));
+            for (groups, coefficients) in pieces {
+                // Add the three bits of each triple, which leaves eight sums in a group. A
+                // coefficient is one sum minus the next. Adding 3 to each first sum keeps
+                // every difference positive, so no difference borrows from the next.
+                let bits = simd.u32_load(groups);
+                let ones = simd.u32_splat(0x24_9249);
+                let sums = simd.u32_add(
+                    simd.u32_add(
+                        simd.u32_and(bits, ones),
+                        simd.u32_and(simd.u32_shr::<1>(bits), ones),
+                    ),
+                    simd.u32_and(simd.u32_shr::<2>(bits), ones),
+                );
+                let firsts = simd.u32_splat(0x1c_71c7);
+                let differences = simd.u32_sub(
+                    simd.u32_add(simd.u32_and(sums, firsts), simd.u32_splat(0x0c_30c3)),
+                    simd.u32_and(simd.u32_shr::<3>(sums), firsts),
+                );
+
+                // A lane holds four differences of six bits. Give each half of the lane two of
+                // them, and then each byte one, in the order of the coefficients.
+                let pairs = simd.u32_as_u16(simd.u32_or(
+                    simd.u32_and(differences, simd.u32_splat(0xfff)),
+                    simd.u32_shl::<4>(simd.u32_and(differences, simd.u32_splat(0xff_f000))),
+                ));
+                let bytes = simd.u16_as_u8(simd.u16_xor(
+                    simd.u16_and(pairs, simd.u16_splat(0x3f)),
+                    simd.u16_shl::<2>(simd.u16_and(pairs, simd.u16_splat(0xfc0))),
+                ));
+
+                // Give each byte a lane of 16 bits. A lane then holds a difference plus 3, and
+                // adding `q - 3` gives the residue of the difference, or the residue plus `q`.
+                let zero = simd.u8_splat(0);
+                let halves = [simd.u8_zip_lo(bytes, zero), simd.u8_zip_hi(bytes, zero)];
+                for (lanes, coefficients) in halves
+                    .into_iter()
+                    .zip(coefficients.chunks_exact_mut(S::U16_LANES))
+                {
+                    let shifted = simd.u16_add(simd.u8_as_u16(lanes), simd.u16_splat(Q - 3));
+                    simd.u16_store(reduce_once(simd, shifted), coefficients);
+                }
+            }
+        },
+    );
+    coefficients.copy_from_slice(&expanded[..coefficients.len()]);
+    groups = [0; BLOCK_GROUPS];
+    zeroize::optimization_barrier(&groups);
+    expanded = [0; 4 * BLOCK_GROUPS];
+    zeroize::optimization_barrier(&expanded);
 }
 
 /// The stream that expands one polynomial of the secret or of the noise: its coefficients come
@@ -426,7 +484,7 @@ impl<'a> Noise<'a> {
         } else if !self.read {
             states.read_words(state, &mut words);
             let (whole, carry) = words.split_at(WHOLE_WORDS);
-            binomial3(whole, &mut self.poly.0);
+            binomial3(simd, whole, &mut self.poly.0[..32 * WHOLE_WORDS / 3]);
             self.carry.copy_from_slice(carry);
             self.read = true;
             false
@@ -435,7 +493,7 @@ impl<'a> Noise<'a> {
             let (carry, rest) = words.split_at_mut(CARRY_WORDS);
             carry.copy_from_slice(&self.carry);
             states.read_words(state, rest);
-            binomial3(words, &mut self.poly.0[32 * WHOLE_WORDS / 3..]);
+            binomial3(simd, words, &mut self.poly.0[32 * WHOLE_WORDS / 3..]);
             self.carry.as_mut_slice().zeroize();
             true
         };
