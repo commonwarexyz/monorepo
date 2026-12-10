@@ -1096,7 +1096,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
 /// WOTS+C variant `V`, epoch geometry `E`, and subject namespace `N`.
 #[derive(Clone, Debug)]
 pub struct Generic<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> {
-    participants: BiMap<P, EpochRoots<V, E>>,
+    participants: Arc<BiMap<P, EpochRoots<V, E>>>,
     signer: Option<Arc<SignerState<V, E>>>,
     namespace: N,
 }
@@ -1115,7 +1115,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             .position(|r| r == &roots)
             .map(Participant::from_usize)?;
         Some(Self {
-            participants,
+            participants: Arc::new(participants),
             signer: Some(Arc::new(SignerState::new(index, tree))),
             namespace: N::derive(namespace),
         })
@@ -1124,14 +1124,14 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     /// Creates a read-only verifier instance.
     pub fn verifier(namespace: &[u8], participants: BiMap<P, EpochRoots<V, E>>) -> Self {
         Self {
-            participants,
+            participants: Arc::new(participants),
             signer: None,
             namespace: N::derive(namespace),
         }
     }
 
     /// Returns the ordered set of participant identity keys.
-    pub const fn participants(&self) -> &Set<P> {
+    pub fn participants(&self) -> &Set<P> {
         self.participants.keys()
     }
 
@@ -1430,7 +1430,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     }
 
     /// Bounded certificate codec config matching this scheme's participant count.
-    pub const fn certificate_codec_config(&self) -> usize {
+    pub fn certificate_codec_config(&self) -> usize {
         self.participants.len()
     }
 
