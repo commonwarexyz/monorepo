@@ -16,6 +16,7 @@ stability_mod!(ALPHA, pub mod simulated);
 stability_scope!(BETA {
     use commonware_actor::{Feedback, Unreliable};
     use commonware_runtime::{IoBuf, IoBufs};
+    use commonware_stream::{Entry, Peers};
     use commonware_utils::{
         Array,
         channel::{mpsc, ring},
@@ -244,9 +245,9 @@ stability_scope!(BETA {
         /// The index of the peer set that changed.
         pub index: u64,
         /// The primary and secondary peers in the new set.
-        pub latest: TrackedPeers<N>,
+        pub latest: TrackedPeers<Set<N>>,
         /// Union of primary and secondary peers across all tracked peer sets.
-        pub all: TrackedPeers<N>,
+        pub all: TrackedPeers<Set<N>>,
     }
 
     /// Alias for the subscription type returned by [`Provider::subscribe`].
@@ -257,70 +258,181 @@ stability_scope!(BETA {
     /// Each value is the full set of peers this node currently blocks.
     pub type BlockedSubscription<N> = ring::Receiver<Set<N>>;
 
-    /// Primary and secondary peers provided together to [`Manager::track`].
+    /// Primary and secondary peers registered for a peer set.
     ///
-    /// The same peer may appear in both `primary` and `secondary`. [`Manager::track`]
-    /// deduplicates overlapping peers, storing them as primary only.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct TrackedPeers<N: Array> {
+    /// `T` is the per-tier collection, such as [`Set<N>`] for peer names alone or [`Map<N, V>`]
+    /// when each peer carries an [Address], a key, a handshake suite, or some of them.
+    ///
+    /// The same peer may appear in both `primary` and `secondary`. Trackers deduplicate
+    /// overlapping peers, storing them as primary only.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct TrackedPeers<T> {
         /// Peers eligible for primary-only policies.
-        pub primary: Set<N>,
+        pub primary: T,
         /// Peers eligible for secondary-only policies.
-        pub secondary: Set<N>,
+        pub secondary: T,
     }
 
-    impl<N: Array> TrackedPeers<N> {
-        pub const fn new(primary: Set<N>, secondary: Set<N>) -> Self {
+    impl<T> TrackedPeers<T> {
+        pub const fn new(primary: T, secondary: T) -> Self {
             Self { primary, secondary }
         }
 
-        pub fn primary(primary: Set<N>) -> Self {
-            Self::new(primary, Set::default())
+        pub fn primary(primary: T) -> Self
+        where
+            T: Default,
+        {
+            Self::new(primary, T::default())
         }
+    }
 
+    impl<N: Array> TrackedPeers<Set<N>> {
         /// Returns the deduplicated union of primary and secondary peers.
         pub fn union(self) -> Set<N> {
             Set::from_iter_dedup(self.primary.into_iter().chain(self.secondary))
         }
+
+        /// Associates each peer with the value returned by `f`.
+        pub(crate) fn map_peers<V>(self, mut f: impl FnMut(&N) -> V) -> TrackedPeers<Map<N, V>> {
+            let to_map = |peers: Set<N>, f: &mut dyn FnMut(&N) -> V| {
+                let values = peers.iter().map(f).collect();
+                Map::from_parts(peers, values).expect("peer count must match value count")
+            };
+            TrackedPeers::new(to_map(self.primary, &mut f), to_map(self.secondary, &mut f))
+        }
     }
 
-    impl<N: Array> From<Set<N>> for TrackedPeers<N> {
+    impl<N: Array, V> TrackedPeers<Map<N, V>> {
+        /// Replaces what is registered for each peer with the result of `f`.
+        pub(crate) fn map<W>(self, mut f: impl FnMut(&N, V) -> W) -> TrackedPeers<Map<N, W>> {
+            TrackedPeers::new(
+                self.primary.map_values_into(&mut f),
+                self.secondary.map_values_into(&mut f),
+            )
+        }
+    }
+
+    impl<N: Array> From<Set<N>> for TrackedPeers<Set<N>> {
         fn from(primary: Set<N>) -> Self {
             Self::primary(primary)
         }
     }
 
-    impl<N: Array> Default for TrackedPeers<N> {
-        fn default() -> Self {
-            Self::new(Set::default(), Set::default())
-        }
-    }
-
-    /// Primary and secondary peers provided together to [`AddressableManager::track`].
-    ///
-    /// The same peer name may appear in both maps. [`AddressableManager::track`]
-    /// deduplicates overlapping names, storing them as primary only.
-    #[derive(Clone, Debug)]
-    pub struct AddressableTrackedPeers<N: Array> {
-        /// Addresses for peers eligible for primary-only policies.
-        pub primary: Map<N, Address>,
-        /// Addresses for peers eligible for secondary-only policies.
-        pub secondary: Map<N, Address>,
-    }
-
-    impl<N: Array> AddressableTrackedPeers<N> {
-        pub const fn new(primary: Map<N, Address>, secondary: Map<N, Address>) -> Self {
-            Self { primary, secondary }
-        }
-
-        pub fn primary(primary: Map<N, Address>) -> Self {
-            Self::new(primary, Map::default())
-        }
-    }
-
-    impl<N: Array> From<Map<N, Address>> for AddressableTrackedPeers<N> {
-        fn from(primary: Map<N, Address>) -> Self {
+    impl<N: Array, V> From<Map<N, V>> for TrackedPeers<Map<N, V>> {
+        fn from(primary: Map<N, V>) -> Self {
             Self::primary(primary)
+        }
+    }
+
+    impl<N: Array> From<TrackedPeers<Set<N>>> for TrackedPeers<Map<N, ()>> {
+        /// Registers nothing for each peer.
+        fn from(peers: TrackedPeers<Set<N>>) -> Self {
+            peers.map_peers(|_| ())
+        }
+    }
+
+    /// A peer set as [AddressableManager::track] takes it: its primary and secondary peers, each
+    /// with its [Address] and the suite the network connects to it under.
+    ///
+    /// It is built with the address of each peer next to its key:
+    ///
+    /// ```text
+    ///   entry                       peers                                       suite of each peer
+    ///   none (Suite = ())           Map<N, Address> or TrackedPeers             ()
+    ///   named (label for a key)     Map<N, (Address, Key)> or TrackedPeers      entry.suite(key)
+    ///   keyed (name is the key)     Map<N, Address> or TrackedPeers             entry.suite(&())
+    /// ```
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    /// use commonware_p2p::{Address, AddressableManager};
+    /// use commonware_stream::{Entry as _, SakeCups, SakeCupsSuite, cups, sake};
+    /// use commonware_utils::ordered::Map;
+    ///
+    /// type Name = ed25519::PublicKey;
+    ///
+    /// fn track<M: AddressableManager<Name = Name, Suite = SakeCupsSuite>>(
+    ///     oracle: &mut M,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     keys: Map<Name, (Address, ed25519::PublicKey)>,
+    ///     addresses: Map<Name, Address>,
+    /// ) {
+    ///     let named =
+    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     oracle.track(9, named.peers(keys));
+    ///
+    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+    ///         sake::X25519,
+    ///         sake::Legacy::V1,
+    ///         cups::Version::V1,
+    ///     );
+    ///     oracle.track(10, legacy.peers(addresses));
+    /// }
+    /// ```
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct AddressedPeerSet<N: Array, S> {
+        peers: TrackedPeers<Map<N, (Address, S)>>,
+    }
+
+    impl<N: Array, S> AddressedPeerSet<N, S> {
+        /// Returns the peer set with the address and suite of each peer as given.
+        pub(crate) const fn from_suites(peers: TrackedPeers<Map<N, (Address, S)>>) -> Self {
+            Self { peers }
+        }
+
+        /// Returns the primary and secondary peers, each with its address and suite.
+        pub fn into_inner(self) -> TrackedPeers<Map<N, (Address, S)>> {
+            self.peers
+        }
+    }
+
+    impl<N: Array> From<Map<N, Address>> for AddressedPeerSet<N, ()> {
+        fn from(primary: Map<N, Address>) -> Self {
+            TrackedPeers::primary(primary).into()
+        }
+    }
+
+    impl<N: Array> From<TrackedPeers<Map<N, Address>>> for AddressedPeerSet<N, ()> {
+        fn from(peers: TrackedPeers<Map<N, Address>>) -> Self {
+            Self::from_suites(peers.map(|_, address| (address, ())))
+        }
+    }
+
+    impl<N: Array, E: Entry> From<Peers<E, Map<N, (Address, E::Key)>>>
+        for AddressedPeerSet<N, E::Suite>
+    {
+        fn from(peers: Peers<E, Map<N, (Address, E::Key)>>) -> Self {
+            let (entry, primary) = peers.into_parts();
+            entry.peers(TrackedPeers::primary(primary)).into()
+        }
+    }
+
+    impl<N: Array, E: Entry> From<Peers<E, TrackedPeers<Map<N, (Address, E::Key)>>>>
+        for AddressedPeerSet<N, E::Suite>
+    {
+        fn from(peers: Peers<E, TrackedPeers<Map<N, (Address, E::Key)>>>) -> Self {
+            let (entry, peers) = peers.into_parts();
+            Self::from_suites(peers.map(|_, (address, key)| (address, entry.suite(&key))))
+        }
+    }
+
+    impl<N: Array, E: Entry<Key = ()>> From<Peers<E, Map<N, Address>>>
+        for AddressedPeerSet<N, E::Suite>
+    {
+        fn from(peers: Peers<E, Map<N, Address>>) -> Self {
+            let (entry, primary) = peers.into_parts();
+            entry.peers(TrackedPeers::primary(primary)).into()
+        }
+    }
+
+    impl<N: Array, E: Entry<Key = ()>> From<Peers<E, TrackedPeers<Map<N, Address>>>>
+        for AddressedPeerSet<N, E::Suite>
+    {
+        fn from(peers: Peers<E, TrackedPeers<Map<N, Address>>>) -> Self {
+            let (entry, peers) = peers.into_parts();
+            Self::from_suites(peers.map(|_, address| (address, entry.suite(&()))))
         }
     }
 
@@ -333,7 +445,7 @@ stability_scope!(BETA {
         fn peer_set(
             &mut self,
             id: u64,
-        ) -> impl Future<Output = Option<TrackedPeers<Self::Name>>> + Send;
+        ) -> impl Future<Output = Option<TrackedPeers<Set<Self::Name>>>> + Send;
 
         /// Subscribe to notifications when new peer sets are added.
         ///
@@ -374,11 +486,14 @@ stability_scope!(BETA {
         /// often both gossiping data to them and answering requests from them).
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Self::Name>> + Send;
+            R: Into<TrackedPeers<Set<Self::Name>>> + Send;
     }
 
     /// Interface for managing peer set membership (where peer addresses are known).
     pub trait AddressableManager: Provider {
+        /// Handshake suite registered for each peer.
+        type Suite;
+
         /// Track a primary peer set and secondary peers with the given ID.
         ///
         /// The peer set ID passed to this function should be strictly managed, ideally matching the epoch
@@ -387,10 +502,40 @@ stability_scope!(BETA {
         ///
         /// For good connectivity, all peers must track the same peer sets at the same ID.
         ///
-        /// Callers may pass either a list of primary peers or a [`AddressableTrackedPeers`] value containing
-        /// both primary and secondary peers.
+        /// An ID is an immutable record. Every node registers the same members under it and, in a
+        /// network with suites, the same registry entry and one key per peer. A key or entry
+        /// change takes a new ID. A later ID may use an earlier entry or key again.
         ///
-        /// The same key may appear in both maps; see [`AddressableTrackedPeers`].
+        /// Callers may pass either a map of primary peers or a [`TrackedPeers`] value containing
+        /// both primary and secondary peers, pairing each peer with its [`Address`]
+        /// ([`AddressedPeerSet`]). A network with suites takes them bound to one registry entry,
+        /// which gives each peer its [`Suite`](Self::Suite):
+        ///
+        /// ```text
+        ///   let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+        ///       X25519, sake::Legacy::V1, cups::Version::V1,
+        ///   );
+        ///   oracle.track(7, legacy.peers(addresses)); // addresses: Map<Name, Address>
+        ///   let fn_dsa = handshake.named::<fn_dsa::PublicKey, _>(MlKem768, 1, cups::Version::V1);
+        ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, (Address, Key)>
+        /// ```
+        ///
+        /// The types make every set use one entry and give each peer one key. A node holds all of
+        /// its keys from the start, and a key serves every entry of its key type and KEM. Caller
+        /// errors that remain:
+        ///
+        /// - An entry the node was not started with panics when the application creates it from
+        ///   its handshake. An entry value belongs to the node whose handshake created it.
+        /// - Two entries that share a scheme byte make the application's registry inconsistent.
+        ///   Nothing detects it.
+        /// - A set that names a key the node does not hold never panics. Only the handshakes and
+        ///   signatures that need that key fail.
+        /// - Peers never named together in a tracked set have no assurance of connecting.
+        ///
+        /// The network keeps no peer set across a restart. After a restart, the application
+        /// registers the sets it tracks again.
+        ///
+        /// A peer in both roles is stored as primary. See [`TrackedPeers`].
         ///
         /// ## Active Peers
         ///
@@ -406,7 +551,7 @@ stability_scope!(BETA {
         /// often both gossiping data to them and answering requests from them).
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<AddressableTrackedPeers<Self::Name>> + Send;
+            R: Into<AddressedPeerSet<Self::Name, Self::Suite>> + Send;
 
         /// Update addresses for multiple peers without creating a new peer set.
         ///

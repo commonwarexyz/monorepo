@@ -18,8 +18,8 @@ use commonware_codec::{
 };
 use commonware_consensus::types::Epoch;
 use commonware_p2p::{
-    Address, AddressableManager as P2pAddressableManager, AddressableTrackedPeers,
-    Manager as P2pManager, Provider, TrackedPeers,
+    Address, AddressableManager as P2pAddressableManager, Manager as P2pManager, Provider,
+    TrackedPeers,
 };
 use commonware_utils::{
     Array,
@@ -151,7 +151,7 @@ pub trait Manager: Provider {
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::Name>,
+        peers: TrackedPeers<Set<Self::Name>>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error>;
 }
@@ -164,7 +164,7 @@ impl<M: P2pManager> Manager for M {
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::Name>,
+        peers: TrackedPeers<Set<Self::Name>>,
         _directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         let _ = P2pManager::track(self, epoch.get(), peers);
@@ -178,6 +178,10 @@ impl<M: P2pManager> Manager for M {
 /// [`Addresses`], preserving primary and secondary roles. It returns
 /// [`MissingAddress`] without activating any peer if the directory omits a
 /// tracked peer.
+///
+/// It wraps managers whose `Suite` is the unit type, so a network with real
+/// suites implements [`Manager`] itself and registers each peer set under one
+/// entry.
 #[derive(Clone)]
 pub struct AddressableManager<M> {
     manager: M,
@@ -202,7 +206,7 @@ where
 {
     type Name = M::Name;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         self.manager.peer_set(id).await
     }
 
@@ -218,7 +222,7 @@ pub struct MissingAddress<N: Array>(pub N);
 
 impl<M> Manager for AddressableManager<M>
 where
-    M: P2pAddressableManager,
+    M: P2pAddressableManager<Suite = ()>,
 {
     type Directory = Addresses<M::Name>;
     type Error = MissingAddress<M::Name>;
@@ -226,12 +230,12 @@ where
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::Name>,
+        peers: TrackedPeers<Set<Self::Name>>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         let primary = resolve(&peers.primary, directory)?;
         let secondary = resolve(&peers.secondary, directory)?;
-        let peers = AddressableTrackedPeers::new(primary, secondary);
+        let peers = TrackedPeers::new(primary, secondary);
 
         let _ = self.manager.track(epoch.get(), peers);
         Ok(())
@@ -262,13 +266,15 @@ mod tests {
     use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
     use commonware_macros::test_traced;
     use commonware_p2p::{
-        PeerSetSubscription, Receiver as _, Recipients, Sender as _, authenticated::lookup,
+        AddressedPeerSet, PeerSetSubscription, Receiver as _, Recipients, Sender as _,
+        authenticated::lookup,
     };
     use commonware_runtime::{
         Clock as _, Quota, Runner as _, Spawner as _, Supervisor as _, deterministic,
     };
     use commonware_stream::{
-        cups::Cups,
+        Entry as _, SakeCups,
+        cups::{self, Cups},
         sake::{self, Sake},
     };
     use commonware_utils::{NZU32, NZUsize, channel::mpsc, sync::Mutex};
@@ -279,8 +285,11 @@ mod tests {
     };
 
     type PublicKey = ed25519::PublicKey;
-    type Tracked = Arc<Mutex<Vec<(u64, TrackedPeers<PublicKey>)>>>;
-    type AddressableTracked = Arc<Mutex<Vec<(u64, AddressableTrackedPeers<PublicKey>)>>>;
+    type Tracked = Arc<Mutex<Vec<(u64, TrackedPeers<Set<PublicKey>>)>>>;
+    type AddressableTracked = Arc<Mutex<Vec<(u64, TrackedPeers<Map<PublicKey, Address>>)>>>;
+
+    /// Entry of the legacy protocol: peers named by their Ed25519 keys at SAKE V1 and CUPS V1.
+    type Legacy = cups::Entry<sake::Keyed<PublicKey, sake::X25519>>;
 
     #[derive(Clone, Debug)]
     struct TestManager {
@@ -302,7 +311,7 @@ mod tests {
     impl Provider for TestManager {
         type Name = PublicKey;
 
-        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Self::Name>> {
+        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
             None
         }
 
@@ -315,7 +324,7 @@ mod tests {
     impl P2pManager for TestManager {
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Self::Name>> + Send,
+            R: Into<TrackedPeers<Set<Self::Name>>> + Send,
         {
             self.tracked.lock().push((id, peers.into()));
             self.feedback
@@ -328,7 +337,7 @@ mod tests {
     impl Provider for AddressableTestManager {
         type Name = PublicKey;
 
-        async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
+        async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
             self.0.peer_set(id).await
         }
 
@@ -338,11 +347,18 @@ mod tests {
     }
 
     impl P2pAddressableManager for AddressableTestManager {
+        type Suite = ();
+
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<AddressableTrackedPeers<Self::Name>> + Send,
+            R: Into<AddressedPeerSet<Self::Name, Self::Suite>> + Send,
         {
-            self.0.addressable.lock().push((id, peers.into()));
+            let peers = peers.into().into_inner();
+            let peers = TrackedPeers::new(
+                peers.primary.map_values_into(|_, (addr, ())| addr),
+                peers.secondary.map_values_into(|_, (addr, ())| addr),
+            );
+            self.0.addressable.lock().push((id, peers));
             self.0.feedback
         }
 
@@ -359,7 +375,7 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port).into()
     }
 
-    fn peers() -> (TrackedPeers<PublicKey>, [PublicKey; 4]) {
+    fn peers() -> (TrackedPeers<Set<PublicKey>>, [PublicKey; 4]) {
         let keys = [key(1), key(2), key(3), key(4)];
         let peers = TrackedPeers::new(
             Set::from_iter_dedup([keys[0].clone(), keys[1].clone()]),
@@ -493,17 +509,31 @@ mod tests {
                 Set::from_iter_dedup([participant_key.clone()]),
             );
 
+            let dealer_upgrader = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    dealer_signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(dealer_signer, sake::X25519),
+            );
+            let participant_upgrader = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    participant_signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(participant_signer, sake::X25519),
+            );
+            let legacy = |upgrader: &SakeCups<PublicKey, ChaCha20Poly1305>| -> Legacy {
+                upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+            };
+            let dealer_entry = legacy(&dealer_upgrader);
+            let participant_entry = legacy(&participant_upgrader);
             let (mut dealer_network, dealer_oracle) = lookup::Network::new(
                 context.child("dealer"),
                 lookup::Config::local(
-                    Cups::<_, ChaCha20Poly1305>::new(
-                        Sake::new(
-                            dealer_signer.public_key(),
-                            Duration::from_secs(5),
-                            Duration::from_secs(10),
-                        )
-                        .with(dealer_signer, sake::X25519),
-                    ),
+                    dealer_upgrader,
                     b"_COMMONWARE_GLUE_DKG_LOOKUP_TEST",
                     dealer_socket,
                     NZUsize!(2),
@@ -514,14 +544,7 @@ mod tests {
             let (mut participant_network, participant_oracle) = lookup::Network::new(
                 context.child("participant"),
                 lookup::Config::local(
-                    Cups::<_, ChaCha20Poly1305>::new(
-                        Sake::new(
-                            participant_signer.public_key(),
-                            Duration::from_secs(5),
-                            Duration::from_secs(10),
-                        )
-                        .with(participant_signer, sake::X25519),
-                    ),
+                    participant_upgrader,
                     b"_COMMONWARE_GLUE_DKG_LOOKUP_TEST",
                     participant_socket,
                     NZUsize!(2),
@@ -534,8 +557,46 @@ mod tests {
             let (mut participant_sender, mut participant_receiver) =
                 participant_network.register(0, Quota::per_second(NZU32!(100)));
 
-            let mut dealer_manager = AddressableManager::new(dealer_oracle);
-            let mut participant_manager = AddressableManager::new(participant_oracle);
+            #[derive(Clone, Debug)]
+            struct FixedSuiteLookup {
+                oracle: lookup::Oracle<PublicKey, commonware_stream::SakeCupsSuite>,
+                entry: Legacy,
+            }
+            impl Provider for FixedSuiteLookup {
+                type Name = PublicKey;
+                async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
+                    self.oracle.peer_set(id).await
+                }
+                async fn subscribe(&mut self) -> PeerSetSubscription<Self::Name> {
+                    self.oracle.subscribe().await
+                }
+            }
+            impl P2pAddressableManager for FixedSuiteLookup {
+                type Suite = ();
+                fn track<R>(&mut self, id: u64, peers: R) -> Feedback
+                where
+                    R: Into<AddressedPeerSet<Self::Name, ()>> + Send,
+                {
+                    let peers = peers.into().into_inner();
+                    let peers = TrackedPeers::new(
+                        peers.primary.map_values_into(|_, (addr, ())| addr),
+                        peers.secondary.map_values_into(|_, (addr, ())| addr),
+                    );
+                    self.oracle.track(id, self.entry.peers(peers))
+                }
+                fn overwrite(&mut self, peers: Map<Self::Name, Address>) -> Feedback {
+                    self.oracle.overwrite(peers)
+                }
+            }
+
+            let mut dealer_manager = AddressableManager::new(FixedSuiteLookup {
+                oracle: dealer_oracle,
+                entry: dealer_entry,
+            });
+            let mut participant_manager = AddressableManager::new(FixedSuiteLookup {
+                oracle: participant_oracle,
+                entry: participant_entry,
+            });
             Manager::track(
                 &mut dealer_manager,
                 Epoch::new(3),

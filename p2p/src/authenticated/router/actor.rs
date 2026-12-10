@@ -7,28 +7,27 @@ use crate::{
     authenticated::{channels::Channels, data::EncodedData, relay::Relay},
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
-use commonware_utils::channel::ring;
+use commonware_utils::{Array, channel::ring};
 use std::collections::BTreeMap;
 use tracing::debug;
 
 /// Router actor that manages peer connections and routing messages.
-pub struct Actor<E: Spawner + Metrics, P: PublicKey> {
+pub struct Actor<E: Spawner + Metrics, N: Array> {
     context: ContextCell<E>,
 
-    control: mailbox::UnreliableReceiver<Message<P>>,
-    connections: BTreeMap<P, Relay<EncodedData>>,
-    open_subscriptions: Vec<ring::Sender<Vec<P>>>,
+    control: mailbox::UnreliableReceiver<Message<N>>,
+    connections: BTreeMap<N, Relay<EncodedData>>,
+    open_subscriptions: Vec<ring::Sender<Vec<N>>>,
 }
 
-impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
+impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
     /// Returns a new [Actor] and [Mailbox] for sending router messages.
-    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<P>) {
+    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<N>) {
         // Create mailbox
         let (control_sender, control_receiver) =
-            mailbox::new_unreliable::<Message<P>>(context.child("mailbox"), cfg.mailbox_size);
+            mailbox::new_unreliable::<Message<N>>(context.child("mailbox"), cfg.mailbox_size);
 
         // Create actor
         (
@@ -43,14 +42,14 @@ impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
     }
 
     /// Sends pre-encoded data to the given `recipient`.
-    fn send(&mut self, recipient: &P, encoded: EncodedData, priority: bool) {
+    fn send(&mut self, recipient: &N, encoded: EncodedData, priority: bool) {
         if let Some(relay) = self.connections.get_mut(recipient) {
             let _ = relay.send(encoded, priority);
         }
     }
 
     /// Routes content to the configured recipients.
-    fn route(&mut self, recipients: Recipients<P>, encoded: EncodedData, priority: bool) {
+    fn route(&mut self, recipients: Recipients<N>, encoded: EncodedData, priority: bool) {
         match recipients {
             Recipients::One(recipient) => {
                 self.send(&recipient, encoded, priority);
@@ -72,13 +71,13 @@ impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
     /// Starts a new task that runs the router [Actor].
     /// Returns a [Handle] that can be used to await the completion of the task,
     /// which will run until its `control` receiver is closed or shutdown is signaled.
-    pub fn start(mut self, routing: Channels<P>) -> Handle<()> {
+    pub fn start(mut self, routing: Channels<N>) -> Handle<()> {
         spawn_cell!(self.context, self.run(routing))
     }
 
     /// Runs the [Actor] event loop, processing incoming control and content messages.
     /// Returns when the `control` channel is closed or shutdown is signaled.
-    async fn run(mut self, routing: Channels<P>) {
+    async fn run(mut self, routing: Channels<N>) {
         select_loop! {
             self.context,
             on_stopped => {
@@ -117,7 +116,7 @@ impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
         }
     }
 
-    fn subscribe_peers(&mut self, sender: ring::Sender<Vec<P>>) {
+    fn subscribe_peers(&mut self, sender: ring::Sender<Vec<N>>) {
         let peers = self.connections.keys().cloned().collect();
         if sender.send_lossy(peers) {
             self.open_subscriptions.push(sender);
@@ -126,7 +125,7 @@ impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
 
     /// Notifies all open peer subscriptions with the current list of connected peers.
     fn notify_subscribers(&mut self) {
-        let peers: Vec<P> = self.connections.keys().cloned().collect();
+        let peers: Vec<N> = self.connections.keys().cloned().collect();
         self.open_subscriptions
             .retain(|subscriber| subscriber.send_lossy(peers.clone()));
     }

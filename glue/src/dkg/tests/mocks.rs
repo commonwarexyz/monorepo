@@ -121,7 +121,7 @@ pub(crate) struct FailingManager<M>(pub(crate) M);
 impl<M: Provider> Provider for FailingManager<M> {
     type Name = M::Name;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         self.0.peer_set(id).await
     }
 
@@ -137,13 +137,13 @@ impl<M: Provider> DkgManager for FailingManager<M> {
     fn track(
         &mut self,
         _epoch: Epoch,
-        _peers: TrackedPeers<Self::Name>,
+        _peers: TrackedPeers<Set<Self::Name>>,
         _directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         Err(TrackFailed)
     }
 }
-type DirectoryTracks = Arc<Mutex<Vec<(Epoch, TrackedPeers<PublicKey>, Addresses<PublicKey>)>>>;
+type DirectoryTracks = Arc<Mutex<Vec<(Epoch, TrackedPeers<Set<PublicKey>>, Addresses<PublicKey>)>>>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct DirectoryManager<M> {
@@ -159,7 +159,9 @@ impl<M> DirectoryManager<M> {
         }
     }
 
-    pub(crate) fn tracked(&self) -> Vec<(Epoch, TrackedPeers<PublicKey>, Addresses<PublicKey>)> {
+    pub(crate) fn tracked(
+        &self,
+    ) -> Vec<(Epoch, TrackedPeers<Set<PublicKey>>, Addresses<PublicKey>)> {
         self.tracked.lock().clone()
     }
 }
@@ -167,7 +169,7 @@ impl<M> DirectoryManager<M> {
 impl<M: Provider<Name = PublicKey>> Provider for DirectoryManager<M> {
     type Name = PublicKey;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         self.inner.peer_set(id).await
     }
 
@@ -186,7 +188,7 @@ where
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::Name>,
+        peers: TrackedPeers<Set<Self::Name>>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         self.tracked

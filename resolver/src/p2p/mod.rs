@@ -273,7 +273,8 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_stream::{
-        cups::Cups,
+        Entry as _, SakeCupsSuite,
+        cups::{self, Cups},
         sake::{self, Sake},
     };
     use commonware_utils::{
@@ -5049,11 +5050,16 @@ mod tests {
         }
     }
 
-    /// Mailbox, oracle, and task handles (engine, network) of a peer started by
+    /// Entry every peer started by [`start_lookup_peer`] registers its peer sets under: peers
+    /// named by their Ed25519 keys at SAKE V1 and CUPS V1.
+    type Legacy = cups::Entry<sake::Keyed<PublicKey, sake::X25519>>;
+
+    /// Mailbox, oracle, entry, and task handles (engine, network) of a peer started by
     /// [`start_lookup_peer`].
     type LookupPeer = (
         Mailbox<Key, PublicKey, ()>,
-        lookup::Oracle<PublicKey>,
+        lookup::Oracle<PublicKey, SakeCupsSuite>,
+        Legacy,
         [Handle<()>; 2],
     );
 
@@ -5073,17 +5079,19 @@ mod tests {
     {
         let context = context.child(label);
         let public_key = signer.public_key();
+        let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519),
+        );
+        let legacy: Legacy = upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
         let (mut network, mut oracle) = lookup::Network::new(
             context.child("network"),
             lookup::Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(
-                    Sake::new(
-                        signer.public_key(),
-                        Duration::from_secs(5),
-                        Duration::from_secs(10),
-                    )
-                    .with(signer, sake::X25519),
-                ),
+                upgrader,
                 b"_COMMONWARE_RESOLVER_TEST",
                 listen,
                 NZUsize!(2),
@@ -5093,7 +5101,7 @@ mod tests {
         );
 
         // Make peer membership and the resolver channel available when connections start.
-        oracle.track(0, peers);
+        oracle.track(0, legacy.peers(peers));
         let connection = network.register(0, Quota::per_second(RATE_LIMIT));
         let network = network.start();
 
@@ -5114,7 +5122,7 @@ mod tests {
             },
         );
         let engine = engine.start(connection);
-        (mailbox, oracle, [engine, network])
+        (mailbox, oracle, legacy, [engine, network])
     }
 
     /// A delayed response must not answer a different request after the requester restarts.
@@ -5143,19 +5151,20 @@ mod tests {
 
             // Start a server that holds each response until the test releases it.
             let (producer, mut requests) = GatedProducer::new();
-            let (_server_mailbox, mut server_oracle, _server_handles) = start_lookup_peer(
-                &context,
-                "server",
-                server.clone(),
-                server_addr,
-                peers(requester_addr),
-                dummy_consumer(),
-                producer,
-            );
+            let (_server_mailbox, mut server_oracle, server_entry, _server_handles) =
+                start_lookup_peer(
+                    &context,
+                    "server",
+                    server.clone(),
+                    server_addr,
+                    peers(requester_addr),
+                    dummy_consumer(),
+                    producer,
+                );
 
             // Allow the peers to connect before fetching so the held response belongs to
             // the requester's first request ID.
-            let (mut mailbox, _oracle, handles) = start_lookup_peer(
+            let (mut mailbox, _oracle, _entry, handles) = start_lookup_peer(
                 &context,
                 "requester",
                 requester.clone(),
@@ -5176,10 +5185,10 @@ mod tests {
 
             // Reconnect before fetching a different key with the new requester's first ID.
             // Its consumer rejects the old value if it is attributed to the new key.
-            server_oracle.track(1, peers(restarted_addr));
+            server_oracle.track(1, server_entry.peers(peers(restarted_addr)));
             let (mut consumer, mut delivered) = consumer();
             consumer.add_expected(new_key.clone(), new_value.clone());
-            let (mut mailbox, mut oracle, _handles) = start_lookup_peer(
+            let (mut mailbox, mut oracle, _entry, _handles) = start_lookup_peer(
                 &context,
                 "requester_restarted",
                 requester.clone(),

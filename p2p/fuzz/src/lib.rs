@@ -13,7 +13,8 @@ use commonware_runtime::{
     deterministic::{self, Context},
 };
 use commonware_stream::{
-    cups::Cups,
+    Entry as _, SakeCupsSuite,
+    cups::{self, Cups},
     sake::{self, Sake},
 };
 use commonware_utils::{
@@ -125,6 +126,26 @@ impl<'a> Arbitrary<'a> for FuzzInput {
             peers,
         })
     }
+}
+
+/// Builds the handshake of a peer that holds only `signer`.
+fn handshake(signer: &ed25519::PrivateKey) -> Cups<Sake<ed25519::PublicKey>, ChaCha20Poly1305> {
+    Cups::new(
+        Sake::new(
+            signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(signer.clone(), sake::X25519),
+    )
+}
+
+/// Returns the entry every fuzzed peer registers its sets under: Ed25519 names at SAKE V1 and
+/// CUPS V1.
+fn legacy(
+    signer: &ed25519::PrivateKey,
+) -> cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>> {
+    handshake(signer).keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
 }
 
 /// Information about a peer in the network.
@@ -315,7 +336,7 @@ pub struct Lookup;
 impl NetworkScheme for Lookup {
     type Sender = lookup::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = lookup::Receiver<ed25519::PublicKey>;
-    type Oracle = lookup::Oracle<ed25519::PublicKey>;
+    type Oracle = lookup::Oracle<ed25519::PublicKey, SakeCupsSuite>;
 
     async fn create_network(
         mut context: Context,
@@ -323,14 +344,7 @@ impl NetworkScheme for Lookup {
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
         // Create the lookup config without bootstrappers, since addresses are registered directly
         let mut config = lookup::Config::recommended(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    peer.info.signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(peer.info.signer.clone(), sake::X25519),
-            ),
+            handshake(&peer.info.signer),
             b"fuzz_namespace",
             peer.info.address,
             peer.topo
@@ -362,7 +376,9 @@ impl NetworkScheme for Lookup {
         for index in 0..peer.topo.tracked_peer_sets.get() {
             oracle.track(
                 index as u64,
-                Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
+                legacy(&peer.info.signer).peers(
+                    Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
+                ),
             );
         }
 
@@ -375,7 +391,7 @@ impl NetworkScheme for Lookup {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, subset);
+            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -407,7 +423,7 @@ impl NetworkScheme for Lookup {
             })
             .try_collect()
             .expect("public keys are unique");
-        oracle.track(index, peer_list);
+        oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_list));
     }
 }
 

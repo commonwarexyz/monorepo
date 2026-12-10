@@ -26,7 +26,11 @@ mod router;
 mod stream;
 mod throttle;
 
-/// The [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to a peer under.
+/// What a tracked peer set registers for each peer: the
+/// [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to that peer under.
+///
+/// A tracker compares suites to tell which ones a peer is accepted under and which connections
+/// an evicted peer set leaves without one.
 pub trait Suite: Clone + Debug + Eq + Send + Sync + 'static {}
 
 impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
