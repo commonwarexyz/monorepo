@@ -51,17 +51,24 @@
 //!
 //! # Tests
 //!
-//! Every module of kernels but `field` ends in a `fuzz` module. Its `Plan` draws inputs, runs a
-//! kernel on every emulated backend and on the backend of the CPU, and checks that the backends
-//! agree. A plan also compares the output with a reference: the same computation written from
-//! FIPS 203 one coefficient or one bit at a time, exact integer arithmetic, or the `sha3` crate.
-//! The plan of `kem` has no reference for a whole exchange. It checks that the receiver gets the
+//! Every module of kernels but `field` ends in a `fuzz` module. Its `Plan` draws inputs and
+//! compares the output of a kernel with a reference: the same computation written from FIPS 203
+//! one coefficient or one bit at a time, or the `sha3` crate. A plan runs a kernel that computes
+//! on vectors on every emulated backend and on the backend of the CPU, and checks that the
+//! backends agree. The draws favor the inputs at the ends of what a kernel accepts, such as the
+//! largest coefficient, a candidate equal to `q`, or an input that ends where a block does. The
+//! plan of `kem` has no reference for a whole exchange. It checks that the receiver gets the
 //! secret of the sender and that a modified ciphertext gives the secret of a rejection, and the
 //! tests of the crate compare whole keys, ciphertexts, and secrets with the ACVP vectors of NIST
 //! and with aws-lc.
 //!
 //! The tests of a module run its plans from a fixed seed, and the fuzz target of the crate runs
 //! them on the inputs of the fuzzer.
+//!
+//! When a kernel takes few enough inputs, a test checks all of them instead of drawing some:
+//! every product of [field::mul_shoup], every lane of [field::reduce], and every coefficient of
+//! [encode::compress] and of [encode::decompress]. Another test flips each bit of one ciphertext
+//! of each parameter set in turn and checks that decapsulation rejects it.
 use crate::{
     MlKem512, MlKem768, MlKem1024,
     scheme::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend},
