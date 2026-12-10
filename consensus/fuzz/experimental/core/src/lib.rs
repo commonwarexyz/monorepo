@@ -534,7 +534,9 @@ impl Arbitrary<'_> for FuzzInput {
             CertifyChoice::Always
         };
 
-        let block_filter = if configuration == N4F1C3 && u.int_in_range(0..=9)? == 0 {
+        // Bias withheld-block delivery to 10% on non-exhausted N4F1C3 inputs;
+        // comparing against 1 keeps exhausted short inputs on BlockFilterChoice::None.
+        let block_filter = if configuration == N4F1C3 && u.int_in_range(0..=9)? == 1 {
             BlockFilterChoice::DropRecipient {
                 view: View::new(u.int_in_range(1..=fault_rounds_bound)?),
                 target_idx: u
@@ -2950,6 +2952,158 @@ mod tests {
     use commonware_runtime::{Runner as _, Storage as _};
     use commonware_utils::channel::oneshot;
     use std::future::pending;
+
+    #[test]
+    fn block_filter_defaults_to_none_on_short_inputs_and_samples_on_long_inputs() {
+        use arbitrary::Unstructured;
+        use rand::Rng as _;
+
+        // Empty input and all 1-byte inputs exhaust before `block_filter`.
+        let empty = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+        assert_eq!(empty.block_filter, BlockFilterChoice::None);
+        for byte in 0..=u8::MAX {
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&[byte])).unwrap();
+            assert_eq!(input.block_filter, BlockFilterChoice::None, "byte {byte}");
+        }
+
+        // All-zero inputs of any short length stay on `BlockFilterChoice::None`.
+        for len in 0..=16 {
+            let zeros = vec![0u8; len];
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&zeros)).unwrap();
+            assert_eq!(input.block_filter, BlockFilterChoice::None, "len {len}");
+        }
+
+        // Inputs shorter than 10 bytes always exhaust before `block_filter`
+        // regardless of partition or required_containers.
+        let mut rng = commonware_utils::test_rng();
+        for len in 2..=9 {
+            for _ in 0..256 {
+                let mut bytes = vec![0u8; len];
+                rng.fill_bytes(&mut bytes);
+                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+                assert_eq!(
+                    input.block_filter,
+                    BlockFilterChoice::None,
+                    "len {len}: {bytes:?}"
+                );
+            }
+        }
+
+        // 10..=12-byte inputs only reach `block_filter` on some decode paths
+        // and never trigger the old 100% exhaustion trap.
+        let mut short_n4f1 = 0usize;
+        let mut short_drops = 0usize;
+        for len in 10..=12 {
+            for _ in 0..1_000 {
+                let mut bytes = vec![0u8; len];
+                rng.fill_bytes(&mut bytes);
+                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+                if input.configuration == N4F1C3 {
+                    short_n4f1 += 1;
+                    if matches!(input.block_filter, BlockFilterChoice::DropRecipient { .. }) {
+                        short_drops += 1;
+                    }
+                } else {
+                    assert_eq!(input.block_filter, BlockFilterChoice::None);
+                }
+            }
+        }
+        let short_rate = short_drops as f64 / short_n4f1 as f64;
+        assert!(
+            short_rate < 0.15,
+            "10..=12B N4F1C3 DropRecipient rate {short_rate:.3} ({short_drops}/{short_n4f1})"
+        );
+
+        // Multi-byte N4F1C3 inputs still sample `DropRecipient` at ~10%.
+        let mut long_n4f1 = 0usize;
+        let mut long_drops = 0usize;
+        for _ in 0..10_000 {
+            let mut bytes = [0u8; 32];
+            rng.fill_bytes(&mut bytes);
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+            if input.configuration == N4F1C3 {
+                long_n4f1 += 1;
+                if let BlockFilterChoice::DropRecipient { view, target_idx } = input.block_filter {
+                    long_drops += 1;
+                    assert!(view.get() >= 1 && view.get() <= input.required_containers);
+                    assert!((1..=3).contains(&target_idx));
+                }
+            } else {
+                assert_eq!(input.block_filter, BlockFilterChoice::None);
+            }
+        }
+        let long_rate = long_drops as f64 / long_n4f1 as f64;
+        assert!(
+            (0.08..=0.12).contains(&long_rate),
+            "32B N4F1C3 DropRecipient rate {long_rate:.3} ({long_drops}/{long_n4f1})"
+        );
+    }
+
+    #[test]
+    fn strategy_keeps_any_scope_on_short_inputs_and_samples_on_long_inputs() {
+        use arbitrary::Unstructured;
+        use rand::Rng as _;
+
+        // Empty input and inputs shorter than 8 bytes exhaust before `strategy`
+        // (and before `fault_rounds_bound`), so retaining `AnyScope` on 0 keeps
+        // Disrupter mutations and Adaptive partitions active past view 1.
+        let empty = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+        assert!(matches!(empty.strategy, StrategyChoice::AnyScope));
+        let mut rng = commonware_utils::test_rng();
+        for len in 1..=7 {
+            for _ in 0..256 {
+                let mut bytes = vec![0u8; len];
+                rng.fill_bytes(&mut bytes);
+                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+                assert!(
+                    matches!(input.strategy, StrategyChoice::AnyScope),
+                    "len {len}: {bytes:?} decoded {:?}",
+                    input.strategy
+                );
+            }
+        }
+
+        // All-zero inputs of any length keep `AnyScope`.
+        for len in 0..=16 {
+            let zeros = vec![0u8; len];
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&zeros)).unwrap();
+            assert!(
+                matches!(input.strategy, StrategyChoice::AnyScope),
+                "zeros len {len}: {:?}",
+                input.strategy
+            );
+        }
+
+        // Multi-byte inputs preserve the 80% SmallScope / 10% FutureScope / 10% AnyScope split.
+        let (mut small, mut future, mut any) = (0usize, 0usize, 0usize);
+        const SAMPLES: usize = 10_000;
+        for _ in 0..SAMPLES {
+            let mut bytes = [0u8; 32];
+            rng.fill_bytes(&mut bytes);
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+            match input.strategy {
+                StrategyChoice::SmallScope { .. } => small += 1,
+                StrategyChoice::FutureScope { .. } => future += 1,
+                StrategyChoice::AnyScope => any += 1,
+                other => panic!("FuzzInput::arbitrary produced unexpected strategy {other:?}"),
+            }
+        }
+        let small_rate = small as f64 / SAMPLES as f64;
+        let future_rate = future as f64 / SAMPLES as f64;
+        let any_rate = any as f64 / SAMPLES as f64;
+        assert!(
+            (0.77..=0.83).contains(&small_rate),
+            "SmallScope rate {small_rate:.3} ({small}/{SAMPLES})"
+        );
+        assert!(
+            (0.08..=0.12).contains(&future_rate),
+            "FutureScope rate {future_rate:.3} ({future}/{SAMPLES})"
+        );
+        assert!(
+            (0.08..=0.12).contains(&any_rate),
+            "AnyScope rate {any_rate:.3} ({any}/{SAMPLES})"
+        );
+    }
 
     #[test]
     fn optimistic_views_fold_splits_zero_and_nonzero_evenly() {

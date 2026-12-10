@@ -865,9 +865,10 @@ mod tests {
         // (`connected_window`); the alarm of that window is part of its schedule.
         let standard = [
             (connected, "bbc242a4"),
-            // The adaptive cut heals at its GST and checks progress after it; the
-            // alarm of its post-GST window changes the schedule of the runtime.
-            (adaptive, "3f4f3005"),
+            // The adaptive cut heals at its GST (capped at `SIMPLEX_GST_MAX`,
+            // 5 s) or earlier when its fault scheduler finishes, then checks
+            // post-GST progress.
+            (adaptive, "2b0bb453"),
             (honest, "e313f720"),
             (vote, "f7675e28"),
             (stage, "722a37a8"),

@@ -22,8 +22,8 @@
 
 use crate::{
     check_state_bounds, gst_of, invariants, join_finalizers, reach_gst, runtime_config,
-    should_bound_standard_liveness, spawn_finalizers, standard_phase, whole_run_engines,
-    with_fault_summary,
+    should_bound_standard_liveness, spawn_finalizers, standard_phase, wait_safety_only,
+    whole_run_engines, with_fault_summary,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::{Feedback, Unreliable};
@@ -37,9 +37,8 @@ use commonware_consensus::{
     types::{Attributable, Epoch},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES,
-    MAX_SLEEP_DURATION, N4F0C4, N4F1C3, PublicKeyOf, block_relay, clog, continuation, default_link,
-    setup_network, simplex,
+    BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES, N4F0C4,
+    N4F1C3, PublicKeyOf, block_relay, clog, continuation, default_link, setup_network, simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter_in,
     utils::{Action, Partition, link_peers, register_plain},
@@ -646,7 +645,17 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             )
             .await;
         } else {
-            context.sleep(MAX_SLEEP_DURATION).await;
+            wait_safety_only(
+                &context,
+                false,
+                heal.as_ref(),
+                input.block_filter,
+                input.required_containers,
+                &participants,
+                &mut reporters,
+                None,
+            )
+            .await;
         }
 
         let recordings: Vec<_> = reporters
@@ -836,7 +845,7 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// When the coerced input is connected and has no degraded links, the run
 /// waits until every honest engine of cluster 1 finalized
 /// `required_containers`. With a static partition or degraded links the network
-/// of cluster 1 heals at the run's GST, 1 to 30 s after it starts: every pair
+/// of cluster 1 heals at the run's GST, 1 to 5 s after it starts: every pair
 /// gets the loss-free link, a degraded one included, and every honest engine of
 /// cluster 1 must then finalize a view above the highest one any of them had
 /// finalized at GST.
