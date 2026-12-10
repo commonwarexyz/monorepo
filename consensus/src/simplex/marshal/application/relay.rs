@@ -29,7 +29,7 @@ pub(crate) fn broadcast<S, V>(
     gates: &Gates<V::Commitment, V::Block>,
     marshal: &Mailbox<S, V>,
     commitment: V::Commitment,
-    plan: Plan<S::PublicKey>,
+    plan: Plan<S::Name>,
 ) -> Feedback
 where
     S: Scheme,

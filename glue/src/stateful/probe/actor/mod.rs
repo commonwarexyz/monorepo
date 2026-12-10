@@ -7,11 +7,11 @@ use commonware_consensus::{
     simplex::{marshal::core::Variant, scheme::Scheme},
     types::Epoch,
 };
-use commonware_cryptography::{PublicKey, certificate::Provider};
+use commonware_cryptography::certificate::Provider;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell};
-use commonware_utils::NonZeroDuration;
+use commonware_utils::{Array, NonZeroDuration};
 use discovery::Discovery;
 use rand_core::CryptoRng;
 use std::num::NonZeroUsize;
@@ -20,13 +20,13 @@ mod discovery;
 mod service;
 
 /// Configuration for the [`Probe`] actor.
-pub struct Config<E, D, T, P, B>
+pub struct Config<E, D, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     D: Provider<Scope = Epoch>,
     T: Strategy,
-    P: PublicKey,
-    B: Blocker<Name = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     /// The runtime context.
     pub context: E,
@@ -50,15 +50,15 @@ where
 /// Discovers a floor from a peer sample, then serves this node's latest finalization to peers.
 ///
 /// See the [module documentation](crate::stateful::probe#lifecycle) for when each phase runs.
-pub struct Probe<E, S, D, V, T, P, B>
+pub struct Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
+    S: Scheme<V::Commitment, Name = N>,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
-    P: PublicKey,
-    B: Blocker<Name = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     context: ContextCell<E>,
     mailbox: ActorReceiver<Message<S, V>>,
@@ -69,18 +69,18 @@ where
     retry_timeout: NonZeroDuration,
 }
 
-impl<E, S, D, V, T, P, B> Probe<E, S, D, V, T, P, B>
+impl<E, S, D, V, T, N, B> Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
+    S: Scheme<V::Commitment, Name = N>,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
-    P: PublicKey,
-    B: Blocker<Name = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     /// Creates a probe actor and its mailbox.
-    pub fn new(config: Config<E, D, T, P, B>) -> (Self, Mailbox<S, V>) {
+    pub fn new(config: Config<E, D, T, N, B>) -> (Self, Mailbox<S, V>) {
         let (sender, receiver) =
             commonware_actor::mailbox::new(config.context.child("mailbox"), config.mailbox_size);
         let mailbox = Mailbox::new(sender);
@@ -99,13 +99,13 @@ where
     }
 
     /// Starts the actor on the probe channel `net`.
-    pub fn start(mut self, net: (impl Sender<Name = P>, impl Receiver<Name = P>)) -> Handle<()> {
+    pub fn start(mut self, net: (impl Sender<Name = N>, impl Receiver<Name = N>)) -> Handle<()> {
         spawn_cell!(self.context, self.run(net))
     }
 
     async fn run(
         self,
-        (mut sender, mut receiver): (impl Sender<Name = P>, impl Receiver<Name = P>),
+        (mut sender, mut receiver): (impl Sender<Name = N>, impl Receiver<Name = N>),
     ) {
         Discovery {
             context: self.context,

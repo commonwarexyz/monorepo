@@ -10,6 +10,7 @@ use commonware_consensus::{
     simplex::{marshal::core::Variant, scheme::Scheme, types::Finalization},
     types::FixedEpocher,
 };
+use commonware_cryptography::PublicKey;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell};
@@ -25,19 +26,19 @@ mod service;
 pub struct Config<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<Name = S::PublicKey, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: Scheme<V::Commitment>,
+    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
 {
     /// Runtime context.
     pub context: E,
     /// Peer manager that activates the bootstrap snapshot when discovery begins.
     pub manager: M,
     /// The weakly subjective checkpoint to bootstrap from.
-    pub bootstrap: Bootstrap<S::PublicKey, <V::ApplicationBlock as ReshareBlock>::Directory>,
+    pub bootstrap: Bootstrap<S::Name, <V::ApplicationBlock as ReshareBlock>::Directory>,
     /// State-sync floor persisted by an interrupted sync, if any.
     ///
     /// Pass it on restart so discovery ignores earlier epochs and returns info
@@ -50,7 +51,7 @@ where
     /// Public epoch information carried by genesis.
     pub genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
-        S::PublicKey,
+        S::Name,
         <V::ApplicationBlock as ReshareBlock>::Directory,
     >,
     /// Strategy for certificate verification and block decoding.
@@ -72,22 +73,22 @@ where
 pub struct Actor<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<Name = S::PublicKey, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: Scheme<V::Commitment>,
+    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
 {
     context: ContextCell<E>,
     mailbox: ActorReceiver<Message<S, V>>,
     manager: M,
-    bootstrap: Bootstrap<S::PublicKey, <V::ApplicationBlock as ReshareBlock>::Directory>,
+    bootstrap: Bootstrap<S::Name, <V::ApplicationBlock as ReshareBlock>::Directory>,
     floor: Option<Finalization<S, V::Commitment>>,
     verifier: S,
     genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
-        S::PublicKey,
+        S::Name,
         <V::ApplicationBlock as ReshareBlock>::Directory,
     >,
     strategy: T,
@@ -100,12 +101,12 @@ where
 impl<E, M, S, V, T, B> Actor<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<Name = S::PublicKey, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: Scheme<V::Commitment>,
+    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
 {
     /// Creates a probe actor and its mailbox.
     pub fn new(config: Config<E, M, S, V, T, B>) -> (Self, Mailbox<S, V>) {
@@ -137,16 +138,16 @@ where
     /// this node's discovery and its service to other joining peers.
     pub fn start<BSE, BRE>(mut self, boundaries: (BSE, BRE)) -> Handle<()>
     where
-        BSE: Sender<Name = S::PublicKey>,
-        BRE: Receiver<Name = S::PublicKey>,
+        BSE: Sender<Name = S::Name>,
+        BRE: Receiver<Name = S::Name>,
     {
         spawn_cell!(self.context, self.run(boundaries,))
     }
 
     async fn run<BSE, BRE>(self, (boundary_sender, boundary_receiver): (BSE, BRE))
     where
-        BSE: Sender<Name = S::PublicKey>,
-        BRE: Receiver<Name = S::PublicKey>,
+        BSE: Sender<Name = S::Name>,
+        BRE: Receiver<Name = S::Name>,
     {
         // Ignore replies below the bootstrap epoch or the persisted floor's epoch.
         let minimum = self

@@ -37,7 +37,7 @@ struct FuzzInput {
 
 fn fuzz<S, L>(input: &FuzzInput, elector_config: L, certificate: Option<&S::Certificate>)
 where
-    S: Scheme<PublicKey = PublicKey>,
+    S: Scheme<Name = PublicKey>,
     L: elector::Config<S>,
 {
     let Ok(participants) = (1..=input.participants_count)

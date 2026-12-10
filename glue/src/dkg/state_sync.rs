@@ -41,7 +41,7 @@ use commonware_consensus::{
 #[cfg(feature = "arbitrary")]
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::Output;
 use commonware_cryptography::{
-    Digest,
+    Digest, PublicKey,
     bls12381::primitives::{sharing::ModeVersion, variant::Variant},
     certificate::Verifier,
 };
@@ -92,13 +92,13 @@ pub struct Config<B> {
 /// pairs a probe artifact with a persisted floor.
 pub struct StateSync<S, D, V, Dir = Unit>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     /// Public information for the epoch containing the state-sync floor.
-    pub info: EpochInfo<V, S::PublicKey, Dir>,
+    pub info: EpochInfo<V, S::Name, Dir>,
 
     /// Finalized floor selected for application state sync.
     pub floor: Finalization<S, D>,
@@ -106,10 +106,10 @@ where
 
 impl<S, D, V, Dir> Clone for StateSync<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -121,10 +121,10 @@ where
 
 impl<S, D, V, Dir> fmt::Debug for StateSync<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -137,10 +137,10 @@ where
 
 impl<S, D, V, Dir> PartialEq for StateSync<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     fn eq(&self, other: &Self) -> bool {
         self.info == other.info && self.floor == other.floor
@@ -149,19 +149,19 @@ where
 
 impl<S, D, V, Dir> Eq for StateSync<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
 }
 
 impl<S, D, V, Dir> Write for StateSync<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     fn write(&self, writer: &mut impl BufMut) {
         self.info.write(writer);
@@ -171,10 +171,10 @@ where
 
 impl<S, D, V, Dir> EncodeSize for StateSync<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     fn encode_size(&self) -> usize {
         self.info.encode_size() + self.floor.encode_size()
@@ -183,10 +183,10 @@ where
 
 impl<S, D, V, Dir> Read for StateSync<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     type Cfg = (EpochInfoCodecConfig, <S::Certificate as Read>::Cfg);
 
@@ -204,13 +204,13 @@ where
 #[cfg(feature = "arbitrary")]
 impl<S, D, V, Dir> arbitrary::Arbitrary<'_> for StateSync<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest + for<'a> arbitrary::Arbitrary<'a>,
     V: Variant,
-    Dir: Directory<S::PublicKey> + for<'a> arbitrary::Arbitrary<'a>,
-    S::PublicKey: for<'a> arbitrary::Arbitrary<'a>,
+    Dir: Directory<S::Name> + for<'a> arbitrary::Arbitrary<'a>,
+    S::Name: for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
-    Output<V, S::PublicKey>: for<'a> arbitrary::Arbitrary<'a>,
+    Output<V, S::Name>: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
@@ -237,7 +237,7 @@ type Material<S, MV> = StateSync<S, <MV as MarshalVariant>::Commitment, BlsVaria
 type Stored<S, MV> = Record<S, <MV as MarshalVariant>::Commitment, BlsVariant<MV>, Dir<MV>>;
 
 /// Epoch info for a marshal variant.
-type Info<S, MV> = EpochInfo<BlsVariant<MV>, <S as Verifier>::PublicKey, Dir<MV>>;
+type Info<S, MV> = EpochInfo<BlsVariant<MV>, <S as Verifier>::Name, Dir<MV>>;
 
 /// The boundary block an epoch starts from, with marshal's finalization of it when marshal has one.
 ///
@@ -251,9 +251,9 @@ type Info<S, MV> = EpochInfo<BlsVariant<MV>, <S as Verifier>::PublicKey, Dir<MV>
 /// still restarts its epoch, but the probe does not serve that epoch.
 pub(crate) struct Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     block: MV::StoredBlock,
     commitment: MV::Commitment,
@@ -262,9 +262,9 @@ where
 
 impl<S, MV> Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     /// Creates a checkpoint of the boundary `block` with marshal's `finalization` of it, if any.
     pub(crate) fn new(
@@ -315,9 +315,9 @@ where
 
 impl<S, MV> Clone for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -330,9 +330,9 @@ where
 
 impl<S, MV> fmt::Debug for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -345,9 +345,9 @@ where
 
 impl<S, MV> PartialEq for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     MV::StoredBlock: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
@@ -359,9 +359,9 @@ where
 
 impl<S, MV> Write for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     fn write(&self, writer: &mut impl BufMut) {
         self.block.write(writer);
@@ -372,9 +372,9 @@ where
 
 impl<S, MV> EncodeSize for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     fn encode_size(&self) -> usize {
         self.block.encode_size() + self.commitment.encode_size() + self.finalization.encode_size()
@@ -383,9 +383,9 @@ where
 
 impl<S, MV> Read for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     type Cfg = (BlockCfg<MV>, <S::Certificate as Read>::Cfg);
 
@@ -404,9 +404,9 @@ where
 #[cfg(feature = "arbitrary")]
 impl<S, MV> arbitrary::Arbitrary<'_> for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     MV::StoredBlock: for<'a> arbitrary::Arbitrary<'a>,
     MV::Commitment: for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
@@ -436,10 +436,10 @@ pub(crate) fn recovered_epoch(processed: Processed, epocher: &FixedEpocher) -> E
 /// Material provided to [`Plan::init`] starts with no height.
 struct Record<S, D, V, Dir = Unit>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     material: StateSync<S, D, V, Dir>,
     floor_height: Option<Height>,
@@ -447,10 +447,10 @@ where
 
 impl<S, D, V, Dir> Clone for Record<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -462,10 +462,10 @@ where
 
 impl<S, D, V, Dir> Write for Record<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     fn write(&self, writer: &mut impl BufMut) {
         self.material.write(writer);
@@ -475,10 +475,10 @@ where
 
 impl<S, D, V, Dir> EncodeSize for Record<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     fn encode_size(&self) -> usize {
         self.material.encode_size() + self.floor_height.encode_size()
@@ -487,10 +487,10 @@ where
 
 impl<S, D, V, Dir> Read for Record<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     type Cfg = <StateSync<S, D, V, Dir> as Read>::Cfg;
 
@@ -505,13 +505,13 @@ where
 #[cfg(feature = "arbitrary")]
 impl<S, D, V, Dir> arbitrary::Arbitrary<'_> for Record<S, D, V, Dir>
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest + for<'a> arbitrary::Arbitrary<'a>,
     V: Variant,
-    Dir: Directory<S::PublicKey> + for<'a> arbitrary::Arbitrary<'a>,
-    S::PublicKey: for<'a> arbitrary::Arbitrary<'a>,
+    Dir: Directory<S::Name> + for<'a> arbitrary::Arbitrary<'a>,
+    S::Name: for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
-    Output<V, S::PublicKey>: for<'a> arbitrary::Arbitrary<'a>,
+    Output<V, S::Name>: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
@@ -531,9 +531,9 @@ struct Storage<C> {
 
 enum MaterialState<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     Pending(Option<Stored<S, MV>>),
     Resolved(Option<Stored<S, MV>>),
@@ -543,9 +543,9 @@ where
 /// reopen the partition.
 struct PlanState<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     material: MaterialState<S, MV>,
     checkpoints: BTreeMap<Epoch, Checkpoint<S, MV>>,
@@ -568,9 +568,9 @@ where
 /// epoch, such as a one-shot DKG.
 pub struct Plan<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     state: Arc<AsyncMutex<PlanState<S, MV>>>,
     storage: Option<Storage<BlockCfg<MV>>>,
@@ -578,9 +578,9 @@ where
 
 impl<S, MV> Clone for Plan<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -592,9 +592,9 @@ where
 
 impl<S, MV> fmt::Debug for Plan<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Plan").finish_non_exhaustive()
@@ -603,9 +603,9 @@ where
 
 impl<S, MV> Plan<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     /// Opens the plan's partitions, durably stores any provided state-sync material, and loads the
     /// retained checkpoints into memory.
@@ -817,9 +817,9 @@ async fn open_state_sync<E, S, MV>(
 ) -> Metadata<E, FixedBytes<1>, Stored<S, MV>>
 where
     E: Context,
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     Metadata::init(
         context,
@@ -841,9 +841,9 @@ async fn open_checkpoints<E, S, MV>(
 ) -> Metadata<E, U64, Checkpoint<S, MV>>
 where
     E: Context,
-    S: Scheme<MV::Commitment>,
+    S: Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     Metadata::init(
         context,
@@ -863,10 +863,10 @@ fn assert_provided<S, D, V, Dir>(
     state_sync: &StateSync<S, D, V, Dir>,
     codec_config: EpochInfoCodecConfig,
 ) where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     assert_epoch(state_sync);
     StateSync::<S, D, V, Dir>::decode_cfg(
@@ -878,10 +878,10 @@ fn assert_provided<S, D, V, Dir>(
 
 fn assert_epoch<S, D, V, Dir>(state_sync: &StateSync<S, D, V, Dir>)
 where
-    S: Scheme<D>,
+    S: Scheme<D, Name: PublicKey>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     assert!(
         state_sync.info.epoch == state_sync.floor.epoch(),

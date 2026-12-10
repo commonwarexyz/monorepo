@@ -101,7 +101,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The height of the finalization to fetch.
         height: Height,
         /// Target peers to fetch from. Added to any existing targets for this height.
-        targets: NonEmptyVec<S::PublicKey>,
+        targets: NonEmptyVec<S::Name>,
     },
     /// A request to subscribe to a block by its digest.
     SubscribeByDigest {
@@ -155,7 +155,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The commitment of the block to forward.
         commitment: V::Commitment,
         /// The recipients to forward the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     },
     /// A request to broadcast a locally proposed block and persist it.
     Proposed {
@@ -166,7 +166,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The proposed block.
         block: V::Block,
         /// The recipients to broadcast the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         /// A channel sent once the block sync has started.
         ack: oneshot::Sender<Handle<()>>,
     },
@@ -179,7 +179,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The candidate block.
         block: V::Block,
         /// The recipients to broadcast the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     },
     /// A notification that a block reached the verify stage. Persisting it
     /// does not imply application validity.
@@ -449,7 +449,7 @@ impl<S: Scheme, V: Variant> Message<S, V> {
 pub(crate) struct Pending<S: Scheme, V: Variant> {
     floor: Option<(Span, Finalization<S, V::Commitment>)>,
     prune: Option<(Span, Height)>,
-    hints: BTreeMap<Height, (Span, NonEmptyVec<S::PublicKey>)>,
+    hints: BTreeMap<Height, (Span, NonEmptyVec<S::Name>)>,
     messages: VecDeque<PendingMessage<S, V>>,
 }
 
@@ -512,10 +512,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         self.retain();
     }
 
-    fn extend_hint_targets(
-        pending: &mut NonEmptyVec<S::PublicKey>,
-        targets: NonEmptyVec<S::PublicKey>,
-    ) {
+    fn extend_hint_targets(pending: &mut NonEmptyVec<S::Name>, targets: NonEmptyVec<S::Name>) {
         for target in targets {
             if !pending.contains(&target) {
                 pending.push(target);
@@ -523,7 +520,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         }
     }
 
-    fn hint_finalized(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    fn hint_finalized(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::Name>) {
         // The finalized height is already covered by the floor or prune point.
         let current = self.height();
         if current.is_some_and(|current| height <= current) {
@@ -542,7 +539,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         }
     }
 
-    fn restore_hint(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    fn restore_hint(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::Name>) {
         match self.hints.entry(height) {
             Entry::Vacant(entry) => {
                 entry.insert((span, targets));
@@ -784,7 +781,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// The height must be covered by both the epocher and the provider. If the
     /// epocher cannot map the height to an epoch, or the provider cannot verify
     /// certificates for that epoch, any response to the hinted fetch is ignored.
-    pub fn hint_finalized(&self, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    pub fn hint_finalized(&self, height: Height, targets: NonEmptyVec<S::Name>) {
         let _ = self.sender.enqueue(Message::HintFinalized {
             span: info_span!("marshal.mailbox.hint_finalized", height = height.traced()),
             height,
@@ -949,7 +946,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         block: impl Into<V::Block>,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         ack: oneshot::Sender<Handle<()>>,
     ) -> Feedback {
         self.sender.enqueue(Message::Proposed {
@@ -970,7 +967,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         block: impl Into<V::Block>,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     ) -> Feedback {
         self.sender.enqueue(Message::Prepared {
             span: info_span!("marshal.mailbox.prepared", round = %round),
@@ -1074,7 +1071,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         commitment: V::Commitment,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     ) -> Feedback {
         self.sender.enqueue(Message::Forward {
             span: info_span!("marshal.mailbox.forward", round = %round, commitment = %commitment),

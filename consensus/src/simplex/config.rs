@@ -138,9 +138,9 @@ pub struct Config<S, L, B, D, A, R, F, T>
 where
     S: Scheme,
     L: elector::Config<S>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
@@ -148,7 +148,7 @@ where
     /// Signing scheme for the consensus engine.
     ///
     /// Consensus messages can be signed with a cryptosystem that differs from the static
-    /// participant identity keys exposed in `participants`. For example, we can authenticate peers
+    /// participant names exposed in `participants`. For example, we can authenticate peers
     /// on the network with [commonware_cryptography::ed25519] keys while signing votes with shares distributed
     /// via [commonware_cryptography::bls12381::dkg] (which change each epoch). The scheme implementation is
     /// responsible for reusing the exact participant ordering carried by `participants` so that signer indices
@@ -266,9 +266,9 @@ where
 impl<
     S: Scheme,
     L: elector::Config<S>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,

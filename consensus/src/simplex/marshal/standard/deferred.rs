@@ -215,7 +215,7 @@ where
             E,
             Block = B,
             SigningScheme = S,
-            Context = Context<B::Digest, S::PublicKey>,
+            Context = Context<B::Digest, S::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
@@ -494,7 +494,7 @@ where
     /// or propose task.
     fn checks(
         &self,
-        consensus_context: Context<B::Digest, S::PublicKey>,
+        consensus_context: Context<B::Digest, S::Name>,
     ) -> impl Future<Output = Resolved<B::Digest, Digested<B>, impl Ancestry<B>>> + Send + 'static
     {
         let context = self.context.clone();
@@ -559,14 +559,14 @@ where
             E,
             Block = B,
             SigningScheme = S,
-            Context = Context<B::Digest, S::PublicKey>,
+            Context = Context<B::Digest, S::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     ES: Epocher,
 {
     type Digest = B::Digest;
-    type Context = Context<Self::Digest, S::PublicKey>;
+    type Context = Context<Self::Digest, S::Name>;
 
     /// Proposes a new block or re-proposes the epoch boundary block.
     ///
@@ -585,7 +585,7 @@ where
     #[tracing::instrument(name = "marshal.deferred.propose", level = "info", skip_all, fields(round = %consensus_context.round))]
     async fn propose(
         &mut self,
-        consensus_context: Context<Self::Digest, S::PublicKey>,
+        consensus_context: Context<Self::Digest, S::Name>,
     ) -> oneshot::Receiver<Self::Digest> {
         let checks = self.checks(consensus_context.clone());
         let span = info_span!(
@@ -617,7 +617,7 @@ where
     #[tracing::instrument(name = "marshal.deferred.verify", level = "info", skip_all, fields(round = %context.round, digest = %digest))]
     async fn verify(
         &mut self,
-        context: Context<Self::Digest, S::PublicKey>,
+        context: Context<Self::Digest, S::Name>,
         digest: Self::Digest,
     ) -> oneshot::Receiver<bool> {
         let marshal = self.marshal.clone();
@@ -801,7 +801,7 @@ where
             E,
             Block = B,
             SigningScheme = S,
-            Context = Context<B::Digest, S::PublicKey>,
+            Context = Context<B::Digest, S::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
@@ -816,7 +816,7 @@ where
     #[tracing::instrument(name = "marshal.deferred.prepare", level = "info", skip_all, fields(round = %consensus_context.round))]
     async fn prepare(
         &mut self,
-        consensus_context: Context<Self::Digest, S::PublicKey>,
+        consensus_context: Context<Self::Digest, S::Name>,
     ) -> oneshot::Receiver<Handoff<Self::Digest>> {
         let checks = self.checks(consensus_context.clone());
         let span = info_span!(
@@ -863,15 +863,15 @@ impl<E, S, A, B, ES> Relay for Deferred<E, S, A, B, ES>
 where
     E: Send + Sync + 'static,
     S: Scheme,
-    A: Application<E, Block = B, Context = Context<B::Digest, S::PublicKey>>,
+    A: Application<E, Block = B, Context = Context<B::Digest, S::Name>>,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     ES: Epocher,
 {
     type Digest = B::Digest;
-    type PublicKey = S::PublicKey;
-    type Plan = Plan<S::PublicKey>;
+    type Name = S::Name;
+    type Plan = Plan<S::Name>;
 
-    fn broadcast(&mut self, commitment: Self::Digest, plan: Plan<S::PublicKey>) -> Feedback {
+    fn broadcast(&mut self, commitment: Self::Digest, plan: Plan<S::Name>) -> Feedback {
         relay::broadcast(&self.gates, &self.marshal, commitment, plan)
     }
 }
@@ -887,7 +887,7 @@ impl<E, S, A, B, ES> Reporter for Deferred<E, S, A, B, ES>
 where
     E: Send + Sync + 'static,
     S: Scheme,
-    A: Application<E, Block = B, Context = Context<B::Digest, S::PublicKey>>,
+    A: Application<E, Block = B, Context = Context<B::Digest, S::Name>>,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     ES: Epocher,
 {

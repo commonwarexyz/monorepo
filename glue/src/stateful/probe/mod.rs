@@ -399,7 +399,7 @@ mod test {
         type Subject<'a, D: commonware_cryptography::Digest> =
             commonware_consensus::simplex::types::Subject<'a, D>;
         type Faults = <Scheme as Verifier>::Faults;
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
         type Certificate = <Scheme as Verifier>::Certificate;
 
         fn verify_certificate<R, D>(
@@ -456,7 +456,7 @@ mod test {
             self.inner.me()
         }
 
-        fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+        fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
             assert!(
                 self.enumerable,
                 "verify-only scheme has no participant metadata"
