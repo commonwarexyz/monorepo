@@ -50,7 +50,9 @@ pub enum PartialWriteMode {
 /// the blob's durable contents and retires its pending crash outcomes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WriteConfig {
-    /// Probability that `write_at` returns an injected failure.
+    /// Probability that a non-empty `write_at` returns an injected failure. An empty write, or one
+    /// that ends past the largest file offset, is never faulted and draws nothing from the fault
+    /// RNG.
     pub failure_rate: Probability,
 
     /// Probability used by the selected mode when retaining submitted bytes.
@@ -101,7 +103,8 @@ impl<'a> arbitrary::Arbitrary<'a> for WriteConfig {
 pub struct ResizeConfig {
     /// Probability that `resize` returns an injected failure, also used independently as the
     /// probability that a successful unsynchronized resize survives a simulated crash. A
-    /// successful reopen of the blob retires that outcome.
+    /// successful reopen of the blob retires that outcome. A length past the largest file offset
+    /// is never faulted and draws nothing from the fault RNG.
     pub failure_rate: Probability,
 
     /// Probability that an injected failure resizes to an intermediate size rather than leaving
@@ -115,7 +118,13 @@ pub struct Config {
     /// Failure rate for `open_versioned` operations.
     pub open_rate: Option<Probability>,
 
-    /// Failure rate for `read_at` operations.
+    /// Failure rate for non-empty reads. An empty read, or a read whose logical end exceeds the
+    /// largest file offset (`i64::MAX`), is never faulted and draws nothing from the fault RNG.
+    /// Non-empty reads past that offset still return [Error::OffsetOverflow] from the inner blob,
+    /// while empty reads succeed unless adding the header overflows `u64`. On backends whose header
+    /// size is opaque to the injector, a non-empty read ending within a header's length below
+    /// `i64::MAX` can still draw a fault. A faulted read returns the injected error even if its
+    /// range ends past the end of the blob.
     pub read_rate: Option<Probability>,
 
     /// Failure and byte-retention configuration for `write_at` operations.
@@ -414,7 +423,9 @@ impl Oracle {
 
 /// A storage wrapper that injects deterministic faults based on configuration.
 ///
-/// Uses a shared RNG for determinism.
+/// Uses a shared RNG for determinism. Names are validated before sampling faults. An injected
+/// fault can still take precedence over the inner storage's validation of a range that ends within
+/// a header's length below the largest file offset.
 #[derive(Clone)]
 pub struct Storage<S: crate::Storage> {
     inner: S,
@@ -492,6 +503,7 @@ impl<S: crate::Storage> Storage<S> {
         partition: &str,
         name: Option<&[u8]>,
     ) -> Result<Retired<S::Blob>, Error> {
+        super::validate_names(partition, name)?;
         if self.ctx.should_fail(Op::Remove) {
             return Err(injected_io_error().into());
         }
@@ -574,6 +586,19 @@ fn injected_io_error() -> IoError {
     IoError::other("injected storage fault")
 }
 
+/// Return whether a read of the `len` bytes at `offset` can draw a fault.
+///
+/// An empty read reads nothing. The inner blob rejects a range that ends past the largest file
+/// offset, so it is not faulted either. The injector does not know the header size, so a range
+/// ending within a header's length below that offset still draws a fault.
+fn read_can_fault(offset: u64, len: usize) -> bool {
+    len > 0
+        && u64::try_from(len)
+            .ok()
+            .and_then(|len| offset.checked_add(len))
+            .is_some_and(|end| end <= i64::MAX as u64)
+}
+
 impl<S: crate::Storage> crate::Storage for Storage<S> {
     type Blob = Blob<S::Blob>;
 
@@ -583,6 +608,7 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        super::validate_names(partition, Some(name))?;
         if self.ctx.should_fail(Op::Open) {
             return Err(injected_io_error().into());
         }
@@ -601,6 +627,7 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
+        super::validate_names(partition, None)?;
         if self.ctx.should_fail(Op::Scan) {
             return Err(injected_io_error().into());
         }
@@ -633,6 +660,15 @@ impl<B: crate::Blob> Blob<B> {
             generation,
             size: AtomicU64::new(size),
         }
+    }
+
+    /// Track the size after a write up to `end` and pass its result on. A write that reports
+    /// the blob missing still left its bytes visible, so it counts as a successful one does.
+    fn landed(&self, end: u64, result: Result<(), Error>) -> Result<(), Error> {
+        if matches!(result, Ok(()) | Err(Error::BlobMissing(_, _))) {
+            self.size.fetch_max(end, Ordering::Relaxed);
+        }
+        result
     }
 
     fn record_pending(
@@ -778,7 +814,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        if self.ctx.should_fail(Op::Read) {
+        if read_can_fault(offset, len) && self.ctx.should_fail(Op::Read) {
             return Err(injected_io_error().into());
         }
         self.inner.read_at(offset, len, options).await
@@ -791,12 +827,15 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         bufs: impl Into<IoBufsMut> + Send,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        if self.ctx.should_fail(Op::Read) {
+        let bufs = bufs.into();
+        assert!(
+            len <= bufs.capacity(),
+            "read length exceeds buffer capacity"
+        );
+        if read_can_fault(offset, len) && self.ctx.should_fail(Op::Read) {
             return Err(injected_io_error().into());
         }
-        self.inner
-            .read_at_buf(offset, len, bufs.into(), options)
-            .await
+        self.inner.read_at_buf(offset, len, bufs, options).await
     }
 
     async fn write_at(
@@ -808,12 +847,22 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         let bufs = bufs.into();
         let total_bytes = bufs.remaining() as u64;
         let sync = options.contains(WriteOptions::SYNC);
-        if sync && total_bytes == 0 {
-            return Ok(());
+
+        // An empty write changes nothing, so no fault applies to it.
+        if total_bytes == 0 {
+            return self.inner.write_at(offset, bufs, options).await;
         }
-        offset
+
+        // The inner backend owns the exact bound on a write's end and rejects one past the
+        // largest file offset, so no fault applies to it either. The injector does not know the
+        // header size, so a write ending within a header's length below that offset still draws
+        // a fault.
+        let end = offset
             .checked_add(total_bytes)
             .ok_or(Error::OffsetOverflow)?;
+        if end > i64::MAX as u64 {
+            return self.inner.write_at(offset, bufs, options).await;
+        }
         let (should_fail, write_retention) = self.ctx.check_write_fault();
         let _mutation = self.generation.mutation.lock().await;
         if should_fail {
@@ -838,14 +887,18 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
                         .ok_or(Error::OffsetOverflow)?;
                     let run = bufs.slice(start..end);
                     let durable = run.clone().into();
-                    self.inner
+                    let result = self
+                        .inner
                         .write_at(run_offset, run, options | WriteOptions::SYNC)
-                        .await?;
-                    self.record_durable_range(run_offset, durable);
-                    self.size.fetch_max(
-                        run_offset.saturating_add((end - start) as u64),
-                        Ordering::Relaxed,
-                    );
+                        .await;
+                    let run_end = run_offset.saturating_add((end - start) as u64);
+                    match self.landed(run_end, result) {
+                        Ok(()) => self.record_durable_range(run_offset, durable),
+                        // The blob was removed: the kept bytes are visible and nothing makes
+                        // them durable. The injected failure still stands.
+                        Err(Error::BlobMissing(_, _)) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
             }
             return Err(injected_io_error().into());
@@ -853,11 +906,11 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
 
         if sync && self.ctx.should_fail(Op::Sync) {
             let pending = write_retention.map(|retention| (bufs.clone(), retention));
-            self.inner
+            let result = self
+                .inner
                 .write_at(offset, bufs, options.without(WriteOptions::SYNC))
-                .await?;
-            self.size
-                .fetch_max(offset.saturating_add(total_bytes), Ordering::Relaxed);
+                .await;
+            self.landed(offset.saturating_add(total_bytes), result)?;
             if let Some((bufs, retention)) = pending {
                 self.record_pending(offset, bufs, retention);
             }
@@ -869,9 +922,8 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
             _ => None,
         };
         let durable = sync.then(|| bufs.clone());
-        self.inner.write_at(offset, bufs, options).await?;
-        self.size
-            .fetch_max(offset.saturating_add(total_bytes), Ordering::Relaxed);
+        let result = self.inner.write_at(offset, bufs, options).await;
+        self.landed(offset.saturating_add(total_bytes), result)?;
         if let Some(durable) = durable {
             self.record_durable_range(offset, durable);
         } else if let Some((bufs, retention)) = pending {
@@ -881,6 +933,12 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
+        // The inner backend rejects a length past the largest file offset before changing the
+        // blob, so no fault or partial resize applies to it. A length within a header's length
+        // below that offset still draws a fault.
+        if len > i64::MAX as u64 {
+            return self.inner.resize(len).await;
+        }
         let (should_fail, partial_rate, retain) = self.ctx.check_resize_fault();
         let _mutation = self.generation.mutation.lock().await;
         if should_fail {
@@ -1914,6 +1972,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_write_past_largest_offset_is_not_faulted() {
+        let h = Harness::new(Config::default().write(WriteConfig {
+            failure_rate: probability!(1.0),
+            retention_rate: probability!(0.0),
+            mode: PartialWriteMode::Prefix,
+        }));
+        let (blob, _) = h.storage.open("partition", b"blob").await.unwrap();
+
+        // A write ending past the largest file offset fails as the inner backend rejects it,
+        // whether it starts below that offset or past it.
+        let last = i64::MAX as u64;
+        for offset in [last - 1, last + 1] {
+            let result = blob
+                .write_at(offset, vec![1, 2], WriteOptions::default())
+                .await;
+            assert!(
+                matches!(result, Err(Error::OffsetOverflow)),
+                "offset={offset} result={result:?}"
+            );
+        }
+        let (_, len) = h.inner.open("partition", b"blob").await.unwrap();
+        assert_eq!(len, 0);
+    }
+
+    #[tokio::test]
     async fn test_failed_write_can_retain_every_byte() {
         let h = Harness::new(Config::default().write(WriteConfig {
             failure_rate: probability!(1.0),
@@ -2064,6 +2147,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_faulty_storage_empty_write_at_keeps_size() {
+        let h = Harness::new(Config::default());
+
+        let (blob, _) = h.storage.open("partition", b"test").await.unwrap();
+        blob.write_at(0, b"data".to_vec(), WriteOptions::default())
+            .await
+            .unwrap();
+
+        // An empty write past the end leaves the size a partial resize starts from.
+        blob.write_at(8, Vec::<u8>::new(), WriteOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(blob.size.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn test_faulty_storage_write_after_remove() {
+        let h = Harness::new(Config::default());
+        let (blob, _) = h.storage.open("partition", b"test").await.unwrap();
+        h.storage.remove("partition", Some(b"test")).await.unwrap();
+
+        // A durable write to a removed blob reports it missing and still counts toward the
+        // size a partial resize starts from.
+        let result = blob.write_at(0, b"data".to_vec(), WriteOptions::SYNC).await;
+        assert!(
+            matches!(result, Err(Error::BlobMissing(_, _))),
+            "{result:?}"
+        );
+        assert_eq!(blob.size.load(Ordering::Relaxed), 4);
+
+        // A failed write that keeps its bytes reports the injected failure, not a missing blob.
+        *h.config.write() = Config::default().write(WriteConfig {
+            failure_rate: probability!(1.0),
+            retention_rate: probability!(1.0),
+            mode: PartialWriteMode::Prefix,
+        });
+        let result = blob
+            .write_at(4, b"more".to_vec(), WriteOptions::default())
+            .await;
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+        assert_eq!(blob.size.load(Ordering::Relaxed), 8);
+        let read = blob.read_at(0, 8, ReadOptions::default()).await.unwrap();
+        assert_eq!(read.coalesce().as_ref(), b"datamore");
+    }
+
+    #[tokio::test]
     async fn test_empty_unsynced_write_does_not_create_crash_debt() {
         let h = Harness::new(Config::default().write(WriteConfig {
             failure_rate: probability!(0.0),
@@ -2091,10 +2220,108 @@ mod tests {
         // Enable read faults
         h.config.write().read_rate = Some(probability!(1.0));
 
+        assert!(
+            blob.read_at(5, 0, ReadOptions::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(matches!(
             blob.read_at(0, 4, ReadOptions::default()).await,
             Err(Error::Io(_))
         ));
+        assert!(matches!(
+            blob.read_at(i64::MAX as u64, 4, ReadOptions::default())
+                .await,
+            Err(Error::OffsetOverflow)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_read_fault_can_precede_range_check_within_header() {
+        let h = Harness::new(Config::default().read(probability!(1.0)));
+        let (blob, _) = h.storage.open("partition", b"test").await.unwrap();
+        let options = ReadOptions::default();
+
+        // A read ending at the largest file offset ends past it once the inner backend adds its
+        // header, but the injector does not know the header size and still draws a fault.
+        let offset = i64::MAX as u64 - 4;
+        assert!(matches!(
+            blob.read_at(offset, 4, options).await,
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            blob.read_at_buf(offset, 4, IoBufMut::with_capacity(4), options)
+                .await,
+            Err(Error::Io(_))
+        ));
+        h.config.write().read_rate = None;
+        assert!(matches!(
+            blob.read_at(offset, 4, options).await,
+            Err(Error::OffsetOverflow)
+        ));
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "read length exceeds buffer capacity")]
+    async fn test_read_fault_cannot_mask_insufficient_capacity() {
+        let h = Harness::new(Config::default().read(probability!(1.0)));
+        let (blob, _) = h.storage.open("partition", b"test").await.unwrap();
+        let _ = blob
+            .read_at_buf(u64::MAX, 1, IoBufMut::default(), ReadOptions::default())
+            .await;
+    }
+
+    #[test]
+    fn test_invalid_reads_do_not_sample_faults() {
+        crate::deterministic::Runner::default().start(|_| async {
+            // The first sample lets a read through and the second injects a fault.
+            let rng: BoxDynRng = ScriptedRng::new([u64::MAX, 0, 0]).into();
+            let storage = Storage::new(
+                MemStorage::new(),
+                Arc::new(Mutex::new(rng)),
+                Arc::new(RwLock::new(Config::default().read(probability!(0.5)))),
+            );
+            let (blob, _) = storage.open("partition", b"test").await.unwrap();
+            blob.write_at(0, b"data", WriteOptions::default())
+                .await
+                .unwrap();
+
+            let options = ReadOptions::default();
+            // Empty reads still validate their start, but never consume a fault sample.
+            assert!(blob.read_at(5, 0, options).await.unwrap().is_empty());
+            assert!(matches!(
+                blob.read_at(u64::MAX, 0, options).await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert!(
+                blob.read_at_buf(5, 0, IoBufMut::with_capacity(4), options)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(matches!(
+                blob.read_at_buf(u64::MAX, 0, IoBufMut::default(), options)
+                    .await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert!(matches!(
+                blob.read_at(u64::MAX, 4, options).await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert!(matches!(
+                blob.read_at_buf(u64::MAX, 4, IoBufMut::with_capacity(4), options)
+                    .await,
+                Err(Error::OffsetOverflow)
+            ));
+            let read = blob.read_at(0, 4, options).await.unwrap();
+            assert_eq!(read.coalesce(), b"data");
+            assert!(matches!(
+                blob.read_at_buf(0, 4, IoBufMut::with_capacity(4), options)
+                    .await,
+                Err(Error::Io(_))
+            ));
+        });
     }
 
     #[tokio::test]
@@ -2759,5 +2986,42 @@ mod tests {
 
         let (_, size) = h.inner.open("partition", b"test").await.unwrap();
         assert_eq!(size, 0);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_names_reject_before_namespace_faults() {
+        let h = Harness::new(
+            Config::default()
+                .open(probability!(1.0))
+                .remove(probability!(1.0))
+                .scan(probability!(1.0)),
+        );
+        let long_partition = "p".repeat(256);
+        let long_name = [0xab; 128];
+
+        assert!(matches!(
+            h.storage.open("bad/partition", b"").await,
+            Err(Error::PartitionNameInvalid(_))
+        ));
+        assert!(matches!(
+            h.storage.open("partition", b"").await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            h.storage.open(&long_partition, b"blob").await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            h.storage.remove("partition", Some(b"")).await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            h.storage.remove("partition", Some(&long_name)).await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            h.storage.scan(&long_partition).await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
     }
 }

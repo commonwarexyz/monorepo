@@ -90,7 +90,6 @@ use futures::{
 };
 use open::Shared;
 use std::{
-    alloc,
     fs::{self, File},
     future::Future,
     io::{Error as IoError, ErrorKind},
@@ -168,7 +167,7 @@ impl crate::Storage for Storage {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Blob, u64, BlobVersion), Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, Some(name))?;
 
         let (blob, mut logical_len, blob_version, wait, owed) = {
             // Acquire the filesystem lock
@@ -249,7 +248,7 @@ impl crate::Storage for Storage {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, name)?;
 
         // Acquire the filesystem lock
         let _guard = self.lock.lock();
@@ -257,8 +256,11 @@ impl crate::Storage for Storage {
         let path = self.storage_directory.join(partition);
         let sync_path = if let Some(name) = name {
             let blob_path = path.join(hex(name));
-            fs::remove_file(blob_path)
-                .map_err(|_| Error::BlobMissing(partition.into(), hex(name)))?;
+            // Distinguish a missing blob from other filesystem failures.
+            fs::remove_file(blob_path).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
+                _ => Error::Io(error.into()),
+            })?;
 
             &path
         } else {
@@ -277,7 +279,7 @@ impl crate::Storage for Storage {
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, None)?;
 
         // Acquire the filesystem lock
         let _guard = self.lock.lock();
@@ -390,18 +392,11 @@ impl Blob {
 
     /// Map the logical range of `len` bytes at `offset` to its physical offset.
     ///
-    /// Fails with [Error::OffsetOverflow] when the range's physical offset or end overflows, or
-    /// when `len` exceeds `isize::MAX` so that no buffer can hold it. A representable end keeps
-    /// every partial read below `u64::MAX`, so no read reaches the current-position sentinel.
+    /// Fails with [Error::OffsetOverflow] when [super::read_offset] rejects the range. A
+    /// representable end keeps every partial read below `u64::MAX`, so no read reaches the
+    /// current-position sentinel.
     fn physical_offset(&self, offset: u64, len: usize) -> Result<u64, Error> {
-        let offset = offset
-            .checked_add(self.data_offset)
-            .ok_or(Error::OffsetOverflow)?;
-        offset
-            .checked_add(Widen::widen(len))
-            .ok_or(Error::OffsetOverflow)?;
-        alloc::Layout::array::<u8>(len).map_err(|_| Error::OffsetOverflow)?;
-        Ok(offset)
+        super::read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)
     }
 
     /// Map the logical `ranges` of a batch to physical ranges.
@@ -610,8 +605,11 @@ impl crate::Blob for Blob {
         options: WriteOptions,
     ) -> Result<(), Error> {
         let bufs = bufs.into();
+
+        // Reject a start a file cannot represent, even for an empty write.
         let offset = offset
             .checked_add(self.data_offset)
+            .filter(|start| *start <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
 
         if !bufs.has_remaining() {
@@ -1595,6 +1593,15 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), "blob missing: partition/6d697373696e67");
 
+            // A removal that fails for another reason is not reported as a missing blob.
+            std::fs::create_dir(storage_directory.join("partition").join(hex(b"directory")))
+                .unwrap();
+            let err = storage
+                .remove("partition", Some(b"directory"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Io(_)), "{err}");
+
             let _ = std::fs::remove_dir_all(&storage_directory);
         });
     }
@@ -1739,9 +1746,10 @@ mod tests {
                     // The physical offset must never become io_uring's current
                     // file-position sentinel, including writes needing restaging.
                     let offset = u64::MAX - blob.data_offset;
-                    blob.write_at(offset, IoBufs::default(), options)
-                        .await
-                        .unwrap();
+                    assert!(matches!(
+                        blob.write_at(offset, IoBufs::default(), options).await,
+                        Err(Error::OffsetOverflow)
+                    ));
                     let bufs = (0..chunks).map(|_| IoBuf::from(b"x")).collect::<IoBufs>();
                     assert!(matches!(
                         blob.write_at(offset, bufs, options).await,
@@ -1849,7 +1857,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string(),
-                "read failed"
+                "offset overflow"
             );
             assert_eq!(
                 blob.write_at(u64::MAX, b"x".to_vec(), WriteOptions::default())
@@ -3349,9 +3357,10 @@ mod tests {
         }
     }
 
-    /// A batch maps its ranges to physical ones. A range whose physical offset or end overflows,
-    /// or that no buffer can hold, fails the batch before any read is registered, and a single
-    /// read of such a range fails the same way, cached or not.
+    /// A batch maps its ranges to physical ones. A range whose physical offset overflows, whose
+    /// nonempty physical end exceeds `i64::MAX`, or that no buffer can hold, fails the batch
+    /// before any read is registered, and a single read of such a range fails the same way,
+    /// cached or not.
     #[test]
     fn test_read_many_reports_unservable_range() {
         let (storage, directory) = create_test_storage();
@@ -3362,18 +3371,23 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Every range up to the largest representable end is valid, empty or not.
+            // A nonempty range can end at the signed limit. An empty one can start at u64::MAX.
             let data_offset = blob.data_offset;
             assert!(data_offset > 0);
+            let last = i64::MAX as u64;
             assert_eq!(
-                blob.physical_ranges(&[(0, 4096), (7, 0), (u64::MAX - data_offset - 1, 1)])
-                    .unwrap(),
-                [(data_offset, 4096), (data_offset + 7, 0), (u64::MAX - 1, 1)]
+                blob.physical_ranges(&[
+                    (0, 4096),
+                    (u64::MAX - data_offset, 0),
+                    (last - data_offset - 1, 1)
+                ])
+                .unwrap(),
+                [(data_offset, 4096), (u64::MAX, 0), (last - 1, 1)]
             );
 
-            // A physical offset or end past u64::MAX, or a length no buffer can hold, fails the
-            // mapping.
+            // An unrepresentable range or a length no buffer can hold fails the mapping.
             for ranges in [
+                vec![(0, 1), (last - data_offset, 1)],
                 vec![(0, 1), (u64::MAX, 1)],
                 vec![(0, 1), (u64::MAX - data_offset - 100, 101)],
                 vec![(0, isize::MAX as usize + 1)],
