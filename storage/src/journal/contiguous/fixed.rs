@@ -1970,10 +1970,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             self.validate_readable(*pos.borrow())?;
         }
 
-        // Read all positions grouped by blob. Positions are sorted, so they split into maximal
-        // runs that share one blob. Each group goes through the blob's batched read,
-        // which serves page-cache and tip-buffer hits under a single lock acquisition and reads only
-        // true misses from the blob (concurrently).
+        // Sorted positions split into maximal runs that share one blob.
         let mut result: Vec<A> = Vec::with_capacity(positions.len());
         let mut buf = vec![0u8; positions.len() * A::SIZE];
 
@@ -1984,8 +1981,6 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         for run in self.blob_runs(positions) {
             let (run, blob_num, first) = run?;
             let group = &positions[run];
-            let mut blob_offsets = Vec::with_capacity(group.len());
-            Self::byte_offsets(group, first, &mut blob_offsets)?;
             let blob = self
                 .blobs
                 .get(blob_num)
@@ -1993,6 +1988,18 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             let (group_buf, rest) = remaining_buf.split_at_mut(group.len() * A::SIZE);
             remaining_buf = rest;
             reads.push(async move {
+                // A consecutive group can be copied from resident pages in one read.
+                let start = *group[0].borrow();
+                if group.len() > 1
+                    && *group[group.len() - 1].borrow() - start == (group.len() - 1) as u64
+                {
+                    let offset = Inner::<E, A>::items_to_bytes(start - first)?;
+                    if blob.try_read_sync_into(group_buf, offset) {
+                        return Ok(group.len());
+                    }
+                }
+                let mut blob_offsets = Vec::with_capacity(group.len());
+                Self::byte_offsets(group, first, &mut blob_offsets)?;
                 blob.read_many_into(group_buf, &blob_offsets, Inner::<E, A>::CHUNK_SIZE)
                     .await
             });
