@@ -2237,6 +2237,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-cryptography-ml-kem-fuzz"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "commonware-cryptography-ml-kem",
+ "libfuzzer-sys",
+]
+
+[[package]]
 name = "commonware-deployer"
 version = "2026.11.0"
 dependencies = [

@@ -54,6 +54,7 @@ members = [
     "cryptography/fuzz",
     "cryptography/curve25519/fuzz",
     "cryptography/ml-dsa/fuzz",
+    "cryptography/ml-kem/fuzz",
     "math/fuzz",
     "p2p/fuzz",
     "parallel/fuzz",
