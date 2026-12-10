@@ -21,7 +21,7 @@ use core::{
 };
 use zeroize::Zeroizing;
 
-/// Backend that generates keys, encapsulates, and decapsulates with aws-lc.
+/// The implementation of FIPS 203 in aws-lc.
 pub struct AwsLc;
 
 /// Derives the key pair of the parameter set `nid` from the FIPS 203 seed `d || z`. Writes the

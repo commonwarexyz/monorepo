@@ -199,7 +199,7 @@ mod tests {
     /// Checks [mul_shoup] on every pair of inputs that it accepts: every number below `2^15`
     /// times every constant below `q`, with one constant in all the lanes of a vector.
     ///
-    /// The transforms multiply lanes of up to `9q`, which is close to `2^15`, and their own
+    /// The transforms multiply lanes below `9q`, which is close to `2^15`, and their own
     /// checks cannot tell how large the lanes of a drawn polynomial get.
     #[test]
     fn every_product() {

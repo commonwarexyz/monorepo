@@ -66,9 +66,9 @@ impl RejectUniform<'_> {
 
     /// The lanes of a loaded vector that hold the candidates of each 128-bit group. Group `g` of
     /// four candidates starts at byte `6 * g`, which is in lane `floor(3 * g / 2)`. A group holds
-    /// six bytes, so [Self::SPREAD] reads its first two lanes only. In the last load the indices
-    /// of the other two pass the last lane, and the permutation takes them modulo the number of
-    /// lanes.
+    /// six bytes, so [Self::SPREAD] reads its first two lanes only. In the last step, which
+    /// starts at lane 10, three indices of the other lanes pass the last lane, and the
+    /// permutation takes them modulo the number of lanes.
     const GROUPS: [u32; 16] = [0, 1, 2, 3, 1, 2, 3, 4, 3, 4, 5, 6, 4, 5, 6, 7];
 
     /// Byte indices that copy the two bytes of each of the four candidates of a 128-bit group to
@@ -279,8 +279,8 @@ impl<'a> Matrix<'a> {
     }
 }
 
-/// Sets the coefficients of `poly` from the 128 bytes of `words`, each coefficient from four bits
-/// (`SamplePolyCBD` with `eta = 2`, FIPS 203, Algorithm 8).
+/// Sets the coefficients of `poly` from the first 16 words of `words`, each coefficient from four
+/// bits (`SamplePolyCBD` with `eta = 2`, FIPS 203, Algorithm 8).
 ///
 /// The coefficients are residues of numbers between -2 and 2, below `q`. The time taken does not
 /// depend on the bytes.

@@ -25,8 +25,8 @@
 //!                       gathered   [a0 a1 a2 a3] [b0 b1 b2 b3]
 //! ```
 //!
-//! No level has a distance below 2, so a level moves coefficients two at a time, as the 32-bit
-//! lanes of the same vector.
+//! No level has a distance below 2, so the gather and the scatter move adjacent coefficients in
+//! pairs, each pair as one 32-bit lane.
 //!
 //! # Bounds
 //!
@@ -46,7 +46,7 @@
 //! ML-KEM follows a product, so [inverse] multiplies by `2^16` while it divides by 128.
 use super::{
     field::{self, Q, Q_INV, mul_shoup, reduce, reduce_once, trim},
-    poly::{N, Poly},
+    poly::{MAX_LANES, N, Poly},
 };
 use commonware_simd::Simd;
 
@@ -70,12 +70,12 @@ const ZETAS: [u16; N / 2] = {
 };
 
 /// Constant factors for the lanes of a kernel, each with the quotient that [mul_shoup] needs.
-struct Factors<const LEN: usize> {
+struct Factors<const COUNT: usize> {
     /// The factor `w` of each lane.
-    value: [u16; LEN],
+    value: [u16; COUNT],
 
     /// [field::shoup] of each `w`.
-    shoup: [u16; LEN],
+    shoup: [u16; COUNT],
 }
 
 impl Factors<{ N / 2 }> {
@@ -164,7 +164,7 @@ const INVERSE_SCALE: u16 = field::mul(field::R, field::pow(128, Q as u32 - 2));
 const INVERSE_LAST: u16 = field::mul(INVERSE_SCALE, ZETAS[1]);
 
 /// Largest number of 32-bit lanes of a vector on any backend.
-const MAX_PAIRS: usize = 16;
+const MAX_PAIRS: usize = MAX_LANES / 2;
 
 /// Lane indices that rearrange two vectors of coefficients in memory order into a vector of low
 /// operands and a vector of high operands, and back.
@@ -460,7 +460,7 @@ pub fn scale<S: Simd>(simd: S, polys: &mut [Poly]) {
 }
 
 /// Largest number of terms of a [dot].
-pub const MAX_TERMS: usize = 4;
+const MAX_TERMS: usize = 4;
 
 /// Sets `output` to `2^-16` times the sum, over `i`, of the product of `a[i]` and `b[i]` in the
 /// domain of the NTT (FIPS 203, Algorithm 11 for each product).
@@ -479,7 +479,8 @@ pub fn dot<S: Simd>(simd: S, a: &[&Poly], b: &[Poly], twisted: &[Poly], output: 
             let lanes = S::U16_LANES;
             for (index, output) in output.0.chunks_exact_mut(lanes).enumerate() {
                 // Sum the 32-bit products that make the even value of each pair, and the ones that
-                // make its odd value. A term adds less than `3 * q^2` to the first sum and less
+                // make its odd value. The instruction reads its lanes as signed, and every input
+                // is below `2q < 2^15`. A term adds less than `3 * q^2` to the first sum and less
                 // than `2 * q^2` to the second, so four terms keep both below `2^16 * q`.
                 let mut even = simd.u32_splat(0);
                 let mut odd = simd.u32_splat(0);
@@ -512,8 +513,9 @@ pub fn dot<S: Simd>(simd: S, a: &[&Poly], b: &[Poly], twisted: &[Poly], output: 
 /// `2q`.
 ///
 /// Write a lane as `high * 2^16 + low`. The multiple `m * q` of `q` with `m = low * q^-1 mod 2^16`
-/// has the same low half as the lane, so the lane minus `m * q` is `2^16` times `high` minus the
-/// high half of `m * q`. That difference is above `-q`, and adding `q` makes it positive.
+/// has the same low half as the lane, so the lane minus `m * q` is `2^16 * (high - p)`, where `p`
+/// is the high half of `m * q`. Both `high` and `p` are below `q`, so the result `high - p + q` is
+/// in `(0, 2q)`.
 #[inline(always)]
 fn montgomery<S: Simd>(simd: S, sum: S::U32) -> S::U32 {
     // The 16-bit lanes at even positions are the low halves. The products of the lanes at odd
@@ -543,7 +545,7 @@ pub mod fuzz {
     use commonware_simd::Operation;
 
     /// FIPS 203, Algorithm 9.
-    pub fn reference_forward(f: &mut [u16; N]) {
+    fn reference_forward(f: &mut [u16; N]) {
         let mut i = 1;
         let mut len = N / 2;
         while len >= 2 {
@@ -561,7 +563,7 @@ pub mod fuzz {
     }
 
     /// FIPS 203, Algorithm 10.
-    pub fn reference_inverse(f: &mut [u16; N]) {
+    fn reference_inverse(f: &mut [u16; N]) {
         let mut i = N / 2 - 1;
         let mut len = 2;
         while len <= N / 2 {
@@ -582,7 +584,7 @@ pub mod fuzz {
     }
 
     /// FIPS 203, Algorithm 11, with Algorithm 12 for each pair.
-    pub fn reference_multiply(f: &[u16; N], g: &[u16; N]) -> [u16; N] {
+    fn reference_multiply(f: &[u16; N], g: &[u16; N]) -> [u16; N] {
         let mut h = [0; N];
         for i in 0..N / 2 {
             let gamma = field::pow(ZETA, 2 * reverse(i) + 1);

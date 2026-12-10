@@ -7,7 +7,7 @@
 //!   module   contents
 //!   ------   ---------------------------------------------------------------
 //!   kem      key generation, encapsulation, and decapsulation
-//!   stream   the hashes of an operation, side by side in the states of keccak
+//!   stream   the hashes of an operation, side by side in the states of Keccak
 //!   sample   expansion of seeds into the matrix and the noise
 //!   encode   polynomials as bytes, and the compression of a ciphertext
 //!   ntt      the number-theoretic transform and products in its domain
@@ -66,7 +66,7 @@
 //! them on the inputs of the fuzzer.
 //!
 //! When a kernel takes few enough inputs, a test checks all of them instead of drawing some:
-//! every product of [field::mul_shoup], every lane of [field::reduce], and every coefficient of
+//! every product of [field::mul_shoup], every input of [field::reduce], and every coefficient of
 //! [encode::compress] and of [encode::decompress]. Another test flips each bit of one ciphertext
 //! of each parameter set in turn and checks that decapsulation rejects it.
 use crate::{
@@ -95,8 +95,7 @@ pub mod stream;
 #[cfg(any(test, feature = "fuzz"))]
 mod backends;
 
-/// Backend that generates keys, encapsulates, and decapsulates with the implementation of this
-/// crate.
+/// The implementation of FIPS 203 in this crate.
 pub struct Native;
 
 /// [kem::generate] as an operation that [dispatch] runs on the backend of the CPU.

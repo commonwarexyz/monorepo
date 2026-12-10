@@ -18,9 +18,10 @@
 //! Decapsulation returns a secret for every ciphertext. If encapsulation to the key does not give
 //! the ciphertext, the secret is a hash of the ciphertext and of a seed that only the
 //! decapsulation key holds, so it differs from the secret of any sender except with negligible
-//! probability. A protocol built on these mechanisms must confirm that both sides hold the same
-//! secret. Decapsulation returns `None` only if aws-lc fails to load the key, which it does not
-//! for a key from [commonware_cryptography::Kem::generate].
+//! probability. Decapsulation does not report which of the two it returned, so a protocol must
+//! confirm that both sides hold the same secret. Decapsulation returns `None` only with aws-lc, if
+//! aws-lc rejects the key or cannot allocate memory, and aws-lc accepts every key from
+//! [commonware_cryptography::Kem::generate].
 //!
 //! A decapsulation key has no encoding, so it cannot be stored or loaded, and decapsulation
 //! consumes it. With aws-lc it holds the FIPS 203 `dk`, of 1632, 2400, or 3168 bytes. With the
@@ -72,8 +73,9 @@
 //!
 //! Key generation and encapsulation zeroize the seeds that they draw. A shared secret is a
 //! [commonware_cryptography::Secret], which is zeroized on drop. Dropping a decapsulation key
-//! zeroizes its secret parts: aws-lc cleanses its copy of a key when it frees it, and the
-//! implementation of this crate zeroizes the secret vector and the seed `z`.
+//! zeroizes its secret parts: the whole FIPS 203 `dk` with aws-lc, and the secret vector and the
+//! seed `z` with the implementation of this crate. aws-lc also cleanses the copy of a key that it
+//! makes for an operation when it frees that copy.
 //!
 //! In the implementation of this crate, the three operations also zeroize the buffers that hold
 //! hashes of seeds, the polynomials of the secret, of the noise, and of their products, the

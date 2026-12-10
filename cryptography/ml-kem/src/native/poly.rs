@@ -32,14 +32,14 @@ impl Zeroize for Poly {
     }
 }
 
-/// Applies `f` to each vector of coefficients of `a` and the vector of `b` at the same position,
-/// and stores the result in `a`.
+/// Applies `f` to each vector of `a` and the vector of `b` at the same position, and stores the
+/// result in `a`.
 ///
 /// # Panics
 ///
 /// Panics if `a` and `b` differ in length.
 #[inline(always)]
-pub fn zip<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly], f: impl Fn(S::U16, S::U16) -> S::U16) {
+fn zip<S: Simd>(simd: S, a: &mut [Poly], b: &[Poly], f: impl Fn(S::U16, S::U16) -> S::U16) {
     assert_eq!(a.len(), b.len());
     for (a, b) in a.iter_mut().zip(b) {
         let vectors =

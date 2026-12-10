@@ -1,10 +1,11 @@
 //! SHA-3 and SHAKE computations that share permutations.
 //!
-//! Most of the time of ML-KEM goes to Keccak, and many of its hashes take inputs that no other
-//! hash produces: each polynomial of the matrix and of the noise expands from its own input, and
-//! encapsulation hashes the key that the matrix expands from. A [Stream] is one such computation,
-//! and [run] gives each stream one of the eight states of a [States], so that up to eight streams
-//! share every permutation. A stream that ends leaves its state to the next stream.
+//! Most of the time of ML-KEM goes to Keccak, and many of its hashes do not depend on one
+//! another: the polynomials of the matrix and of the noise each expand from a seed and their own
+//! indices, and encapsulation hashes the key whose seed the matrix expands from. A [Stream] is one
+//! such computation, and [run] gives each stream one of the eight states of a [States], so that
+//! up to eight streams share every permutation. A stream that ends leaves its state to the next
+//! stream.
 //!
 //! On a backend whose vectors have fewer than eight lanes of 64 bits, a permutation costs one
 //! pass per vector of states in use. [run] starts a stream in the first state that is free.
@@ -134,8 +135,8 @@ impl<'a> Stream<'a> {
     /// Continues the stream after a permutation of state `state`, and returns whether the stream
     /// has ended.
     ///
-    /// A digest adds its next block of input, or reads its output if the input has ended. The
-    /// other streams read a block of output.
+    /// A digest adds its next block of input, or reads its output once the state has permuted
+    /// the block that holds the padding. The other streams read a block of output.
     #[inline(always)]
     fn step<S: Simd>(&mut self, simd: S, states: &mut States, state: usize) -> bool {
         match self {
@@ -156,8 +157,8 @@ impl<'a> Stream<'a> {
 
 /// Runs every stream of `streams` to its end.
 ///
-/// Up to eight streams run at a time, in the order of `streams`, so the longest should come
-/// first. The function zeroizes the states when it returns.
+/// Up to eight streams run at a time, and they start in the order of `streams`, so the longest
+/// should come first. The function zeroizes the states when it returns.
 pub fn run<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) {
     let mut streams = streams.into_iter();
     let mut states = States::new();

@@ -172,7 +172,8 @@ impl Words for Registers {
 /// `a[x + 5 * y]` holds word `(x, y)` of every state.
 #[inline(always)]
 fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
-    // Theta: add to each word the parities of two neighboring columns.
+    // Theta: add to each word the parity of the column before its own, and the parity of the
+    // column after it rotated by one bit.
     let mut c = [a[0]; 5];
     for x in 0..5 {
         let low = words.xor3(a[x], a[x + 5], a[x + 10]);
@@ -200,7 +201,7 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
         20 => 14, 18; 21 => 24, 2; 22 => 9, 61; 23 => 19, 56; 24 => 4, 14;
     }
 
-    // Chi: in each row, `a[x] = b[x] ^ (!b[x + 1] & b[x + 2])`.
+    // Chi: in each row, `a[x] = b[x] ^ (!b[x + 1] & b[x + 2])`, with the indices modulo 5.
     for row in (0..WORDS).step_by(5) {
         for x in 0..5 {
             let unmasked = words.andnot(b[row + (x + 2) % 5], b[row + (x + 1) % 5]);
@@ -265,8 +266,8 @@ impl<S: Simd> Operation<S> for Permute<'_> {
     type Output = ();
 
     /// Permutes each vector of states that holds an active state. The kernel permutes a state
-    /// that is active alone in its vector in 64-bit registers, which takes less time than a
-    /// vector whose other lanes hold nothing.
+    /// that is active alone in its vector in 64-bit registers. Measured with 256-bit vectors,
+    /// the registers take less time than a vector whose other lanes hold nothing.
     #[inline(always)]
     fn portable(mut self, simd: S) {
         for first in (0..STATES).step_by(S::U64_LANES) {
@@ -350,12 +351,14 @@ impl States {
     }
 
     /// Pads the last block of the input of state `state`, for a function with a rate of `rate`
-    /// bytes. The block holds `absorbed` bytes of the input.
+    /// bytes. The block holds `absorbed` bytes of the input, fewer than `rate`: an input that
+    /// fills its last block leaves the padding to a block of its own.
     ///
     /// `end` holds the bits that the function appends to its input, followed by a one bit: [SHA3]
     /// or [SHAKE]. The sponge pads the block with that one bit, zero bits, and a one bit in its
     /// last position.
     pub fn pad(&mut self, state: usize, absorbed: usize, rate: usize, end: u8) {
+        debug_assert!(absorbed < rate);
         self.add_few_bytes(state, absorbed, &[end]);
         self.add_few_bytes(state, rate - 1, &[0x80]);
     }

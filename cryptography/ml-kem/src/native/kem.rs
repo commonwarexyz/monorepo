@@ -9,11 +9,12 @@
 //! To encrypt a message of 256 bits, a sender draws small vectors `y` and `e1` and a small
 //! polynomial `e2`. The ciphertext holds `u = A^T * y + e1` and `v = t^T * y + e2 + mu`, where
 //! coefficient `i` of `mu` is `q / 2` rounded if bit `i` of the message is set, and zero if not.
-//! The ciphertext keeps each coefficient rounded to a few bits (see [encode::compress]).
+//! The ciphertext keeps each coefficient of `u` rounded to `d_u` bits and each coefficient of `v`
+//! to `d_v` bits (see [encode::compress]).
 //!
 //! The receiver computes `v - s^T * u`. That is `mu` plus `e^T * y + e2 - s^T * e1` plus the
-//! error of the rounding, and all of these are small. Each coefficient therefore lies near
-//! `q / 2` or near zero modulo `q`, and which of the two gives a bit of the message.
+//! error of the rounding, and the last two are small. Each coefficient therefore lies near
+//! `q / 2` or near zero modulo `q`, and which of the two it lies near gives a bit of the message.
 //!
 //! Encapsulation encrypts a random message. It derives `y`, `e1`, and `e2` from a hash of the
 //! message and of the encapsulation key, and the same hash gives the shared secret. Decapsulation
@@ -24,7 +25,7 @@
 //! # Representation
 //!
 //! [DecapsulationKey] holds `A`, `t`, and `s` in the domain of the NTT, where two polynomials
-//! multiply as 128 pairs of remainders (see [ntt]). Encryption transforms `y`, multiplies in that
+//! multiply remainder by remainder (see [ntt]). Encryption transforms `y`, multiplies in that
 //! domain, and transforms each product back.
 use super::{
     encode, ntt,
@@ -32,6 +33,7 @@ use super::{
     poly::{self, Poly},
     stream::{self, Stream},
 };
+use crate::MlKem1024;
 #[cfg(all(test, not(feature = "std")))]
 use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
@@ -41,16 +43,16 @@ use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Length in bytes of a seed, of a hash of an encapsulation key, and of a shared secret.
-pub const SEED: usize = 32;
+const SEED: usize = 32;
 
 /// Length in bytes of the seed `d || z` that a key pair expands from.
-pub const KEY_SEED: usize = 2 * SEED;
+const KEY_SEED: usize = 2 * SEED;
 
 /// Largest number of rows of the matrix, that of ML-KEM-1024.
-const MAX_K: usize = 4;
+const MAX_K: usize = <MlKem1024 as Parameters>::K;
 
 /// Length in bytes of the longest ciphertext, that of ML-KEM-1024.
-const MAX_CIPHERTEXT: usize = encode::bytes(11) * MAX_K + encode::bytes(5);
+const MAX_CIPHERTEXT: usize = <MlKem1024 as Parameters>::CIPHERTEXT;
 
 /// Bits of a coefficient of a key.
 const KEY_BITS: u32 = 12;
@@ -154,8 +156,8 @@ fn equal(a: &[u8], b: &[u8]) -> Choice {
     assert!(a.len() == b.len() && a_rest.is_empty() && b_rest.is_empty());
 
     // Gather the differences between all the bytes in one word, eight bytes at a time. The slice
-    // comparison of `subtle` compares one pair of bytes at a time and puts a barrier against the
-    // optimizer after each pair, where one word of differences takes one barrier.
+    // comparison of `subtle` puts a barrier against the optimizer after each pair of bytes. This
+    // loop needs one barrier, that of the comparison of the word with zero.
     let mut differences = 0;
     for (a, b) in a.iter().zip(b) {
         differences |= u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
@@ -429,7 +431,8 @@ impl<const K: usize> DecapsulationKey<K> {
     ///
     /// # Panics
     ///
-    /// Panics if `dk` does not hold exactly the bytes of a decapsulation key.
+    /// Panics if `dk` does not hold exactly the bytes of a decapsulation key, or if one of its
+    /// coefficients is not below `q`.
     pub fn decode<S: Simd>(simd: S, dk: &[u8]) -> Self {
         assert_eq!(dk.len(), 2 * KEY_POLY * K + 3 * SEED);
         let (packed, seeds) = dk.split_at(2 * KEY_POLY * K);
@@ -445,6 +448,7 @@ impl<const K: usize> DecapsulationKey<K> {
         {
             encode::unpack(packed, KEY_BITS, poly);
         }
+        assert!(encode::is_canonical(&key.s) && encode::is_canonical(&key.t));
         ntt::twist(simd, &key.s, &mut key.s_twisted);
         stream::run(simd, matrix(&key.rho, &mut key.a));
         key
@@ -459,7 +463,7 @@ pub mod fuzz {
     //! keys, ciphertexts, and secrets with the ACVP vectors of NIST and with aws-lc.
 
     use super::*;
-    use crate::{MlKem512, MlKem768, MlKem1024, native::backends};
+    use crate::{MlKem512, MlKem768, native::backends};
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
     use core::marker::PhantomData;

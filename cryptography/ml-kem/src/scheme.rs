@@ -80,10 +80,9 @@ pub(super) mod private {
         fn encode(dk: &Self::DecapsulationKey) -> Vec<u8>;
     }
 
-    /// The implementation of FIPS 203 that a [super::Variant] runs. The trait is sealed, so only
-    /// this crate implements [super::Variant].
+    /// Seals [super::Variant], so that only this crate implements it.
     pub trait Sealed: Sized {
-        /// Implementation of FIPS 203 that this target runs.
+        /// Implementation of FIPS 203 that the parameter set runs in this build.
         type Backend: Backend<Self>;
     }
 }
