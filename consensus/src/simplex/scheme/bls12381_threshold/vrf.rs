@@ -353,6 +353,10 @@ impl<N: Array, V: Variant> Scheme<N, V> {
             &block,
         )
     }
+
+    /// Encoding configuration that allows unbounded certificate decoding from trusted local
+    /// storage.
+    pub const fn certificate_codec_config_unbounded() -> <Certificate<V> as Read>::Cfg {}
 }
 
 /// Encrypts a message for a future round using Timelock Encryption ([TLE](tle)).
@@ -755,8 +759,6 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
     }
 
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {}
-
-    fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {}
 }
 
 impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {

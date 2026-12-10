@@ -6,7 +6,10 @@ use crate::{
     types::{Epoch, Height, Round, View},
 };
 use commonware_codec::{CodecShared, Read};
-use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_cryptography::{
+    Digestible,
+    certificate::{Scheme, ScopeCfg},
+};
 use commonware_macros::boxed;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::{
@@ -54,7 +57,7 @@ struct Cache<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Verified blocks stored by view
     verified_blocks: prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
@@ -86,7 +89,7 @@ impl<R, V, S> Cache<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
@@ -122,7 +125,7 @@ pub(crate) struct Manager<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Context
     context: R,
@@ -132,6 +135,9 @@ where
 
     /// Codec configuration for block type
     block_codec_config: <V::ApplicationBlock as Read>::Cfg,
+
+    /// Codec configuration for the certificates of every epoch
+    certificate_codec_config: <S::Certificate as Read>::Cfg,
 
     /// Metadata store for recording which epochs may have data. The value is a tuple of the floor
     /// and ceiling, the minimum and maximum epochs (inclusive) that may have data. A write keyed by
@@ -148,7 +154,7 @@ impl<R, V, S> Manager<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Initialize the cache manager and its metadata store.
     #[boxed]
@@ -156,6 +162,7 @@ where
         context: R,
         cfg: Config,
         block_codec_config: <V::ApplicationBlock as Read>::Cfg,
+        certificate_codec_config: <S::Certificate as Read>::Cfg,
     ) -> Self {
         // Initialize metadata
         let metadata = Metadata::init(
@@ -175,6 +182,7 @@ where
             context,
             cfg,
             block_codec_config,
+            certificate_codec_config,
             metadata,
             caches: BTreeMap::new(),
         }
@@ -304,14 +312,14 @@ where
                 &self.cfg,
                 epoch,
                 NOTARIZATIONS,
-                S::certificate_codec_config_unbounded(),
+                self.certificate_codec_config.clone(),
             ),
             Self::init_archive(
                 &context,
                 &self.cfg,
                 epoch,
                 FINALIZATIONS,
-                S::certificate_codec_config_unbounded(),
+                self.certificate_codec_config.clone(),
             ),
         );
         let existing = self.caches.insert(

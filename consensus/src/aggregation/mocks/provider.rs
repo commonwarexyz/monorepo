@@ -5,7 +5,10 @@
 //! and retrieving them later.
 
 use crate::types::Epoch;
-use commonware_cryptography::certificate::{Provider as CertificateProvider, Scheme, Scoped};
+use commonware_codec::Read;
+use commonware_cryptography::certificate::{
+    Provider as CertificateProvider, Scheme, Scoped, Verifier,
+};
 use commonware_utils::sync::Mutex;
 use std::{collections::HashMap, sync::Arc};
 
@@ -13,18 +16,14 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Clone)]
 pub struct Provider<S: Scheme> {
     schemes: Arc<Mutex<HashMap<Epoch, Arc<S>>>>,
-}
-
-impl<S: Scheme> Default for Provider<S> {
-    fn default() -> Self {
-        Self::new()
-    }
+    codec_config: <S::Certificate as Read>::Cfg,
 }
 
 impl<S: Scheme> Provider<S> {
-    pub fn new() -> Self {
+    pub fn new(codec_config: <S::Certificate as Read>::Cfg) -> Self {
         Self {
             schemes: Arc::new(Mutex::new(HashMap::new())),
+            codec_config,
         }
     }
 
@@ -44,5 +43,11 @@ impl<S: Scheme> CertificateProvider for Provider<S> {
     fn scoped(&self, epoch: Epoch) -> Option<Scoped<S>> {
         let schemes = self.schemes.lock();
         schemes.get(&epoch).cloned().map(Scoped::scheme)
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        self.codec_config.clone()
     }
 }

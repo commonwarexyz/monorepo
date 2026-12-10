@@ -578,6 +578,20 @@ macro_rules! impl_certificate_mock {
                     )?,
                 })
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded()
+            -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+            {
+                $crate::certificate::mocks::Generic::<
+                    N,
+                    $namespace,
+                    ATTRIBUTABLE,
+                    BATCHABLE,
+                    ALLOW_INVALID,
+                >::certificate_codec_config_unbounded()
+            }
         }
 
         impl<
@@ -638,17 +652,6 @@ macro_rules! impl_certificate_mock {
                 &self,
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
-            }
-
-            fn certificate_codec_config_unbounded()
-            -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::certificate::mocks::Generic::<
-                    N,
-                    $namespace,
-                    ATTRIBUTABLE,
-                    BATCHABLE,
-                    ALLOW_INVALID,
-                >::certificate_codec_config_unbounded()
             }
         }
 

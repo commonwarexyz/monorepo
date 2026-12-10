@@ -13,9 +13,12 @@ use commonware_consensus::{
         },
         types::Finalization,
     },
-    types::Height,
+    types::{Epoch, Height},
 };
-use commonware_cryptography::{Digest, Digested, certificate::Scheme};
+use commonware_cryptography::{
+    Digest, Digested,
+    certificate::{Scheme, ScopeCfg},
+};
 use commonware_runtime::BufMut;
 
 mod actor;
@@ -75,7 +78,7 @@ where
 
 impl<S, C> Read for SyncState<S, C>
 where
-    S: Scheme,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     C: Digest,
 {
     type Cfg = <S::Certificate as Read>::Cfg;

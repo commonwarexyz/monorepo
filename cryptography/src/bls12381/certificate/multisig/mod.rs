@@ -559,6 +559,13 @@ macro_rules! impl_certificate_bls12381_multisig {
                     member: Some(member),
                 })
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
+            }
         }
 
         impl<
@@ -612,10 +619,6 @@ macro_rules! impl_certificate_bls12381_multisig {
                 &self,
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
-            }
-
-            fn certificate_codec_config_unbounded() -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
             }
         }
 

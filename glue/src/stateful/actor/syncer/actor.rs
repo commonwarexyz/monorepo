@@ -534,15 +534,19 @@ mod tests {
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                     context.child("select"),
                     &partition,
+                    (),
                 )
                 .await
                 .set_floor(selected)
                 .await;
                 drop(plan);
 
-                let plan =
-                    SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), &partition)
-                        .await;
+                let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
+                    context.child("plan"),
+                    &partition,
+                    (),
+                )
+                .await;
                 assert!(plan.floor().is_some());
                 plan.floor().expect("persisted selected floor").clone()
             } else {
@@ -710,6 +714,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncer-floor-install",
+                (),
             )
             .await;
             let startup = open::<deterministic::Context, WedgeApp, TestVariant>(
@@ -736,10 +741,11 @@ mod tests {
             let selected = fixtures::finalization(&fixture, 2, block.digest());
 
             // Select the floor, let marshal durably install it, and stop before Stateful starts.
-            let plan = SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix)
-                .await
-                .set_floor(selected)
-                .await;
+            let plan =
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await
+                    .set_floor(selected)
+                    .await;
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -759,7 +765,8 @@ mod tests {
             // Restart without a request. The empty database matches only the genesis target, so
             // recovering from marshal's installed floor would fail startup.
             let plan =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix).await;
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -796,7 +803,8 @@ mod tests {
             actor.abort();
             let _ = actor.await;
             let plan =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix).await;
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
             assert_eq!(plan.completed(), Some(block.height()));
             marshal.abort().await;
         });

@@ -546,6 +546,13 @@ impl CertificateProvider for DynamicProvider {
     fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
         self.schemes.lock().get(&scope).cloned()
     }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Scheme as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+{
+        Scheme::certificate_codec_config_unbounded()
+    }
 }
 
 #[derive(Clone)]
@@ -1080,6 +1087,7 @@ impl EngineDefinition for ReshareEngine {
         let mut plan = SyncPlan::init(
             stateful_startup_context.child("plan"),
             partition_prefix.clone(),
+            (),
         )
         .await;
         let (probe_actor, probe_mailbox) = dkg_probe::Actor::new(dkg_probe::Config {
@@ -1341,6 +1349,7 @@ impl EngineDefinition for ReshareEngine {
                 max_participants: MAX_PARTICIPANTS,
                 max_supported_mode: max_supported_mode(),
                 block_codec_config: (),
+                certificate_codec_config: Scheme::certificate_codec_config_unbounded(),
             },
             state_sync,
         )

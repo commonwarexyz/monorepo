@@ -526,6 +526,13 @@ macro_rules! impl_certificate_ed25519 {
                     member: Some(member),
                 })
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()
+            }
         }
 
         impl $crate::certificate::Verifier for Scheme {
@@ -576,11 +583,6 @@ macro_rules! impl_certificate_ed25519 {
                 &self,
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
-            }
-
-            fn certificate_codec_config_unbounded(
-            ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()
             }
         }
 
