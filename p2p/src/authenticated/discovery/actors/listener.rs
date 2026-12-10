@@ -5,7 +5,6 @@ use crate::authenticated::{
     discovery::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, KeyedRateLimiter, Listener, Metrics, Network, Quota, SinkOf,
@@ -13,7 +12,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::{IpAddrExt, concurrency::Limiter, net::SubnetMask};
+use commonware_utils::{Array, IpAddrExt, concurrency::Limiter, net::SubnetMask};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
 use tracing::debug;
@@ -51,7 +50,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::Name: PublicKey,
+    U::Name: Array,
     U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
@@ -102,6 +101,7 @@ where
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) {
@@ -142,16 +142,17 @@ where
 
         // Attempt to claim the connection. The tracker refuses a suite the peer is no longer
         // accepted under.
-        let Some(reservation) = tracker.listen(peer.clone(), suite).await else {
+        let Some(reservation) = tracker.listen(peer.clone(), suite.clone()).await else {
             debug!(?peer, ?address, "unable to reserve connection to peer");
             return;
         };
         debug!(?peer, ?address, "reserved connection");
 
         // Start peer to handle messages
-        let _ = supervisor.spawn((send, recv), reservation);
+        let _ = supervisor.spawn((send, recv), reservation, suite);
     }
 
+    /// Start the listener actor.
     #[allow(clippy::type_complexity)]
     pub fn start(
         mut self,
@@ -161,6 +162,7 @@ where
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) -> Handle<()> {
@@ -176,6 +178,7 @@ where
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) {
