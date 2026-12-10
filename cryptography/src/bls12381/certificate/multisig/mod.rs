@@ -403,7 +403,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
                     ))
                 }
                 Item::Aggregate { terms, aggregate } => {
-                    if !distinct_terms(self.participants.len(), terms) {
+                    if !distinct_terms(self.participants.keys(), terms) {
                         return Ok(false);
                     }
                     let Some(mut remainder) = aggregate.get().map(|signature| *signature.inner())
@@ -2080,7 +2080,17 @@ mod tests {
             &mut Bytes::from(vec![0xFF; aggregate::Signature::<V>::SIZE]),
             (),
         );
-        assert!(!verifier.verify_aggregate(&mut rng, &terms, &malformed, &Sequential));
+        assert_eq!(
+            verifier.verify_aggregates(
+                &mut rng,
+                &[Item::Aggregate {
+                    terms: &terms,
+                    aggregate: &malformed,
+                }],
+                &Sequential,
+            ),
+            vec![false]
+        );
 
         let delta = V::Signature::generator() * &Scalar::random(&mut rng);
         let inner = *aggregate.get().unwrap().inner();
@@ -2184,10 +2194,16 @@ mod tests {
                     known: None,
                 })
                 .collect();
-            let expected_valid =
-                verifier.verify_aggregate(&mut rng, &base_terms, &decoded, &Sequential);
+            let verify = |rng: &mut _, terms: &[Term<'_, _, Sha256Digest>], aggregate| {
+                verifier.verify_aggregates(
+                    rng,
+                    &[Item::Aggregate { terms, aggregate }],
+                    &Sequential,
+                )[0]
+            };
+            let expected_valid = verify(&mut rng, &base_terms, &decoded);
             assert!(expected_valid);
-            assert!(!verifier.verify_aggregate(&mut rng, &base_terms, &corrupted, &Sequential));
+            assert!(!verify(&mut rng, &base_terms, &corrupted));
 
             for mask in 0u8..8 {
                 let mut terms = base_terms.clone();
@@ -2197,12 +2213,12 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    verifier.verify_aggregate(&mut rng, &terms, &decoded, &Sequential),
+                    verify(&mut rng, &terms, &decoded),
                     expected_valid,
                     "subjects={subjects:?} mask={mask:#05b} valid aggregate verdict must match no-known"
                 );
                 assert!(
-                    !verifier.verify_aggregate(&mut rng, &terms, &corrupted, &Sequential),
+                    !verify(&mut rng, &terms, &corrupted),
                     "subjects={subjects:?} mask={mask:#05b} corrupted aggregate must fail"
                 );
             }
@@ -2232,7 +2248,14 @@ mod tests {
                 }
             }
             assert!(
-                !verifier.verify_aggregate(&mut rng, &terms, &identity_agg, &Sequential),
+                !verifier.verify_aggregates(
+                    &mut rng,
+                    &[Item::Aggregate {
+                        terms: &terms,
+                        aggregate: &identity_agg,
+                    }],
+                    &Sequential,
+                )[0],
                 "identity aggregate must fail for mask={mask:#04b}"
             );
         }
