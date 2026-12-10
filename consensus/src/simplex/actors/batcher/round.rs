@@ -26,7 +26,7 @@ use tracing::Span;
 /// Per-view state for vote accumulation and certificate tracking.
 pub struct Round<
     S: Scheme<D>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     R: Reporter<Activity = Activity<S, D>>,
 > {
@@ -53,12 +53,8 @@ pub struct Round<
     span: ViewSpan,
 }
 
-impl<
-    S: Scheme<D>,
-    B: Blocker<Name = S::PublicKey>,
-    D: Digest,
-    R: Reporter<Activity = Activity<S, D>>,
-> Round<S, B, D, R>
+impl<S: Scheme<D>, B: Blocker<Name = S::Name>, D: Digest, R: Reporter<Activity = Activity<S, D>>>
+    Round<S, B, D, R>
 {
     /// Creates a round that retains votes for certificate assembly.
     pub fn new(
@@ -242,7 +238,7 @@ impl<
     }
 
     /// Adds a vote from the network to this round's verifier.
-    pub fn add_network(&mut self, sender: S::PublicKey, message: Vote<S, D>) -> bool {
+    pub fn add_network(&mut self, sender: S::Name, message: Vote<S, D>) -> bool {
         // Check if sender is a participant
         let Some(index) = self.verifier.participants().index(&sender) else {
             commonware_p2p::block!(self.blocker, sender, "unknown participant");

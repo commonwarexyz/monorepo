@@ -368,9 +368,9 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                Name = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Scheme as Verifier>::Name,
             >,
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
     {
         let mut actor = Box::new(self);
         spawn_cell!(actor.context, actor.run(application, buffer, resolver))
@@ -386,12 +386,12 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                Name = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Scheme as Verifier>::Name,
             >,
     {
         self.start(
             application,
-            NoBuffer::<<P::Scheme as Verifier>::PublicKey>::new(),
+            NoBuffer::<<P::Scheme as Verifier>::Name>::new(),
             resolver,
         )
     }
@@ -406,9 +406,9 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                Name = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Scheme as Verifier>::Name,
             >,
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
     {
         // Create a local pool for waiter futures.
         let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
@@ -639,11 +639,11 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                Name = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Scheme as Verifier>::Name,
             >,
     {
         if message.response_closed() {
@@ -1018,7 +1018,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let mut handled = false;
@@ -1264,7 +1264,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let round = finalization.round();

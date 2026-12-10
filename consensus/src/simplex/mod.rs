@@ -829,7 +829,7 @@ impl Lookahead {
 cfg_if::cfg_if! {
     if #[cfg(not(target_arch = "wasm32"))] {
         use crate::types::Round;
-        use commonware_cryptography::PublicKey;
+        use commonware_utils::Array;
         use commonware_p2p::Recipients;
 
         mod actors;
@@ -886,7 +886,7 @@ cfg_if::cfg_if! {
         }
 
         /// Describes how a payload should be broadcast to the network.
-        pub enum Plan<P: PublicKey> {
+        pub enum Plan<N: Array> {
             /// Early broadcast of a held term-start candidate to all participants.
             ///
             /// Requested when a [`crate::Handoff::Stage`] candidate is held for its
@@ -922,7 +922,7 @@ cfg_if::cfg_if! {
                 /// The round in which the forwarded block was proposed.
                 round: Round,
                 /// The recipients to forward the block to.
-                recipients: Recipients<P>,
+                recipients: Recipients<N>,
             },
         }
     }
@@ -1349,7 +1349,7 @@ mod tests {
         elector: L,
         strategy: impl FnOnce(&mut deterministic::Context) -> T + Send + 'static,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         T: Strategy,
@@ -1626,7 +1626,7 @@ mod tests {
 
     fn non_genesis_floor_joiner_catches_tip<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1635,7 +1635,7 @@ mod tests {
 
     fn non_genesis_floor_joiner_catches_tip_with_term<S, F, L>(elector: L, mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1917,7 +1917,7 @@ mod tests {
     /// leader views and nullifies dishonest leader views.
     fn dishonest_leader_certification_rejected<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         RoundRobin: elector::Config<S>,
         <RoundRobin as elector::Config<S>>::Elector: Elector<S, Mode = Scheduled>,
@@ -1950,7 +1950,7 @@ mod tests {
             link_validators(&mut oracle, &participants, Action::Link(link), None).await;
 
             let elector = RoundRobin::default();
-            let participants_set: Set<S::PublicKey> = participants.clone().try_into().unwrap();
+            let participants_set: Set<S::Name> = participants.clone().try_into().unwrap();
             let built_elector = elector.clone().build(&participants_set);
             let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, _>::new());
             let mut reporters = Vec::new();
@@ -2635,7 +2635,7 @@ mod tests {
 
     fn observer<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2790,7 +2790,7 @@ mod tests {
 
     fn unclean_shutdown<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2799,7 +2799,7 @@ mod tests {
 
     fn unclean_shutdown_with_term<S, F, L>(elector: L, mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2825,7 +2825,7 @@ mod tests {
         let reporter_seed: [u8; 32] = rng.random();
 
         // Create block relay, shared across restarts.
-        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, S::PublicKey>::new());
+        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, S::Name>::new());
 
         loop {
             let participants = participants.clone();
@@ -3013,7 +3013,7 @@ mod tests {
 
     fn backfill<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3286,7 +3286,7 @@ mod tests {
 
     fn one_offline<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3295,7 +3295,7 @@ mod tests {
 
     fn one_offline_with_term<S, F, L>(elector: L, mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3541,7 +3541,7 @@ mod tests {
 
     fn slow_validator<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3719,7 +3719,7 @@ mod tests {
 
     fn all_recovery<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3920,7 +3920,7 @@ mod tests {
 
     fn all_crash_after_nullify<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4164,7 +4164,7 @@ mod tests {
 
     fn partition<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4173,7 +4173,7 @@ mod tests {
 
     fn partition_with_term<S, F, L>(elector: L, mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4371,7 +4371,7 @@ mod tests {
 
     fn slow_and_lossy_links_seeded<S, F, L>(seed: u64, fixture: F, elector: L) -> String
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4384,7 +4384,7 @@ mod tests {
         mut fixture: F,
     ) -> String
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4530,7 +4530,7 @@ mod tests {
 
     fn slow_and_lossy_links<S, F, L>(fixture: F, elector: L) -> String
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4555,7 +4555,7 @@ mod tests {
 
     fn determinism<S, F, L>(seed: u64, fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
         L: elector::Config<S>,
     {
@@ -4594,7 +4594,7 @@ mod tests {
 
     fn conflicter<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4765,7 +4765,7 @@ mod tests {
 
     fn invalid<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4937,7 +4937,7 @@ mod tests {
     // Test that when a node receives finalizations, it reports them.
     fn received_certificates_are_reported<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5106,7 +5106,7 @@ mod tests {
 
     fn survives_burst<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5252,7 +5252,7 @@ mod tests {
 
     fn impersonator<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5407,7 +5407,7 @@ mod tests {
 
     fn equivocator_seeded<S, F, L>(seed: u64, fixture: F, elector: L) -> bool
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5416,7 +5416,7 @@ mod tests {
 
     fn equivocator_seeded_with_term<S, F, L>(seed: u64, elector: L, mut fixture: F) -> bool
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5661,7 +5661,7 @@ mod tests {
 
     fn equivocator<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
         L: elector::Config<S>,
     {
@@ -5697,7 +5697,7 @@ mod tests {
 
     fn reconfigurer<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5851,7 +5851,7 @@ mod tests {
 
     fn nuller<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6018,7 +6018,7 @@ mod tests {
 
     fn outdated<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6165,7 +6165,7 @@ mod tests {
 
     fn run_1k<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6307,7 +6307,7 @@ mod tests {
 
     fn engine_shutdown<S, F, L>(seed: u64, mut fixture: F, elector: L, graceful: bool)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6444,7 +6444,7 @@ mod tests {
 
     fn children_shutdown_on_engine_abort<S, F, L>(seed: u64, fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6455,7 +6455,7 @@ mod tests {
 
     fn graceful_shutdown<S, F, L>(seed: u64, fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6466,7 +6466,7 @@ mod tests {
 
     fn attributable_reporter_filtering<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6652,7 +6652,7 @@ mod tests {
 
     fn split_views_no_lockup<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -7039,7 +7039,7 @@ mod tests {
         cfg: CertifiedSplitEngineConfig<'_, S, L>,
     ) -> HashMap<usize, CertifiedSplitReporter<S, L>>
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         L: elector::Config<S>,
     {
         let CertifiedSplitEngineConfig {
@@ -7143,7 +7143,7 @@ mod tests {
     /// becomes the first new finalization.
     fn certified_split_heals_in_group_led_view<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         L::Elector: Elector<S, Mode = Scheduled>,
@@ -7354,7 +7354,7 @@ mod tests {
     /// recovered parent becomes the first new finalization.
     fn certified_split_heals_when_lone_holder_leads_first<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         L::Elector: Elector<S, Mode = Scheduled>,
@@ -7570,7 +7570,7 @@ mod tests {
     /// the first group-led proposal finalize.
     fn certified_split_heals_with_displaced_certified_view<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         L::Elector: Elector<S, Mode = Scheduled>,
@@ -7810,7 +7810,7 @@ mod tests {
         elector: L,
         suppress_backfill: bool,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         L::Elector: Elector<S, Mode = Scheduled>,
@@ -8296,7 +8296,7 @@ mod tests {
         mut fixture: F,
     ) -> String
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8614,7 +8614,7 @@ mod tests {
     // must produce identical audit state.
     fn hailstorm<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
         L: elector::Config<S>,
     {
@@ -8736,7 +8736,7 @@ mod tests {
         link: Link,
         mut fixture: F,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -9333,7 +9333,7 @@ mod tests {
 
     fn twins<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {

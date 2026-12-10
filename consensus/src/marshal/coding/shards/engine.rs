@@ -188,7 +188,7 @@ use commonware_actor::mailbox;
 use commonware_codec::{Codec, Decode, EncodeSize, Error as CodecError};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
-    Committable, Digested, Digestible, Hasher, PublicKey,
+    Committable, Digested, Digestible, Hasher,
     certificate::{Provider, Scheme as CertificateScheme},
 };
 use commonware_macros::select_loop;
@@ -201,7 +201,7 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::metrics::HistogramExt,
 };
 use commonware_utils::{
-    Widen,
+    Array, Widen,
     channel::{fallible::OneshotExt, oneshot},
     futures::{AbortablePool, Aborter},
     iter::zip_eq,
@@ -251,28 +251,28 @@ enum Outcome<B, C: CodingScheme> {
 }
 
 /// A finished reconstruction job.
-struct Reconstructed<P, B, C: CodingScheme, H> {
+struct Reconstructed<N, B, C: CodingScheme, H> {
     /// The commitment whose block the job reconstructs.
     commitment: Commitment<B, C, H>,
     /// When the job was submitted.
     start: SystemTime,
     /// Senders whose shards failed verification.
-    invalid: Vec<P>,
+    invalid: Vec<N>,
     /// The result of verification and decoding.
     outcome: Outcome<B, C>,
 }
 
 /// Verifies `pending` shards and decodes the block once at least the minimum are checked.
-fn reconstruct<P, B, C, H>(
+fn reconstruct<N, B, C, H>(
     commitment: Commitment<B, C, H>,
     start: SystemTime,
     mut checked: Vec<SizedShard<C>>,
-    pending: Vec<(P, IndexedShard<C>)>,
+    pending: Vec<(N, IndexedShard<C>)>,
     cfg: &B::Cfg,
     strategy: &impl Strategy,
-) -> Reconstructed<P, B, C, H>
+) -> Reconstructed<N, B, C, H>
 where
-    P: PublicKey,
+    N: Array,
     B: CertifiableBlock + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -362,12 +362,12 @@ enum BlockSubscriptionKey<K, D> {
 }
 
 /// Configuration for the [`Engine`].
-pub struct Config<P, S, X, D, B, T>
+pub struct Config<N, S, X, D, B, T>
 where
-    P: PublicKey,
+    N: Array,
     S: Provider<Scope = Epoch>,
-    X: Blocker<Name = P>,
-    D: PeerProvider<Name = P>,
+    X: Blocker<Name = N>,
+    D: PeerProvider<Name = N>,
     B: CertifiableBlock + Codec,
     T: Strategy,
 {
@@ -433,20 +433,20 @@ where
 }
 
 /// The data currently owned for a consensus commitment.
-enum CommitmentPhase<B, C, H, P>
+enum CommitmentPhase<B, C, H, N>
 where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     /// Shards are still being accumulated or validated.
-    Reconstructing(ReconstructionState<P, B, C, H>),
+    Reconstructing(ReconstructionState<N, B, C, H>),
     /// The block is cached. Retained reconstruction state holds no shards and only
     /// tracks verification of a late assigned shard.
     Cached {
         block: Arc<CodedBlock<B, C, H>>,
-        reconstruction: Option<ReconstructionState<P, B, C, H>>,
+        reconstruction: Option<ReconstructionState<N, B, C, H>>,
     },
 }
 
@@ -455,31 +455,31 @@ where
 /// The observation round determines both the eviction order and the epoch whose
 /// participant scheme classifies shards. Keeping it outside the phase prevents
 /// cached and reconstructing views of the same commitment from diverging.
-struct CommitmentRecord<B, C, H, P>
+struct CommitmentRecord<B, C, H, N>
 where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     round: Round,
-    phase: CommitmentPhase<B, C, H, P>,
+    phase: CommitmentPhase<B, C, H, N>,
     proposed: bool,
 }
 
 /// Lifecycle records keyed by the complete commitment, including its coding
 /// root and configuration.
-type CommitmentRecords<B, C, H, P> = BTreeMap<Commitment<B, C, H>, CommitmentRecord<B, C, H, P>>;
+type CommitmentRecords<B, C, H, N> = BTreeMap<Commitment<B, C, H>, CommitmentRecord<B, C, H, N>>;
 
-impl<B, C, H, P> CommitmentRecord<B, C, H, P>
+impl<B, C, H, N> CommitmentRecord<B, C, H, N>
 where
     B: Block,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     /// Creates a record that is reconstructing a commitment observed at `round`.
-    const fn reconstructing(round: Round, reconstruction: ReconstructionState<P, B, C, H>) -> Self {
+    const fn reconstructing(round: Round, reconstruction: ReconstructionState<N, B, C, H>) -> Self {
         Self {
             round,
             phase: CommitmentPhase::Reconstructing(reconstruction),
@@ -529,7 +529,7 @@ where
     }
 
     /// Returns shard reconstruction state retained for the commitment, if any.
-    const fn reconstruction(&self) -> Option<&ReconstructionState<P, B, C, H>> {
+    const fn reconstruction(&self) -> Option<&ReconstructionState<N, B, C, H>> {
         match &self.phase {
             CommitmentPhase::Reconstructing(reconstruction) => Some(reconstruction),
             CommitmentPhase::Cached { reconstruction, .. } => reconstruction.as_ref(),
@@ -537,7 +537,7 @@ where
     }
 
     /// Returns mutable shard reconstruction state retained for the commitment, if any.
-    const fn reconstruction_mut(&mut self) -> Option<&mut ReconstructionState<P, B, C, H>> {
+    const fn reconstruction_mut(&mut self) -> Option<&mut ReconstructionState<N, B, C, H>> {
         match &mut self.phase {
             CommitmentPhase::Reconstructing(reconstruction) => Some(reconstruction),
             CommitmentPhase::Cached { reconstruction, .. } => reconstruction.as_mut(),
@@ -601,17 +601,17 @@ where
 /// arrived on the engine's receiver, so the receiver must yield no payload larger than the
 /// sender's network admits. The channels of one p2p network and the paired subchannels of a
 /// [`Muxer`](commonware_p2p::utils::mux::Muxer) meet this.
-pub struct Engine<E, S, X, D, C, H, B, P, T>
+pub struct Engine<E, S, X, D, C, H, B, N, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: CertificateScheme<PublicKey = P>,
+    S::Scheme: CertificateScheme<Name = N>,
     X: Blocker,
-    D: PeerProvider<Name = P>,
+    D: PeerProvider<Name = N>,
     C: CodingScheme,
     H: Hasher,
     B: CertifiableBlock + Codec,
-    P: PublicKey,
+    N: Array,
     T: Strategy,
 {
     /// Context held by the actor.
@@ -634,13 +634,13 @@ where
     strategy: T,
 
     /// The cache and reconstruction lifecycle for each observed [`Commitment`].
-    records: CommitmentRecords<B, C, H, P>,
+    records: CommitmentRecords<B, C, H, N>,
 
     /// Per-peer ring buffers for shards received before consensus reports their commitment.
     ///
     /// Empty buffers are retained for active peers and only evicted when the
     /// peer is no longer a primary of any tracked peer set.
-    peer_buffers: BTreeMap<P, VecDeque<Shard<B, C, H>>>,
+    peer_buffers: BTreeMap<N, VecDeque<Shard<B, C, H>>>,
 
     /// Maximum buffered shards per peer.
     peer_buffer_size: NonZeroUsize,
@@ -653,10 +653,10 @@ where
 
     /// Latest union of peer membership from the peer set subscription
     /// ([`commonware_p2p::PeerSetUpdate::all`]).
-    aggregate_peers: Set<P>,
+    aggregate_peers: Set<N>,
 
     /// Primary peers of every tracked peer set, allowed to retain shard buffers.
-    primary_peers: Set<P>,
+    primary_peers: Set<N>,
 
     /// Open subscriptions for assigned shard verification for the keyed
     /// [`Commitment`].
@@ -679,27 +679,27 @@ where
 
     /// Reconstruction jobs. Each job's [`Aborter`] is held by the reconstruction state of its
     /// commitment.
-    jobs: AbortablePool<'static, Reconstructed<P, B, C, H>>,
+    jobs: AbortablePool<'static, Reconstructed<N, B, C, H>>,
 
     /// Metrics for the shard engine.
-    metrics: ShardMetrics<P>,
+    metrics: ShardMetrics<N>,
 }
 
-impl<E, S, X, D, C, H, B, P, T> Engine<E, S, X, D, C, H, B, P, T>
+impl<E, S, X, D, C, H, B, N, T> Engine<E, S, X, D, C, H, B, N, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: CertificateScheme<PublicKey = P>,
-    X: Blocker<Name = P>,
-    D: PeerProvider<Name = P>,
+    S::Scheme: CertificateScheme<Name = N>,
+    X: Blocker<Name = N>,
+    D: PeerProvider<Name = N>,
     C: CodingScheme,
     H: Hasher,
     B: CertifiableBlock + BoundedBlock + Codec,
-    P: PublicKey,
+    N: Array,
     T: Strategy,
 {
     /// Create a new [`Engine`] with the given configuration.
-    pub fn new(context: E, config: Config<P, S, X, D, B, T>) -> (Self, Mailbox<B, C, H>) {
+    pub fn new(context: E, config: Config<N, S, X, D, B, T>) -> (Self, Mailbox<B, C, H>) {
         let metrics = ShardMetrics::new(&context);
         let (sender, mailbox) = mailbox::new(context.child("mailbox"), config.mailbox_size);
         (
@@ -733,16 +733,16 @@ where
     /// block bound of [`Config::block_codec_config`].
     pub fn start(
         mut self,
-        network: (impl Sender<Name = P>, impl Receiver<Name = P>),
+        network: (impl Sender<Name = N>, impl Receiver<Name = N>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
     }
 
     /// Run the shard engine's event loop.
-    async fn run(mut self, (sender, receiver): (impl Sender<Name = P>, impl Receiver<Name = P>)) {
+    async fn run(mut self, (sender, receiver): (impl Sender<Name = N>, impl Receiver<Name = N>)) {
         let mut sender = WrappedSender::<_, Shard<B, C, H>>::new(sender);
         let (receiver_service, mut receiver) =
-            WrappedBackgroundReceiver::<_, P, X, _, Shard<B, C, H>, T>::new(
+            WrappedBackgroundReceiver::<_, N, X, _, Shard<B, C, H>, T>::new(
                 self.context.child("shard_ingress"),
                 receiver,
                 B::max_encode_size(&self.block_codec_config),
@@ -849,10 +849,10 @@ where
     }
 
     /// Handles a decoded shard received from the network.
-    fn handle_network_shard<Sr: Sender<Name = P>>(
+    fn handle_network_shard<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
-        peer: P,
+        peer: N,
         shard: Shard<B, C, H>,
     ) {
         self.metrics.shards_received.get_or_create_by(&peer).inc();
@@ -953,7 +953,7 @@ where
     /// reconstruction removes the record and closes its commitment-specific subscriptions. With
     /// too few valid shards, the checked shards return to the record and another job starts once
     /// enough shards are available.
-    fn complete(&mut self, reconstructed: Reconstructed<P, B, C, H>) {
+    fn complete(&mut self, reconstructed: Reconstructed<N, B, C, H>) {
         let Reconstructed {
             commitment,
             start,
@@ -1030,7 +1030,7 @@ where
     /// A commitment that already has a record only records the observation. A reconstructing
     /// record ingested its buffered shards when it was created and handles later ones on
     /// arrival, and a cached block needs no buffered shard.
-    fn handle_gather<Sr: Sender<Name = P>>(
+    fn handle_gather<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         commitment: Commitment<B, C, H>,
@@ -1069,7 +1069,7 @@ where
     }
 
     /// Buffer a shard from a peer until consensus reports its commitment.
-    fn buffer_peer_shard(&mut self, peer: P, shard: Shard<B, C, H>) {
+    fn buffer_peer_shard(&mut self, peer: N, shard: Shard<B, C, H>) {
         if self.primary_peers.position(&peer).is_none() {
             debug!(
                 ?peer,
@@ -1084,7 +1084,7 @@ where
         queue.push_back(shard);
     }
 
-    fn update_primary_peers(&mut self, peers: Set<P>) {
+    fn update_primary_peers(&mut self, peers: Set<N>) {
         self.peer_buffers
             .retain(|peer, _| peers.position(peer).is_some());
         self.primary_peers = peers;
@@ -1131,7 +1131,7 @@ where
         &mut self,
         commitment: Commitment<B, C, H>,
         round: Round,
-        reconstruction: ReconstructionState<P, B, C, H>,
+        reconstruction: ReconstructionState<N, B, C, H>,
     ) {
         let Entry::Vacant(entry) = self.records.entry(commitment) else {
             unreachable!("the commitment must have no record");
@@ -1210,7 +1210,7 @@ where
     ///
     /// - Participants receive the shard matching their participant index.
     /// - Non-participants in aggregate membership receive the leader's shard.
-    fn disperse_shards<Sr: Sender<Name = P>>(
+    fn disperse_shards<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         round: Round,
@@ -1278,7 +1278,7 @@ where
         }
 
         // Send the leader's shard to peers in aggregate membership who are not participants.
-        let non_participants: Vec<P> = self
+        let non_participants: Vec<N> = self
             .aggregate_peers
             .iter()
             .filter(|peer| participants.index(peer).is_none())
@@ -1304,7 +1304,7 @@ where
     }
 
     /// Gossips a validated [`Shard`] using [`commonware_p2p::Recipients::All`].
-    fn broadcast_shard<Sr: Sender<Name = P>>(
+    fn broadcast_shard<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         shard: Shard<B, C, H>,
@@ -1320,7 +1320,7 @@ where
 
     /// Broadcasts any pending validated shard and starts reconstruction when enough shards
     /// are available.
-    fn try_advance<Sr: Sender<Name = P>>(
+    fn try_advance<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, Shard<B, C, H>>,
         commitment: Commitment<B, C, H>,
@@ -1433,9 +1433,9 @@ where
 }
 
 /// Erasure coded block reconstruction state machine.
-enum ReconstructionState<P, B, C, H>
+enum ReconstructionState<N, B, C, H>
 where
-    P: PublicKey,
+    N: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
@@ -1443,7 +1443,7 @@ where
     /// Stage 1: accumulate shards. The shard for our assigned index is verified
     /// immediately. Other shards are buffered, and reconstruction jobs verify those
     /// that decoding needs.
-    AwaitingQuorum(AwaitingQuorumState<P, B, C, H>),
+    AwaitingQuorum(AwaitingQuorumState<N, B, C, H>),
     /// Stage 2: the block is cached. Only the assigned shard is still accepted.
     Ready(ReadyState<B, C, H>),
 }
@@ -1478,9 +1478,9 @@ where
 /// Sender-indexed shards are buffered until enough are available to attempt
 /// batch validation. A participant's assigned shard is verified eagerly via
 /// `C::check`, regardless of which participant delivered it.
-struct AwaitingQuorumState<P, B, C, H>
+struct AwaitingQuorumState<N, B, C, H>
 where
-    P: PublicKey,
+    N: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
@@ -1491,7 +1491,7 @@ where
     /// Shards that have been verified and are ready to contribute to reconstruction.
     checked_shards: Vec<SizedShard<C>>,
     /// Shards pending batch validation, keyed by sender.
-    pending_shards: BTreeMap<P, IndexedShard<C>>,
+    pending_shards: BTreeMap<N, IndexedShard<C>>,
     /// The in-flight reconstruction job. Dropping it discards the job's result.
     job: Option<Aborter>,
 }
@@ -1523,9 +1523,9 @@ where
     }
 }
 
-impl<P, B, C, H> ReconstructionState<P, B, C, H>
+impl<N, B, C, H> ReconstructionState<N, B, C, H>
 where
-    P: PublicKey,
+    N: Array,
     B: Digestible,
     C: CodingScheme,
     H: Hasher,
@@ -1588,10 +1588,10 @@ where
     /// success.
     fn verify_assigned_shard(
         &mut self,
-        sender: P,
+        sender: N,
         commitment: Commitment<B, C, H>,
         shard: IndexedShard<C>,
-        blocker: &mut impl Blocker<Name = P>,
+        blocker: &mut impl Blocker<Name = N>,
         strategy: &impl Strategy,
     ) -> bool {
         let Ok(checked) = C::check(
@@ -1660,15 +1660,15 @@ where
     ///   creates state for this commitment.
     fn on_network_shard<Sch, X>(
         &mut self,
-        sender: P,
+        sender: N,
         shard: Shard<B, C, H>,
         scheme: &Sch,
         blocker: &mut X,
         strategy: &impl Strategy,
     ) -> bool
     where
-        Sch: CertificateScheme<PublicKey = P>,
-        X: Blocker<Name = P>,
+        Sch: CertificateScheme<Name = N>,
+        X: Blocker<Name = N>,
     {
         let Some(sender_index) = scheme.participants().index(&sender) else {
             commonware_p2p::block!(blocker, sender, "shard sent by non-participant");

@@ -1,11 +1,10 @@
-use commonware_cryptography::PublicKey;
 use commonware_runtime::telemetry::metrics::{EncodeLabelSet, EncodeLabelValue, EncodeStruct};
 use commonware_utils::Array;
 
 /// Per-peer label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Peer<P: PublicKey> {
-    pub peer: P,
+pub struct Peer<N: Array> {
+    pub peer: N,
 }
 
 /// Handoff lifecycle event.
@@ -106,8 +105,8 @@ impl Timeout {
 
 /// Per-leader label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Leader<P: PublicKey> {
-    pub leader: P,
+pub struct Leader<N: Array> {
+    pub leader: N,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]

@@ -531,7 +531,7 @@ macro_rules! impl_certificate_ed25519 {
         impl $crate::certificate::Verifier for Scheme {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = $crate::ed25519::PublicKey;
+            type Name = $crate::ed25519::PublicKey;
             type Certificate = $crate::ed25519::certificate::Certificate;
 
             fn verify_certificate<R, D>(
@@ -594,7 +594,7 @@ macro_rules! impl_certificate_ed25519 {
                     .or(self.member.map($crate::certificate::Membership::Member))
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 &self.generic.participants
             }
 

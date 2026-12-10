@@ -10,13 +10,16 @@ use crate::{
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::{DecodeExt, Encode};
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::select_loop;
 use commonware_p2p::Recipients;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner, spawn_cell};
-use commonware_utils::channel::{
-    fallible::{FallibleExt, OneshotExt},
-    mpsc, oneshot,
+use commonware_utils::{
+    Array,
+    channel::{
+        fallible::{FallibleExt, OneshotExt},
+        mpsc, oneshot,
+    },
 };
 use rand::{Rng, RngExt as _};
 use rand_distr::{Distribution, Normal};
@@ -27,17 +30,17 @@ use std::{
 };
 use tracing::debug;
 
-pub enum Message<D: Digest, P: PublicKey> {
+pub enum Message<D: Digest, N: Array> {
     Prepare {
-        context: Context<D, P>,
+        context: Context<D, N>,
         response: oneshot::Sender<Handoff<D>>,
     },
     Propose {
-        context: Context<D, P>,
+        context: Context<D, N>,
         response: oneshot::Sender<D>,
     },
     Verify {
-        context: Context<D, P>,
+        context: Context<D, N>,
         payload: D,
         response: oneshot::Sender<bool>,
     },
@@ -48,24 +51,24 @@ pub enum Message<D: Digest, P: PublicKey> {
     },
     Broadcast {
         payload: D,
-        plan: Plan<P>,
+        plan: Plan<N>,
     },
 }
 
 #[derive(Clone)]
-pub struct Mailbox<D: Digest, P: PublicKey> {
-    sender: mpsc::UnboundedSender<Message<D, P>>,
+pub struct Mailbox<D: Digest, N: Array> {
+    sender: mpsc::UnboundedSender<Message<D, N>>,
 }
 
-impl<D: Digest, P: PublicKey> Mailbox<D, P> {
-    pub(super) const fn new(sender: mpsc::UnboundedSender<Message<D, P>>) -> Self {
+impl<D: Digest, N: Array> Mailbox<D, N> {
+    pub(super) const fn new(sender: mpsc::UnboundedSender<Message<D, N>>) -> Self {
         Self { sender }
     }
 }
 
-impl<D: Digest, P: PublicKey> Au for Mailbox<D, P> {
+impl<D: Digest, N: Array> Au for Mailbox<D, N> {
     type Digest = D;
-    type Context = Context<D, P>;
+    type Context = Context<D, N>;
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
         let (response, receiver) = oneshot::channel();
@@ -89,7 +92,7 @@ impl<D: Digest, P: PublicKey> Au for Mailbox<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> CAu for Mailbox<D, P> {
+impl<D: Digest, N: Array> CAu for Mailbox<D, N> {
     async fn prepare(
         &mut self,
         context: Self::Context,
@@ -111,12 +114,12 @@ impl<D: Digest, P: PublicKey> CAu for Mailbox<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> Re for Mailbox<D, P> {
+impl<D: Digest, N: Array> Re for Mailbox<D, N> {
     type Digest = D;
-    type PublicKey = P;
-    type Plan = Plan<P>;
+    type Name = N;
+    type Plan = Plan<N>;
 
-    fn broadcast(&mut self, payload: Self::Digest, plan: Plan<P>) -> Feedback {
+    fn broadcast(&mut self, payload: Self::Digest, plan: Plan<N>) -> Feedback {
         if self.sender.send_lossy(Message::Broadcast { payload, plan }) {
             Feedback::Ok
         } else {
@@ -134,7 +137,7 @@ pub fn genesis<H: Hasher>(epoch: Epoch) -> H::Digest {
 type Latency = (f64, f64);
 
 /// Callback that receives the context of each handoff or ordinary proposal request.
-type ProposeObserver<H, P> = Box<dyn Fn(Context<<H as Hasher>::Digest, P>) + Send + 'static>;
+type ProposeObserver<H, N> = Box<dyn Fn(Context<<H as Hasher>::Digest, N>) + Send + 'static>;
 
 /// Callback that receives a built handoff proposal's round, the proposal, and its response sender.
 type HandoffController<D> =
@@ -142,13 +145,13 @@ type HandoffController<D> =
 
 /// Observer invoked on every `Message::Verify` request. Used by tests to
 /// detect spurious verification calls.
-type VerifyObserver<H, P> =
-    Box<dyn Fn(Context<<H as Hasher>::Digest, P>, <H as Hasher>::Digest) + Send + 'static>;
+type VerifyObserver<H, N> =
+    Box<dyn Fn(Context<<H as Hasher>::Digest, N>, <H as Hasher>::Digest) + Send + 'static>;
 
 /// Callback that takes ownership of a verification request's response sender,
 /// so a test decides when (or whether) to answer it.
-type VerifyHolder<H, P> =
-    Box<dyn Fn(Context<<H as Hasher>::Digest, P>, oneshot::Sender<bool>) + Send + 'static>;
+type VerifyHolder<H, N> =
+    Box<dyn Fn(Context<<H as Hasher>::Digest, N>, oneshot::Sender<bool>) + Send + 'static>;
 
 /// Callback that receives a certification request's round, payload, and response sender.
 type CertificationController<D> = Box<dyn Fn(Round, D, oneshot::Sender<bool>) + Send + 'static>;
@@ -171,14 +174,14 @@ pub enum Certifier<D: Digest> {
     Pending,
 }
 
-pub struct Config<H: Hasher, P: PublicKey> {
-    pub relay: Arc<Relay<H::Digest, P>>,
+pub struct Config<H: Hasher, N: Array> {
+    pub relay: Arc<Relay<H::Digest, N>>,
 
-    /// The public key of the participant.
+    /// The name of the participant.
     ///
     /// It is common to use multiple instances of an application in a single simulation, this
     /// helps to identify the source of both progress and errors.
-    pub me: P,
+    pub me: N,
 
     pub propose_latency: Latency,
     pub verify_latency: Latency,
@@ -188,14 +191,14 @@ pub struct Config<H: Hasher, P: PublicKey> {
     pub should_certify: Certifier<H::Digest>,
 }
 
-pub struct Application<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> {
+pub struct Application<E: Clock + Rng + Spawner, H: Hasher, N: Array> {
     context: ContextCell<E>,
-    me: P,
+    me: N,
 
-    relay: Arc<Relay<H::Digest, P>>,
+    relay: Arc<Relay<H::Digest, N>>,
     broadcast: mpsc::UnboundedReceiver<(H::Digest, Bytes)>,
 
-    mailbox: mpsc::UnboundedReceiver<Message<H::Digest, P>>,
+    mailbox: mpsc::UnboundedReceiver<Message<H::Digest, N>>,
 
     propose_latency: Normal<f64>,
     verify_latency: Normal<f64>,
@@ -217,7 +220,7 @@ pub struct Application<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> {
     /// Invoked for every handoff and ordinary proposal request. Tests use it to
     /// count requests per view and detect spurious local-leader requests after
     /// replay.
-    propose_observer: Option<ProposeObserver<H, P>>,
+    propose_observer: Option<ProposeObserver<H, N>>,
 
     /// Receives each built handoff proposal with its response sender, so a test
     /// decides when and how to respond.
@@ -226,10 +229,10 @@ pub struct Application<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> {
     /// Invoked on every `Message::Verify` request received by the application.
     /// Used by tests to detect spurious verification requests (e.g. after replay
     /// of a leader-owned proposal).
-    verify_observer: Option<VerifyObserver<H, P>>,
+    verify_observer: Option<VerifyObserver<H, N>>,
 
     /// Takes every verification response sender instead of answering it.
-    verify_holder: Option<VerifyHolder<H, P>>,
+    verify_holder: Option<VerifyHolder<H, N>>,
 
     /// Handoff response senders held alive while `stall_proposals` is set.
     pending_prepares: Vec<oneshot::Sender<Handoff<H::Digest>>>,
@@ -242,8 +245,8 @@ pub struct Application<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> {
     pending_certifications: Vec<oneshot::Sender<bool>>,
 }
 
-impl<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> Application<E, H, P> {
-    pub fn new(context: E, cfg: Config<H, P>) -> (Self, Mailbox<H::Digest, P>) {
+impl<E: Clock + Rng + Spawner, H: Hasher, N: Array> Application<E, H, N> {
+    pub fn new(context: E, cfg: Config<H, N>) -> (Self, Mailbox<H::Digest, N>) {
         // Register self on relay
         let broadcast = cfg.relay.register(cfg.me.clone());
 
@@ -316,7 +319,7 @@ impl<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> Application<E, H, P> {
         self.drop_verifications = drop;
     }
 
-    pub fn set_propose_observer(&mut self, observer: ProposeObserver<H, P>) {
+    pub fn set_propose_observer(&mut self, observer: ProposeObserver<H, N>) {
         self.propose_observer = Some(observer);
     }
 
@@ -324,11 +327,11 @@ impl<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> Application<E, H, P> {
         self.handoff_controller = Some(controller);
     }
 
-    pub fn set_verify_observer(&mut self, observer: VerifyObserver<H, P>) {
+    pub fn set_verify_observer(&mut self, observer: VerifyObserver<H, N>) {
         self.verify_observer = Some(observer);
     }
 
-    pub fn set_verify_holder(&mut self, holder: VerifyHolder<H, P>) {
+    pub fn set_verify_holder(&mut self, holder: VerifyHolder<H, N>) {
         self.verify_holder = Some(holder);
     }
 
@@ -339,7 +342,7 @@ impl<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> Application<E, H, P> {
 
     /// When proposing a block, we do not care if the parent is verified (or even in our possession).
     /// Backfilling verification dependencies is considered out-of-scope for consensus.
-    async fn propose(&mut self, context: Context<H::Digest, P>) -> H::Digest {
+    async fn propose(&mut self, context: Context<H::Digest, N>) -> H::Digest {
         // Simulate the propose latency
         let duration = self.propose_latency.sample(self.context.as_mut());
         self.context
@@ -361,7 +364,7 @@ impl<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> Application<E, H, P> {
 
     async fn verify(
         &mut self,
-        context: Context<H::Digest, P>,
+        context: Context<H::Digest, N>,
         payload: H::Digest,
         mut contents: Bytes,
     ) -> bool {
@@ -443,7 +446,7 @@ impl<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> Application<E, H, P> {
         }
     }
 
-    fn broadcast(&mut self, payload: H::Digest, plan: Plan<P>) {
+    fn broadcast(&mut self, payload: H::Digest, plan: Plan<N>) {
         let (contents, recipients) = match plan {
             // A held candidate is sent when consensus requests `Plan::Prepare`.
             // Its later `Plan::Propose` broadcast does not send it again,
@@ -488,7 +491,7 @@ impl<E: Clock + Rng + Spawner, H: Hasher, P: PublicKey> Application<E, H, P> {
         #[allow(clippy::type_complexity)]
         let mut waiters: HashMap<
             H::Digest,
-            Vec<(Context<H::Digest, P>, oneshot::Sender<bool>)>,
+            Vec<(Context<H::Digest, N>, oneshot::Sender<bool>)>,
         > = HashMap::new();
 
         // Handle actions

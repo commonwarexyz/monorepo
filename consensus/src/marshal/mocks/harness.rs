@@ -6021,7 +6021,7 @@ impl<H: TestHarness> HeldBlocks<H> {
 }
 
 impl<H: TestHarness> Buffer<H::Variant> for HeldBlocks<H> {
-    type PublicKey = K;
+    type Name = K;
 
     async fn find_by_digest(&self, digest: D) -> Option<VariantBlock<H>> {
         self.blocks

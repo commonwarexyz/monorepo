@@ -76,7 +76,7 @@ enum EnterEpochError<E> {
 
 struct ResolvedStart<S, D, V, P, Dir>
 where
-    S: scheme::Scheme<D, PublicKey = P>,
+    S: scheme::Scheme<D, Name = P>,
     D: Digest,
     V: BlsVariant,
     P: PublicKey,
@@ -144,9 +144,9 @@ pub struct SimplexConfig<L> {
 pub struct Config<B, M, P, MV, A, L, T>
 where
     P: Provider<Scope = Epoch>,
-    P::Scheme: scheme::Scheme<MV::Commitment>,
+    P::Scheme: scheme::Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::Name>,
 {
     /// Network blocker shared with each epoch consensus engine.
     pub oracle: B,
@@ -192,22 +192,22 @@ where
 pub struct Actor<E, B, M, P, MV, A, L, T, ACK = Exact>
 where
     E: Spawner + Metrics + CryptoRng + Clock + Storage + Network,
-    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::Name>,
     M: Manager<
-            Name = <P::Scheme as Verifier>::PublicKey,
+            Name = <P::Scheme as Verifier>::Name,
             Directory = <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
     P: Provider<Scope = Epoch>,
-    P::Scheme: scheme::Scheme<MV::Commitment>,
+    P::Scheme: scheme::Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::Name>,
     A: CertifiableAutomaton<
-            Context = Context<MV::Commitment, <P::Scheme as Verifier>::PublicKey>,
+            Context = Context<MV::Commitment, <P::Scheme as Verifier>::Name>,
             Digest = MV::Commitment,
         > + Relay<
             Digest = MV::Commitment,
-            PublicKey = <P::Scheme as Verifier>::PublicKey,
-            Plan = Plan<<P::Scheme as Verifier>::PublicKey>,
+            Name = <P::Scheme as Verifier>::Name,
+            Plan = Plan<<P::Scheme as Verifier>::Name>,
         > + Reporter<Activity = Activity<P::Scheme, MV::Commitment>>,
     L: Elector<P::Scheme>,
     T: Strategy,
@@ -232,22 +232,22 @@ where
 impl<E, B, M, P, MV, A, L, T, ACK> Actor<E, B, M, P, MV, A, L, T, ACK>
 where
     E: Spawner + Metrics + CryptoRng + Clock + Storage + Network,
-    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::Name>,
     M: Manager<
-            Name = <P::Scheme as Verifier>::PublicKey,
+            Name = <P::Scheme as Verifier>::Name,
             Directory = <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
     P: Provider<Scope = Epoch>,
-    P::Scheme: scheme::Scheme<MV::Commitment>,
+    P::Scheme: scheme::Scheme<MV::Commitment, Name: PublicKey>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::Name>,
     A: CertifiableAutomaton<
-            Context = Context<MV::Commitment, <P::Scheme as Verifier>::PublicKey>,
+            Context = Context<MV::Commitment, <P::Scheme as Verifier>::Name>,
             Digest = MV::Commitment,
         > + Relay<
             Digest = MV::Commitment,
-            PublicKey = <P::Scheme as Verifier>::PublicKey,
-            Plan = Plan<<P::Scheme as Verifier>::PublicKey>,
+            Name = <P::Scheme as Verifier>::Name,
+            Plan = Plan<<P::Scheme as Verifier>::Name>,
         > + Reporter<Activity = Activity<P::Scheme, MV::Commitment>>,
     L: Elector<P::Scheme>,
     T: Strategy,
@@ -298,8 +298,8 @@ where
         resolver: (S, R),
     ) -> Handle<()>
     where
-        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
-        R: Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::Name>,
+        R: Receiver<Name = <P::Scheme as Verifier>::Name>,
     {
         spawn_cell!(self.context, self.run(votes, certificates, resolver,))
     }
@@ -312,8 +312,8 @@ where
         (certificate_sender, certificate_receiver): (S, R),
         (resolver_sender, resolver_receiver): (S, R),
     ) where
-        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
-        R: Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::Name>,
+        R: Receiver<Name = <P::Scheme as Verifier>::Name>,
     {
         let mut channels = self.create_channels(
             (vote_sender, vote_receiver),
@@ -418,7 +418,7 @@ where
             P::Scheme,
             MV::Commitment,
             DkgVariant<MV>,
-            <P::Scheme as Verifier>::PublicKey,
+            <P::Scheme as Verifier>::Name,
             <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
     > {
@@ -468,7 +468,7 @@ where
             P::Scheme,
             MV::Commitment,
             DkgVariant<MV>,
-            <P::Scheme as Verifier>::PublicKey,
+            <P::Scheme as Verifier>::Name,
             <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
     > {
@@ -525,8 +525,8 @@ where
         (resolver_sender, resolver_receiver): (S, R),
     ) -> Channels<S>
     where
-        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
-        R: Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::Name>,
+        R: Receiver<Name = <P::Scheme as Verifier>::Name>,
     {
         let (mux, vote, vote_backup) =
             Muxer::builder(self.context.child("vote_mux"), vote_sender, vote_receiver)
@@ -567,7 +567,7 @@ where
         epocher: &FixedEpocher,
         our_epoch: Epoch,
         their_epoch: u64,
-        from: <P::Scheme as Verifier>::PublicKey,
+        from: <P::Scheme as Verifier>::Name,
     ) {
         let their_epoch = Epoch::new(their_epoch);
         if their_epoch <= our_epoch {
@@ -607,7 +607,7 @@ where
         channels: &mut Channels<S>,
     ) -> bool
     where
-        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::Name>,
     {
         let current = active.epoch;
         let last = epocher
@@ -667,13 +667,13 @@ where
         floor: Floor<P::Scheme, MV::Commitment>,
         info: &EpochInfo<
             DkgVariant<MV>,
-            <P::Scheme as Verifier>::PublicKey,
+            <P::Scheme as Verifier>::Name,
             <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
         channels: &mut Channels<S>,
     ) -> Result<ActiveEpoch, EnterEpochError<M::Error>>
     where
-        S: Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+        S: Sender<Name = <P::Scheme as Verifier>::Name>,
     {
         // Shutdown is polled first so a stop signal wins over an
         // already-marked gate.

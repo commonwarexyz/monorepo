@@ -21,10 +21,10 @@ pub struct Engine<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: elector::Config<S>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
 > {
@@ -44,10 +44,10 @@ impl<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: elector::Config<S>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
 > Engine<E, S, L, B, D, A, R, F, T>
@@ -189,18 +189,9 @@ impl<
     /// rejects it as invalid, which also blocks the peer.
     pub fn start(
         mut self,
-        vote_network: (
-            impl Sender<Name = S::PublicKey>,
-            impl Receiver<Name = S::PublicKey>,
-        ),
-        certificate_network: (
-            impl Sender<Name = S::PublicKey>,
-            impl Receiver<Name = S::PublicKey>,
-        ),
-        resolver_network: (
-            impl Sender<Name = S::PublicKey>,
-            impl Receiver<Name = S::PublicKey>,
-        ),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        certificate_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        resolver_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -210,18 +201,9 @@ impl<
 
     async fn run(
         self,
-        vote_network: (
-            impl Sender<Name = S::PublicKey>,
-            impl Receiver<Name = S::PublicKey>,
-        ),
-        certificate_network: (
-            impl Sender<Name = S::PublicKey>,
-            impl Receiver<Name = S::PublicKey>,
-        ),
-        resolver_network: (
-            impl Sender<Name = S::PublicKey>,
-            impl Receiver<Name = S::PublicKey>,
-        ),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        certificate_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        resolver_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
     ) {
         // Start the batcher (receives votes via vote_network, certificates via certificate_network)
         // Batcher sends proposals/certificates to voter via voter_mailbox

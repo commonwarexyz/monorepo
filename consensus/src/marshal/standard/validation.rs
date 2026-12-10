@@ -70,7 +70,7 @@ pub(super) enum Decision<B> {
 pub(super) async fn precheck_epoch_and_reproposal<ES, S, B>(
     epocher: &ES,
     marshal: &Mailbox<S, Standard<B>>,
-    context: &Context<B::Digest, S::PublicKey>,
+    context: &Context<B::Digest, S::Name>,
     digest: B::Digest,
     block: Digested<B>,
 ) -> Option<Decision<Digested<B>>>
@@ -207,7 +207,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_app_verify<E, S, A, B, T>(
     runtime_context: E,
-    context: Context<B::Digest, S::PublicKey>,
+    context: Context<B::Digest, S::Name>,
     block: Digested<B>,
     parent: Digested<B>,
     application: &mut A,
@@ -218,7 +218,7 @@ pub(super) async fn run_app_verify<E, S, A, B, T>(
 where
     E: Supervisor + Clock,
     S: Scheme,
-    A: Application<E, Block = B, SigningScheme = S, Context = Context<B::Digest, S::PublicKey>>,
+    A: Application<E, Block = B, SigningScheme = S, Context = Context<B::Digest, S::Name>>,
     B: Block + Codec,
 {
     let (parent_view, parent_commitment) = context.parent;

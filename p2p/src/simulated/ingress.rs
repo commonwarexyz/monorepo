@@ -16,7 +16,7 @@ use std::time::Duration;
 pub enum Message<N: Array, E: Clock> {
     Register {
         channel: Channel,
-        public_key: N,
+        name: N,
         quota: Quota,
         #[allow(clippy::type_complexity)]
         result: oneshot::Sender<Result<(Sender<N, E>, Receiver<N>), Error>>,
@@ -50,7 +50,7 @@ pub enum Message<N: Array, E: Clock> {
         sender: ring::Sender<Vec<N>>,
     },
     LimitBandwidth {
-        public_key: N,
+        name: N,
         egress_cap: Option<usize>,
         ingress_cap: Option<usize>,
         result: oneshot::Sender<()>,
@@ -68,15 +68,15 @@ pub enum Message<N: Array, E: Clock> {
         result: oneshot::Sender<Result<(), Error>>,
     },
     Block {
-        /// The public key of the peer sending the block request.
+        /// The name of the peer sending the block request.
         from: N,
-        /// The public key of the peer to block.
+        /// The name of the peer to block.
         to: N,
     },
     Unblock {
-        /// The public key of the peer lifting the block.
+        /// The name of the peer lifting the block.
         from: N,
-        /// The public key of the peer to unblock.
+        /// The name of the peer to unblock.
         to: N,
         /// One-shot channel to confirm the block was lifted.
         result: oneshot::Sender<Result<(), Error>>,
@@ -85,7 +85,7 @@ pub enum Message<N: Array, E: Clock> {
         result: oneshot::Sender<Result<Vec<(N, N)>, Error>>,
     },
     SubscribeBlocked {
-        /// The public key of the peer whose blocked set is subscribed to.
+        /// The name of the peer whose blocked set is subscribed to.
         from: N,
         sender: ring::Sender<Set<N>>,
     },
@@ -253,12 +253,12 @@ impl<N: Array, E: Clock> Oracle<N, E> {
     /// Bandwidth can be specified before a peer is registered or linked.
     pub async fn limit_bandwidth(
         &self,
-        public_key: N,
+        name: N,
         egress_cap: Option<usize>,
         ingress_cap: Option<usize>,
     ) -> Result<(), Error> {
         request(&self.sender, move |result| Message::LimitBandwidth {
-            public_key,
+            name,
             egress_cap,
             ingress_cap,
             result,
@@ -463,7 +463,7 @@ impl<N: Array, E: Clock> crate::AddressableManager for SocketManager<N, E> {
 /// Individual control interface for a peer in the simulated network.
 #[derive(Debug)]
 pub struct Control<N: Array, E: Clock> {
-    /// The public key of the peer this control interface is for.
+    /// The name of the peer this control interface is for.
     me: N,
 
     /// Sender for messages to the oracle.
@@ -498,10 +498,10 @@ impl<N: Array, E: Clock> Control<N, E> {
         channel: Channel,
         quota: Quota,
     ) -> Result<(Sender<N, E>, Receiver<N>), Error> {
-        let public_key = self.me.clone();
+        let name = self.me.clone();
         request(&self.sender, move |result| Message::Register {
             channel,
-            public_key,
+            name,
             quota,
             result,
         })
@@ -552,12 +552,12 @@ impl<N: Array, E: Clock> Control<N, E> {
 impl<N: Array, E: Clock> crate::Blocker for Control<N, E> {
     type Name = N;
 
-    fn block(&mut self, public_key: N) -> Feedback {
+    fn block(&mut self, peer: N) -> Feedback {
         enqueue(
             &self.sender,
             Message::Block {
                 from: self.me.clone(),
-                to: public_key,
+                to: peer,
             },
         )
     }

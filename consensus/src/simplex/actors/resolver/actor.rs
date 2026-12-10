@@ -36,7 +36,7 @@ use tracing::{debug, info_span};
 pub struct Actor<
     E: Clock + CryptoRng + Metrics + Spawner,
     S: Scheme<D>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
 > {
@@ -61,7 +61,7 @@ pub struct Actor<
 impl<
     E: Clock + CryptoRng + Metrics + Spawner,
     S: Scheme<D>,
-    B: Blocker<Name = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
 > Actor<E, S, B, D, T>
@@ -91,8 +91,8 @@ impl<
     pub fn start(
         mut self,
         voter: voter::Mailbox<S, D>,
-        sender: impl Sender<Name = S::PublicKey>,
-        receiver: impl Receiver<Name = S::PublicKey>,
+        sender: impl Sender<Name = S::Name>,
+        receiver: impl Receiver<Name = S::Name>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(voter, sender, receiver))
     }
@@ -100,8 +100,8 @@ impl<
     async fn run(
         mut self,
         mut voter: voter::Mailbox<S, D>,
-        sender: impl Sender<Name = S::PublicKey>,
-        receiver: impl Receiver<Name = S::PublicKey>,
+        sender: impl Sender<Name = S::Name>,
+        receiver: impl Receiver<Name = S::Name>,
     ) {
         let participants = self.scheme.participants().clone();
         let me = self
@@ -306,9 +306,9 @@ impl<
         proposal: View,
         view: View,
         kind: Kind,
-        target: Option<S::PublicKey>,
+        target: Option<S::Name>,
     ) where
-        R: TargetedResolver<Key = U64, Subscriber = Ask, Name = S::PublicKey>,
+        R: TargetedResolver<Key = U64, Subscriber = Ask, Name = S::Name>,
     {
         if view >= proposal || self.state.settled(view, kind) {
             return;
