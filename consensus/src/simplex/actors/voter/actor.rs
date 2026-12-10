@@ -1101,6 +1101,8 @@ impl<
         // floor does not roll the voter back.
         let mut floor_finalization = start_span.in_scope(|| {
             let finalization = self.state.set_floor(floor)?;
+            self.state
+                .recover_artifact(&Artifact::Finalization(finalization.clone()));
             resolver.updated(Certificate::Finalization(finalization.clone()));
             self.reporter
                 .report(Activity::Finalization(finalization.clone()));
@@ -1112,6 +1114,11 @@ impl<
         (self, replayed) = async {
             while let Some(artifact) = replay.next().await {
                 let (_, _, _, artifact) = artifact.expect("unable to replay journal");
+
+                // Stateful one-time signature schemes must observe every journaled vote and
+                // certificate, including those at or below the floor, so restart never reuses
+                // a spent slot.
+                self.state.recover_artifact(&artifact);
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.

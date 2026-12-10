@@ -998,7 +998,6 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p8Root1};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1644,12 +1643,16 @@ mod tests {
         );
     }
 
-    /// Runs consensus with every validator online on consensus WOTS+C (BLAKE3 W16).
+    /// Runs consensus with every validator online on consensus WOTS+C (BLAKE3 W512).
     #[test_group("slow")]
     #[test_traced]
     fn test_all_online_wots_c() {
         all_online::<_, _, RoundRobin, _>(
-            wots_c::fixture::<WotsCBlake3W16, Epoch2p8Root1, _>,
+            wots_c::fixture::<
+                commonware_cryptography_wots_c::WotsCBlake3W512,
+                commonware_cryptography_wots_c::consensus::Epoch2p10Roots4,
+                _,
+            >,
             RoundRobin::default(),
             |_| Sequential,
         );

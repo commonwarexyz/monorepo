@@ -857,7 +857,41 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// [`Self::add_nullification`] (which the actor's replay loop also calls,
     /// making the `nullification_views` insert idempotent on that path), this
     /// never advances the view.
+    /// Feeds a replayed artifact into the signing scheme so stateful one-time schemes
+    /// advance their slot counter past every locally produced signature.
+    pub fn recover_artifact(&self, artifact: &Artifact<S, D>) {
+        let me = self.scheme.me().and_then(|m| m.signer());
+        match artifact {
+            Artifact::Notarize(n) => {
+                if me == Some(n.attestation.signer)
+                    && let Some(sig) = n.attestation.signature.get()
+                {
+                    self.scheme.recover_signature(sig);
+                }
+            }
+            Artifact::Nullify(n) => {
+                if me == Some(n.attestation.signer)
+                    && let Some(sig) = n.attestation.signature.get()
+                {
+                    self.scheme.recover_signature(sig);
+                }
+            }
+            Artifact::Finalize(f) => {
+                if me == Some(f.attestation.signer)
+                    && let Some(sig) = f.attestation.signature.get()
+                {
+                    self.scheme.recover_signature(sig);
+                }
+            }
+            Artifact::Notarization(n) => self.scheme.recover_certificate(&n.certificate),
+            Artifact::Nullification(n) => self.scheme.recover_certificate(&n.certificate),
+            Artifact::Finalization(f) => self.scheme.recover_certificate(&f.certificate),
+            Artifact::Certification(_, _) => {}
+        }
+    }
+
     pub fn replay(&mut self, artifact: &Artifact<S, D>) {
+        self.recover_artifact(artifact);
         if let Artifact::Nullify(n) = artifact {
             self.nullify_views.insert(n.view());
         }
