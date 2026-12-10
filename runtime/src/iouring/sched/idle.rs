@@ -69,29 +69,35 @@
 //! A worker returns its count before it runs user code: before every poll, the
 //! root's included, before every nonempty batch of callbacks, and whenever it
 //! goes round its loop again without parking. The last count returned this way
-//! hands the duty on. It fences and wakes a parked worker, as a kick does.
+//! hands the duty on. It fences, as a kick does, and wakes a parked worker only
+//! if it then finds a global runnable or a stealable backlog in some run queue,
+//! its own included, which is all a woken worker could take (see
+//! [`Idle::kick_if`]). A parked worker woken for nothing would only search and
+//! park again.
 //!
 //! A parking worker publishes its idle bit, returns its count without handing
 //! it on, fences, and looks once more. A global runnable sends it back to work.
 //! That look stops before the run queues, so a worker that returned the last
 //! count withdraws and then hands the duty on as a last return does, unless a
-//! claim brought it a count. That count stays held until the worker returns it
-//! before user code.
+//! claim brought it a count. Its check leaves out one global runnable, the one
+//! this worker goes to take. A claim's count stays held until the worker
+//! returns it before user code.
 //!
 //! A held count makes the parking worker wait without reading the other run
 //! queues, since that count's last return will find a backlog or wake a parked
-//! worker, this one included. Otherwise a stealable backlog in another run
-//! queue sends it to search. A thief whose claim holds room in the parking
-//! worker's run queue holds a count, so that wait covers it as well. Every exit
-//! of the drive loop, unwinding included, withdraws a live publication and
-//! returns a held count before the worker destroys its root.
+//! worker, this one included, if any backlog remains. Otherwise a stealable
+//! backlog in another run queue sends it to search. A thief whose claim holds
+//! room in the parking worker's run queue holds a count, so that wait covers it
+//! as well. Every exit of the drive loop, unwinding included, withdraws a live
+//! publication and returns a held count before the worker destroys its root.
 //!
 //! ```text
 //! push or kick                           parking worker i
 //!   publish work (or hand on a search)     set bit i, return a held count
 //!   fence(SeqCst)                          fence(SeqCst)
 //!   kick: a count is held, return          global nonempty: withdraw
-//!   no idle bit: return                      last count returned, unclaimed: kick
+//!   no idle bit: return                      last count returned, unclaimed:
+//!                                              kick if other work remains
 //!   reserve a count                          run
 //!     kick: only if still zero             a count held: wait
 //!   claim lowest bit                       stealable backlog: take the count
@@ -114,7 +120,9 @@
 //! A take queues its share without a kick. A look that reads the length the
 //! take left, or a later one, sees the share. A worker that parked on a zero
 //! from before the push that filled the queue was seen by that push, and that
-//! push wakes a worker for it.
+//! push wakes a worker for it. A last return that checks for work reads the
+//! length before the run queues for the same reason, so a zero it reads
+//! carries the tail of the share queued by the take that left it.
 //!
 //! A notification that arrives before the worker arms its wait moves the
 //! sequence the wait compares against, so the wait returns at once. A claimed
@@ -220,13 +228,37 @@ impl Idle {
         // the caller published before this fence: the run queue's new tail or
         // the return of the last search count.
         fence(Ordering::SeqCst);
-        self.kick_fenced(&self.unparkers);
+        self.kick_fenced(&self.unparkers, || true);
+    }
+
+    /// Hand on the search duty of the last returned count as [`Self::kick`]
+    /// does, but wake a parked worker only if `has_work` reports work that a
+    /// woken worker could take: a global runnable or a stealable backlog in any
+    /// run queue, the returning worker's included. Every last return of a count
+    /// goes through here. The duty covers only such work. A push that saw the
+    /// count skipped its kick only for a backlog that a steal can take, a
+    /// parked worker that saw the count skipped its last look only at the run
+    /// queues, and a global push wakes a worker regardless of the count. A
+    /// backlog popped or claimed since needs no wake. A claim moves what it
+    /// took into the thief's run queue, which the check also reads, and the
+    /// thief holds a count of its own. The check follows the fence: a push
+    /// whose fence comes first has its tail seen there, and one whose fence
+    /// comes after sees the return and kicks itself. Checked before the fence,
+    /// both could miss each other and strand the backlog.
+    pub fn kick_if(&self, has_work: impl Fn() -> bool) {
+        // Pairs with the fences in `Self::kick` and `Searcher::prepare_park`
+        // as the fence in `Self::kick` does.
+        fence(Ordering::SeqCst);
+        self.kick_fenced(&self.unparkers, has_work);
     }
 
     /// The wake of [`Self::kick`] after its fence, through `targets`, the
-    /// workers' unparkers in worker order. The caller has fenced after
-    /// publishing work or returning the last search count.
-    fn kick_fenced(&self, targets: &[Unparker]) {
+    /// workers' unparkers in worker order, if `has_work` reports work a woken
+    /// worker could take. The caller has fenced after publishing work or
+    /// returning the last search count. `has_work` is called after that
+    /// fence, and only once no count is held and a worker is published idle,
+    /// so it costs nothing when no wake could follow.
+    fn kick_fenced(&self, targets: &[Unparker], has_work: impl Fn() -> bool) {
         loop {
             // A worker holding a count either finds the backlog or hands the
             // duty on when it returns the last count. The caller's fence
@@ -238,9 +270,10 @@ impl Idle {
                 return;
             }
 
-            // With no worker published idle, there is nobody to wake.
+            // With no worker published idle, there is nobody to wake, and
+            // without work, nothing to wake one for.
             let idle = self.set.load(Ordering::Relaxed);
-            if idle == 0 {
+            if idle == 0 || !has_work() {
                 return;
             }
 
@@ -541,7 +574,8 @@ impl<'a> Searcher<'a> {
     /// Return the held search count. Panics if the worker is still published.
     /// The caller holds exactly one count. A worker returning the last count
     /// was the one other workers relied on to find what they kicked, so it
-    /// fences and wakes a parked worker to carry on the search.
+    /// fences and wakes a parked worker to carry on the search if work
+    /// remains.
     #[inline(never)]
     fn end_search(&mut self) {
         // A published worker returns its count in its park. That park's last
@@ -554,18 +588,22 @@ impl<'a> Searcher<'a> {
 
         self.searching = false;
         let idle = self.idle;
+        let queues = self.queues;
 
         // Release publishes a successful steal's claim release and destination
         // tail before this worker can enter user code. Every count modification
         // is an RMW, so a later last return reads this release sequence and its
         // following fence acquires both queue updates. That fence can be in
-        // `Idle::kick`, `Idle::undo_claim`, or `Searcher::prepare_park`. If
-        // this is the last return, both updates already precede the kick's
-        // fence in this thread.
+        // `Idle::kick`, `Idle::kick_if`, `Idle::undo_claim`, or
+        // `Searcher::prepare_park`. `Idle::kick_if` reads the queues itself
+        // after it, so a finished thief's released claim never shows it a
+        // stale gap. If this is the last return, both updates already precede
+        // the kick's fence in this thread.
         if idle.searching.fetch_sub(1, Ordering::Release) == 1 {
             // That was the last count, so wake a parked worker, if any, to carry
-            // on the search.
-            idle.kick();
+            // on the search, but only for work that remains. A worker woken for
+            // nothing would only search and park again.
+            idle.kick_if(|| queues.has_work(0));
         }
     }
 
@@ -616,11 +654,13 @@ impl<'a> Searcher<'a> {
         // waiting. This look stops before the run queues, so it does not cover
         // a backlog whose kick the returned count suppressed. The last count is
         // handed on as a last return does, after the withdrawal so the wake
-        // cannot claim this worker. A claim's count stays held until the worker
+        // cannot claim this worker. This worker goes to take a global runnable,
+        // so the check counts only the others, and a global push wakes a worker
+        // regardless of counts. A claim's count stays held until the worker
         // returns it before any user code.
         if !queues.global().is_empty() {
             if !self.withdraw() && last {
-                idle.kick();
+                idle.kick_if(|| queues.has_work(1));
             }
             return Park::Run;
         }
@@ -896,6 +936,64 @@ pub mod tests {
             })
             .collect();
         (pool, parts)
+    }
+
+    /// The last count returned wakes a parked worker only if work remains:
+    /// none after a steal that left nothing stealable, one for a backlog queued
+    /// while the count was held.
+    ///
+    /// Worker two parks with nothing queued. Worker one holds a count while
+    /// worker zero queues two woken tasks, whose kick leaves them to that
+    /// count, and steals the older, leaving one, which a steal cannot take.
+    #[test]
+    fn test_last_return_wakes_only_for_work() {
+        for backlog in [false, true] {
+            let pool = pool(3);
+            let set = Tasks::new(3);
+            let (mut zero, mut one, two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
+            let (mut b, mut c) = (Searcher::new(&pool, 1), Searcher::new(&pool, 2));
+            assert_eq!(c.prepare_park(&two), Park::Wait);
+            assert!(!b.search(&mut one));
+
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                let (task, runnable) = task(&set);
+                pool.enqueue(&mut zero, runnable);
+                tasks.push(task);
+            }
+            assert!(b.search(&mut one));
+            assert_eq!((zero.len(), one.len()), (1, 1));
+
+            // Worker zero, still busy, may queue two more, which kick no one
+            // while worker one's count is held.
+            if backlog {
+                for _ in 0..2 {
+                    let (task, runnable) = task(&set);
+                    pool.enqueue(&mut zero, runnable);
+                    tasks.push(task);
+                }
+            }
+            let mailbox = pool.mailbox(2);
+            assert_eq!(notifications(&mailbox.unparker), 0);
+
+            // Worker one returns the last count before its poll, which wakes
+            // worker two only for the backlog.
+            b.leave_search();
+            assert_eq!(
+                notifications(&mailbox.unparker),
+                u32::from(backlog),
+                "backlog {backlog}"
+            );
+            c.finish_park();
+            c.leave_search();
+            assert_eq!(pool.idle().search_count(), 0);
+
+            zero.discard();
+            one.discard();
+            for task in tasks {
+                task.clear();
+            }
+        }
     }
 
     /// A push into the global queue claims the lowest published worker, and

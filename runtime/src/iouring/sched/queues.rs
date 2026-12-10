@@ -119,7 +119,14 @@ impl Global {
     /// Whether the mirrored length is zero, read without the lock.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len.load(Ordering::Acquire) == 0
+        self.len() == 0
+    }
+
+    /// The mirrored length, read without the lock. Acquire, so a length a
+    /// take stored shows the runnables it moved into the taker's run queue.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
     }
 
     /// Append `runnables` under one lock and store the new length before
@@ -251,6 +258,22 @@ impl Queues {
             .map(|offset| (start + offset) % workers)
             .filter(|&victim| victim != index as usize)
             .any(|victim| self.locals[victim].steal_into(ready) > 0)
+    }
+
+    /// Whether the global queue or a run queue, any worker's, holds work that
+    /// a woken worker could take: more than `mine` global runnables, which the
+    /// caller is about to take from, or a stealable backlog. The answer is a
+    /// snapshot.
+    ///
+    /// A take queues its share in the taker's run queue with neither a kick
+    /// nor a fence, so this reads the global queue's length first, as a look
+    /// does (see [`super::idle`]). A take stores the taker's run queue tail,
+    /// then the length with Release, under the global lock, so a length read
+    /// here with Acquire carries the tail of the share queued by the take
+    /// that left it, and of every earlier take. Read after the run queues, a
+    /// small length could follow a stale tail and miss that share.
+    pub fn has_work(&self, mine: usize) -> bool {
+        self.global.len() > mine || self.locals.iter().any(LocalQueue::is_stealable)
     }
 
     /// Whether a run queue other than worker `index`'s holds an unclaimed
