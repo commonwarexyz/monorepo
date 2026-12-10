@@ -1,29 +1,42 @@
 //! Checks a staged move of a running `discovery` network from the stock Ed25519 handshake to
-//! a multi-configuration [Sake], then to ML-DSA-65 keys, through the public API alone.
+//! a multi-configuration [Sake](commonware_stream::sake::Sake), then to ML-DSA-65 keys, through
+//! the public API alone.
 //!
 //! Discovery registers no addresses. A node learns them from address records that other nodes
-//! relay. A record signed by the key its name is verifies under the name alone. Any other carries
-//! its suite's scheme byte and a length-prefixed signature over the peer name, address, timestamp,
-//! and scheme byte; a receiver decodes it statelessly and verifies it against the suites it
-//! currently tracks for that `(name, scheme)` pair (skipping untracked pairs).
+//! relay. The suite a node tracks for a peer sets the format of that peer's records, as
+//! [Records::scheme](commonware_p2p::authenticated::discovery::Records::scheme) gives it:
 //!
-//! In [lookup](commonware_p2p::authenticated::lookup) no record is relayed, so two nodes may
-//! register different keys for a third peer that holds both. Here versions change node by node
-//! inside one peer set, and keys change at a peer set that every node registers alike. Each node
-//! registers the set that names the next keys early, below the set that keeps the current ones. So
-//! a node one set behind still accepts the next keys, and connected nodes learn each other's
-//! records under them before the set that keeps the current ones is evicted.
+//! ```text
+//!   scheme of the suite   record                         verified under
+//!   None                  keyed, signed over address     the key the name is
+//!                         and timestamp
+//!   Some(scheme)          named, carries the scheme      the one suite tracked for
+//!                         byte, signed over name,        (name, scheme), skipped if
+//!                         address, timestamp, and        none is tracked
+//!                         scheme byte
+//! ```
+//!
+//! Peers here are named by Ed25519 public keys, so a peer that tracks only suites without a
+//! scheme, such as a stock one, verifies every record it accepts under the name alone.
+//!
+//! Every node that registers a peer set registers the same members under the same suite for each,
+//! as both [lookup](commonware_p2p::authenticated::lookup) and discovery require. Nodes may track
+//! different set indices during a rollout. Upgraders change node by
+//! node, and suites change only at a new peer set. Each node registers the set that names the next
+//! keys early, below the set that keeps the current ones. So a node one set behind still accepts
+//! the next keys, and connected nodes learn each other's records under them before the set that
+//! keeps the current ones is evicted.
 //!
 //! Six peers hold an Ed25519 key and an ML-DSA-65 key. A joiner holds only an ML-DSA-65 key. Every
 //! peer bootstraps from peer 0, and peer 0 from peer 1:
 //!
 //! ```text
 //!   stage  peer sets                    who                    connections
-//!   0      0: by name                   all on stock           legacy
-//!   1      1: legacy with 0 and 1,      2..5 restart on        legacy with 0 and 1, current
-//!             current among 2..5        Multi                  among 2..5
-//!   2      1 as before, then            0, then 1, restart     current
-//!          2: current                   on Multi
+//!   0      0: legacy                    all on stock           legacy
+//!   1      1: legacy                    2..5 restart on        legacy
+//!                                       Multi
+//!   2      1 as before, then            0, then 1, restart     legacy, then current
+//!          2: current                   on Multi, then all
 //!   3      3: post-quantum,             all                    nothing opens or closes
 //!          4: current
 //!   4a     5, 6: post-quantum           0..2                   post-quantum among 0..2, the rest
@@ -40,32 +53,22 @@
 mod common;
 
 use common::{
-    Closed, Recorded, Stock, Suite, Used, current_suite, legacy_suite, port, post_quantum_suite,
-    replaced, rollout, stock, wait_for,
+    Closed, Recorded, Suite, Used, current_suite, legacy_suite, port, post_quantum_suite, replaced,
+    rollout, stock, wait_for,
 };
-use commonware_codec::Read;
 use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
 use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_macros::test_traced;
 use commonware_p2p::{
-    Manager as _, Receiver as _, Recipients, Sender as _,
+    Receiver as _, Recipients, Sender as _,
     authenticated::discovery::{self, Config, Network, Oracle},
 };
 use commonware_runtime::{
-    Clock, Handle, Metrics as _, Quota, Runner as _, Sink, Spawner as _, Stream, Supervisor as _,
-    deterministic,
+    Clock, Handle, IoBuf, Metrics as _, Quota, Runner as _, Sink, Spawner as _, Stream,
+    Supervisor as _, deterministic,
 };
-use commonware_stream::{
-    Upgrader,
-    cups::{self, Cups},
-    sake::{self, Sake},
-};
-use commonware_utils::{
-    NZU32, NZUsize,
-    ordered::{Map, Set},
-    sync::Mutex,
-    vec::NonEmptyVec,
-};
+use commonware_stream::{SakeCups, Upgrader};
+use commonware_utils::{NZU32, NZUsize, ordered::Map, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{
     collections::{HashMap, HashSet},
@@ -84,22 +87,29 @@ const MAX_MESSAGE_SIZE: u32 = 1_024;
 /// Period at which a connection sends a bit vector.
 const GOSSIP: Duration = Duration::from_secs(1);
 
-/// Name of a peer. Discovery names peers by public keys of one type. The suite a peer set
-/// registers for a name says whether the name is the key the peer holds or a label for another.
+/// Name of a peer. A suite without a scheme verifies records under the Ed25519 key the name is.
+/// A suite with one gives the ML-DSA-65 key that verifies them, and the name is a label for it.
 type Name = ed25519::PublicKey;
 
-/// Upgrader of a peer that moved to multi-configuration [Sake].
-type Rollout = Cups<Sake<Name>, ChaCha20Poly1305>;
+/// Upgrader of every peer. The stock upgrader holds one Ed25519 configuration and the one a peer
+/// moves to adds an ML-DSA-65 configuration.
+type Handshake = SakeCups<Name, ChaCha20Poly1305>;
+
+/// Address records an upgrader verified under the key a name is, as (local name, name of the
+/// record).
+type Keyed<U> = Arc<Mutex<Vec<(<U as Upgrader>::Name, <U as Upgrader>::Name)>>>;
 
 /// Upgrader that records what [Recorded] records, each dial that failed, and each address record
-/// it verified.
+/// it verified, under a suite or under the key a name is.
 #[derive(Clone)]
 struct Observed<U: Upgrader> {
     recorded: Recorded<U>,
     /// Dials that failed, as (local name, peer name, suite).
     failed: Used<U>,
-    /// Address records verified, as (local name, name of the record, suite).
+    /// Address records verified under a suite, as (local name, name of the record, suite).
     verified: Used<U>,
+    /// Address records verified under the key a name is.
+    keyed: Keyed<U>,
 }
 
 impl<U: Upgrader> Upgrader for Observed<U>
@@ -167,7 +177,7 @@ where
         I: Stream,
         O: Sink,
         B: FnOnce(U::Name) -> F + Send,
-        F: Future<Output = Option<NonEmptyVec<U::Suite>>> + Send,
+        F: Future<Output = Vec<U::Suite>> + Send,
     {
         self.recorded
             .listen(context, namespace, max_message_size, bouncer, stream, sink)
@@ -180,17 +190,11 @@ impl<U: discovery::Upgrader> discovery::Records<U::Name, U::Suite> for Observed<
 where
     U::Suite: Clone + Send + Sync + 'static,
 {
-    type Signature = U::Signature;
-
-    fn signature_cfg(&self, suite: &U::Suite) -> Option<<U::Signature as Read>::Cfg> {
-        self.recorded.inner.signature_cfg(suite)
-    }
-
     fn max_signature_size(&self) -> usize {
         self.recorded.inner.max_signature_size()
     }
 
-    fn sign(&self, suite: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<U::Signature> {
+    fn sign(&self, suite: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
         self.recorded.inner.sign(suite, namespace, message)
     }
 
@@ -200,7 +204,7 @@ where
         suite: &U::Suite,
         namespace: &[u8],
         message: &[u8],
-        signature: &U::Signature,
+        signature: &[u8],
     ) -> bool {
         let verified = self
             .recorded
@@ -217,8 +221,8 @@ where
         self.recorded.inner.scheme(suite)
     }
 
-    fn keyed_signature_cfg(&self) -> Option<<U::Signature as Read>::Cfg> {
-        self.recorded.inner.keyed_signature_cfg()
+    fn keyed_signature_size(&self) -> Option<usize> {
+        self.recorded.inner.keyed_signature_size()
     }
 
     fn verify_keyed(
@@ -226,35 +230,31 @@ where
         name: &U::Name,
         namespace: &[u8],
         message: &[u8],
-        signature: &U::Signature,
+        signature: &[u8],
     ) -> bool {
-        self.recorded
+        let verified = self
+            .recorded
             .inner
-            .verify_keyed(name, namespace, message, signature)
+            .verify_keyed(name, namespace, message, signature);
+        if verified {
+            self.keyed.lock().push((self.recorded.name(), name.clone()));
+        }
+        verified
     }
 }
-
-/// Handle that registers peer sets with a network on upgrader `U`.
-type OracleOf<U> = Oracle<<U as Upgrader>::Name, <U as Upgrader>::Suite>;
 
 /// Upgrader a peer runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
-    /// Stock upgrader at SAKE V0 and CUPS V0. It registers names alone.
+    /// [stock], with its Ed25519 configuration alone.
     Stock,
-    /// [Rollout]. It registers a [Suite] for each peer.
+    /// [rollout], with an ML-DSA-65 configuration too.
     Multi,
-}
-
-/// Handle that registers peer sets with one running peer.
-enum Manager {
-    Stock(OracleOf<Observed<Stock>>),
-    Multi(OracleOf<Observed<Rollout>>),
 }
 
 /// Running network of one peer.
 struct Node {
-    manager: Manager,
+    oracle: Oracle<Name, Suite>,
     tasks: Vec<Handle<()>>,
 }
 
@@ -284,30 +284,22 @@ struct World {
     stage: Arc<AtomicU8>,
     /// Deliveries as (stage, sender, recipient).
     delivered: Arc<Mutex<HashSet<(u8, Name, Name)>>>,
-    /// Dials each peer on [Rollout] started.
-    dialed: Used<Rollout>,
-    /// Dials each peer on [Rollout] started that failed.
-    failed: Used<Rollout>,
-    /// Address records each peer on [Rollout] verified.
-    verified: Used<Rollout>,
-    used: Used<Rollout>,
-    closed: Closed<Rollout>,
-    stock_dialed: Used<Stock>,
-    /// Address records each stock peer verified.
-    stock_verified: Used<Stock>,
-    stock_used: Used<Stock>,
-    stock_closed: Closed<Stock>,
+    /// Dials each peer started.
+    dialed: Used<Handshake>,
+    /// Dials each peer started that failed.
+    failed: Used<Handshake>,
+    /// Address records each peer verified under a suite.
+    verified: Used<Handshake>,
+    /// Address records each peer verified under the key a name is.
+    keyed: Keyed<Handshake>,
+    used: Used<Handshake>,
+    closed: Closed<Handshake>,
 }
 
 impl World {
-    /// Returns the number of handshakes completed and connections closed on either upgrader.
-    fn activity(&self) -> [usize; 4] {
-        [
-            self.used.lock().len(),
-            self.closed.lock().len(),
-            self.stock_used.lock().len(),
-            self.stock_closed.lock().len(),
-        ]
+    /// Returns the number of handshakes completed and connections closed.
+    fn activity(&self) -> [usize; 2] {
+        [self.used.lock().len(), self.closed.lock().len()]
     }
 }
 
@@ -319,7 +311,7 @@ fn launch<U>(
     upgrader: U,
     port: u16,
     bootstrapper: (Name, SocketAddr, U::Suite),
-) -> (OracleOf<U>, Vec<Handle<()>>)
+) -> (Oracle<Name, U::Suite>, Vec<Handle<()>>)
 where
     U: discovery::Upgrader<Name = Name>,
     U::Suite: discovery::Suite,
@@ -370,7 +362,9 @@ where
 }
 
 /// Starts the peer at `index` on the upgrader its level calls for, on the port of peer set `set`.
-/// Peer 0 bootstraps from peer 1 and every other peer from peer 0, at its current address.
+/// Peer 0 bootstraps from peer 1 and every other peer from peer 0, at its current address. A peer
+/// started from set 7 on reaches its bootstrapper under the post-quantum suite and any other under
+/// the legacy suite.
 fn start(
     context: &deterministic::Context,
     world: &World,
@@ -378,10 +372,16 @@ fn start(
     index: usize,
     set: u64,
 ) {
-    let bootstrapper_index = if index == 0 { 1 } else { 0 };
-    let bootstrapper_name = peers[bootstrapper_index].name.clone();
-    let bootstrapper_addr = peers[bootstrapper_index].address();
-    let bootstrapper_pq = post_quantum_suite(peers[bootstrapper_index].key.public_key());
+    let bootstrapper = &peers[if index == 0 { 1 } else { 0 }];
+    let bootstrapper = (
+        bootstrapper.name.clone(),
+        bootstrapper.address(),
+        if set >= 7 {
+            post_quantum_suite(bootstrapper.key.public_key())
+        } else {
+            legacy_suite()
+        },
+    );
     let peer = &mut peers[index];
     peer.set = set;
     peer.port = port(set, index);
@@ -389,53 +389,27 @@ fn start(
         .child("peer")
         .with_attribute("index", index)
         .with_attribute("set", set);
-    let (manager, tasks) = match peer.level {
-        Level::Stock => {
-            let signer = peer
-                .ed25519
+    let inner = match peer.level {
+        Level::Stock => stock(
+            peer.ed25519
                 .clone()
-                .expect("stock peer must have an Ed25519 key");
-            let upgrader = Observed {
-                recorded: Recorded {
-                    inner: stock(signer, sake::Version::V0, cups::Version::V0),
-                    dialed: world.stock_dialed.clone(),
-                    used: world.stock_used.clone(),
-                    closed: world.stock_closed.clone(),
-                },
-                // No check reads the failed dials of a stock peer.
-                failed: Default::default(),
-                verified: world.stock_verified.clone(),
-            };
-            let bootstrapper = (
-                bootstrapper_name,
-                bootstrapper_addr,
-                Suite::keyed::<Name, _>(sake::X25519),
-            );
-            let (oracle, tasks) = launch(context, world, upgrader, peer.port, bootstrapper);
-            (Manager::Stock(oracle), tasks)
-        }
-        Level::Multi => {
-            let upgrader = Observed {
-                recorded: Recorded {
-                    inner: rollout(peer.name.clone(), peer.ed25519.clone(), peer.key.clone()),
-                    dialed: world.dialed.clone(),
-                    used: world.used.clone(),
-                    closed: world.closed.clone(),
-                },
-                failed: world.failed.clone(),
-                verified: world.verified.clone(),
-            };
-            let bootstrapper_suite = if set >= 7 {
-                bootstrapper_pq
-            } else {
-                legacy_suite()
-            };
-            let bootstrapper = (bootstrapper_name, bootstrapper_addr, bootstrapper_suite);
-            let (oracle, tasks) = launch(context, world, upgrader, peer.port, bootstrapper);
-            (Manager::Multi(oracle), tasks)
-        }
+                .expect("stock peer must have an Ed25519 key"),
+        ),
+        Level::Multi => rollout(peer.name.clone(), peer.ed25519.clone(), peer.key.clone()),
     };
-    peer.node = Some(Node { manager, tasks });
+    let upgrader = Observed {
+        recorded: Recorded {
+            inner,
+            dialed: world.dialed.clone(),
+            used: world.used.clone(),
+            closed: world.closed.clone(),
+        },
+        failed: world.failed.clone(),
+        verified: world.verified.clone(),
+        keyed: world.keyed.clone(),
+    };
+    let (oracle, tasks) = launch(context, world, upgrader, peer.port, bootstrapper);
+    peer.node = Some(Node { oracle, tasks });
 }
 
 /// Stops the peer at `index` and starts it again on `level`, on the port of peer set `set`.
@@ -461,53 +435,33 @@ fn members(peers: &[Peer], set: u64) -> Vec<usize> {
     (0..count.min(peers.len())).collect()
 }
 
-/// Returns the suite the peer at `local` registers for the peer at `peer` in peer set `set`.
-///
-/// Set 1 gives a pair the current suite if both ran [Rollout] when it was first registered, and the
-/// legacy suite otherwise. A stock node registers names alone there, which gives the same keys and
-/// versions as the legacy suite. Every other set gives every peer the same suite on every node:
+/// Returns the suite every node registers for the peer at `peer` in peer set `set`:
 ///
 /// ```text
 ///   set           suite
-///   1             legacy, or current between two of peers 2..5
+///   0, 1          legacy
 ///   2, 4          current
 ///   3, 5 and up   post-quantum
 /// ```
-fn suite(peers: &[Peer], set: u64, local: usize, peer: usize) -> Suite {
+fn suite(peers: &[Peer], set: u64, peer: usize) -> Suite {
     match set {
-        1 if (2..6).contains(&local) && (2..6).contains(&peer) => current_suite(),
-        1 => legacy_suite(),
+        0 | 1 => legacy_suite(),
         2 | 4 => current_suite(),
-        3 | 5.. => post_quantum_suite(peers[peer].key.public_key()),
-        _ => panic!("set 0 registers names alone"),
+        _ => post_quantum_suite(peers[peer].key.public_key()),
     }
 }
 
-/// Registers peer set `set` with the peer at `index`: names alone on the stock upgrader, a name and
-/// a suite on [Rollout].
+/// Registers peer set `set` with the peer at `index`, with the members and suites every node
+/// registers for it.
 fn register(peers: &mut [Peer], index: usize, set: u64) {
-    let members = members(peers, set);
-    let names: Vec<_> = members
-        .iter()
-        .map(|&peer| peers[peer].name.clone())
+    let suites: Vec<_> = members(peers, set)
+        .into_iter()
+        .map(|peer| (peers[peer].name.clone(), suite(peers, set, peer)))
         .collect();
-    let node = peers[index].node.as_ref().expect("peer must be running");
-    let suites: Vec<_> = match node.manager {
-        Manager::Stock(_) => Vec::new(),
-        Manager::Multi(_) => members
-            .iter()
-            .map(|&peer| (peers[peer].name.clone(), suite(peers, set, index, peer)))
-            .collect(),
-    };
     let node = peers[index].node.as_mut().expect("peer must be running");
-    match &mut node.manager {
-        Manager::Stock(oracle) => {
-            let _ = oracle.track(set, Set::try_from(names).unwrap());
-        }
-        Manager::Multi(oracle) => {
-            let _ = oracle.track_suites(set, Map::try_from(suites).unwrap());
-        }
-    }
+    let _ = node
+        .oracle
+        .track_suites(set, Map::try_from(suites).unwrap());
 }
 
 /// Registers peer set `set` with each peer in `indices`.
@@ -569,9 +523,9 @@ fn logged(
         .any(|(l, p, s)| *l == names[local] && *p == names[peer] && s == suite)
 }
 
-/// Checks every handshake a peer on [Rollout] completed from log position `since`. Each ran under the
-/// suite `expect` gives its pair, and none completed for a pair it gives none. Each peer in
-/// `started` completed one with every other running peer.
+/// Checks every handshake a peer completed from log position `since`. Each ran under the suite
+/// `expect` gives its pair, and none completed for a pair it gives none. Each peer in `started`
+/// completed one with every other running peer.
 fn check(
     world: &World,
     peers: &[Peer],
@@ -603,7 +557,7 @@ fn check(
 }
 
 /// Lets several gossip periods pass and checks that no handshake completed and no connection
-/// closed meanwhile, on either upgrader.
+/// closed meanwhile.
 async fn quiet(context: &deterministic::Context, world: &World) {
     let before = world.activity();
     context.sleep(GOSSIP * 5).await;
@@ -683,8 +637,7 @@ fn check_opened(
     }
 }
 
-/// Returns the connections of peers on [Rollout] that closed from log position `closes`, as
-/// (local, peer, suite).
+/// Returns the connections that closed from log position `closes`, as (local, peer, suite).
 fn closed_since(world: &World, names: &[Name], closes: usize) -> Vec<(usize, usize, Suite)> {
     let position = |name: &Name| names.iter().position(|n| n == name).unwrap();
     world.closed.lock()[closes..]
@@ -694,7 +647,7 @@ fn closed_since(world: &World, names: &[Name], closes: usize) -> Vec<(usize, usi
 }
 
 /// Checks that each running peer holds one connection to every other, counted from the
-/// handshakes and closes of both upgraders.
+/// handshakes and closes.
 fn one_connection(world: &World, peers: &[Peer]) {
     let running = running(peers);
     for &a in &running {
@@ -709,25 +662,13 @@ fn one_connection(world: &World, peers: &[Peer]) {
                 .lock()
                 .iter()
                 .filter(|(l, p, _)| pair(l, p))
-                .count()
-                + world
-                    .stock_used
-                    .lock()
-                    .iter()
-                    .filter(|(l, p, _)| pair(l, p))
-                    .count();
+                .count();
             let shut = world
                 .closed
                 .lock()
                 .iter()
                 .filter(|(l, p, _, _)| pair(l, p))
-                .count()
-                + world
-                    .stock_closed
-                    .lock()
-                    .iter()
-                    .filter(|(l, p, _, _)| pair(l, p))
-                    .count();
+                .count();
             assert_eq!(
                 opened - shut,
                 1,
@@ -824,7 +765,8 @@ fn staged_rollout_keeps_peers_connected() {
         let post_quantum = |peer: usize| post_quantum_suite(keys[peer].clone());
         let log = || (world.used.lock().len(), world.closed.lock().len());
 
-        // Stage 0: peers 0 to 5 start on the stock upgrader and register set 0 by name.
+        // Stage 0: peers 0 to 5 start on the stock upgrader and register set 0 under the legacy
+        // suite.
         for index in [1, 0, 2, 3, 4, 5] {
             start(&context, &world, &mut peers, index, 0);
         }
@@ -842,51 +784,43 @@ fn staged_rollout_keeps_peers_connected() {
             "stock peers must never receive NamedPeers"
         );
 
-        // Stage 1: peers 2 to 5 restart on Multi and register set 1. They connect to peers 0 and 1
-        // under the legacy suite and to each other under the current one.
+        // Stage 1: peers 2 to 5 restart on Multi and register set 1, which keeps the legacy suite
+        // for every peer. They reconnect to every peer under it.
         let ((since, _), opened) = (log(), received(&context, &peers, "greeting"));
-        let verified = (
-            world.verified.lock().len(),
-            world.stock_verified.lock().len(),
-        );
+        let keyed = world.keyed.lock().len();
         for index in 2..6 {
             restart(&context, &world, &mut peers, index, Level::Multi, 1);
         }
         track(&mut peers, 0..6, 1);
         settle(&context, &world, &peers, 1).await;
-        check(&world, &peers, since, &[2, 3, 4, 5], |local, peer| {
-            Some(suite(&peers, 1, local, peer))
+        check(&world, &peers, since, &[2, 3, 4, 5], |_, _| {
+            Some(legacy_suite())
         });
         check_opened(&context, &peers, &opened, |local, peer| {
             local >= 2 || peer >= 2
         });
         one_connection(&world, &peers);
 
-        // Stock and Multi peers verify each other's records, which carry the same keys under
-        // different versions.
+        // Stock and Multi peers verify each other's records, greeted or relayed, under the keys
+        // their names are.
         {
-            let stock_verified = &world.stock_verified.lock()[verified.1..];
-            assert!(
-                stock_verified
+            let keyed = &world.keyed.lock()[keyed..];
+            let verifies = |local: usize, peer: usize| {
+                keyed
                     .iter()
-                    .any(|(local, peer, _)| index(&peers, local) < 2 && index(&peers, peer) >= 2),
+                    .any(|(l, p)| *l == names[local] && *p == names[peer])
+            };
+            assert!(
+                (0..2).any(|local| (2..6).any(|peer| verifies(local, peer))),
                 "a stock peer must verify a record of a Multi peer"
             );
-            let multi_verified = &world.verified.lock()[verified.0..];
             assert!(
-                (2..6).any(|local| (0..2).any(|peer| logged(
-                    multi_verified,
-                    &names,
-                    local,
-                    peer,
-                    &legacy_suite()
-                ))),
-                "a Multi peer must verify a record of a stock peer under the legacy suite"
+                (2..6).any(|local| (0..2).any(|peer| verifies(local, peer))),
+                "a Multi peer must verify a record of a stock peer"
             );
         }
 
-        // Stock and Multi peers gossip under views of set 1 that differ in versions alone, and
-        // nothing opens or closes.
+        // Stock and Multi peers gossip under the same view of set 1, and nothing opens or closes.
         let (stock, multi) = ([0, 1], [2, 3, 4, 5]);
         let gossip = |peers: &[Peer]| {
             let bit_vecs = received(&context, peers, "bit_vec");
@@ -908,9 +842,8 @@ fn staged_rollout_keeps_peers_connected() {
             "stock peers must never receive NamedPeers while gossiping with Multi peers"
         );
 
-        // Stage 2: peer 0 restarts on Multi and registers set 1 as it did on the stock upgrader,
-        // under the legacy suite for every peer. It reaches its bootstrapper, peer 1, still on the
-        // stock upgrader.
+        // Stage 2: peer 0 restarts on Multi and registers set 1 as it did on the stock upgrader.
+        // It reaches its bootstrapper, peer 1, still on the stock upgrader.
         let ((since, _), opened) = (log(), received(&context, &peers, "greeting"));
         restart(&context, &world, &mut peers, 0, Level::Multi, 2);
         register(&mut peers, 0, 1);
@@ -949,7 +882,7 @@ fn staged_rollout_keeps_peers_connected() {
         // Every peer registers set 2, under the current suite for every peer. Each legacy
         // connection is replaced under the current suite.
         let (start_of_stage, opened) = (log(), received(&context, &peers, "greeting"));
-        let legacy = |local: usize, peer: usize| local < 2 || peer < 2;
+        let every = |_: usize, _: usize| true;
         track(&mut peers, 0..6, 2);
         replace(
             &context,
@@ -958,19 +891,22 @@ fn staged_rollout_keeps_peers_connected() {
             start_of_stage,
             &legacy_suite(),
             |_| current_suite(),
-            legacy,
+            every,
         )
         .await;
         settle(&context, &world, &peers, 4).await;
-        check(&world, &peers, start_of_stage.0, &[], |local, peer| {
-            legacy(local, peer).then(current_suite)
+        check(&world, &peers, start_of_stage.0, &[], |_, _| {
+            Some(current_suite())
         });
-        check_opened(&context, &peers, &opened, legacy);
+        check_opened(&context, &peers, &opened, every);
         one_connection(&world, &peers);
 
         // Stage 3: every peer registers set 3, naming the ML-DSA-65 keys, and then set 4, which
-        // keeps the current suite as the one to dial under. Before any connection moves, each
-        // peer verifies a record of every other under its post-quantum suite. Nothing opens or
+        // keeps the current suite as the one to dial under. A node dials a peer under the suite
+        // of the latest set naming it, so set 3 registered alone would move every connection to
+        // the post-quantum suite and set 4 would move it back. Both are registered with no await
+        // between them, so every tracker holds set 4 before any peer dials again. Each peer
+        // verifies a record of every other under its post-quantum suite, and nothing opens or
         // closes.
         let (before, verified) = (log(), world.verified.lock().len());
         track(&mut peers, 0..6, 3);
@@ -1106,7 +1042,7 @@ fn staged_rollout_keeps_peers_connected() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(handshakes(2, 0).first(), Some(&legacy_suite()));
-        assert_eq!(handshakes(2, 3).first(), Some(&current_suite()));
+        assert_eq!(handshakes(2, 3).first(), Some(&legacy_suite()));
         assert_eq!(handshakes(0, 1).first(), Some(&legacy_suite()));
         assert_eq!(handshakes(0, 1).last(), Some(&post_quantum(1)));
         assert_eq!(handshakes(4, 0).last(), Some(&post_quantum(0)));

@@ -6,7 +6,7 @@ use crate::{
 };
 use commonware_runtime::{Clock, Sink, Stream};
 use commonware_stream::Upgrader;
-use commonware_utils::{sync::Mutex, vec::NonEmptyVec};
+use commonware_utils::sync::Mutex;
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -76,18 +76,43 @@ impl Connections {
 #[derive(Clone)]
 pub struct Observed {
     inner: Handshake,
-    network: Network,
+    suites: Arc<BTreeMap<PublicKey, [(Suite, Era); Era::ALL.len()]>>,
     connections: Connections,
 }
 
 impl Observed {
     /// Returns an upgrader that runs `inner` and records its connections in `connections`.
-    pub const fn new(inner: Handshake, network: Network, connections: Connections) -> Self {
+    pub fn new(inner: Handshake, network: &Network, connections: Connections) -> Self {
+        let suites = network
+            .peers()
+            .map(|peer| {
+                (
+                    peer.identity.name.clone(),
+                    Era::ALL.map(|era| (peer.identity.suite(era), era)),
+                )
+            })
+            .collect();
         Self {
             inner,
-            network,
+            suites: Arc::new(suites),
             connections,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn era(&self, peer: &PublicKey, suite: &Suite) -> Option<Era> {
+        Self::lookup_era(&self.suites, peer, suite)
+    }
+
+    fn lookup_era(
+        suites: &BTreeMap<PublicKey, [(Suite, Era); Era::ALL.len()]>,
+        peer: &PublicKey,
+        suite: &Suite,
+    ) -> Option<Era> {
+        suites
+            .get(peer)?
+            .iter()
+            .find_map(|(candidate, era)| (candidate == suite).then_some(*era))
     }
 }
 
@@ -121,7 +146,7 @@ impl Upgrader for Observed {
     {
         let Self {
             inner,
-            network,
+            suites,
             connections,
         } = self;
         let local = inner.name();
@@ -136,7 +161,7 @@ impl Upgrader for Observed {
                 sink,
             )
             .await?;
-        let era = network.era(&peer, &suite);
+        let era = Self::lookup_era(&suites, &peer, &suite);
         connections.record(local, peer, suite, era);
         Ok(connection)
     }
@@ -155,18 +180,18 @@ impl Upgrader for Observed {
         I: Stream,
         O: Sink,
         B: FnOnce(PublicKey) -> F + Send,
-        F: Future<Output = Option<NonEmptyVec<Suite>>> + Send,
+        F: Future<Output = Vec<Suite>> + Send,
     {
         let Self {
             inner,
-            network,
+            suites,
             connections,
         } = self;
         let local = inner.name();
         let (peer, suite, sender, receiver) = inner
             .listen(context, namespace, max_message_size, bouncer, stream, sink)
             .await?;
-        let era = network.era(&peer, &suite);
+        let era = Self::lookup_era(&suites, &peer, &suite);
         connections.record(local, peer.clone(), suite.clone(), era);
         Ok((peer, suite, sender, receiver))
     }

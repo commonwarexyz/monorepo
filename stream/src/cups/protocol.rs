@@ -10,7 +10,7 @@ use commonware_macros::boxed;
 use commonware_runtime::{
     BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
 };
-use commonware_utils::{Widen, vec::NonEmptyVec};
+use commonware_utils::Widen;
 use rand_core::CryptoRng;
 use std::{future::Future, marker::PhantomData};
 use thiserror::Error;
@@ -107,6 +107,38 @@ pub enum Version {
     V1,
 }
 
+impl Version {
+    /// Returns the size of the header that precedes a record carrying `len` payload bytes sealed
+    /// by `C`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len` exceeds the largest record payload, `u32::MAX` minus the tag size.
+    pub fn header_len<C: Cipher>(self, len: usize) -> usize {
+        let len = u32::try_from(len)
+            .ok()
+            .filter(|len| *len <= max_size::<C>())
+            .expect("payload exceeds stream limit");
+        match self {
+            Self::V0 => UInt(len + tag_size::<C>()).encode_size(),
+            Self::V1 => v1_header_size::<C>(),
+        }
+    }
+
+    /// Returns the encoded size of a record carrying `len` payload bytes sealed by `C`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len` exceeds the largest record payload, `u32::MAX` minus the tag size, or if
+    /// the record size does not fit in a `usize`.
+    pub fn record_len<C: Cipher>(self, len: usize) -> usize {
+        self.header_len::<C>(len)
+            .checked_add(len)
+            .and_then(|size| size.checked_add(<C::Tag as FixedSize>::SIZE))
+            .expect("record size exceeds usize")
+    }
+}
+
 impl From<Version> for Mode {
     fn from(version: Version) -> Self {
         match version {
@@ -122,27 +154,19 @@ pub struct Suite<H> {
     /// Suite of the handshake to run with the peer.
     pub handshake: H,
 
-    /// Record version to run with the peer, or `None` for the configured version.
-    pub version: Option<Version>,
+    /// Record version to run with the peer.
+    pub version: Version,
 }
 
 impl<H> Suite<H> {
-    /// Returns a suite that runs `handshake` with the configured record version.
-    pub const fn new(handshake: H) -> Self {
-        Self {
-            handshake,
-            version: None,
-        }
-    }
-
-    /// Sets the record version to run with the peer.
-    pub const fn with_version(mut self, version: Version) -> Self {
-        self.version = Some(version);
-        self
+    /// Returns a suite that runs `handshake` with record `version`.
+    pub const fn new(handshake: H, version: Version) -> Self {
+        Self { handshake, version }
     }
 }
 
-/// [Upgrader] that runs handshake `H`, then exchanges records of one [Version] sealed by `C`.
+/// [Upgrader] that runs handshake `H`, then exchanges records of the [Version] named by the
+/// peer's [Suite], sealed by `C`.
 ///
 /// Its [Suite] pairs the handshake's suite with the record version to run with one peer. A
 /// listener cannot tell apart two accepted suites whose handshake suites run the same handshake,
@@ -151,9 +175,6 @@ impl<H> Suite<H> {
 pub struct Cups<H, C> {
     /// Handshake used to authenticate peers and agree on a secret transcript.
     pub handshake: H,
-
-    /// Version used for key derivation and record framing with a peer whose suite names none.
-    version: Version,
 
     // `fn() -> C` keeps `Cups` `Send` and `Sync` for any `C`.
     _cipher: PhantomData<fn() -> C>,
@@ -164,18 +185,16 @@ impl<H: Clone, C> Clone for Cups<H, C> {
     fn clone(&self) -> Self {
         Self {
             handshake: self.handshake.clone(),
-            version: self.version,
             _cipher: PhantomData,
         }
     }
 }
 
 impl<H, C> Cups<H, C> {
-    /// Runs `handshake`, then exchanges `version` records sealed by `C`.
-    pub const fn new(handshake: H, version: Version) -> Self {
+    /// Runs `handshake`, then exchanges records sealed by `C`.
+    pub const fn new(handshake: H) -> Self {
         Self {
             handshake,
-            version,
             _cipher: PhantomData,
         }
     }
@@ -198,37 +217,6 @@ impl<H, C: Cipher> Cups<H, C> {
     ///
     /// Version 0 prefixes count the tag, so the payload and tag must fit in a `u32`.
     pub const MAX_SIZE: u32 = max_size::<C>();
-
-    /// Returns the size of the header that precedes a record carrying `len` payload bytes at the
-    /// configured version.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `len` exceeds the largest record payload, `u32::MAX` minus the tag size.
-    pub fn header_len(&self, len: usize) -> usize {
-        let len = u32::try_from(len)
-            .ok()
-            .filter(|len| *len <= Self::MAX_SIZE)
-            .expect("payload exceeds stream limit");
-        match self.version {
-            Version::V0 => UInt(len + tag_size::<C>()).encode_size(),
-            Version::V1 => v1_header_size::<C>(),
-        }
-    }
-
-    /// Returns the encoded size of a record carrying `len` payload bytes at the configured
-    /// version.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `len` exceeds the largest record payload, `u32::MAX` minus the tag size, or if the
-    /// record size does not fit in a `usize`.
-    pub fn record_len(&self, len: usize) -> usize {
-        self.header_len(len)
-            .checked_add(len)
-            .and_then(|size| size.checked_add(<C::Tag as FixedSize>::SIZE))
-            .expect("record size exceeds usize")
-    }
 
     /// Splits the derived ciphers into the sender and receiver halves of a connection.
     const fn split<I: Stream, O: Sink>(
@@ -292,7 +280,6 @@ where
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
-        let version = suite.version.unwrap_or(self.version);
         let transcript = self
             .handshake
             .dial(
@@ -304,9 +291,9 @@ where
                 &mut sink,
             )
             .await?;
-        let (recv, send) = Self::ciphers(transcript, version);
+        let (recv, send) = Self::ciphers(transcript, suite.version);
         Ok(Self::split(
-            version,
+            suite.version,
             send,
             recv,
             stream,
@@ -338,7 +325,7 @@ where
         I: Stream,
         O: Sink,
         B: FnOnce(Self::Name) -> F + Send,
-        F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
+        F: Future<Output = Vec<Self::Suite>> + Send,
     {
         assert!(
             max_message_size <= Self::MAX_SIZE,
@@ -347,17 +334,18 @@ where
 
         // Attach each accepted suite's record version to its handshake suite. The handshake
         // returns the version attached to the suite it ran.
-        let configured = self.version;
         let bouncer = move |peer| async move {
-            let accepted: Option<NonEmptyVec<Self::Suite>> = bouncer(peer).await;
-            accepted.map(|suites| suites.map_into(|suite| (suite.handshake, suite.version)))
+            bouncer(peer)
+                .await
+                .into_iter()
+                .map(|suite| (suite.handshake, suite.version))
+                .collect()
         };
         let (peer, handshake, version, transcript) = self
             .handshake
             .listen(context, namespace, bouncer, &mut stream, &mut sink)
             .await?;
         let suite = Suite { handshake, version };
-        let version = suite.version.unwrap_or(configured);
         let (send, recv) = Self::ciphers(transcript, version);
         let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);
         Ok((peer, suite, sender, receiver))
@@ -440,7 +428,7 @@ impl<C: Cipher, O: Sink> Sender<C, O> {
     /// The returned size includes the header, ciphertext, and AEAD tags.
     fn encrypted_frame_len(&self, len: usize) -> Result<usize, Error> {
         validate_frame_len(len, self.max_message_size)?;
-        Ok(Cups::<(), C>::new((), self.version).record_len(len))
+        Ok(self.version.record_len::<C>(len))
     }
 
     /// Appends one encrypted frame carrying `bufs` to `buf`.
@@ -621,7 +609,7 @@ mod test {
     use commonware_cryptography::{ChaCha20Poly1305, transcript::Version as TranscriptVersion};
     use commonware_math::algebra::Random;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
-    use commonware_utils::{TestRng, non_empty_vec};
+    use commonware_utils::TestRng;
     use futures::FutureExt as _;
 
     /// Message limit, in bytes, of the test senders and receivers.
@@ -684,14 +672,15 @@ mod test {
             I: Stream,
             O: Sink,
             B: FnOnce(Self::Name) -> F + Send,
-            F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
+            F: Future<Output = Vec<(Self::Suite, T)>> + Send,
             T: Send,
         {
             assert_eq!(namespace, b"application");
-            let Some(accepted) = bouncer(()).await else {
+            let mut accepted = bouncer(()).await;
+            if accepted.is_empty() {
                 return Err(std::io::Error::other("rejected"));
-            };
-            let ((), value) = accepted.into_vec().swap_remove(0);
+            }
+            let ((), value) = accepted.swap_remove(0);
             Ok(((), (), value, self.transcript(namespace)?))
         }
     }
@@ -743,7 +732,7 @@ mod test {
                     // Establish both CUPS roles from the same handshake transcript.
                     let (dial_sink, listen_stream) = mocks::Channel::init();
                     let (listen_sink, dial_stream) = mocks::Channel::init();
-                    let cups = Cups::<_, RecordCipher>::new(TestHandshake(Some(framing)), version);
+                    let cups = Cups::<_, RecordCipher>::new(TestHandshake(Some(framing)));
                     let (mut dial_sender, mut dial_receiver) = cups
                         .clone()
                         .dial(
@@ -751,10 +740,7 @@ mod test {
                             b"application",
                             64,
                             (),
-                            Suite {
-                                handshake: (),
-                                version: None,
-                            },
+                            Suite::new((), version),
                             dial_stream,
                             dial_sink,
                         )
@@ -765,12 +751,7 @@ mod test {
                             context.child("listen"),
                             b"application",
                             64,
-                            |_| async {
-                                Some(non_empty_vec![Suite {
-                                    handshake: (),
-                                    version: None,
-                                }])
-                            },
+                            |_| async move { vec![Suite::new((), version)] },
                             listen_stream,
                             listen_sink,
                         )
@@ -792,7 +773,7 @@ mod test {
     fn test_custom_handshake() {
         deterministic::Runner::default().start(|context| async move {
             for version in [Version::V0, Version::V1] {
-                let cups = Cups::<_, RecordCipher>::new(TestHandshake(None), version);
+                let cups = Cups::<_, RecordCipher>::new(TestHandshake(None));
 
                 // Dialing runs the handshake with the application namespace and returns its error.
                 let (sink, stream) = mocks::Channel::init();
@@ -803,10 +784,7 @@ mod test {
                             b"application",
                             1,
                             (),
-                            Suite {
-                                handshake: (),
-                                version: None
-                            },
+                            Suite::new((), version),
                             stream,
                             sink
                         )
@@ -821,12 +799,7 @@ mod test {
                         context.child("listen"),
                         b"application",
                         1,
-                        |_| async {
-                            Some(non_empty_vec![Suite {
-                                handshake: (),
-                                version: None,
-                            }])
-                        },
+                        |_| async move { vec![Suite::new((), version)] },
                         stream,
                         sink
                     )
@@ -902,7 +875,7 @@ mod test {
                     };
                     expected.extend(sealed(&mut cipher, message));
                     assert_eq!(
-                        TestCups::new((), version).record_len(message.len()),
+                        version.record_len::<RecordCipher>(message.len()),
                         expected.len()
                     );
                     assert_eq!(
@@ -924,7 +897,7 @@ mod test {
     #[test]
     #[should_panic(expected = "payload exceeds stream limit")]
     fn test_header_len_rejects_oversized_payload() {
-        TestCups::new((), Version::V1).header_len(Widen::<usize>::widen(u32::MAX));
+        Version::V1.header_len::<RecordCipher>(Widen::<usize>::widen(u32::MAX));
     }
 
     /// Checks that a version 0 receiver reports the payload length of an oversized record, which

@@ -77,7 +77,7 @@ where
 
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::Name, U::Suite, U::Signature>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         router: router::Mailbox<U::Name>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, router))
@@ -85,7 +85,7 @@ where
 
     async fn run(
         mut self,
-        tracker: tracker::Mailbox<U::Name, U::Suite, U::Signature>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         router: router::Mailbox<U::Name>,
     ) {
         select_loop! {
@@ -134,7 +134,7 @@ where
                                     },
                                 );
 
-                                // Get greeting from tracker (returns None if not eligible)
+                                // Get greeting from tracker (returns None if the tracker refuses the connection)
                                 let Some(greeting) = tracker
                                     .connect(peer.clone(), suite.clone(), peer_mailbox, is_dialer)
                                     .await
@@ -161,10 +161,6 @@ where
                                     debug!(?peer, "router shut down during peer setup");
                                     return;
                                 };
-                                if peer_actor.is_killed() {
-                                    debug!(?peer, "peer killed during router setup");
-                                    return;
-                                }
 
                                 // Let the tracker close the connection this one replaces, now
                                 // that the router has installed this one
@@ -203,7 +199,6 @@ mod tests {
         channels::Channels, data::EncodedData, discovery::types, relay::Relay, router::Messenger,
     };
     use commonware_actor::{Feedback, Unreliable, mailbox};
-    use commonware_codec::{Decode, Encode, FixedSize};
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer as _,
         ed25519::{PrivateKey, PublicKey, Signature as Ed25519Signature},
@@ -213,10 +208,10 @@ mod tests {
     use commonware_stream::{
         SakeCups, SakeCupsSuite, Upgrader,
         cups::{self, Cups},
-        sake::{self, Sake, Signature},
+        sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZUsize, SystemTimeExt, channel::oneshot, non_empty_vec, ordered::Map};
+    use commonware_utils::{NZUsize, SystemTimeExt, channel::oneshot, ordered::Map};
     use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -228,7 +223,7 @@ mod tests {
     const IP_NAMESPACE: &[u8] = b"test_discovery_spawner_actor_IP";
     const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 
-    /// Time a peer waits between two reservations under the same suite.
+    /// Time a peer waits between two reservations.
     const COOLDOWN: Duration = Duration::from_millis(200);
 
     type TestUpgrader = SakeCups<PublicKey, ChaCha20Poly1305>;
@@ -237,12 +232,8 @@ mod tests {
     type Receiver = <TestUpgrader as Upgrader>::Receiver<mocks::Stream, mocks::Sink>;
     type Connection = (Sender, Receiver);
 
-    fn sign(signer: &PrivateKey, namespace: &[u8], message: &[u8]) -> Signature {
-        Signature::decode_cfg(
-            signer.sign(namespace, message).encode(),
-            &Ed25519Signature::SIZE,
-        )
-        .unwrap()
+    fn sign(signer: &PrivateKey, namespace: &[u8], message: &[u8]) -> Ed25519Signature {
+        signer.sign(namespace, message)
     }
 
     fn upgrader(signer: PrivateKey) -> TestUpgrader {
@@ -252,8 +243,7 @@ mod tests {
                 Duration::from_secs(10),
                 Duration::from_secs(10),
             )
-            .with(signer, sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer, sake::X25519),
         )
     }
 
@@ -298,7 +288,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async move { Some(non_empty_vec![suite]) },
+                        |_| async move { vec![suite] },
                         local_stream,
                         local_sink,
                     )
@@ -337,15 +327,14 @@ mod tests {
         local: PrivateKey,
     ) -> (
         Mailbox<Message<Sender, Receiver, PublicKey, Suite>>,
-        mailbox::Receiver<tracker::Message<PublicKey, Suite, Signature>>,
+        mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
         mailbox::UnreliableReceiver<router::Message<PublicKey>>,
         tracker::ingress::Releaser<PublicKey>,
         Handle<()>,
     ) {
-        let (tracker_sender, tracker_receiver) = mailbox::new::<
-            tracker::Message<PublicKey, Suite, Signature>,
-        >(
-            context.child("tracker_mailbox"), NZUsize!(10)
+        let (tracker_sender, tracker_receiver) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
+            context.child("tracker_mailbox"),
+            NZUsize!(10),
         );
         let tracker_mailbox = tracker::Mailbox::new(tracker_sender.clone());
         let releaser = tracker::ingress::Releaser::new(tracker_sender);
@@ -382,7 +371,11 @@ mod tests {
                 &context,
                 peer_signer,
                 signer.clone(),
-                SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                SakeCupsSuite::keyed::<PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
             )
             .await;
             let (mut spawner, mut tracker_receiver, _router_receiver, releaser, _handle) =
@@ -394,7 +387,11 @@ mod tests {
                 spawner.spawn(
                     spawner_connection,
                     reservation,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1
+                    )
                 ),
                 Unreliable::new(Feedback::Ok)
             );
@@ -435,7 +432,11 @@ mod tests {
                 &context,
                 peer_signer,
                 signer.clone(),
-                SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                SakeCupsSuite::keyed::<PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
             )
             .await;
             let (mut spawner, mut tracker_receiver, mut router_receiver, releaser, _handle) =
@@ -447,7 +448,11 @@ mod tests {
                 spawner.spawn(
                     spawner_connection,
                     reservation,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1
+                    )
                 ),
                 Unreliable::new(Feedback::Ok)
             );
@@ -510,7 +515,11 @@ mod tests {
                 &context,
                 peer_signer,
                 signer.clone(),
-                SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                SakeCupsSuite::keyed::<PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
             )
             .await;
             let (mut spawner, mut tracker_receiver, mut router_receiver, releaser, handle) =
@@ -521,7 +530,11 @@ mod tests {
                 spawner.spawn(
                     spawner_connection,
                     reservation,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1
+                    )
                 ),
                 Unreliable::new(Feedback::Ok)
             );
@@ -597,7 +610,7 @@ mod tests {
         context: deterministic::Context,
         local: PrivateKey,
         peer: PrivateKey,
-        tracker: tracker::Mailbox<PublicKey, Suite, Signature>,
+        tracker: tracker::Mailbox<PublicKey, Suite>,
         oracle: tracker::Oracle<PublicKey, Suite>,
         spawner: Mailbox<Message<Sender, Receiver, PublicKey, Suite>>,
         router: mailbox::UnreliableReceiver<router::Message<PublicKey>>,
@@ -736,15 +749,15 @@ mod tests {
         }
     }
 
-    /// Returns a suite that names the peer by its key, distinct for each `suite`.
+    /// Returns a suite that names the peer by its key, distinct for each `suite` in 1 to 3.
     fn keyed(suite: u8) -> Suite {
-        cups::Suite {
-            handshake: sake::Suite::keyed::<PublicKey, _>(
-                sake::X25519,
-                Some(sake::Version::V2(suite)),
-            ),
-            version: None,
-        }
+        let (sake_version, cups_version) = match suite {
+            1 => (sake::Version::V0, cups::Version::V0),
+            2 => (sake::Version::V1, cups::Version::V1),
+            3 => (sake::Version::V1, cups::Version::V0),
+            _ => unreachable!("no keyed suite {suite}"),
+        };
+        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake_version, cups_version)
     }
 
     /// Returns the channels a router answers a ready connection with.

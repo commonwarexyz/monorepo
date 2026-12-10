@@ -112,6 +112,12 @@ fn main() {
     let cli = Cli::parse();
     let Command::Validator(args) = cli.command;
     assert!(
+        (4..=u64::from(u16::MAX)).contains(&args.validators),
+        "validators must be between 4 and {}",
+        u16::MAX
+    );
+    assert!(args.epoch_length.get() > 1, "epoch length must exceed one");
+    assert!(
         args.index < args.validators + args.observers,
         "index must name a node of the network"
     );

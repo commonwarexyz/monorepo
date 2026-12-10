@@ -152,7 +152,11 @@ fn main() {
             bootstrapper_identities.push((
                 verifier,
                 bootstrapper_address.into(),
-                commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
+                commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
             ));
         }
     }
@@ -167,6 +171,11 @@ fn main() {
     let executor = tokio::Runner::new(runtime_cfg);
 
     // Configure the network, sized for consensus messages
+    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        sake::X25519,
+        sake::Version::V1,
+        cups::Version::V1,
+    );
     let participants = u32::try_from(validators.len()).expect("validator count must fit in u32");
     let payload = simplex::max_payload_size::<application::Scheme, sha256::Digest>(participants);
     let p2p_cfg = discovery::Config::local(
@@ -176,8 +185,7 @@ fn main() {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(signer.clone(), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer.clone(), sake::X25519),
         ),
         &union(APPLICATION_NAMESPACE, b"_P2P"),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -191,13 +199,13 @@ fn main() {
     // Start context
     executor.start(async |context| {
         // Initialize network
-        let (mut network, mut oracle) = discovery::Network::new(context.child("network"), p2p_cfg);
+        let (mut network, oracle) = discovery::Network::new(context.child("network"), p2p_cfg);
 
         // Provide authorized peers
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, validators.clone());
+        oracle.with_suite(suite).track(0, validators.clone());
 
         // Register consensus channels
         //

@@ -5,8 +5,7 @@ use crate::{
     config::{
         BACKFILL_CHANNEL, BROADCAST_CHANNEL, CERTIFICATE_CHANNEL, CODING_BACKFILL_CHANNEL,
         IO_BUFFER_SIZE, ITEMS_PER_SECTION, MAILBOX_SIZE, MESSAGE_RATE, NAMESPACE, P2P_SUFFIX,
-        PAGE_CACHE_SIZE, PAGE_SIZE, RESOLVER_CHANNEL, SHARDS_CHANNEL, TRACKED_PEER_SETS,
-        VOTE_CHANNEL,
+        PAGE_CACHE_SIZE, PAGE_SIZE, RESOLVER_CHANNEL, SHARDS_CHANNEL, VOTE_CHANNEL,
     },
     epochs::Epochs,
     handshake::{Connections, Observed},
@@ -165,14 +164,14 @@ where
     // tracked peer sets select the one each connection runs.
     let participants = u32::try_from(network.validators.len()).expect("validators must fit in u32");
     let mut p2p_config = lookup::Config::local(
-        Observed::new(keys.handshake(), network.clone(), connections),
+        Observed::new(keys.handshake(), &network, connections),
         &union(NAMESPACE, P2P_SUFFIX),
         listen,
         authenticated::peer_set_limit(&network.names(), &name),
         max_message_size(participants),
         MAILBOX_SIZE,
     );
-    p2p_config.tracked_peer_sets = TRACKED_PEER_SETS;
+    p2p_config.tracked_peer_sets = network.plan.tracked_peer_sets();
     let (mut p2p, oracle) = lookup::Network::new(context.child("network"), p2p_config);
     let vote_network = p2p.register(VOTE_CHANNEL, MESSAGE_RATE);
     let certificate_network = p2p.register(CERTIFICATE_CHANNEL, MESSAGE_RATE);

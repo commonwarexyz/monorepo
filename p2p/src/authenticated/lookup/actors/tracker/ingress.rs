@@ -2,7 +2,7 @@ use super::Reservation;
 use crate::{
     BlockedSubscription, Ingress, PeerSetSubscription, TrackedPeers,
     authenticated::{
-        Keyed, Suite,
+        Suite,
         dialing::Dialable,
         lookup::actors::{peer, tracker::Metadata},
     },
@@ -268,12 +268,8 @@ impl<N: Array> Releaser<N> {
 /// will be blocked by commonware-p2p.
 ///
 /// `S` is the [Upgrader::Suite](commonware_stream::Upgrader::Suite) of the network's handshake.
-/// [`AddressableManager::track`](crate::AddressableManager::track) registers every peer under the
-/// suite that follows from its name ([`Keyed`]). [`Self::track_suites`] names the suite of each
-/// peer.
-///
-/// `S` defaults to the suite of a [SakeCups](commonware_stream::SakeCups) network whose peers are
-/// named by their keys.
+/// [`Self::track_suites`] names the suite of each peer, and [`Self::with_suite`] binds one
+/// explicit suite for callers that use [`AddressableManager`](crate::AddressableManager).
 #[derive(Debug, Clone)]
 pub struct Oracle<N: Array, S = SakeCupsSuite> {
     sender: mailbox::Sender<Message<N, S>>,
@@ -326,9 +322,8 @@ impl<N: Array, S: Suite> Oracle<N, S> {
     /// accepted and how to change suites.
     ///
     /// A tracker compares suite values, so register a peer whose suite does not change with the
-    /// same value as before. [SakeCupsSuite::keyed](commonware_stream::SakeCupsSuite::keyed) names
-    /// no version. A suite that names the version the configuration already defaults to is a
-    /// different value, and registering it makes the peer's connection eligible for replacement.
+    /// same value as before. Under SAKE V2, distinct active suites registered for one peer across
+    /// overlapping tracked sets must carry distinct scheme bytes.
     ///
     /// # Panics
     ///
@@ -347,6 +342,15 @@ impl<N: Array, S: Suite> Oracle<N, S> {
     /// its suites.
     pub fn overwrite(&mut self, peers: Map<N, Address>) -> Feedback {
         self.sender.enqueue(Message::Overwrite { peers })
+    }
+
+    /// Returns a [`SuiteOracle`] that implements [`AddressableManager`](crate::AddressableManager)
+    /// by registering every tracked peer under `suite`.
+    pub fn with_suite(&self, suite: S) -> SuiteOracle<N, S> {
+        SuiteOracle {
+            oracle: self.clone(),
+            suite,
+        }
     }
 }
 
@@ -372,17 +376,63 @@ impl<N: Array, S: Suite> crate::Provider for Oracle<N, S> {
     }
 }
 
-impl<N: Array, S: Keyed<N>> crate::AddressableManager for Oracle<N, S> {
+impl<N: Array> crate::AddressableManager for Oracle<N, ()> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
         R: Into<TrackedPeers<Map<Self::Name, Address>>> + Send,
     {
-        let peers = peers.into().map(|peer, address| (address, S::keyed(peer)));
+        let peers = peers.into().map(|_, address| (address, ()));
         self.track_suites(index, peers)
     }
 
     fn overwrite(&mut self, peers: Map<Self::Name, Address>) -> Feedback {
         Self::overwrite(self, peers)
+    }
+}
+
+/// Adapts an [`Oracle`] to [`AddressableManager`](crate::AddressableManager) by registering every
+/// tracked peer under one caller-supplied suite.
+#[derive(Debug, Clone)]
+pub struct SuiteOracle<N: Array, S = SakeCupsSuite> {
+    oracle: Oracle<N, S>,
+    suite: S,
+}
+
+impl<N: Array, S: Suite> crate::Provider for SuiteOracle<N, S> {
+    type Name = N;
+
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
+        self.oracle.peer_set(id).await
+    }
+
+    async fn subscribe(&mut self) -> PeerSetSubscription<Self::Name> {
+        self.oracle.subscribe().await
+    }
+}
+
+impl<N: Array, S: Suite> crate::AddressableManager for SuiteOracle<N, S> {
+    fn track<R>(&mut self, index: u64, peers: R) -> Feedback
+    where
+        R: Into<TrackedPeers<Map<Self::Name, Address>>> + Send,
+    {
+        let peers = peers.into().map(|_, address| (address, self.suite.clone()));
+        self.oracle.track_suites(index, peers)
+    }
+
+    fn overwrite(&mut self, peers: Map<Self::Name, Address>) -> Feedback {
+        self.oracle.overwrite(peers)
+    }
+}
+
+impl<N: Array, S: Suite> crate::Blocker for SuiteOracle<N, S> {
+    type Name = N;
+
+    fn block(&mut self, public_key: Self::Name) -> Feedback {
+        self.oracle.sender.enqueue(Message::Block { public_key })
+    }
+
+    fn blocked(&mut self) -> BlockedSubscription<Self::Name> {
+        self.oracle.blocked()
     }
 }
 

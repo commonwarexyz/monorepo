@@ -212,12 +212,18 @@ pub struct Discovery;
 impl NetworkScheme for Discovery {
     type Sender = discovery::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = discovery::Receiver<ed25519::PublicKey>;
-    type Oracle = discovery::Oracle<ed25519::PublicKey>;
+    type Oracle = discovery::SuiteOracle<ed25519::PublicKey>;
 
     async fn create_network(
         mut context: Context,
         peer: &PeerCtx,
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
+        let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            sake::X25519,
+            sake::Version::V1,
+            cups::Version::V1,
+        );
+
         // Collect all peer public keys for potential discovery
         let peer_pks = peer
             .topo
@@ -231,7 +237,7 @@ impl NetworkScheme for Discovery {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer.topo.base_port).into(),
-                commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
+                suite.clone(),
             )]
         } else {
             Vec::new()
@@ -245,8 +251,7 @@ impl NetworkScheme for Discovery {
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 )
-                .with(peer.info.signer.clone(), sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(peer.info.signer.clone(), sake::X25519),
             ),
             b"fuzz_namespace",
             peer.info.address,
@@ -265,8 +270,9 @@ impl NetworkScheme for Discovery {
         config.tracked_peer_sets = peer.topo.tracked_peer_sets;
 
         // Create the network and oracle for controlling it
-        let (mut network, mut oracle) =
+        let (mut network, oracle) =
             discovery::Network::new(context.child("fuzzed_discovery_network"), config);
+        let mut oracle = oracle.with_suite(suite);
 
         // Pre-register some peer subsets to seed the network
         // Each index gets a randomized subset of 3 peers
@@ -317,12 +323,18 @@ pub struct Lookup;
 impl NetworkScheme for Lookup {
     type Sender = lookup::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = lookup::Receiver<ed25519::PublicKey>;
-    type Oracle = lookup::Oracle<ed25519::PublicKey>;
+    type Oracle = lookup::SuiteOracle<ed25519::PublicKey>;
 
     async fn create_network(
         mut context: Context,
         peer: &PeerCtx,
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
+        let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            sake::X25519,
+            sake::Version::V1,
+            cups::Version::V1,
+        );
+
         // Create the lookup config without bootstrappers, since addresses are registered directly
         let mut config = lookup::Config::recommended(
             Cups::<_, ChaCha20Poly1305>::new(
@@ -331,8 +343,7 @@ impl NetworkScheme for Lookup {
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 )
-                .with(peer.info.signer.clone(), sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(peer.info.signer.clone(), sake::X25519),
             ),
             b"fuzz_namespace",
             peer.info.address,
@@ -348,8 +359,9 @@ impl NetworkScheme for Lookup {
         config.tracked_peer_sets = NZUsize!(2 * peer.topo.tracked_peer_sets.get());
 
         // Create the network and oracle
-        let (mut network, mut oracle) =
+        let (mut network, oracle) =
             LookupNetwork::new(context.child("fuzzed_lookup_network"), config);
+        let mut oracle = oracle.with_suite(suite);
 
         // For lookup, we must provide both public keys AND addresses
         // (unlike discovery which finds addresses through the protocol)

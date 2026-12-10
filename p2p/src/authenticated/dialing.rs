@@ -128,6 +128,10 @@ struct Session<S> {
 /// connection until the peers connect again. [Self::teardown] closes connections at once, whatever
 /// the state of a replacement.
 ///
+/// Suite preference is checked when a replacement is reserved, not when it connects: an installed
+/// replacement always retires the older session. If the older suite becomes preferred again while
+/// a replacement is in flight, a later cycle replaces it once more.
+///
 /// Methods that take `suites` expect the suites the peer is accepted under, most preferred
 /// first.
 #[derive(Clone, Debug)]
@@ -190,10 +194,10 @@ impl<S: Clone + PartialEq> Sessions<S> {
 
     /// Returns `true` if a connection under `suite` may be reserved.
     ///
-    /// A peer without a session may reserve under any suite. A peer with a replaceable session
-    /// may reserve under a suite preferred over the suite of that session.
+    /// A peer without a session may reserve under any suite in `suites`. A peer with a replaceable
+    /// session may reserve under a suite preferred over the suite of that session.
     pub fn reservable(&self, suites: &[S], suite: &S) -> bool {
-        self.session.is_none() || self.open(suites).contains(suite)
+        self.open(suites).contains(suite)
     }
 
     /// Reserves a connection under `suite` for reservation `id`, as the session if the peer has

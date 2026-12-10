@@ -1,4 +1,4 @@
-//! Run the consensus engine of one epoch at a time across both cryptographic eras and
+//! Run the consensus engine of one epoch at a time across every cryptographic era and
 //! marshal dissemination variants (`standard` and `coding`).
 //!
 //! Each epoch runs its own Simplex engine on the scheme and dissemination mode [Plan](crate::config::Plan)
@@ -89,9 +89,9 @@ pub type CodingAutomaton<E> = Marshaled<
 /// Messages of unregistered subchannels, each with its subchannel.
 type Backup = mpsc::Receiver<(Channel, Message<PublicKey>)>;
 
-/// Height of a finalized block either marshal delivered, with the acknowledgement it waits for.
+/// Finalized block metadata delivered by either marshal, with the acknowledgement it waits for.
 pub struct Finalized {
-    height: Height,
+    boundary: Boundary,
     dissemination: Dissemination,
     acknowledgement: Exact,
 }
@@ -119,7 +119,11 @@ impl Reporter for StandardMailbox {
             return Feedback::Ok;
         };
         self.sender.enqueue(Finalized {
-            height: block.height(),
+            boundary: Boundary {
+                height: block.height(),
+                digest: block.digest(),
+                timestamp: block.inner().timestamp,
+            },
             dissemination: Dissemination::Standard,
             acknowledgement,
         })
@@ -140,7 +144,11 @@ impl Reporter for CodingMailbox {
             return Feedback::Ok;
         };
         self.sender.enqueue(Finalized {
-            height: block.height(),
+            boundary: Boundary {
+                height: block.height(),
+                digest: block.digest(),
+                timestamp: block.inner().timestamp,
+            },
             dissemination: Dissemination::Coding,
             acknowledgement,
         })
@@ -299,7 +307,7 @@ where
                 .expect("epocher must cover every height")
                 .epoch()
         });
-        let Some(mut active) = self.enter(epoch, &epocher, &mut channels).await else {
+        let Some(mut active) = self.enter(epoch, None, &epocher, &mut channels).await else {
             return;
         };
 
@@ -458,21 +466,20 @@ where
             .last(active.epoch)
             .expect("epocher must cover every epoch");
         assert!(
-            finalized.height <= last,
+            finalized.boundary.height <= last,
             "marshal must deliver the last block of epoch {} before a later one",
             active.epoch
         );
-        if finalized.height != last {
+        if finalized.boundary.height != last {
             finalized.acknowledgement.acknowledge();
             return true;
         }
 
         let next_epoch = active.epoch.next();
-        let Some(boundary) = self.boundary(finalized.dissemination, last).await else {
-            warn!(epoch = %active.epoch, "marshal stopped before boundary lookup");
-            return false;
-        };
-        let next_dissemination = self.network.plan.dissemination(next_epoch, boundary.digest);
+        let next_dissemination = self
+            .network
+            .plan
+            .dissemination(next_epoch, finalized.boundary.digest);
 
         if next_dissemination != active.dissemination {
             // Drain the boundary acknowledgement on the old marshal before opening the new
@@ -481,7 +488,15 @@ where
             if !self.wait_processed(finalized.dissemination, last).await {
                 return false;
             }
-            let Some(next) = self.enter(next_epoch, epocher, channels).await else {
+            let Some(next) = self
+                .enter(
+                    next_epoch,
+                    Some((finalized.dissemination, finalized.boundary)),
+                    epocher,
+                    channels,
+                )
+                .await
+            else {
                 return false;
             };
             *active = next;
@@ -489,7 +504,15 @@ where
         }
 
         // Same marshal: start the next engine before acknowledging the boundary block.
-        let Some(next) = self.enter(next_epoch, epocher, channels).await else {
+        let Some(next) = self
+            .enter(
+                next_epoch,
+                Some((finalized.dissemination, finalized.boundary)),
+                epocher,
+                channels,
+            )
+            .await
+        else {
             return false;
         };
         *active = next;
@@ -502,38 +525,43 @@ where
     async fn enter<S>(
         &mut self,
         epoch: Epoch,
+        delivered: Option<(Dissemination, Boundary)>,
         epocher: &FixedEpocher,
         channels: &mut Channels<S>,
     ) -> Option<Active>
     where
         S: Sender<Name = PublicKey>,
     {
-        let (prev_dissemination, boundary) = match epoch.previous() {
-            None => {
-                let genesis = Block::genesis();
-                (
-                    Dissemination::Standard,
-                    Boundary {
-                        height: genesis.height,
-                        digest: genesis.digest(),
-                        timestamp: genesis.timestamp,
-                    },
-                )
-            }
-            Some(previous) => {
-                let prev_dissemination = self
-                    .epochs
-                    .dissemination(previous)
-                    .expect("previous epoch must be recorded before entering the next");
-                let parent_height = epocher
-                    .last(previous)
-                    .expect("epocher must cover every epoch");
-                let Some(boundary) = self.boundary(prev_dissemination, parent_height).await else {
-                    warn!(%epoch, "marshal stopped before the epoch started");
-                    return None;
-                };
-                (prev_dissemination, boundary)
-            }
+        let (prev_dissemination, boundary) = match delivered {
+            Some(pair) => pair,
+            None => match epoch.previous() {
+                None => {
+                    let genesis = Block::genesis();
+                    (
+                        Dissemination::Standard,
+                        Boundary {
+                            height: genesis.height,
+                            digest: genesis.digest(),
+                            timestamp: genesis.timestamp,
+                        },
+                    )
+                }
+                Some(previous) => {
+                    let prev_dissemination = self
+                        .epochs
+                        .dissemination(previous)
+                        .expect("previous epoch must be recorded before entering the next");
+                    let parent_height = epocher
+                        .last(previous)
+                        .expect("epocher must cover every epoch");
+                    let Some(boundary) = self.boundary(prev_dissemination, parent_height).await
+                    else {
+                        warn!(%epoch, "marshal stopped before the epoch started");
+                        return None;
+                    };
+                    (prev_dissemination, boundary)
+                }
+            },
         };
 
         let plan = self.network.plan;
@@ -542,6 +570,8 @@ where
 
         // Anchor the target marshal before naming the epoch in its schedule so it never accepts
         // certificates for `epoch` before its processed floor reaches `boundary.height`.
+        let mut standard_floor = None;
+        let mut coding_floor = None;
         if dissemination != prev_dissemination {
             match dissemination {
                 Dissemination::Standard => {
@@ -550,6 +580,7 @@ where
                         &Sequential,
                     )
                     .await;
+                    standard_floor = Some(anchor.digest());
                     if !self.standard_marshal.set_anchor(anchor).await {
                         warn!(%epoch, "standard marshal stopped while installing anchor");
                         return None;
@@ -567,6 +598,7 @@ where
                         participants,
                     )
                     .await;
+                    coding_floor = Some(anchor.commitment());
                     if !self.coding_marshal.set_anchor(anchor).await {
                         warn!(%epoch, "coding marshal stopped while installing anchor");
                         return None;
@@ -588,11 +620,7 @@ where
         // Start the engine on the scheme and dissemination mode of the epoch.
         let started = match dissemination {
             Dissemination::Standard => {
-                let Some(parent) = self.standard_marshal.get_block(boundary.height).await else {
-                    warn!(%epoch, "standard marshal stopped before floor read");
-                    return None;
-                };
-                let floor = parent.digest();
+                let floor = standard_floor.unwrap_or(boundary.digest);
                 let app = self.standard_application.clone();
                 match era {
                     Era::Classical => {
@@ -631,11 +659,17 @@ where
                 }
             }
             Dissemination::Coding => {
-                let Some(parent) = self.coding_marshal.get_block(boundary.height).await else {
-                    warn!(%epoch, "coding marshal stopped before floor read");
-                    return None;
+                let floor: CodingCommitment = match coding_floor {
+                    Some(floor) => floor,
+                    None => {
+                        let Some(parent) = self.coding_marshal.get_block(boundary.height).await
+                        else {
+                            warn!(%epoch, "coding marshal stopped before floor read");
+                            return None;
+                        };
+                        parent.commitment()
+                    }
                 };
-                let floor: CodingCommitment = parent.commitment();
                 let app = self.coding_application.clone();
                 match era {
                     Era::Classical => {

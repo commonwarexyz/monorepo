@@ -19,13 +19,13 @@ mod reservation;
 pub use actor::Actor;
 #[cfg(test)]
 pub(crate) use ingress::Message;
-pub use ingress::{Mailbox, Oracle};
+pub use ingress::{Mailbox, Oracle, SuiteOracle};
 pub use metadata::Metadata;
 pub use reservation::Reservation;
 
 #[derive(Clone, Debug)]
-pub struct Config<N: Array, S, G> {
-    pub myself: Myself<N, S, G>,
+pub struct Config<N: Array, S> {
+    pub myself: Myself<N, S>,
     /// Shared map of tracked named suites per peer, read by peer actors when verifying
     /// incoming named address records.
     pub known: KnownSuites<N, S>,

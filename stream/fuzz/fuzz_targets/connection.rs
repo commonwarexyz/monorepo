@@ -11,7 +11,6 @@ use commonware_stream::{
     sake::{self, Sake, X25519},
     utils::Timeout,
 };
-use commonware_utils::non_empty_vec;
 use futures::join;
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
@@ -112,14 +111,15 @@ fn fuzz(input: FuzzInput) {
         let (dialer_sink, listener_stream) = mocks::Channel::init();
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(X25519, input.sake, input.cups);
+        let listener_suite = suite.clone();
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake::new(
                 dialer_signer.public_key(),
                 synchrony_bound,
                 max_handshake_age,
             )
-            .with(dialer_signer.clone(), X25519, input.sake),
-            input.cups,
+            .with(dialer_signer.clone(), X25519),
         );
         let dialer_handshake = Timeout::new(dialer_handshake, handshake_timeout);
 
@@ -129,8 +129,7 @@ fn fuzz(input: FuzzInput) {
                 synchrony_bound,
                 max_handshake_age,
             )
-            .with(listener_signer.clone(), X25519, input.sake),
-            input.cups,
+            .with(listener_signer.clone(), X25519),
         );
         let listener_handshake = Timeout::new(listener_handshake, handshake_timeout);
 
@@ -142,9 +141,7 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(X25519)])
-                        },
+                        |_| async move { vec![listener_suite] },
                         listener_stream,
                         listener_sink,
                     )
@@ -158,7 +155,7 @@ fn fuzz(input: FuzzInput) {
                 &input.namespace,
                 max_message_size,
                 listener_signer.public_key(),
-                SakeCupsSuite::keyed::<PublicKey, _>(X25519),
+                suite,
                 dialer_stream,
                 dialer_sink,
             )

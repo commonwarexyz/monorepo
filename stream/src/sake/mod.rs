@@ -17,10 +17,11 @@
 //!   V2(s)     name | s
 //! ```
 //!
-//! The listener passes the claimed name to its bouncer and proceeds only if accepted.
-//! Of the suites the bouncer returns, it drops those without a matching configuration, keeps
-//! those that run the claimed scheme (or V0 and V1 when no scheme is claimed), and tries each
-//! in order until SAKE starts under the dialer's `Syn`.
+//! The listener passes the claimed name to its bouncer and rejects the connection if the bouncer
+//! returns no suites or any suite with no matching configuration. When the dialer claims a V2
+//! scheme byte, the listener selects the accepted suite for that scheme and verifies the `Syn`
+//! under it once. When no scheme is claimed (legacy V0 or V1), it checks the accepted legacy
+//! suites whose `Syn` size matches in order.
 //!
 //! The peers then exchange SAKE's `Syn`, `SynAck`, and `Ack`. The listener verifies the signed
 //! `Syn` before sending `SynAck`. The dialer returns its transcript after sending `Ack`. The
@@ -36,8 +37,8 @@
 //!
 //! [Version::V2] also commits the name of each peer. V0 and V1 leave names out, so they tie a
 //! connection to two keys and to no name. A peer therefore runs V0 or V1 only when its own
-//! name is its key under that configuration and the other peer's suite is keyed, and V2
-//! otherwise ([Suite]).
+//! name is its key under that configuration and the other peer's suite is keyed. A suite at V0 or
+//! V1 is rejected otherwise ([Suite]).
 //!
 //! Every prelude or handshake message has a canonical u32 varint length prefix followed by its
 //! encoded bytes. Each frame is decoded exactly and bounded by that type's fixed encoded size,
@@ -46,10 +47,9 @@
 //!
 //! # Configuration
 //!
-//! [Sake] holds one or more `(Signer, Kem, Version)` configurations under one local name,
-//! added with [Sake::with]. Peers must agree on an application-specific namespace, signature
-//! scheme, KEM, and SAKE [Version]. These are not negotiated. The version follows from how the
-//! two peers are named.
+//! [Sake] holds one or more `(Signer, Kem)` configurations under one local name, added with
+//! [Sake::with]. Peers must agree on an application-specific namespace, signature scheme, KEM,
+//! and SAKE [Version]. These are not negotiated.
 //!
 //! Each peer samples its local clock when constructing its SAKE context. The dialer does so
 //! before sending `Syn`, and the listener after receiving `Syn`. Peer timestamps must lie in
@@ -61,7 +61,7 @@
 
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
-pub use protocol::{Error, Sake, Signature, Suite};
+pub use protocol::{Error, Sake, Suite};
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;

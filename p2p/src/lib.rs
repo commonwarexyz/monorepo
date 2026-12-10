@@ -396,7 +396,7 @@ stability_scope!(BETA {
         /// Callers may pass either a list of primary peers or a [`TrackedPeers`] value containing
         /// both primary and secondary peers.
         ///
-        /// The same key may appear in both maps; see [`TrackedPeers`].
+        /// A peer in both roles is stored as primary. See [`TrackedPeers`].
         ///
         /// ## Active Peers
         ///

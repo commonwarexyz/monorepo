@@ -13,7 +13,6 @@ use crate::{
     },
     utils::PeerSetsAtIndex as PeerSetsAtIndexBase,
 };
-use commonware_codec::Encode;
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner, telemetry::metrics::GaugeExt};
 use commonware_utils::{
     Array, PrioritySet, SystemTimeExt,
@@ -29,7 +28,7 @@ use std::{
 use tracing::{debug, warn};
 
 /// Primary [`BitSet`] and secondary ordered [`OrderedSet`] at one peer set index.
-type PeerSetsAtIndex<N> = PeerSetsAtIndexBase<BitSet<N>, OrderedSet<N>>;
+type PeerSetsAtIndex<N, S> = PeerSetsAtIndexBase<BitSet<N, S>, OrderedSet<N>>;
 
 /// Configuration for the [Directory].
 pub struct Config {
@@ -54,11 +53,11 @@ pub struct Config {
 }
 
 /// Represents a collection of records for all peers.
-pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S, G> {
+pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
     context: E,
 
     /// The local node's address, signed for a suite on demand.
-    myself: Myself<N, S, G>,
+    myself: Myself<N, S>,
 
     /// Whether private IPs are connectable.
     allow_private_ips: bool,
@@ -80,16 +79,13 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S, G> {
     peer_connection_cooldown: Duration,
 
     /// The records of all peers.
-    peers: HashMap<N, Record<N, S, G>>,
+    peers: HashMap<N, Record<N, S>>,
 
     /// Primary and secondary peer sets indexed by peer set ID.
     ///
-    /// Secondaries do not participate in BitVec knowledge gossip; they are stored as plain
-    /// ordered sets (same type as [`TrackedPeers::secondary`]).
-    peer_sets: BTreeMap<u64, PeerSetsAtIndex<N>>,
-
-    /// Primary peers of each set in [Self::peer_sets], with the suite the set registers for each.
-    suites: BTreeMap<u64, OrderedMap<N, S>>,
+    /// Primary entries carry each peer's suite alongside its knowledge bit. Secondaries do not
+    /// participate in BitVec knowledge gossip and are stored as plain ordered sets.
+    peer_sets: BTreeMap<u64, PeerSetsAtIndex<N, S>>,
 
     /// Named suites held across tracked peer sets, shared with peer actors for stateless record
     /// verification.
@@ -109,9 +105,7 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S, G> {
     metrics: Metrics<N>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + Encode + 'static>
-    Directory<E, N, S, G>
-{
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E, N, S> {
     /// Create a new set of records using the given bootstrappers and local node information.
     ///
     /// Each bootstrapper comes with its configured address and fallback suite. Tracked peer sets
@@ -120,7 +114,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     pub fn init(
         context: E,
         bootstrappers: Vec<(N, Ingress, S)>,
-        myself: Myself<N, S, G>,
+        myself: Myself<N, S>,
         known: KnownSuites<N, S>,
         cfg: Config,
         releaser: Releaser<N>,
@@ -150,7 +144,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
             peer_connection_cooldown: cfg.peer_connection_cooldown,
             peers,
             peer_sets: BTreeMap::new(),
-            suites: BTreeMap::new(),
             known,
             blocked: PrioritySet::new(),
             releaser,
@@ -245,7 +238,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     /// records.
     ///
     /// A record whose suite the peer is no longer accepted under is dropped.
-    pub fn update_peers(&mut self, infos: Vec<(Signed<N, G>, S)>) {
+    pub fn update_peers(&mut self, infos: Vec<(Signed<N>, S)>) {
         for (info, suite) in infos {
             // Update peer address
             //
@@ -271,8 +264,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     /// records.
     ///
     /// A record is kept under every legacy keyed suite its peer is accepted under
-    /// ([types::Keys::scheme] returns `None`). A record of a peer with no such suite is dropped.
-    pub fn update_keyed(&mut self, infos: Vec<types::Info<N, G>>) {
+    /// ([crate::authenticated::discovery::Records::scheme] returns `None`). A record of a peer
+    /// with no such suite is dropped.
+    pub fn update_keyed(&mut self, infos: Vec<types::Info<N>>) {
         for info in infos {
             let peer = info.public_key.clone();
             let Some(record) = self.peers.get_mut(&peer) else {
@@ -337,16 +331,27 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
 
         // Track each primary in `self.peers`.
         let mut kill_peers = Vec::new();
+        let mut affected = Vec::new();
+        let keys = &self.myself.keys;
         for (primary, suite) in peers.primary.iter_pairs() {
             let record = self.peers.entry(primary.clone()).or_insert_with(|| {
                 self.metrics.tracked.inc();
                 Record::unknown()
             });
+            let keyed = keys
+                .scheme(suite)
+                .is_none()
+                .then(|| record.keyed_record().cloned())
+                .flatten();
             record.register(index, suite.clone());
+            if let Some(keyed) = keyed {
+                record.update(suite.clone(), keyed);
+            }
             if record.needs_teardown() {
                 kill_peers.push(primary.clone());
             }
             record.increment_primary();
+            affected.push(primary.clone());
         }
 
         // Create and store new secondary peer set.
@@ -356,52 +361,51 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
                 self.metrics.tracked.inc();
                 Record::unknown()
             });
-            record.register(index, suite);
+            let keyed = keys
+                .scheme(&suite)
+                .is_none()
+                .then(|| record.keyed_record().cloned())
+                .flatten();
+            record.register(index, suite.clone());
+            if let Some(keyed) = keyed {
+                record.update(suite, keyed);
+            }
             if record.needs_teardown() {
                 kill_peers.push(secondary.clone());
             }
             record.increment_secondary();
+            affected.push(secondary.clone());
         }
-        let registered: Vec<N> = peers
-            .primary
-            .iter()
-            .chain(secondary_deduped.iter())
-            .cloned()
-            .collect();
         self.peer_sets.insert(
             index,
             PeerSetsAtIndex {
-                primary: BitSet::new(peers.primary.keys().clone()),
+                primary: BitSet::new(peers.primary),
                 secondary: secondary_deduped,
             },
         );
-        self.suites.insert(index, peers.primary);
 
         // Remove oldest tracked peer sets if necessary.
         while self.peer_sets.len() > self.max_sets.get() {
             let (index, sets) = self.peer_sets.pop_first().unwrap();
-            self.suites.remove(&index);
             debug!(index, "removed oldest tracked peer sets");
-            sets.primary.into_iter().for_each(|primary| {
+            for primary in &sets.primary {
                 let record = self.peers.get_mut(primary).unwrap();
                 record.decrement_primary();
                 record.unregister(index);
-                self.update_knowledge(primary);
                 self.queue_if_needs_teardown(primary, &mut kill_peers);
-                self.sync_known(primary);
-            });
-            sets.secondary.iter().for_each(|secondary| {
+                affected.push(primary.clone());
+            }
+            for secondary in sets.secondary.iter() {
                 let record = self.peers.get_mut(secondary).unwrap();
                 record.decrement_secondary();
                 record.unregister(index);
-                self.update_knowledge(secondary);
                 self.queue_if_needs_teardown(secondary, &mut kill_peers);
-                self.sync_known(secondary);
-            });
+                affected.push(secondary.clone());
+            }
         }
 
-        // Set the knowledge bits and shared named suites of the peers the new set registers.
-        for peer in &registered {
+        // Refresh knowledge bits and shared named suites once per affected peer.
+        for peer in OrderedSet::from_iter_dedup(affected).iter() {
             self.update_knowledge(peer);
             self.sync_known(peer);
         }
@@ -410,22 +414,33 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     }
 
     /// Refreshes the shared named-suite entry for `peer` from its currently tracked suites.
+    ///
+    /// # Panics
+    ///
+    /// Panics if two distinct active named suites for `peer` share the same scheme byte.
     fn sync_known(&self, peer: &N) {
-        if *peer == self.myself.public_key {
-            return;
-        }
         let keys = &self.myself.keys;
         let entries: Vec<(u8, S)> = self
             .peers
             .get(peer)
             .map(|record| {
-                record
-                    .suites()
-                    .into_iter()
-                    .filter_map(|suite| Some((keys.scheme(&suite)?, suite)))
-                    .collect()
+                let mut entries: Vec<(u8, S)> = Vec::new();
+                for suite in record.suites() {
+                    let Some(scheme) = keys.scheme(&suite) else {
+                        continue;
+                    };
+                    assert!(
+                        entries.iter().all(|(existing, _)| *existing != scheme),
+                        "active named suites for peer {peer:?} must use distinct scheme bytes (duplicate scheme {scheme})"
+                    );
+                    entries.push((scheme, suite));
+                }
+                entries
             })
             .unwrap_or_default();
+        if *peer == self.myself.public_key {
+            return;
+        }
         let mut known = self.known.write();
         if entries.is_empty() {
             known.remove(peer);
@@ -444,13 +459,13 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
         let Some(record) = self.peers.get(peer) else {
             return;
         };
-        for (index, entry) in &mut self.peer_sets {
-            let Some(suite) = self.suites[index].get_value(peer) else {
+        for entry in self.peer_sets.values_mut() {
+            let Some(idx) = entry.primary.position(peer) else {
                 continue;
             };
-            let known = !record.want(suite, self.dial_fail_limit);
+            let known = !record.want(entry.primary.suite(idx), self.dial_fail_limit);
             assert!(
-                entry.primary.update(peer, known),
+                entry.primary.update_at(idx, known),
                 "a primary peer of a set must have a knowledge bit"
             );
         }
@@ -504,12 +519,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     ///
     /// Returns `Some` on success, `None` otherwise.
     pub fn listen(&mut self, peer: &N, suite: S) -> Option<Reservation<N>> {
-        // Re-check the suite when reserving. The handshake's earlier acceptability check may be
-        // stale if the suite was evicted. The reservation enforces the cooldown and counts a
-        // reservation it turns down for it.
-        if !self.peers.get(peer)?.open().contains(&suite) {
-            return None;
-        }
+        // Reserve checks suite openness and enforces cooldown.
         self.reserve(Metadata::Listener(peer.clone()), suite)
     }
 
@@ -586,11 +596,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     }
 
     /// Returns the local record signed for a connection under `suite`, the suite the connection
-    /// was authenticated under, or `None` if the handshake holds no key or scheme byte for it.
+    /// was authenticated under, or `None` if the handshake holds no key for it.
     ///
     /// The connection ran the configuration `suite` selects, so the peer verifies the record under
     /// the key it registers for the local node with that configuration.
-    pub fn greeting(&self, suite: &S) -> Option<Signed<N, G>> {
+    pub fn greeting(&self, suite: &S) -> Option<Signed<N>> {
         self.myself.sign(suite)
     }
 
@@ -598,18 +608,18 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     ///
     /// Each record shared is one verified under the suite the bit vector's set registers for its
     /// peer. Returns `None` if the bit vector is malformed.
-    pub fn infos(&mut self, bit_vec: &types::BitVec) -> Option<Vec<Signed<N, G>>> {
-        let Some(suites) = self.suites.get(&bit_vec.index).cloned() else {
+    pub fn infos(&mut self, bit_vec: &types::BitVec) -> Option<Vec<Signed<N>>> {
+        let Some(entry) = self.peer_sets.get(&bit_vec.index) else {
             // Don't consider unknown indices as errors, just ignore them.
             debug!(index = bit_vec.index, "requested peer set not found");
             return Some(vec![]);
         };
 
         // Ensure that the bit vector is the same size as the peer set
-        if bit_vec.bits.len() != suites.len() as u64 {
+        if bit_vec.bits.len() != entry.primary.len() as u64 {
             debug!(
                 index = bit_vec.index,
-                expected = suites.len(),
+                expected = entry.primary.len(),
                 actual = bit_vec.bits.len(),
                 "bit vector length mismatch"
             );
@@ -618,17 +628,21 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
 
         // Compile peers to send. The suites are ordered like the bits.
         let now = self.context.current().epoch_millis();
+        let myself = &self.myself;
+        let peers_map = &mut self.peers;
         let mut peers = Vec::new();
-        for ((peer, suite), known) in suites.iter_pairs().zip(bit_vec.bits.iter()) {
+        for ((peer, suite), known) in entry.primary.iter_pairs().zip(bit_vec.bits.iter()) {
             // Only consider peers that the requester wants
             if known {
                 continue;
             }
             // Share only a record held under the suite this set registers for the peer.
-            let info = if *peer == self.myself.public_key {
-                self.attested(suite)
+            let info = if *peer == myself.public_key {
+                peers_map
+                    .get_mut(&myself.public_key)
+                    .and_then(|record| record.attested(suite, || myself.sign(suite)))
             } else {
-                self.peers.get(peer).and_then(|r| r.sharable(suite))
+                peers_map.get(peer).and_then(|r| r.sharable(suite))
             };
 
             // We may have information signed over a timestamp greater than the current time,
@@ -639,13 +653,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
         }
 
         Some(peers)
-    }
-
-    /// Returns the local record for `suite`, signed the first time it is asked for.
-    fn attested(&mut self, suite: &S) -> Option<Signed<N, G>> {
-        let myself = &self.myself;
-        let record = self.peers.get_mut(&myself.public_key)?;
-        record.attested(suite, || myself.sign(suite))
     }
 
     /// Returns true if the peer is eligible for connection.
@@ -809,16 +816,14 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::discovery::{
-        actors::tracker::ingress,
-        types::{self, Keys as _},
-    };
+    use crate::authenticated::discovery::{Records, actors::tracker::ingress, types};
     use commonware_actor::mailbox;
+    use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize};
     use commonware_cryptography::{
         Signer, Verifier as _,
         secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
-    use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
+    use commonware_runtime::{Clock, IoBuf, Runner, Supervisor as _, deterministic};
     use commonware_utils::{
         NZUsize, SystemTimeExt, TryCollect,
         bitmap::BitMap,
@@ -834,11 +839,7 @@ mod tests {
         SocketAddr::from(([8, 8, 8, 8], 8080))
     }
 
-    fn create_info<S>(
-        signer: &S,
-        socket: SocketAddr,
-        timestamp: u64,
-    ) -> types::Info<S::PublicKey, S::Signature>
+    fn create_info<S>(signer: &S, socket: SocketAddr, timestamp: u64) -> types::Info<S::PublicKey>
     where
         S: commonware_cryptography::Signer,
     {
@@ -862,8 +863,7 @@ mod tests {
     fn new_releaser<C: commonware_cryptography::PublicKey>(
         metrics: impl commonware_runtime::Metrics,
     ) -> Releaser<C> {
-        let (tx, _rx) =
-            mailbox::new::<ingress::Message<C, (), C::Signature>>(metrics, NZUsize!(1024));
+        let (tx, _rx) = mailbox::new::<ingress::Message<C, ()>>(metrics, NZUsize!(1024));
         Releaser::new(tx)
     }
 
@@ -886,7 +886,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -935,7 +935,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -985,7 +985,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context,
                 vec![],
                 my_info,
@@ -1056,7 +1056,7 @@ mod tests {
         runtime.start(|context| async move {
             // pk_b in both roles; pk_c secondary-only. pk_b is deduplicated as primary only.
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context,
                 vec![],
                 my_info,
@@ -1115,7 +1115,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context,
                 vec![],
                 my_info,
@@ -1218,7 +1218,7 @@ mod tests {
         runtime.start(|context| async move {
             // pk_overlap is a primary member in set 0 and listed again as secondary in set 1.
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context,
                 vec![],
                 my_info,
@@ -1285,7 +1285,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1372,7 +1372,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1426,7 +1426,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1505,7 +1505,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1579,7 +1579,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1662,7 +1662,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1754,7 +1754,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1815,7 +1815,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1880,7 +1880,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1944,7 +1944,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2005,7 +2005,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2094,7 +2094,7 @@ mod tests {
         runtime.start(|context| async move {
             // Initialize with a bootstrapper
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![(bootstrapper_pk.clone(), bootstrapper_ingress, ())],
                 my_info,
@@ -2159,7 +2159,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2246,7 +2246,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2309,7 +2309,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, u8, _>::init(
+            let mut directory = Directory::<_, _, u8>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2364,7 +2364,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2414,7 +2414,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let directory = Directory::<_, _, (), _>::init(
+            let directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2448,7 +2448,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2493,7 +2493,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2552,7 +2552,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2606,7 +2606,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2667,7 +2667,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2723,7 +2723,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, (), _>::init(
+            let mut directory = Directory::<_, _, ()>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2746,9 +2746,9 @@ mod tests {
     /// local node `myself`.
     fn suited_directory(
         context: deterministic::Context,
-        myself: Myself<PublicKey, u8, Signature>,
+        myself: Myself<PublicKey, u8>,
         max_sets: usize,
-    ) -> Directory<deterministic::Context, PublicKey, u8, Signature> {
+    ) -> Directory<deterministic::Context, PublicKey, u8> {
         let config = Config {
             allow_private_ips: true,
             allow_dns: true,
@@ -2775,12 +2775,13 @@ mod tests {
 
     /// Returns the bit vector for set `index` that knows every peer but `wanted`.
     fn wanting(
-        directory: &Directory<deterministic::Context, PublicKey, u8, Signature>,
+        directory: &Directory<deterministic::Context, PublicKey, u8>,
         index: u64,
         wanted: &PublicKey,
     ) -> types::BitVec {
-        let mut bits = BitMap::zeroes(directory.suites[&index].len() as u64);
-        for (i, peer) in directory.suites[&index].iter().enumerate() {
+        let primary = &directory.peer_sets[&index].primary;
+        let mut bits = BitMap::zeroes(primary.len() as u64);
+        for (i, peer) in primary.iter().enumerate() {
             bits.set(i as u64, peer != wanted);
         }
         types::BitVec { index, bits }
@@ -2789,7 +2790,7 @@ mod tests {
     /// Returns the timestamps of the records `directory` shares for set `index` with a peer
     /// that wants `wanted`.
     fn shared(
-        directory: &mut Directory<deterministic::Context, PublicKey, u8, Signature>,
+        directory: &mut Directory<deterministic::Context, PublicKey, u8>,
         index: u64,
         wanted: &PublicKey,
     ) -> Vec<u64> {
@@ -2852,7 +2853,7 @@ mod tests {
     /// Returns the records `directory` shares for set `index` with a peer that wants `wanted`,
     /// as their timestamps and whether each verifies under its name.
     fn shared_as(
-        directory: &mut Directory<deterministic::Context, PublicKey, u8, Signature>,
+        directory: &mut Directory<deterministic::Context, PublicKey, u8>,
         index: u64,
         wanted: &PublicKey,
     ) -> Vec<(u64, bool)> {
@@ -2955,58 +2956,207 @@ mod tests {
 
     /// Returns whether `directory` knows `peer` in the bit vector of set `index`.
     fn knows(
-        directory: &Directory<deterministic::Context, PublicKey, u8, Signature>,
+        directory: &Directory<deterministic::Context, PublicKey, u8>,
         index: u64,
         peer: &PublicKey,
     ) -> bool {
-        let position = directory.suites[&index].position(peer).unwrap();
+        let position = directory.peer_sets[&index].primary.position(peer).unwrap();
         directory.peer_sets[&index]
             .primary
             .knowledge()
             .get(position as u64)
     }
 
-    /// Checks that each set knows a peer only through a record verified under the suite it
+    /// Returns a named record of `signer` at `socket`, attested at `timestamp` under `scheme`.
+    fn named_info(
+        signer: &PrivateKey,
+        socket: SocketAddr,
+        timestamp: u64,
+        scheme: u8,
+    ) -> Signed<PublicKey> {
+        Signed::Named(types::NamedInfo::sign(
+            signer.public_key(),
+            NAMESPACE,
+            socket,
+            timestamp,
+            scheme,
+            |namespace, message| signer.sign(namespace, message),
+        ))
+    }
+
+    /// Checks that each set knows a peer only through a record verified under the named suite it
     /// registers for it. A record under an older suite does not stop a later set from asking for
     /// the peer, before or after the older suite is evicted, and a record under the later suite
     /// makes the peer known and dialable.
     #[test]
     fn test_knowledge_follows_the_suite_of_each_set() {
         deterministic::Runner::default().start(|context| async move {
+            // Odd suites 1 and 3 are named with distinct scheme bytes 1 and 3.
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let peer_signer = PrivateKey::from_seed(1);
+            let peer = peer_signer.public_key();
+            let myself = Myself {
+                keys: Arc::new(types::Parity(types::Keyed(signer.clone()))),
+                ..Myself::keyed(signer, NAMESPACE, test_socket(), 0)
+            };
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+
+            // A record under suite 1 makes the peer known to the set that registers suite 1.
+            directory.track(0, suited_set(&[&local, &peer], 1)).unwrap();
+            directory.update_peers(vec![(named_info(&peer_signer, test_socket(), 10, 1), 1)]);
+            assert!(knows(&directory, 0, &peer));
+            assert!(knows(&directory, 0, &local));
+
+            // A set that registers suite 3 asks for the peer, and still does once suite 1 is
+            // evicted.
+            directory.track(1, suited_set(&[&local, &peer], 3)).unwrap();
+            assert!(knows(&directory, 0, &peer));
+            assert!(!knows(&directory, 1, &peer));
+            directory.track(2, suited_set(&[&local, &peer], 3)).unwrap();
+            assert!(!knows(&directory, 1, &peer));
+            assert!(!knows(&directory, 2, &peer));
+            assert!(directory.dialable().peers.is_empty());
+
+            // A record under suite 3 answers both sets and makes the peer dialable.
+            directory.update_peers(vec![(named_info(&peer_signer, test_socket(), 20, 3), 3)]);
+            assert!(knows(&directory, 1, &peer));
+            assert!(knows(&directory, 2, &peer));
+            assert_eq!(directory.dialable().peers, vec![peer]);
+        });
+    }
+
+    /// Checks that a legacy keyed record survives a rollover between keyed suites. A record held
+    /// under the suite of set 0 carries over when set 1 registers the peer under another keyed
+    /// suite, so the peer stays known, dialable and sharable once set 0 is evicted.
+    #[test]
+    fn test_keyed_record_is_retained_across_keyed_rollover() {
+        deterministic::Runner::default().start(|context| async move {
             let signer = PrivateKey::from_seed(0);
             let local = signer.public_key();
             let peer_signer = PrivateKey::from_seed(1);
             let peer = peer_signer.public_key();
             let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
-            let mut directory = suited_directory(context.child("suited"), myself, 2);
-
-            // A record under suite 1 makes the peer known to the set that registers suite 1.
+            let mut directory = suited_directory(context.child("suited"), myself, 1);
             directory.track(0, suited_set(&[&local, &peer], 1)).unwrap();
-            directory.update_peers(vec![(
-                Signed::Keyed(create_info(&peer_signer, test_socket(), 10)),
-                1,
-            )]);
-            assert!(knows(&directory, 0, &peer));
-            assert!(knows(&directory, 0, &local));
 
-            // A set that registers suite 2 asks for the peer, and still does once suite 1 is
-            // evicted.
-            directory.track(1, suited_set(&[&local, &peer], 2)).unwrap();
-            assert!(knows(&directory, 0, &peer));
-            assert!(!knows(&directory, 1, &peer));
-            directory.track(2, suited_set(&[&local, &peer], 2)).unwrap();
-            assert!(!knows(&directory, 1, &peer));
-            assert!(!knows(&directory, 2, &peer));
-            assert!(directory.dialable().peers.is_empty());
+            // Records are shared only once their timestamp has passed.
+            context.sleep(Duration::from_secs(1)).await;
 
-            // A record under suite 2 answers both sets and makes the peer dialable.
-            directory.update_peers(vec![(
-                Signed::Keyed(create_info(&peer_signer, test_socket(), 20)),
-                2,
-            )]);
+            // A keyed record is held under suite 1.
+            directory.update_keyed(vec![create_info(&peer_signer, test_socket(), 10)]);
+            assert!(knows(&directory, 0, &peer));
+
+            // Set 1 registers the peer under keyed suite 2 and evicts set 0.
+            let killed = directory.track(1, suited_set(&[&local, &peer], 2)).unwrap();
+            assert!(killed.is_empty());
+            assert!(directory.get_peer_set(0).is_none());
+            let record = directory.peers.get(&peer).unwrap();
+            assert_eq!(record.suites(), [2]);
+            assert_eq!(record.discovered().unwrap().timestamp(), 10);
             assert!(knows(&directory, 1, &peer));
-            assert!(knows(&directory, 2, &peer));
-            assert_eq!(directory.dialable().peers, vec![peer]);
+            assert_eq!(directory.dialable().peers, vec![peer.clone()]);
+
+            // Once connected under suite 2, set 1 shares the record as keyed.
+            let _reservation = directory.listen(&peer, 2).expect("peer must reserve");
+            assert_eq!(directory.connect(&peer, false), ConnectResult::Session);
+            assert_eq!(shared_as(&mut directory, 1, &peer), [(10, true)]);
+        });
+    }
+
+    /// Checks that a bootstrapper's verified legacy keyed record carries over when the first
+    /// tracked peer set registers the bootstrapper under a different legacy keyed suite.
+    #[test]
+    fn test_bootstrapper_keyed_record_is_retained_on_first_tracked_set() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let boot_signer = PrivateKey::from_seed(1);
+            let boot = boot_signer.public_key();
+            let configured: Ingress = SocketAddr::from(([127, 0, 0, 1], 8000)).into();
+            let verified_socket = SocketAddr::from(([127, 0, 0, 1], 9000));
+            let verified: Ingress = verified_socket.into();
+            let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
+            let config = Config {
+                allow_private_ips: true,
+                allow_dns: true,
+                max_sets: NZUsize!(2),
+                dial_fail_limit: 1,
+                peer_connection_cooldown: Duration::from_millis(100),
+                block_duration: Duration::from_secs(100),
+            };
+            let releaser = new_releaser(context.child("releaser"));
+            let mut directory = Directory::init(
+                context.child("directory"),
+                vec![(boot.clone(), configured, 1)],
+                myself,
+                KnownSuites::default(),
+                config,
+                releaser,
+            );
+
+            // Receive a verified legacy record for the bootstrapper while only its fallback suite
+            // is active.
+            directory.update_keyed(vec![create_info(&boot_signer, verified_socket, 10)]);
+            assert_eq!(directory.peers[&boot].ingress(), Some(&verified));
+
+            // The first tracked set replaces the fallback suite 1 with legacy keyed suite 2.
+            let _ = directory.track(0, suited_set(&[&local, &boot], 2)).unwrap();
+            let record = directory.peers.get(&boot).unwrap();
+            assert_eq!(record.suites(), [2]);
+            assert_eq!(record.ingress(), Some(&verified));
+            assert_eq!(record.discovered().unwrap().timestamp(), 10);
+            assert!(knows(&directory, 0, &boot));
+        });
+    }
+
+    /// Keys whose every suite is named with the one scheme byte 7.
+    struct SharedScheme;
+
+    impl Records<PublicKey, u8> for SharedScheme {
+        fn max_signature_size(&self) -> usize {
+            <Signature as FixedSize>::SIZE
+        }
+
+        fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<IoBuf> {
+            None
+        }
+
+        fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+
+        fn scheme(&self, _: &u8) -> Option<u8> {
+            Some(7)
+        }
+
+        fn keyed_signature_size(&self) -> Option<usize> {
+            None
+        }
+
+        fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+    }
+
+    /// Checks that tracking a peer under two distinct named suites that share a scheme byte
+    /// panics, since a named record could not tell which of them it was signed under.
+    #[test]
+    #[should_panic(expected = "distinct scheme bytes")]
+    fn test_named_suites_sharing_a_scheme_panic() {
+        deterministic::Runner::default().start(|context| async move {
+            let local = PrivateKey::from_seed(0).public_key();
+            let peer = PrivateKey::from_seed(1).public_key();
+            let myself = Myself {
+                public_key: local,
+                ingress: test_socket().into(),
+                timestamp: 0,
+                namespace: NAMESPACE.to_vec(),
+                keys: Arc::new(SharedScheme),
+            };
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+            directory.track(0, suited_set(&[&peer], 1)).unwrap();
+            directory.track(1, suited_set(&[&peer], 2)).unwrap();
         });
     }
 
@@ -3057,8 +3207,9 @@ mod tests {
     }
 
     /// Checks that a tracked peer set overrides a bootstrapper's configured suite while active,
-    /// and evicting the last set that names it restores the configured bootstrapper suite and
-    /// configured address, whether the set named it as a primary or as a secondary peer.
+    /// and evicting the last set that names it restores the configured suite, whether the set
+    /// named it as a primary or as a secondary peer. The eviction also drops the last record held
+    /// for the bootstrapper, which restores its configured address.
     #[rstest]
     #[case::primary(false)]
     #[case::secondary(true)]
@@ -3080,7 +3231,7 @@ mod tests {
             };
             let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, PublicKey, u8, Signature>::init(
+            let mut directory = Directory::<_, PublicKey, u8>::init(
                 context.child("directory"),
                 vec![(boot.clone(), configured.into(), 2)],
                 myself,
@@ -3144,7 +3295,7 @@ mod tests {
             let old = SocketAddr::from(([8, 8, 8, 8], 1000));
             let latest = SocketAddr::from(([8, 8, 4, 4], 2000));
             directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, old, 30)), 1)]);
-            let ingress = |directory: &Directory<_, _, u8, _>| {
+            let ingress = |directory: &Directory<_, _, u8>| {
                 directory.peers.get(&peer).unwrap().ingress().cloned()
             };
             assert_eq!(ingress(&directory), Some(Ingress::Socket(old)));
@@ -3169,14 +3320,19 @@ mod tests {
     /// makes.
     struct Seeded(Arc<std::sync::atomic::AtomicUsize>);
 
-    impl types::Keys<PublicKey, u8, Signature> for Seeded {
-        fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<Signature> {
+    impl Records<PublicKey, u8> for Seeded {
+        fn max_signature_size(&self) -> usize {
+            <Signature as FixedSize>::SIZE
+        }
+
+        fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
             let seed = match suite {
                 1 | 2 => u64::from(*suite),
                 _ => return None,
             };
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some(PrivateKey::from_seed(seed).sign(namespace, message))
+            let signature = PrivateKey::from_seed(seed).sign(namespace, message);
+            Some(signature.encode().into())
         }
 
         fn verify(
@@ -3185,14 +3341,23 @@ mod tests {
             suite: &u8,
             namespace: &[u8],
             message: &[u8],
-            signature: &Signature,
+            signature: &[u8],
         ) -> bool {
             let key = PrivateKey::from_seed(u64::from(*suite)).public_key();
-            key.verify(namespace, message, signature)
+            Signature::decode(Copying(signature))
+                .is_ok_and(|signature| key.verify(namespace, message, &signature))
         }
 
         fn scheme(&self, suite: &u8) -> Option<u8> {
             matches!(suite, 1 | 2).then_some(*suite)
+        }
+
+        fn keyed_signature_size(&self) -> Option<usize> {
+            None
+        }
+
+        fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+            false
         }
     }
 
@@ -3220,16 +3385,13 @@ mod tests {
                     .unwrap();
             }
 
-            let verify_named = |signed: &Signed<PublicKey, Signature>, suite: u8| {
+            let verify_named = |signed: &Signed<PublicKey>, suite: u8| {
                 let Signed::Named(info) = signed else {
                     return false;
                 };
                 if info.scheme != suite {
                     return false;
                 }
-                let Ok(sig) = commonware_codec::DecodeExt::decode(info.signature.clone()) else {
-                    return false;
-                };
                 let msg = types::NamedInfo::payload(
                     &info.public_key,
                     &info.ingress,
@@ -3241,12 +3403,12 @@ mod tests {
                     &suite,
                     &types::named_namespace(NAMESPACE),
                     msg.as_ref(),
-                    &sig,
+                    info.signature.as_ref(),
                 )
             };
 
             // Each set shares the local record signed for its own suite.
-            let record = |directory: &mut Directory<_, _, u8, _>, index| {
+            let record = |directory: &mut Directory<_, _, u8>, index| {
                 let bit_vec = wanting(directory, index, &local);
                 let mut infos = directory.infos(&bit_vec).unwrap();
                 assert!(infos.len() <= 1);
@@ -3281,15 +3443,24 @@ mod tests {
     #[test]
     fn test_init_syncs_known_suites_for_bootstrappers() {
         struct NamedSuite;
-        impl types::Keys<PublicKey, u8, Signature> for NamedSuite {
-            fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<Signature> {
+        impl Records<PublicKey, u8> for NamedSuite {
+            fn max_signature_size(&self) -> usize {
+                <Signature as FixedSize>::SIZE
+            }
+            fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<IoBuf> {
                 None
             }
-            fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &Signature) -> bool {
+            fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &[u8]) -> bool {
                 false
             }
             fn scheme(&self, suite: &u8) -> Option<u8> {
                 (*suite != 0).then_some(*suite)
+            }
+            fn keyed_signature_size(&self) -> Option<usize> {
+                None
+            }
+            fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+                false
             }
         }
 

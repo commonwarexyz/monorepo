@@ -273,6 +273,7 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_stream::{
+        SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
     };
@@ -5053,7 +5054,7 @@ mod tests {
     /// [`start_lookup_peer`].
     type LookupPeer = (
         Mailbox<Key, PublicKey, ()>,
-        lookup::Oracle<PublicKey>,
+        lookup::SuiteOracle<PublicKey>,
         [Handle<()>; 2],
     );
 
@@ -5073,7 +5074,7 @@ mod tests {
     {
         let context = context.child(label);
         let public_key = signer.public_key();
-        let (mut network, mut oracle) = lookup::Network::new(
+        let (mut network, oracle) = lookup::Network::new(
             context.child("network"),
             lookup::Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(
@@ -5082,8 +5083,7 @@ mod tests {
                         Duration::from_secs(5),
                         Duration::from_secs(10),
                     )
-                    .with(signer, sake::X25519, sake::Version::V1),
-                    cups::Version::V1,
+                    .with(signer, sake::X25519),
                 ),
                 b"_COMMONWARE_RESOLVER_TEST",
                 listen,
@@ -5094,6 +5094,12 @@ mod tests {
         );
 
         // Make peer membership and the resolver channel available when connections start.
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+            sake::X25519,
+            sake::Version::V1,
+            cups::Version::V1,
+        );
+        let mut oracle = oracle.with_suite(suite);
         oracle.track(0, peers);
         let connection = network.register(0, Quota::per_second(RATE_LIMIT));
         let network = network.start();

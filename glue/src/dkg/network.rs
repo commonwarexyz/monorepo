@@ -493,6 +493,11 @@ mod tests {
                 Set::from_iter_dedup([participant_key.clone()]),
             );
 
+            let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                sake::X25519,
+                sake::Version::V1,
+                cups::Version::V1,
+            );
             let (mut dealer_network, dealer_oracle) = lookup::Network::new(
                 context.child("dealer"),
                 lookup::Config::local(
@@ -502,12 +507,7 @@ mod tests {
                             Duration::from_secs(5),
                             Duration::from_secs(10),
                         )
-                        .with(
-                            dealer_signer,
-                            sake::X25519,
-                            sake::Version::V1,
-                        ),
-                        cups::Version::V1,
+                        .with(dealer_signer, sake::X25519),
                     ),
                     b"_COMMONWARE_GLUE_DKG_LOOKUP_TEST",
                     dealer_socket,
@@ -525,12 +525,7 @@ mod tests {
                             Duration::from_secs(5),
                             Duration::from_secs(10),
                         )
-                        .with(
-                            participant_signer,
-                            sake::X25519,
-                            sake::Version::V1,
-                        ),
-                        cups::Version::V1,
+                        .with(participant_signer, sake::X25519),
                     ),
                     b"_COMMONWARE_GLUE_DKG_LOOKUP_TEST",
                     participant_socket,
@@ -544,8 +539,10 @@ mod tests {
             let (mut participant_sender, mut participant_receiver) =
                 participant_network.register(0, Quota::per_second(NZU32!(100)));
 
-            let mut dealer_manager = AddressableManager::new(dealer_oracle);
-            let mut participant_manager = AddressableManager::new(participant_oracle);
+            let mut dealer_manager =
+                AddressableManager::new(dealer_oracle.with_suite(suite.clone()));
+            let mut participant_manager =
+                AddressableManager::new(participant_oracle.with_suite(suite));
             Manager::track(
                 &mut dealer_manager,
                 Epoch::new(3),

@@ -186,25 +186,6 @@ impl<T: Control> Outbox<T> {
     }
 }
 
-/// One-shot cancellation signal shared by a peer's mailbox handles and its connection loop.
-#[derive(Clone)]
-pub(crate) struct Kill(Arc<Mutex<Option<oneshot::Sender<()>>>>);
-
-impl Kill {
-    /// Creates a kill signal and the receiver passed to [`wait`].
-    pub(crate) fn new() -> (Self, oneshot::Receiver<()>) {
-        let (sender, receiver) = oneshot::channel();
-        (Self(Arc::new(Mutex::new(Some(sender)))), receiver)
-    }
-
-    /// Signals [`wait`] to abort both I/O handlers immediately. Subsequent calls are no-ops.
-    pub(crate) fn trigger(&self) {
-        if let Some(sender) = self.0.lock().take() {
-            let _ = sender.send(());
-        }
-    }
-}
-
 /// Shared per-channel keyed rate limiters for inbound application traffic across a network.
 ///
 /// Old and replacement connections for the same peer share one bucket per channel, so overlapping
@@ -213,9 +194,14 @@ pub(crate) struct Limiters<E: Clock + Supervisor, N: Array> {
     inner: Arc<LimitersInner<E, N>>,
 }
 
+/// Number of channel lookups between periodic limiter bucket cleanups.
+const CLEANUP_INTERVAL: usize = 128;
+
+type ChannelLimiter<N, E> = (Arc<KeyedRateLimiter<N, E>>, usize);
+
 struct LimitersInner<E: Clock + Supervisor, N: Array> {
     context: E,
-    channels: Mutex<BTreeMap<Channel, Arc<KeyedRateLimiter<N, E>>>>,
+    channels: Mutex<BTreeMap<Channel, ChannelLimiter<N, E>>>,
 }
 
 impl<E: Clock + Supervisor, N: Array> Clone for Limiters<E, N> {
@@ -238,24 +224,32 @@ impl<E: Clock + Supervisor, N: Array> Limiters<E, N> {
     }
 
     /// Returns the shared rate limiter for `channel`, creating it with `quota` on first use and
-    /// pruning peers whose buckets have fully replenished.
+    /// periodically pruning peers whose buckets have fully replenished.
     fn channel(&self, channel: Channel, quota: Quota) -> Arc<KeyedRateLimiter<N, E>> {
-        let limiter = self
-            .inner
-            .channels
-            .lock()
-            .entry(channel)
-            .or_insert_with(|| {
-                Arc::new(KeyedRateLimiter::hashmap_with_clock(
-                    quota,
-                    self.inner
-                        .context
-                        .child("rate_limiter")
-                        .with_attribute("channel", channel),
-                ))
-            })
-            .clone();
-        limiter.retain_recent();
+        let (limiter, prune) = {
+            let mut channels = self.inner.channels.lock();
+            let (limiter, lookups) = channels.entry(channel).or_insert_with(|| {
+                (
+                    Arc::new(KeyedRateLimiter::hashmap_with_clock(
+                        quota,
+                        self.inner
+                            .context
+                            .child("rate_limiter")
+                            .with_attribute("channel", channel),
+                    )),
+                    0,
+                )
+            });
+            *lookups += 1;
+            let prune = *lookups >= CLEANUP_INTERVAL;
+            if prune {
+                *lookups = 0;
+            }
+            (limiter.clone(), prune)
+        };
+        if prune {
+            limiter.retain_recent();
+        }
         limiter
     }
 }
@@ -317,7 +311,7 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
             self.invalid.inc();
             return Err(Error::InvalidChannel);
         };
-        throttle.receive(true).await;
+        throttle.receive().await;
 
         // Send message to application without blocking.
         //

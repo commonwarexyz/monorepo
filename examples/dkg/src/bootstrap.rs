@@ -65,6 +65,10 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
         NZU32!(u32::try_from(committee.len()).expect("committee size must fit in u32"));
     let payload = bootstrap::max_payload_size::<MinSig, Unit>(committee_size, MAX_SUPPORTED_MODE);
 
+    let suite = commonware_stream::SakeCupsSuite::keyed::<
+        commonware_cryptography::ed25519::PublicKey,
+        _,
+    >(sake::X25519, sake::Version::V1, cups::Version::V1);
     let p2p_config = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake::new(
@@ -72,8 +76,7 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(node.signer.clone(), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(node.signer.clone(), sake::X25519),
         ),
         &[NAMESPACE, b"_P2P"].concat(),
         node.listen,
@@ -85,6 +88,7 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
     );
 
     let (mut p2p, oracle) = discovery::Network::new(context.child("network"), p2p_config);
+    let oracle = oracle.with_suite(suite);
 
     // Channel rates are enforced independently per peer. The network derives each shared inbound
     // mailbox capacity from the retained-peer bound and quota burst size.

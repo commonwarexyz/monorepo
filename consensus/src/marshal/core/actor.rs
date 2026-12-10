@@ -237,10 +237,13 @@ where
                     Height::zero(),
                     "genesis anchor must be at height zero"
                 );
-                (finalized_blocks, _) = Self::ensure_local_anchor(
+                let stale = last_processed_height.filter(|height| anchor.height() < *height);
+                (finalized_blocks, stream) = Self::ensure_local_anchor(
                     finalized_blocks,
+                    stream,
                     anchor,
-                    last_processed_height,
+                    stale,
+                    false,
                     &config.strategy,
                 )
                 .await;
@@ -260,24 +263,18 @@ where
                     "anchor height must have a successor"
                 );
 
-                // Persist a pending marker before writing the anchor block so a crash
-                // mid-install finishes advancing on restart without walking back from
-                // an uncertified local anchor.
+                // Store and sync the local anchor block in finalized storage. A startup anchor at
+                // the processed height is not stale, so a block a floor left absent there is
+                // written before the processed position is classified.
                 let advances =
                     last_processed_height.is_none_or(|existing| existing < anchor_height);
-                if advances {
-                    stream.set_pending_anchor(anchor_height);
-                    stream = stream
-                        .sync()
-                        .await
-                        .expect("pending anchor metadata must sync");
-                }
-
-                // Store and sync the local anchor block in finalized storage.
-                (finalized_blocks, _) = Self::ensure_local_anchor(
+                let stale = last_processed_height.filter(|height| anchor_height < *height);
+                (finalized_blocks, stream) = Self::ensure_local_anchor(
                     finalized_blocks,
+                    stream,
                     anchor,
-                    last_processed_height,
+                    stale,
+                    advances,
                     &config.strategy,
                 )
                 .await;
@@ -374,12 +371,21 @@ where
         )
     }
 
+    /// Stores and syncs `anchor` in finalized storage unless a matching block is already stored.
+    ///
+    /// A block already stored at the anchor's height must match it and is kept. A missing block is
+    /// skipped when `stale` holds the processed height that supersedes it. Otherwise, if
+    /// `pending`, the pending anchor marker is synced before the block is written, so a crash
+    /// before the caller syncs the advanced processed height finishes advancing on restart without
+    /// walking back from an uncertified local anchor.
     async fn ensure_local_anchor(
         mut finalized_blocks: FB,
+        mut stream: Stream<E>,
         anchor: V::Block,
-        last_processed_height: Option<Height>,
+        stale: Option<Height>,
+        pending: bool,
         strategy: &T,
-    ) -> (FB, bool) {
+    ) -> (FB, Stream<E>) {
         let anchor_height = anchor.height();
         let anchor_commitment = V::commitment(&anchor);
         let kind = if anchor_height.is_zero() {
@@ -402,20 +408,22 @@ where
                     V::commitment(&stored) == anchor_commitment,
                     "stored {kind} block does not match configured anchor"
                 );
-                (finalized_blocks, false)
+                (finalized_blocks, stream)
             }
             Ok(None) => {
-                if let Some(existing) =
-                    last_processed_height.filter(|height| anchor_height <= *height)
-                {
+                if let Some(existing) = stale {
                     warn!(
                         height = %anchor_height,
                         %existing,
                         "ignoring stale anchor"
                     );
-                    return (finalized_blocks, false);
+                    return (finalized_blocks, stream);
                 }
 
+                if pending {
+                    stream.set_pending_anchor(anchor_height);
+                    stream = stream.sync().await.expect("failed to sync pending anchor");
+                }
                 finalized_blocks = finalized_blocks
                     .put(anchor.digest(), &anchor.into())
                     .await
@@ -424,7 +432,7 @@ where
                     .await
                     .expect("failed to sync local anchor");
                 debug!(height = %anchor_height, kind, "stored local anchor");
-                (finalized_blocks, true)
+                (finalized_blocks, stream)
             }
             Err(err) => panic!("failed to check local anchor: {err}"),
         }
@@ -1351,26 +1359,16 @@ where
             "anchor height must have a successor"
         );
 
-        // Persist a pending marker before writing the anchor block so a crash
-        // mid-install finishes advancing on restart without walking back from
-        // an uncertified local anchor.
+        // Store the local anchor block in finalized storage. A live anchor at or below the
+        // processed height changes nothing once any block stored at its height matches it.
         let existing_processed = self.floor.processed().map(Processed::height);
         let advances = existing_processed.is_none_or(|existing| height > existing);
-        if advances {
-            self.stream.set_pending_anchor(height);
-            self.stream = self
-                .stream
-                .sync()
-                .await
-                .expect("failed to sync pending anchor");
-        }
-
-        // Store the local anchor block in finalized storage.
-        let synced;
-        (self.finalized_blocks, synced) = Self::ensure_local_anchor(
+        (self.finalized_blocks, self.stream) = Self::ensure_local_anchor(
             self.finalized_blocks,
+            self.stream,
             anchor.clone(),
-            existing_processed,
+            existing_processed.filter(|existing| height <= *existing),
+            advances,
             &self.strategy,
         )
         .await;
@@ -1379,14 +1377,10 @@ where
             return self;
         }
 
-        // Ensure the anchor is durable when it was already present as a buffered write.
-        if !synced {
-            self.finalized_blocks = self
-                .finalized_blocks
-                .sync()
-                .await
-                .expect("failed to sync local anchor");
-        }
+        // Make both finalization archives durable before deriving the round floor. The anchor may
+        // already be present as a buffered write, and a buffered finalization above it must not
+        // raise the persisted floor before it is durable.
+        self = self.sync_finalized().await;
         self.block_subscriptions.notify(&anchor);
 
         // Supersede any pending floor transition and drop acks, staged blocks, and certified
@@ -1397,8 +1391,20 @@ where
         self.certified.retain(height.next());
         self.stream.clear_pending_anchor();
         self.update_processed(Processed::Block(height), resolver);
+
+        // Derive the round floor from the archives as a restart does, so both agree.
+        let (derived, witnessed) = Self::derive_cutoff(
+            &self.finalizations_by_height,
+            &self.finalized_blocks,
+            Some(height),
+            &self.epocher,
+            &self.strategy,
+        )
+        .await;
         self = self
-            .cover_closed_epoch(height, buffer, application, resolver)
+            .witness_round(height, witnessed, buffer, application, resolver)
+            .await
+            .raise_cutoff(derived, buffer, application, resolver)
             .await;
         self.stream = self
             .stream

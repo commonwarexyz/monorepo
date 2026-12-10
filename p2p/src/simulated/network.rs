@@ -248,7 +248,7 @@ impl<N: Array> Tracker<N> {
 
     /// Primary and secondary peers across all tracked peer sets (reference-counted union).
     ///
-    /// Primary wins over secondary for the same public key: `secondary` includes only peers whose
+    /// Primary wins over secondary for the same peer name: `secondary` includes only peers whose
     /// only role across tracked sets is secondary (same as [`crate::Provider::subscribe`] for [`PeerSetUpdate::all`]).
     fn aggregate_peer_membership(&self) -> TrackedPeers<Set<N>> {
         let primary = self
@@ -342,10 +342,10 @@ pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> {
     // Sender for peer sources to subscribe through the main ingress path.
     ingress_sender: mpsc::UnboundedSender<ingress::Message<N, E>>,
 
-    // A map from a pair of public keys (from, to) to a link between the two peers
+    // A map from a pair of peer names (from, to) to a link between the two peers
     links: HashMap<(N, N), Link>,
 
-    // A map from a public key to a peer
+    // A map from a peer name to a peer
     peers: BTreeMap<N, Peer<N>>,
 
     // Peer sets tracked through the network-wide manager. A new peer starts with a copy.
@@ -1466,16 +1466,17 @@ impl<N: Array> Peer<N> {
                 context.child("receiver").spawn({
                     let inbox_sender = inbox_sender.clone();
                     move |_| async move {
-                        // Receive dialer's public key as a handshake
-                        let dialer = match recv_frame(&mut stream, max_frame_size).await {
+                        // Receive dialer's name as a handshake, bounded by its fixed encoded size
+                        let name_size = u32::try_from(N::SIZE).expect("name size must fit in u32");
+                        let dialer = match recv_frame(&mut stream, name_size).await {
                             Ok(data) => data,
                             Err(_) => {
-                                error!("failed to receive public key from dialer");
+                                error!("failed to receive name from dialer");
                                 return;
                             }
                         };
                         let Ok(dialer) = N::decode(dialer.coalesce()) else {
-                            error!("received public key is invalid");
+                            error!("received name is invalid");
                             return;
                         };
 
@@ -1552,11 +1553,12 @@ impl Link {
         // over the network.
         let (inbox, mut outbox) = mpsc::unbounded_channel::<(Channel, IoBuf, SystemTime)>();
         context.child("link").spawn(move |context| async move {
-            // Dial the peer and handshake by sending it the dialer's public key
+            // Dial the peer and handshake by sending it the dialer's name, bounded by its fixed
+            // encoded size
             let (mut sink, _) = context.dial(socket).await.unwrap();
-            if let Err(err) = send_frame(&mut sink, dialer.as_ref().to_vec(), max_frame_size).await
-            {
-                error!(?err, "failed to send public key to listener");
+            let name_size = u32::try_from(N::SIZE).expect("name size must fit in u32");
+            if let Err(err) = send_frame(&mut sink, dialer.encode(), name_size).await {
+                error!(?err, "failed to send name to listener");
                 return;
             }
 
@@ -1607,7 +1609,7 @@ mod tests {
     };
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{Quota, Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, ordered::Set, probability};
+    use commonware_utils::{NZUsize, ordered::Set, probability, sequence::FixedBytes};
     use futures::FutureExt;
     use std::num::NonZeroU32;
 
@@ -1770,6 +1772,71 @@ mod tests {
                 .unwrap();
             assert_eq!(origin, sender_pk);
             assert_eq!(received, message.as_slice());
+
+            drop(oracle);
+            drop(sender);
+            network_handle.abort();
+        });
+    }
+
+    /// The name a dialer sends to open a link is bounded by the name's own size, so a name longer
+    /// than [`Config::max_size`] still connects.
+    #[test]
+    fn test_name_larger_than_max_size_connects() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                max_size: 1,
+                max_peers_per_set: NZUsize!(2),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(1),
+            };
+            let (network, oracle) =
+                Network::<_, FixedBytes<64>>::new(context.child("network"), cfg);
+            let network_handle = network.start();
+
+            let sender_name = FixedBytes::new([1; 64]);
+            let recipient_name = FixedBytes::new([2; 64]);
+            let mut manager = oracle.manager();
+            manager.track(
+                0,
+                Set::try_from([sender_name.clone(), recipient_name.clone()]).unwrap(),
+            );
+            let (mut sender, _) = oracle
+                .control(sender_name.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+            let (_, mut receiver) = oracle
+                .control(recipient_name.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+            oracle
+                .add_link(
+                    sender_name.clone(),
+                    recipient_name.clone(),
+                    ingress::Link {
+                        latency: Duration::ZERO,
+                        jitter: Duration::ZERO,
+                        success_rate: probability!(1.0),
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Send across the link and expect delivery.
+            sender
+                .check(Recipients::One(recipient_name.clone()))
+                .unwrap()
+                .send(vec![7], false);
+            let (origin, received) = context
+                .timeout(Duration::from_secs(1), async move { receiver.recv().await })
+                .await
+                .expect("message over a link with a long name was not delivered")
+                .unwrap();
+            assert_eq!(origin, sender_name);
+            assert_eq!(received, [7u8].as_slice());
 
             drop(oracle);
             drop(sender);

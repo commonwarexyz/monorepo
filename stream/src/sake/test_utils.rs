@@ -11,7 +11,7 @@ use commonware_runtime::{
     Error as RuntimeError, IoBuf, IoBufs, Runner as _, Spawner as _, Stream, Supervisor as _,
     deterministic, mocks,
 };
-use commonware_utils::{Array, vec::NonEmptyVec};
+use commonware_utils::Array;
 use std::time::Duration;
 
 /// Namespace both peers bind.
@@ -151,9 +151,7 @@ where
                 }
             }
         });
-        let accepted = NonEmptyVec::try_from(accepted)
-            .ok()
-            .map(|suites| suites.map_into(|suite| (suite, ())));
+        let accepted: Vec<_> = accepted.into_iter().map(|suite| (suite, ())).collect();
         let listening = context.child("listener").spawn(move |context| async move {
             let listened = listener
                 .listen(
@@ -214,7 +212,7 @@ where
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async move { NonEmptyVec::try_from(accepted).ok() },
+                    |_| async move { accepted },
                     listener_stream,
                     listener_sink,
                 )

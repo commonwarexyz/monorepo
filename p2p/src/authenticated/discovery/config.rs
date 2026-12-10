@@ -283,7 +283,17 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
     ) -> Self {
         let bootstrappers = bootstrappers
             .into_iter()
-            .map(|(peer, ingress)| (peer, ingress, SakeCupsSuite::keyed::<P, _>(sake::X25519)))
+            .map(|(peer, ingress)| {
+                (
+                    peer,
+                    ingress,
+                    SakeCupsSuite::keyed::<P, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
+                )
+            })
             .collect();
         let mut config = Self::local(
             Cups::<_, ChaCha20Poly1305>::new(
@@ -292,8 +302,7 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 )
-                .with(signer, sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(signer, sake::X25519),
             ),
             b"test_namespace",
             listen,

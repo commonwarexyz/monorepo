@@ -41,8 +41,8 @@ pub enum Version {
     ///   1   ML-DSA  + ML-KEM + record v1
     /// ```
     ///
-    /// _Assign each distinct combination of primitives its own byte, and never reuse a byte when
-    /// any primitive changes, even if two suites share a signing key or peer name._
+    /// _Give each suite active for a peer at the same time its own byte, including during a
+    /// rollout overlap. A change of any primitive or of the signing key makes a new suite._
     V2(u8),
 }
 

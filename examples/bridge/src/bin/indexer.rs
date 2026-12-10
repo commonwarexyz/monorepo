@@ -36,7 +36,6 @@ use commonware_utils::{
     channel::{mpsc, oneshot},
     ordered::Set,
     union,
-    vec::NonEmptyVec,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -249,8 +248,7 @@ fn main() {
                     Duration::from_secs(1),
                     Duration::from_secs(60),
                 )
-                .with(signer, sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(signer, sake::X25519),
             ),
             Duration::from_secs(5),
         );
@@ -268,11 +266,17 @@ fn main() {
                     INDEXER_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     |peer| {
-                        let out = validators.position(&peer).map(|_| {
-                            NonEmptyVec::new(SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-                                sake::X25519,
-                            ))
-                        });
+                        let out = validators
+                            .position(&peer)
+                            .map(|_| {
+                                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Version::V1,
+                                    cups::Version::V1,
+                                )
+                            })
+                            .into_iter()
+                            .collect();
                         async move { out }
                     },
                     stream,

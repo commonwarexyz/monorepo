@@ -634,15 +634,6 @@ impl<S: Scheme> Scoped<S> {
     pub fn into_scheme(self) -> Option<Arc<S>> {
         self.can_sign.then_some(self.scheme)
     }
-
-    /// Wraps the scheme in another one, keeping whether it may sign.
-    #[commonware_macros::stability(ALPHA)]
-    pub fn map<T: Scheme>(self, f: impl FnOnce(Arc<S>) -> T) -> Scoped<T> {
-        Scoped {
-            scheme: Arc::new(f(self.scheme)),
-            can_sign: self.can_sign,
-        }
-    }
 }
 
 impl<S: Scheme> Verifier for Scoped<S> {

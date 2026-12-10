@@ -162,7 +162,11 @@ fn main() {
             bootstrapper_identities.push((
                 verifier,
                 bootstrapper_address.into(),
-                commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
+                commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
             ));
         }
     }
@@ -172,6 +176,11 @@ fn main() {
     // Chat lines are short, so this payload limit only has to cover them. The network sizes its
     // frames for the larger of this limit and the peer discovery message bound.
     const MAX_MESSAGE_SIZE: u32 = 16 * 1024; // 16 KB
+    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        sake::X25519,
+        sake::Version::V1,
+        cups::Version::V1,
+    );
     let max_peers_per_set = authenticated::peer_set_limit(&recipients, &signer.public_key());
     let p2p_cfg = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
@@ -180,8 +189,7 @@ fn main() {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(signer.clone(), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer.clone(), sake::X25519),
         ),
         APPLICATION_NAMESPACE,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -195,13 +203,13 @@ fn main() {
     // Start context
     executor.start(|context| async move {
         // Initialize network
-        let (mut network, mut oracle) = discovery::Network::new(context.child("network"), p2p_cfg);
+        let (mut network, oracle) = discovery::Network::new(context.child("network"), p2p_cfg);
 
         // Provide authorized peers
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, recipients);
+        oracle.with_suite(suite).track(0, recipients);
 
         // Initialize chat
         let message_rate = Quota::per_second(NZU32!(128));

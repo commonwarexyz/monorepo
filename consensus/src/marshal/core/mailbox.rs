@@ -1073,10 +1073,11 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// If the anchor's height is above the processed height, marshal stores and syncs the
     /// anchor, records it as processed, clears any pending floor transition, raises the round
     /// floor over any epoch ending at or below it, and resumes delivery and gap repair from the
-    /// next height. Existing data below the anchor is kept, and `Identifier::Latest` trails the
-    /// processed height until a later finalization is stored. If a block is already stored at the
-    /// anchor's height, its commitment must match. The anchor height must be less than
-    /// `u64::MAX`.
+    /// next height. Existing data below the anchor is kept. Installing the anchor does not advance
+    /// `Identifier::Latest`, which reads the highest stored finalization. `Latest` trails the
+    /// anchor when no finalization at or above it is stored, and may already be above it when a
+    /// successor is finalized. If a block is already stored at the anchor's height, its commitment
+    /// must match. The anchor height must be less than `u64::MAX`.
     ///
     /// Returns `true` once the actor has handled the anchor (including stale or idempotent
     /// anchors), or `false` if the actor stopped.

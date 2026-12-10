@@ -1590,7 +1590,7 @@ mod tests {
     }
 
     /// Checks that the dialer and the listener each receive the suite registered for a peer, and
-    /// that an address registered alone carries the suite that follows from the peer's name.
+    /// that an address registered through a single-suite oracle carries its bound suite.
     #[test]
     fn test_tracked_suite_reaches_dial_and_acceptable() {
         let executor = deterministic::Runner::default();
@@ -1601,10 +1601,10 @@ mod tests {
             let addr_1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 1001);
             let addr_2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 1002);
 
-            // Register one peer with a suite and one with an address alone.
+            // Register one peer with a suite and one through a single-suite oracle.
             oracle.track_suites(0, suited(&pk_1, addr_1, 7));
             listener_receiver.next().await.unwrap();
-            oracle.track(
+            oracle.with_suite(0).track(
                 1,
                 Map::<_, crate::Address>::try_from([(pk_2.clone(), addr_2.into())]).unwrap(),
             );

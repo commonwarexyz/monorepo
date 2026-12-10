@@ -5,7 +5,7 @@ use commonware_stream::Upgrader;
 #[cfg(test)]
 use commonware_stream::{
     SakeCups,
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZU32, NZUsize};
@@ -222,8 +222,7 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 )
-                .with(signer, sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(signer, sake::X25519),
             ),
             b"test_namespace",
             listen,

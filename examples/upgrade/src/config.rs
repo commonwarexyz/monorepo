@@ -83,11 +83,10 @@ pub const MESSAGE_RATE: Quota = Quota::per_second(NZU32!(128));
 /// Capacity of every actor mailbox.
 pub const MAILBOX_SIZE: NonZeroUsize = NZUsize!(128);
 
-/// Number of peer sets a node tracks.
+/// Number of peer sets a node tracks in fixed upgrade mode.
 ///
-/// In fixed upgrade mode, each epoch from `A` on registers one set, so a node evicts the
-/// classical set of epoch `A-1` when it enters `A + TRACKED_PEER_SETS - 1`. In random mode,
-/// each epoch registers all three eras, so every era stays accepted across any boundary.
+/// Each epoch from `A` on registers one set, so a node evicts the classical set of epoch `A-1`
+/// when it enters `A + TRACKED_PEER_SETS - 1`.
 pub(crate) const TRACKED_PEER_SETS: NonZeroUsize = NZUsize!(4);
 
 /// Size of a page in the storage page cache.
@@ -160,6 +159,18 @@ impl Plan {
         FixedEpocher::new(self.epoch_length)
     }
 
+    /// Returns the number of peer sets each node tracks under this plan.
+    ///
+    /// Random mode registers all `Era::ALL.len()` eras per epoch with the active era last. Up to
+    /// `2 * (Era::ALL.len() - 1)` consecutive sets can therefore omit an era between epochs, so
+    /// retaining `2 * Era::ALL.len() - 1` sets keeps every era accepted across any boundary.
+    pub(crate) const fn tracked_peer_sets(&self) -> NonZeroUsize {
+        match self.mode {
+            Mode::Fixed { .. } => TRACKED_PEER_SETS,
+            Mode::Random => NonZeroUsize::new(2 * Era::ALL.len() - 1).expect("at least one era"),
+        }
+    }
+
     /// Returns the era `epoch` belongs to, given the digest of its boundary parent block.
     pub fn era(&self, epoch: Epoch, parent: Digest) -> Era {
         match self.mode {
@@ -229,9 +240,13 @@ impl Plan {
                 sets
             }
             Mode::Random => {
+                let count = Era::ALL.len() as u64;
                 let first = epoch
                     .get()
-                    .checked_mul(Era::ALL.len() as u64)
+                    .checked_mul(count)
+                    .expect("peer set id must fit in u64");
+                first
+                    .checked_add(count - 1)
                     .expect("peer set id must fit in u64");
                 let mut sets = Vec::with_capacity(Era::ALL.len());
                 let mut id = first;

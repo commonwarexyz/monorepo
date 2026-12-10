@@ -25,10 +25,11 @@ pub enum Start<S: Scheme, C: Digest, B> {
     /// Start from a locally trusted, already-processed anchor block.
     ///
     /// The anchor is stored as finalized and recorded as processed without a finalization
-    /// certificate or pruning, so `Identifier::Latest` trails the processed height until a later
-    /// finalization is stored. Delivery and gap repair begin at the height above it, and the
-    /// round floor covers every epoch ending at or below the anchor. Durable progress above
-    /// the anchor takes precedence on restart. The anchor height must be less than `u64::MAX`.
+    /// certificate or pruning. Installing it does not advance `Identifier::Latest`, which reads
+    /// the highest stored finalization. `Latest` trails the anchor when no finalization at or
+    /// above it is stored, and may already be above it when a successor is finalized. Delivery and
+    /// gap repair begin at the height above it, and the round floor covers every epoch ending at
+    /// or below the anchor. Durable progress above the anchor takes precedence on restart. The anchor height must be less than `u64::MAX`.
     #[cfg(not(any(
         commonware_stability_BETA,
         commonware_stability_GAMMA,

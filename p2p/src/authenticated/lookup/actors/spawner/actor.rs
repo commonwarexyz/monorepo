@@ -134,10 +134,6 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                                 debug!(?peer, "router shut down during peer setup");
                                 return;
                             };
-                            if peer_actor.is_killed() {
-                                debug!(?peer, "peer killed during router setup");
-                                return;
-                            }
 
                             // Let the tracker close the connection this one replaces, now that
                             // the router has installed this one

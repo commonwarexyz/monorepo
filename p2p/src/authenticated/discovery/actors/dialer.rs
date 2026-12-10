@@ -166,18 +166,18 @@ where
         });
     }
 
-    /// Start the dialer actor. `G` is the signature of an address record.
-    pub fn start<G: Send + 'static>(
+    /// Start the dialer actor.
+    pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: SupervisorMailbox<E, U>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, supervisor))
     }
 
-    async fn run<G: Send + 'static>(
+    async fn run(
         mut self,
-        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         mut supervisor: SupervisorMailbox<E, U>,
     ) {
         let mut dial_deadline = self.context.current();
@@ -233,7 +233,7 @@ mod tests {
     use commonware_actor::mailbox;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer as _,
-        ed25519::{PrivateKey, PublicKey, Signature},
+        ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::select;
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
@@ -275,12 +275,7 @@ mod tests {
                                     Duration::from_secs(5),
                                     Duration::from_secs(10),
                                 )
-                                .with(
-                                    signer,
-                                    sake::X25519,
-                                    sake::Version::V1,
-                                ),
-                                cups::Version::V1,
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -294,7 +289,7 @@ mod tests {
                 },
             );
 
-            let (releaser, mut releases) = mailbox::new::<tracker::Message<PublicKey, (), Signature>>(
+            let (releaser, mut releases) = mailbox::new::<tracker::Message<PublicKey, ()>>(
                 context.child("releaser"),
                 NZUsize!(1),
             );
@@ -313,7 +308,11 @@ mod tests {
             let start = context.current();
             dialer.dial_peer(
                 reservation,
-                SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                SakeCupsSuite::keyed::<PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
                 &mut supervisor,
             );
 
@@ -352,12 +351,7 @@ mod tests {
                                 Duration::from_secs(5),
                                 Duration::from_secs(10),
                             )
-                            .with(
-                                signer,
-                                sake::X25519,
-                                sake::Version::V1,
-                            ),
-                            cups::Version::V1,
+                            .with(signer, sake::X25519),
                         ),
                         Duration::from_secs(5),
                     ),
@@ -372,14 +366,13 @@ mod tests {
 
             let dialer = Actor::new(context.child("dialer"), dialer_cfg);
 
-            let (tracker_mailbox, mut tracker_rx) =
-                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
-                    context.child("tracker_mailbox"),
-                    NZUsize!(1024),
-                );
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(1024),
+            );
 
             // Create a releaser for reservations
-            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey, (), Signature>>(
+            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey, ()>>(
                 context.child("releaser"),
                 NZUsize!(1024),
             );
@@ -422,7 +415,11 @@ mod tests {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            );
                             let metadata = Metadata::Dialer(public_key, ingress);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let _ = reservation.send(Some((res, suite)));
@@ -460,12 +457,7 @@ mod tests {
                                     Duration::from_secs(5),
                                     Duration::from_secs(10),
                                 )
-                                .with(
-                                    signer,
-                                    sake::X25519,
-                                    sake::Version::V1,
-                                ),
-                                cups::Version::V1,
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -479,11 +471,10 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) =
-                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
-                    context.child("tracker_mailbox"),
-                    NZUsize!(1024),
-                );
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(1024),
+            );
             let (supervisor, mut supervisor_rx) =
                 Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
                     context.child("supervisor_mailbox"),
@@ -541,12 +532,7 @@ mod tests {
                                     Duration::from_secs(5),
                                     Duration::from_secs(10),
                                 )
-                                .with(
-                                    signer,
-                                    sake::X25519,
-                                    sake::Version::V1,
-                                ),
-                                cups::Version::V1,
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -560,13 +546,12 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) =
-                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
-                    context.child("tracker_mailbox"),
-                    NZUsize!(1024),
-                );
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(1024),
+            );
 
-            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey, (), Signature>>(
+            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey, ()>>(
                 context.child("releaser"),
                 NZUsize!(1024),
             );
@@ -605,7 +590,11 @@ mod tests {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            );
                             let metadata = Metadata::Dialer(public_key, ingress);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let _ = reservation.send(Some((res, suite)));
@@ -642,12 +631,7 @@ mod tests {
                                     Duration::from_secs(5),
                                     Duration::from_secs(10),
                                 )
-                                .with(
-                                    signer,
-                                    sake::X25519,
-                                    sake::Version::V1,
-                                ),
-                                cups::Version::V1,
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -661,11 +645,10 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) =
-                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
-                    context.child("tracker_mailbox"),
-                    NZUsize!(1024),
-                );
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(1024),
+            );
             let (supervisor, mut supervisor_rx) =
                 Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
                     context.child("supervisor_mailbox"),
@@ -721,12 +704,7 @@ mod tests {
                                     Duration::from_secs(5),
                                     Duration::from_secs(10),
                                 )
-                                .with(
-                                    signer,
-                                    sake::X25519,
-                                    sake::Version::V1,
-                                ),
-                                cups::Version::V1,
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -740,11 +718,10 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) =
-                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
-                    context.child("tracker_mailbox"),
-                    NZUsize!(1024),
-                );
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(1024),
+            );
             let (supervisor, mut supervisor_rx) =
                 Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
                     context.child("supervisor_mailbox"),

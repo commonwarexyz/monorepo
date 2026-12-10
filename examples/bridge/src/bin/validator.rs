@@ -120,7 +120,11 @@ fn main() {
             bootstrapper_identities.push((
                 verifier,
                 bootstrapper_address.into(),
-                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
+                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
             ));
         }
     }
@@ -170,6 +174,11 @@ fn main() {
     let executor = tokio::Runner::new(runtime_cfg);
 
     // Configure indexer
+    let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        sake::X25519,
+        sake::Version::V1,
+        cups::Version::V1,
+    );
     let indexer_upgrader = Timeout::new(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake::new(
@@ -177,8 +186,7 @@ fn main() {
                 Duration::from_secs(1),
                 Duration::from_secs(60),
             )
-            .with(signer.clone(), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer.clone(), sake::X25519),
         ),
         Duration::from_secs(5),
     );
@@ -195,8 +203,7 @@ fn main() {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(signer, sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer, sake::X25519),
         ),
         &union(APPLICATION_NAMESPACE, P2P_SUFFIX),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -220,7 +227,7 @@ fn main() {
                 INDEXER_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 indexer.clone(),
-                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
+                suite.clone(),
                 stream,
                 sink,
             )
@@ -228,14 +235,14 @@ fn main() {
             .expect("Failed to upgrade connection with indexer");
 
         // Setup p2p
-        let (mut network, mut oracle) =
+        let (mut network, oracle) =
             authenticated::discovery::Network::new(context.child("network"), p2p_cfg);
 
         // Provide authorized peers
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, validators.clone());
+        oracle.with_suite(suite).track(0, validators.clone());
 
         // Register consensus channels
         //

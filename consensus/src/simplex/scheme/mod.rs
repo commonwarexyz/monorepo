@@ -52,15 +52,15 @@ use commonware_cryptography::{
         Subject as CertificateSubject, Verifier,
     },
 };
-use commonware_macros::stability_mod;
 use commonware_utils::{N3f1, union};
 
 pub mod bls12381_multisig;
 pub mod bls12381_threshold;
 pub mod ed25519;
-stability_mod!(ALPHA, pub mod secp256r1);
-stability_mod!(ALPHA, pub mod fn_dsa);
-stability_mod!(ALPHA, pub mod ml_dsa);
+commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
+commonware_macros::stability_mod!(ALPHA, pub mod fn_dsa);
+commonware_macros::stability_mod!(ALPHA, pub mod ml_dsa);
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reporter;
 
@@ -122,6 +122,9 @@ impl<'a, D: Digest> CertificateSubject for Subject<'a, D> {
 /// This trait binds a [`Verifier`] to the [`Subject`] subject type and [`N3f1`]
 /// fault model used by the simplex protocol. It is automatically implemented
 /// for any compatible verifier.
+///
+/// The certificate codec configuration must implement [`ScopeCfg<Epoch>`](ScopeCfg), so a
+/// certificate is decoded with the configuration of the epoch it belongs to.
 pub trait CertificateVerifier<D: Digest>:
     for<'a> Verifier<
         Subject<'a, D> = Subject<'a, D>,
@@ -144,7 +147,8 @@ impl<D: Digest, S> CertificateVerifier<D> for S where
 ///
 /// This trait binds a [`CertificateScheme`] to the [`Subject`] subject type and
 /// [`N3f1`] fault model used by the simplex protocol. It is automatically
-/// implemented for any compatible scheme.
+/// implemented for any compatible scheme. Its certificate configuration carries the
+/// [`CertificateVerifier`] requirement on [`ScopeCfg<Epoch>`](ScopeCfg).
 pub trait Scheme<D: Digest>: CertificateVerifier<D> + CertificateScheme {}
 
 impl<D: Digest, S> Scheme<D> for S where S: CertificateVerifier<D> + CertificateScheme {}
@@ -189,6 +193,9 @@ mod indexed_tests {
     use super::*;
     use crate::{
         simplex::{
+            config::{Config, Floor, ForwardPolicy, SkipPolicy},
+            elector::RoundRobin,
+            mocks,
             scheme::{
                 bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519,
             },
@@ -197,7 +204,7 @@ mod indexed_tests {
                 verify_certificates,
             },
         },
-        types::{Round, View},
+        types::{Round, View, ViewDelta},
     };
     use bytes::Bytes;
     use commonware_codec::{Decode, DecodeExt, Encode};
@@ -205,15 +212,20 @@ mod indexed_tests {
         Hasher as _, Sha256,
         bls12381::primitives::variant::MinPk,
         certificate::{
-            ConstantProvider, Provider as _,
+            ConstantProvider, Provider as _, Scoped,
             indexed::{Index, Signature},
             mocks::Fixture,
         },
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
     };
+    use commonware_p2p::utils::mocks::NoopBlocker;
     use commonware_parallel::Sequential;
-    use commonware_utils::{non_empty, test_rng};
+    use commonware_runtime::{
+        Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    };
+    use commonware_utils::{NZDuration, NZU16, NZUsize, non_empty, test_rng};
+    use std::{sync::Arc, time::Duration};
 
     mod three_era {
         use super::*;
@@ -448,5 +460,61 @@ mod indexed_tests {
                 .max(bls12381_threshold_vrf::Scheme::<PublicKey, MinPk>::max_certificate_size(10))
         );
         assert!(Signature::decode(Bytes::new()).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "scheme signatures must not be zero-sized")]
+    fn config_rejects_verify_only_scheme() {
+        let runner = deterministic::Runner::default();
+        runner.start(|context| async move {
+            let (ed, _, _) = fixtures();
+            let scheme = three_era::Scheme::Ed25519(Scoped::verifier(Arc::new(ed.verifier)));
+
+            // The verify-only scheme can only back the engine through its mock collaborators.
+            let (_, application) = mocks::application::Application::new(
+                context.child("application"),
+                mocks::application::Config::<Sha256, _> {
+                    relay: Arc::new(mocks::relay::Relay::new()),
+                    me: ed.participants[0].clone(),
+                    propose_latency: (10.0, 5.0),
+                    verify_latency: (10.0, 5.0),
+                    certify_latency: (10.0, 5.0),
+                    should_certify: mocks::application::Certifier::Always,
+                },
+            );
+            let config = Config {
+                scheme,
+                elector: RoundRobin::<Sha256>::default(),
+                blocker: NoopBlocker::<PublicKey>::default(),
+                automaton: application.clone(),
+                relay: application,
+                reporter: None::<
+                    mocks::reporter::Reporter<
+                        deterministic::Context,
+                        three_era::Scheme,
+                        RoundRobin<Sha256>,
+                        Sha256Digest,
+                    >,
+                >,
+                strategy: Sequential,
+                partition: "indexed".to_string(),
+                mailbox_size: NZUsize!(1024),
+                epoch: Epoch::zero(),
+                floor: Floor::Genesis(mocks::application::genesis::<Sha256>(Epoch::zero())),
+                leader_timeout: Duration::from_secs(1),
+                certification_timeout: Duration::from_secs(2),
+                timeout_retry: Duration::from_secs(10),
+                fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                fetch_retry_delay: Duration::from_millis(100),
+                view_retention: ViewDelta::new(10),
+                skip: SkipPolicy::Disabled,
+                replay_buffer: NZUsize!(1024),
+                write_buffer: NZUsize!(1024),
+                page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
+                forward: ForwardPolicy::Disabled,
+                track_historical_votes: false,
+            };
+            config.assert(&mut test_rng());
+        });
     }
 }

@@ -31,9 +31,10 @@ are registered, the node can replace that connection with a classical one.
 A node that starts or restarts in epoch `A` or later tracks only post-quantum peer sets, so it
 accepts only post-quantum handshakes.
 
-Two `marshal` actors (`standard` and `coding`), each backed by `impl_simplex_multi!`, hold the
-certificates of all three schemes and hand off across mode boundaries via `set_anchor`, so a
-validator that restarts or an observer joining late recovers across every era and marshal mode. A node that joins late syncs every block from genesis and verifies the epochs
+Two `marshal` actors (`standard` and `coding`), each backed by `impl_certificate_indexed!`, hold
+the certificates of all three schemes and hand off across mode boundaries via `set_anchor`, so a
+validator that restarts or an observer joining late recovers across every era and marshal mode. A
+node that joins late syncs every block from genesis and verifies the epochs
 before `A` under the classical scheme, so that sync is only as strong as the classical scheme. A
 node that must not depend on it starts `marshal` from a finalization of epoch `A` or later
 (`marshal::Start::Floor`). This example starts every node from genesis.

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 pub enum Message<O: Sender, I: Receiver, N: Array, S> {
     /// Notify the spawner to create a new task for the given peer.
     Spawn {
-        /// The peer's public key.
+        /// The name of the peer.
         peer: N,
         /// The suite the connection was authenticated under.
         suite: S,
@@ -58,7 +58,7 @@ mod tests {
     use commonware_actor::mailbox;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer as _,
-        ed25519::{PrivateKey, PublicKey, Signature},
+        ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{
@@ -67,7 +67,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZUsize, non_empty_vec};
+    use commonware_utils::NZUsize;
     use futures::FutureExt as _;
     use std::time::Duration;
 
@@ -87,8 +87,7 @@ mod tests {
                 Duration::from_secs(10),
                 Duration::from_secs(10),
             )
-            .with(signer, sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer, sake::X25519),
         );
         Timeout::new(handshake, Duration::from_secs(10))
     }
@@ -112,9 +111,11 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                sake::X25519
-                            )])
+                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]
                         },
                         remote_stream,
                         remote_sink,
@@ -133,7 +134,11 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 remote_pk.clone(),
-                SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                SakeCupsSuite::keyed::<PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
                 local_stream,
                 local_sink,
             )
@@ -162,7 +167,7 @@ mod tests {
                     NZUsize!(1),
                 );
             let (tracker_sender, mut tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, (), Signature>>(
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(10),
                 );

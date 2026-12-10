@@ -355,7 +355,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         // check may be stale if the peer's address changed or its suite was evicted. The
         // reservation enforces the cooldown and counts a reservation it turns down for it.
         let record = self.peers.get(peer)?;
-        if !record.acceptable(source_ip, self.bypass_ip_check) || !record.open().contains(&suite) {
+        if !record.acceptable(source_ip, self.bypass_ip_check) {
             return None;
         }
         self.reserve(Metadata::Listener(peer.clone()), suite)

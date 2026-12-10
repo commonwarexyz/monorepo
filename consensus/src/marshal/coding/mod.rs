@@ -1478,6 +1478,16 @@ mod tests {
         harness::pending_anchor_completes_on_restart_without_walkback::<CodingHarness>();
     }
 
+    #[test_traced("WARN")]
+    fn test_coding_conflicting_set_anchor_keeps_processed_height() {
+        harness::conflicting_set_anchor_keeps_processed_height::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_genesis_restart_after_height_one_floor_stores_genesis() {
+        harness::genesis_restart_after_height_one_floor_stores_genesis::<CodingHarness>();
+    }
+
     #[rstest]
     // The archived tip is the finalization of block three, above the repaired block.
     #[case::below_tip(false)]

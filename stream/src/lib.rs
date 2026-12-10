@@ -12,7 +12,6 @@
 commonware_macros::stability_scope!(BETA {
     use commonware_cryptography::{Kem, PublicKey, transcript::Transcript};
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
-    use commonware_utils::vec::NonEmptyVec;
     use rand_core::CryptoRng;
     use std::{error::Error, future::Future};
 
@@ -29,25 +28,37 @@ commonware_macros::stability_scope!(BETA {
     pub type SakeCupsSuite = cups::Suite<sake::Suite>;
 
     impl SakeCupsSuite {
-        /// Returns the suite of a peer named by its key of type `P` that runs the KEM `K`. It
-        /// names no versions.
-        pub fn keyed<P: PublicKey, K: Kem>(kem: K) -> Self {
-            Self::new(sake::Suite::keyed::<P, K>(kem, None))
+        /// Returns the suite of a peer named by its key of type `P` that runs the KEM `K` at
+        /// `sake` and `cups`.
+        pub fn keyed<P: PublicKey, K: Kem>(
+            kem: K,
+            sake: sake::Version,
+            cups: cups::Version,
+        ) -> Self {
+            Self::new(sake::Suite::keyed::<P, K>(kem, sake), cups)
         }
 
-        /// Returns the suite of a peer whose name differs from `key`, authenticated under `key` with KEM `K`
-        /// at SAKE V2 with `scheme`. It names no CUPS version.
-        pub fn named<P: PublicKey, K: Kem>(key: P, kem: K, scheme: u8) -> Self {
-            Self::new(sake::Suite::named(key, kem, scheme))
+        /// Returns the suite of a peer whose name is a label for `key`, authenticated under `key`
+        /// with KEM `K` at SAKE V2 with `scheme` and `cups`. The name may equal the encoding of
+        /// `key`.
+        pub fn named<P: PublicKey, K: Kem>(
+            key: P,
+            kem: K,
+            scheme: u8,
+            cups: cups::Version,
+        ) -> Self {
+            Self::new(sake::Suite::named(key, kem, scheme), cups)
         }
     }
 
     /// Authenticates a raw connection and upgrades it to an ordered message stream.
     ///
     /// Implementations must authenticate each peer under its suite and bind the supplied
-    /// application namespace, what both peers authenticated with, and both message directions to
-    /// the established session. The returned sender and receiver must preserve message boundaries
-    /// and protect message integrity. Confidentiality depends on the implementation.
+    /// application namespace, both peers' [names](Self::Name) in role order, what both peers
+    /// authenticated with, and both message directions to the established session. A name that is
+    /// injectively determined by the authenticated credential is bound by committing that
+    /// credential. The returned sender and receiver must preserve message boundaries and protect
+    /// message integrity. Confidentiality depends on the implementation.
     ///
     /// A successful dial must authenticate the expected peer under the supplied suite. A listen
     /// may succeed only under a suite the bouncer returns for the peer the dialer claims to be,
@@ -72,10 +83,11 @@ commonware_macros::stability_scope!(BETA {
         /// How to connect to one peer, fixed by the caller before any connection.
         ///
         /// A caller learns a peer's suite out of band, for example with the peer's address. The
-        /// dialer supplies the suite of the peer it dials. The listener's bouncer returns every
-        /// suite it accepts from the peer that claims to dial, most preferred first, and the
-        /// listener uses the first one that authenticates the peer. Nothing is negotiated on the
-        /// connection. An upgrader with one way to connect uses `()`.
+        /// dialer supplies the suite of the peer it dials. The listener's bouncer returns the
+        /// suites accepted from the peer that claims to dial, most preferred first. The listener
+        /// authenticates the peer under one of them, preferring the earliest when more than one
+        /// applies. Nothing is negotiated on the connection. An upgrader with one way to connect
+        /// uses `()`.
         type Suite;
 
         /// Error returned when authentication or stream setup fails.
@@ -117,8 +129,8 @@ commonware_macros::stability_scope!(BETA {
         /// suite it was authenticated under.
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
-        /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
-        /// the claim. On success, the listener returns the first suite that authenticated the
+        /// It returns the suites accepted from that peer, most preferred first, or an empty list
+        /// to reject the claim. On success, the listener returns the suite that authenticated the
         /// peer. For a label, that suite determines which key authenticates the claimed name.
         ///
         /// # Panics
@@ -149,7 +161,7 @@ commonware_macros::stability_scope!(BETA {
             I: Stream,
             O: Sink,
             B: FnOnce(Self::Name) -> F + Send,
-            F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send;
+            F: Future<Output = Vec<Self::Suite>> + Send;
     }
 
     /// Sends ordered, authenticated messages on an established connection.
@@ -200,9 +212,12 @@ commonware_macros::stability_scope!(BETA {
     /// Authenticates a raw connection and agrees on a secret [Transcript].
     ///
     /// Let `D` and `L` be what the dialer and the listener authenticate with, as their suites
-    /// name it. A successful handshake returns the same transcript `T` to both peers, where:
+    /// name it, and let `N_D` and `N_L` be their [names](Self::Name). A successful handshake
+    /// returns the same transcript `T` to both peers, where:
     ///
-    /// 1. `T` commits to `namespace`, to `D` as dialer, and to `L` as listener.
+    /// 1. `T` commits to `namespace`, to `D` and `N_D` as dialer, and to `L` and `N_L` as
+    ///    listener. When a peer's name is injectively determined by its credential, committing the
+    ///    credential binds the name.
     /// 2. `T` is fresh for each handshake and unpredictable to any party other than `D` and `L`.
     /// 3. Each peer returns `T` only after verifying that the other peer holds `T`.
     ///
@@ -251,12 +266,12 @@ commonware_macros::stability_scope!(BETA {
         /// secret transcript.
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
-        /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
-        /// the claim. It attaches a value of its choice to each suite, and the handshake returns
-        /// the value of the suite it authenticated under.
+        /// It returns the suites accepted from that peer, most preferred first, or an empty list
+        /// to reject the claim. It attaches a value of its choice to each suite, and the handshake
+        /// returns the value of the suite it authenticated under.
         ///
-        /// On success, the listener returns the first suite that authenticated the peer. For a
-        /// label, that suite determines which key authenticates the claimed name.
+        /// On success, the listener returns the suite that authenticated the peer. For a label,
+        /// that suite determines which key authenticates the claimed name.
         #[allow(clippy::type_complexity)]
         fn listen<E, I, O, B, F, T>(
             self,
@@ -271,7 +286,7 @@ commonware_macros::stability_scope!(BETA {
             I: Stream,
             O: Sink,
             B: FnOnce(Self::Name) -> F + Send,
-            F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
+            F: Future<Output = Vec<(Self::Suite, T)>> + Send,
             T: Send;
     }
 
@@ -438,7 +453,7 @@ commonware_macros::stability_scope!(BETA {
                 I: Stream,
                 O: Sink,
                 B: FnOnce(Self::Name) -> F + Send,
-                F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
+                F: Future<Output = Vec<Self::Suite>> + Send,
             {
                 self.received.lock().push(HandshakeParameters {
                     namespace: namespace.to_vec(),
@@ -446,7 +461,7 @@ commonware_macros::stability_scope!(BETA {
                 });
                 let accepted = bouncer(self.name());
                 async move {
-                    if accepted.await.is_none() {
+                    if accepted.await.is_empty() {
                         return Err(Rejected);
                     }
                     let (sender, receiver) = self.establish(stream, sink).await?;
@@ -494,7 +509,7 @@ commonware_macros::stability_scope!(BETA {
                             context.child("listener"),
                             &namespace,
                             max_message_size,
-                            |_| async { Some(NonEmptyVec::new(OpaqueIdentity(PhantomData))) },
+                            |_| async { vec![OpaqueIdentity(PhantomData)] },
                             stream,
                             sink,
                         ));
@@ -537,7 +552,7 @@ commonware_macros::stability_scope!(BETA {
                                     context.child("handshake"),
                                     b"timeout",
                                     1,
-                                    |_| async { Some(NonEmptyVec::new(OpaqueIdentity(PhantomData))) },
+                                    |_| async { vec![OpaqueIdentity(PhantomData)] },
                                     stream,
                                     sink,
                                 )
@@ -588,7 +603,7 @@ commonware_macros::stability_scope!(BETA {
                                             context.child("handshake"),
                                             b"timeout",
                                             1,
-                                            |_| async { Some(NonEmptyVec::new(OpaqueIdentity(PhantomData))) },
+                                            |_| async { vec![OpaqueIdentity(PhantomData)] },
                                             stream,
                                             sink,
                                         )
@@ -644,7 +659,7 @@ commonware_macros::stability_scope!(BETA {
                         |_| async move {
                             future::pending::<()>().await;
                             drop(admission);
-                            Some(NonEmptyVec::new(OpaqueIdentity(PhantomData)))
+                            vec![OpaqueIdentity(PhantomData)]
                         },
                         stream,
                         sink,

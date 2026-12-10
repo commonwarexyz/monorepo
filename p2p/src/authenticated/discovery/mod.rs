@@ -27,8 +27,10 @@
 //! under the suite of the latest set that names it and accepted under the suite of any tracked
 //! set, so two peers that register a new suite at different times stay connected.
 //!
-//! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
-//! follows from each peer's name ([`Keyed`]). Each entry in [`Config::bootstrappers`] carries an
+//! Peer sets registered through [`Manager::track`](crate::Manager::track) on the
+//! [`SuiteOracle`] returned by [`Oracle::with_suite`] carry that one caller-supplied suite for
+//! every peer. Use [`Oracle::track_suites`] when peers carry distinct suites. Each entry in
+//! [`Config::bootstrappers`] carries an
 //! explicit suite used whenever no tracked peer set names that bootstrapper. Any tracked peer set
 //! overrides the bootstrapper's configured suite while active, and evicting the last set that
 //! names it restores the bootstrapper's configured suite. Every suite registered in a peer set or
@@ -49,29 +51,32 @@
 //! A peer's name is a label, and an address record is valid relative to a suite: its signature
 //! must verify under the key that suite gives the peer, as the handshake would authenticate it.
 //! A node signs its own record with its key of the configuration a suite selects. A record made
-//! under a suite with no scheme byte ([`Records::scheme`] returns `None`) is a legacy `Info`
-//! that verifies under the name alone, as every record does on a network of peers named by their
-//! keys. Such a network must keep the type of its names while nodes on older software remain, as
-//! that type is what reads and verifies their records.
+//! under a suite with no scheme byte ([`Records::scheme`] returns `None`, such as keyed SAKE V0
+//! or V1) is a legacy `Info` that verifies under the key the name itself is. A network using
+//! legacy records must keep the type of its names while nodes on older software remain, as that
+//! type is what reads and verifies their records.
 //!
-//! A record made under any other suite is a named record (`NamedInfo`) carrying the suite's
-//! scheme byte ([`Records::scheme`]) and a length-prefixed signature over the peer name, address,
-//! timestamp, and scheme byte in a domain-separated namespace. Because the wire encoding is
-//! self-delimited, a receiver decodes named greetings and gossip without consulting peer sets and
-//! verifies each record against the tracked suite it holds for that `(name, scheme)` pair. A
-//! record whose `(name, scheme)` matches no tracked suite is skipped so peer-set skew does not
-//! drop other records in the same message. Each active named suite for a peer uses a distinct
-//! scheme byte; assigning a fresh scheme byte across a whole new peer set separates its records
-//! from stale records of an evicted set.
+//! A record made under any suite with a scheme byte (including keyed SAKE V2 and named suites) is
+//! a named record (`NamedInfo`) carrying the suite's scheme byte ([`Records::scheme`]) and a
+//! length-prefixed signature over the peer name, address, timestamp, and scheme byte in a
+//! domain-separated namespace. A greeting must match the connection's suite (legacy `Greeting`
+//! when the suite has no scheme byte, or `NamedGreeting` with the connection suite's scheme byte).
+//! For gossip, the self-delimited wire encoding lets a receiver decode named entries without
+//! consulting peer sets and verify each entry against the tracked suite it holds for that
+//! `(name, scheme)` pair. A gossip entry whose `(name, scheme)` matches no tracked suite is
+//! skipped so peer-set skew does not drop other records in the same message. Each active named
+//! suite for a peer must use a distinct scheme byte (the tracker panics otherwise). Assigning a
+//! fresh scheme byte across a whole new peer set separates its records from stale records of an
+//! evicted set.
 //!
 //! ## Discovery
 //!
 //! Peer discovery operates under the assumption that all peers are aware of and synchronized on
-//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps to a
-//! list of authorized `PublicKey`s (`(u64, Vec<PublicKey>)`). Based on this shared knowledge, each
-//! peer can construct a sorted bit vector message (`BitVec`) representing its knowledge of the
-//! dialable addresses ([`Ingress`](crate::Ingress)) for the peers in that set.
-//! Registration happens via [`Manager::track`](crate::Manager::track), which accepts either a list of
+//! the composition and suites of peer sets at specific, user-provided indices (`u64`). Based on
+//! this shared knowledge, each peer can construct a sorted bit vector message (`BitVec`)
+//! representing its knowledge of the dialable addresses ([`Ingress`](crate::Ingress)) for the
+//! peers in that set. Registration happens via [`Oracle::track_suites`] (or
+//! [`Manager::track`](crate::Manager::track) through [`Oracle::with_suite`]), which accepts either
 //! primary peers or a [`TrackedPeers`](crate::TrackedPeers) value containing both primary and
 //! secondary peers.
 //! The `BitVec` message contains:
@@ -139,11 +144,10 @@
 //!     |<----------------------------- NamedPeers --|   at least one record is named
 //! ```
 //!
-//! - `Payload::Peers` holds only legacy `Info` made under suites that give each peer the key its
-//!   name is. It is the message a network of peers named by their keys exchanges. Each `Info` is
-//!   verified under its name, and one that fails closes the connection, whichever peer it names.
-//!   A valid `Info` is kept under every suite its peer is accepted under that gives the peer that
-//!   key, and dropped if there is none.
+//! - `Payload::Peers` holds only legacy `Info` made under suites with no scheme byte (legacy
+//!   keyed suites). Each `Info` is verified under the key its name is, and one that fails closes
+//!   the connection, whichever peer it names. A valid `Info` is kept under every accepted suite
+//!   without a scheme byte for that peer, and dropped if there is none.
 //! - `Payload::NamedPeers` holds legacy `keyed` entries alongside self-delimited `named` entries.
 //!   Keyed entries are verified like `Payload::Peers`. Each named entry is checked against the
 //!   receiver's currently tracked named suite for `(public_key, scheme)`: an entry whose
@@ -174,12 +178,9 @@
 //! peer set naming them while active). Different peers can have different bootstrapper lists.
 //!
 //! _Note: If a peer (listener) receives a connection request from another peer (dialer) that
-//! belongs to a tracked peer set, the listener will accept the connection, even if the
-//! listener itself hasn't yet learned about that specific peer set (or has an older version). The
-//! core requirement is that the listener recognizes the *dialer's name* as belonging to
-//! *some* authorized set it tracks (see `actors::tracker::Actor`). This mechanism allows peers
-//! with more up-to-date peer set information to connect and propagate that information, enabling
-//! the listener to potentially learn about newer sets it is part of._
+//! belongs to a newer tracked peer set, the listener accepts the connection as long as at least
+//! one set the listener tracks registers both the dialer's name and the suite the dialer dials
+//! under (see the suite-overlap procedure in [lookup](crate::authenticated::lookup))._
 //!
 //! ## Messages
 //!
@@ -282,9 +283,13 @@
 //! // Configure bootstrappers
 //! //
 //! // In production, it is likely that the address of bootstrappers will be some public address.
+//! let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+//!     sake::X25519,
+//!     sake::Version::V1,
+//!     cups::Version::V1,
+//! );
 //! let bootstrapper_addr: Ingress = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3001).into();
-//! let bootstrapper_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519);
-//! let bootstrappers = vec![(peer1.clone(), bootstrapper_addr, bootstrapper_suite)];
+//! let bootstrappers = vec![(peer1.clone(), bootstrapper_addr, suite.clone())];
 //!
 //! // Configure namespace
 //! //
@@ -306,8 +311,7 @@
 //!             Duration::from_secs(5),
 //!             Duration::from_secs(10),
 //!         )
-//!         .with(signer.clone(), sake::X25519, sake::Version::V1),
-//!         cups::Version::V1,
+//!         .with(signer.clone(), sake::X25519),
 //!     ),
 //!     application_namespace,
 //!     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3000),
@@ -321,13 +325,13 @@
 //! // Start context
 //! runner.start(|context| async move {
 //!     // Initialize network
-//!     let (mut network, mut oracle) = Network::new(context.child("network"), p2p_cfg);
+//!     let (mut network, oracle) = Network::new(context.child("network"), p2p_cfg);
 //!
 //!     // Register authorized peers
 //!     //
 //!     // In production, this would be updated as new peer sets are created (like when
 //!     // the composition of a validator set changes).
-//!     oracle.track(
+//!     oracle.with_suite(suite).track(
 //!         0,
 //!         Set::try_from([signer.public_key(), peer1, peer2, peer3]).unwrap(),
 //!     );
@@ -346,15 +350,14 @@
 //! });
 //! ```
 
-use commonware_codec::{EncodeSize, Read, Write};
 use commonware_cryptography::Cipher;
+use commonware_runtime::IoBuf;
 use commonware_stream::{
     Handshake as StreamHandshake, Upgrader as StreamUpgrader,
     cups::{self, Cups},
     sake::{self, Sake},
 };
 use commonware_utils::Array;
-use std::fmt::Debug;
 
 mod actors;
 mod config;
@@ -363,30 +366,24 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
-    Keyed, Suite,
+    Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
-pub use actors::tracker::Oracle;
+pub use actors::tracker::{Oracle, SuiteOracle};
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
 /// Signs and verifies discovery address records under the key a suite `S` gives a peer `N`.
-pub trait Records<N: Array, S>: Clone + Send + Sync + 'static {
-    /// Signature over an address record.
-    type Signature: Clone + Debug + PartialEq + Send + Sync + 'static + Write + EncodeSize + Read;
-
-    /// Returns the configuration to read a [Self::Signature] made under `suite`, or `None` if
-    /// there is no configuration for the suite.
-    fn signature_cfg(&self, suite: &S) -> Option<<Self::Signature as Read>::Cfg>;
-
-    /// Returns an upper bound on the encoded size of a [Self::Signature] under any suite.
+pub trait Records<N: Array, S>: Send + Sync + 'static {
+    /// Returns an upper bound on the encoded size of a signature under any suite.
     fn max_signature_size(&self) -> usize;
 
-    /// Signs `message` in `namespace` with the local key of the configuration `suite` selects.
+    /// Signs `message` in `namespace` with the local key of the configuration `suite` selects,
+    /// returning the encoded signature bytes.
     ///
-    /// Returns `None` if no key is held for it.
-    fn sign(&self, suite: &S, namespace: &[u8], message: &[u8]) -> Option<Self::Signature>;
+    /// Returns `None` if no local signing key is held for `suite`.
+    fn sign(&self, suite: &S, namespace: &[u8], message: &[u8]) -> Option<IoBuf>;
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `suite`
     /// gives the peer named `name`.
@@ -398,29 +395,23 @@ pub trait Records<N: Array, S>: Clone + Send + Sync + 'static {
         suite: &S,
         namespace: &[u8],
         message: &[u8],
-        signature: &Self::Signature,
+        signature: &[u8],
     ) -> bool;
 
     /// Returns the scheme byte carried in named address records signed under `suite`, or `None`
     /// if the suite uses legacy keyed records (`Greeting` / `Peers`, verified under the peer's
-    /// name alone) or has no configuration.
+    /// name alone).
     fn scheme(&self, suite: &S) -> Option<u8>;
 
-    /// Returns the configuration to read a [Self::Signature] made by a key of the name's own type
-    /// (for legacy `Peers` gossip), or `None` when peer names are not signing keys.
-    fn keyed_signature_cfg(&self) -> Option<<Self::Signature as Read>::Cfg>;
+    /// Returns the encoded width of a signature made by a key of the name's own type (for legacy
+    /// `Greeting` / `Peers` gossip), or `None` when peer names are not signing keys.
+    fn keyed_signature_size(&self) -> Option<usize>;
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `name`
     /// itself is.
     ///
     /// Returns `false` when peer names are not signing keys or `name` does not decode as one.
-    fn verify_keyed(
-        &self,
-        name: &N,
-        namespace: &[u8],
-        message: &[u8],
-        signature: &Self::Signature,
-    ) -> bool;
+    fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool;
 }
 
 /// An upgrader that authenticates connections and signs and verifies discovery address records
@@ -430,23 +421,13 @@ pub trait Upgrader: StreamUpgrader<Name: Array> + Records<Self::Name, Self::Suit
 impl<U> Upgrader for U where U: StreamUpgrader<Name: Array> + Records<U::Name, U::Suite> {}
 
 /// Signs with the signer of the configuration a suite selects, and verifies under that
-/// configuration alone. A signature reads at the width of that configuration.
+/// configuration alone.
 impl<N: Array> Records<N, sake::Suite> for Sake<N> {
-    type Signature = sake::Signature;
-    fn signature_cfg(&self, suite: &sake::Suite) -> Option<usize> {
-        Self::signature_cfg(self, suite)
-    }
-
     fn max_signature_size(&self) -> usize {
         Self::max_signature_size(self)
     }
 
-    fn sign(
-        &self,
-        suite: &sake::Suite,
-        namespace: &[u8],
-        message: &[u8],
-    ) -> Option<sake::Signature> {
+    fn sign(&self, suite: &sake::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
         Self::sign(self, suite, namespace, message)
     }
 
@@ -456,26 +437,20 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
         suite: &sake::Suite,
         namespace: &[u8],
         message: &[u8],
-        signature: &sake::Signature,
+        signature: &[u8],
     ) -> bool {
         Self::verify(self, name, suite, namespace, message, signature)
     }
 
     fn scheme(&self, suite: &sake::Suite) -> Option<u8> {
-        Self::scheme(self, suite)
+        suite.scheme()
     }
 
-    fn keyed_signature_cfg(&self) -> Option<usize> {
-        Self::keyed_signature_cfg(self)
+    fn keyed_signature_size(&self) -> Option<usize> {
+        Self::keyed_signature_size(self)
     }
 
-    fn verify_keyed(
-        &self,
-        name: &N,
-        namespace: &[u8],
-        message: &[u8],
-        signature: &sake::Signature,
-    ) -> bool {
+    fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
         Self::verify_keyed(self, name, namespace, message, signature)
     }
 }
@@ -485,12 +460,6 @@ impl<H, C: Cipher> Records<H::Name, cups::Suite<H::Suite>> for Cups<H, C>
 where
     H: StreamHandshake<Name: Array> + Records<H::Name, H::Suite>,
 {
-    type Signature = H::Signature;
-
-    fn signature_cfg(&self, suite: &cups::Suite<H::Suite>) -> Option<<H::Signature as Read>::Cfg> {
-        self.handshake.signature_cfg(&suite.handshake)
-    }
-
     fn max_signature_size(&self) -> usize {
         self.handshake.max_signature_size()
     }
@@ -500,7 +469,7 @@ where
         suite: &cups::Suite<H::Suite>,
         namespace: &[u8],
         message: &[u8],
-    ) -> Option<H::Signature> {
+    ) -> Option<IoBuf> {
         self.handshake.sign(&suite.handshake, namespace, message)
     }
 
@@ -510,7 +479,7 @@ where
         suite: &cups::Suite<H::Suite>,
         namespace: &[u8],
         message: &[u8],
-        signature: &H::Signature,
+        signature: &[u8],
     ) -> bool {
         self.handshake
             .verify(name, &suite.handshake, namespace, message, signature)
@@ -520,8 +489,8 @@ where
         self.handshake.scheme(&suite.handshake)
     }
 
-    fn keyed_signature_cfg(&self) -> Option<<H::Signature as Read>::Cfg> {
-        self.handshake.keyed_signature_cfg()
+    fn keyed_signature_size(&self) -> Option<usize> {
+        self.handshake.keyed_signature_size()
     }
 
     fn verify_keyed(
@@ -529,7 +498,7 @@ where
         name: &H::Name,
         namespace: &[u8],
         message: &[u8],
-        signature: &H::Signature,
+        signature: &[u8],
     ) -> bool {
         self.handshake
             .verify_keyed(name, namespace, message, signature)
@@ -606,6 +575,15 @@ mod tests {
             samples.all(|(_, value)| value == "0"),
             "no messages should be rate limited: {metrics}"
         );
+    }
+
+    /// Returns the suite [Config::test] gives a peer named by its Ed25519 key.
+    fn keyed_suite() -> SakeCupsSuite {
+        SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            sake::X25519,
+            sake::Version::V1,
+            cups::Version::V1,
+        )
     }
 
     #[test]
@@ -714,7 +692,8 @@ mod tests {
                 bootstrappers,
                 max_message_size,
             );
-            let (mut network, mut oracle) = Network::new(context.child("network"), config);
+            let (mut network, oracle) = Network::new(context.child("network"), config);
+            let mut oracle = oracle.with_suite(keyed_suite());
 
             // Register peers
             oracle.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -939,7 +918,8 @@ mod tests {
                     1_024 * 1_024, // 1MB
                 );
                 config.max_peers_per_set = NonZeroUsize::new((n - 1).max(2)).unwrap();
-                let (mut network, mut oracle) = Network::new(context.child("network"), config);
+                let (mut network, oracle) = Network::new(context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
 
                 // Register peers at separate indices
                 oracle.track(0, Set::try_from([addresses[0].clone()]).unwrap());
@@ -1077,10 +1057,12 @@ mod tests {
                 Config::test(signer1, socket1, vec![(pk0.clone(), socket0.into())], LIMIT);
             let data_frame: usize = Widen::widen(LIMIT + MAX_PAYLOAD_OVERHEAD);
             assert!(data_frame < config1.max_gossip_size());
-            let (mut network0, mut oracle0) =
+            let (mut network0, oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
-            let (mut network1, mut oracle1) =
+            let mut oracle0 = oracle0.with_suite(keyed_suite());
+            let (mut network1, oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
+            let mut oracle1 = oracle1.with_suite(keyed_suite());
             oracle0.track(0, addresses.clone());
             oracle1.track(0, addresses);
             let (mut sender0, mut receiver0) = network0.register(0, Quota::per_second(NZU32!(100)));
@@ -1167,7 +1149,8 @@ mod tests {
             );
             let data_frame: usize = Widen::widen(max_message_size + MAX_PAYLOAD_OVERHEAD);
             assert!(data_frame < config.max_gossip_size());
-            let (mut network, mut oracle) = Network::new(context.child("network"), config);
+            let (mut network, oracle) = Network::new(context.child("network"), config);
+            let mut oracle = oracle.with_suite(keyed_suite());
 
             // Register peers
             oracle.track(0, addresses.clone());
@@ -1217,8 +1200,9 @@ mod tests {
                 vec![(signers[1].public_key(), socket1.into())],
                 1_024 * 1_024, // 1MB
             );
-            let (mut network0, mut oracle0) =
+            let (mut network0, oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
+            let mut oracle0 = oracle0.with_suite(keyed_suite());
             oracle0.track(0, Set::try_from(addresses.clone()).unwrap());
             let (mut sender0, _receiver0) = network0.register(0, Quota::per_minute(NZU32!(1)));
             network0.start();
@@ -1231,8 +1215,9 @@ mod tests {
                 vec![(signers[0].public_key(), socket0.into())],
                 1_024 * 1_024, // 1MB
             );
-            let (mut network1, mut oracle1) =
+            let (mut network1, oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
+            let mut oracle1 = oracle1.with_suite(keyed_suite());
             oracle1.track(0, Set::try_from(addresses.clone()).unwrap());
             let (_sender1, _receiver1) = network1.register(0, Quota::per_minute(NZU32!(1)));
             network1.start();
@@ -1284,7 +1269,8 @@ mod tests {
                 vec![(peer0.1.clone(), peer0.2.into())],
                 1_024 * 1_024,
             );
-            let (network, mut oracle) = Network::new(context.child("network"), config);
+            let (network, oracle) = Network::new(context.child("network"), config);
+            let mut oracle = oracle.with_suite(keyed_suite());
             network.start();
 
             // Subscribe to peer sets
@@ -1375,7 +1361,8 @@ mod tests {
                     bootstrappers,
                     1_024 * 1_024, // 1MB
                 );
-                let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
+                let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
 
                 // Register peer set
                 oracle.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -1494,7 +1481,8 @@ mod tests {
                 vec![], // No bootstrappers
                 1_024 * 1_024,
             );
-            let (network, mut oracle) = Network::new(context.child("network"), config);
+            let (network, oracle) = Network::new(context.child("network"), config);
+            let mut oracle = oracle.with_suite(keyed_suite());
             network.start();
 
             // Subscribe to peer sets
@@ -1614,7 +1602,8 @@ mod tests {
                     bootstrappers,
                     1_024 * 1_024,
                 );
-                let (mut network, mut oracle) = Network::new(context.child("network"), config);
+                let (mut network, oracle) = Network::new(context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
 
                 // Register peers
                 oracle.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -1706,8 +1695,9 @@ mod tests {
 
             // Create network for peer 0 (bootstrapper, no DNS)
             let config0 = Config::test(signer0.clone(), socket0, vec![], 1_024 * 1_024);
-            let (mut network0, mut oracle0) =
+            let (mut network0, oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
+            let mut oracle0 = oracle0.with_suite(keyed_suite());
             oracle0.track(0, Set::try_from(addresses.clone()).unwrap());
             let (mut sender0, mut receiver0) = network0.register(0, Quota::per_second(NZU32!(100)));
             network0.start();
@@ -1725,8 +1715,9 @@ mod tests {
                 )],
                 1_024 * 1_024,
             );
-            let (mut network1, mut oracle1) =
+            let (mut network1, oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
+            let mut oracle1 = oracle1.with_suite(keyed_suite());
             oracle1.track(0, Set::try_from(addresses.clone()).unwrap());
             let (mut sender1, mut receiver1) = network1.register(0, Quota::per_second(NZU32!(100)));
             network1.start();
@@ -1840,7 +1831,8 @@ mod tests {
                     bootstrappers,
                     1_024 * 1_024,
                 );
-                let (mut network, mut oracle) = Network::new(context.child("network"), config);
+                let (mut network, oracle) = Network::new(context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
                 oracle.track(0, Set::try_from(addresses.clone()).unwrap());
                 let (mut sender, mut receiver) =
                     network.register(0, Quota::per_second(NZU32!(100)));
@@ -1933,8 +1925,9 @@ mod tests {
             // Create peer 0 (bootstrapper) with allow_private_ips=true
             let mut config0 = Config::test(signer0.clone(), socket0, vec![], 1_024 * 1_024);
             config0.allow_private_ips = true;
-            let (mut network0, mut oracle0) =
+            let (mut network0, oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
+            let mut oracle0 = oracle0.with_suite(keyed_suite());
             oracle0.track(0, Set::try_from(addresses.clone()).unwrap());
             let (_sender0, mut receiver0) = network0.register(0, Quota::per_second(NZU32!(100)));
             network0.start();
@@ -1949,8 +1942,9 @@ mod tests {
             )];
             let mut config1 = Config::test(signer1.clone(), socket1, bootstrappers, 1_024 * 1_024);
             config1.allow_private_ips = false; // This should prevent dialing the private IP
-            let (mut network1, mut oracle1) =
+            let (mut network1, oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
+            let mut oracle1 = oracle1.with_suite(keyed_suite());
             oracle1.track(0, Set::try_from(addresses.clone()).unwrap());
             let (mut sender1, _receiver1) = network1.register(0, Quota::per_second(NZU32!(100)));
             network1.start();
@@ -2023,8 +2017,9 @@ mod tests {
                     },
                 )];
                 let config0 = Config::test(signer0.clone(), socket0, bootstrappers0, 1_024 * 1_024);
-                let (mut network0, mut oracle0) =
+                let (mut network0, oracle0) =
                     Network::new(context.child("peer").with_attribute("index", 0), config0);
+                let mut oracle0 = oracle0.with_suite(keyed_suite());
                 oracle0.track(0, Set::try_from(addresses.clone()).unwrap());
                 let (_sender0, mut receiver0) =
                     network0.register(0, Quota::per_second(NZU32!(100)));
@@ -2039,8 +2034,9 @@ mod tests {
                     },
                 )];
                 let config1 = Config::test(signer1.clone(), socket1, bootstrappers1, 1_024 * 1_024);
-                let (mut network1, mut oracle1) =
+                let (mut network1, oracle1) =
                     Network::new(context.child("peer").with_attribute("index", 1), config1);
+                let mut oracle1 = oracle1.with_suite(keyed_suite());
                 oracle1.track(0, Set::try_from(addresses.clone()).unwrap());
                 let (mut sender1, _receiver1) =
                     network1.register(0, Quota::per_second(NZU32!(100)));
@@ -2146,7 +2142,8 @@ mod tests {
                     bootstrappers,
                     MAX_MESSAGE_SIZE,
                 );
-                let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
+                let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
 
                 // Register peer set
                 oracle.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -2212,8 +2209,8 @@ mod tests {
                         bootstrappers,
                         MAX_MESSAGE_SIZE,
                     );
-                    let (mut network, mut oracle) =
-                        Network::new(peer_context.child("network"), config);
+                    let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+                    let mut oracle = oracle.with_suite(keyed_suite());
 
                     // Register peer set
                     oracle.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -2290,7 +2287,8 @@ mod tests {
                     bootstrappers,
                     MAX_MESSAGE_SIZE,
                 );
-                let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
+                let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
 
                 // Register peer set
                 oracle.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -2361,7 +2359,8 @@ mod tests {
                     bootstrappers,
                     MAX_MESSAGE_SIZE,
                 );
-                let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
+                let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
 
                 // Register peer set
                 oracle.track(0, Set::try_from(addresses.clone()).unwrap());
@@ -2456,7 +2455,8 @@ mod tests {
                     Config::test(signer.clone(), listen_addr, bootstrappers, 1_024 * 1_024);
                 config.dialable = dialable_addr;
 
-                let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
+                let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
 
                 oracle.track(0, Set::try_from(addresses.clone()).unwrap());
 
@@ -2528,7 +2528,8 @@ mod tests {
                 1_024 * 1_024,
             );
 
-            let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
+            let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+            let mut oracle = oracle.with_suite(keyed_suite());
 
             oracle.track(0, Set::try_from(addresses.clone()).unwrap());
 
@@ -2616,8 +2617,9 @@ mod tests {
                 ],
                 MAX_MESSAGE_SIZE,
             );
-            let (mut network0, mut oracle0) =
+            let (mut network0, oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
+            let mut oracle0 = oracle0.with_suite(keyed_suite());
             let (mut sender0, _receiver0) = network0.register(0, Quota::per_second(NZU32!(100)));
             network0.start();
 
@@ -2637,8 +2639,9 @@ mod tests {
                 vec![(signer0.public_key(), wrong_socket0.into())],
                 MAX_MESSAGE_SIZE,
             );
-            let (mut network1, mut oracle1) =
+            let (mut network1, oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
+            let mut oracle1 = oracle1.with_suite(keyed_suite());
             let (_sender1, mut receiver1) = network1.register(0, Quota::per_second(NZU32!(100)));
             network1.start();
 
@@ -2702,8 +2705,9 @@ mod tests {
                 ],
                 MAX_MESSAGE_SIZE,
             );
-            let (mut network0, mut oracle0) =
+            let (mut network0, oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
+            let mut oracle0 = oracle0.with_suite(keyed_suite());
             let (mut sender0, mut receiver0) = network0.register(0, Quota::per_second(NZU32!(100)));
             network0.start();
 
@@ -2716,8 +2720,9 @@ mod tests {
                 MAX_MESSAGE_SIZE,
             );
             config2.dialable = socket1.into();
-            let (mut network2, mut oracle2) =
+            let (mut network2, oracle2) =
                 Network::new(context.child("peer").with_attribute("index", 2), config2);
+            let mut oracle2 = oracle2.with_suite(keyed_suite());
             let (_sender2, mut receiver2) = network2.register(0, Quota::per_second(NZU32!(100)));
             network2.start();
 
@@ -2751,8 +2756,9 @@ mod tests {
                 vec![(signer0.public_key(), wrong_socket0.into())],
                 MAX_MESSAGE_SIZE,
             );
-            let (mut network1, mut oracle1) =
+            let (mut network1, oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
+            let mut oracle1 = oracle1.with_suite(keyed_suite());
             let (mut sender1, _receiver1) = network1.register(0, Quota::per_second(NZU32!(100)));
             network1.start();
 
@@ -2804,7 +2810,8 @@ mod tests {
                 vec![],
                 MAX_MESSAGE_SIZE,
             );
-            let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
+            let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+            let mut oracle = oracle.with_suite(keyed_suite());
 
             // Register channel and peer set
             let (mut sender, _receiver) = network.register(0, Quota::per_second(NZU32!(100)));
@@ -2844,7 +2851,8 @@ mod tests {
                 vec![],
                 MAX_MESSAGE_SIZE,
             );
-            let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
+            let (mut network, oracle) = Network::new(peer_context.child("network"), config);
+            let mut oracle = oracle.with_suite(keyed_suite());
 
             // Register channel and peer set
             let (_, _) = network.register(0, Quota::per_second(NZU32!(100)));
@@ -2958,7 +2966,7 @@ mod tests {
     fn test_sake_verifies_under_the_suite_key() {
         let signer = ed25519::PrivateKey::from_seed(0);
         let key = signer.public_key();
-        let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, None);
+        let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Version::V1);
         let labeled = sake::Suite::named(key.clone(), sake::X25519, 0);
         let other = sake::Suite::named(
             ed25519::PrivateKey::from_seed(1).public_key(),
@@ -2966,11 +2974,8 @@ mod tests {
             0,
         );
         fn sake<N>(name: N, signer: ed25519::PrivateKey) -> Sake<N> {
-            Sake::new(name, Duration::from_secs(5), Duration::from_secs(10)).with(
-                signer,
-                sake::X25519,
-                sake::Version::V1,
-            )
+            Sake::new(name, Duration::from_secs(5), Duration::from_secs(10))
+                .with(signer, sake::X25519)
         }
 
         // A peer named by its key verifies under a keyed suite.
@@ -2979,7 +2984,13 @@ mod tests {
             .sign(&keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
             .unwrap();
         let verify = |name, suite| {
-            handshake.verify(name, suite, GOSSIP_NAMESPACE, GOSSIP_MESSAGE, &signature)
+            handshake.verify(
+                name,
+                suite,
+                GOSSIP_NAMESPACE,
+                GOSSIP_MESSAGE,
+                signature.as_ref(),
+            )
         };
         assert!(verify(&key, &keyed));
 
@@ -2996,13 +3007,19 @@ mod tests {
         let signature = handshake
             .sign(&labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
             .unwrap();
-        let verify =
-            |suite| handshake.verify(&name, suite, GOSSIP_NAMESPACE, GOSSIP_MESSAGE, &signature);
+        let verify = |suite| {
+            handshake.verify(
+                &name,
+                suite,
+                GOSSIP_NAMESPACE,
+                GOSSIP_MESSAGE,
+                signature.as_ref(),
+            )
+        };
         assert!(!verify(&keyed));
         assert!(verify(&labeled));
     }
 
-    /// Checks the suite each handshake gives a peer from its name alone. A single-configuration
     /// Applies the timing of [Config::test] to `config`.
     fn tune<U: Upgrader>(config: &mut Config<U>) {
         config.peer_connection_cooldown = Duration::from_millis(250);
@@ -3082,7 +3099,7 @@ mod tests {
             let suites = Map::from_iter_dedup(names.iter().zip(&keys).map(|(name, key)| {
                 (
                     name.clone(),
-                    SakeCupsSuite::named(key.public_key(), sake::X25519, 0),
+                    SakeCupsSuite::named(key.public_key(), sake::X25519, 0, cups::Version::V1),
                 )
             }));
 
@@ -3096,7 +3113,12 @@ mod tests {
                     vec![(
                         names[0].clone(),
                         local_address(BASE_PORT).into(),
-                        SakeCupsSuite::named(keys[0].public_key(), sake::X25519, 0),
+                        SakeCupsSuite::named(
+                            keys[0].public_key(),
+                            sake::X25519,
+                            0,
+                            cups::Version::V1,
+                        ),
                     )]
                 };
                 let port = BASE_PORT + u16::try_from(i).unwrap();
@@ -3105,9 +3127,9 @@ mod tests {
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 )
-                .with(key.clone(), sake::X25519, sake::Version::V1);
+                .with(key.clone(), sake::X25519);
                 let mut config = Config::local(
-                    Cups::<_, ChaCha20Poly1305>::new(handshake, cups::Version::V1),
+                    Cups::<_, ChaCha20Poly1305>::new(handshake),
                     b"test_namespace",
                     local_address(port),
                     local_address(port),
@@ -3164,12 +3186,7 @@ mod tests {
 
         /// Returns a set that registers every peer as named by its Ed25519 key.
         fn ed25519_set(&self) -> Map<ed25519::PublicKey, SakeCupsSuite> {
-            Map::from_iter_dedup(self.names().into_iter().map(|name| {
-                (
-                    name,
-                    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
-                )
-            }))
+            Map::from_iter_dedup(self.names().into_iter().map(|name| (name, keyed_suite())))
         }
 
         /// Returns a set that registers every name as a label for the peer's secp256r1 key.
@@ -3178,7 +3195,7 @@ mod tests {
                 |(name, key)| {
                     (
                         name,
-                        SakeCupsSuite::named(key.public_key(), sake::X25519, 1),
+                        SakeCupsSuite::named(key.public_key(), sake::X25519, 1, cups::Version::V1),
                     )
                 },
             ))
@@ -3192,11 +3209,11 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(self.ed25519[i].clone(), sake::X25519, sake::Version::V1);
+            .with(self.ed25519[i].clone(), sake::X25519);
             if !secp256r1 {
                 return handshake;
             }
-            handshake.with(self.secp256r1[i].clone(), sake::X25519, sake::Version::V1)
+            handshake.with(self.secp256r1[i].clone(), sake::X25519)
         }
 
         /// Starts peer `i` with both configurations, as [Self::start_with] does.
@@ -3239,14 +3256,10 @@ mod tests {
             let bootstrappers = if i == 0 {
                 Vec::new()
             } else {
-                vec![(
-                    names[0].clone(),
-                    self.address(0).into(),
-                    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
-                )]
+                vec![(names[0].clone(), self.address(0).into(), keyed_suite())]
             };
             let mut config = Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(handshake, cups::Version::V1),
+                Cups::<_, ChaCha20Poly1305>::new(handshake),
                 b"test_namespace",
                 self.address(i),
                 dialable,
@@ -3263,7 +3276,7 @@ mod tests {
         }
     }
 
-    /// Checks gossip on [sake::Multi] with an Ed25519 and a secp256r1 configuration. Peers named
+    /// Checks gossip on a [Sake] with an Ed25519 and a secp256r1 configuration. Peers named
     /// by their Ed25519 keys connect under a set of Ed25519 suites, then register a later set
     /// of secp256r1 suites for the same names. A peer that tracks only the later set, at an
     /// address the others cannot dial, learns their addresses through its bootstrapper and
@@ -3406,11 +3419,10 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(signer, sake::X25519, sake::Version::V1)
-            .with(Secp256r1::from_seed(0), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer, sake::X25519)
+            .with(Secp256r1::from_seed(0), sake::X25519),
         );
-        let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519);
+        let suite = keyed_suite();
         let types::Signed::Keyed(stock_record) = types::Myself {
             public_key: name.clone(),
             ingress: local_address(3000).into(),
@@ -3437,21 +3449,33 @@ mod tests {
 
         // Each reads and verifies the record of the other, and the wire bytes match a typed
         // Ed25519 record.
-        let width = multi.signature_cfg(&suite).unwrap();
+        let verifies = |handshake: &SakeCups<ed25519::PublicKey, ChaCha20Poly1305>,
+                        info: &types::Info<ed25519::PublicKey>| {
+            let message = (info.ingress.clone(), info.timestamp).encode();
+            Records::verify(
+                handshake,
+                &info.public_key,
+                &suite,
+                GOSSIP_NAMESPACE,
+                &message,
+                info.signature.0.as_ref(),
+            )
+        };
+        let width = Records::keyed_signature_size(&multi).unwrap();
         let read_by_multi =
-            types::Info::<_, sake::Signature>::decode_cfg(stock_record.encode(), &width).unwrap();
-        assert!(read_by_multi.verify(&multi, &suite, GOSSIP_NAMESPACE));
+            types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
+        assert!(verifies(&multi, &read_by_multi));
         let read_by_stock =
-            types::Info::<_, sake::Signature>::decode_cfg(multi_record.encode(), &width).unwrap();
-        assert!(read_by_stock.verify(&stock, &suite, GOSSIP_NAMESPACE));
+            types::Info::<ed25519::PublicKey>::decode_cfg(multi_record.encode(), &width).unwrap();
+        assert!(verifies(&stock, &read_by_stock));
         let raw =
             types::Info::<ed25519::PublicKey, ed25519::Signature>::decode(multi_record.encode())
                 .unwrap();
         assert_eq!(raw.encode(), stock_record.encode());
     }
 
-    /// Checks that stock [SakeCups] peers and [sake::Multi] peers on keyed Ed25519 suites read
-    /// each other's records and discover each other.
+    /// Checks that single-configuration [SakeCups] peers and two-configuration [SakeCups] peers
+    /// on keyed Ed25519 suites read each other's records and discover each other.
     #[test_traced]
     fn test_sake_and_multi_discovery() {
         deterministic::Runner::timed(Duration::from_secs(300)).start(|context| async move {
@@ -3460,7 +3484,7 @@ mod tests {
             let mut receivers = Vec::new();
             let (mut stock_oracles, mut multi_oracles) = (Vec::new(), Vec::new());
             for i in 0..names.len() {
-                // Even peers run stock SAKE and odd peers run Multi.
+                // Even peers run one configuration and odd peers run two.
                 if i % 2 == 1 {
                     let (mut oracle, receiver) =
                         peers.start(&context, i, peers.address(i), NZUsize!(4), Arc::default());
@@ -3481,7 +3505,8 @@ mod tests {
                     MAX_MESSAGE_SIZE,
                 );
                 let context = context.child("peer").with_attribute("index", i);
-                let (network, mut oracle) = Network::new(context.child("network"), config);
+                let (network, oracle) = Network::new(context.child("network"), config);
+                let mut oracle = oracle.with_suite(keyed_suite());
                 oracle.track(0, Set::try_from(names.clone()).unwrap());
                 stock_oracles.push(oracle);
                 receivers.push(broadcast(&context, network, Arc::default()));
@@ -3512,7 +3537,7 @@ mod tests {
             let suites = Map::from_iter_dedup(names.iter().zip(&keys).map(|(name, key)| {
                 (
                     name.clone(),
-                    SakeCupsSuite::named(key.public_key(), sake::X25519, 0),
+                    SakeCupsSuite::named(key.public_key(), sake::X25519, 0, cups::Version::V1),
                 )
             }));
 
@@ -3526,7 +3551,12 @@ mod tests {
                     vec![(
                         names[0].clone(),
                         local_address(BASE_PORT).into(),
-                        SakeCupsSuite::named(keys[0].public_key(), sake::X25519, 0),
+                        SakeCupsSuite::named(
+                            keys[0].public_key(),
+                            sake::X25519,
+                            0,
+                            cups::Version::V1,
+                        ),
                     )]
                 };
                 let port = BASE_PORT + u16::try_from(i).unwrap();
@@ -3535,9 +3565,9 @@ mod tests {
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 )
-                .with(key.clone(), sake::X25519, sake::Version::V1);
+                .with(key.clone(), sake::X25519);
                 let mut config = Config::local(
-                    Cups::<_, ChaCha20Poly1305>::new(handshake, cups::Version::V1),
+                    Cups::<_, ChaCha20Poly1305>::new(handshake),
                     b"test_non_key_array_namespace",
                     local_address(port),
                     local_address(port),

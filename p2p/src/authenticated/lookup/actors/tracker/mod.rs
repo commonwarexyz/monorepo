@@ -15,7 +15,7 @@ mod reservation;
 pub use actor::Actor;
 #[cfg(test)]
 pub(crate) use ingress::Message;
-pub use ingress::{Mailbox, Oracle};
+pub use ingress::{Mailbox, Oracle, SuiteOracle};
 pub use metadata::Metadata;
 pub use reservation::Reservation;
 

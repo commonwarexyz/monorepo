@@ -1,18 +1,16 @@
-use crate::authenticated::connection::Kill;
 use commonware_utils::channel::oneshot;
 use std::fmt;
 
-#[derive(Clone)]
-pub struct Mailbox(Kill);
+pub struct Mailbox(oneshot::Sender<()>);
 
 impl Mailbox {
     pub(crate) fn new() -> (Self, oneshot::Receiver<()>) {
-        let (kill, killed) = Kill::new();
-        (Self(kill), killed)
+        let (sender, killed) = oneshot::channel();
+        (Self(sender), killed)
     }
 
-    pub fn kill(&self) {
-        self.0.trigger();
+    pub fn kill(self) {
+        let _ = self.0.send(());
     }
 }
 
@@ -27,9 +25,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kill_is_idempotent() {
+    fn kill_signals_receiver() {
         let (mailbox, mut killed) = Mailbox::new();
-        mailbox.kill();
         mailbox.kill();
 
         assert_eq!(killed.try_recv(), Ok(()));

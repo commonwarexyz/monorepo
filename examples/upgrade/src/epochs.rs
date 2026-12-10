@@ -22,7 +22,6 @@ use commonware_storage::{
     metadata::{self, Metadata},
 };
 use commonware_utils::sequence::U64;
-use std::collections::BTreeMap;
 
 /// Packs an [Era] and a [Dissemination] mode into one byte for durable storage.
 const fn encode_entry(era: Era, dissemination: Dissemination) -> u8 {
@@ -49,9 +48,6 @@ pub struct Epochs<E: Context> {
     /// Era of each coding-marshal epoch.
     coding: indexed::Index<Epoch, Era>,
 
-    /// Dissemination mode of every entered epoch.
-    disseminations: BTreeMap<Epoch, Dissemination>,
-
     /// Packed `(era, dissemination)` of each entered epoch. Empty while a write is in flight.
     store: Option<Metadata<E, U64, u8>>,
 }
@@ -70,7 +66,6 @@ impl<E: Context> Epochs<E> {
         .expect("the epochs store must open");
         let standard = indexed::Index::new();
         let coding = indexed::Index::new();
-        let mut disseminations = BTreeMap::new();
         for epoch in store.keys() {
             let raw = *store.get(epoch).expect("stored epoch must have an entry");
             let (era, dissemination) = decode_entry(raw).expect("stored epoch byte must be valid");
@@ -79,12 +74,10 @@ impl<E: Context> Epochs<E> {
                 Dissemination::Standard => standard.set(epoch, era),
                 Dissemination::Coding => coding.set(epoch, era),
             }
-            disseminations.insert(epoch, dissemination);
         }
         Self {
             standard,
             coding,
-            disseminations,
             store: Some(store),
         }
     }
@@ -101,7 +94,8 @@ impl<E: Context> Epochs<E> {
 
     /// Returns the dissemination mode recorded for `epoch`, if entered.
     pub fn dissemination(&self, epoch: Epoch) -> Option<Dissemination> {
-        self.disseminations.get(&epoch).copied()
+        let raw = *self.store.as_ref()?.get(&U64::new(epoch.get()))?;
+        decode_entry(raw).map(|(_, dissemination)| dissemination)
     }
 
     /// Names `epoch` as `(era, dissemination)`, on disk and then in that mode's schedule.
@@ -137,6 +131,5 @@ impl<E: Context> Epochs<E> {
             Dissemination::Standard => self.standard.set(epoch, era),
             Dissemination::Coding => self.coding.set(epoch, era),
         }
-        self.disseminations.insert(epoch, dissemination);
     }
 }

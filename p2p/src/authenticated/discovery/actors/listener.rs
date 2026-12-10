@@ -12,7 +12,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::{Array, IpAddrExt, concurrency::Limiter, net::SubnetMask, vec::NonEmptyVec};
+use commonware_utils::{Array, IpAddrExt, concurrency::Limiter, net::SubnetMask};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
 use tracing::debug;
@@ -89,13 +89,13 @@ where
     }
 
     #[allow(clippy::type_complexity)]
-    async fn handshake<G: Send + 'static>(
+    async fn handshake(
         context: E,
         address: SocketAddr,
         stream: Arc<StreamConfig<U>>,
         sink: SinkOf<E>,
         raw_stream: StreamOf<E>,
-        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         mut supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -106,7 +106,7 @@ where
         >,
     ) {
         // Perform handshake under one of the suites accepted for the claimed peer. Keep the
-        // claim and those suites for the log of a failed handshake.
+        // claim and those suites for the log of a failed handshake when debug logging is enabled.
         let mut claimed = None;
         let attempt = stream.listen(
             context,
@@ -115,8 +115,10 @@ where
                 let claimed = &mut claimed;
                 async move {
                     let suites = acceptable.await;
-                    *claimed = Some((peer, suites.clone()));
-                    NonEmptyVec::try_from(suites).ok()
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        *claimed = Some((peer, suites.clone()));
+                    }
+                    suites
                 }
             },
             raw_stream,
@@ -150,11 +152,11 @@ where
         let _ = supervisor.spawn((send, recv), reservation, suite);
     }
 
-    /// Start the listener actor. `G` is the signature of an address record.
+    /// Start the listener actor.
     #[allow(clippy::type_complexity)]
-    pub fn start<G: Send + 'static>(
+    pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -168,9 +170,9 @@ where
     }
 
     #[allow(clippy::type_complexity)]
-    async fn run<G: Send + 'static>(
+    async fn run(
         self,
-        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -291,7 +293,7 @@ mod tests {
     use commonware_actor::mailbox;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer as _,
-        ed25519::{PrivateKey, PublicKey, Signature},
+        ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::test_traced;
     use commonware_runtime::{
@@ -325,8 +327,7 @@ mod tests {
                     Duration::from_secs(1),
                     Duration::from_secs(1),
                 )
-                .with(PrivateKey::from_seed(1), sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let actor = Actor::new(
@@ -345,17 +346,19 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) =
-                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
-                    context.child("tracker_mailbox"),
-                    NZUsize!(1024),
-                );
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(1024),
+            );
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder
-                                .send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
+                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -478,8 +481,7 @@ mod tests {
                     Duration::from_secs(1),
                     Duration::from_secs(1),
                 )
-                .with(PrivateKey::from_seed(1), sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let actor = Actor::new(
@@ -498,17 +500,19 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) =
-                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
-                    context.child("tracker_mailbox"),
-                    NZUsize!(1024),
-                );
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(1024),
+            );
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder
-                                .send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
+                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

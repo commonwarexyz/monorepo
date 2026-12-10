@@ -14,7 +14,7 @@ use crate::authenticated::{
     throttle::Throttle,
 };
 use commonware_actor::mailbox;
-use commonware_codec::{Decode, EncodeSize, Write};
+use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner,
@@ -28,25 +28,25 @@ use std::{future::Future, time::Duration};
 use tracing::debug;
 
 /// Gossip channel and its send counters for one connection.
-struct Gossip<N: Array, G> {
-    receiver: mailbox::UnreliableReceiver<Message<N, G>>,
+struct Gossip<N: Array> {
+    receiver: mailbox::UnreliableReceiver<Message<N>>,
     bit_vec: Counter,
     peers: Counter,
     named_peers: Counter,
 }
 
-impl<N: Array, G: Write + EncodeSize + Send + 'static> connection::Control for Gossip<N, G> {
-    type Message = Message<N, G>;
+impl<N: Array> connection::Control for Gossip<N> {
+    type Message = Message<N>;
 
-    fn recv(&mut self) -> impl Future<Output = Option<Message<N, G>>> + Send {
+    fn recv(&mut self) -> impl Future<Output = Option<Message<N>>> + Send {
         self.receiver.recv()
     }
 
-    fn try_recv(&mut self) -> Option<Message<N, G>> {
+    fn try_recv(&mut self) -> Option<Message<N>> {
         self.receiver.try_recv().ok()
     }
 
-    fn encode(&self, msg: Message<N, G>) -> IoBufs {
+    fn encode(&self, msg: Message<N>) -> IoBufs {
         let (counter, payload) = match msg {
             Message::BitVec(bit_vec) => (&self.bit_vec, types::Payload::BitVec(bit_vec)),
             Message::Peers(peers) => (&self.peers, types::Payload::Peers(peers)),
@@ -68,7 +68,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, U: Upgrader> {
     max_bit_vec: u64,
     max_peers: usize,
 
-    control: mailbox::UnreliableReceiver<Message<U::Name, U::Signature>>,
+    control: mailbox::UnreliableReceiver<Message<U::Name>>,
     killed: oneshot::Receiver<()>,
     receivers: Receivers<EncodedData>,
 
@@ -83,10 +83,7 @@ where
     U::Suite: Suite,
 {
     #[allow(clippy::type_complexity)]
-    pub fn new(
-        context: E,
-        cfg: Config<E, U>,
-    ) -> (Self, Mailbox<U::Name, U::Signature>, Relay<EncodedData>) {
+    pub fn new(context: E, cfg: Config<E, U>) -> (Self, Mailbox<U::Name>, Relay<EncodedData>) {
         let (control_sender, control_receiver, killed) =
             Mailbox::new(context.child("mailbox"), cfg.mailbox_size);
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
@@ -128,9 +125,9 @@ where
         peer: U::Name,
         suite: U::Suite,
         id: u64,
-        greeting: types::Signed<U::Name, U::Signature>,
+        greeting: types::Signed<U::Name>,
         (mut conn_sender, mut conn_receiver): (S, R),
-        tracker: tracker::Mailbox<U::Name, U::Suite, U::Signature>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         channels: Channels<U::Name>,
     ) -> Result<(), Error<S::Error, R::Error>> {
         // Abort before spawning I/O handlers if the peer was already killed or disconnected.
@@ -178,8 +175,9 @@ where
             RateLimiter::direct_with_clock(rate, self.context.child("peers_rate_limiter"));
         let label = metrics::Message::new_peers(&peer);
         let peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
-        let received_named_peers =
-            received.get_or_create_owned(&metrics::Message::new_named_peers(&peer));
+        let named_peers_label = metrics::Message::new_named_peers(&peer);
+        let received_named_peers = received.get_or_create_owned(&named_peers_label);
+        let limited_named_peers = rate_limited.get_or_create_owned(&named_peers_label);
 
         // Send/Receive messages from the peer
         let send_handler = self.context.child("sender").spawn({
@@ -191,7 +189,7 @@ where
                 let greeting = match greeting {
                     types::Signed::Keyed(info) => types::Payload::Greeting(info).encode_iobufs(),
                     types::Signed::Named(info) => {
-                        types::Payload::<U::Name, U::Signature>::NamedGreeting(info).encode_iobufs()
+                        types::Payload::<U::Name>::NamedGreeting(info).encode_iobufs()
                     }
                 };
                 conn_sender
@@ -236,7 +234,7 @@ where
                     max_peers: self.max_peers,
                     max_data_length: self.max_message_size,
                     max_signature_size: self.info_verifier.max_signature_size(),
-                    keyed: self.info_verifier.keyed_signature_cfg(),
+                    keyed: self.info_verifier.keyed_signature_size(),
                 };
                 let mut greeting_received = false;
                 let mut first_bit_vec_received = false;
@@ -253,7 +251,6 @@ where
                         }
                     };
 
-                    // Handle greeting messages first (they `continue` the loop).
                     match msg {
                         types::Payload::Greeting(info) => {
                             received_greeting.inc();
@@ -263,16 +260,19 @@ where
                             }
                             greeting_received = true;
 
+                            // Verify the greeting is from the expected peer
                             if info.public_key != peer {
-                                debug!(?peer, greeting_pk = ?info.public_key, "greeting public key mismatch");
+                                debug!(?peer, greeting_name = ?info.public_key, "greeting peer name mismatch");
                                 return Err(Error::GreetingMismatch);
                             }
+
+                            // Verify the greeting info is valid
                             self.info_verifier
                                 .validate_keyed_greeting(&context, &info, &suite)
                                 .map_err(Error::Types)?;
 
-                            tracker.peers(vec![(types::Signed::Keyed(info), suite.clone())]);
-                            continue;
+                            // Send greeting info to tracker
+                            tracker.keyed(vec![info]);
                         }
                         types::Payload::NamedGreeting(info) => {
                             received_greeting.inc();
@@ -282,26 +282,29 @@ where
                             }
                             greeting_received = true;
 
+                            // Verify the greeting is from the expected peer
                             if info.public_key != peer {
-                                debug!(?peer, greeting_pk = ?info.public_key, "greeting public key mismatch");
+                                debug!(?peer, greeting_name = ?info.public_key, "greeting peer name mismatch");
                                 return Err(Error::GreetingMismatch);
                             }
+
+                            // Verify the greeting info is valid
                             self.info_verifier
                                 .validate_named_greeting(&context, &info, &suite)
                                 .map_err(Error::Types)?;
 
+                            // Send greeting info to tracker
                             tracker.peers(vec![(types::Signed::Named(info), suite.clone())]);
-                            continue;
                         }
                         _ if !greeting_received => {
                             debug!(?peer, "expected greeting as first message");
                             return Err(Error::MissingGreeting);
                         }
+                        types::Payload::Data(data) => inbox.deliver(data).await?,
                         // We skip rate limiting for the first BitVec and first Peers or NamedPeers
                         // message because they are expected immediately after the greeting exchange
                         // (we send BitVec right after our greeting, and they may respond with Peers
                         // or NamedPeers).
-                        types::Payload::Data(data) => inbox.deliver(data).await?,
                         types::Payload::BitVec(bit_vec) => {
                             // Rate limit every BitVec message after the first
                             bit_vec_throttle.receive(first_bit_vec_received).await;
@@ -326,7 +329,11 @@ where
                         types::Payload::NamedPeers(peers) => {
                             // Rate limit every Peers or NamedPeers message after the first
                             peers_throttle
-                                .receive_as(&received_named_peers, first_peers_received)
+                                .receive_as(
+                                    &received_named_peers,
+                                    &limited_named_peers,
+                                    first_peers_received,
+                                )
                                 .await;
                             first_peers_received = true;
 
@@ -382,10 +389,10 @@ mod tests {
     use commonware_stream::{
         SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
         cups::{self, Cups},
-        sake::{self, Sake, Signature},
+        sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, non_empty_vec};
+    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
     use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -402,12 +409,13 @@ mod tests {
     /// Suite of [TestUpgrader].
     type Suite = SakeCupsSuite;
 
-    fn sign(signer: &PrivateKey, namespace: &[u8], message: &[u8]) -> Signature {
-        Signature::decode_cfg(
-            signer.sign(namespace, message).encode(),
-            &Ed25519Signature::SIZE,
-        )
-        .unwrap()
+    fn sign(signer: &PrivateKey, namespace: &[u8], message: &[u8]) -> Ed25519Signature {
+        signer.sign(namespace, message)
+    }
+
+    /// Returns the suite of a peer named by its key.
+    fn keyed_suite() -> Suite {
+        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake::Version::V1, cups::Version::V1)
     }
 
     fn default_peer_config(
@@ -442,8 +450,7 @@ mod tests {
                 Duration::from_secs(10),
                 Duration::from_secs(10),
             )
-            .with(signer, sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer, sake::X25519),
         )
     }
 
@@ -477,11 +484,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                sake::X25519
-                            )])
-                        },
+                        |_| async move { vec![keyed_suite()] },
                         remote_stream,
                         remote_sink,
                     )
@@ -494,7 +497,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     public_keys[1].clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     local_stream,
                     local_sink,
                 )
@@ -506,7 +509,7 @@ mod tests {
             // Queue application data before startup so greeting ordering is exercised too.
             let messages: [&[u8]; 2] = [b"from dialer", b"from listener"];
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, Suite, Signature>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(10),
                 );
@@ -553,7 +556,7 @@ mod tests {
                 tasks.push(context.spawn(move |_| {
                     actor.run(
                         peer,
-                        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                        keyed_suite(),
                         0,
                         greeting,
                         connection,
@@ -621,11 +624,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async move {
-                                Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519
-                                )])
-                            },
+                            |_| async move { vec![keyed_suite()] },
                             remote_stream,
                             remote_sink,
                         )
@@ -643,7 +642,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     local_stream,
                     local_sink,
                 )
@@ -673,7 +672,7 @@ mod tests {
 
             // Create tracker mailbox
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, Suite, Signature>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -682,7 +681,7 @@ mod tests {
             let channels = create_channels(context.child("channels"));
 
             // Send a non-greeting message first (BitVec)
-            let bit_vec = types::Payload::<PublicKey, Signature>::BitVec(types::BitVec {
+            let bit_vec = types::Payload::<PublicKey>::BitVec(types::BitVec {
                 index: 0,
                 bits: BitMap::ones(10),
             });
@@ -695,7 +694,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     0,
                     greeting,
                     (remote_sender, remote_receiver),
@@ -736,11 +735,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async move {
-                                Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519
-                                )])
-                            },
+                            |_| async move { vec![keyed_suite()] },
                             remote_stream,
                             remote_sink,
                         )
@@ -758,7 +753,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     local_stream,
                     local_sink,
                 )
@@ -789,7 +784,7 @@ mod tests {
 
             // Create tracker mailbox
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, Suite, Signature>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -798,15 +793,14 @@ mod tests {
             let channels = create_channels(context.child("channels"));
 
             // Send first greeting (valid)
-            let first_greeting = types::Payload::<PublicKey, Signature>::Greeting(greeting.clone());
+            let first_greeting = types::Payload::<PublicKey>::Greeting(greeting.clone());
             local_sender
                 .send(first_greeting.encode())
                 .await
                 .expect("send failed");
 
             // Send second greeting (should cause error)
-            let second_greeting =
-                types::Payload::<PublicKey, Signature>::Greeting(greeting.clone());
+            let second_greeting = types::Payload::<PublicKey>::Greeting(greeting.clone());
             local_sender
                 .send(second_greeting.encode())
                 .await
@@ -816,7 +810,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     0,
                     types::Signed::Keyed(greeting),
                     (remote_sender, remote_receiver),
@@ -863,11 +857,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async move {
-                                Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519
-                                )])
-                            },
+                            |_| async move { vec![keyed_suite()] },
                             remote_stream,
                             remote_sink,
                         )
@@ -885,7 +875,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     local_stream,
                     local_sink,
                 )
@@ -915,7 +905,7 @@ mod tests {
 
             // Create tracker mailbox
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, Suite, Signature>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -937,7 +927,7 @@ mod tests {
             } else {
                 wrong_greeting.timestamp += 1;
             }
-            let greeting_payload = types::Payload::<PublicKey, Signature>::Greeting(wrong_greeting);
+            let greeting_payload = types::Payload::<PublicKey>::Greeting(wrong_greeting);
             local_sender
                 .send(greeting_payload.encode())
                 .await
@@ -947,7 +937,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     0,
                     types::Signed::Keyed(greeting),
                     (remote_sender, remote_receiver),
@@ -995,11 +985,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async move {
-                                Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519
-                                )])
-                            },
+                            |_| async move { vec![keyed_suite()] },
                             remote_stream,
                             remote_sink,
                         )
@@ -1017,7 +1003,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     local_stream,
                     local_sink,
                 )
@@ -1047,7 +1033,7 @@ mod tests {
             ));
 
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, Suite, Signature>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -1067,21 +1053,20 @@ mod tests {
             let local_pk_clone = local_pk.clone();
             context.child("task").spawn(move |_ctx| async move {
                 // Valid greeting so the actor accepts subsequent messages.
-                let greeting_payload =
-                    types::Payload::<PublicKey, Signature>::Greeting(types::Info::sign(
-                        signer.public_key(),
-                        IP_NAMESPACE,
-                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
-                        0,
-                        |namespace, message| sign(&signer, namespace, message),
-                    ));
+                let greeting_payload = types::Payload::<PublicKey>::Greeting(types::Info::sign(
+                    signer.public_key(),
+                    IP_NAMESPACE,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+                    0,
+                    |namespace, message| sign(&signer, namespace, message),
+                ));
                 local_sender
                     .send(greeting_payload.encode())
                     .await
                     .expect("send greeting failed");
 
                 // Data on an arbitrary unregistered channel.
-                let data = types::Payload::<PublicKey, Signature>::Data(Data {
+                let data = types::Payload::<PublicKey>::Data(Data {
                     channel: 99999,
                     message: IoBuf::from(b"attack"),
                 });
@@ -1092,7 +1077,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk_clone.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     0,
                     greeting,
                     (remote_sender, remote_receiver),
@@ -1151,11 +1136,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async move {
-                                Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519
-                                )])
-                            },
+                            |_| async move { vec![keyed_suite()] },
                             remote_stream,
                             remote_sink,
                         )
@@ -1169,7 +1150,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     local_stream,
                     local_sink,
                 )
@@ -1193,7 +1174,7 @@ mod tests {
                 |namespace, message| sign(&signer, namespace, message),
             ));
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, Suite, Signature>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -1204,7 +1185,7 @@ mod tests {
             // After a valid greeting, send one byte more than the payload limit on a
             // registered channel.
             context.child("task").spawn(move |_| async move {
-                let greeting = types::Payload::<PublicKey, Signature>::Greeting(types::Info::sign(
+                let greeting = types::Payload::<PublicKey>::Greeting(types::Info::sign(
                     signer.public_key(),
                     IP_NAMESPACE,
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
@@ -1215,7 +1196,7 @@ mod tests {
                     .send(greeting.encode())
                     .await
                     .expect("send greeting failed");
-                let data = types::Payload::<PublicKey, Signature>::Data(Data {
+                let data = types::Payload::<PublicKey>::Data(Data {
                     channel: 0,
                     message: IoBuf::from(vec![0u8; Widen::<usize>::widen(max_message_size) + 1]),
                 });
@@ -1225,7 +1206,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     0,
                     greeting,
                     (remote_sender, remote_receiver),
@@ -1249,21 +1230,22 @@ mod tests {
     /// A running peer actor: its control mailbox and data relay, its shared named-suites map,
     /// the tracker's end of its tracker mailbox, and the task that runs its connection.
     type Running = (
-        (Mailbox<PublicKey, Signature>, Relay<EncodedData>),
+        (Mailbox<PublicKey>, Relay<EncodedData>),
         types::KnownSuites<PublicKey, Suite>,
-        mailbox::Receiver<tracker::Message<PublicKey, Suite, Signature>>,
+        mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
         Handle<Result<(), Error<cups::Error, cups::Error>>>,
     );
 
-    /// Connects a remote peer named `name` that holds `signer` to the local holder of `local`,
-    /// named by its key, which accepts the remote under `suite`. Returns the remote's halves of
-    /// the connection and the local ones.
+    /// Connects a remote peer named `name` that holds `signer` (dialing under `dial_suite`) to
+    /// the local holder of `local`, which accepts the remote under `listen_suite`. Returns the
+    /// remote's halves of the connection and the local ones.
     async fn connect(
         context: &deterministic::Context,
         name: PublicKey,
         signer: PrivateKey,
         local: PrivateKey,
-        suite: Suite,
+        dial_suite: Suite,
+        listen_suite: Suite,
     ) -> (Connection, Connection) {
         let (remote_sink, local_stream) = mocks::Channel::init();
         let (local_sink, remote_stream) = mocks::Channel::init();
@@ -1274,25 +1256,17 @@ mod tests {
                     context,
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async move { Some(non_empty_vec![suite]) },
+                    |_| async move { vec![listen_suite] },
                     local_stream,
                     local_sink,
                 )
                 .await
                 .map(|(_, _, sender, receiver)| (sender, receiver))
         });
-        let version = if name == signer.public_key() {
-            sake::Version::V1
-        } else {
-            sake::Version::V2(0)
-        };
-        let remote = Sake::new(name, Duration::from_secs(10), Duration::from_secs(10)).with(
-            signer,
-            sake::X25519,
-            version,
-        );
+        let remote = Sake::new(name, Duration::from_secs(10), Duration::from_secs(10))
+            .with(signer, sake::X25519);
         let remote = Timeout::new(
-            Cups::<_, ChaCha20Poly1305>::new(remote, cups::Version::V1),
+            Cups::<_, ChaCha20Poly1305>::new(remote),
             Duration::from_secs(10),
         );
         let remote = remote
@@ -1301,7 +1275,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 local_pk,
-                SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                dial_suite,
                 remote_stream,
                 remote_sink,
             )
@@ -1323,14 +1297,43 @@ mod tests {
         suite: Suite,
         connection: Connection,
     ) -> Running {
-        let greeting = types::Signed::Keyed(types::Info::sign(
-            local.public_key(),
-            IP_NAMESPACE,
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
-            context.current().epoch_millis(),
-            |namespace, message| sign(&local, namespace, message),
-        ));
-        let cfg = default_peer_config(context.child("config"), local, 10);
+        let cfg = default_peer_config(context.child("config"), local.clone(), 10);
+        start_with(context, cfg, &local, peer, suite, connection)
+    }
+
+    /// Runs the peer actor configured by `cfg` for the holder of `local` on `connection` with
+    /// the peer `peer`, authenticated under `suite`.
+    fn start_with(
+        context: &deterministic::Context,
+        cfg: Config<deterministic::Context, TestUpgrader>,
+        local: &PrivateKey,
+        peer: PublicKey,
+        suite: Suite,
+        connection: Connection,
+    ) -> Running {
+        let ingress = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+        let timestamp = context.current().epoch_millis();
+        let greeting = suite.handshake.scheme().map_or_else(
+            || {
+                types::Signed::Keyed(types::Info::sign(
+                    local.public_key(),
+                    IP_NAMESPACE,
+                    ingress,
+                    timestamp,
+                    |namespace, message| sign(local, namespace, message),
+                ))
+            },
+            |scheme| {
+                types::Signed::Named(types::NamedInfo::sign(
+                    local.public_key(),
+                    IP_NAMESPACE,
+                    ingress,
+                    timestamp,
+                    scheme,
+                    |namespace, message| sign(local, namespace, message),
+                ))
+            },
+        );
         let known = cfg.info_verifier.known();
         let (actor, mailbox, relay) =
             Actor::<deterministic::Context, TestUpgrader>::new(context.child("peer"), cfg);
@@ -1356,7 +1359,7 @@ mod tests {
         context: &deterministic::Context,
         name: PublicKey,
         signer: &PrivateKey,
-    ) -> types::Info<PublicKey, Signature> {
+    ) -> types::Info<PublicKey> {
         types::Info::sign(
             name,
             IP_NAMESPACE,
@@ -1384,7 +1387,7 @@ mod tests {
     }
 
     /// Sends `payload` on the remote's half of a connection.
-    async fn send(remote: &mut Connection, payload: types::Payload<PublicKey, Signature>) {
+    async fn send(remote: &mut Connection, payload: types::Payload<PublicKey>) {
         remote.0.send(payload.encode()).await.expect("send failed");
     }
 
@@ -1400,7 +1403,7 @@ mod tests {
         let mut received = 0;
         while received < count {
             let message = remote.1.recv().await.expect("receive failed");
-            if let types::Payload::<PublicKey, Signature>::BitVec(_) =
+            if let types::Payload::<PublicKey>::BitVec(_) =
                 types::Payload::decode_cfg(message, &cfg).unwrap()
             {
                 received += 1;
@@ -1412,14 +1415,12 @@ mod tests {
     /// the suite it verified under.
     #[derive(Debug)]
     enum Filed {
-        Keyed(Vec<types::Info<PublicKey, Signature>>),
-        Suited(Vec<(types::Signed<PublicKey, Signature>, Suite)>),
+        Keyed(Vec<types::Info<PublicKey>>),
+        Suited(Vec<(types::Signed<PublicKey>, Suite)>),
     }
 
     /// Returns the next records the actor hands the tracker.
-    async fn filed(
-        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite, Signature>>,
-    ) -> Filed {
+    async fn filed(tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite>>) -> Filed {
         loop {
             match tracker.recv().await.unwrap() {
                 tracker::Message::Keyed { peers } => return Filed::Keyed(peers),
@@ -1432,8 +1433,8 @@ mod tests {
     /// Returns the next records the actor hands the tracker, which must each come with the suite
     /// it verified under.
     async fn tracked(
-        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite, Signature>>,
-    ) -> Vec<(types::Signed<PublicKey, Signature>, Suite)> {
+        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
+    ) -> Vec<(types::Signed<PublicKey>, Suite)> {
         match filed(tracker).await {
             Filed::Suited(peers) => peers,
             filed => panic!("expected records with their suites, got {filed:?}"),
@@ -1443,32 +1444,17 @@ mod tests {
     /// Returns the next records the actor hands the tracker, which must be verified under the
     /// keys that identify them.
     async fn keyed(
-        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite, Signature>>,
-    ) -> Vec<types::Info<PublicKey, Signature>> {
+        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
+    ) -> Vec<types::Info<PublicKey>> {
         match filed(tracker).await {
             Filed::Keyed(peers) => peers,
             filed => panic!("expected records verified under their keys, got {filed:?}"),
         }
     }
 
-    /// Checks that `tracked` holds legacy `info` alone, under `suite`.
-    fn assert_tracked(
-        tracked: &[(types::Signed<PublicKey, Signature>, Suite)],
-        info: &types::Info<PublicKey, Signature>,
-        suite: &Suite,
-    ) {
-        let [(types::Signed::Keyed(tracked), tracked_suite)] = tracked else {
-            panic!("expected one keyed record, got {tracked:?}");
-        };
-        assert_eq!(tracked.public_key, info.public_key);
-        assert_eq!(tracked.timestamp, info.timestamp);
-        assert_eq!(tracked.signature, info.signature);
-        assert_eq!(tracked_suite, suite);
-    }
-
     /// Checks that `tracked` holds named `info` alone, under `suite`.
     fn assert_tracked_named(
-        tracked: &[(types::Signed<PublicKey, Signature>, Suite)],
+        tracked: &[(types::Signed<PublicKey>, Suite)],
         info: &types::NamedInfo<PublicKey>,
         suite: &Suite,
     ) {
@@ -1480,10 +1466,7 @@ mod tests {
     }
 
     /// Checks that `keyed` holds `info` alone.
-    fn assert_keyed(
-        keyed: &[types::Info<PublicKey, Signature>],
-        info: &types::Info<PublicKey, Signature>,
-    ) {
+    fn assert_keyed(keyed: &[types::Info<PublicKey>], info: &types::Info<PublicKey>) {
         let [keyed] = keyed else {
             panic!("expected one record, got {}", keyed.len());
         };
@@ -1503,23 +1486,14 @@ mod tests {
             remote_pk.clone(),
             remote_signer.clone(),
             local.clone(),
-            SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+            keyed_suite(),
+            keyed_suite(),
         )
         .await;
-        let mut running = start(
-            context,
-            local,
-            remote_pk.clone(),
-            SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
-            connection,
-        );
+        let mut running = start(context, local, remote_pk.clone(), keyed_suite(), connection);
         let greeting = record(context, remote_pk, &remote_signer);
         send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
-        assert_tracked(
-            &tracked(&mut running.2).await,
-            &greeting,
-            &SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
-        );
+        assert_keyed(&keyed(&mut running.2).await, &greeting);
         (remote, running)
     }
 
@@ -1537,7 +1511,7 @@ mod tests {
     #[case::suite_key(true, 0, false)]
     #[case::name_key(false, 0, false)]
     #[case::wrong_scheme(true, 1, false)]
-    #[case::legacy_greeting(true, 0, true)]
+    #[case::legacy_greeting(false, 0, true)]
     fn test_greeting_is_verified_under_the_connection_suite(
         #[case] suite_key: bool,
         #[case] scheme: u8,
@@ -1549,12 +1523,15 @@ mod tests {
             let key = PrivateKey::from_seed(1);
             let local = PrivateKey::from_seed(2);
             let name = name_signer.public_key();
-            let suite = SakeCupsSuite::named(key.public_key(), sake::X25519, 0);
+            let suite = SakeCupsSuite::named(key.public_key(), sake::X25519, 0, cups::Version::V1);
+            let dial_suite =
+                SakeCupsSuite::named(local.public_key(), sake::X25519, 0, cups::Version::V1);
             let (mut remote, connection) = connect(
                 &context,
                 name.clone(),
                 key.clone(),
                 local.clone(),
+                dial_suite,
                 suite.clone(),
             )
             .await;
@@ -1629,8 +1606,10 @@ mod tests {
 
             let name = PrivateKey::from_seed(100).public_key();
             let (key_a, key_b) = (PrivateKey::from_seed(10), PrivateKey::from_seed(11));
-            let suite_a = SakeCupsSuite::named(key_a.public_key(), sake::X25519, 1);
-            let suite_b = SakeCupsSuite::named(key_b.public_key(), sake::X25519, 2);
+            let suite_a =
+                SakeCupsSuite::named(key_a.public_key(), sake::X25519, 1, cups::Version::V1);
+            let suite_b =
+                SakeCupsSuite::named(key_b.public_key(), sake::X25519, 2, cups::Version::V1);
             known
                 .write()
                 .insert(name.clone(), vec![(1, suite_a.clone()), (2, suite_b)]);
@@ -1679,7 +1658,7 @@ mod tests {
 
             let name = PrivateKey::from_seed(100).public_key();
             let key = PrivateKey::from_seed(10);
-            let suite = SakeCupsSuite::named(key.public_key(), sake::X25519, 2);
+            let suite = SakeCupsSuite::named(key.public_key(), sake::X25519, 2, cups::Version::V1);
             known.write().insert(name.clone(), vec![(2, suite.clone())]);
 
             // Record for an evicted/unknown scheme 1 is skipped cleanly.
@@ -1704,6 +1683,60 @@ mod tests {
             )
             .await;
             assert_tracked_named(&tracked(&mut tracker).await, &info, &suite);
+        });
+    }
+
+    /// Checks that a throttled `NamedPeers` message is counted as rate limited under its own
+    /// label rather than under the label of `Peers`.
+    #[test]
+    fn test_named_peers_rate_limited_under_own_label() {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            let remote_signer = PrivateKey::from_seed(1);
+            let local = PrivateKey::from_seed(2);
+            let remote_pk = remote_signer.public_key();
+            let (mut remote, connection) = connect(
+                &context,
+                remote_pk.clone(),
+                remote_signer.clone(),
+                local.clone(),
+                keyed_suite(),
+                keyed_suite(),
+            )
+            .await;
+            let cfg = default_peer_config(context.child("config"), local.clone(), 10);
+            let rate_limited = cfg.rate_limited.clone();
+            let (_actor, _known, mut tracker, _handle) = start_with(
+                &context,
+                cfg,
+                &local,
+                remote_pk.clone(),
+                keyed_suite(),
+                connection,
+            );
+            let greeting = record(&context, remote_pk.clone(), &remote_signer);
+            send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
+            assert_keyed(&keyed(&mut tracker).await, &greeting);
+
+            // The first message is never throttled and the second takes the only cell of the
+            // period, so the third waits for the limiter.
+            let third = PrivateKey::from_seed(3);
+            for _ in 0..3 {
+                let info = record(&context, third.public_key(), &third);
+                send(
+                    &mut remote,
+                    types::Payload::NamedPeers(types::NamedPeers {
+                        keyed: vec![info],
+                        named: Vec::new(),
+                    }),
+                )
+                .await;
+            }
+            context.sleep(Duration::from_secs(1)).await;
+
+            let named_peers = metrics::Message::new_named_peers(&remote_pk);
+            let peers = metrics::Message::new_peers(&remote_pk);
+            assert_eq!(rate_limited.get(&named_peers).map(|c| c.get()), Some(1));
+            assert_eq!(rate_limited.get(&peers).map_or(0, |c| c.get()), 0);
         });
     }
 
@@ -1768,11 +1801,7 @@ mod tests {
                         ctx,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                sake::X25519
-                            )])
-                        },
+                        |_| async move { vec![keyed_suite()] },
                         remote_stream,
                         remote_sink,
                     )
@@ -1785,7 +1814,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    keyed_suite(),
                     local_stream,
                     local_sink,
                 )
@@ -1796,9 +1825,10 @@ mod tests {
                 .expect("listen task failed")
                 .expect("listen failed");
 
-            let (tracker_tx, _tracker_rx) = mailbox::new::<
-                tracker::Message<PublicKey, Suite, Signature>,
-            >(context.child("tracker"), NZUsize!(10));
+            let (tracker_tx, _tracker_rx) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
+                context.child("tracker"),
+                NZUsize!(10),
+            );
             let tracker = tracker::Mailbox::new(tracker_tx);
             let cfg = default_peer_config(context.child("config"), remote_signer.clone(), 10);
             let (peer_actor, peer_mailbox, _relay) = Actor::new(context.child("actor"), cfg);
@@ -1815,7 +1845,7 @@ mod tests {
                 peer_actor
                     .run(
                         local_pk,
-                        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                        keyed_suite(),
                         0,
                         types::Signed::Keyed(my_greeting),
                         (StalledSender(Some(entered_tx)), remote_receiver),
@@ -1830,12 +1860,12 @@ mod tests {
 
             // Before kill, the reader accepts the remote greeting and delivers inbound data.
             local_sender
-                .send(types::Payload::<PublicKey, Signature>::Greeting(peer_greeting).encode())
+                .send(types::Payload::<PublicKey>::Greeting(peer_greeting).encode())
                 .await
                 .unwrap();
             local_sender
                 .send(
-                    types::Payload::<PublicKey, Signature>::Data(Data {
+                    types::Payload::<PublicKey>::Data(Data {
                         channel: 0,
                         message: IoBuf::from(b"before"),
                     })
@@ -1857,7 +1887,7 @@ mod tests {
             // Inbound frames sent after kill are never delivered.
             let _ = local_sender
                 .send(
-                    types::Payload::<PublicKey, Signature>::Data(Data {
+                    types::Payload::<PublicKey>::Data(Data {
                         channel: 0,
                         message: IoBuf::from(b"after"),
                     })

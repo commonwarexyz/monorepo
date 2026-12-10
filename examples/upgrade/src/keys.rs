@@ -101,10 +101,10 @@ impl Keys {
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
         )
-        .with(self.identity.clone(), sake::X25519, sake::Version::V0)
-        .with(self.ml_dsa.clone(), KEM, sake::Version::V2(ML_DSA_SCHEME))
-        .with(self.fn_dsa.clone(), KEM, sake::Version::V2(FN_DSA_SCHEME));
-        Cups::new(handshake, cups::Version::V1)
+        .with(self.identity.clone(), sake::X25519)
+        .with(self.ml_dsa.clone(), KEM)
+        .with(self.fn_dsa.clone(), KEM);
+        Cups::new(handshake)
     }
 }
 
@@ -128,18 +128,16 @@ impl Identity {
     /// Returns the suite that peers connect to this node under in `era`.
     pub fn suite(&self, era: Era) -> Suite {
         match era {
-            Era::Classical => cups::Suite::new(sake::Suite::keyed::<PublicKey, _>(
+            Era::Classical => SakeCupsSuite::keyed::<PublicKey, _>(
                 sake::X25519,
-                Some(sake::Version::V0),
-            ))
-            .with_version(cups::Version::V0),
+                sake::Version::V0,
+                cups::Version::V0,
+            ),
             Era::MlDsa => {
-                cups::Suite::new(sake::Suite::named(self.ml_dsa.clone(), KEM, ML_DSA_SCHEME))
-                    .with_version(cups::Version::V1)
+                SakeCupsSuite::named(self.ml_dsa.clone(), KEM, ML_DSA_SCHEME, cups::Version::V1)
             }
             Era::FnDsa => {
-                cups::Suite::new(sake::Suite::named(self.fn_dsa.clone(), KEM, FN_DSA_SCHEME))
-                    .with_version(cups::Version::V1)
+                SakeCupsSuite::named(self.fn_dsa.clone(), KEM, FN_DSA_SCHEME, cups::Version::V1)
             }
         }
     }
@@ -216,16 +214,6 @@ impl Network {
         self.peers()
             .map(|peer| peer.identity.name.clone())
             .collect()
-    }
-
-    /// Returns the [Era] corresponding to `suite` for `peer`, if known.
-    pub fn era(&self, peer: &PublicKey, suite: &Suite) -> Option<Era> {
-        let peer = self
-            .peers()
-            .find(|candidate| candidate.identity.name == *peer)?;
-        Era::ALL
-            .into_iter()
-            .find(|&era| peer.identity.suite(era) == *suite)
     }
 
     /// Returns the peer set of `era`: the address of every node and the suite to connect to
@@ -356,12 +344,17 @@ mod tests {
             assert!(classical != ml_dsa);
             assert!(classical != fn_dsa);
             assert!(ml_dsa != fn_dsa);
+            let observed = crate::handshake::Observed::new(
+                Keys::from_seed(0).handshake(),
+                &network,
+                crate::handshake::Connections::default(),
+            );
             assert_eq!(
-                network.era(&peer.identity.name, &classical),
+                observed.era(&peer.identity.name, &classical),
                 Some(Era::Classical)
             );
-            assert_eq!(network.era(&peer.identity.name, &ml_dsa), Some(Era::MlDsa));
-            assert_eq!(network.era(&peer.identity.name, &fn_dsa), Some(Era::FnDsa));
+            assert_eq!(observed.era(&peer.identity.name, &ml_dsa), Some(Era::MlDsa));
+            assert_eq!(observed.era(&peer.identity.name, &fn_dsa), Some(Era::FnDsa));
         }
         for era in Era::ALL {
             assert_eq!(network.peer_set(era).len(), 4);

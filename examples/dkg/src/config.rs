@@ -85,6 +85,8 @@ impl NetworkConfig {
     > {
         let suite = commonware_stream::SakeCupsSuite::keyed::<PublicKey, _>(
             commonware_stream::sake::X25519,
+            commonware_stream::sake::Version::V1,
+            commonware_stream::cups::Version::V1,
         );
         self.peers
             .iter()

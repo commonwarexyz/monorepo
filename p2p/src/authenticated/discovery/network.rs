@@ -43,8 +43,8 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
     max_peer_set_size: u64,
 
     channels: Channels<U::Name>,
-    tracker: tracker::Actor<E, U::Name, U::Suite, U::Signature>,
-    tracker_mailbox: tracker::Mailbox<U::Name, U::Suite, U::Signature>,
+    tracker: tracker::Actor<E, U::Name, U::Suite>,
+    tracker_mailbox: tracker::Mailbox<U::Name, U::Suite>,
     info_verifier: InfoVerifier<U>,
 }
 
@@ -107,15 +107,16 @@ where
             persistent_peers,
         );
         let ip_namespace = union(&union(&cfg.namespace, TRACKER_SUFFIX), IP_SUFFIX);
+        let handshake = Arc::new(cfg.handshake.clone());
         let myself = Myself {
             public_key: local,
             ingress: cfg.dialable.clone(),
             timestamp: context.current().epoch_millis(),
             namespace: ip_namespace.clone(),
-            keys: Arc::new(cfg.handshake.clone()),
+            keys: handshake.clone(),
         };
-        let info_verifier = InfoVerifier::new(
-            cfg.handshake.clone(),
+        let info_verifier = InfoVerifier::from_arc(
+            handshake,
             cfg.peer_gossip_max_count,
             cfg.synchrony_bound,
             ip_namespace,
@@ -327,10 +328,10 @@ mod tests {
         Ingress, Manager,
         authenticated::discovery::{actors::peer, types::Info},
     };
-    use commonware_codec::{Decode, Encode, FixedSize};
+    use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
-        ed25519::{PrivateKey, PublicKey, Signature},
+        ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
@@ -353,8 +354,7 @@ mod tests {
                         Duration::from_secs(5),
                         Duration::from_secs(10),
                     )
-                    .with(signer.clone(), sake::X25519, sake::Version::V1),
-                    cups::Version::V1,
+                    .with(signer.clone(), sake::X25519),
                 ),
                 b"discovery-test",
                 address,
@@ -365,17 +365,15 @@ mod tests {
                 NZUsize!(1_000),
             );
             let timestamp = context.current().epoch_millis();
-            let (network, mut oracle) = Network::new(context.child("network"), cfg);
+            let (network, oracle) = Network::new(context.child("network"), cfg);
 
             // Accept a peer record signed in the gossip namespace.
             let ingress = Ingress::from(address);
             let message = (ingress, timestamp).encode();
             let namespace = b"discovery-test_TRACKER_IP";
-            let peer_sig = sake::Signature::decode_cfg(
-                peer_signer.sign(namespace, &message).encode(),
-                &Signature::SIZE,
-            )
-            .unwrap();
+            let peer_sig = crate::authenticated::discovery::types::RawSignature(
+                peer_signer.sign(namespace, &message).encode().into(),
+            );
             let peer_info = Info {
                 ingress: address.into(),
                 timestamp,
@@ -391,8 +389,14 @@ mod tests {
 
             // Check that the greeting uses the upgrader's identity and the gossip namespace.
             network.tracker.start();
-            oracle.track(0, Set::try_from([local.clone(), peer.clone()]).unwrap());
-            let keyed = SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519);
+            let keyed = SakeCupsSuite::keyed::<PublicKey, _>(
+                sake::X25519,
+                sake::Version::V1,
+                cups::Version::V1,
+            );
+            oracle
+                .with_suite(keyed.clone())
+                .track(0, Set::try_from([local.clone(), peer.clone()]).unwrap());
             let _reservation = network
                 .tracker_mailbox
                 .listen(peer.clone(), keyed.clone())
@@ -436,7 +440,11 @@ mod tests {
             );
             let (network, _oracle) = Network::new(context.child("network"), cfg);
             network.tracker.start();
-            let keyed = SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519);
+            let keyed = SakeCupsSuite::keyed::<PublicKey, _>(
+                sake::X25519,
+                sake::Version::V1,
+                cups::Version::V1,
+            );
             assert_eq!(
                 network.tracker_mailbox.acceptable(boot.clone()).await,
                 std::slice::from_ref(&keyed)

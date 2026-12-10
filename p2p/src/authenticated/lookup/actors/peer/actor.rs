@@ -203,7 +203,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZUsize, non_empty_vec};
+    use commonware_utils::NZUsize;
     use futures::FutureExt;
     use std::{
         num::NonZeroU32,
@@ -257,8 +257,7 @@ mod tests {
                 Duration::from_secs(10),
                 Duration::from_secs(10),
             )
-            .with(signer, sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(signer, sake::X25519),
         );
         Timeout::new(handshake, Duration::from_secs(10))
     }
@@ -300,9 +299,11 @@ mod tests {
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             |_| async move {
-                                Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519
-                                )])
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Version::V1,
+                                    cups::Version::V1,
+                                )]
                             },
                             remote_stream,
                             remote_sink,
@@ -321,7 +322,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )
@@ -435,9 +440,11 @@ mod tests {
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             |_| async move {
-                                Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519
-                                )])
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Version::V1,
+                                    cups::Version::V1,
+                                )]
                             },
                             remote_stream,
                             CountingSink::new(remote_sink, sends),
@@ -456,7 +463,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )
@@ -591,9 +602,11 @@ mod tests {
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             |_| async move {
-                                Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519
-                                )])
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Version::V1,
+                                    cups::Version::V1,
+                                )]
                             },
                             remote_stream,
                             remote_sink,
@@ -608,7 +621,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )
@@ -680,9 +697,11 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                sake::X25519
-                            )])
+                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]
                         },
                         remote_stream,
                         remote_sink,
@@ -696,7 +715,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )
@@ -787,9 +810,11 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                sake::X25519
-                            )])
+                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]
                         },
                         remote_stream,
                         remote_sink,
@@ -806,7 +831,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     PrivateKey::from_seed(2).public_key(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )
@@ -861,9 +890,11 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                sake::X25519
-                            )])
+                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]
                         },
                         remote_stream,
                         remote_sink,
@@ -880,7 +911,11 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     PrivateKey::from_seed(2).public_key(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    ),
                     local_stream,
                     local_sink,
                 )

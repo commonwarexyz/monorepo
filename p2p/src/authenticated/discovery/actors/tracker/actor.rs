@@ -15,7 +15,6 @@ use crate::{
     },
 };
 use commonware_actor::mailbox;
-use commonware_codec::Encode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics as RuntimeMetrics, Spawner, spawn_cell,
@@ -30,7 +29,7 @@ use std::collections::HashMap;
 use tracing::debug;
 
 /// The tracker actor that manages peer discovery and connection reservations.
-pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S, G> {
+pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S> {
     context: ContextCell<E>,
 
     /// The maximum number of peer address records allowed in a single message.
@@ -40,17 +39,17 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S, G> {
     ///
     /// We use this to support sending a [`Message::Release`] message to the actor
     /// during [`Drop`].
-    receiver: mailbox::Receiver<Message<N, S, G>>,
+    receiver: mailbox::Receiver<Message<N, S>>,
 
     /// Tracks peer sets and peer connectivity information.
-    directory: Directory<E, N, S, G>,
+    directory: Directory<E, N, S>,
 
     /// Set when a peer connects and cleared when it is killed or released.
-    mailboxes: HashMap<N, peer::Mailbox<N, G>>,
+    mailboxes: HashMap<N, peer::Mailbox<N>>,
 
     /// Maps a peer's public key to the mailbox of a connection that replaces its current one.
     /// Moved to `mailboxes` when the current connection is released.
-    replacements: HashMap<N, peer::Mailbox<N, G>>,
+    replacements: HashMap<N, peer::Mailbox<N>>,
 
     /// Subscribers to peer set updates.
     subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<N>>>,
@@ -59,15 +58,14 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S, G> {
     blocked_subscribers: Vec<ring::Sender<Set<N>>>,
 }
 
-impl<E, N, S, G> Actor<E, N, S, G>
+impl<E, N, S> Actor<E, N, S>
 where
     E: Spawner + Rng + Clock + RuntimeMetrics,
     N: Array,
     S: Suite,
-    G: Clone + Encode + Send + Sync + 'static,
 {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
-    pub fn new(context: E, cfg: Config<N, S, G>) -> (Self, Mailbox<N, S, G>, Oracle<N, S>) {
+    pub fn new(context: E, cfg: Config<N, S>) -> (Self, Mailbox<N, S>, Oracle<N, S>) {
         let public_key = cfg.myself.public_key.clone();
 
         // General initialization
@@ -143,7 +141,7 @@ where
     }
 
     /// Handle a [`Message`].
-    fn handle_msg(&mut self, msg: Message<N, S, G>) {
+    fn handle_msg(&mut self, msg: Message<N, S>) {
         match msg {
             Message::Register { index, peers } => {
                 // Attempt to update peer set membership.
@@ -239,14 +237,18 @@ where
                     return;
                 }
 
-                let Some(peer) = self.mailbox(&public_key, id) else {
+                let Some(slot) = self.mailbox_slot(&public_key, id) else {
                     return;
                 };
                 if let Some(bit_vec) = self.directory.get_random_bit_vec() {
+                    let peer = match slot {
+                        Slot::Session => &self.mailboxes[&public_key],
+                        Slot::Replacement => &self.replacements[&public_key],
+                    };
                     peer.bit_vec(bit_vec);
                 } else {
                     debug!("no peer sets available");
-                };
+                }
             }
             Message::BitVec {
                 public_key,
@@ -258,7 +260,7 @@ where
                     return;
                 }
 
-                let Some(peer) = self.mailbox(&public_key, id) else {
+                let Some(slot) = self.mailbox_slot(&public_key, id) else {
                     return;
                 };
                 let Some(mut infos) = self.directory.infos(&bit_vec) else {
@@ -288,6 +290,10 @@ where
                         types::Signed::Named(info) => named.push(info),
                     }
                 }
+                let peer = match slot {
+                    Slot::Session => &self.mailboxes[&public_key],
+                    Slot::Replacement => &self.replacements[&public_key],
+                };
                 if named.is_empty() {
                     peer.peers(keyed);
                 } else {
@@ -355,13 +361,14 @@ where
         }
     }
 
-    /// Returns the mailbox registered for the connection of the peer that reservation `id` holds.
-    fn mailbox(&self, public_key: &N, id: u64) -> Option<peer::Mailbox<N, G>> {
-        let mailboxes = match self.directory.slot(public_key, id)? {
-            Slot::Session => &self.mailboxes,
-            Slot::Replacement => &self.replacements,
+    /// Returns the slot holding the mailbox of reservation `id` for `public_key`, if present.
+    fn mailbox_slot(&self, public_key: &N, id: u64) -> Option<Slot> {
+        let slot = self.directory.slot(public_key, id)?;
+        let present = match slot {
+            Slot::Session => self.mailboxes.contains_key(public_key),
+            Slot::Replacement => self.replacements.contains_key(public_key),
         };
-        mailboxes.get(public_key).cloned()
+        present.then_some(slot)
     }
 
     /// Closes the connection of the peer that reservation `id` holds, and no other.
@@ -440,7 +447,7 @@ mod tests {
         context: &impl Clock,
         signer: C,
         bootstrappers: Vec<(C::PublicKey, Ingress, S)>,
-    ) -> Config<C::PublicKey, S, C::Signature> {
+    ) -> Config<C::PublicKey, S> {
         Config {
             myself: Myself::keyed(
                 signer,
@@ -469,7 +476,7 @@ mod tests {
         (signer, pk)
     }
 
-    fn new_peer_mailbox() -> peer::Mailbox<PublicKey, Signature> {
+    fn new_peer_mailbox() -> peer::Mailbox<PublicKey> {
         let (mailbox, _receiver, _killed) =
             peer::Mailbox::new(crate::utils::mocks::Metrics, NZUsize!(1));
         mailbox
@@ -491,7 +498,7 @@ mod tests {
         timestamp: u64,
         target_pk_override: Option<PublicKey>,
         make_sig_invalid: bool,
-    ) -> Info<PublicKey, Signature> {
+    ) -> Info<PublicKey> {
         let peer_info_pk = target_pk_override.unwrap_or_else(|| signer.public_key());
         let ingress: Ingress = socket.into();
         let mut signature = signer.sign(ip_namespace, &(ingress.clone(), timestamp).encode());
@@ -506,16 +513,16 @@ mod tests {
             ingress,
             timestamp,
             public_key: peer_info_pk,
-            signature,
+            signature: types::RawSignature(signature.encode().into()),
         }
     }
 
     // Mock a connection to a peer by reserving it as if it had dialed us and the `peer` actor had
     // sent an initialization.
     async fn connect_to_peer(
-        mailbox: &Mailbox<PublicKey, (), Signature>,
+        mailbox: &Mailbox<PublicKey, ()>,
         peer: &PublicKey,
-        peer_mailbox: peer::Mailbox<PublicKey, Signature>,
+        peer_mailbox: peer::Mailbox<PublicKey>,
     ) -> tracker::Reservation<PublicKey> {
         let res = mailbox
             .listen(peer.clone(), ())
@@ -534,16 +541,16 @@ mod tests {
 
     // Test Harness
     struct TestHarness {
-        mailbox: Mailbox<PublicKey, (), Signature>,
+        mailbox: Mailbox<PublicKey, ()>,
         oracle: Oracle<PublicKey, ()>,
         ip_namespace: Vec<u8>,
         tracker_pk: PublicKey,
-        cfg: Config<PublicKey, (), Signature>,
+        cfg: Config<PublicKey, ()>,
     }
 
     fn setup_actor(
         runner_context: deterministic::Context,
-        cfg_to_clone: Config<PublicKey, (), Signature>,
+        cfg_to_clone: Config<PublicKey, ()>,
     ) -> TestHarness {
         let tracker_pk = cfg_to_clone.myself.public_key.clone();
         let stored_cfg = cfg_to_clone.clone();
@@ -621,7 +628,12 @@ mod tests {
             };
             assert_eq!(tracker_info.public_key, tracker_pk);
             assert_eq!(tracker_info.ingress, cfg.myself.ingress);
-            assert!(tracker_info.verify(cfg.myself.keys.as_ref(), &(), &ip_namespace));
+            assert!(cfg.myself.keys.verify_keyed(
+                &tracker_info.public_key,
+                &ip_namespace,
+                &(tracker_info.ingress.clone(), tracker_info.timestamp).encode(),
+                tracker_info.signature.0.as_ref(),
+            ));
         });
     }
 
@@ -684,7 +696,7 @@ mod tests {
                 bits: BitMap::ones(1),
             };
 
-            let r1 = connect_to_peer(&mailbox, &pk1, peer_mailbox_pk1.clone()).await;
+            let r1 = connect_to_peer(&mailbox, &pk1, peer_mailbox_pk1).await;
 
             // Peer lets us know it received a bit vector
             mailbox.bit_vec(pk1.clone(), r1.id(), bit_vec_unknown_idx);
@@ -748,7 +760,7 @@ mod tests {
 
             let (peer_mailbox, mut peer_receiver, mut killed) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
-            let reservation = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox.clone()).await;
+            let reservation = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox).await;
             mailbox.construct(peer1_pk.clone(), reservation.id());
             assert!(matches!(
                 peer_receiver.recv().await,
@@ -846,7 +858,7 @@ mod tests {
 
             let (peer_mailbox, mut peer_receiver, mut killed) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
-            let reservation = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox.clone()).await;
+            let reservation = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox).await;
 
             oracle.track(
                 1,
@@ -1065,7 +1077,7 @@ mod tests {
             mailbox.peers(vec![(types::Signed::Keyed(pk2_info.clone()), ())]);
             context.sleep(Duration::from_millis(10)).await;
 
-            let r1 = connect_to_peer(&mailbox, &pk1, peer_mailbox_s1.clone()).await;
+            let r1 = connect_to_peer(&mailbox, &pk1, peer_mailbox_s1).await;
             let _r2 = connect_to_peer(&mailbox, &pk2, new_peer_mailbox()).await;
 
             // Act as if pk1 received a bit vector where pk2 is not known.
@@ -1125,7 +1137,7 @@ mod tests {
 
             let (peer_mailbox_s1, mut peer_receiver_s1, _killed_s1) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
-            let r1 = connect_to_peer(&mailbox, &pk1, peer_mailbox_s1.clone()).await;
+            let r1 = connect_to_peer(&mailbox, &pk1, peer_mailbox_s1).await;
 
             // Connect to pk2
             let _r2 = connect_to_peer(&mailbox, &pk2, new_peer_mailbox()).await;
@@ -1439,19 +1451,12 @@ mod tests {
             let (_signer2, peer2_pk) = new_signer_and_pk(2);
 
             // --- Initial Connect for unauthorized peer ---
-            let (peer_mailbox1, mut peer_receiver1, mut killed1) =
-                peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
             assert!(
                 mailbox
-                    .connect(peer1_pk.clone(), (), peer_mailbox1.clone(), false)
+                    .connect(peer1_pk.clone(), (), new_peer_mailbox(), false)
                     .await
                     .is_none(),
                 "unauthorized peer should not receive a greeting"
-            );
-            assert_eq!(
-                killed1.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty),
-                "connect rejection is signaled by a missing greeting"
             );
 
             // --- Register set 0, then Construct for authorized peer1 ---
@@ -1461,7 +1466,9 @@ mod tests {
             oracle.track(0, set0_peers.clone());
             context.sleep(Duration::from_millis(10)).await;
 
-            let r1 = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox1.clone()).await;
+            let (peer_mailbox1, mut peer_receiver1, killed1) =
+                peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
+            let r1 = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox1).await;
 
             mailbox.construct(peer1_pk.clone(), r1.id());
             let bit_vec0 = match peer_receiver1.recv().await {
@@ -1544,7 +1551,7 @@ mod tests {
             // Peer2 is in set1 (still active)
             let (peer_mailbox2, mut peer_receiver2, _killed2) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
-            let r2 = connect_to_peer(&mailbox, &peer2_pk, peer_mailbox2.clone()).await;
+            let r2 = connect_to_peer(&mailbox, &peer2_pk, peer_mailbox2).await;
 
             // Run this several times since the bitvec given may have index 1 or 2.
             let mut indices = HashSet::new();
@@ -1564,8 +1571,8 @@ mod tests {
     /// Starts a tracker whose peers each carry a `u8` suite and that tracks two peer sets.
     fn setup_suites(
         context: deterministic::Context,
-        cfg: Config<PublicKey, u8, Signature>,
-    ) -> (Mailbox<PublicKey, u8, Signature>, Oracle<PublicKey, u8>) {
+        cfg: Config<PublicKey, u8>,
+    ) -> (Mailbox<PublicKey, u8>, Oracle<PublicKey, u8>) {
         let (actor, mailbox, oracle) = Actor::new(context, cfg);
         actor.start();
         (mailbox, oracle)
@@ -1578,7 +1585,7 @@ mod tests {
 
     /// Checks that a peer registered under different suites by two tracked peer sets is accepted
     /// under either, latest first, that a suite two sets repeat is listed once, and that a set
-    /// of names alone registers the suite that follows from each name.
+    /// of names tracked through one explicit suite registers that suite for each name.
     #[test]
     fn test_peer_is_accepted_under_every_tracked_suite() {
         let executor = deterministic::Runner::default();
@@ -1600,8 +1607,10 @@ mod tests {
             assert_eq!(mailbox.acceptable(pk.clone()).await, [2, 1]);
             assert!(mailbox.listen(pk.clone(), 1).await.is_some());
 
-            // A set of names alone registers the suite that follows from each name.
-            oracle.track(3, Set::try_from([local, pk.clone()]).unwrap());
+            // A set of names tracked through one explicit suite registers it for each name.
+            oracle
+                .with_suite(0)
+                .track(3, Set::try_from([local, pk.clone()]).unwrap());
             context.sleep(Duration::from_millis(10)).await;
             assert_eq!(mailbox.acceptable(pk).await, [0, 2]);
         });
@@ -1731,10 +1740,10 @@ mod tests {
         context: &deterministic::Context,
         pk: &PublicKey,
     ) -> (
-        Mailbox<PublicKey, u8, Signature>,
+        Mailbox<PublicKey, u8>,
         Oracle<PublicKey, u8>,
         tracker::Reservation<PublicKey>,
-        mailbox::UnreliableReceiver<peer::Message<PublicKey, Signature>>,
+        mailbox::UnreliableReceiver<peer::Message<PublicKey>>,
         oneshot::Receiver<()>,
     ) {
         let (signer, local) = new_signer_and_pk(0);
@@ -1928,7 +1937,7 @@ mod tests {
     /// under suite 2. Returns the reservation.
     async fn dial_replacement(
         context: &deterministic::Context,
-        mailbox: &Mailbox<PublicKey, u8, Signature>,
+        mailbox: &Mailbox<PublicKey, u8>,
         signer: &mut PrivateKey,
     ) -> tracker::Reservation<PublicKey> {
         let pk = signer.public_key();
@@ -1945,11 +1954,11 @@ mod tests {
     /// listener otherwise. Returns the gossip receiver and kill receiver of the replacement.
     async fn connect_replacement(
         context: &deterministic::Context,
-        mailbox: &Mailbox<PublicKey, u8, Signature>,
+        mailbox: &Mailbox<PublicKey, u8>,
         pk: &PublicKey,
         dialer: bool,
     ) -> (
-        mailbox::UnreliableReceiver<peer::Message<PublicKey, Signature>>,
+        mailbox::UnreliableReceiver<peer::Message<PublicKey>>,
         oneshot::Receiver<()>,
     ) {
         let (peer_mailbox, receiver, killed) =

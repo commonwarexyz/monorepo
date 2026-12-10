@@ -3,9 +3,8 @@
 use crate::{
     SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake, Signature},
+    sake::{self, Sake},
 };
-use commonware_codec::conformance::CodecConformance;
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{
     ChaCha20Poly1305, Signer as _,
@@ -16,7 +15,7 @@ use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
     mocks,
 };
-use commonware_utils::{non_empty_vec, sync::Mutex};
+use commonware_utils::sync::Mutex;
 use rand::RngExt as _;
 use std::{ops::RangeInclusive, sync::Arc, time::Duration};
 
@@ -86,14 +85,15 @@ fn exchange(
         };
 
         // Complete the handshake.
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(X25519, sake, cups);
+        let listener_suite = suite.clone();
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake::new(
                 listener.public_key(),
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(listener.clone(), X25519, sake),
-            cups,
+            .with(listener.clone(), X25519),
         );
         let handle = context.child("listener").spawn(move |context| async move {
             listener_handshake
@@ -101,9 +101,7 @@ fn exchange(
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async move {
-                        Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(X25519)])
-                    },
+                    |_| async move { vec![listener_suite] },
                     listener_stream,
                     listener_sink,
                 )
@@ -115,15 +113,14 @@ fn exchange(
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(dialer, X25519, sake),
-            cups,
+            .with(dialer, X25519),
         )
         .dial(
             context.child("dialer"),
             NAMESPACE,
             MAX_MESSAGE_SIZE,
             listener.public_key(),
-            SakeCupsSuite::keyed::<PublicKey, _>(X25519),
+            suite,
             dialer_stream,
             dialer_sink,
         )
@@ -212,5 +209,4 @@ conformance_tests! {
     SakeV0CupsV1 => 256,
     SakeV1CupsV0 => 256,
     SakeV2CupsV1 => 256,
-    CodecConformance<Signature>,
 }

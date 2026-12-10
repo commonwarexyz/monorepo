@@ -49,7 +49,7 @@ use commonware_glue::{
 use commonware_macros::boxed;
 use commonware_p2p::authenticated::{
     self,
-    discovery::{self, Oracle},
+    discovery::{self, SuiteOracle},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{Handle, Spawner, Supervisor as _, buffer::paged::CacheRef, tokio};
@@ -100,6 +100,11 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let bootstrappers = network.bootstrappers(&local);
     let max_peers_per_set = authenticated::peer_set_limit(&network.participants, &local);
 
+    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        sake::X25519,
+        sake::Version::V1,
+        cups::Version::V1,
+    );
     let p2p_config = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake::new(
@@ -107,8 +112,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             )
-            .with(node.signer.clone(), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
+            .with(node.signer.clone(), sake::X25519),
         ),
         &[NAMESPACE, b"_P2P"].concat(),
         node.listen,
@@ -120,6 +124,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     );
 
     let (mut p2p, oracle) = discovery::Network::new(context.child("network"), p2p_config);
+    let oracle = oracle.with_suite(suite);
 
     // Channel rates are enforced independently per peer. The network derives each shared inbound
     // mailbox capacity from the retained-peer bound and quota burst size.
@@ -419,16 +424,16 @@ pub async fn run(context: tokio::Context, args: Validator) {
 /// Configure the DKG probe with `plan`'s persisted state sync floor.
 fn probe_config<E>(
     context: E,
-    oracle: Oracle<ed25519::PublicKey>,
+    oracle: SuiteOracle<ed25519::PublicKey>,
     genesis: &EpochInfo<MinSig, ed25519::PublicKey>,
     plan: &SyncPlan<E, Scheme, Standard<Block>>,
 ) -> probe::Config<
     E,
-    Oracle<ed25519::PublicKey>,
+    SuiteOracle<ed25519::PublicKey>,
     Scheme,
     Standard<Block>,
     Sequential,
-    Oracle<ed25519::PublicKey>,
+    SuiteOracle<ed25519::PublicKey>,
 >
 where
     E: Spawner + CryptoRng + commonware_storage::Context,
@@ -597,6 +602,11 @@ mod tests {
 
             // The probe carries the persisted floor.
             let address = SocketAddr::from(([127, 0, 0, 1], 3000));
+            let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                sake::X25519,
+                sake::Version::V1,
+                cups::Version::V1,
+            );
             let p2p_config = discovery::Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(
                     Sake::new(
@@ -604,8 +614,7 @@ mod tests {
                         Duration::from_secs(5),
                         Duration::from_secs(10),
                     )
-                    .with(signers[0].clone(), sake::X25519, sake::Version::V1),
-                    cups::Version::V1,
+                    .with(signers[0].clone(), sake::X25519),
                 ),
                 NAMESPACE,
                 address,
@@ -616,7 +625,12 @@ mod tests {
                 MAILBOX_SIZE,
             );
             let (_, oracle) = discovery::Network::new(context.child("network"), p2p_config);
-            let config = probe_config(context.child("probe"), oracle, &genesis, &plan);
+            let config = probe_config(
+                context.child("probe"),
+                oracle.with_suite(suite),
+                &genesis,
+                &plan,
+            );
             assert_eq!(config.floor, Some(floor));
         });
     }

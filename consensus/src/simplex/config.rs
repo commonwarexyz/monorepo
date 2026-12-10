@@ -6,6 +6,7 @@ use crate::{
     CertifiableAutomaton, Epochable, Relay, Reporter, Viewable,
     types::{Epoch, View, ViewDelta},
 };
+use commonware_codec::FixedSize;
 use commonware_cryptography::{Digest, certificate::Scheme};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
@@ -285,6 +286,13 @@ impl<
         assert!(
             !self.scheme.participants().is_empty(),
             "there must be at least one participant"
+        );
+
+        // Votes carry signatures. A zero-sized signature, such as that of a verify-only indexed
+        // scheme, cannot authenticate one.
+        assert!(
+            <S as Scheme>::Signature::SIZE > 0,
+            "scheme signatures must not be zero-sized"
         );
 
         // Vote-to-nullify timeouts.

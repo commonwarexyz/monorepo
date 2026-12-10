@@ -59,7 +59,7 @@
 //!   +----------+  Era     +-----+----------------------+   |
 //!                 variant       | blocks, certificates     |
 //!   +---------------------------v------------v-------------v-----+
-//!   | standard & coding marshals on impl_certificate_indexed!      |
+//!   | standard & coding marshals on impl_certificate_indexed!    |
 //!   | (handed off across mode boundaries via set_anchor)         |
 //!   +----+--------------------------------------------------+----+
 //!        | finalized blocks, in contiguous height order     |

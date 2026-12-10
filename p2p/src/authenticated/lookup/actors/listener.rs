@@ -15,7 +15,6 @@ use commonware_runtime::{
 use commonware_stream::Upgrader;
 use commonware_utils::{
     Array, IpAddrExt, NZUsize, channel::ring, concurrency::Limiter, net::SubnetMask,
-    vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use std::{
@@ -159,8 +158,10 @@ where
                     let claimed = &mut claimed;
                     async move {
                         let suites = acceptable.await;
-                        *claimed = Some((peer, suites.clone()));
-                        NonEmptyVec::try_from(suites).ok()
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            *claimed = Some((peer, suites.clone()));
+                        }
+                        suites
                     }
                 },
                 raw_stream,
@@ -393,8 +394,7 @@ mod tests {
                     Duration::from_secs(1),
                     Duration::from_secs(1),
                 )
-                .with(PrivateKey::from_seed(1), sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let (updates_tx, updates_rx) = Mailbox::new();
@@ -428,8 +428,11 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder
-                                .send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
+                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -567,8 +570,7 @@ mod tests {
                     Duration::from_secs(1),
                     Duration::from_secs(1),
                 )
-                .with(PrivateKey::from_seed(1), sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let (_updates_tx, updates_rx) = Mailbox::new();
@@ -598,8 +600,11 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder
-                                .send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
+                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -658,8 +663,7 @@ mod tests {
                     Duration::from_secs(1),
                     Duration::from_secs(1),
                 )
-                .with(PrivateKey::from_seed(1), sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let (_updates_tx, updates_rx) = Mailbox::new();
@@ -689,8 +693,11 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder
-                                .send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
+                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -749,8 +756,7 @@ mod tests {
                     Duration::from_secs(1),
                     Duration::from_secs(1),
                 )
-                .with(PrivateKey::from_seed(1), sake::X25519, sake::Version::V1),
-                cups::Version::V1,
+                .with(PrivateKey::from_seed(1), sake::X25519),
             );
 
             let (updates_tx, updates_rx) = Mailbox::new();
@@ -785,8 +791,11 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder
-                                .send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
+                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            )]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

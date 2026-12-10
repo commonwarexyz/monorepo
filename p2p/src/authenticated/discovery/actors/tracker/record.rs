@@ -13,7 +13,7 @@ use tracing::trace;
 
 /// Represents information known about a peer's address.
 #[derive(Clone, Debug)]
-pub enum Address<N: Array, S, G> {
+pub enum Address<N: Array, S> {
     /// Peer address is not yet known.
     /// Can be upgraded to `Discovered`.
     Unknown,
@@ -21,7 +21,7 @@ pub enum Address<N: Array, S, G> {
     /// Peer is the local node.
     ///
     /// Holds the local record signed for each suite it was requested under.
-    Myself(Vec<(S, Signed<N, G>)>),
+    Myself(Vec<(S, Signed<N>)>),
 
     /// Address is provided during initialization.
     /// Can be upgraded to `Discovered`.
@@ -32,14 +32,14 @@ pub enum Address<N: Array, S, G> {
     /// Holds the newest record verified under each suite, at least one and at most one per suite,
     /// each under a suite the peer is accepted under. The `usize` indicates the number of times
     /// dialing the peer at its [dialed](Record::discovered) record has failed.
-    Discovered(Vec<(S, Signed<N, G>)>, usize),
+    Discovered(Vec<(S, Signed<N>)>, usize),
 }
 
 /// Represents a record of a peer's address and associated information.
 #[derive(Clone, Debug)]
-pub struct Record<N: Array, S, G> {
+pub struct Record<N: Array, S> {
     /// Address state of the peer.
-    address: Address<N, S, G>,
+    address: Address<N, S>,
 
     /// Suite each tracked peer set registers for the peer, oldest set first.
     suites: Vec<(u64, S)>,
@@ -69,7 +69,7 @@ pub struct Record<N: Array, S, G> {
     next_dial_at: SystemTime,
 }
 
-impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
+impl<N: Array, S: Clone + PartialEq> Record<N, S> {
     /// Create a new record with an unknown address.
     pub const fn unknown() -> Self {
         Self {
@@ -127,7 +127,7 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
     /// than the one held under `suite`. The count of failed dials restarts only if the peer is
     /// then dialed at another record ([Self::discovered]). Returns true if the update was
     /// successful.
-    pub fn update(&mut self, suite: S, info: Signed<N, G>) -> bool {
+    pub fn update(&mut self, suite: S, info: Signed<N>) -> bool {
         if !self.accepts(&suite) {
             let peer = info.public_key();
             trace!(?peer, "peer discovery under a suite no longer accepted");
@@ -137,10 +137,11 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
     }
 
     /// Stores `info` under `suite` if it is strictly newer than the record held under `suite`.
-    fn store(&mut self, suite: S, info: Signed<N, G>) -> bool {
+    fn store(&mut self, suite: S, mut info: Signed<N>) -> bool {
         match &mut self.address {
             Address::Myself(_) => false,
             Address::Unknown | Address::Bootstrapper(_) => {
+                info.detach_signature();
                 self.address = Address::Discovered(vec![(suite, info)], 0);
                 true
             }
@@ -160,9 +161,13 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
                             );
                             return false;
                         }
+                        info.detach_signature();
                         *prev = info;
                     }
-                    None => records.push((suite, info)),
+                    None => {
+                        info.detach_signature();
+                        records.push((suite, info));
+                    }
                 }
                 true
             }
@@ -194,8 +199,8 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
     pub fn attested(
         &mut self,
         suite: &S,
-        attest: impl FnOnce() -> Option<Signed<N, G>>,
-    ) -> Option<Signed<N, G>> {
+        attest: impl FnOnce() -> Option<Signed<N>>,
+    ) -> Option<Signed<N>> {
         let Address::Myself(attested) = &mut self.address else {
             return None;
         };
@@ -304,27 +309,19 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
         self.sessions.status()
     }
 
-    /// Return the suites a new connection with the peer may run under, most preferred first.
-    ///
-    /// A peer without a connection may use any suite it is accepted under. A peer whose
-    /// connection runs under another suite than the latest may use any suite preferred over it,
-    /// to replace that connection.
-    pub fn open(&self) -> Vec<S> {
-        self.sessions.open(&self.suites()).to_vec()
-    }
-
     /// Return the suites to start a handshake with the peer under at `now`, most preferred
     /// first.
     ///
-    /// These are the suites [Self::open] lists. For a peer with a connection, nothing is
-    /// admitted while [Self::cooling] is true: [Self::reserve] would turn the replacement down
-    /// after the handshake, when its dialer may already have moved traffic to it.
+    /// A peer without a connection may use any suite it is accepted under. A peer whose
+    /// connection runs under another suite than the latest may use any suite preferred over it,
+    /// to replace that connection. For a peer with a connection, nothing is admitted while
+    /// [Self::cooling] is true: [Self::reserve] would turn the replacement down after the
+    /// handshake, when its dialer may already have moved traffic to it.
     pub fn admitted(&self, now: SystemTime) -> Vec<S> {
-        let suites = self.suites();
         if !matches!(self.status(), Status::Inert) && self.cooling(now) {
             return Vec::new();
         }
-        self.sessions.open(&suites).to_vec()
+        self.sessions.open(&self.suites()).to_vec()
     }
 
     /// Returns `true` if a reservation must wait at `now` for the cooldown of the peer's last
@@ -340,8 +337,9 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
 
     /// Attempt to reserve a connection with the peer under `suite` for reservation `id`.
     ///
-    /// Checks that the peer is not ourselves, that it is inert or that `suite` may replace its
-    /// connection, and that `suite` does not have to wait for the cooldown ([Self::cooling]). On
+    /// Checks that the peer is not ourselves, that `suite` is one the peer is accepted under and
+    /// (if it has a connection) may replace it, and that the peer is not waiting for its cooldown
+    /// ([Self::cooling]). On
     /// success, computes a jittered `next_dial_at` and sets `next_reservable_at` to
     /// `now + interval`.
     pub fn reserve(
@@ -497,10 +495,22 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
         }
     }
 
+    /// Returns the newest legacy keyed record held under any suite.
+    pub fn keyed_record(&self) -> Option<&Signed<N>> {
+        let Address::Discovered(records, _) = &self.address else {
+            return None;
+        };
+        records
+            .iter()
+            .filter(|(_, info)| matches!(info, Signed::Keyed(_)))
+            .max_by_key(|(_, info)| info.timestamp())
+            .map(|(_, info)| info)
+    }
+
     /// Returns the discovered record the peer is dialed at: the one held under the suite the peer
     /// is dialed under, or else the newest one held. A record verified under an older suite thus
     /// never displaces one verified under the latest.
-    pub fn discovered(&self) -> Option<&Signed<N, G>> {
+    pub fn discovered(&self) -> Option<&Signed<N>> {
         let Address::Discovered(records, _) = &self.address else {
             return None;
         };
@@ -517,7 +527,7 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
     /// node's.
     ///
     /// A record is shared for a suite only if it is held under that suite.
-    pub fn sharable(&self, suite: &S) -> Option<Signed<N, G>> {
+    pub fn sharable(&self, suite: &S) -> Option<Signed<N>> {
         let info = match &self.address {
             Address::Unknown | Address::Bootstrapper(_) => None,
             Address::Myself(attested) => attested
@@ -586,7 +596,7 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
 mod tests {
     use super::*;
     use crate::authenticated::discovery::types;
-    use commonware_cryptography::secp256r1::standard::{PrivateKey, PublicKey, Signature};
+    use commonware_cryptography::secp256r1::standard::{PrivateKey, PublicKey};
     use commonware_runtime::{Runner, deterministic};
     use std::net::SocketAddr;
 
@@ -597,7 +607,7 @@ mod tests {
         signer_seed: u64,
         socket: SocketAddr,
         timestamp: u64,
-    ) -> Signed<S::PublicKey, S::Signature>
+    ) -> Signed<S::PublicKey>
     where
         S: commonware_cryptography::PrivateKey,
     {
@@ -621,8 +631,8 @@ mod tests {
 
     // Helper function to compare the contents of two Signed instances
     fn peer_info_contents_are_equal<S: commonware_cryptography::PublicKey>(
-        actual: &Signed<S, S::Signature>,
-        expected: &Signed<S, S::Signature>,
+        actual: &Signed<S>,
+        expected: &Signed<S>,
     ) -> bool {
         match (actual, expected) {
             (Signed::Keyed(a), Signed::Keyed(b)) => {
@@ -638,14 +648,14 @@ mod tests {
 
     // Helper function to compare an Option<&Signed<S>> with a &Signed<S>
     fn compare_optional_peer_info<S: commonware_cryptography::PublicKey>(
-        actual_opt: Option<&Signed<S, S::Signature>>,
-        expected: &Signed<S, S::Signature>,
+        actual_opt: Option<&Signed<S>>,
+        expected: &Signed<S>,
     ) -> bool {
         actual_opt.is_some_and(|actual| peer_info_contents_are_equal(actual, expected))
     }
 
     /// Returns a record of a peer that a tracked peer set registers under the unit suite.
-    fn tracked() -> Record<PublicKey, (), Signature> {
+    fn tracked() -> Record<PublicKey, ()> {
         let mut record = Record::unknown();
         record.register(0, ());
         record
@@ -653,7 +663,7 @@ mod tests {
 
     #[test]
     fn test_unknown_initial_state() {
-        let record = Record::<PublicKey, (), Signature>::unknown();
+        let record = Record::<PublicKey, ()>::unknown();
         assert!(matches!(record.address, Address::Unknown));
         assert_eq!(record.status(), Status::Inert);
         assert_eq!(record.primary_sets, 0);
@@ -668,7 +678,7 @@ mod tests {
 
     #[test]
     fn test_myself_initial_state() {
-        let record = Record::<PublicKey, (), Signature>::myself();
+        let record = Record::<PublicKey, ()>::myself();
         assert!(matches!(&record.address, Address::Myself(attested) if attested.is_empty()));
         assert_eq!(record.status(), Status::Inert);
         assert_eq!(record.primary_sets, 0);
@@ -685,7 +695,7 @@ mod tests {
     fn test_bootstrapper_initial_state() {
         let socket = test_socket();
         let ingress = Ingress::Socket(socket);
-        let record = Record::<PublicKey, (), Signature>::bootstrapper(socket, ());
+        let record = Record::<PublicKey, ()>::bootstrapper(socket, ());
         assert!(matches!(&record.address, Address::Bootstrapper(i) if *i == ingress));
         assert_eq!(record.status(), Status::Inert);
         assert_eq!(record.primary_sets, 0);
@@ -718,7 +728,7 @@ mod tests {
     #[test]
     fn test_bootstrapper_to_discovered() {
         let socket = test_socket();
-        let mut record = Record::<PublicKey, (), Signature>::bootstrapper(socket, ());
+        let mut record = Record::<PublicKey, ()>::bootstrapper(socket, ());
         let peer_info = create_peer_info::<PrivateKey>(2, socket, 1000);
 
         assert!(record.persistent, "Should start as persistent");
@@ -781,7 +791,7 @@ mod tests {
     #[test]
     fn test_records_follow_their_suites() {
         let configured = Ingress::Socket(test_socket());
-        let mut record = Record::<PublicKey, u8, Signature>::bootstrapper(test_socket(), 0);
+        let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
         record.register(0, 1);
         record.register(1, 2);
 
@@ -810,7 +820,7 @@ mod tests {
     /// and restart once the peer is dialed at another record.
     #[test]
     fn test_failed_dials_count_against_the_dialed_record() {
-        let mut record = Record::<PublicKey, u8, Signature>::unknown();
+        let mut record = Record::<PublicKey, u8>::unknown();
         record.register(0, 1);
         record.register(1, 2);
         let dialed = create_peer_info::<PrivateKey>(1, test_socket(), 100);
@@ -837,7 +847,7 @@ mod tests {
     /// evicting that set restores the configured bootstrapper suite.
     #[test]
     fn test_bootstrapper_suite_restored_after_set_eviction() {
-        let mut record = Record::<PublicKey, u8, Signature>::bootstrapper(test_socket(), 2);
+        let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 2);
         assert_eq!(record.suites(), [2]);
 
         // While the set is tracked, its suite alone is accepted.
@@ -855,7 +865,7 @@ mod tests {
     /// the record the peer is dialed at.
     #[test]
     fn test_failed_dials_restart_when_the_dialed_record_changes() {
-        let mut record = Record::<PublicKey, u8, Signature>::unknown();
+        let mut record = Record::<PublicKey, u8>::unknown();
         record.register(0, 1);
         record.register(1, 2);
         let first = create_peer_info::<PrivateKey>(1, test_socket(), 100);
@@ -885,7 +895,7 @@ mod tests {
 
     #[test]
     fn test_update_myself() {
-        let mut record_myself = Record::<PublicKey, (), Signature>::myself();
+        let mut record_myself = Record::<PublicKey, ()>::myself();
         record_myself.register(0, ());
         let other_info = create_peer_info::<PrivateKey>(1, test_socket2(), 200);
         let newer_my_info = create_peer_info::<PrivateKey>(0, test_socket(), 300);
@@ -947,7 +957,7 @@ mod tests {
         assert!(record_disc.deletable());
 
         // Test Bootstrapper (persistent)
-        let mut record_boot = Record::<PublicKey, (), Signature>::bootstrapper(test_socket(), ());
+        let mut record_boot = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
         assert!(!record_boot.deletable()); // Persistent
         record_boot.increment_primary(); // primary_sets = 1
         assert!(!record_boot.deletable());
@@ -955,7 +965,7 @@ mod tests {
         assert!(!record_boot.deletable()); // Still persistent
 
         // Test Myself (persistent)
-        let mut record_myself = Record::<PublicKey, (), Signature>::myself();
+        let mut record_myself = Record::<PublicKey, ()>::myself();
         assert!(!record_myself.deletable()); // Persistent
         record_myself.increment_primary(); // primary_sets = 1
         assert!(!record_myself.deletable());
@@ -966,7 +976,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_decrement_panics_at_zero() {
-        let mut record = Record::<PublicKey, (), Signature>::unknown();
+        let mut record = tracked();
         assert_eq!(record.primary_sets, 0);
         record.decrement_primary(); // Panics
     }
@@ -974,11 +984,11 @@ mod tests {
     #[test]
     fn test_is_blockable() {
         // Myself is not blockable
-        let record_myself = Record::<PublicKey, (), Signature>::myself();
+        let record_myself = Record::<PublicKey, ()>::myself();
         assert!(!record_myself.is_blockable());
 
         // Bootstrapper is blockable
-        let record_boot = Record::<PublicKey, (), Signature>::bootstrapper(test_socket(), ());
+        let record_boot = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
         assert!(record_boot.is_blockable());
 
         // Unknown is blockable
@@ -995,7 +1005,7 @@ mod tests {
     #[test]
     fn test_status_transitions_reserve_connect_release() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, (), Signature>::unknown();
+            let mut record = tracked();
 
             assert_eq!(record.status(), Status::Inert);
             assert_eq!(
@@ -1037,7 +1047,7 @@ mod tests {
     #[test]
     fn test_needs_teardown_after_losing_eligibility() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, (), Signature>::unknown();
+            let mut record = tracked();
             record.increment_primary();
 
             assert!(!record.needs_teardown());
@@ -1061,7 +1071,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_connect_when_not_reserved_panics_from_inert() {
-        let mut record = Record::<PublicKey, (), Signature>::unknown();
+        let mut record = tracked();
         record.connect(); // Should panic
     }
 
@@ -1069,7 +1079,7 @@ mod tests {
     #[should_panic]
     fn test_connect_when_active_panics() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, (), Signature>::unknown();
+            let mut record = tracked();
             record.reserve(&mut context, Duration::ZERO, 0, ());
             record.connect();
             record.connect(); // Should panic
@@ -1079,7 +1089,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_release_when_inert_panics() {
-        let mut record = Record::<PublicKey, (), Signature>::unknown();
+        let mut record = tracked();
         record.release(0);
     }
 
@@ -1094,7 +1104,7 @@ mod tests {
             assert!(record_unknown.sharable(&()).is_none());
 
             // Myself: Sharable once attested for the suite
-            let mut record_myself = Record::<PublicKey, (), Signature>::myself();
+            let mut record_myself = Record::<PublicKey, ()>::myself();
             assert!(record_myself.sharable(&()).is_none());
             record_myself.attested(&(), || Some(peer_info_data.clone()));
             assert!(compare_optional_peer_info(
@@ -1103,7 +1113,7 @@ mod tests {
             ));
 
             // Bootstrapper (no Info yet): Not sharable
-            let record_boot = Record::<PublicKey, (), Signature>::bootstrapper(socket, ());
+            let record_boot = Record::<PublicKey, ()>::bootstrapper(socket, ());
             assert!(record_boot.sharable(&()).is_none());
 
             // Discovered but not Active: Not sharable
@@ -1129,7 +1139,7 @@ mod tests {
     #[test]
     fn test_reserved_status_check() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, (), Signature>::unknown();
+            let mut record = tracked();
             assert_eq!(record.status(), Status::Inert);
             assert_eq!(
                 record.reserve(&mut context, Duration::ZERO, 0, ()),
@@ -1196,12 +1206,10 @@ mod tests {
 
             // Unknown and Bootstrapper always want info
             assert!(tracked().want(&(), min_fails));
-            assert!(
-                Record::<PublicKey, (), Signature>::bootstrapper(socket, ()).want(&(), min_fails)
-            );
+            assert!(Record::<PublicKey, ()>::bootstrapper(socket, ()).want(&(), min_fails));
 
             // Myself never wants info
-            assert!(!Record::<PublicKey, (), Signature>::myself().want(&(), min_fails));
+            assert!(!Record::<PublicKey, ()>::myself().want(&(), min_fails));
 
             let mut record_disc = tracked();
             assert!(record_disc.update((), peer_info));
@@ -1259,12 +1267,9 @@ mod tests {
             let peer_info = create_peer_info::<PrivateKey>(14, test_socket(), 100);
 
             // Persistent records are never deletable regardless of sets count
-            assert!(!Record::<PublicKey, (), Signature>::myself().deletable());
-            assert!(
-                !Record::<PublicKey, (), Signature>::bootstrapper(test_socket(), ()).deletable()
-            );
-            let mut record_pers =
-                Record::<PublicKey, (), Signature>::bootstrapper(test_socket(), ());
+            assert!(!Record::<PublicKey, ()>::myself().deletable());
+            assert!(!Record::<PublicKey, ()>::bootstrapper(test_socket(), ()).deletable());
+            let mut record_pers = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
             assert!(record_pers.update((), peer_info));
             assert!(!record_pers.deletable());
 
@@ -1296,11 +1301,11 @@ mod tests {
         let peer_info = create_peer_info::<PrivateKey>(16, test_socket(), 100);
 
         // Myself is never eligible
-        assert!(!Record::<PublicKey, (), Signature>::myself().eligible());
+        assert!(!Record::<PublicKey, ()>::myself().eligible());
 
         // Persistent records (Bootstrapper) are allowed even with sets=0
-        assert!(Record::<PublicKey, (), Signature>::bootstrapper(test_socket(), ()).eligible());
-        let mut record_pers = Record::<PublicKey, (), Signature>::bootstrapper(test_socket(), ());
+        assert!(Record::<PublicKey, ()>::bootstrapper(test_socket(), ()).eligible());
+        let mut record_pers = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
         assert!(record_pers.update((), peer_info.clone()));
         assert!(record_pers.eligible());
 
@@ -1323,7 +1328,7 @@ mod tests {
     #[test]
     fn test_replacement_waits_for_cooldown() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, u8, Signature>::bootstrapper(test_socket(), 0);
+            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
             for (index, suite) in [(0, 1), (1, 2), (2, 3)] {
                 record.register(index, suite);
             }
@@ -1364,7 +1369,7 @@ mod tests {
     #[test]
     fn test_admitted_within_the_cooldown() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, u8, Signature>::bootstrapper(test_socket(), 0);
+            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
             for (index, suite) in [(0, 1), (1, 2), (2, 3)] {
                 record.register(index, suite);
             }
@@ -1399,7 +1404,7 @@ mod tests {
     #[test]
     fn test_reserve_with_unbounded_cooldown_does_not_panic() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, (), Signature>::unknown();
+            let mut record = tracked();
             record.increment_primary();
 
             // The reservation cooldown saturates, so the jittered dial deadline must as well.

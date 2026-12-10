@@ -1,7 +1,6 @@
 use crate::Upgrader;
 use commonware_macros::select;
 use commonware_runtime::{Clock, Sink, Stream};
-use commonware_utils::vec::NonEmptyVec;
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
 use thiserror::Error;
@@ -26,7 +25,7 @@ pub enum TimeoutError<E> {
 /// ```
 /// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519::PrivateKey};
 /// use commonware_stream::{
-///     cups::{self, Cups},
+///     cups::Cups,
 ///     sake::{self, Sake},
 ///     utils::Timeout,
 /// };
@@ -40,8 +39,7 @@ pub enum TimeoutError<E> {
 ///             Duration::from_secs(5),
 ///             Duration::from_secs(10),
 ///         )
-///         .with(signer, sake::X25519, sake::Version::V1),
-///         cups::Version::V1,
+///         .with(signer, sake::X25519),
 ///     ),
 ///     Duration::from_secs(5),
 /// );
@@ -130,7 +128,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         I: Stream,
         O: Sink,
         B: FnOnce(Self::Name) -> F + Send,
-        F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
+        F: Future<Output = Vec<Self::Suite>> + Send,
     {
         let timeout = context.sleep(self.timeout);
         let attempt =

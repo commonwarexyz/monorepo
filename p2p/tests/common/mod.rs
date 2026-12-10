@@ -10,7 +10,7 @@ use commonware_stream::{
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::{sync::Mutex, vec::NonEmptyVec};
+use commonware_utils::sync::Mutex;
 use rand_core::CryptoRng;
 use std::{fmt::Debug, future::Future, sync::Arc, time::Duration};
 
@@ -22,26 +22,26 @@ pub type Suite = SakeCupsSuite;
 
 /// Returns the suite of a peer named by its Ed25519 key, with X25519, SAKE V0, and CUPS V0.
 pub fn legacy_suite() -> Suite {
-    cups::Suite::new(sake::Suite::keyed::<ed25519::PublicKey, _>(
+    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
         sake::X25519,
-        Some(sake::Version::V0),
-    ))
-    .with_version(cups::Version::V0)
+        sake::Version::V0,
+        cups::Version::V0,
+    )
 }
 
 /// Returns the suite of a peer named by its Ed25519 key, with X25519, SAKE V1, and CUPS V1.
 pub fn current_suite() -> Suite {
-    cups::Suite::new(sake::Suite::keyed::<ed25519::PublicKey, _>(
+    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
         sake::X25519,
-        Some(sake::Version::V1),
-    ))
-    .with_version(cups::Version::V1)
+        sake::Version::V1,
+        cups::Version::V1,
+    )
 }
 
 /// Returns the suite of a peer whose name is a label for the ML-DSA-65 `key`, with ML-KEM-768
 /// and CUPS V1. A labeled suite runs SAKE V2.
 pub fn post_quantum_suite(key: ml_dsa::PublicKey<MlDsa65>) -> Suite {
-    cups::Suite::new(sake::Suite::named(key, MlKem768, 0)).with_version(cups::Version::V1)
+    SakeCupsSuite::named(key, MlKem768, 0, cups::Version::V1)
 }
 
 /// Handshakes of upgrader `U` as (local name, peer name, suite).
@@ -209,7 +209,7 @@ where
         I: Stream,
         O: Sink,
         B: FnOnce(U::Name) -> F + Send,
-        F: Future<Output = Option<NonEmptyVec<U::Suite>>> + Send,
+        F: Future<Output = Vec<U::Suite>> + Send,
     {
         let local = self.inner.name();
         let (peer, suite, sender, receiver) = self
@@ -231,25 +231,20 @@ pub fn rollout<N>(
 ) -> SakeCups<N, ChaCha20Poly1305> {
     let mut handshake = Sake::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
     if let Some(signer) = ed25519 {
-        handshake = handshake.with(signer, sake::X25519, sake::Version::V1);
+        handshake = handshake.with(signer, sake::X25519);
     }
-    handshake = handshake.with(key, MlKem768, sake::Version::V2(0));
-    Cups::new(handshake, cups::Version::V1)
+    handshake = handshake.with(key, MlKem768);
+    Cups::new(handshake)
 }
 
 /// Stock upgrader over Ed25519.
 pub type Stock = SakeCups<ed25519::PublicKey, ChaCha20Poly1305>;
 
-/// Returns the stock upgrader of a peer named by its Ed25519 key, configured at the given
-/// versions.
-pub fn stock(signer: ed25519::PrivateKey, sake: sake::Version, cups: cups::Version) -> Stock {
+/// Returns the stock upgrader of a peer named by its Ed25519 key.
+pub fn stock(signer: ed25519::PrivateKey) -> Stock {
     Cups::new(
-        Sake::new(signer.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE).with(
-            signer,
-            sake::X25519,
-            sake,
-        ),
-        cups,
+        Sake::new(signer.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
+            .with(signer, sake::X25519),
     )
 }
 
