@@ -1,0 +1,584 @@
+# The plan of the pull request workflows, read by .github/scripts/plan_ci.py.
+#
+# A pull request runs the jobs and matrix rows whose scope holds an affected package or
+# component. Every other event, and every pull request with a change that this file cannot
+# attribute, runs everything.
+
+# Rules attribute changed paths. They are checked in order and the first match wins. A path
+# that matches no rule belongs to the workspace package whose directory most closely contains
+# it, and runs everything when no package does. In a pattern, "*" stays within one directory and
+# "**" crosses directories.
+
+# bench/src/bin/tests.rs embeds this file via include_str!.
+[[rule]]
+paths = [".github/benchmark-tracking.toml"]
+packages = ["commonware-bench"]
+components = ["benchmark-tracking"]
+
+# The bcmalloc benchmark programs read these files via CARGO_MANIFEST_DIR/.. .
+[[rule]]
+paths = [
+    "allocator/bcmalloc/benchmarks.json",
+    "allocator/bcmalloc/BENCHMARKS.md",
+    "allocator/bcmalloc/README.md",
+    "allocator/bcmalloc/assets/**",
+]
+packages = [
+    "commonware-allocator",
+    "commonware-allocator-bcmalloc-bench",
+    "commonware-allocator-bcmalloc-bench-data",
+]
+
+# No job that the plan selects reads these. The publish order check always runs.
+[[rule]]
+paths = [
+    ".github/CODEOWNERS",
+    ".github/copilot-instructions.md",
+    ".github/workflows/auto-assign.yml",
+    ".github/workflows/docker.yml",
+    ".github/workflows/publish.yml",
+    ".github/workflows/stale.yml",
+    ".github/workflows/update-lint-toolchains.yml",
+]
+ignore = true
+
+# Configuration of the whole workspace, and of the workflows themselves.
+[[rule]]
+paths = [
+    ".cargo/**",
+    ".config/**",
+    ".gitattributes",
+    ".github/**",
+    ".gitmodules",
+    "Cargo.lock",
+    "Cargo.toml",
+    "clippy.toml",
+    "codecov.yml",
+    "cooldown.toml",
+    "justfile",
+    "nextest.toml",
+    "rustfmt.toml",
+    "scripts/**",
+    "zepter.yaml",
+]
+full = true
+
+# The differential tests of the contracts run commonware-sol-fuzz, which is a workspace package.
+[[rule]]
+paths = ["sol/fuzz/**"]
+packages = ["commonware-sol-fuzz"]
+
+[[rule]]
+paths = ["sol/**"]
+components = ["sol"]
+
+[[rule]]
+paths = ["mcp/**"]
+components = ["mcp"]
+
+[[rule]]
+paths = ["pipeline/minimmit/quint/**"]
+components = ["quint"]
+
+# No selected job reads these. The Docs job always runs.
+[[rule]]
+paths = ["*.md", "LICENSE-*", ".gitignore", "docs/**", "docker/**", "pipeline/**/*.md"]
+ignore = true
+
+# Jobs run when their scope holds an affected package or component. A scope lists packages by
+# name or by a feature they declare.
+
+[job.rust]
+any-package = true
+
+# The packages with a target that Cargo tests. The fuzz binaries and bench-only crates have none.
+[job.tests]
+testable = true
+
+# The packages with conformance tests, which their "arbitrary" feature enables.
+[job.conformance]
+features = ["arbitrary"]
+
+# The packages that slow.yml passes to the miri recipes.
+[job.miri]
+packages = [
+    "commonware-allocator",
+    "commonware-cryptography",
+    "commonware-p2p",
+    "commonware-parallel",
+    "commonware-runtime",
+    "commonware-utils",
+]
+
+[job.loom]
+features = ["loom"]
+
+[job.bcmalloc]
+packages = [
+    "commonware-allocator",
+    "commonware-allocator-bcmalloc-bench",
+    "commonware-allocator-bcmalloc-bench-apps",
+    "commonware-allocator-bcmalloc-bench-data",
+    "commonware-allocator-bcmalloc-cabi",
+]
+
+[job.forge]
+packages = ["commonware-sol-fuzz"]
+components = ["sol"]
+
+[job.mcp]
+components = ["mcp"]
+
+[job.quint]
+components = ["quint"]
+
+# commonware-bench and the packages that .github/benchmark-tracking.toml tracks.
+[job.benchmark-tracking]
+packages = ["commonware-bench", "commonware-storage"]
+components = ["benchmark-tracking"]
+
+# Matrix rows run when their scope holds an affected package. "by-dir" and "by-package" name the
+# row key that holds a package directory or name, and "by-flags" names keys that hold a package
+# name or "-p <package>" arguments. A row may give its own scope instead.
+
+[matrix.fuzz]
+by-dir = "fuzz_dir"
+
+[matrix.benchmarks]
+by-package = "package"
+
+[matrix.tests-subset]
+by-flags = ["package", "flags"]
+
+# cargo-hack checks each package on its own, so the partition for the rest of the workspace
+# narrows to the affected packages.
+[matrix.build]
+cross = { toolchain = ["msrv", "stable", "nightly"] }
+
+# --- Fuzz matrix (slow.yml) ---
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "allocator/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "broadcast/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "clearing/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "codec/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "coding/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "collector/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "consensus/fuzz"
+partition = "1/4"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "consensus/fuzz"
+partition = "2/4"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "consensus/fuzz"
+partition = "3/4"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "consensus/fuzz"
+partition = "4/4"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "cryptography/fuzz"
+partition = "1/4"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "cryptography/fuzz"
+partition = "2/4"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "cryptography/fuzz"
+partition = "3/4"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "cryptography/fuzz"
+partition = "4/4"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "cryptography/curve25519/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "math/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "p2p/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "parallel/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "runtime/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "storage/fuzz"
+partition = "1/8"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "storage/fuzz"
+partition = "2/8"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "storage/fuzz"
+partition = "3/8"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "storage/fuzz"
+partition = "4/8"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "storage/fuzz"
+partition = "5/8"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "storage/fuzz"
+partition = "6/8"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "storage/fuzz"
+partition = "7/8"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "storage/fuzz"
+partition = "8/8"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "simd/fuzz"
+
+# Apple Silicon has SHA-2 and SHA-3 without SVE.
+[[matrix.fuzz.rows]]
+fuzz_dir = "simd/fuzz"
+os = "macos-latest"
+simd-backend = "neon"
+cpu-features = "neon sha2 sha3"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "stream/fuzz"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "utils/fuzz"
+partition = "1/2"
+
+[[matrix.fuzz.rows]]
+fuzz_dir = "utils/fuzz"
+partition = "2/2"
+
+# --- Benchmarks matrix (slow.yml) ---
+
+[[matrix.benchmarks.rows]]
+package = "commonware-cryptography"
+test_flags = ""
+
+[[matrix.benchmarks.rows]]
+package = "commonware-cryptography-curve25519"
+test_flags = ""
+
+[[matrix.benchmarks.rows]]
+package = "commonware-storage"
+test_flags = "--features test-traits"
+partition = "1/4"
+
+[[matrix.benchmarks.rows]]
+package = "commonware-storage"
+test_flags = "--features test-traits"
+partition = "2/4"
+
+[[matrix.benchmarks.rows]]
+package = "commonware-storage"
+test_flags = "--features test-traits"
+partition = "3/4"
+
+[[matrix.benchmarks.rows]]
+package = "commonware-storage"
+test_flags = "--features test-traits"
+partition = "4/4"
+
+[[matrix.benchmarks.rows]]
+package = "commonware-coding"
+test_flags = ""
+partition = "1/2"
+
+[[matrix.benchmarks.rows]]
+package = "commonware-coding"
+test_flags = ""
+partition = "2/2"
+
+[[matrix.benchmarks.rows]]
+package = "commonware-glue"
+test_flags = ""
+
+[[matrix.benchmarks.rows]]
+package = "commonware-math"
+test_flags = ""
+
+[[matrix.benchmarks.rows]]
+package = "commonware-utils"
+test_flags = ""
+
+# --- Tests-Subset matrix (fast.yml) ---
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-runtime"
+flags = "--features commonware-runtime/external"
+
+[[matrix.tests-subset.rows]]
+os = "macos-latest"
+package = "commonware-runtime"
+flags = "--features commonware-runtime/external"
+
+# The allocator metrics and their integration tests only compile with their features, which the
+# workspace test build leaves off. Each test binary installs one allocator, so the other's
+# metrics stay unregistered.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-runtime"
+flags = "--features commonware-runtime/mimalloc,commonware-runtime/bcmalloc"
+
+# The block-count regression test only reaches the 16-bit limit with the largest slice.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-allocator"
+flags = "--features commonware-allocator/large-objects-4mb"
+
+# bcmalloc's metrics and Allocator implementations only compile with their features, which the
+# workspace test build leaves off.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-allocator"
+flags = "--features commonware-allocator/bcmalloc-metrics,commonware-allocator/bcmalloc-allocator-api"
+
+[[matrix.tests-subset.rows]]
+os = "macos-latest"
+package = "commonware-allocator"
+flags = "--features commonware-allocator/bcmalloc-metrics,commonware-allocator/bcmalloc-allocator-api"
+
+# Ice Lake-SP has SHA-NI, AVX-512, IFMA, VNNI, GFNI, VAES, and VPCLMULQDQ. SDE emulates AVX-512
+# slowly on runners without it, so the SDE rows split their tests in two.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+sde = "icx"
+simd-backend = "x86_v4c"
+cpu-features = "avx2 bmi2 adx sha avx512f avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+partition = "1/2"
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+sde = "icx"
+simd-backend = "x86_v4c"
+cpu-features = "avx2 bmi2 adx sha avx512f avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+partition = "2/2"
+skip-cache-save = true
+
+# Skylake-SP has AVX-512 without SHA-NI, IFMA, VNNI, GFNI, VAES, or VPCLMULQDQ.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+sde = "skx"
+simd-backend = "x86_v3"
+cpu-features = "avx2 bmi2 adx avx512f avx512bw avx512vl"
+partition = "1/2"
+skip-cache-save = true
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+sde = "skx"
+simd-backend = "x86_v3"
+cpu-features = "avx2 bmi2 adx avx512f avx512bw avx512vl"
+partition = "2/2"
+skip-cache-save = true
+
+# Zen 2 has AVX2 and SHA-NI without AVX-512, VAES, or VPCLMULQDQ. QEMU emulates it on every
+# runner without that exact feature set, so the full row splits its tests in two.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+qemu = "EPYC-Rome"
+simd-backend = "x86_v3"
+cpu-features = "avx2 bmi2 adx sha"
+partition = "1/2"
+skip-cache-save = true
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+qemu = "EPYC-Rome"
+simd-backend = "x86_v3"
+cpu-features = "avx2 bmi2 adx sha"
+partition = "2/2"
+skip-cache-save = true
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib -p commonware-cryptography-curve25519"
+rustflags = "-C target-feature=+avx2,+sha"
+static-features = "avx2 sha !avx512f"
+qemu = "EPYC-Rome"
+cpu-features = "avx2 bmi2 adx sha"
+
+# Broadwell has AVX2, BMI2, and ADX without SHA-NI or AVX-512. Its full row splits its tests in
+# two as well.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+qemu = "Broadwell"
+simd-backend = "x86_v3"
+cpu-features = "avx2 bmi2 adx"
+partition = "1/2"
+skip-cache-save = true
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+qemu = "Broadwell"
+simd-backend = "x86_v3"
+cpu-features = "avx2 bmi2 adx"
+partition = "2/2"
+skip-cache-save = true
+
+# Neoverse N2 has SHA-3 and SVE2.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-26.04-arm"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+qemu = "neoverse-n2"
+simd-backend = "arm_v9"
+cpu-features = "neon sha2 sha3 sve sve2"
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-26.04-arm"
+package = "commonware-cryptography"
+flags = "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib -p commonware-cryptography-curve25519"
+rustflags = "-C target-feature=+sha2,+sve2"
+static-features = "sha2 sve2 !sha3"
+qemu = "neoverse-n2"
+cpu-features = "neon sha2 sha3 sve sve2"
+
+# Neoverse N1 has SHA-2 without SHA-3 or SVE.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-26.04-arm"
+package = "commonware-cryptography"
+flags = "--cargo-profile release -p commonware-coding -p commonware-cryptography-curve25519 -p commonware-simd"
+qemu = "neoverse-n1"
+simd-backend = "neon"
+cpu-features = "neon sha2"
+skip-cache-save = true
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-26.04-arm"
+package = "commonware-cryptography"
+flags = "--cargo-profile release --no-default-features --lib -p commonware-cryptography-curve25519"
+static-features = "!sha2 !sha3 !sve2"
+qemu = "neoverse-n1"
+cpu-features = "neon sha2"
+
+# Isolate SIMD so other packages cannot re-enable std.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-simd"
+flags = "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib"
+rustflags = "-C target-feature=+avx512f,+avx512bw,+gfni,+avx512ifma,+sha"
+static-features = "avx512f avx512bw gfni avx512ifma sha"
+sde = "icx"
+cpu-features = "avx2 bmi2 adx sha avx512f avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
+simd-backend = "x86_v4c"
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "commonware-simd"
+flags = "--cargo-profile release --target x86_64-unknown-linux-gnu --no-default-features --lib"
+rustflags = "-C target-feature=+avx2"
+static-features = "avx2 !avx512f"
+qemu = "Broadwell"
+cpu-features = "avx2 bmi2 adx"
+simd-backend = "x86_v3"
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-26.04-arm"
+package = "commonware-simd"
+flags = "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib"
+rustflags = "-C target-feature=+neon,+sha2,+sve,+sve2"
+static-features = "neon sha2 sve sve2"
+qemu = "neoverse-n2"
+cpu-features = "neon sha2 sha3 sve sve2"
+simd-backend = "arm_v9"
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-26.04-arm"
+package = "commonware-simd"
+flags = "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib"
+rustflags = "-C target-feature=+neon,+sha2"
+static-features = "neon sha2 !sve !sve2"
+qemu = "neoverse-n1"
+cpu-features = "neon sha2"
+simd-backend = "neon"
+
+[[matrix.tests-subset.rows]]
+os = "ubuntu-26.04-arm"
+package = "commonware-simd"
+flags = "--cargo-profile release --target aarch64-unknown-linux-gnu --no-default-features --lib"
+static-features = "neon !sha2 !sve !sve2"
+qemu = "neoverse-n1"
+cpu-features = "neon sha2"
+simd-backend = "scalar"
+
+# Test each package with a std feature without std, one package at a time.
+[[matrix.tests-subset.rows]]
+os = "ubuntu-latest"
+package = "all"
+flags = "--no-default-features"
+no-std = true
+scope = { features = ["std"] }
+
+# --- Feature-powerset build matrix (fast.yml) ---
+#
+# commonware-runtime has the largest feature powerset of any crate, so it is checked apart from
+# "rest" (every other crate), in two partitions that fix the tokio-console feature on or off and
+# enumerate the powerset of the remaining features. commonware-allocator's mimalloc and bcmalloc
+# features configure separate modules, so it is also checked apart, in one partition per module
+# with the other module's features off. The Allocator trait behind bcmalloc-allocator-api needs
+# Rust 1.100, above the workspace minimum, so the msrv build skips that feature.
+
+[[matrix.build.rows]]
+partition = { name = "runtime-0", args = "-p commonware-runtime --features tokio-console" }
+scope = { packages = ["commonware-runtime"] }
+
+[[matrix.build.rows]]
+partition = { name = "runtime-1", args = "-p commonware-runtime --exclude-features tokio-console" }
+scope = { packages = ["commonware-runtime"] }
+
+[[matrix.build.rows]]
+partition = { name = "allocator-mimalloc", args = "-p commonware-allocator --exclude-features bcmalloc,bcmalloc-allocator-api,bcmalloc-metrics,fuzz,loom" }
+scope = { packages = ["commonware-allocator"] }
+
+[[matrix.build.rows]]
+partition = { name = "allocator-bcmalloc", args = "-p commonware-allocator --exclude-features default,mimalloc,large-objects-1mb,large-objects-2mb,large-objects-4mb,local-dynamic-tls", msrv-args = ",bcmalloc-allocator-api" }
+scope = { packages = ["commonware-allocator"] }
+
+[[matrix.build.rows]]
+partition = { name = "rest", args = "--workspace --exclude commonware-runtime --exclude commonware-allocator" }
+scope = { rest-of = ["commonware-runtime", "commonware-allocator"], narrow = "partition.args" }
