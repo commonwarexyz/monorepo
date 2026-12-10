@@ -21,57 +21,99 @@ pub const fn bytes(bits: u32) -> usize {
     N * bits as usize / 8
 }
 
-/// Packs the coefficients of `poly` into `bytes`, `bits` bits each (`ByteEncode` of FIPS 203,
-/// Algorithm 5).
-///
-/// Every coefficient must be below `2^bits`, and `bits` is at most 12. The time taken does not
-/// depend on the coefficients.
-///
-/// # Panics
-///
-/// Panics if `bytes` does not hold exactly [bytes] of `bits`.
-pub fn pack(poly: &Poly, bits: u32, bytes: &mut [u8]) {
-    assert_eq!(bytes.len(), self::bytes(bits));
+/// [pack] for coefficients of `BITS` bits. The constant lets the compiler shift by fixed amounts.
+#[inline(always)]
+fn pack_bits<const BITS: usize>(poly: &Poly, bytes: &mut [u8]) {
     let groups = poly
         .0
         .as_chunks::<GROUP>()
         .0
         .iter()
-        .zip(bytes.chunks_exact_mut(bits as usize));
+        .zip(bytes.as_chunks_mut::<BITS>().0);
     for (coefficients, bytes) in groups {
-        let mut packed = 0u128;
-        for (coefficient, position) in coefficients.iter().zip(0..) {
-            packed |= u128::from(*coefficient) << (bits * position);
+        // Each half of a group fills at most 48 bits of a word, and the two halves together at
+        // most 96 bits.
+        let (low, high) = coefficients.split_at(GROUP / 2);
+        let half = |coefficients: &[u16]| {
+            coefficients
+                .iter()
+                .rev()
+                .fold(0u64, |packed, &coefficient| {
+                    (packed << BITS) | u64::from(coefficient)
+                })
+        };
+        let packed = u128::from(half(low)) | u128::from(half(high)) << (GROUP / 2 * BITS);
+        bytes.copy_from_slice(&packed.to_le_bytes()[..BITS]);
+    }
+}
+
+/// [unpack] for coefficients of `BITS` bits. The constant lets the compiler shift by fixed amounts.
+#[inline(always)]
+fn unpack_bits<const BITS: usize>(bytes: &[u8], poly: &mut Poly) {
+    let mask = (1u64 << BITS) - 1;
+    let groups = poly
+        .0
+        .as_chunks_mut::<GROUP>()
+        .0
+        .iter_mut()
+        .zip(bytes.as_chunks::<BITS>().0);
+    for (coefficients, bytes) in groups {
+        let mut packed = [0; 16];
+        packed[..BITS].copy_from_slice(bytes);
+        let packed = u128::from_le_bytes(packed);
+        let (low, high) = coefficients.split_at_mut(GROUP / 2);
+        for (coefficients, half) in [
+            (low, packed as u64),
+            (high, (packed >> (GROUP / 2 * BITS)) as u64),
+        ] {
+            for (coefficient, position) in coefficients.iter_mut().zip(0..) {
+                *coefficient = ((half >> (BITS * position)) & mask) as u16;
+            }
         }
-        bytes.copy_from_slice(&packed.to_le_bytes()[..bits as usize]);
+    }
+}
+
+/// Packs the coefficients of `poly` into `bytes`, `bits` bits each (`ByteEncode` of FIPS 203,
+/// Algorithm 5).
+///
+/// Every coefficient must be below `2^bits`, and `bits` is one of the widths that ML-KEM packs: 1,
+/// 4, 5, 10, 11, or 12. The time taken does not depend on the coefficients.
+///
+/// # Panics
+///
+/// Panics if `bits` is another width, or if `bytes` does not hold exactly [bytes] of `bits`.
+pub fn pack(poly: &Poly, bits: u32, bytes: &mut [u8]) {
+    assert_eq!(bytes.len(), self::bytes(bits));
+    match bits {
+        1 => pack_bits::<1>(poly, bytes),
+        4 => pack_bits::<4>(poly, bytes),
+        5 => pack_bits::<5>(poly, bytes),
+        10 => pack_bits::<10>(poly, bytes),
+        11 => pack_bits::<11>(poly, bytes),
+        12 => pack_bits::<12>(poly, bytes),
+        _ => panic!("ML-KEM packs no coefficient into {bits} bits"),
     }
 }
 
 /// Unpacks the coefficients of `poly` from `bytes`, `bits` bits each (`ByteDecode` of FIPS 203,
 /// Algorithm 6, without its reduction modulo `q` of 12-bit coefficients).
 ///
-/// Every coefficient comes out below `2^bits`, and `bits` is at most 12. The time taken does not
-/// depend on the bytes.
+/// Every coefficient comes out below `2^bits`, and `bits` is one of the widths that ML-KEM packs:
+/// 1, 4, 5, 10, 11, or 12. The time taken does not depend on the bytes.
 ///
 /// # Panics
 ///
-/// Panics if `bytes` does not hold exactly [bytes] of `bits`.
+/// Panics if `bits` is another width, or if `bytes` does not hold exactly [bytes] of `bits`.
 pub fn unpack(bytes: &[u8], bits: u32, poly: &mut Poly) {
     assert_eq!(bytes.len(), self::bytes(bits));
-    let mask = (1u128 << bits) - 1;
-    let groups = poly
-        .0
-        .as_chunks_mut::<GROUP>()
-        .0
-        .iter_mut()
-        .zip(bytes.chunks_exact(bits as usize));
-    for (coefficients, bytes) in groups {
-        let mut packed = [0; 16];
-        packed[..bits as usize].copy_from_slice(bytes);
-        let packed = u128::from_le_bytes(packed);
-        for (coefficient, position) in coefficients.iter_mut().zip(0..) {
-            *coefficient = ((packed >> (bits * position)) & mask) as u16;
-        }
+    match bits {
+        1 => unpack_bits::<1>(bytes, poly),
+        4 => unpack_bits::<4>(bytes, poly),
+        5 => unpack_bits::<5>(bytes, poly),
+        10 => unpack_bits::<10>(bytes, poly),
+        11 => unpack_bits::<11>(bytes, poly),
+        12 => unpack_bits::<12>(bytes, poly),
+        _ => panic!("ML-KEM packs no coefficient into {bits} bits"),
     }
 }
 
