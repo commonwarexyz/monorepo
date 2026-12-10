@@ -23,13 +23,30 @@
 //!
 //! Delivery on a nonclosing worker of the task's pool calls [`Pool::place`]. A
 //! woken runnable ([`Origin::Wake`]) is always admitted. A new task's first
-//! ([`Origin::Spawn`]) is admitted when the run queue is empty or the pool has
-//! one worker. [`Pool::enqueue`] handles admitted runnables and those handed
-//! back by a pending poll. It can offer a stealable backlog to a parked worker
-//! or export runnables from a full queue. Delivery from anywhere else, and a
-//! first runnable refused by placement, use [`Pool::inject`]. Queue exports use
-//! the same path, with a batch when moving the newest half. Other workers can
-//! steal from the run queue.
+//! ([`Origin::Spawn`]) is admitted when the pool has one worker, or when the
+//! run queue is empty and it is the first spawn of the task or root poll that
+//! runs on the worker. A spawn while no such poll runs, as from a callback, is
+//! admitted whenever the run queue is empty. Admitted runnables, and those
+//! handed back by a pending poll, are pushed as [`Pool::enqueue`] describes,
+//! which can offer a stealable backlog to a parked worker or export runnables
+//! from a full queue. Delivery from anywhere else, and a first runnable refused
+//! by placement, use [`Pool::inject`]. Queue exports use the same path, with a
+//! batch when moving the newest half. Other workers can steal from the run
+//! queue.
+//!
+//! A poll that spawns twice usually spawns more or goes on running, so its
+//! children would wait behind it. The second spawn of a poll in a pool of three
+//! or more workers therefore takes the first back if it is still alone in the
+//! run queue and no thief has claimed it, and queues both in the global queue
+//! under one lock ([`Pool::inject_pair`]). The push wakes up to two parked
+//! workers. A take moves one runnable more than an even split between the
+//! workers, so while nothing else is queued there, each taker moves one of the
+//! two and neither waits in a taker's run queue behind the other. With two
+//! workers a take would move both, so the second spawn goes to the global queue
+//! alone, as it does when a steal took the first or a wake has since queued
+//! another runnable beside it. Every later spawn of the poll goes there as
+//! well. The poll's record on the worker's thread tracks its spawns, so the
+//! placement adds no state to the run queue.
 //!
 //! [`Shift`] checks the global queue first every [global queue interval] picks.
 //! Other picks try the local queue first. An empty local queue prompts a global
@@ -106,15 +123,18 @@
 //!
 //! A new task's first runnable, which a spawn keeps on its worker only while
 //! nothing else is queued there, can be stolen even while alone. A spawn asks
-//! for concurrency, and its spawner, still in its poll, usually spawns more or
-//! goes on running, so making its first child wait would hold it back and,
-//! since a run queue holding it is not empty, send every later spawn of a burst
-//! through the global queue. The spawn sets the spawn mark in the run queue's
-//! tail as it pushes the runnable, and a claim reads the mark beside the tail
-//! it loads anyway. Any other lone runnable stays with its owner. A woken
-//! runnable's owner usually polls it next, so taking it would mostly split
-//! tasks that work together on one worker. A steal publishes what it moves
-//! without the spawn mark, so a runnable stolen alone stays with its thief.
+//! for concurrency, and its spawner, still in its poll, usually goes on
+//! running, so its child should not wait for that poll to return. A poll that
+//! spawns once leaves its child alone in the run queue with the spawn mark,
+//! where a searching worker can take it. A poll that spawns again takes the
+//! first child back on its second spawn and exports both as a pair, and its
+//! later spawns go to the global queue (see Placement). The spawn sets the
+//! spawn mark in the run queue's tail as it pushes the runnable, and a claim
+//! reads the mark beside the tail it loads anyway. Any other lone runnable
+//! stays with its owner. A woken runnable's owner usually polls it next, so
+//! taking it would mostly split tasks that work together on one worker. A
+//! steal publishes what it moves without the spawn mark, so a runnable stolen
+//! alone stays with its thief.
 //!
 //! Two limits follow. A woken lone runnable waits for its owner, behind a long
 //! poll included. A spawned lone runnable wakes no parked worker, since
@@ -181,7 +201,7 @@ use super::{
     idle::{Idle, MAX_WORKERS, Searcher},
     queue::{Overflow, Push},
     queues::{LocalQueue, Queues, Ready},
-    task::Runnable,
+    task::{Polling, Runnable, SpawnPlacement},
     timers::Timers,
 };
 use crate::iouring::engine::{
@@ -211,6 +231,18 @@ pub enum Origin {
     Wake,
     /// The runnable is a new task's first.
     Spawn,
+}
+
+/// Where [`Pool::place`] put a runnable, and what the caller still pushes into
+/// the global queue once it holds no worker borrow.
+pub enum Placed {
+    /// The runnable is in the worker's run queue, or was exported from it.
+    Local,
+    /// The caller pushes the runnable through [`Pool::inject`].
+    Global(Runnable),
+    /// The caller pushes both runnables, oldest first, through
+    /// [`Pool::inject_pair`].
+    GlobalPair(Runnable, Runnable),
 }
 
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
@@ -347,6 +379,21 @@ impl Pool {
         self.inject_batch(iter::once(runnable));
     }
 
+    /// Queue two new tasks' first runnables, oldest first, for any worker under
+    /// one lock and wake up to two parked workers, or discard them once the
+    /// queue has closed.
+    pub fn inject_pair(&self, first: Runnable, second: Runnable) {
+        match self.queues.global().push([first, second].into_iter()) {
+            Ok(()) => self.idle.notify_global_n(2),
+            // Discarded after the lock is released.
+            Err(refused) => {
+                for runnable in refused {
+                    runnable.discard();
+                }
+            }
+        }
+    }
+
     /// Queue `runnables` for any worker under one lock and wake a parked
     /// worker, or discard them once the queue has closed, as [`Self::inject`]
     /// does.
@@ -375,9 +422,9 @@ impl Pool {
     }
 
     /// Take a share of the global queue: one runnable more than an even split
-    /// between the workers, as [`Global::take`] describes. The caller owns
-    /// `ready` for a worker in this pool and must poll or discard the returned
-    /// runnable.
+    /// between the workers, as [`Global::take`] describes. The
+    /// caller owns `ready` for a worker in this pool and must poll or discard
+    /// the returned runnable.
     ///
     /// [`Global::take`]: super::queues::Global::take
     #[inline]
@@ -386,31 +433,51 @@ impl Pool {
         self.queues.global().take(ready, || self.workers())
     }
 
-    /// Offer `runnable`, delivered for `origin`, to a pool worker's run queue
-    /// `ready`. A woken runnable is always admitted. A new task's first
-    /// runnable is admitted only when `ready` is empty or the pool has one
-    /// worker, and is handed back otherwise, for the caller to push into the
-    /// global queue once it holds no worker borrow. An admitted woken runnable
-    /// is handed to [`Self::enqueue`], and an admitted first runnable to
-    /// [`Self::enqueue_spawned`], which marks it so another worker may steal it
-    /// at once. Their documentation says where it ends up. The caller owns
+    /// Place `runnable`, delivered for `origin`, in a pool worker's run queue
+    /// `ready`, or hand it back for the global queue, as the module
+    /// documentation's placement section describes. A woken runnable is always
+    /// pushed as [`Self::enqueue`] does, and an admitted first runnable as
+    /// [`Self::enqueue_spawned`] does. What the result holds, the caller pushes
+    /// into the global queue once it holds no worker borrow. A spawn belongs
+    /// to the poll running on the current thread, if any. The caller owns
     /// `ready` for a worker in this pool, and the runnable belongs to this
     /// pool's task set.
     #[inline]
-    pub fn place(
-        &self,
-        ready: &mut Ready,
-        origin: Origin,
-        runnable: Runnable,
-    ) -> Result<(), Runnable> {
-        if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
-            return Err(runnable);
+    pub fn place(&self, ready: &mut Ready, origin: Origin, runnable: Runnable) -> Placed {
+        if matches!(origin, Origin::Wake) {
+            self.enqueue(ready, runnable);
+            return Placed::Local;
         }
-        match origin {
-            Origin::Wake => self.enqueue(ready, runnable),
-            Origin::Spawn => self.enqueue_spawned(ready, runnable),
+        if self.workers() == 1 {
+            self.enqueue_spawned(ready, runnable);
+            return Placed::Local;
         }
-        Ok(())
+
+        match Polling::take_spawn_placement() {
+            // Only a take in a pool of three or more workers moves one of a
+            // pair alone in the global queue. The pop fails if a thief took the
+            // first spawn or a wake queued another runnable beside it, and then
+            // the second goes alone.
+            SpawnPlacement::Lone if self.workers() > 2 => match ready.pop_lone_marked() {
+                Some(first) => Placed::GlobalPair(first, runnable),
+                None => Placed::Global(runnable),
+            },
+            SpawnPlacement::Lone | SpawnPlacement::Burst => Placed::Global(runnable),
+            placement @ (SpawnPlacement::OutsidePoll | SpawnPlacement::First) => {
+                if !ready.is_empty() {
+                    return Placed::Global(runnable);
+                }
+
+                // Only a poll's first spawn, and only if the push left it
+                // alone in the run queue, can be taken back by its next spawn.
+                let pushed = ready.push_marked(runnable);
+                if matches!(placement, SpawnPlacement::First) && matches!(pushed, Push::Pushed(_)) {
+                    Polling::remember_spawn_candidate();
+                }
+                self.queued(pushed);
+                Placed::Local
+            }
+        }
     }
 
     /// Queue `runnable` in a pool worker's run queue `ready`, offering a
