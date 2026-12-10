@@ -290,7 +290,8 @@ pub(crate) async fn check_sync_writes<S: crate::Storage>(
     }
 }
 
-/// Reopening a replacement flushes its debt while another partition remains usable.
+/// Reopening a replacement flushes its debt while its own partition and another one remain
+/// usable.
 ///
 /// Covers name and partition removal while the old handle remains readable. The
 /// replacement's reopen must not return before its own flush completes.
@@ -349,13 +350,14 @@ pub(crate) async fn check_recreate_reopen<S: crate::Storage>(storage: &S, pendin
             "reopen exposed the replacement before its flush"
         );
 
-        // Waiting for this flush must leave the namespace lock available to unrelated
-        // scans and opens.
+        // Waiting for this flush must not hold up a scan of the same partition, or scans and
+        // opens of another one.
         let clean_progress = async {
+            let replaced = storage.scan(partition).await?;
             let names = storage.scan("independent").await?;
             let (blob, len) = storage.open("independent", b"ready").await?;
             drop(blob);
-            Ok::<_, Error>((names, len))
+            Ok::<_, Error>((replaced, names, len))
         }
         .await;
 
@@ -377,7 +379,8 @@ pub(crate) async fn check_recreate_reopen<S: crate::Storage>(storage: &S, pendin
             1,
             "the replacement's debt is flushed once"
         );
-        let (names, len) = clean_progress.unwrap();
+        let (replaced, names, len) = clean_progress.unwrap();
+        assert_eq!(replaced, vec![name.to_vec()]);
         assert_eq!(names, vec![b"ready".to_vec()]);
         assert_eq!(len, 0);
     }
