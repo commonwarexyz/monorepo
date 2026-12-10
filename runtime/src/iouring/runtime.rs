@@ -296,6 +296,19 @@ use std::{
 /// Maximum task polls or mailbox messages processed before yielding to other work.
 const BATCH_SIZE: usize = 64;
 
+/// Time a pool worker aims to spend on a batch of task polls, so its timers and
+/// I/O completions, served between batches, wait about as long behind long
+/// polls as behind short ones.
+///
+/// A batch that polls its full size is timed from the service pass before it,
+/// whose time sample it reuses, with one clock read at its end. The next
+/// batch's size is scaled so it lasts about this long: it shrinks at once,
+/// grows at most twofold, and stays between one poll and [`BATCH_SIZE`]. Polls
+/// short enough to fill a batch within this time keep [`BATCH_SIZE`]. A batch
+/// that ends early, because the run queue emptied or the backlog slice ran
+/// out, reads no clock and leaves the size, as does a batch after an idle wait.
+const BATCH_TIME: Duration = Duration::from_micros(500);
+
 /// Polling time after which a pool worker whose latest service pass left work
 /// behind ends its batch of task polls.
 ///
@@ -1168,6 +1181,11 @@ pub struct Worker {
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
+    /// Task polls in the next batch, paced by [`BATCH_TIME`].
+    batch: usize,
+    /// When the latest service pass sampled the time, unless the worker waited
+    /// idle since, which would make the next batch read as long.
+    last_pass: Option<Instant>,
     /// This worker's share of the pending-operations gauge as last reported:
     /// the requests its driver tracked after its latest service pass or its
     /// closure.
@@ -1197,6 +1215,8 @@ impl Worker {
             parker,
             seen_seq: 0,
             backlog: false,
+            batch: BATCH_SIZE,
+            last_pass: None,
             reported_pending: 0,
             finished: false,
         };
@@ -1581,10 +1601,30 @@ impl Worker {
             kernel_deferred,
             behind,
             pending,
+            now,
         } = self.local.borrow_mut().service(defer_kernel_service);
         self.backlog = behind;
         self.report_pending(pending);
+        self.last_pass = Some(now);
         kernel_deferred
+    }
+
+    /// Size the next batch of task polls from a batch that polled its full
+    /// size, timed from the latest service pass, so that a batch lasts about
+    /// [`BATCH_TIME`]. After an idle wait the size stays.
+    #[cold]
+    #[inline(never)]
+    fn pace_batch(&mut self) {
+        let Some(start) = self.last_pass else {
+            return;
+        };
+
+        // Shrink at once, grow at most twofold, so a few short polls do not
+        // send a worker of long polls back to a full batch.
+        let elapsed = start.elapsed().as_nanos().max(1);
+        let polls = self.batch as u128;
+        let next = ((polls * BATCH_TIME.as_nanos() + elapsed / 2) / elapsed).min(2 * polls);
+        self.batch = next.clamp(1, BATCH_SIZE as u128) as usize;
     }
 
     /// Bring this worker's share of the pending-operations gauge to `pending`,
@@ -1723,10 +1763,12 @@ impl Worker {
                 // budgeted passes keep pace however long each poll runs.
                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
-                for _ in 0..BATCH_SIZE {
+                let mut polled = 0;
+                for _ in 0..self.batch {
                     let Some(runnable) = self.next_runnable(shift) else {
                         break;
                     };
+                    polled += 1;
 
                     // User code can wake a backlog and wait for a peer to run it.
                     // Return the count so those wakes can kick a parked peer.
@@ -1756,6 +1798,12 @@ impl Worker {
                     {
                         break;
                     }
+                }
+
+                // Only a batch that its size ended says how long that size
+                // takes to poll.
+                if polled == self.batch {
+                    self.pace_batch();
                 }
             }
 
@@ -1952,8 +2000,10 @@ impl Worker {
             // next service pass, so a first poll in between must not take a
             // sleep created before the wait to be ahead. Marking the service
             // time stale leaves the clock read to such a poll, so a turn that
-            // only repolls registered sleeps reads no clock for them.
+            // only repolls registered sleeps reads no clock for them. The wait
+            // also leaves the next batch untimed.
             self.local.borrow_mut().mark_clock_stale();
+            self.last_pass = None;
         }
     }
 }

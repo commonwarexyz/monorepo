@@ -4694,7 +4694,7 @@ fn test_busy_worker_checks_the_global_queue_every_interval() {
 /// [`BATCH_SIZE`] of the long polls. The slice holds the whole storm to a few.
 /// Once the storm has drained, a pass that reaches every due deadline clears
 /// the backlog, possibly after a few more sliced passes while a stale bucket
-/// bound stays early, and the long polls get full batches again.
+/// bound stays early, and the long polls get paced batches again.
 #[test]
 fn test_expiry_backlog_keeps_pace_with_long_polls() {
     /// Groups of sleeps, each owned by one task.
@@ -4802,11 +4802,13 @@ fn test_expiry_backlog_keeps_pace_with_long_polls() {
             last - first
         );
 
-        // A pass soon after the storm cleared the backlog, so a full batch of
-        // long polls, and no more, ran between two later passes.
-        assert_eq!(
-            longest, BATCH_SIZE,
-            "longest run of long polls between passes in {MEASURED} after the storm"
+        // A pass soon after the storm cleared the backlog, so the batches
+        // between later passes are paced to about `BATCH_TIME`, not cut to a
+        // slice, and no longer.
+        let paced = (BATCH_TIME.as_micros() / (2 * BACKLOG_SLICE.as_micros())) as usize;
+        assert!(
+            (2..=paced).contains(&longest),
+            "longest run of long polls between passes in {MEASURED} after the storm: {longest}"
         );
     });
 }
@@ -4827,17 +4829,14 @@ fn test_deadline_backlog_keeps_pace_with_long_polls() {
     /// must have registered, with ample room for a slow host.
     const LEAD: Duration = Duration::from_millis(200);
 
+    /// Most passes before the deadline: one per batch of long polls, which
+    /// pacing holds to about [`BATCH_TIME`], and one more at each end.
+    const PASSES: usize = LEAD.as_micros() as usize / BATCH_TIME.as_micros() as usize + 2;
+
     /// Receives without a deadline registered ahead of the storm. A pass
-    /// stages at most [`MAX_FLUSHES`] requests through the one-entry SQ.
-    const FILLERS: usize = 4 * BUDGET as usize;
-
-    /// Most passes before the deadline: one per full batch of long polls,
-    /// and one more at each end.
-    const PASSES: usize =
-        LEAD.as_micros() as usize / (BATCH_SIZE * 2 * BACKLOG_SLICE.as_micros() as usize) + 2;
-
-    // Those passes stage at most half of the fillers.
-    const _: () = assert!(2 * PASSES * MAX_FLUSHES <= FILLERS);
+    /// stages at most [`MAX_FLUSHES`] requests through the one-entry SQ, so
+    /// the passes before the deadline stage at most half of them.
+    const FILLERS: usize = 2 * PASSES * MAX_FLUSHES;
 
     // Run the storm with its requests `queued` behind a one-entry SQ, or in
     // flight on a ring of `size`.
