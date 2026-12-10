@@ -4,23 +4,26 @@ use super::partial::{load_below_8, store_below_8};
 use crate::{Neon, Operation, Simd};
 use core::arch::aarch64::{
     uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t, uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8,
-    vaddq_u32, vaddq_u64, vaddv_u8, vandq_u8, vandq_u32, vandq_u64, vbicq_u64, vbslq_u32,
-    vbslq_u64, vceqq_u8, vcgtq_u8, vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32, vdup_n_u8,
-    vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8, vdupq_n_u32,
-    vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8, vextq_u32, vget_high_u8,
-    vget_low_u8, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u32, vld1q_u64,
-    vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16,
-    vmovn_u64, vmull_p8, vmull_u32, vmulq_u32, vorrq_u8, vorrq_u32, vorrq_u64, vqaddq_u8,
-    vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s32_u32,
-    vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u32_s32,
-    vreinterpretq_u32_u8, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
-    vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32,
-    vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64, vshrq_n_u8, vst1q_u8,
-    vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8,
-    vzip2q_u8,
+    vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8, vandq_u8, vandq_u16, vandq_u32, vandq_u64,
+    vbicq_u64, vbslq_u32, vbslq_u64, vceqq_u8, vcgtq_u8, vcombine_u8, vcombine_u64, vcreate_u64,
+    vdup_n_s32, vdup_n_u8, vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32, vdupq_n_s64,
+    vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32, veorq_u64,
+    vextq_u8, vextq_u32, vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16, vgetq_lane_u8,
+    vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8,
+    vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16, vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16,
+    vmovn_u64, vmull_high_s16, vmull_high_u16, vmull_p8, vmull_s16, vmull_u16, vmull_u32,
+    vmulq_u16, vmulq_u32, vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16,
+    vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16,
+    vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
+    vreinterpretq_u16_p16, vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u32,
+    vreinterpretq_u32_s32, vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64,
+    vreinterpretq_u64_u8, vreinterpretq_u64_u32, vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32,
+    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32,
+    vshlq_u64, vshrn_n_u64, vshrq_n_u8, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8,
+    vsubq_u16, vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
 };
 
-/// Native NEON execution token with 16 byte, four u32, and two u64 lanes.
+/// Native NEON execution token with 16 byte, eight u16, four u32, and two u64 lanes.
 ///
 /// Constructed only after checking for NEON and SHA2 support. Copies preserve this guarantee,
 /// so vector instructions and child operations need no additional feature checks.
@@ -163,9 +166,11 @@ impl Simd for NativeNeon {
     }
 
     type U8 = uint8x16_t;
+    type U16 = uint16x8_t;
     type U32 = uint32x4_t;
     type U64 = uint64x2_t;
     const U8_LANES: usize = 16;
+    const U16_LANES: usize = 8;
     const U32_LANES: usize = 4;
     const U64_LANES: usize = 2;
 
@@ -334,6 +339,104 @@ impl Simd for NativeNeon {
         assert!(N < 8);
         // SAFETY: Construction of this token established NEON support.
         unsafe { vshlq_u8(value, vdupq_n_s8(-(N as i8))) }
+    }
+
+    #[inline]
+    fn u16_load(self, input: &[u16]) -> uint16x8_t {
+        assert!(input.len() >= 8);
+        // SAFETY: Construction of this token established NEON support. The validated slice
+        // contains 8 readable lanes, and vector alignment is not required.
+        unsafe { vld1q_u16(input.as_ptr()) }
+    }
+
+    #[inline]
+    fn u16_store(self, value: uint16x8_t, output: &mut [u16]) {
+        assert!(output.len() >= 8);
+        // SAFETY: Construction of this token established NEON support. The validated slice
+        // contains 8 writable lanes, and vector alignment is not required.
+        unsafe { vst1q_u16(output.as_mut_ptr(), value) }
+    }
+
+    #[inline]
+    fn u16_splat(self, value: u16) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vdupq_n_u16(value) }
+    }
+
+    #[inline]
+    fn u16_add(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vaddq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_sub(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vsubq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmulq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul_high(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // UMULL and UMULL2 form the 32-bit products of lanes 0 to 3 and 4 to 7. As 16-bit
+        // lanes, the high half of each product is the odd lane, which UZP2 gathers in order.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            let low = vmull_u16(vget_low_u16(a), vget_low_u16(b));
+            let high = vmull_high_u16(a, b);
+            vuzp2q_u16(vreinterpretq_u16_u32(low), vreinterpretq_u16_u32(high))
+        }
+    }
+
+    #[inline]
+    fn u16_mul_add_pairs(self, a: uint16x8_t, b: uint16x8_t) -> uint32x4_t {
+        // SMULL and SMULL2 form the exact signed 32-bit products of lanes 0 to 3 and 4 to 7,
+        // and ADDP adds adjacent products modulo 2^32.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            let a = vreinterpretq_s16_u16(a);
+            let b = vreinterpretq_s16_u16(b);
+            let low = vmull_s16(vget_low_s16(a), vget_low_s16(b));
+            let high = vmull_high_s16(a, b);
+            vreinterpretq_u32_s32(vpaddq_s32(low, high))
+        }
+    }
+
+    #[inline]
+    fn u16_min(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vminq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_and(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vandq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_xor(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { veorq_u16(a, b) }
+    }
+
+    #[inline]
+    fn u16_shl<const N: u32>(self, value: uint16x8_t) -> uint16x8_t {
+        assert!(N < 16);
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vshlq_u16(value, vdupq_n_s16(N as i16)) }
+    }
+
+    #[inline]
+    fn u16_shr<const N: u32>(self, value: uint16x8_t) -> uint16x8_t {
+        assert!(N < 16);
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vshlq_u16(value, vdupq_n_s16(-(N as i16))) }
     }
 
     #[inline]
@@ -712,6 +815,30 @@ impl Simd for NativeNeon {
     }
 
     #[inline]
+    fn u8_as_u16(self, value: uint8x16_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vreinterpretq_u16_u8(value) }
+    }
+
+    #[inline]
+    fn u16_as_u8(self, value: uint16x8_t) -> uint8x16_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vreinterpretq_u8_u16(value) }
+    }
+
+    #[inline]
+    fn u16_as_u32(self, value: uint16x8_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vreinterpretq_u32_u16(value) }
+    }
+
+    #[inline]
+    fn u32_as_u16(self, value: uint32x4_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vreinterpretq_u16_u32(value) }
+    }
+
+    #[inline]
     fn u8_as_u32(self, value: uint8x16_t) -> uint32x4_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vreinterpretq_u32_u8(value) }
@@ -788,7 +915,6 @@ impl Neon for NativeNeon {
         unsafe { vsha256su1q_u32(a, b, c) }
     }
 
-    type U16 = uint16x8_t;
     type U32Half = uint32x2_t;
 
     #[inline]
@@ -819,29 +945,20 @@ impl Neon for NativeNeon {
     }
 
     #[inline]
-    fn u16_xor(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-        // SAFETY: Construction of this token established NEON support.
-        unsafe { veorq_u16(a, b) }
-    }
-
-    #[inline]
-    fn u16_shl<const N: u32>(self, value: uint16x8_t) -> uint16x8_t {
-        assert!(N < 16);
-        // SAFETY: Construction of this token established NEON support.
-        unsafe { vshlq_u16(value, vdupq_n_s16(N as i16)) }
-    }
-
-    #[inline]
-    fn u16_shr<const N: u32>(self, value: uint16x8_t) -> uint16x8_t {
-        assert!(N < 16);
-        // SAFETY: Construction of this token established NEON support.
-        unsafe { vshlq_u16(value, vdupq_n_s16(-(N as i16))) }
-    }
-
-    #[inline]
     fn u16_narrow_pair(self, low: uint16x8_t, high: uint16x8_t) -> uint8x16_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vcombine_u8(vmovn_u16(low), vmovn_u16(high)) }
+    }
+
+    #[inline]
+    fn u16_doubling_mul_high(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vreinterpretq_u16_s16(vqdmulhq_s16(
+                vreinterpretq_s16_u16(a),
+                vreinterpretq_s16_u16(b),
+            ))
+        }
     }
 
     #[inline]

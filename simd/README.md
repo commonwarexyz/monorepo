@@ -108,19 +108,21 @@ fn add_slices<S: Simd>(simd: S, a: &[u64], b: &[u64], output: &mut [u64]) {
 Slices need only their element type's alignment, not vector alignment. Aligning
 buffers to vector boundaries can help performance, but is not required for
 correctness. Every backend uses the same vector width in bits for `S::U8`,
-`S::U32`, and `S::U64`, so `S::U8_LANES == 4 * S::U32_LANES == 8 * S::U64_LANES`.
+`S::U16`, `S::U32`, and `S::U64`, so
+`S::U8_LANES == 2 * S::U16_LANES == 4 * S::U32_LANES == 8 * S::U64_LANES`.
 Still use each type's own lane count for its loads and stores, and do not
 assume a particular width.
 
 ### Casts
 
 Because the vector types have the same width, a value can be reinterpreted as
-another element type without storing it to memory. `u8_as_u32`, `u8_as_u64`,
-and `u32_as_u64` combine adjacent narrower lanes into one wider lane, and
-`u32_as_u8`, `u64_as_u8`, and `u64_as_u32` split them back. Casts only
-relabel bits, and lanes are little-endian on every backend, so `u8_as_u32`
-forms each word from four consecutive bytes, least significant byte first. Use
-them to apply a word operation to byte data and cast back:
+another element type without storing it to memory. `u8_as_u16`, `u8_as_u32`,
+`u8_as_u64`, `u16_as_u32`, and `u32_as_u64` combine adjacent narrower lanes into
+one wider lane, and `u16_as_u8`, `u32_as_u8`, `u32_as_u16`, `u64_as_u8`, and
+`u64_as_u32` split them back. Casts only relabel bits, and lanes are
+little-endian on every backend, so `u8_as_u32` forms each word from four
+consecutive bytes, least significant byte first. Use them to apply a word
+operation to byte data and cast back:
 
 ```rust
 use commonware_simd::Simd;
@@ -206,6 +208,15 @@ fn hex<S: Simd>(simd: S, input: &[u8], output: &mut [u8]) {
     simd.u8_store(simd.u8_zip_hi(high, low), &mut output[S::U8_LANES..]);
 }
 ```
+
+### 16-bit Operations
+
+Kernels on 16-bit coefficients, such as number-theoretic transforms, can use the
+common `u16` instructions: wrapping `u16_add`, `u16_sub`, and `u16_mul`, the high
+half of the unsigned product with `u16_mul_high`, `u16_min`, the bitwise
+`u16_and` and `u16_xor`, and the shifts `u16_shl` and `u16_shr`.
+`u16_mul_add_pairs` multiplies lanes as signed integers and adds adjacent
+products into `u32` lanes. The NEON profile adds `u16_doubling_mul_high`.
 
 ### Operations
 

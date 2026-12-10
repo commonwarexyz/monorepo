@@ -14,6 +14,13 @@ fn bytes<S: Simd>(simd: S, value: S::U8) -> [u8; 66] {
 }
 
 #[cfg(not(miri))]
+fn shorts<S: Simd>(simd: S, value: S::U16) -> [u16; 34] {
+    let mut output = [0xa5a5; 34];
+    simd.u16_store(value, &mut output[1..]);
+    output
+}
+
+#[cfg(not(miri))]
 fn words<S: Simd>(simd: S, value: S::U32) -> [u32; 18] {
     let mut output = [0xa5a5_a5a5; 18];
     simd.u32_store(value, &mut output[1..]);
@@ -29,6 +36,7 @@ pub fn longs<S: Simd>(simd: S, value: S::U64) -> [u64; 10] {
 #[cfg(not(miri))]
 pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     assert_eq!(N::U8_LANES, E::U8_LANES);
+    assert_eq!(N::U16_LANES, E::U16_LANES);
     assert_eq!(N::U32_LANES, E::U32_LANES);
     assert_eq!(N::U64_LANES, E::U64_LANES);
     let a: [u32; 4] = u.arbitrary()?;
@@ -144,6 +152,48 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     n.u8_store_partial(na, &mut native_output[1..1 + len]);
     e.u8_store_partial(ea, &mut emulated_output[1..1 + len]);
     assert_eq!(native_output, emulated_output);
+    let a: [u16; 33] = u.arbitrary()?;
+    let b: [u16; 33] = u.arbitrary()?;
+    let na = n.u16_load(&a[1..]);
+    let nb = n.u16_load(&b[1..]);
+    let ea = e.u16_load(&a[1..]);
+    let eb = e.u16_load(&b[1..]);
+    macro_rules! short {
+        ($method:ident $(::<$imm:literal>)? ($($arg:expr),*); ($($earg:expr),*)) => {
+            assert_eq!(shorts(n, n.$method $(::<$imm>)? ($($arg),*)), shorts(e, e.$method $(::<$imm>)? ($($earg),*)));
+        };
+    }
+    assert_eq!(shorts(n, na), shorts(e, ea));
+    short!(u16_splat(a[0]); (a[0]));
+    short!(u16_add(na, nb); (ea, eb));
+    short!(u16_sub(na, nb); (ea, eb));
+    short!(u16_mul(na, nb); (ea, eb));
+    short!(u16_mul_high(na, nb); (ea, eb));
+    short!(u16_min(na, nb); (ea, eb));
+    short!(u16_and(na, nb); (ea, eb));
+    short!(u16_xor(na, nb); (ea, eb));
+    short!(u16_shl::<0>(na); (ea));
+    short!(u16_shl::<1>(na); (ea));
+    short!(u16_shl::<15>(na); (ea));
+    short!(u16_shr::<0>(na); (ea));
+    short!(u16_shr::<1>(na); (ea));
+    short!(u16_shr::<15>(na); (ea));
+    assert_eq!(
+        words(n, n.u16_mul_add_pairs(na, nb)),
+        words(e, e.u16_mul_add_pairs(ea, eb))
+    );
+
+    // Lanes hold 0x8000 in both operands with probability one quarter, so whole pairs of
+    // them reach the sum 2^31.
+    let a: [u16; 33] = core::array::from_fn(|i| if b[i] & 3 == 0 { 0x8000 } else { a[i] });
+    let b: [u16; 33] = core::array::from_fn(|i| if b[i] & 3 == 0 { 0x8000 } else { b[i] });
+    let (na, nb) = (n.u16_load(&a[1..]), n.u16_load(&b[1..]));
+    let (ea, eb) = (e.u16_load(&a[1..]), e.u16_load(&b[1..]));
+    short!(u16_mul_high(na, nb); (ea, eb));
+    assert_eq!(
+        words(n, n.u16_mul_add_pairs(na, nb)),
+        words(e, e.u16_mul_add_pairs(ea, eb))
+    );
     let a: [u32; 17] = u.arbitrary()?;
     let b: [u32; 17] = u.arbitrary()?;
     let mask: [u32; 16] = u.arbitrary()?;
@@ -238,20 +288,29 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     )* }; }
     lanes!(0, 1, 2, 3, 4, 5, 6, 7);
     let raw: [u8; 64] = u.arbitrary()?;
+    let raw_shorts: [u16; 32] = u.arbitrary()?;
     let raw_words: [u32; 16] = u.arbitrary()?;
     let raw_longs: [u64; 8] = u.arbitrary()?;
     let nr = n.u8_load(&raw);
     let er = e.u8_load(&raw);
+    let ns = n.u16_load(&raw_shorts);
+    let es = e.u16_load(&raw_shorts);
     let nw = n.u32_load(&raw_words);
     let ew = e.u32_load(&raw_words);
     let nl = n.u64_load(&raw_longs);
     let el = e.u64_load(&raw_longs);
+    assert_eq!(shorts(n, n.u8_as_u16(nr)), shorts(e, e.u8_as_u16(er)));
+    assert_eq!(bytes(n, n.u16_as_u8(ns)), bytes(e, e.u16_as_u8(es)));
+    assert_eq!(words(n, n.u16_as_u32(ns)), words(e, e.u16_as_u32(es)));
+    assert_eq!(shorts(n, n.u32_as_u16(nw)), shorts(e, e.u32_as_u16(ew)));
     assert_eq!(words(n, n.u8_as_u32(nr)), words(e, e.u8_as_u32(er)));
     assert_eq!(longs(n, n.u8_as_u64(nr)), longs(e, e.u8_as_u64(er)));
     assert_eq!(bytes(n, n.u32_as_u8(nw)), bytes(e, e.u32_as_u8(ew)));
     assert_eq!(longs(n, n.u32_as_u64(nw)), longs(e, e.u32_as_u64(ew)));
     assert_eq!(bytes(n, n.u64_as_u8(nl)), bytes(e, e.u64_as_u8(el)));
     assert_eq!(words(n, n.u64_as_u32(nl)), words(e, e.u64_as_u32(el)));
+    assert_eq!(bytes(n, n.u16_as_u8(n.u8_as_u16(nr))), bytes(n, nr));
+    assert_eq!(shorts(n, n.u32_as_u16(n.u16_as_u32(ns))), shorts(n, ns));
     assert_eq!(bytes(n, n.u32_as_u8(n.u8_as_u32(nr))), bytes(n, nr));
     assert_eq!(bytes(n, n.u64_as_u8(n.u8_as_u64(nr))), bytes(n, nr));
     assert_eq!(words(n, n.u64_as_u32(n.u32_as_u64(nw))), words(n, nw));
@@ -262,11 +321,6 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
 #[cfg(not(miri))]
 fn halves<S: Neon>(simd: S, value: S::U32Half) -> [u64; 10] {
     longs(simd, simd.u32_widen_mul(value, simd.u32_half_splat(1)))
-}
-
-#[cfg(not(miri))]
-fn shorts<S: Neon>(simd: S, value: S::U16) -> [u8; 66] {
-    bytes(simd, simd.u16_narrow_pair(value, simd.u16_shr::<8>(value)))
 }
 
 #[cfg(not(miri))]
@@ -303,6 +357,16 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     assert_eq!(
         shorts(n, n.u16_shr::<15>(nl)),
         shorts(e, e.u16_shr::<15>(el))
+    );
+    let a: [u16; 8] = u.arbitrary()?;
+    let b: [u16; 8] = u.arbitrary()?;
+
+    // One lane in four holds the saturating pair 0x8000 * 0x8000.
+    let a: [u16; 8] = core::array::from_fn(|i| if b[i] & 3 == 0 { 0x8000 } else { a[i] });
+    let b: [u16; 8] = core::array::from_fn(|i| if b[i] & 3 == 0 { 0x8000 } else { b[i] });
+    assert_eq!(
+        shorts(n, n.u16_doubling_mul_high(n.u16_load(&a), n.u16_load(&b))),
+        shorts(e, e.u16_doubling_mul_high(e.u16_load(&a), e.u16_load(&b)))
     );
     let a: [u64; 2] = u.arbitrary()?;
     let b: [u64; 2] = u.arbitrary()?;
@@ -608,7 +672,7 @@ pub fn arm_v9<N: ArmV9, E: ArmV9>(n: N, e: E, u: &mut Unstructured<'_>) -> arbit
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use super::{bytes, longs, words};
+    use super::{bytes, longs, shorts, words};
     use crate::Simd;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -623,6 +687,17 @@ mod tests {
                 .is_err()
             );
             assert_eq!(output, [0xa5; 66]);
+        }
+        for len in 0..S::U16_LANES {
+            let mut output = [0xa5a5; 34];
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_load(&output[1..1 + len]))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    simd.u16_store(simd.u16_splat(0), &mut output[1..1 + len]);
+                }))
+                .is_err()
+            );
+            assert_eq!(output, [0xa5a5; 34]);
         }
         for len in 0..S::U32_LANES {
             let mut output = [0xa5a5_a5a5; 18];
@@ -785,6 +860,19 @@ mod tests {
         assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_shl::<8>(value))).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_shr::<8>(value))).is_err());
 
+        let input: [u16; 32] = core::array::from_fn(|i| 0xfedcu16.rotate_left(i as u32));
+        let value = simd.u16_load(&input);
+        macro_rules! short_shifts { ($($n:literal),*) => { $(
+            let mut expected = [0xa5a5; 34];
+            for i in 0..S::U16_LANES { expected[i + 1] = input[i] << $n; }
+            assert_eq!(shorts(simd, simd.u16_shl::<$n>(value)), expected);
+            for i in 0..S::U16_LANES { expected[i + 1] = input[i] >> $n; }
+            assert_eq!(shorts(simd, simd.u16_shr::<$n>(value)), expected);
+        )* }; }
+        short_shifts!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shl::<16>(value))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shr::<16>(value))).is_err());
+
         let input: [u32; 16] = core::array::from_fn(|i| 0xfedc_ba98u32.rotate_left(i as u32));
         let value = simd.u32_load(&input);
         macro_rules! word_shifts { ($($n:literal),*) => { $(
@@ -849,6 +937,14 @@ mod tests {
         }
         let as_words = simd.u8_as_u32(value);
         assert_eq!(words(simd, as_words), expected);
+        let mut expected_shorts = [0xa5a5; 34];
+        for i in 0..S::U16_LANES {
+            expected_shorts[i + 1] = (0..2).map(|j| u16::from(input[2 * i + j]) << (8 * j)).sum();
+        }
+        let as_shorts = simd.u8_as_u16(value);
+        assert_eq!(shorts(simd, as_shorts), expected_shorts);
+        assert_eq!(words(simd, simd.u16_as_u32(as_shorts)), expected);
+        assert_eq!(shorts(simd, simd.u32_as_u16(as_words)), expected_shorts);
         let mut expected_longs = [0xa5a5_a5a5_a5a5_a5a5; 10];
         for i in 0..S::U64_LANES {
             expected_longs[i + 1] = (0..8).map(|j| u64::from(input[8 * i + j]) << (8 * j)).sum();
@@ -859,6 +955,7 @@ mod tests {
         assert_eq!(words(simd, simd.u64_as_u32(as_longs)), expected);
         let mut expected_bytes = [0xa5; 66];
         expected_bytes[1..1 + S::U8_LANES].copy_from_slice(&input[..S::U8_LANES]);
+        assert_eq!(bytes(simd, simd.u16_as_u8(as_shorts)), expected_bytes);
         assert_eq!(bytes(simd, simd.u32_as_u8(as_words)), expected_bytes);
         assert_eq!(bytes(simd, simd.u64_as_u8(as_longs)), expected_bytes);
     }

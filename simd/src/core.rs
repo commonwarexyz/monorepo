@@ -6,10 +6,11 @@
 /// selects this backend's operation path without repeating runtime backend selection.
 ///
 /// Each implementation chooses its vector representations and nonzero [`Self::U8_LANES`],
-/// [`Self::U32_LANES`], and [`Self::U64_LANES`] counts. Algorithms must use the
-/// corresponding count rather than assume a particular width. The three vector types have
-/// the same width in bits, so `U8_LANES == 4 * U32_LANES == 8 * U64_LANES`, and the
-/// same-width casts such as [`Self::u8_as_u32`] rely on this.
+/// [`Self::U16_LANES`], [`Self::U32_LANES`], and [`Self::U64_LANES`] counts. Algorithms must
+/// use the corresponding count rather than assume a particular width. The four vector types
+/// have the same width in bits, so
+/// `U8_LANES == 2 * U16_LANES == 4 * U32_LANES == 8 * U64_LANES`, and the same-width casts such
+/// as [`Self::u8_as_u32`] rely on this.
 ///
 /// # Instruction notation
 ///
@@ -127,8 +128,14 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// Vector of [`Self::U8_LANES`] unsigned 8-bit lanes.
     type U8: Copy + Send + Sync;
 
-    /// Number of lanes in [`Self::U8`]. Must be positive and equal `4 * Self::U32_LANES`.
+    /// Number of lanes in [`Self::U8`]. Must be positive and equal `2 * Self::U16_LANES`.
     const U8_LANES: usize;
+
+    /// Vector of [`Self::U16_LANES`] unsigned 16-bit lanes.
+    type U16: Copy + Send + Sync;
+
+    /// Number of lanes in [`Self::U16`]. Must be positive and equal `2 * Self::U32_LANES`.
+    const U16_LANES: usize;
 
     /// Vector of [`Self::U32_LANES`] unsigned 32-bit lanes.
     type U32: Copy + Send + Sync;
@@ -274,6 +281,70 @@ pub trait Simd: Copy + Send + Sync + 'static {
 
     /// `r = value[0] ^ ... ^ value[Self::U8_LANES - 1]`.
     fn u8_xor_fold(self, value: Self::U8) -> u8;
+
+    /// `r[i] = input[i]`.
+    ///
+    /// - **Alignment:** `align_of::<u16>()`.
+    /// - **Reads:** `input[0..Self::U16_LANES]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input.len() < Self::U16_LANES`.
+    fn u16_load(self, input: &[u16]) -> Self::U16;
+
+    /// `output[i] = value[i]`.
+    ///
+    /// - **Alignment:** `align_of::<u16>()`.
+    /// - **Writes:** `output[0..Self::U16_LANES]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before writing if `output.len() < Self::U16_LANES`.
+    fn u16_store(self, value: Self::U16, output: &mut [u16]);
+
+    /// `r[i] = value`.
+    fn u16_splat(self, value: u16) -> Self::U16;
+
+    /// `r[i] = (a[i] + b[i]) mod 2^16`.
+    fn u16_add(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = (a[i] - b[i]) mod 2^16`.
+    fn u16_sub(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = (a[i] * b[i]) mod 2^16`.
+    fn u16_mul(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = (a[i] * b[i]) / 2^16` (the high half of the 32-bit product).
+    fn u16_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// Let `s(x) = x` if `x < 2^15`, otherwise `x - 2^16` (the lane as a two's complement
+    /// integer). `r[i] = (s(a[2*i]) * s(b[2*i]) + s(a[2*i+1]) * s(b[2*i+1])) mod 2^32`.
+    ///
+    /// For lanes below `2^15`, `r[i] = a[2*i] * b[2*i] + a[2*i+1] * b[2*i+1]`.
+    fn u16_mul_add_pairs(self, a: Self::U16, b: Self::U16) -> Self::U32;
+
+    /// `r[i] = min(a[i], b[i])`.
+    fn u16_min(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = a[i] & b[i]`.
+    fn u16_and(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = a[i] ^ b[i]`.
+    fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = (value[i] << N) mod 2^16`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N >= 16`.
+    fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16;
+
+    /// `r[i] = value[i] >> N`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N >= 16`.
+    fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16;
 
     /// `r[i] = input[i]`.
     ///
@@ -454,6 +525,27 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// Panics if `N >= Self::U64_LANES`.
     fn u64_insert<const N: usize>(self, value: Self::U64, lane: u64) -> Self::U64;
 
+    /// Reinterprets bytes as 16-bit words: `r[i] = value[2*i] + value[2*i+1] * 2^8`.
+    ///
+    /// Bytes within each word are little-endian on every backend.
+    fn u8_as_u16(self, value: Self::U8) -> Self::U16;
+
+    /// Reinterprets 16-bit words as bytes: `r[2*i+j] = (value[i] >> (8*j)) mod 2^8`.
+    ///
+    /// Inverse of [`Self::u8_as_u16`].
+    fn u16_as_u8(self, value: Self::U16) -> Self::U8;
+
+    /// Reinterprets 16-bit words as words: `r[i] = value[2*i] + value[2*i+1] * 2^16`.
+    ///
+    /// The even 16-bit word of each pair is the low half.
+    fn u16_as_u32(self, value: Self::U16) -> Self::U32;
+
+    /// Reinterprets words as 16-bit words: `r[2*i] = value[i] mod 2^16` and
+    /// `r[2*i+1] = value[i] >> 16`.
+    ///
+    /// Inverse of [`Self::u16_as_u32`].
+    fn u32_as_u16(self, value: Self::U32) -> Self::U16;
+
     /// Reinterprets bytes as words: `r[i] = sum_{j=0..3} value[4*i+j] * 2^(8*j)`.
     ///
     /// Bytes within each word are little-endian on every backend.
@@ -519,8 +611,8 @@ pub trait Simd: Copy + Send + Sync + 'static {
 ///
 /// x86v4c is x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI, and
 /// SHA-NI). It targets Intel Ice Lake and AMD Zen 4 and later CPUs with AVX-512.
-/// This profile models 512-bit vectors with 64 unsigned byte lanes, 16 unsigned
-/// 32-bit lanes, and eight unsigned 64-bit lanes. Native implementations currently
+/// This profile models 512-bit vectors with 64 unsigned byte lanes, 32 unsigned 16-bit lanes,
+/// 16 unsigned 32-bit lanes, and eight unsigned 64-bit lanes. Native implementations currently
 /// require only AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and SHA-NI, but may require
 /// other instructions available on the targeted generations in the future.
 ///
@@ -661,10 +753,10 @@ pub trait ArmV9: Neon {
 
 /// AArch64 NEON with SHA2 instruction profile implemented by native and emulated backend tokens.
 ///
-/// Requires NEON and SHA2. This profile models 128-bit vectors with 16 unsigned byte
-/// lanes, four unsigned 32-bit lanes, and two unsigned 64-bit lanes. SHA states use
-/// `[A, B, C, D]` and `[E, F, G, H]` lane order. Its narrowing and widening primitives
-/// use a separate half-width vector with two unsigned 32-bit lanes.
+/// Requires NEON and SHA2. This profile models 128-bit vectors with 16 unsigned byte lanes, eight
+/// unsigned 16-bit lanes, four unsigned 32-bit lanes, and two unsigned 64-bit lanes. SHA states use
+/// `[A, B, C, D]` and `[E, F, G, H]` lane order. Its narrowing and widening primitives use a
+/// separate half-width vector with two unsigned 32-bit lanes.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait Neon: Simd {
@@ -693,9 +785,6 @@ pub trait Neon: Simd {
     /// `sigma1(x) = rotr_32(x,17) ^ rotr_32(x,19) ^ (x >> 10)`.
     fn sha256_su1(self, a: Self::U32x4, b: Self::U32x4, c: Self::U32x4) -> Self::U32x4;
 
-    /// Eight unsigned 16-bit lanes corresponding to one half of a byte vector.
-    type U16: Copy + Send + Sync;
-
     /// `r[j] = table[j]` for `0 <= j < 16`.
     ///
     /// Converts a computed byte vector into a table for [`Simd::u8_table_lookup`]
@@ -710,26 +799,16 @@ pub trait Neon: Simd {
     /// for `0 <= i < 8`; the 16-bit polynomial product is unreduced.
     fn u8_clmul_hi(self, a: Self::U8, b: Self::U8) -> Self::U16;
 
-    /// `r[i] = a[i] ^ b[i]`.
-    fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16;
-
-    /// `r[i] = (value[i] << N) mod 2^16`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `N >= 16`.
-    fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16;
-
-    /// `r[i] = value[i] >> N`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `N >= 16`.
-    fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16;
-
     /// `r[i] = low[i] mod 2^8` for `i < 8`;
     /// `r[i] = high[i-8] mod 2^8` for `8 <= i < 16`.
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8;
+
+    /// Let `s(x) = x` if `x < 2^15`, otherwise `x - 2^16` (the lane as a two's complement
+    /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^16) mod 2^16`, except that
+    /// `r[i] = 2^15 - 1` if `a[i] = b[i] = 2^15` (SQDMULH).
+    ///
+    /// For `a[i], b[i] < 2^15`, `r[i] = floor(a[i] * b[i] / 2^15)`.
+    fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16;
 
     /// Vector of two unsigned 32-bit lanes, matching this profile's two
     /// [`Simd::U64`] lanes in order. This is half the width of the common
@@ -902,8 +981,10 @@ impl<S: Simd, R, F: FnMut(S) -> R> Operation<S> for F {
 pub(crate) const fn assert_lane_relation<S: Simd>() {
     assert!(S::U64_LANES > 0, "U64_LANES must be positive");
     assert!(
-        S::U32_LANES == 2 * S::U64_LANES && S::U8_LANES == 4 * S::U32_LANES,
-        "vector widths must agree: U8_LANES == 4 * U32_LANES == 8 * U64_LANES"
+        S::U32_LANES == 2 * S::U64_LANES
+            && S::U16_LANES == 2 * S::U32_LANES
+            && S::U8_LANES == 2 * S::U16_LANES,
+        "vector widths must agree: U8_LANES == 2 * U16_LANES == 4 * U32_LANES == 8 * U64_LANES"
     );
     assert!(
         S::U8_LANES <= 64,
