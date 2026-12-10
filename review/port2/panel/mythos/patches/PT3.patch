@@ -1,0 +1,107 @@
+diff -ru a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+--- a/runtime/src/iouring/sched/pool.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/pool.rs	2026-12-09 20:57:51.620627565 +0000
+@@ -366,8 +366,8 @@
+     /// [`Global::take`]: super::queues::Global::take
+     #[inline]
+     #[must_use]
+-    pub fn take(&self, ready: &mut Ready) -> Option<Runnable> {
+-        self.queues.global().take(ready, || self.workers())
++    pub fn take(&self, ready: &mut Ready, single: bool) -> Option<Runnable> {
++        self.queues.global().take(ready, || self.workers(), single)
+     }
+ 
+     /// Offer `runnable`, delivered for `origin`, to a pool worker's run queue
+@@ -541,19 +541,45 @@
+     /// Configured interval between forced global checks. An empty run queue
+     /// can trigger an earlier check.
+     interval: u32,
++    /// PROTOTYPE T: the countdown the last forced check started.
++    span: u32,
++    /// PROTOTYPE T: when the last forced check ran.
++    checked: Instant,
+ }
+ 
+ impl<'a> Shift<'a> {
+     /// A cadence for a worker of `pool` that looks at the global queue first
+     /// every `interval` picks. `interval` must be nonzero.
+-    pub const fn new(pool: &'a Pool, interval: u32) -> Self {
++    pub fn new(pool: &'a Pool, interval: u32) -> Self {
+         Self {
+             pool,
+             until_global: interval,
+             interval,
++            span: interval,
++            checked: Instant::now(),
+         }
+     }
+ 
++    /// PROTOTYPE T: the next countdown. Scales the last one so that the next
++    /// forced check follows about GLOBAL_CHECK later, never rarer than the
++    /// configured interval. One clock read per forced check.
++    #[cold]
++    #[inline(never)]
++    fn pace(&mut self) -> u32 {
++        const GLOBAL_CHECK_NS: u64 = 200_000;
++        const FLOOR: u64 = 2;
++        let now = Instant::now();
++        let elapsed = now.duration_since(self.checked).as_nanos() as u64;
++        self.checked = now;
++        // Shrink at once, grow at most twofold per check, so a few short polls
++        // do not send a worker of long polls back to the full interval.
++        let next = ((u64::from(self.span) * GLOBAL_CHECK_NS + elapsed.max(1) / 2) / elapsed.max(1))
++            .min(2 * u64::from(self.span));
++        let top = u64::from(self.interval);
++        self.span = next.clamp(FLOOR.min(top), top) as u32;
++        self.span
++    }
++
+     /// Pick what to poll next: the global queue every `interval` picks,
+     /// otherwise what `pop` returns from the worker's run queue, otherwise
+     /// the global queue if its mirror is nonzero. A forced pick neither pops
+@@ -567,7 +593,7 @@
+         // countdown keeps a division off this path.
+         self.until_global -= 1;
+         if self.until_global == 0 {
+-            self.until_global = self.interval;
++            self.until_global = self.pace();
+             return Pick::Global;
+         }
+         if let Some(runnable) = pop() {
+@@ -586,7 +612,9 @@
+     #[inline]
+     #[must_use]
+     pub fn take_global(&self, ready: &mut Ready) -> Option<Runnable> {
+-        self.pool.take(ready).or_else(|| ready.pop())
++        // PROTOTYPE T3: a paced worker takes one.
++        let single = self.span < self.interval;
++        self.pool.take(ready, single).or_else(|| ready.pop())
+     }
+ 
+     /// Both steps of a pick on a bare run queue, for models that drive the
+diff -ru a/runtime/src/iouring/sched/queues.rs b/runtime/src/iouring/sched/queues.rs
+--- a/runtime/src/iouring/sched/queues.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/queues.rs	2026-12-09 20:57:51.619072028 +0000
+@@ -155,7 +155,12 @@
+     /// is zero or another take or the close has emptied the queue before it
+     /// is locked.
+     #[must_use]
+-    pub fn take(&self, ready: &mut Ready, workers: impl FnOnce() -> usize) -> Option<Runnable> {
++    pub fn take(
++        &self,
++        ready: &mut Ready,
++        workers: impl FnOnce() -> usize,
++        single: bool,
++    ) -> Option<Runnable> {
+         // The queue is usually empty, so the mirrored length answers that
+         // without the lock.
+         if self.is_empty() {
+@@ -168,7 +173,7 @@
+         // emptied the queue since the check above, so the share never exceeds
+         // what is left.
+         let len = queue.runnables.len();
+-        let share = (len / workers() + 1).min(len);
++        let share = if single { 1 } else { len / workers() + 1 }.min(len);
+ 
+         // The caller polls the first runnable next, and the run queue takes the
+         // rest. Filling at most its oldest half keeps every taken runnable out

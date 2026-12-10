@@ -1,0 +1,14 @@
+A busy worker looks at the global queue first every interval picks, 31
+by default, so behind polls of 100 us global work waits about 3 ms per
+worker. Shift now scales that countdown by time: each forced pick
+reads the clock once and sets the next countdown so that forced picks
+come about 200 us apart. It shrinks at once, grows at most twofold per
+forced pick, never goes below two picks, so the run queue keeps every
+other pick, and never above the configured interval, so short polls
+keep the interval and its cost. An interval of two or less is never
+paced.
+
+A forced take while recent polls were long, by a worker whose run
+queue holds at most one runnable, takes only the runnable it polls
+next, since the rest would wait behind that runnable's long poll alone
+where no thief takes it. Other takes keep the even share.

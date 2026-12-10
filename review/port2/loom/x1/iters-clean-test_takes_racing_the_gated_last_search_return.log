@@ -1,0 +1,11 @@
+tag=iters-clean-test_takes_racing_the_gated_last_search_return bin=log-x1/8b14301234-bin sha256=6aee881a18cd8014
+args=--exact iouring::sched::idle::loom_tests::test_takes_racing_the_gated_last_search_return --nocapture --test-threads=1
+2026-12-09T22:15:30+00:00
+
+running 1 test
+test iouring::sched::idle::loom_tests::test_takes_racing_the_gated_last_search_return ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1573 filtered out; finished in 2.70s
+
+exit=0 wall=2.706264415
+2026-12-09T22:15:33+00:00

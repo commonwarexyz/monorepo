@@ -1,0 +1,18 @@
+A busy worker looks at the global queue first every interval picks, 31
+by default, so behind polls of 100 us global work waits about 3 ms per
+worker. The drive loop already times its batches of polls between
+service passes to pace them, and Shift now takes the time per poll of
+each timed batch to set its countdown, so that forced picks come about
+200 us apart. The span shrinks at once, grows at most twofold per
+batch, never goes below two picks, so the run queue keeps every other
+pick, and never above the configured interval, so short polls keep the
+interval and its cost. A running countdown is cut to a smaller span at
+once. No pick reads the clock, and an interval of two or less is never
+paced.
+
+A forced take while recent polls were long, by a worker whose run
+queue holds at most one runnable, takes only the runnable it polls
+next, since the rest would wait behind that runnable's long poll alone
+where no thief takes it. Other takes keep the even share. A take reads
+the run queue's length only once the mirror is nonzero, and Global::take
+reads the run queue's length and room from one head snapshot.

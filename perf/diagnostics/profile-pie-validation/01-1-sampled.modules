@@ -1,0 +1,5 @@
+aaaad0cd0000	aaaad0cd0d24	aaaad0cd0000	/workspace/perf/diagnostics/profile-smoke/probe-pie
+ffffbba45000	ffffbba45e70	ffffbba45000	linux-vdso.so.1
+ffffbb9e0000	ffffbb9e1a24	ffffbb9e0000	/workspace/perf/diagnostics/profile-pie-validation/sample-preload.so
+ffffbb820000	ffffbb9bbaf3	ffffbb820000	/lib/aarch64-linux-gnu/libc.so.6
+ffffbba09000	ffffbba303b8	ffffbba09000	/lib/ld-linux-aarch64.so.1

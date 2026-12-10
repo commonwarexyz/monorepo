@@ -1,0 +1,54 @@
+== foreign17, 4 workers, 16 spinners of 100 us, burst 17, turnaround 400 us
+main (interval 31, even share)             thr     3.40 k/s  p50     1892 us  p99     4966 us  takes/burst   7.0
+PR (busy share 4)                          thr     4.92 k/s  p50     1777 us  p99     3337 us  takes/burst   4.0
+interval 8, even share                     thr    12.33 k/s  p50      570 us  p99      992 us  takes/burst   7.0
+T: time-scaled countdown, target 200us     thr    14.07 k/s  p50      504 us  p99     1337 us  takes/burst   7.2
+T + busy share 4                           thr    13.20 k/s  p50      599 us  p99     1991 us  takes/burst   4.0
+M: mirror-gated, every 2nd pick            thr    18.08 k/s  p50      448 us  p99      597 us  takes/burst   8.0
+== foreign17, 8 workers, 16 spinners of 100 us, burst 17, turnaround 400 us
+main (interval 31, even share)             thr     3.78 k/s  p50     1602 us  p99     4264 us  takes/burst  11.0
+PR (busy share 4)                          thr     8.54 k/s  p50      963 us  p99     2006 us  takes/burst   5.0
+interval 8, even share                     thr    14.90 k/s  p50      329 us  p99      763 us  takes/burst  11.0
+T: time-scaled countdown, target 200us     thr    24.99 k/s  p50      114 us  p99      294 us  takes/burst  11.4
+T + busy share 4                           thr    23.42 k/s  p50      248 us  p99      375 us  takes/burst   5.0
+M: mirror-gated, every 2nd pick            thr    24.87 k/s  p50      121 us  p99      299 us  takes/burst  12.0
+== foreign17-p30, 4 workers, 16 spinners of 30 us, burst 17, turnaround 400 us
+main (interval 31, even share)             thr     9.55 k/s  p50      496 us  p99     1443 us  takes/burst   7.0
+PR (busy share 4)                          thr    13.09 k/s  p50      412 us  p99     1036 us  takes/burst   4.0
+interval 8, even share                     thr    23.80 k/s  p50      184 us  p99      316 us  takes/burst   7.0
+T: time-scaled countdown, target 200us     thr    25.36 k/s  p50      161 us  p99      266 us  takes/burst   7.0
+T + busy share 4                           thr    25.63 k/s  p50      170 us  p99      266 us  takes/burst   4.0
+M: mirror-gated, every 2nd pick            thr    29.61 k/s  p50      138 us  p99      173 us  takes/burst   7.0
+== foreign17-p30, 8 workers, 16 spinners of 30 us, burst 17, turnaround 400 us
+main (interval 31, even share)             thr    10.99 k/s  p50      448 us  p99     1166 us  takes/burst  11.0
+PR (busy share 4)                          thr    21.60 k/s  p50      248 us  p99      617 us  takes/burst   5.0
+interval 8, even share                     thr    26.78 k/s  p50      107 us  p99      228 us  takes/burst  11.0
+T: time-scaled countdown, target 200us     thr    29.96 k/s  p50       90 us  p99      163 us  takes/burst  11.0
+T + busy share 4                           thr    29.77 k/s  p50      161 us  p99      173 us  takes/burst   5.0
+M: mirror-gated, every 2nd pick            thr    34.19 k/s  p50       44 us  p99      108 us  takes/burst  11.0
+== foreign17-p10, 4 workers, 16 spinners of 10 us, burst 17, turnaround 400 us
+main (interval 31, even share)             thr    18.98 k/s  p50      202 us  p99      485 us  takes/burst   7.1
+PR (busy share 4)                          thr    23.15 k/s  p50      178 us  p99      332 us  takes/burst   4.0
+interval 8, even share                     thr    33.66 k/s  p50       63 us  p99      109 us  takes/burst   7.2
+T: time-scaled countdown, target 200us     thr    24.52 k/s  p50       61 us  p99      287 us  takes/burst   7.0
+T + busy share 4                           thr    28.19 k/s  p50      193 us  p99      201 us  takes/burst   4.0
+M: mirror-gated, every 2nd pick            thr    36.98 k/s  p50       46 us  p99       57 us  takes/burst   8.0
+== foreign17-p10, 8 workers, 16 spinners of 10 us, burst 17, turnaround 400 us
+main (interval 31, even share)             thr    21.40 k/s  p50      143 us  p99      396 us  takes/burst  11.0
+PR (busy share 4)                          thr    30.41 k/s  p50       94 us  p99      226 us  takes/burst   5.0
+interval 8, even share                     thr    34.00 k/s  p50       52 us  p99       98 us  takes/burst  11.8
+T: time-scaled countdown, target 200us     thr    25.67 k/s  p50      100 us  p99      299 us  takes/burst  12.0
+T + busy share 4                           thr    28.48 k/s  p50      189 us  p99      193 us  takes/burst   5.0
+M: mirror-gated, every 2nd pick            thr    39.32 k/s  p50       11 us  p99       31 us  takes/burst  12.5
+== foreign1, 4 workers, 16 spinners of 100 us, burst 1, turnaround 400 us
+main (interval 31, even share)             thr     1.33 k/s  p50      318 us  p99      961 us  takes/burst   1.0
+PR (busy share 4)                          thr     1.33 k/s  p50      318 us  p99      961 us  takes/burst   1.0
+interval 8, even share                     thr     2.02 k/s  p50       92 us  p99      185 us  takes/burst   1.0
+T: time-scaled countdown, target 200us     thr     2.49 k/s  p50        0 us  p99        0 us  takes/burst   1.0
+M: mirror-gated, every 2nd pick            thr     2.35 k/s  p50       24 us  p99       64 us  takes/burst   1.0
+== foreign1, 8 workers, 16 spinners of 100 us, burst 1, turnaround 400 us
+main (interval 31, even share)             thr     2.03 k/s  p50       43 us  p99      410 us  takes/burst   1.0
+PR (busy share 4)                          thr     2.03 k/s  p50       43 us  p99      410 us  takes/burst   1.0
+interval 8, even share                     thr     2.26 k/s  p50       42 us  p99       88 us  takes/burst   1.0
+T: time-scaled countdown, target 200us     thr     2.49 k/s  p50        0 us  p99        0 us  takes/burst   1.0
+M: mirror-gated, every 2nd pick            thr     2.42 k/s  p50        8 us  p99       40 us  takes/burst   1.0

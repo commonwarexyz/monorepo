@@ -1,0 +1,14 @@
+Between two service passes a pool worker polls up to 64 tasks, so
+behind polls of 100 us its timers and I/O completions wait about 6 ms
+for the next pass. The worker now scales the size of its next batch so
+that a batch lasts about 500 us: the size shrinks at once after a long
+batch, grows at most twofold after a short one, and stays between one
+poll and 64. Only a batch that polls its full size is timed, from the
+time sample of the service pass before it and one clock read at its
+end. A batch that ends because the run queue emptied or the backlog
+slice ran out reads no clock and leaves the size, as does one after an
+idle wait. Short polls keep full batches.
+
+The backlog tests' expectations follow: after a storm, the long polls
+run in paced batches rather than full ones, and the deadline storm's
+fillers cover one pass per paced batch.

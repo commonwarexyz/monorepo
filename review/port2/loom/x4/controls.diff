@@ -1,0 +1,50 @@
+diff --git a/runtime/src/iouring/sched/idle.rs b/runtime/src/iouring/sched/idle.rs
+index 566c8f0ec2..07543468ca 100644
+--- a/runtime/src/iouring/sched/idle.rs
++++ b/runtime/src/iouring/sched/idle.rs
+@@ -258,6 +258,12 @@ impl Idle {
+     pub fn kick_if(&self, has_work: impl Fn() -> bool) {
+         // Pairs with the fences in `Self::kick` and `Searcher::prepare_park`
+         // as the fence in `Self::kick` does.
++        if std::env::var_os("PORT2_STALE").is_some() {
++            let before = has_work();
++            fence(Ordering::SeqCst);
++            self.kick_fenced(&self.unparkers, || before);
++            return;
++        }
+         fence(Ordering::SeqCst);
+         self.kick_fenced(&self.unparkers, has_work);
+     }
+@@ -673,7 +679,17 @@ impl<'a> Searcher<'a> {
+         // returns it before any user code.
+         if !queues.global().is_empty() {
+             if !self.withdraw() && last {
+-                idle.kick_if(|| queues.has_work(1));
++                if std::env::var_os("PORT2_ALWAYS_KICK").is_some() {
++                    idle.kick();
++                } else if std::env::var_os("PORT2_NO_PARK_HANDOFF").is_some() {
++                    idle.kick_if(|| false);
++                } else if std::env::var_os("PORT2_NO_LOCAL").is_some() {
++                    idle.kick_if(|| queues.global().len() > 1);
++                } else if std::env::var_os("PORT2_COUNT_ALL").is_some() {
++                    idle.kick_if(|| queues.has_work(0));
++                } else {
++                    idle.kick_if(|| queues.has_work(1));
++                }
+             }
+             return Park::Run;
+         }
+diff --git a/runtime/src/iouring/sched/queues.rs b/runtime/src/iouring/sched/queues.rs
+index cafdab0557..694e87705d 100644
+--- a/runtime/src/iouring/sched/queues.rs
++++ b/runtime/src/iouring/sched/queues.rs
+@@ -292,6 +292,9 @@ impl Queues {
+     /// queues, a zero could follow a stale tail and miss that share. A nonzero
+     /// length reports work anyway.
+     pub fn has_work(&self, mine: usize) -> bool {
++        if std::env::var_os("PORT2_LOCAL_FIRST").is_some() {
++            return self.locals.iter().any(LocalQueue::is_stealable) || self.global.len() > mine;
++        }
+         self.global.len() > mine || self.locals.iter().any(LocalQueue::is_stealable)
+     }
+ 

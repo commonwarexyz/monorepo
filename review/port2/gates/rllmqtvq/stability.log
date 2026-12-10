@@ -1,0 +1,254 @@
+Checking commonware_stability_WIP...
+    Checking subtle v2.6.1
+   Compiling libm v0.2.16
+   Compiling num-traits v0.2.19
+   Compiling commonware-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros)
+   Compiling commonware-macros-impl v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros/impl)
+   Compiling aws-lc-sys v0.47.0
+   Compiling commonware-codec-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec/macros)
+    Checking either v1.16.0
+   Compiling commonware-runtime-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime/macros)
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+   Compiling zstd-safe v7.2.4
+    Checking crossbeam-queue v0.3.13
+    Checking serde_core v1.0.228
+    Checking winnow v1.0.4
+    Checking unicode-ident v1.0.24
+    Checking hashbrown v0.17.1
+    Checking hybrid-array v0.4.13
+    Checking ctutils v0.4.8
+    Checking ff v0.14.0
+    Checking itertools v0.13.0
+    Checking rayon v1.12.0
+    Checking group v0.14.0
+    Checking proc-macro2 v1.0.106
+   Compiling commonware-allocator v2026.11.0 (/tmp/port3/snap-rllmqtvq/allocator)
+    Checking toml_writer v1.1.2+spec-1.1.0
+    Checking arbitrary v1.4.2
+    Checking quote v1.0.46
+    Checking indexmap v2.14.0
+    Checking crypto-common v0.2.2
+    Checking block-buffer v0.12.1
+    Checking sec1 v0.8.1
+    Checking syn v2.0.119
+    Checking toml_parser v1.1.2+spec-1.1.0
+    Checking digest v0.11.3
+    Checking hmac v0.13.0
+    Checking signature v3.0.0
+    Checking sha2 v0.11.0
+    Checking curve25519-dalek v5.0.0
+    Checking commonware-formatting v2026.11.0 (/tmp/port3/snap-rllmqtvq/formatting)
+    Checking commonware-codec v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec)
+    Checking sha3 v0.11.0
+    Checking criterion-plot v0.8.2
+    Checking commonware-invariants v2026.11.0 (/tmp/port3/snap-rllmqtvq/invariants)
+    Checking commonware-simd v2026.11.0 (/tmp/port3/snap-rllmqtvq/simd)
+    Checking crypto-bigint v0.7.11
+    Checking num-integer v0.1.46
+    Checking plotters v0.3.7
+    Checking num-bigint v0.4.8
+    Checking rand_distr v0.6.0
+    Checking toml_datetime v1.1.1+spec-1.1.0
+    Checking serde_spanned v1.1.1
+    Checking x25519-dalek v3.0.0
+    Checking toml_edit v0.25.13+spec-1.1.0
+    Checking toml v1.1.3+spec-1.1.0
+    Checking proc-macro-crate v3.5.0
+    Checking criterion v0.8.2
+    Checking num-rational v0.4.2
+    Checking commonware-utils v2026.11.0 (/tmp/port3/snap-rllmqtvq/utils)
+    Checking primefield v0.14.0
+    Checking elliptic-curve v0.14.1
+    Checking rfc6979 v0.6.0
+    Checking wnaf v0.14.1
+    Checking primeorder v0.14.0
+    Checking ecdsa v0.17.0
+    Checking p256 v0.14.0
+    Checking commonware-parallel v2026.11.0 (/tmp/port3/snap-rllmqtvq/parallel)
+    Checking zstd v0.13.3
+    Checking commonware-math v2026.11.0 (/tmp/port3/snap-rllmqtvq/math)
+   Compiling aws-lc-rs v1.19.0
+    Checking commonware-cryptography v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography)
+    Checking commonware-runtime v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime)
+    Checking commonware-cryptography-ml-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-dsa)
+    Checking commonware-cryptography-fn-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/fn-dsa)
+    Checking commonware-cryptography-curve25519 v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/curve25519)
+    Checking commonware-cryptography-ml-kem v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-kem)
+    Checking commonware-actor v2026.11.0 (/tmp/port3/snap-rllmqtvq/actor)
+    Checking commonware-stream v2026.11.0 (/tmp/port3/snap-rllmqtvq/stream)
+    Checking commonware-storage v2026.11.0 (/tmp/port3/snap-rllmqtvq/storage)
+    Checking commonware-p2p v2026.11.0 (/tmp/port3/snap-rllmqtvq/p2p)
+    Checking commonware-resolver v2026.11.0 (/tmp/port3/snap-rllmqtvq/resolver)
+    Checking commonware-broadcast v2026.11.0 (/tmp/port3/snap-rllmqtvq/broadcast)
+    Checking commonware-collector v2026.11.0 (/tmp/port3/snap-rllmqtvq/collector)
+    Checking commonware-coding v2026.11.0 (/tmp/port3/snap-rllmqtvq/coding)
+    Checking commonware-clearing v2026.11.0 (/tmp/port3/snap-rllmqtvq/clearing)
+    Checking commonware-consensus v2026.11.0 (/tmp/port3/snap-rllmqtvq/consensus)
+    Checking commonware-glue v2026.11.0 (/tmp/port3/snap-rllmqtvq/glue)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 38.16s
+Checking commonware_stability_ALPHA...
+   Compiling commonware-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros)
+   Compiling commonware-macros-impl v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros/impl)
+   Compiling commonware-codec-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec/macros)
+   Compiling commonware-runtime-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime/macros)
+   Compiling commonware-allocator v2026.11.0 (/tmp/port3/snap-rllmqtvq/allocator)
+    Checking commonware-formatting v2026.11.0 (/tmp/port3/snap-rllmqtvq/formatting)
+    Checking commonware-codec v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec)
+    Checking commonware-simd v2026.11.0 (/tmp/port3/snap-rllmqtvq/simd)
+    Checking commonware-invariants v2026.11.0 (/tmp/port3/snap-rllmqtvq/invariants)
+    Checking commonware-utils v2026.11.0 (/tmp/port3/snap-rllmqtvq/utils)
+    Checking commonware-parallel v2026.11.0 (/tmp/port3/snap-rllmqtvq/parallel)
+    Checking commonware-math v2026.11.0 (/tmp/port3/snap-rllmqtvq/math)
+    Checking commonware-cryptography v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography)
+    Checking commonware-runtime v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime)
+    Checking commonware-cryptography-ml-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-dsa)
+    Checking commonware-cryptography-fn-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/fn-dsa)
+    Checking commonware-cryptography-curve25519 v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/curve25519)
+    Checking commonware-cryptography-ml-kem v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-kem)
+    Checking commonware-actor v2026.11.0 (/tmp/port3/snap-rllmqtvq/actor)
+    Checking commonware-stream v2026.11.0 (/tmp/port3/snap-rllmqtvq/stream)
+    Checking commonware-storage v2026.11.0 (/tmp/port3/snap-rllmqtvq/storage)
+    Checking commonware-p2p v2026.11.0 (/tmp/port3/snap-rllmqtvq/p2p)
+    Checking commonware-resolver v2026.11.0 (/tmp/port3/snap-rllmqtvq/resolver)
+    Checking commonware-broadcast v2026.11.0 (/tmp/port3/snap-rllmqtvq/broadcast)
+    Checking commonware-collector v2026.11.0 (/tmp/port3/snap-rllmqtvq/collector)
+    Checking commonware-coding v2026.11.0 (/tmp/port3/snap-rllmqtvq/coding)
+    Checking commonware-clearing v2026.11.0 (/tmp/port3/snap-rllmqtvq/clearing)
+    Checking commonware-consensus v2026.11.0 (/tmp/port3/snap-rllmqtvq/consensus)
+    Checking commonware-glue v2026.11.0 (/tmp/port3/snap-rllmqtvq/glue)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 33.20s
+Checking commonware_stability_BETA...
+   Compiling commonware-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros)
+   Compiling commonware-macros-impl v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros/impl)
+   Compiling commonware-codec-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec/macros)
+   Compiling commonware-runtime-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime/macros)
+   Compiling commonware-allocator v2026.11.0 (/tmp/port3/snap-rllmqtvq/allocator)
+    Checking commonware-formatting v2026.11.0 (/tmp/port3/snap-rllmqtvq/formatting)
+    Checking commonware-codec v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec)
+    Checking commonware-simd v2026.11.0 (/tmp/port3/snap-rllmqtvq/simd)
+    Checking commonware-invariants v2026.11.0 (/tmp/port3/snap-rllmqtvq/invariants)
+    Checking commonware-utils v2026.11.0 (/tmp/port3/snap-rllmqtvq/utils)
+    Checking commonware-parallel v2026.11.0 (/tmp/port3/snap-rllmqtvq/parallel)
+    Checking commonware-math v2026.11.0 (/tmp/port3/snap-rllmqtvq/math)
+    Checking commonware-cryptography v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography)
+    Checking commonware-runtime v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime)
+    Checking commonware-cryptography-ml-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-dsa)
+    Checking commonware-cryptography-fn-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/fn-dsa)
+    Checking commonware-cryptography-curve25519 v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/curve25519)
+    Checking commonware-cryptography-ml-kem v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-kem)
+    Checking commonware-actor v2026.11.0 (/tmp/port3/snap-rllmqtvq/actor)
+    Checking commonware-stream v2026.11.0 (/tmp/port3/snap-rllmqtvq/stream)
+    Checking commonware-storage v2026.11.0 (/tmp/port3/snap-rllmqtvq/storage)
+    Checking commonware-p2p v2026.11.0 (/tmp/port3/snap-rllmqtvq/p2p)
+    Checking commonware-resolver v2026.11.0 (/tmp/port3/snap-rllmqtvq/resolver)
+    Checking commonware-broadcast v2026.11.0 (/tmp/port3/snap-rllmqtvq/broadcast)
+    Checking commonware-collector v2026.11.0 (/tmp/port3/snap-rllmqtvq/collector)
+    Checking commonware-coding v2026.11.0 (/tmp/port3/snap-rllmqtvq/coding)
+    Checking commonware-clearing v2026.11.0 (/tmp/port3/snap-rllmqtvq/clearing)
+    Checking commonware-consensus v2026.11.0 (/tmp/port3/snap-rllmqtvq/consensus)
+    Checking commonware-glue v2026.11.0 (/tmp/port3/snap-rllmqtvq/glue)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 22.20s
+Checking commonware_stability_GAMMA...
+   Compiling commonware-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros)
+   Compiling commonware-macros-impl v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros/impl)
+   Compiling commonware-codec-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec/macros)
+   Compiling commonware-runtime-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime/macros)
+   Compiling commonware-allocator v2026.11.0 (/tmp/port3/snap-rllmqtvq/allocator)
+    Checking commonware-formatting v2026.11.0 (/tmp/port3/snap-rllmqtvq/formatting)
+    Checking commonware-codec v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec)
+    Checking commonware-simd v2026.11.0 (/tmp/port3/snap-rllmqtvq/simd)
+    Checking commonware-invariants v2026.11.0 (/tmp/port3/snap-rllmqtvq/invariants)
+    Checking commonware-utils v2026.11.0 (/tmp/port3/snap-rllmqtvq/utils)
+    Checking commonware-parallel v2026.11.0 (/tmp/port3/snap-rllmqtvq/parallel)
+    Checking commonware-math v2026.11.0 (/tmp/port3/snap-rllmqtvq/math)
+    Checking commonware-cryptography v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography)
+    Checking commonware-runtime v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime)
+    Checking commonware-cryptography-fn-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/fn-dsa)
+    Checking commonware-cryptography-ml-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-dsa)
+    Checking commonware-cryptography-ml-kem v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-kem)
+    Checking commonware-cryptography-curve25519 v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/curve25519)
+    Checking commonware-actor v2026.11.0 (/tmp/port3/snap-rllmqtvq/actor)
+    Checking commonware-stream v2026.11.0 (/tmp/port3/snap-rllmqtvq/stream)
+    Checking commonware-storage v2026.11.0 (/tmp/port3/snap-rllmqtvq/storage)
+    Checking commonware-coding v2026.11.0 (/tmp/port3/snap-rllmqtvq/coding)
+    Checking commonware-clearing v2026.11.0 (/tmp/port3/snap-rllmqtvq/clearing)
+    Checking commonware-p2p v2026.11.0 (/tmp/port3/snap-rllmqtvq/p2p)
+    Checking commonware-broadcast v2026.11.0 (/tmp/port3/snap-rllmqtvq/broadcast)
+    Checking commonware-resolver v2026.11.0 (/tmp/port3/snap-rllmqtvq/resolver)
+    Checking commonware-collector v2026.11.0 (/tmp/port3/snap-rllmqtvq/collector)
+    Checking commonware-consensus v2026.11.0 (/tmp/port3/snap-rllmqtvq/consensus)
+    Checking commonware-glue v2026.11.0 (/tmp/port3/snap-rllmqtvq/glue)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.20s
+Checking commonware_stability_DELTA...
+   Compiling commonware-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros)
+   Compiling commonware-macros-impl v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros/impl)
+   Compiling commonware-codec-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec/macros)
+   Compiling commonware-runtime-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime/macros)
+   Compiling commonware-allocator v2026.11.0 (/tmp/port3/snap-rllmqtvq/allocator)
+    Checking commonware-formatting v2026.11.0 (/tmp/port3/snap-rllmqtvq/formatting)
+    Checking commonware-codec v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec)
+    Checking commonware-simd v2026.11.0 (/tmp/port3/snap-rllmqtvq/simd)
+    Checking commonware-invariants v2026.11.0 (/tmp/port3/snap-rllmqtvq/invariants)
+    Checking commonware-utils v2026.11.0 (/tmp/port3/snap-rllmqtvq/utils)
+    Checking commonware-parallel v2026.11.0 (/tmp/port3/snap-rllmqtvq/parallel)
+    Checking commonware-math v2026.11.0 (/tmp/port3/snap-rllmqtvq/math)
+    Checking commonware-cryptography v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography)
+    Checking commonware-runtime v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime)
+    Checking commonware-cryptography-fn-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/fn-dsa)
+    Checking commonware-cryptography-ml-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-dsa)
+    Checking commonware-cryptography-ml-kem v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-kem)
+    Checking commonware-cryptography-curve25519 v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/curve25519)
+    Checking commonware-actor v2026.11.0 (/tmp/port3/snap-rllmqtvq/actor)
+    Checking commonware-stream v2026.11.0 (/tmp/port3/snap-rllmqtvq/stream)
+    Checking commonware-storage v2026.11.0 (/tmp/port3/snap-rllmqtvq/storage)
+    Checking commonware-coding v2026.11.0 (/tmp/port3/snap-rllmqtvq/coding)
+    Checking commonware-clearing v2026.11.0 (/tmp/port3/snap-rllmqtvq/clearing)
+    Checking commonware-p2p v2026.11.0 (/tmp/port3/snap-rllmqtvq/p2p)
+    Checking commonware-broadcast v2026.11.0 (/tmp/port3/snap-rllmqtvq/broadcast)
+    Checking commonware-resolver v2026.11.0 (/tmp/port3/snap-rllmqtvq/resolver)
+    Checking commonware-collector v2026.11.0 (/tmp/port3/snap-rllmqtvq/collector)
+    Checking commonware-consensus v2026.11.0 (/tmp/port3/snap-rllmqtvq/consensus)
+    Checking commonware-glue v2026.11.0 (/tmp/port3/snap-rllmqtvq/glue)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.22s
+Checking commonware_stability_EPSILON...
+   Compiling commonware-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros)
+   Compiling commonware-macros-impl v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros/impl)
+   Compiling commonware-codec-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec/macros)
+   Compiling commonware-runtime-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime/macros)
+   Compiling commonware-allocator v2026.11.0 (/tmp/port3/snap-rllmqtvq/allocator)
+    Checking commonware-formatting v2026.11.0 (/tmp/port3/snap-rllmqtvq/formatting)
+    Checking commonware-codec v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec)
+    Checking commonware-simd v2026.11.0 (/tmp/port3/snap-rllmqtvq/simd)
+    Checking commonware-invariants v2026.11.0 (/tmp/port3/snap-rllmqtvq/invariants)
+    Checking commonware-utils v2026.11.0 (/tmp/port3/snap-rllmqtvq/utils)
+    Checking commonware-parallel v2026.11.0 (/tmp/port3/snap-rllmqtvq/parallel)
+    Checking commonware-math v2026.11.0 (/tmp/port3/snap-rllmqtvq/math)
+    Checking commonware-cryptography v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography)
+    Checking commonware-runtime v2026.11.0 (/tmp/port3/snap-rllmqtvq/runtime)
+    Checking commonware-cryptography-fn-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/fn-dsa)
+    Checking commonware-cryptography-ml-dsa v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-dsa)
+    Checking commonware-cryptography-ml-kem v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/ml-kem)
+    Checking commonware-cryptography-curve25519 v2026.11.0 (/tmp/port3/snap-rllmqtvq/cryptography/curve25519)
+    Checking commonware-stream v2026.11.0 (/tmp/port3/snap-rllmqtvq/stream)
+    Checking commonware-actor v2026.11.0 (/tmp/port3/snap-rllmqtvq/actor)
+    Checking commonware-storage v2026.11.0 (/tmp/port3/snap-rllmqtvq/storage)
+    Checking commonware-coding v2026.11.0 (/tmp/port3/snap-rllmqtvq/coding)
+    Checking commonware-clearing v2026.11.0 (/tmp/port3/snap-rllmqtvq/clearing)
+    Checking commonware-p2p v2026.11.0 (/tmp/port3/snap-rllmqtvq/p2p)
+    Checking commonware-broadcast v2026.11.0 (/tmp/port3/snap-rllmqtvq/broadcast)
+    Checking commonware-resolver v2026.11.0 (/tmp/port3/snap-rllmqtvq/resolver)
+    Checking commonware-collector v2026.11.0 (/tmp/port3/snap-rllmqtvq/collector)
+    Checking commonware-consensus v2026.11.0 (/tmp/port3/snap-rllmqtvq/consensus)
+    Checking commonware-glue v2026.11.0 (/tmp/port3/snap-rllmqtvq/glue)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.22s
+All stability levels pass!
+Checking for unmarked public items...
+Finding public items without #[stability(...)] markers...
+Using rustdoc JSON at --cfg commonware_stability_RESERVED
+
+Generating rustdoc JSON...
+
+=== Checking commonware-runtime ===
+  OK: No unmarked public items found
+
+All public items have stability annotations.

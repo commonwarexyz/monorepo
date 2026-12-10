@@ -1,0 +1,44 @@
+   Compiling rustversion v1.0.23
+   Compiling find-msvc-tools v0.1.9
+   Compiling once_cell v1.21.4
+   Compiling shlex v2.0.1
+   Compiling cc v1.2.67
+   Compiling tracing-core v0.1.36
+   Compiling libc v0.2.191
+   Compiling regex-syntax v0.8.11
+   Compiling log v0.4.33
+   Compiling cfg-if v1.0.4
+   Compiling lazy_static v1.5.0
+   Compiling pin-project-lite v0.2.17
+   Compiling sharded-slab v0.1.7
+   Compiling tracing v0.1.44
+   Compiling tracing-log v0.2.0
+   Compiling thread_local v1.1.10
+   Compiling generator v0.8.9
+   Compiling nu-ansi-term v0.50.3
+   Compiling regex-automata v0.4.15
+   Compiling smallvec v1.15.2
+   Compiling scoped-tls v1.0.1
+   Compiling return-gate-litmus v0.1.0 (/workspace/review/port2/panel/astra/litmus)
+   Compiling matchers v0.2.0
+   Compiling tracing-subscriber v0.3.23
+   Compiling loom v0.7.2
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.77s
+     Running unittests src/lib.rs (target/debug/build/return-gate-litmus/b3e75fb2790be575/out/return_gate_litmus-b3e75fb2790be575)
+
+running 6 tests
+test tests::gate_acquires_nonfinal_steal ... ok
+test tests::local_first_mutant - should panic ... ok
+test tests::mirror_first ... ok
+test tests::post_fence_scan ... ok
+test tests::pre_fence_scan_mutant - should panic ... ok
+test tests::relaxed_nonfinal_steal_mutant - should panic ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests return_gate_litmus
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

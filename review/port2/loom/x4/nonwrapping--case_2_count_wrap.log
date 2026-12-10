@@ -1,0 +1,21 @@
+
+running 1 test
+test iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief::case_2_count_wrap ... FAILED
+
+failures:
+
+---- iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief::case_2_count_wrap stdout ----
+
+thread 'iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief::case_2_count_wrap' (3569000) panicked at runtime/src/iouring/sched/queue.rs:2198:9:
+owner never won at 36028797018963967
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief::case_2_count_wrap
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1574 filtered out; finished in 0.00s
+
+real 0.00
+user 0.00
+sys 0.00

@@ -1,0 +1,965 @@
+4c21e930d2 [runtime/iouring, parallel] wake an idle worker in the caller's cache domain
+
+diff --git a/parallel/src/lib.rs b/parallel/src/lib.rs
+index c524f54294..b722a7dae0 100644
+--- a/parallel/src/lib.rs
++++ b/parallel/src/lib.rs
+@@ -2379,6 +2379,11 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
+         }
+     }
+ });
++
++commonware_macros::stability_scope!(ALPHA, cfg(any(feature = "std", test)) {
++    pub use topology::{cache_domain_count, current_cache_domain};
++});
++
+ commonware_macros::stability_scope!(ALPHA, cfg(any(feature = "test-utils", test)) {
+     pub mod mocks;
+ });
+diff --git a/parallel/src/topology.rs b/parallel/src/topology.rs
+index b15a93bcd4..a8ca986250 100644
+--- a/parallel/src/topology.rs
++++ b/parallel/src/topology.rs
+@@ -274,7 +274,9 @@ cfg_if::cfg_if! {
+         /// or `Topology::from_lists` rejects the lists.
+         pub(crate) fn topology() -> Option<&'static Topology> {
+             static TOPOLOGY: OnceLock<Option<Topology>> = OnceLock::new();
+-            TOPOLOGY.get_or_init(Topology::from_sysfs).as_ref()
++            TOPOLOGY
++                .get_or_init(|| Topology::from_sysfs(std::path::Path::new("/sys/devices/system/cpu")))
++                .as_ref()
+         }
+ 
+         /// The host's last-level cache domains.
+@@ -403,11 +405,11 @@ cfg_if::cfg_if! {
+                 best.map(|(_, list)| list)
+             }
+ 
+-            /// Builds the tables from each CPU's discovered LLC sharing list. Returns `None` if
+-            /// nothing was readable or `from_lists` rejects the lists.
+-            fn from_sysfs() -> Option<Self> {
++            /// Builds the tables from the LLC sharing list of each CPU under `root`, the sysfs CPU
++            /// directory. Returns `None` if nothing was readable or `from_lists` rejects the lists.
++            fn from_sysfs(root: &std::path::Path) -> Option<Self> {
+                 let mut lists: Vec<(usize, String)> = Vec::new();
+-                let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
++                let entries = std::fs::read_dir(root).ok()?;
+                 for entry in entries.flatten() {
+                     let name = entry.file_name();
+                     let name = name.to_string_lossy();
+@@ -515,6 +517,48 @@ cfg_if::cfg_if! {
+ #[cfg(not(all(target_os = "linux", not(miri))))]
+ pub(crate) struct Restore;
+ 
++/// Returns the number of last-level cache domains on the host, or zero when they are unknown.
++///
++/// Domains are numbered from zero, and [`current_cache_domain`] reports them in that numbering.
++/// The first call of either function reads the topology from sysfs, and it does not change after.
++/// This returns zero on platforms other than Linux, under Miri, and when sysfs is unreadable, lists
++/// a single domain, or lists a CPU an affinity mask cannot hold.
++#[commonware_macros::stability(ALPHA)]
++#[allow(
++    clippy::missing_const_for_fn,
++    reason = "const only where no topology exists"
++)]
++pub fn cache_domain_count() -> usize {
++    #[cfg(all(target_os = "linux", not(miri)))]
++    {
++        topology().map_or(0, |topology| topology.domains.len())
++    }
++    #[cfg(not(all(target_os = "linux", not(miri))))]
++    {
++        0
++    }
++}
++
++/// Returns the last-level cache domain of the CPU the calling thread runs on, below
++/// [`cache_domain_count`], or `None` when it is unknown.
++///
++/// The answer is advisory because the thread may migrate immediately after.
++#[commonware_macros::stability(ALPHA)]
++#[allow(
++    clippy::missing_const_for_fn,
++    reason = "const only where no topology exists"
++)]
++pub fn current_cache_domain() -> Option<usize> {
++    #[cfg(all(target_os = "linux", not(miri)))]
++    {
++        topology()?.current_domain().map(usize::from)
++    }
++    #[cfg(not(all(target_os = "linux", not(miri))))]
++    {
++        None
++    }
++}
++
+ #[cfg(test)]
+ std::thread_local! {
+     /// A domain tests assign to the calling thread in place of the one the kernel reports, so the
+@@ -1784,6 +1828,13 @@ mod tests {
+         }
+     }
+ 
++    /// The calling thread's domain, when known, is one of the counted domains.
++    #[test]
++    fn current_cache_domain_is_counted() {
++        let domains = cache_domain_count();
++        assert!(current_cache_domain().is_none_or(|domain| domain < domains));
++    }
++
+     #[cfg(all(target_os = "linux", not(miri)))]
+     mod linux {
+         use super::*;
+@@ -1798,6 +1849,100 @@ mod tests {
+             mask
+         }
+ 
++        /// Discovery takes each CPU's highest-level Data or Unified cache as its last-level cache,
++        /// whatever its leaf index, and skips CPUs and entries it cannot read. A missing directory
++        /// or a single domain yields no topology.
++        #[test]
++        fn sysfs_discovers_last_level_caches() {
++            let root = std::env::temp_dir().join(format!(
++                "commonware_parallel_topology_{}",
++                std::process::id()
++            ));
++            let _ = std::fs::remove_dir_all(&root);
++
++            // Each leaf's CPU, index, level, type, and sharing list, if any.
++            let leaves = [
++                // CPUs 0 and 4 share an L3 behind private L1 and L2 caches. Their L3 leaves have
++                // different indices and are written first for CPU 0 and last for CPU 4.
++                (0, 3, "3\n", "Unified\n", Some("0,4\n")),
++                (0, 0, "1", "Data", Some("0")),
++                (0, 1, "1", "Instruction", Some("0")),
++                (0, 2, "2", "Unified", Some("0")),
++                (4, 0, "1", "Data", Some("4")),
++                (4, 2, "2", "Unified", Some("4")),
++                (4, 7, "3\n", "Unified\n", Some("0,4\n")),
++                // CPU 9 has its own L3.
++                (9, 3, "3", "Unified", Some("9")),
++                // CPU 5's last Data cache is its L2. The L3 Instruction cache it shares with CPUs
++                // 0 and 4 does not count.
++                (5, 0, "2", "Data", Some("5")),
++                (5, 1, "3", "Instruction", Some("0,4")),
++                // CPU 2 lacks a sharing list, CPU 6 lists no CPUs, and CPU 7's level is not a
++                // number.
++                (2, 3, "3", "Unified", None),
++                (6, 3, "3", "Unified", Some("\n")),
++                (7, 3, "L3", "Unified", Some("7")),
++            ];
++            for (cpu, index, level, kind, list) in leaves {
++                let leaf = root.join(format!("cpu{cpu}/cache/index{index}"));
++                std::fs::create_dir_all(&leaf).unwrap();
++                std::fs::write(leaf.join("level"), level).unwrap();
++                std::fs::write(leaf.join("type"), kind).unwrap();
++                if let Some(list) = list {
++                    std::fs::write(leaf.join("shared_cpu_list"), list).unwrap();
++                }
++            }
++
++            // CPU 3 has no cache directory, and other entries are not CPUs.
++            std::fs::create_dir_all(root.join("cpu3")).unwrap();
++            std::fs::create_dir_all(root.join("cpufreq/cache/index0")).unwrap();
++            std::fs::write(root.join("online"), "0-9").unwrap();
++
++            let topology = Topology::from_sysfs(&root).expect("three domains must be found");
++            assert_eq!(topology.domains.len(), 3);
++            assert_eq!(topology.domain_of(0), topology.domain_of(4));
++            let [a, b, c] =
++                [0, 5, 9].map(|cpu| topology.domain_of(cpu).expect("cpu must be found"));
++            assert!(a != b && b != c && a != c);
++            for cpu in [1, 2, 3, 6, 7, 8, 10, 1 << 20] {
++                assert_eq!(
++                    topology.domain_of(cpu),
++                    None,
++                    "cpu {cpu} must have no domain"
++                );
++            }
++
++            // Without the other domains, CPUs 0 and 4 form one domain, which is no topology.
++            for cpu in [5, 9] {
++                std::fs::remove_dir_all(root.join(format!("cpu{cpu}"))).unwrap();
++            }
++            assert!(Topology::from_sysfs(&root).is_none());
++            assert!(Topology::from_sysfs(&root.join("missing")).is_none());
++            std::fs::remove_dir_all(root).unwrap();
++        }
++
++        /// The calling thread's domain follows the CPU it runs on, numbered as the process-wide
++        /// topology numbers it.
++        #[test]
++        fn current_cache_domain_follows_the_cpu() {
++            let Some(topology) = topology() else {
++                assert_eq!(cache_domain_count(), 0);
++                assert_eq!(current_cache_domain(), None);
++                return;
++            };
++            assert_eq!(cache_domain_count(), topology.domains.len());
++            let inherited = thread_affinity().expect("affinity mask must be readable");
++            for cpu in allowed_cpus() {
++                restrict_to(&[cpu]);
++                assert_eq!(
++                    current_cache_domain(),
++                    topology.domain_of(cpu).map(usize::from),
++                    "cpu {cpu}"
++                );
++            }
++            assert!(set_thread_affinity(&inherited), "the mask must be restored");
++        }
++
+         /// A home reserves every allowed CPU of its domain, including those beyond its group's
+         /// width, and floating workers get the rest.
+         #[test]
+diff --git a/runtime/src/iouring/runtime/tests.rs b/runtime/src/iouring/runtime/tests.rs
+index 87ad80d531..d8001ee8af 100644
+--- a/runtime/src/iouring/runtime/tests.rs
++++ b/runtime/src/iouring/runtime/tests.rs
+@@ -18,6 +18,7 @@ use super::{
+         },
+         operation::{Operation, start_sync},
+         sched::{
++            ccd::claim_lowest_first,
+             idle::tests::{WakePoint, on_wake_point},
+             pool::tests::on_next_overflow,
+             queue::CAPACITY,
+@@ -1066,7 +1067,7 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
+                 }
+             }
+         });
+-        pool.idle().kick_with_targets(&targets);
++        pool.idle().kick_with_targets(&targets, 1 << 1);
+         spin_until(
+             || {
+                 if reached.load(Ordering::SeqCst) {
+@@ -6144,6 +6145,7 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
+         });
+     }
+ 
++    claim_lowest_first();
+     Runner::new(config().with_worker_threads(3)).start(|context| async move {
+         let pool = context.shared.pool.clone();
+ 
+@@ -6214,6 +6216,7 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
+ /// worker zero.
+ #[test]
+ fn test_task_poll_returns_an_inherited_count() {
++    claim_lowest_first();
+     Runner::new(config().with_worker_threads(3)).start(|context| async move {
+         let pool = context.shared.pool.clone();
+         let woken = Recorded::spawn(&context, 2);
+@@ -6255,6 +6258,7 @@ fn test_task_poll_returns_an_inherited_count() {
+ /// run one.
+ #[test]
+ fn test_root_poll_returns_an_inherited_count() {
++    claim_lowest_first();
+     Runner::new(config().with_worker_threads(2)).start(|context| async move {
+         let pool = context.shared.pool.clone();
+         let woken = Recorded::spawn(&context, 2);
+@@ -6952,6 +6956,7 @@ fn test_callback_waiting_for_the_task_its_worker_stole_makes_progress() {
+         }
+     }
+ 
++    claim_lowest_first();
+     Runner::new(config().with_worker_threads(3)).start(|context| async move {
+         let pool = context.shared.pool.clone();
+         let ran = Arc::new(AtomicBool::new(false));
+diff --git a/runtime/src/iouring/sched/ccd.rs b/runtime/src/iouring/sched/ccd.rs
+new file mode 100644
+index 0000000000..3cacd65944
+--- /dev/null
++++ b/runtime/src/iouring/sched/ccd.rs
+@@ -0,0 +1,194 @@
++//! Prefer waking a worker that last searched in the caller's last-level cache
++//! domain.
++//!
++//! The host's domains come from [`commonware_parallel::cache_domain_count`]
++//! and [`commonware_parallel::current_cache_domain`], which read them once per
++//! process. Unknown topology and CPUs outside it keep the ordinary wake order.
++//! Workers remain free to migrate. Their publications are relaxed hints that
++//! only reorder claims of already published idle bits.
++
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++
++/// Sentinel for a worker whose CPU has no known domain.
++const UNKNOWN: usize = usize::MAX;
++
++#[cfg(test)]
++std::thread_local! {
++    /// Whether pools this thread creates ignore the host's domains.
++    static LOWEST_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Make the pools this thread creates from now on ignore the host's domains,
++/// so their wakes claim the lowest published worker, for tests that expect a
++/// particular worker to be claimed.
++#[cfg(test)]
++pub fn claim_lowest_first() {
++    LOWEST_FIRST.set(true);
++}
++
++/// Each worker's last published domain and the workers in each domain.
++pub struct Domains {
++    /// Each worker's last published domain, or [`UNKNOWN`].
++    of: Box<[AtomicUsize]>,
++    /// The workers last published in each domain, a bit per worker.
++    masks: Box<[AtomicU64]>,
++    /// The domain tests report for every caller, in place of its CPU's.
++    #[cfg(test)]
++    caller: Option<usize>,
++    /// Calls of [`Self::near`].
++    #[cfg(test)]
++    near_calls: AtomicUsize,
++}
++
++impl Domains {
++    /// The host's domains for `workers` workers, or none when they are
++    /// unknown or a single worker leaves no choice. Loom builds use none: the
++    /// current CPU comes from the OS, which loom does not control, so it could
++    /// differ between replays of a model.
++    pub fn new(workers: usize) -> Self {
++        #[cfg(test)]
++        if LOWEST_FIRST.get() {
++            return Self::with_domains(workers, 0);
++        }
++        let domains = if cfg!(feature = "loom") || workers < 2 {
++            0
++        } else {
++            commonware_parallel::cache_domain_count()
++        };
++        Self::with_domains(workers, domains)
++    }
++
++    /// `domains` domains for `workers` workers, none of them published.
++    fn with_domains(workers: usize, domains: usize) -> Self {
++        Self {
++            of: (0..workers).map(|_| AtomicUsize::new(UNKNOWN)).collect(),
++            masks: (0..domains).map(|_| AtomicU64::new(0)).collect(),
++            #[cfg(test)]
++            caller: None,
++            #[cfg(test)]
++            near_calls: AtomicUsize::new(0),
++        }
++    }
++
++    /// The domain of the CPU the calling thread runs on, or `None` when it is
++    /// unknown. Without domains, the CPU is not looked up.
++    #[inline]
++    fn current(&self) -> Option<usize> {
++        if self.masks.is_empty() {
++            return None;
++        }
++        #[cfg(test)]
++        if self.caller.is_some() {
++            return self.caller;
++        }
++        commonware_parallel::current_cache_domain()
++    }
++
++    /// Publish worker `index`'s current domain before it searches or parks.
++    #[inline]
++    pub fn refresh(&self, index: u32) {
++        self.set(index, self.current());
++    }
++
++    /// Publish `domain` for worker `index`, treating a domain past the
++    /// counted ones as unknown. Only worker `index` writes its own
++    /// publication. A reader can see the worker in its old mask, its new one,
++    /// both or neither, which only reorders a claim.
++    pub(super) fn set(&self, index: u32, domain: Option<usize>) {
++        let domain = domain.filter(|&domain| domain < self.masks.len());
++        let new = domain.unwrap_or(UNKNOWN);
++        let old = self.of[index as usize].load(Ordering::Relaxed);
++        if old == new {
++            return;
++        }
++        self.of[index as usize].store(new, Ordering::Relaxed);
++        let bit = 1u64 << index;
++        if old != UNKNOWN {
++            self.masks[old].fetch_and(!bit, Ordering::Relaxed);
++        }
++        if let Some(domain) = domain {
++            self.masks[domain].fetch_or(bit, Ordering::Relaxed);
++        }
++    }
++
++    /// Workers last seen in the caller's domain, or none when it is unknown.
++    #[inline]
++    pub fn near(&self) -> u64 {
++        #[cfg(test)]
++        self.near_calls.fetch_add(1, Ordering::Relaxed);
++        self.mask(self.current())
++    }
++
++    /// Workers last published in `domain`, or none when it is unknown.
++    fn mask(&self, domain: Option<usize>) -> u64 {
++        domain
++            .and_then(|domain| self.masks.get(domain))
++            .map_or(0, |mask| mask.load(Ordering::Relaxed))
++    }
++
++    /// Calls of [`Self::near`] so far.
++    #[cfg(test)]
++    pub fn near_calls(&self) -> usize {
++        self.near_calls.load(Ordering::Relaxed)
++    }
++
++    /// Two domains for `workers` workers, with every caller in `caller`.
++    #[cfg(test)]
++    pub fn for_test(workers: usize, caller: usize) -> Self {
++        Self {
++            caller: Some(caller),
++            ..Self::with_domains(workers, 2)
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A publication moves the worker's bit between domain masks, and an
++    /// unknown domain, or one past the counted ones, withdraws it.
++    #[test]
++    fn test_published_domains_move_a_worker_between_masks() {
++        let domains = Domains::with_domains(4, 2);
++        domains.set(0, Some(0));
++        domains.set(1, Some(0));
++        domains.set(2, Some(1));
++        assert_eq!(domains.mask(Some(0)), 0b011);
++        assert_eq!(domains.mask(Some(1)), 0b100);
++        domains.set(1, Some(1));
++        domains.set(1, Some(1));
++        assert_eq!(domains.mask(Some(0)), 0b001);
++        assert_eq!(domains.mask(Some(1)), 0b110);
++        domains.set(1, None);
++        assert_eq!(domains.mask(Some(1)), 0b100);
++        assert_eq!(domains.mask(None), 0);
++
++        // A domain past the counted ones withdraws the worker as unknown.
++        domains.set(2, Some(2));
++        assert_eq!(domains.mask(Some(1)), 0);
++        assert_eq!(domains.mask(Some(2)), 0);
++    }
++
++    /// A refresh publishes the worker in the caller's domain, which the
++    /// caller's next lookup then prefers.
++    #[test]
++    fn test_refresh_publishes_the_callers_domain() {
++        let domains = Domains::for_test(4, 1);
++        domains.refresh(2);
++        domains.refresh(3);
++        assert_eq!(domains.mask(Some(0)), 0);
++        assert_eq!(domains.near(), 0b1100);
++        assert_eq!(domains.near_calls(), 1);
++    }
++
++    /// Without domains, nothing is published and no worker is preferred.
++    #[test]
++    fn test_unknown_domains_prefer_no_worker() {
++        let domains = Domains::with_domains(4, 0);
++        domains.refresh(0);
++        domains.set(1, Some(0));
++        assert_eq!(domains.mask(Some(0)), 0);
++        assert_eq!(domains.near(), 0);
++    }
++}
+diff --git a/runtime/src/iouring/sched/idle.rs b/runtime/src/iouring/sched/idle.rs
+index a04b8983fd..5203992bae 100644
+--- a/runtime/src/iouring/sched/idle.rs
++++ b/runtime/src/iouring/sched/idle.rs
+@@ -54,7 +54,12 @@
+ //! transfers the count, not the notification. A late notification from an
+ //! earlier claim cannot transfer another count.
+ //!
+-//! A push into the global queue fences and claims the lowest published worker,
++//! Wakes prefer the lowest published worker last seen in the caller's
++//! last-level cache domain, then fall back to the lowest published worker.
++//! Unknown topology keeps the lowest-first order (see [`super::ccd`]). The
++//! preference only chooses a set bit and leaves count transfers unchanged.
++//!
++//! A push into the global queue fences and claims a published worker,
+ //! even while another worker searches, so a burst of spawns wakes a worker per
+ //! push while idle bits remain. A kick is a push into a worker's own run queue
+ //! that leaves it holding [`KICK`] or more runnables. A kick tries to wake a
+@@ -169,6 +174,7 @@
+ //! without this cap, so the search count can exceed half the worker count.
+ 
+ use super::{
++    ccd::Domains,
+     queues::{Queues, Ready},
+     task::Runnable,
+ };
+@@ -188,8 +194,9 @@ cfg_if::cfg_if! {
+ pub const MAX_WORKERS: usize = 64;
+ 
+ /// The idle set and search count of a pool, kept on one cache line, with the
+-/// slice of the unparkers of the workers it wakes. Each unparker is a handle
+-/// to the same word as the unparker in that worker's mailbox.
++/// slice of the unparkers of the workers it wakes and the workers' cache
++/// domains. Each unparker is a handle to the same word as the unparker in that
++/// worker's mailbox.
+ pub struct Idle {
+     /// Bit `i` is set while worker `i` is published as parked or about to
+     /// park and no wake has claimed it. A wake clears the bit to claim the
+@@ -203,16 +210,20 @@ pub struct Idle {
+     /// which a claim wakes the worker. All exist before any worker starts, so
+     /// a push can wake any worker from the first spawn on.
+     unparkers: Box<[Unparker]>,
++    /// The workers' last published cache domains, which only order the
++    /// claims of idle workers.
++    domains: Domains,
+ }
+ 
+-// In native 64-bit x86_64 and aarch64 builds, the set, count and boxed
+-// slice handle occupy 32 bytes before the pool's cache padding.
++// In native 64-bit x86_64 and aarch64 builds, the set, count, boxed slice
++// handle and cache domains occupy 64 bytes before the pool's cache padding.
++// Test builds add the domains' test fields.
+ #[cfg(all(
+     any(target_arch = "x86_64", target_arch = "aarch64"),
+     target_pointer_width = "64",
+     not(feature = "loom")
+ ))]
+-const _: () = assert!(mem::size_of::<Idle>() == 32);
++const _: () = assert!(mem::size_of::<Idle>() == if cfg!(test) { 88 } else { 64 });
+ 
+ impl Idle {
+     /// The idle state of a pool with no worker published and no count held,
+@@ -223,6 +234,7 @@ impl Idle {
+         Self {
+             set: AtomicU64::new(0),
+             searching: AtomicUsize::new(0),
++            domains: Domains::new(unparkers.len()),
+             unparkers,
+         }
+     }
+@@ -241,7 +253,7 @@ impl Idle {
+         // what the caller published before this fence: the run queue's new
+         // tail or the return of the last search count.
+         fence(Ordering::SeqCst);
+-        self.kick_fenced(&self.unparkers, || true);
++        self.kick_fenced(&self.unparkers, || true, || self.domains.near());
+     }
+ 
+     /// Hand on the search duty of the last returned count as [`Self::kick`]
+@@ -262,7 +274,7 @@ impl Idle {
+         // Pairs with the fences in `Self::kick` and `Searcher::prepare_park`
+         // as the fence in `Self::kick` does.
+         fence(Ordering::SeqCst);
+-        self.kick_fenced(&self.unparkers, has_work);
++        self.kick_fenced(&self.unparkers, has_work, || self.domains.near());
+     }
+ 
+     /// The wake of [`Self::kick`] after its fence, through `targets`, the
+@@ -270,8 +282,16 @@ impl Idle {
+     /// worker could take. The caller has fenced after publishing work or
+     /// returning the last search count. `has_work` is called after that
+     /// fence, and only once no count is held and a worker is published idle,
+-    /// so it costs nothing when no wake could follow.
+-    fn kick_fenced(&self, targets: &[Unparker], has_work: impl Fn() -> bool) {
++    /// so it costs nothing when no wake could follow. `near` supplies the
++    /// workers to prefer, or none when the caller's cache domain is unknown.
++    /// It is called at most once, and only after `has_work` reports work.
++    fn kick_fenced(
++        &self,
++        targets: &[Unparker],
++        has_work: impl Fn() -> bool,
++        mut near: impl FnMut() -> u64,
++    ) {
++        let mut preferred = None;
+         loop {
+             // A worker holding a count either finds the backlog or hands the
+             // duty on when it returns the last count. The caller's fence
+@@ -289,6 +309,7 @@ impl Idle {
+             if idle == 0 || !has_work() {
+                 return;
+             }
++            let near = *preferred.get_or_insert_with(&mut near);
+ 
+             // Reserve the count the claimed worker inherits. If the exchange
+             // fails, another worker began searching or another wake is
+@@ -305,7 +326,7 @@ impl Idle {
+ 
+             // A claimed worker wakes holding the reserved count, so the search
+             // for the backlog becomes its duty.
+-            if self.claim(idle, targets) {
++            if self.claim(idle, targets, near) {
+                 return;
+             }
+ 
+@@ -329,13 +350,16 @@ impl Idle {
+         // the other's store, so the loads that follow need no ordering of
+         // their own.
+         fence(Ordering::SeqCst);
+-        self.notify_global_fenced(&self.unparkers);
++        self.notify_global_fenced(&self.unparkers, || self.domains.near());
+     }
+ 
+     /// The wake of [`Self::notify_global`] after its fence, through
+     /// `targets`, the workers' unparkers in worker order. The caller has
+-    /// published the push and fenced.
+-    fn notify_global_fenced(&self, targets: &[Unparker]) {
++    /// published the push and fenced. `near` supplies the workers to prefer,
++    /// called at most once and only after a published worker is seen, as with
++    /// [`Self::kick_fenced`].
++    fn notify_global_fenced(&self, targets: &[Unparker], mut near: impl FnMut() -> u64) {
++        let mut preferred = None;
+         loop {
+             // The caller's fence orders this load, and the reservation reaches
+             // the claimed worker through the claim's release, so both are
+@@ -344,6 +368,7 @@ impl Idle {
+             if idle == 0 {
+                 return;
+             }
++            let near = *preferred.get_or_insert_with(&mut near);
+ 
+             // Reserve a count for the worker to wake. Unlike a kick, a push
+             // into the global queue reserves one even while other workers
+@@ -352,7 +377,7 @@ impl Idle {
+             self.searching.fetch_add(1, Ordering::Relaxed);
+ 
+             // A claimed worker wakes holding the reserved count.
+-            if self.claim(idle, targets) {
++            if self.claim(idle, targets, near) {
+                 return;
+             }
+ 
+@@ -392,12 +417,13 @@ impl Idle {
+         true
+     }
+ 
+-    /// Claim the lowest worker in the idle set, starting from `idle`, and wake
+-    /// it through its unparker in `targets`, which are in worker order. The
+-    /// caller has reserved one search count. Success transfers it to the
+-    /// claimed worker, while failure leaves the caller obliged to return it
+-    /// through [`Self::undo_claim`].
+-    fn claim(&self, mut idle: u64, targets: &[Unparker]) -> bool {
++    /// Claim a worker in the idle set, starting from `idle`, and wake it
++    /// through its unparker in `targets`, which are in worker order. The claim
++    /// takes the lowest published worker in `near`, or else the lowest
++    /// published worker. The caller has reserved one search count. Success
++    /// transfers it to the claimed worker, while failure leaves the caller
++    /// obliged to return it through [`Self::undo_claim`].
++    fn claim(&self, mut idle: u64, targets: &[Unparker], near: u64) -> bool {
+         #[cfg(test)]
+         tests::at_wake_point(tests::WakePoint::BeforeClaim);
+ 
+@@ -414,8 +440,13 @@ impl Idle {
+         // unparks it. A failed exchange only yields the set to retry with, so
+         // it is relaxed.
+         while idle != 0 {
+-            // Claim the lowest published worker.
+-            let index = idle.trailing_zeros();
++            // Prefer a published worker in the caller's cache domain.
++            let preferred = idle & near;
++            let index = if preferred != 0 {
++                preferred.trailing_zeros()
++            } else {
++                idle.trailing_zeros()
++            };
+             match self.set.compare_exchange_weak(
+                 idle,
+                 idle & !(1 << index),
+@@ -553,6 +584,7 @@ impl<'a> Searcher<'a> {
+     /// pool returns `None` without taking a count.
+     #[must_use]
+     pub fn search(&mut self, ready: &mut Ready) -> Option<Runnable> {
++        self.idle.domains.refresh(self.index);
+         let workers = self.idle.workers();
+ 
+         // A one-worker pool has no run queue to steal from, and a worker
+@@ -904,9 +936,20 @@ pub mod tests {
+ 
+     impl Idle {
+         /// Wake as [`Idle::kick`] does after its fence, through `targets` in
+-        /// place of the workers' unparkers, in worker order.
+-        pub fn kick_with_targets(&self, targets: &[Unparker]) {
+-            self.kick_fenced(targets, || true);
++        /// place of the workers' unparkers, in worker order, preferring the
++        /// workers in `near`.
++        pub fn kick_with_targets(&self, targets: &[Unparker], near: u64) {
++            self.kick_fenced(targets, || true, || near);
++        }
++
++        /// The workers' last published cache domains.
++        pub const fn domains(&self) -> &Domains {
++            &self.domains
++        }
++
++        /// Replace the workers' cache domains, as a fixture that fakes them.
++        pub fn set_domains(&mut self, domains: Domains) {
++            self.domains = domains;
+         }
+ 
+         /// Whether worker `index` is published in the idle set.
+@@ -1283,6 +1326,42 @@ pub mod tests {
+         release(&pool, &mut readies, tasks);
+     }
+ 
++    /// A claim takes the lowest published worker the caller prefers, or else
++    /// the lowest published worker, and each claimed worker inherits a count.
++    #[test]
++    fn test_claim_prefers_a_near_worker_and_falls_back_to_any() {
++        let pool = pool(4);
++        let readies: Vec<Ready> = (0..4).map(|index| ready(&pool, index)).collect();
++        let mut parked: Vec<Searcher<'_>> =
++            (0..4).map(|index| Searcher::new(&pool, index)).collect();
++        for (searcher, ready) in parked.iter_mut().zip(&readies) {
++            assert_eq!(searcher.prepare_park(ready), Park::Wait);
++        }
++
++        // Unknown topology preserves the lowest-first order.
++        pool.idle()
++            .notify_global_fenced(&pool.idle().unparkers, || 0);
++        assert!(!pool.idle().is_idle(0) && notified(&pool, 0));
++        // Preferred worker three goes before worker one.
++        pool.idle()
++            .notify_global_fenced(&pool.idle().unparkers, || 0b1000);
++        assert!(!pool.idle().is_idle(3) && notified(&pool, 3));
++        assert!(pool.idle().is_idle(1));
++        // An exhausted preferred set falls back to the lowest published bit.
++        pool.idle()
++            .notify_global_fenced(&pool.idle().unparkers, || 0b1000);
++        assert!(!pool.idle().is_idle(1) && notified(&pool, 1));
++        pool.idle()
++            .notify_global_fenced(&pool.idle().unparkers, || 0);
++        assert!(!pool.idle().is_idle(2) && notified(&pool, 2));
++        assert_eq!(pool.idle().search_count(), 4);
++        for searcher in &mut parked {
++            searcher.finish_park();
++            searcher.leave_search();
++        }
++        assert_eq!(pool.idle().search_count(), 0);
++    }
++
+     /// A push that leaves its run queue holding [`KICK`] runnables wakes a
+     /// parked worker, and a lone runnable, even one a spawn queued, which is
+     /// stealable, does not.
+@@ -1701,10 +1780,12 @@ pub mod tests {
+         });
+ 
+         // Worker zero's kick fails its claim, returns the last count, and looks
+-        // again, so it claims worker two.
++        // again, so it claims worker two. The second look reuses the caller's
++        // domain the first looked up.
+         let tasks = enqueue(pool, &mut parts[0].borrow_mut().1, &set, KICK);
+         assert!(!pool.idle().is_idle(2));
+         assert!(notified(pool, 2));
++        assert_eq!(pool.domains().near_calls(), 1);
+ 
+         // Worker two resumes with the count and steals, leaving a clean idle state.
+         let (later, ready, _) = &mut *parts[2].borrow_mut();
+@@ -1763,10 +1844,12 @@ pub mod tests {
+         });
+ 
+         // The push's wake fails its claim, returns the last count, and looks
+-        // again, so it claims worker two.
++        // again, so it claims worker two. The second look reuses the caller's
++        // domain the first looked up.
+         let pushed = push(pool, &set);
+         assert!(!pool.idle().is_idle(2));
+         assert!(notified(pool, 2));
++        assert_eq!(pool.domains().near_calls(), 1);
+ 
+         // Worker two resumes with the count and steals the kicked backlog.
+         let (later, ready, _) = &mut *parts[2].borrow_mut();
+@@ -1910,7 +1993,8 @@ pub mod tests {
+ 
+         // A push's wake claims worker one and runs the hook before it notifies.
+         let before = notifications(unparker);
+-        pool.idle().notify_global_fenced(&pool.idle().unparkers);
++        pool.idle()
++            .notify_global_fenced(&pool.idle().unparkers, || 0);
+ 
+         // The push's notification follows the hook's independent wake and
+         // reaches the new publication, which no wake claimed.
+@@ -1928,7 +2012,8 @@ pub mod tests {
+ 
+         // A fresh claim notifies once and brings one count.
+         let before = notifications(unparker);
+-        pool.idle().notify_global_fenced(&pool.idle().unparkers);
++        pool.idle()
++            .notify_global_fenced(&pool.idle().unparkers, || 0);
+         assert_eq!(notifications(unparker), before + 1);
+         let (searcher, _, _) = &mut *parts[1].borrow_mut();
+         searcher.finish_park();
+@@ -2952,4 +3037,26 @@ mod loom_tests {
+             pushed.clear();
+         });
+     }
++
++    /// Two wakes competing for one preferred bit still claim distinct workers.
++    #[test]
++    fn test_preferred_claim_races_with_another_wake() {
++        loom::model(|| {
++            let parkers: Vec<Parker> = (0..3).map(|_| Parker::new()).collect();
++            let idle = Arc::new(Idle::new(parkers.iter().map(Parker::unparker).collect()));
++            idle.set.store(0b111, Ordering::Relaxed);
++            idle.searching.store(2, Ordering::Relaxed);
++            let other_idle = idle.clone();
++            let other = thread::spawn(move || {
++                assert!(other_idle.claim(0b111, &other_idle.unparkers, 0b100));
++            });
++            assert!(idle.claim(0b111, &idle.unparkers, 0b100));
++            other.join().unwrap();
++            // One claim takes the preferred worker, the other falls back.
++            assert_eq!(idle.set.load(Ordering::Relaxed), 0b010);
++            assert_eq!(idle.searching.load(Ordering::Relaxed), 2);
++            idle.set.store(0, Ordering::Relaxed);
++            idle.searching.store(0, Ordering::Relaxed);
++        });
++    }
+ }
+diff --git a/runtime/src/iouring/sched/mod.rs b/runtime/src/iouring/sched/mod.rs
+index d902a145e2..a84eb26190 100644
+--- a/runtime/src/iouring/sched/mod.rs
++++ b/runtime/src/iouring/sched/mod.rs
+@@ -41,6 +41,11 @@
+ //! of the sleep timers and installed request deadlines limits an idle wait.
+ //! [`sleep`] describes registration, expiry and rescue.
+ 
++// The worker tests opt out of the cache domain preference.
++#[cfg(not(test))]
++mod ccd;
++#[cfg(test)]
++pub(super) mod ccd;
+ pub(super) mod idle;
+ pub(super) mod local;
+ pub(super) mod pool;
+diff --git a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+index dc835939a7..1fa5ef3002 100644
+--- a/runtime/src/iouring/sched/pool.rs
++++ b/runtime/src/iouring/sched/pool.rs
+@@ -739,7 +739,8 @@ pub mod tests {
+     use crate::iouring::{
+         engine::park::tests::notifications,
+         sched::{
+-            idle::Searcher,
++            ccd::Domains,
++            idle::{Park, Searcher},
+             queue::CAPACITY,
+             queues::HALF,
+             task::{
+@@ -836,6 +837,12 @@ pub mod tests {
+             &self.idle
+         }
+ 
++        /// The workers' last published cache domains, as the pool's idle
++        /// state holds them.
++        pub fn domains(&self) -> &Domains {
++            self.idle.domains()
++        }
++
+         /// Steal from the other run queues into worker `index`'s, as
+         /// [`Queues::steal`] does.
+         pub fn steal(
+@@ -877,6 +884,108 @@ pub mod tests {
+         task
+     }
+ 
++    /// A kick looks up the kicker's cache domain only once it finds a parked
++    /// worker to claim.
++    #[test]
++    fn test_kick_without_idle_workers_skips_topology_lookup() {
++        let pool = pool(2);
++        for _ in 0..8 {
++            pool.idle().kick();
++        }
++        assert_eq!(pool.domains().near_calls(), 0);
++
++        let ready = ready(&pool, 1);
++        let mut parked = Searcher::new(&pool, 1);
++        assert_eq!(parked.prepare_park(&ready), Park::Wait);
++        pool.idle().kick();
++        assert_eq!(pool.domains().near_calls(), 1);
++        assert!(!pool.idle().is_idle(1));
++        parked.finish_park();
++        parked.leave_search();
++    }
++
++    /// A check for work that finds none skips the cache domain lookup, though
++    /// a parked worker could be claimed.
++    ///
++    /// Worker zero steals worker two's lone spawn, which leaves nothing
++    /// queued, and returns the last count, so its return checks for work,
++    /// finds none, and leaves worker one parked.
++    #[test]
++    fn test_kick_for_no_work_skips_topology_lookup() {
++        let pool = pool(3);
++        let set = Tasks::new(1);
++        let (mut zero, one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
++        let mut parked = Searcher::new(&pool, 1);
++        assert_eq!(parked.prepare_park(&one), Park::Wait);
++
++        // A lone spawn wakes no one.
++        let (task, runnable) = task(&set);
++        pool.enqueue_spawned(&mut two, runnable);
++        assert_eq!(pool.domains().near_calls(), 0);
++
++        let mut thief = Searcher::new(&pool, 0);
++        let stolen = thief.search(&mut zero).expect("worker zero steals");
++        assert!(zero.is_empty() && two.is_empty());
++        thief.leave_search();
++        assert_eq!(pool.domains().near_calls(), 0);
++        assert!(pool.idle().is_idle(1));
++
++        stolen.discard();
++        parked.finish_park();
++        task.clear();
++    }
++
++    /// A push into the global queue that finds no parked worker skips the
++    /// cache domain lookup.
++    #[test]
++    fn test_global_push_without_idle_workers_skips_topology_lookup() {
++        let pool = pool(2);
++        let set = Tasks::new(1);
++        let task = push(&pool, &set);
++        assert_eq!(pool.domains().near_calls(), 0);
++        pool.pop().unwrap().discard();
++        task.clear();
++    }
++
++    /// A kick claims the parked worker last seen in the kicker's cache domain
++    /// ahead of a lower one seen elsewhere.
++    #[commonware_macros::test_group("miri")]
++    #[test]
++    fn test_kick_prefers_a_parked_worker_in_the_kickers_domain() {
++        let mut pool = pool(4);
++        pool.idle.set_domains(Domains::for_test(4, 0));
++        pool.domains().set(1, Some(1));
++        pool.domains().set(3, Some(0));
++        let readies: Vec<Ready> = (0..4).map(|index| ready(&pool, index)).collect();
++        let mut parked: Vec<Searcher<'_>> = [1, 3]
++            .into_iter()
++            .map(|index| Searcher::new(&pool, index))
++            .collect();
++        for (searcher, index) in parked.iter_mut().zip([1, 3]) {
++            assert_eq!(searcher.prepare_park(&readies[index]), Park::Wait);
++        }
++        pool.idle().kick();
++        assert!(pool.idle().is_idle(1));
++        assert!(!pool.idle().is_idle(3));
++        for searcher in &mut parked {
++            searcher.finish_park();
++            searcher.leave_search();
++        }
++    }
++
++    /// A search publishes the searcher's cache domain.
++    #[test]
++    fn test_search_publishes_the_searchers_domain() {
++        let mut pool = pool(2);
++        pool.idle.set_domains(Domains::for_test(2, 1));
++        assert_eq!(pool.domains().near(), 0);
++        let mut ready = ready(&pool, 1);
++        let mut searcher = Searcher::new(&pool, 1);
++        assert!(searcher.search(&mut ready).is_none());
++        searcher.leave_search();
++        assert_eq!(pool.domains().near(), 0b10);
++    }
++
+     /// A take preserves FIFO order and bounds its share, including the returned runnable.
+     #[test]
+     fn test_take_moves_a_bounded_share_of_the_global_queue() {

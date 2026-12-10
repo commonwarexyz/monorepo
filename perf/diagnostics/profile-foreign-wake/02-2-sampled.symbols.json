@@ -1,0 +1,176 @@
+{
+  "samples": 32,
+  "resolved": 32,
+  "timer_errors": [],
+  "threads": [
+    {
+      "tid": 1020081,
+      "name": "perf-micro",
+      "role": "main",
+      "samples": 16,
+      "overruns": 0
+    },
+    {
+      "tid": 1020082,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 16,
+      "overruns": 0
+    },
+    {
+      "tid": 1020083,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 0,
+      "overruns": 0
+    }
+  ],
+  "functions": [
+    [
+      "__aarch64_cas1_acq",
+      5
+    ],
+    [
+      "commonware_runtime::iouring::sched::task::waker_wake",
+      5
+    ],
+    [
+      "__aarch64_ldadd1_rel",
+      5
+    ],
+    [
+      "<std::sync::mpmc::waker::SyncWaker>::notify",
+      5
+    ],
+    [
+      "<commonware_runtime::iouring::sched::pool::Pool>::has_global",
+      1
+    ],
+    [
+      "__aarch64_ldadd8_rel",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::runtime::Worker>::callbacks",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::sched::local::Local>::is_ready",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::sched::queues::Global>::take::<<commonware_runtime::iouring::sched::pool::Pool>::take::{closure#0}>",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::sched::idle::Idle>::notify_global",
+      1
+    ],
+    [
+      "__aarch64_cas8_acq_rel",
+      1
+    ],
+    [
+      "<std::sys::pal::unix::time::Timespec>::sub_timespec",
+      1
+    ],
+    [
+      "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+      1
+    ],
+    [
+      "__aarch64_cas8_acq",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::sched::task::Runnable>::push_global",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::sched::task::Runnable>::poll",
+      1
+    ]
+  ],
+  "functions_by_role": {
+    "main": [
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        4
+      ],
+      [
+        "__aarch64_cas1_acq",
+        3
+      ],
+      [
+        "<commonware_runtime::iouring::sched::pool::Pool>::has_global",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::runtime::Worker>::callbacks",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::sched::local::Local>::is_ready",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::sched::queues::Global>::take::<<commonware_runtime::iouring::sched::pool::Pool>::take::{closure#0}>",
+        1
+      ],
+      [
+        "<std::sys::pal::unix::time::Timespec>::sub_timespec",
+        1
+      ],
+      [
+        "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+        1
+      ],
+      [
+        "__aarch64_cas8_acq",
+        1
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::sched::task::Runnable>::poll",
+        1
+      ]
+    ],
+    "other": [
+      [
+        "commonware_runtime::iouring::sched::task::waker_wake",
+        5
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        4
+      ],
+      [
+        "__aarch64_cas1_acq",
+        2
+      ],
+      [
+        "__aarch64_ldadd8_rel",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::sched::idle::Idle>::notify_global",
+        1
+      ],
+      [
+        "__aarch64_cas8_acq_rel",
+        1
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::sched::task::Runnable>::push_global",
+        1
+      ]
+    ]
+  }
+}

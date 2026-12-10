@@ -1,0 +1,16 @@
+{
+  "binaries": [
+    "/workspace/perf/diagnostics/profile-smoke/probe-pie"
+  ],
+  "sha256": [
+    "a23648b279809f8b359e7a2cd4debedafaad89be8ecaca291b62a3a5fc664035"
+  ],
+  "argv": [],
+  "cpus": [
+    0,
+    1
+  ],
+  "period_us": 20000,
+  "stock_direction": null,
+  "runs": []
+}

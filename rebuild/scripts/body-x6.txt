@@ -1,0 +1,11 @@
+The last return of a search count hands on the duty of the kicks and
+looks that saw the count. A push that saw it skipped its kick only for
+a backlog a steal can take, and a parked worker that saw it skipped its
+last look only at the run queues, so the return owes a wake only for a
+global runnable or a stealable backlog. A worker woken for nothing only
+searches and parks again. Every last return now checks for that work
+after its fence, through Idle::kick_if and Queues::has_work, and wakes
+a worker only if it finds some. The check reads the global queue's
+length before the run queues, so a zero carries the share the take
+that left it queued. The park's global branch leaves out the one global
+runnable the worker goes to take.

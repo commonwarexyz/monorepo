@@ -1,0 +1,108 @@
+{
+  "samples": 26,
+  "resolved": 26,
+  "timer_errors": [],
+  "threads": [
+    {
+      "tid": 1020094,
+      "name": "perf-micro",
+      "role": "main",
+      "samples": 13,
+      "overruns": 0
+    },
+    {
+      "tid": 1020095,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 13,
+      "overruns": 0
+    },
+    {
+      "tid": 1020096,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 0,
+      "overruns": 0
+    }
+  ],
+  "functions": [
+    [
+      "__aarch64_ldadd1_rel",
+      8
+    ],
+    [
+      "__aarch64_cas1_acq",
+      6
+    ],
+    [
+      "commonware_runtime::iouring::task::waker_wake",
+      5
+    ],
+    [
+      "__aarch64_cas8_acq_rel",
+      2
+    ],
+    [
+      "<std::sync::mpmc::waker::SyncWaker>::notify",
+      2
+    ],
+    [
+      "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::task::Runnable>::push_global",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::task::Runnable>::poll",
+      1
+    ]
+  ],
+  "functions_by_role": {
+    "main": [
+      [
+        "__aarch64_ldadd1_rel",
+        6
+      ],
+      [
+        "__aarch64_cas8_acq_rel",
+        2
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        2
+      ],
+      [
+        "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+        1
+      ],
+      [
+        "__aarch64_cas1_acq",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::task::Runnable>::poll",
+        1
+      ]
+    ],
+    "other": [
+      [
+        "__aarch64_cas1_acq",
+        5
+      ],
+      [
+        "commonware_runtime::iouring::task::waker_wake",
+        5
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        2
+      ],
+      [
+        "<commonware_runtime::iouring::task::Runnable>::push_global",
+        1
+      ]
+    ]
+  }
+}

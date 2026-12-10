@@ -1,0 +1,14 @@
+A batch's time per poll, which the deadline cap divides by, was measured
+only by batches that polled their full paced size. A worker whose every
+batch a recurring deadline caps therefore never refreshed it, and kept
+the estimate from before its polls changed length. Every batch that its
+limit ends, the paced size or the cap, is now timed from the latest
+service pass, and gives the time per poll from the polls it made. Only a
+batch that polled its full size still rescales the size. A batch that
+ran out of work or the backlog slice reads no clock, as before.
+
+The cap's test counts lateness in the requeuing task's polls that start
+at or after each deadline before the wake, rather than in time, so a
+slow or preempted host, which stretches polls and batches alike, leaves
+it alone: its median is one poll with the cap and 24 without, against a
+bound of six.

@@ -1,0 +1,120 @@
+{
+  "samples": 26,
+  "resolved": 26,
+  "timer_errors": [],
+  "threads": [
+    {
+      "tid": 1020122,
+      "name": "perf-micro",
+      "role": "main",
+      "samples": 13,
+      "overruns": 0
+    },
+    {
+      "tid": 1020123,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 13,
+      "overruns": 0
+    },
+    {
+      "tid": 1020124,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 0,
+      "overruns": 0
+    }
+  ],
+  "functions": [
+    [
+      "__aarch64_cas1_acq",
+      8
+    ],
+    [
+      "commonware_runtime::iouring::task::waker_wake",
+      6
+    ],
+    [
+      "__aarch64_ldadd1_rel",
+      3
+    ],
+    [
+      "<std::sync::mpmc::waker::SyncWaker>::notify",
+      3
+    ],
+    [
+      "__aarch64_cas8_acq_rel",
+      2
+    ],
+    [
+      "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::runtime::Worker>::callbacks",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::runtime::Worker>::take_global",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::task::Runnable>::push_global",
+      1
+    ]
+  ],
+  "functions_by_role": {
+    "main": [
+      [
+        "__aarch64_cas1_acq",
+        6
+      ],
+      [
+        "__aarch64_cas8_acq_rel",
+        2
+      ],
+      [
+        "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::runtime::Worker>::callbacks",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::runtime::Worker>::take_global",
+        1
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        1
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        1
+      ]
+    ],
+    "other": [
+      [
+        "commonware_runtime::iouring::task::waker_wake",
+        6
+      ],
+      [
+        "__aarch64_cas1_acq",
+        2
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        2
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        2
+      ],
+      [
+        "<commonware_runtime::iouring::task::Runnable>::push_global",
+        1
+      ]
+    ]
+  }
+}

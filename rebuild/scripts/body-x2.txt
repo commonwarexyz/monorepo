@@ -1,0 +1,8 @@
+Remove the hand-over: a steal publishes its whole share in the thief's
+run queue again, and the thief pops it like any queued runnable. This
+removes Shift's held runnable and its offer before callbacks or an
+unwind, Look::Stole, the catch_unwind around the drive loop, and the
+split of the catch-up after a search. A runnable stolen alone is
+published unmarked, so no other thief can take it before the thief's
+poll, and the gated last return reads it in the thief's run queue as
+no stealable work.

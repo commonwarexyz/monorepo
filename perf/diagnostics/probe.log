@@ -1,0 +1,28 @@
+syscall numbers futex=98 waitv=449 wake=454 wait=455 requeue=456 perf_event_open=241
+futex 449 waitv mismatch ret=-1 errno=38 (Function not implemented)
+futex 454 wake no waiter ret=-1 errno=38 (Function not implemented)
+futex 455 wait mismatch ret=-1 errno=38 (Function not implemented)
+futex 455 wait matching with bounded timeout ret=-1 errno=38 (Function not implemented)
+futex 456 requeue mismatch ret=-1 errno=38 (Function not implemented)
+legacy futex WAIT_BITSET mismatch ret=-1 errno=11 (Resource temporarily unavailable)
+legacy futex WAIT_BITSET matching with bounded timeout ret=-1 errno=110 (Connection timed out)
+legacy futex WAKE_BITSET no waiter ret=0
+io_uring_setup default ret=3
+io_uring_setup runtime flags ret=3
+ring flags=0x113000 features=0x3ffff sq_entries=8 cq_entries=16
+io_uring_register PROBE ret=0
+probe opcodes: 51=supported 52=supported 53=supported
+io_uring_enter submit exact-match FUTEX_WAIT ret=1
+legacy wake wrong bitset against ring wait ret=0
+legacy wake matching bitset against ring wait ret=1
+io_uring_enter GETEVENTS | NO_IOWAIT, min_complete=0 ret=0
+CQ tail=1 user_data=1234 res=0
+perf_event_open task-clock self user only ret=-1 errno=1 (Operation not permitted)
+perf_event_open task-clock self user + kernel ret=-1 errno=1 (Operation not permitted)
+perf_event_open task-clock CPU 0 all tasks ret=-1 errno=1 (Operation not permitted)
+perf_event_open cpu-cycles self user only ret=-1 errno=1 (Operation not permitted)
+perf_event_open cpu-cycles self user + kernel ret=-1 errno=1 (Operation not permitted)
+perf_event_open cpu-cycles CPU 0 all tasks ret=-1 errno=1 (Operation not permitted)
+perf_event_open instructions self user only ret=-1 errno=1 (Operation not permitted)
+perf_event_open instructions self user + kernel ret=-1 errno=1 (Operation not permitted)
+perf_event_open instructions CPU 0 all tasks ret=-1 errno=1 (Operation not permitted)

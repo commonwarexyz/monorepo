@@ -1,0 +1,45 @@
+{
+  "samples": 44,
+  "resolved": 44,
+  "timer_errors": [],
+  "threads": [
+    {
+      "tid": 1020039,
+      "name": "probe-pie",
+      "role": "main",
+      "samples": 22,
+      "overruns": 0
+    },
+    {
+      "tid": 1020040,
+      "name": "iouring-pool-1",
+      "role": "pool-worker",
+      "samples": 22,
+      "overruns": 0
+    }
+  ],
+  "functions": [
+    [
+      "main_hot",
+      22
+    ],
+    [
+      "worker_hot",
+      22
+    ]
+  ],
+  "functions_by_role": {
+    "main": [
+      [
+        "main_hot",
+        22
+      ]
+    ],
+    "pool-worker": [
+      [
+        "worker_hot",
+        22
+      ]
+    ]
+  }
+}

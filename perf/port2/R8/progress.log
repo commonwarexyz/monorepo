@@ -1,0 +1,10 @@
+[2026-12-10T07:43:33Z] Starting R8
+R8 initial plan — 3 cells, 8 distinct arms, 456 processes, about 14 min
+R8 all cells extended — 3 cells, 8 distinct arms, 456 processes, about 14 min
+[2026-12-10T07:43:36Z] Starting R8
+R8 initial plan — 3 cells, 8 distinct arms, 456 processes, about 14 min
+R8 all cells extended — 3 cells, 8 distinct arms, 456 processes, about 14 min
+R8 1/3 offload-burst-j-w2 18 blocks
+R8 2/3 offload-burst-j-w4 18 blocks
+R8 3/3 offload-burst-j-w8 18 blocks
+R8 report — /workspace/perf/port2/R8/summary.md (3 cells, 57 ratios, 24 secondary rows)

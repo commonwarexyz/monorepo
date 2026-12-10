@@ -1,0 +1,6 @@
+[2026-12-10T03:59:10Z] Starting R5-ping4-v2
+R5-ping4-v2 initial plan — 2 cells, 5 distinct arms, 170 processes, about 5 min
+R5-ping4-v2 all cells extended — 2 cells, 5 distinct arms, 170 processes, about 5 min
+R5-ping4-v2 1/2 ping4-v2-w4 16 blocks
+R5-ping4-v2 2/2 ping4-v2-w8 16 blocks
+R5-ping4-v2 report — /workspace/perf/port2/R5/ping4-v2/summary.md (2 cells, 20 ratios, 10 secondary rows)

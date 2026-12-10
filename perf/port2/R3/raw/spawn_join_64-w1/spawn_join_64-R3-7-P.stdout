@@ -1,0 +1,1 @@
+{"metric":"ns/op","value":1473.140934,"case":"spawn_join_64","operation":"task","ops":524288,"iterations":8192,"elapsed_ns":772350114}

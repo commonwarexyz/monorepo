@@ -1,0 +1,5 @@
+unset RUSTC_WRAPPER
+export PATH=/usr/local/cargo/bin:/home/dale/.local/bin:/usr/local/bin:/usr/bin:/bin
+export CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup
+export CARGO_TARGET_DIR=/tmp/port2-astra-loom/target-x1
+ulimit -c 0

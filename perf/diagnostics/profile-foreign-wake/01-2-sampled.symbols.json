@@ -1,0 +1,128 @@
+{
+  "samples": 26,
+  "resolved": 26,
+  "timer_errors": [],
+  "threads": [
+    {
+      "tid": 1020064,
+      "name": "perf-micro",
+      "role": "main",
+      "samples": 13,
+      "overruns": 0
+    },
+    {
+      "tid": 1020065,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 13,
+      "overruns": 0
+    },
+    {
+      "tid": 1020066,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 0,
+      "overruns": 0
+    }
+  ],
+  "functions": [
+    [
+      "<std::sync::mpmc::waker::SyncWaker>::notify",
+      6
+    ],
+    [
+      "__aarch64_ldadd1_rel",
+      5
+    ],
+    [
+      "__aarch64_cas1_acq",
+      5
+    ],
+    [
+      "commonware_runtime::iouring::sched::task::waker_wake",
+      4
+    ],
+    [
+      "<commonware_runtime::iouring::sched::task::Runnable>::poll",
+      1
+    ],
+    [
+      "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+      1
+    ],
+    [
+      "__aarch64_cas8_acq_rel",
+      1
+    ],
+    [
+      "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::recv",
+      1
+    ],
+    [
+      "__aarch64_ldadd8_rel",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::runtime::Runner as commonware_runtime::Runner>::start::<perf_micro::foreign_wake::measure<commonware_runtime::iouring::runtime::Runner, perf_micro::iouring_runner>::{closure#0}, perf_micro::foreign_wake::measure<commonware_runtime::iouring::runtime::Runner, perf_micro::iouring_runner>::{closure#0}::{closure#0}>",
+      1
+    ]
+  ],
+  "functions_by_role": {
+    "main": [
+      [
+        "__aarch64_cas1_acq",
+        4
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        3
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        2
+      ],
+      [
+        "<commonware_runtime::iouring::sched::task::Runnable>::poll",
+        1
+      ],
+      [
+        "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        1
+      ],
+      [
+        "__aarch64_cas8_acq_rel",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::runtime::Runner as commonware_runtime::Runner>::start::<perf_micro::foreign_wake::measure<commonware_runtime::iouring::runtime::Runner, perf_micro::iouring_runner>::{closure#0}, perf_micro::foreign_wake::measure<commonware_runtime::iouring::runtime::Runner, perf_micro::iouring_runner>::{closure#0}::{closure#0}>",
+        1
+      ]
+    ],
+    "other": [
+      [
+        "commonware_runtime::iouring::sched::task::waker_wake",
+        4
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        3
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        3
+      ],
+      [
+        "__aarch64_cas1_acq",
+        1
+      ],
+      [
+        "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::recv",
+        1
+      ],
+      [
+        "__aarch64_ldadd8_rel",
+        1
+      ]
+    ]
+  }
+}

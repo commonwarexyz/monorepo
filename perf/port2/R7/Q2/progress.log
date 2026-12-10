@@ -1,0 +1,33 @@
+[2026-12-10T05:43:05Z] Starting R7-Q2
+R7-Q2 initial plan — 26 cells, 9 distinct arms, 3042 processes, about 85 min
+R7-Q2 all cells extended — 26 cells, 9 distinct arms, 4446 processes, about 125 min
+[2026-12-10T05:44:05Z] Starting R7-Q2
+R7-Q2 initial plan — 26 cells, 9 distinct arms, 3042 processes, about 85 min
+R7-Q2 all cells extended — 26 cells, 9 distinct arms, 4446 processes, about 125 min
+R7-Q2 1/26 foreign17-w2 12 blocks
+R7-Q2 2/26 foreign17-w4 12 blocks
+R7-Q2 3/26 foreign17-w8 12 blocks
+R7-Q2 4/26 foreign17-j-w2 12 blocks
+R7-Q2 5/26 foreign17-j-w4 12 blocks
+R7-Q2 6/26 foreign17-j-w8 12 blocks
+R7-Q2 7/26 foreign17-p10-j-w2 12 blocks
+R7-Q2 8/26 foreign17-p10-j-w4 12 blocks
+R7-Q2 9/26 foreign17-p10-j-w8 12 blocks
+R7-Q2 10/26 foreign17-p30-w4 12 blocks
+R7-Q2 11/26 foreign17-p30-w8 12 blocks
+R7-Q2 12/26 foreign1-w2 12 blocks
+R7-Q2 13/26 foreign1-w8 12 blocks
+R7-Q2 14/26 foreign17-1pw-w4 12 blocks
+R7-Q2 15/26 foreign17-1pw-w8 12 blocks
+R7-Q2 16/26 skewed-w2 12 blocks
+R7-Q2 17/26 skewed-w4 12 blocks
+R7-Q2 18/26 skewed-w8 12 blocks
+R7-Q2 19/26 spawn-w2 12 blocks
+R7-Q2 20/26 spawn-w8 12 blocks
+R7-Q2 21/26 codec-stream-20k-10-w2 12 blocks
+R7-Q2 22/26 codec-stream-20k-10-w8 12 blocks
+R7-Q2 23/26 fan-out-w4 12 blocks
+R7-Q2 24/26 global-transfer-w4 18 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R7-Q2 25/26 yield-w1 12 blocks
+R7-Q2 26/26 self_wake_1-w1 12 blocks
+R7-Q2 report — /workspace/perf/port2/R7/Q2/summary.md (26 cells, 572 ratios, 234 secondary rows)

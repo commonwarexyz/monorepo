@@ -1,0 +1,1 @@
+{"metric":"ns/op","value":364.296042,"case":"foreign_wake_64","operation":"handoff","ops":786432,"iterations":12,"elapsed_ns":286494065}

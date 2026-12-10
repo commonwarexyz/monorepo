@@ -1,0 +1,18 @@
+A worker with queued work polls it before it checks the global queue
+again, so while it stays busy, whatever its take leaves there waits
+for that check unless another worker takes it first. When the global
+queue interval is above 1 and the run queue holds two or more
+runnables, such a take aims for four runnables, as far as the global
+queue, the run queue's room and its half cap allow, spreading a burst
+over the workers that look instead of draining it one runnable per
+interval. A run queue holding a single runnable, often a task that
+requeued itself, keeps the even share, since the extras would wait
+for that one task's whole next poll. At an interval of 1 the worker
+checks before every pick, so its take keeps the even share.
+
+
+Rebased onto the time-paced global checks: a forced take while recent
+polls were long, by a worker whose run queue holds at most one runnable,
+still takes only the runnable it polls next, and every other take aims
+for the busy share as above. Global::take reads the run queue's length
+for it from the same head snapshot as its room.

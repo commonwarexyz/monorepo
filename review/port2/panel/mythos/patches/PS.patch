@@ -1,0 +1,43 @@
+diff -ru a/runtime/src/iouring/runtime.rs b/runtime/src/iouring/runtime.rs
+--- a/runtime/src/iouring/runtime.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/runtime.rs	2026-12-09 20:57:51.860187499 +0000
+@@ -1700,6 +1700,9 @@
+         // loop polls the root for the wakes that such a poll relies on.
+         let _root = RootWaker::install(root_waker);
+ 
++        // PROTOTYPE S: polls in the next batch.
++        let mut batch = BATCH_SIZE as u64;
++
+         loop {
+             if self.panics.failed() {
+                 return None;
+@@ -1714,10 +1717,13 @@
+                 // pace however long each poll runs.
+                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
+ 
+-                for _ in 0..BATCH_SIZE {
++                let batch_started = Instant::now();
++                let mut polled = 0u64;
++                for _ in 0..batch {
+                     let Some(runnable) = self.next_runnable(shift) else {
+                         break;
+                     };
++                    polled += 1;
+ 
+                     // User code can wake a backlog and wait for a peer to run it.
+                     // Return the count so those wakes can kick a parked peer.
+@@ -1748,6 +1754,14 @@
+                         break;
+                     }
+                 }
++
++                // PROTOTYPE S: shrink at once, grow at most twofold.
++                if polled != 0 {
++                    const TURN_NS: u64 = 500_000;
++                    let elapsed = (batch_started.elapsed().as_nanos() as u64).max(1);
++                    let next = ((polled * TURN_NS + elapsed / 2) / elapsed).min(2 * batch);
++                    batch = next.clamp(1, BATCH_SIZE as u64);
++                }
+             }
+ 
+             // The root has no runnable. Its flag also records notifications

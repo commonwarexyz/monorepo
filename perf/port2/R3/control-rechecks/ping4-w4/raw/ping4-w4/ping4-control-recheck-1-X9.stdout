@@ -1,0 +1,1 @@
+{"case":"ping4","cpu_ns_per_op":426.87063741904035,"elapsed_ns":1500007100,"involuntary_ctx_switches_per_op":1.423528477260129e-6,"metric":"ns/op","ns_per_round_trip":427.05671842806015,"operations":14049596,"ops_per_sec":9366352.99926247,"pairs":4,"ring_size":1024,"value":106.76514114711911,"voluntary_ctx_switches_per_op":7.117642386300645e-8,"workers":4}

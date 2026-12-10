@@ -1,0 +1,45 @@
+[2026-12-09T22:40:05Z] Starting R1
+R1 initial plan — 41 cells, 8 arms, 3608 processes, about 104 min
+R1 all cells extended — 41 cells, 8 arms, 4264 processes, about 123 min
+R1 1/41 spawn-w2 10 blocks
+R1 2/41 spawn-w4 10 blocks
+R1 3/41 spawn-w8 10 blocks
+R1 4/41 skewed-w2 10 blocks
+R1 5/41 skewed-w4 10 blocks
+R1 6/41 skewed-w8 10 blocks
+R1 7/41 skewed-22-w2 10 blocks
+R1 8/41 skewed-22-w4 10 blocks
+R1 9/41 skewed-22-w8 10 blocks
+R1 10/41 spawnmany-w2 10 blocks
+R1 11/41 spawnmany-w4 10 blocks
+R1 12/41 spawnmany-w8 10 blocks
+R1 13/41 foreign17-w2 10 blocks
+R1 14/41 foreign17-w4 10 blocks
+R1 15/41 foreign17-w8 10 blocks
+R1 16/41 foreign1-w2 10 blocks
+R1 17/41 foreign1-w4 10 blocks
+R1 18/41 foreign1-w8 10 blocks
+R1 19/41 foreign17-1pw-w2 10 blocks
+R1 20/41 foreign17-1pw-w4 10 blocks
+R1 21/41 foreign17-1pw-w8 10 blocks
+R1 22/41 sparse-lone-50-w2 10 blocks
+R1 23/41 sparse-lone-50-w4 10 blocks
+R1 24/41 sparse-lone-50-w8 10 blocks
+R1 25/41 sparse-lone-1000-w2 10 blocks
+R1 26/41 sparse-lone-1000-w4 10 blocks
+R1 27/41 sparse-lone-1000-w8 10 blocks
+R1 28/41 sparse-lone-50-busy-w2 10 blocks
+R1 29/41 sparse-lone-50-busy-w4 10 blocks
+R1 30/41 sparse-lone-50-busy-w8 10 blocks
+R1 31/41 broadcast-n-16-w2 10 blocks
+R1 32/41 broadcast-n-16-w4 10 blocks
+R1 33/41 broadcast-n-16-w8 10 blocks
+R1 34/41 ping4-w2 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R1 35/41 ping4-w4 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R1 36/41 ping4-w8 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R1 37/41 fan-out-w4 10 blocks
+R1 38/41 spawn_join_1-w1 10 blocks
+R1 39/41 spawn_join_64-w1 10 blocks
+R1 40/41 self_wake_1-w1 10 blocks
+R1 41/41 yield-w1 10 blocks
+R1 report — /workspace/perf/port2/R1/summary.md (41 cells, 820 ratios, 328 secondary rows)

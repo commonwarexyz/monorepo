@@ -1,0 +1,607 @@
+{
+  "directory": "profile-foreign-wake",
+  "argv": [
+    "foreign_wake_64"
+  ],
+  "cpus": [
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "period_us": 20000,
+  "operation_field": "ops",
+  "scope": "Userspace leaf PCs, including syscall return sites. Resource accounting and sampling include full process startup and teardown. CPU estimates apportion process user plus system CPU across captured PCs; sparse, unresolved or coalesced samples can distort the estimate.",
+  "arms": [
+    {
+      "binary": "/workspace/perf/frozen-micro/A-7d01f03b8f3859e2a17ac214a5a1aa7f460c2b85/target/release/perf-micro",
+      "sha256": "1fd161f1c9c69180cdcb169655e82035e6119d77942a20978227a5c1c05035f2",
+      "plain": {
+        "runs": 5,
+        "operations": 3932160,
+        "median_user_ns_per_op": 781.8260192871095,
+        "median_system_ns_per_op": 0.0,
+        "median_process_cpu_ns_per_op": 781.8260192871095
+      },
+      "sampled": {
+        "runs": 5,
+        "operations": 3932160,
+        "median_user_ns_per_op": 767.9519653320312,
+        "median_system_ns_per_op": 0.0,
+        "median_process_cpu_ns_per_op": 767.9519653320312
+      },
+      "samples": 140,
+      "resolved_samples": 140,
+      "resolved_pct": 100.0,
+      "timer_overruns": 0,
+      "samples_per_million_ops": 35.603841145833336,
+      "samples_by_role": {
+        "main": 71,
+        "other": 69
+      },
+      "paired_perturbation": {
+        "wall_s": {
+          "pairs": 5,
+          "plain_median": 0.3139729989998159,
+          "sampled_median": 0.3139463509996858,
+          "paired_median_change_pct": -0.007684799345153426
+        },
+        "benchmark_value": {
+          "pairs": 5,
+          "plain_median": 390.197488,
+          "sampled_median": 383.150354,
+          "paired_median_change_pct": -1.8060428928235561
+        },
+        "process_cpu_ns_per_op": {
+          "pairs": 5,
+          "plain_median": 781.8260192871095,
+          "sampled_median": 767.9519653320312,
+          "paired_median_change_pct": -1.7745705070968287
+        }
+      },
+      "raw_resolved_leaves_by_role": {
+        "main": [
+          [
+            "__aarch64_cas1_acq",
+            25
+          ],
+          [
+            "__aarch64_ldadd1_rel",
+            13
+          ],
+          [
+            "__aarch64_cas8_acq_rel",
+            8
+          ],
+          [
+            "<std::sync::mpmc::waker::SyncWaker>::notify",
+            6
+          ],
+          [
+            "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+            5
+          ],
+          [
+            "<commonware_runtime::iouring::runtime::Worker>::take_global",
+            4
+          ],
+          [
+            "<commonware_runtime::iouring::runtime::Local>::is_ready",
+            3
+          ],
+          [
+            "<commonware_runtime::iouring::task::Runnable>::poll",
+            3
+          ],
+          [
+            "__aarch64_ldadd8_relax",
+            1
+          ],
+          [
+            "commonware_runtime::iouring::task::waker_clone",
+            1
+          ],
+          [
+            "_dl_mcount_wrapper",
+            1
+          ],
+          [
+            "<commonware_runtime::iouring::runtime::Worker>::callbacks",
+            1
+          ]
+        ],
+        "other": [
+          [
+            "__aarch64_cas1_acq",
+            22
+          ],
+          [
+            "commonware_runtime::iouring::task::waker_wake",
+            16
+          ],
+          [
+            "__aarch64_ldadd1_rel",
+            15
+          ],
+          [
+            "<std::sync::mpmc::waker::SyncWaker>::notify",
+            7
+          ],
+          [
+            "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::recv",
+            3
+          ],
+          [
+            "<commonware_runtime::iouring::task::Runnable>::push_global",
+            3
+          ],
+          [
+            "<commonware_runtime::iouring::task::Runnable>::schedule",
+            1
+          ],
+          [
+            "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+            1
+          ],
+          [
+            "<alloc::collections::vec_deque::VecDeque<commonware_runtime::iouring::task::Runnable> as alloc::collections::vec_deque::spec_extend::SpecExtend<commonware_runtime::iouring::task::Runnable, core::iter::sources::once::Once<commonware_runtime::iouring::task::Runnable>>>::spec_extend",
+            1
+          ]
+        ]
+      },
+      "unresolved_leaves_by_role": {
+        "main": [],
+        "other": []
+      },
+      "sampled_process_cpu_ns_per_captured_sample": 21219250.000000015
+    },
+    {
+      "binary": "/workspace/perf/frozen-micro/B-3f287b97a39f13f99e1389ad46f2a239439f6b38/target/release/perf-micro",
+      "sha256": "123bcf9b6b53cc9b9a9e2571719787eb6e14533711e2712225566d4e275a1528",
+      "sampled": {
+        "runs": 5,
+        "operations": 3932160,
+        "median_user_ns_per_op": 781.1800638834637,
+        "median_system_ns_per_op": 0.0,
+        "median_process_cpu_ns_per_op": 781.1800638834637
+      },
+      "plain": {
+        "runs": 5,
+        "operations": 3932160,
+        "median_user_ns_per_op": 766.162872314455,
+        "median_system_ns_per_op": 0.0,
+        "median_process_cpu_ns_per_op": 766.162872314455
+      },
+      "samples": 146,
+      "resolved_samples": 146,
+      "resolved_pct": 100.0,
+      "timer_overruns": 0,
+      "samples_per_million_ops": 37.129720052083336,
+      "samples_by_role": {
+        "main": 73,
+        "other": 73
+      },
+      "paired_perturbation": {
+        "wall_s": {
+          "pairs": 5,
+          "plain_median": 0.31395474300006754,
+          "sampled_median": 0.3139740660008101,
+          "paired_median_change_pct": -0.004066828058235661
+        },
+        "benchmark_value": {
+          "pairs": 5,
+          "plain_median": 382.350466,
+          "sampled_median": 389.818103,
+          "paired_median_change_pct": 2.784813319371393
+        },
+        "process_cpu_ns_per_op": {
+          "pairs": 5,
+          "plain_median": 766.162872314455,
+          "sampled_median": 781.1800638834637,
+          "paired_median_change_pct": 2.7929249915922716
+        }
+      },
+      "raw_resolved_leaves_by_role": {
+        "main": [
+          [
+            "__aarch64_ldadd1_rel",
+            15
+          ],
+          [
+            "__aarch64_cas1_acq",
+            14
+          ],
+          [
+            "<std::sync::mpmc::waker::SyncWaker>::notify",
+            13
+          ],
+          [
+            "<commonware_runtime::iouring::sched::task::Runnable>::poll",
+            7
+          ],
+          [
+            "__aarch64_cas8_acq_rel",
+            4
+          ],
+          [
+            "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+            4
+          ],
+          [
+            "<commonware_runtime::iouring::sched::local::Local>::is_ready",
+            3
+          ],
+          [
+            "<commonware_runtime::iouring::sched::queues::Global>::take::<<commonware_runtime::iouring::sched::pool::Pool>::take::{closure#0}>",
+            3
+          ],
+          [
+            "<commonware_runtime::iouring::runtime::Runner as commonware_runtime::Runner>::start::<perf_micro::foreign_wake::measure<commonware_runtime::iouring::runtime::Runner, perf_micro::iouring_runner>::{closure#0}, perf_micro::foreign_wake::measure<commonware_runtime::iouring::runtime::Runner, perf_micro::iouring_runner>::{closure#0}::{closure#0}>",
+            2
+          ],
+          [
+            "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+            1
+          ],
+          [
+            "<commonware_runtime::iouring::sched::pool::Pool>::has_global",
+            1
+          ],
+          [
+            "<commonware_runtime::iouring::runtime::Worker>::callbacks",
+            1
+          ],
+          [
+            "<std::sys::pal::unix::time::Timespec>::sub_timespec",
+            1
+          ],
+          [
+            "__aarch64_cas8_acq",
+            1
+          ],
+          [
+            "commonware_runtime::iouring::sched::task::waker_clone",
+            1
+          ],
+          [
+            "<commonware_runtime::iouring::sched::task::Cell<<commonware_runtime::utils::handle::Handle<()>>::init<perf_micro::foreign_wake::ForeignWake>::{closure#0}>>::poll",
+            1
+          ],
+          [
+            "<commonware_runtime::iouring::sched::queue::Owner<commonware_runtime::iouring::sched::task::Runnable>>::push_batch::<alloc::collections::vec_deque::drain::Drain<commonware_runtime::iouring::sched::task::Runnable>>",
+            1
+          ]
+        ],
+        "other": [
+          [
+            "__aarch64_cas1_acq",
+            21
+          ],
+          [
+            "commonware_runtime::iouring::sched::task::waker_wake",
+            17
+          ],
+          [
+            "__aarch64_ldadd1_rel",
+            12
+          ],
+          [
+            "<std::sync::mpmc::waker::SyncWaker>::notify",
+            8
+          ],
+          [
+            "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::recv",
+            4
+          ],
+          [
+            "atomic_compare_exchange_weak<usize>",
+            3
+          ],
+          [
+            "__aarch64_ldadd8_rel",
+            2
+          ],
+          [
+            "<commonware_runtime::iouring::sched::idle::Idle>::notify_global",
+            2
+          ],
+          [
+            "<commonware_runtime::iouring::sched::task::Runnable>::push_global",
+            2
+          ],
+          [
+            "__aarch64_cas8_acq_rel",
+            1
+          ],
+          [
+            "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+            1
+          ]
+        ]
+      },
+      "unresolved_leaves_by_role": {
+        "main": [],
+        "other": []
+      },
+      "sampled_process_cpu_ns_per_captured_sample": 21143876.712328754
+    }
+  ],
+  "symbol_deltas_by_role": {
+    "main": [
+      {
+        "function": "__aarch64_cas1_acq",
+        "a_samples": 25,
+        "b_samples": 14,
+        "a_samples_per_million_ops": 6.357828776041667,
+        "b_samples_per_million_ops": 3.5603841145833335,
+        "b_minus_a_samples_per_million_ops": -2.7974446614583335,
+        "a_estimated_cpu_ns_per_op": 134.90835825602224,
+        "b_estimated_cpu_ns_per_op": 75.28032276728378,
+        "b_minus_a_estimated_cpu_ns_per_op": -59.62803548873846
+      },
+      {
+        "function": "<std::sync::mpmc::waker::SyncWaker>::notify",
+        "a_samples": 6,
+        "b_samples": 13,
+        "a_samples_per_million_ops": 1.52587890625,
+        "b_samples_per_million_ops": 3.3060709635416665,
+        "b_minus_a_samples_per_million_ops": 1.7801920572916665,
+        "a_estimated_cpu_ns_per_op": 32.378005981445334,
+        "b_estimated_cpu_ns_per_op": 69.90315685533493,
+        "b_minus_a_estimated_cpu_ns_per_op": 37.525150873889594
+      },
+      {
+        "function": "<commonware_runtime::iouring::runtime::Worker>::take_global",
+        "a_samples": 4,
+        "b_samples": 0,
+        "a_samples_per_million_ops": 1.0172526041666667,
+        "b_samples_per_million_ops": 0.0,
+        "b_minus_a_samples_per_million_ops": -1.0172526041666667,
+        "a_estimated_cpu_ns_per_op": 21.585337320963557,
+        "b_estimated_cpu_ns_per_op": 0.0,
+        "b_minus_a_estimated_cpu_ns_per_op": -21.585337320963557
+      },
+      {
+        "function": "<commonware_runtime::iouring::sched::task::Runnable>::poll",
+        "a_samples": 3,
+        "b_samples": 7,
+        "a_samples_per_million_ops": 0.762939453125,
+        "b_samples_per_million_ops": 1.7801920572916667,
+        "b_minus_a_samples_per_million_ops": 1.0172526041666667,
+        "a_estimated_cpu_ns_per_op": 16.189002990722667,
+        "b_estimated_cpu_ns_per_op": 37.64016138364189,
+        "b_minus_a_estimated_cpu_ns_per_op": 21.451158392919222
+      },
+      {
+        "function": "__aarch64_cas8_acq_rel",
+        "a_samples": 8,
+        "b_samples": 4,
+        "a_samples_per_million_ops": 2.0345052083333335,
+        "b_samples_per_million_ops": 1.0172526041666667,
+        "b_minus_a_samples_per_million_ops": -1.0172526041666667,
+        "a_estimated_cpu_ns_per_op": 43.170674641927114,
+        "b_estimated_cpu_ns_per_op": 21.508663647795363,
+        "b_minus_a_estimated_cpu_ns_per_op": -21.66201099413175
+      },
+      {
+        "function": "<commonware_runtime::iouring::sched::queues::Global>::take::<<commonware_runtime::iouring::sched::pool::Pool>::take::{closure#0}>",
+        "a_samples": 0,
+        "b_samples": 3,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.762939453125,
+        "b_minus_a_samples_per_million_ops": 0.762939453125,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 16.131497735846523,
+        "b_minus_a_estimated_cpu_ns_per_op": 16.131497735846523
+      },
+      {
+        "function": "__aarch64_ldadd1_rel",
+        "a_samples": 13,
+        "b_samples": 15,
+        "a_samples_per_million_ops": 3.3060709635416665,
+        "b_samples_per_million_ops": 3.814697265625,
+        "b_minus_a_samples_per_million_ops": 0.5086263020833335,
+        "a_estimated_cpu_ns_per_op": 70.15234629313156,
+        "b_estimated_cpu_ns_per_op": 80.65748867923261,
+        "b_minus_a_estimated_cpu_ns_per_op": 10.505142386101056
+      },
+      {
+        "function": "<commonware_runtime::iouring::runtime::Runner as commonware_runtime::Runner>::start::<perf_micro::foreign_wake::measure<commonware_runtime::iouring::runtime::Runner, perf_micro::iouring_runner>::{closure#0}, perf_micro::foreign_wake::measure<commonware_runtime::iouring::runtime::Runner, perf_micro::iouring_runner>::{closure#0}::{closure#0}>",
+        "a_samples": 0,
+        "b_samples": 2,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.5086263020833334,
+        "b_minus_a_samples_per_million_ops": 0.5086263020833334,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 10.754331823897681,
+        "b_minus_a_estimated_cpu_ns_per_op": 10.754331823897681
+      },
+      {
+        "function": "<commonware_runtime::iouring::sched::pool::Pool>::has_global",
+        "a_samples": 0,
+        "b_samples": 1,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.2543131510416667,
+        "b_minus_a_samples_per_million_ops": 0.2543131510416667,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 5.377165911948841,
+        "b_minus_a_estimated_cpu_ns_per_op": 5.377165911948841
+      },
+      {
+        "function": "<commonware_runtime::iouring::sched::queue::Owner<commonware_runtime::iouring::sched::task::Runnable>>::push_batch::<alloc::collections::vec_deque::drain::Drain<commonware_runtime::iouring::sched::task::Runnable>>",
+        "a_samples": 0,
+        "b_samples": 1,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.2543131510416667,
+        "b_minus_a_samples_per_million_ops": 0.2543131510416667,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 5.377165911948841,
+        "b_minus_a_estimated_cpu_ns_per_op": 5.377165911948841
+      },
+      {
+        "function": "<commonware_runtime::iouring::sched::task::Cell<<commonware_runtime::utils::handle::Handle<()>>::init<perf_micro::foreign_wake::ForeignWake>::{closure#0}>>::poll",
+        "a_samples": 0,
+        "b_samples": 1,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.2543131510416667,
+        "b_minus_a_samples_per_million_ops": 0.2543131510416667,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 5.377165911948841,
+        "b_minus_a_estimated_cpu_ns_per_op": 5.377165911948841
+      },
+      {
+        "function": "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        "a_samples": 0,
+        "b_samples": 1,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.2543131510416667,
+        "b_minus_a_samples_per_million_ops": 0.2543131510416667,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 5.377165911948841,
+        "b_minus_a_estimated_cpu_ns_per_op": 5.377165911948841
+      }
+    ],
+    "other": [
+      {
+        "function": "__aarch64_ldadd1_rel",
+        "a_samples": 15,
+        "b_samples": 12,
+        "a_samples_per_million_ops": 3.814697265625,
+        "b_samples_per_million_ops": 3.0517578125,
+        "b_minus_a_samples_per_million_ops": -0.762939453125,
+        "a_estimated_cpu_ns_per_op": 80.94501495361334,
+        "b_estimated_cpu_ns_per_op": 64.52599094338609,
+        "b_minus_a_estimated_cpu_ns_per_op": -16.419024010227247
+      },
+      {
+        "function": "atomic_compare_exchange_weak<usize>",
+        "a_samples": 0,
+        "b_samples": 3,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.762939453125,
+        "b_minus_a_samples_per_million_ops": 0.762939453125,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 16.131497735846523,
+        "b_minus_a_estimated_cpu_ns_per_op": 16.131497735846523
+      },
+      {
+        "function": "<commonware_runtime::iouring::sched::idle::Idle>::notify_global",
+        "a_samples": 0,
+        "b_samples": 2,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.5086263020833334,
+        "b_minus_a_samples_per_million_ops": 0.5086263020833334,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 10.754331823897681,
+        "b_minus_a_estimated_cpu_ns_per_op": 10.754331823897681
+      },
+      {
+        "function": "__aarch64_ldadd8_rel",
+        "a_samples": 0,
+        "b_samples": 2,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.5086263020833334,
+        "b_minus_a_samples_per_million_ops": 0.5086263020833334,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 10.754331823897681,
+        "b_minus_a_estimated_cpu_ns_per_op": 10.754331823897681
+      },
+      {
+        "function": "__aarch64_cas1_acq",
+        "a_samples": 22,
+        "b_samples": 21,
+        "a_samples_per_million_ops": 5.594889322916667,
+        "b_samples_per_million_ops": 5.340576171875,
+        "b_minus_a_samples_per_million_ops": -0.25431315104166696,
+        "a_estimated_cpu_ns_per_op": 118.71935526529957,
+        "b_estimated_cpu_ns_per_op": 112.92048415092566,
+        "b_minus_a_estimated_cpu_ns_per_op": -5.79887111437391
+      },
+      {
+        "function": "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::recv",
+        "a_samples": 3,
+        "b_samples": 4,
+        "a_samples_per_million_ops": 0.762939453125,
+        "b_samples_per_million_ops": 1.0172526041666667,
+        "b_minus_a_samples_per_million_ops": 0.25431315104166674,
+        "a_estimated_cpu_ns_per_op": 16.189002990722667,
+        "b_estimated_cpu_ns_per_op": 21.508663647795363,
+        "b_minus_a_estimated_cpu_ns_per_op": 5.319660657072696
+      },
+      {
+        "function": "<std::sync::mpmc::waker::SyncWaker>::notify",
+        "a_samples": 7,
+        "b_samples": 8,
+        "a_samples_per_million_ops": 1.7801920572916667,
+        "b_samples_per_million_ops": 2.0345052083333335,
+        "b_minus_a_samples_per_million_ops": 0.25431315104166674,
+        "a_estimated_cpu_ns_per_op": 37.774340311686224,
+        "b_estimated_cpu_ns_per_op": 43.017327295590725,
+        "b_minus_a_estimated_cpu_ns_per_op": 5.242986983904501
+      },
+      {
+        "function": "<alloc::collections::vec_deque::VecDeque<commonware_runtime::iouring::sched::task::Runnable> as alloc::collections::vec_deque::spec_extend::SpecExtend<commonware_runtime::iouring::sched::task::Runnable, core::iter::sources::once::Once<commonware_runtime::iouring::sched::task::Runnable>>>::spec_extend",
+        "a_samples": 1,
+        "b_samples": 0,
+        "a_samples_per_million_ops": 0.2543131510416667,
+        "b_samples_per_million_ops": 0.0,
+        "b_minus_a_samples_per_million_ops": -0.2543131510416667,
+        "a_estimated_cpu_ns_per_op": 5.396334330240889,
+        "b_estimated_cpu_ns_per_op": 0.0,
+        "b_minus_a_estimated_cpu_ns_per_op": -5.396334330240889
+      },
+      {
+        "function": "<commonware_runtime::iouring::sched::task::Runnable>::schedule",
+        "a_samples": 1,
+        "b_samples": 0,
+        "a_samples_per_million_ops": 0.2543131510416667,
+        "b_samples_per_million_ops": 0.0,
+        "b_minus_a_samples_per_million_ops": -0.2543131510416667,
+        "a_estimated_cpu_ns_per_op": 5.396334330240889,
+        "b_estimated_cpu_ns_per_op": 0.0,
+        "b_minus_a_estimated_cpu_ns_per_op": -5.396334330240889
+      },
+      {
+        "function": "__aarch64_cas8_acq_rel",
+        "a_samples": 0,
+        "b_samples": 1,
+        "a_samples_per_million_ops": 0.0,
+        "b_samples_per_million_ops": 0.2543131510416667,
+        "b_minus_a_samples_per_million_ops": 0.2543131510416667,
+        "a_estimated_cpu_ns_per_op": 0.0,
+        "b_estimated_cpu_ns_per_op": 5.377165911948841,
+        "b_minus_a_estimated_cpu_ns_per_op": 5.377165911948841
+      },
+      {
+        "function": "<commonware_runtime::iouring::sched::task::Runnable>::push_global",
+        "a_samples": 3,
+        "b_samples": 2,
+        "a_samples_per_million_ops": 0.762939453125,
+        "b_samples_per_million_ops": 0.5086263020833334,
+        "b_minus_a_samples_per_million_ops": -0.25431315104166663,
+        "a_estimated_cpu_ns_per_op": 16.189002990722667,
+        "b_estimated_cpu_ns_per_op": 10.754331823897681,
+        "b_minus_a_estimated_cpu_ns_per_op": -5.434671166824986
+      },
+      {
+        "function": "commonware_runtime::iouring::sched::task::waker_wake",
+        "a_samples": 16,
+        "b_samples": 17,
+        "a_samples_per_million_ops": 4.069010416666667,
+        "b_samples_per_million_ops": 4.323323567708333,
+        "b_minus_a_samples_per_million_ops": 0.2543131510416661,
+        "a_estimated_cpu_ns_per_op": 86.34134928385423,
+        "b_estimated_cpu_ns_per_op": 91.41182050313029,
+        "b_minus_a_estimated_cpu_ns_per_op": 5.070471219276058
+      }
+    ]
+  }
+}

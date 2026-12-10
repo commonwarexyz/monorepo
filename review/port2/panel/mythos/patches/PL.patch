@@ -1,0 +1,15 @@
+diff -ru a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+--- a/runtime/src/iouring/sched/pool.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/pool.rs	2026-12-09 20:57:51.147092431 +0000
+@@ -385,9 +385,8 @@
+         origin: Origin,
+         runnable: Runnable,
+     ) -> Result<(), Runnable> {
+-        if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
+-            return Err(runnable);
+-        }
++        // PROTOTYPE L: spawns are placed like wakes.
++        let _ = origin;
+         self.enqueue(ready, runnable);
+         Ok(())
+     }

@@ -1,0 +1,7 @@
+aaaad1840000	aaaad199aca4	aaaad1840000	/workspace/perf/frozen-micro/A-7d01f03b8f3859e2a17ac214a5a1aa7f460c2b85/target/release/perf-micro
+ffff92b50000	ffff92b50e70	ffff92b50000	linux-vdso.so.1
+ffff92af0000	ffff92af1a24	ffff92af0000	/workspace/perf/diagnostics/profile-foreign-wake/sample-preload.so
+ffff92ab0000	ffff92acea0c	ffff92ab0000	/lib/aarch64-linux-gnu/libgcc_s.so.1
+ffff92a00000	ffff92a8d770	ffff92a00000	/lib/aarch64-linux-gnu/libm.so.6
+ffff92840000	ffff929dbaf3	ffff92840000	/lib/aarch64-linux-gnu/libc.so.6
+ffff92b14000	ffff92b3b3b8	ffff92b14000	/lib/ld-linux-aarch64.so.1

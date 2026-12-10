@@ -1,0 +1,443 @@
+   Compiling zerocopy v0.8.54
+   Compiling smallvec v1.15.2
+   Compiling num-traits v0.2.19
+   Compiling futures-core v0.3.34
+   Compiling futures-sink v0.3.34
+   Compiling getrandom v0.3.4
+   Compiling syn v2.0.119
+   Compiling tracing-core v0.1.36
+   Compiling bytes v1.12.1
+   Compiling zeroize v1.9.0
+   Compiling futures-channel v0.3.34
+   Compiling parking_lot_core v0.10.0
+   Compiling parking_lot_core v0.9.12
+   Compiling futures-util v0.3.34
+   Compiling dashmap v6.2.1
+   Compiling parking_lot v0.13.0
+   Compiling num-integer v0.1.46
+   Compiling num-bigint v0.4.8
+   Compiling num-rational v0.4.2
+   Compiling futures-executor v0.3.34
+   Compiling futures v0.3.34
+   Compiling tokio-macros v2.7.0
+   Compiling commonware-macros-impl v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros/impl)
+   Compiling thiserror-impl v2.0.18
+   Compiling commonware-codec-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec/macros)
+   Compiling tracing-attributes v0.1.31
+   Compiling pin-project-internal v1.1.13
+   Compiling derive_arbitrary v1.4.2
+   Compiling ahash v0.8.12
+   Compiling ppv-lite86 v0.2.21
+   Compiling rand_chacha v0.10.0
+   Compiling tokio v1.52.3
+   Compiling arbitrary v1.4.2
+   Compiling pin-project v1.1.13
+   Compiling tracing v0.1.44
+   Compiling thiserror v2.0.18
+   Compiling commonware-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros)
+   Compiling commonware-formatting v2026.11.0 (/tmp/port3/snap-rllmqtvq/formatting)
+   Compiling commonware-codec v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec)
+   Compiling commonware-invariants v2026.11.0 (/tmp/port3/snap-rllmqtvq/invariants)
+   Compiling commonware-utils v2026.11.0 (/tmp/port3/snap-rllmqtvq/utils)
+   Compiling commonware-parallel v2026.11.0 (/tmp/port3/snap-rllmqtvq/parallel)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.43s
+────────────
+ Nextest run ID 178130b6-fa3b-4ca5-b027-3f7d1e1e2ff5 with nextest profile: default
+    Starting 395 tests across 1 binary
+        PASS [   0.005s] (  1/395) commonware-parallel policy::tests::blends_preferred_parallel_samples
+        PASS [   0.009s] (  2/395) commonware-parallel mocks::tests::explore_drops_its_pool_on_return
+        PASS [   0.009s] (  3/395) commonware-parallel mocks::tests::explore_rejects_an_output_that_depends_on_the_shape
+        PASS [   0.009s] (  4/395) commonware-parallel mocks::tests::explore_runs_the_rules_in_order
+        PASS [   0.005s] (  5/395) commonware-parallel policy::tests::busy_budget_ignores_strategy_parallelism
+        PASS [   0.011s] (  6/395) commonware-parallel mocks::tests::parallel_explorer_refuses_to_inline_a_handed_off_job
+        PASS [   0.013s] (  7/395) commonware-parallel mocks::tests::explore_runs_every_map_operation
+        PASS [   0.004s] (  8/395) commonware-parallel policy::tests::busy_gates_preferred_serial
+        PASS [   0.004s] (  9/395) commonware-parallel policy::tests::cadence_counts_disallowed_boundaries
+        PASS [   0.013s] ( 10/395) commonware-parallel fuzz::tests::test_fuzz_plan
+        PASS [   0.004s] ( 11/395) commonware-parallel policy::tests::cadence_backs_off_after_confirmations
+        PASS [   0.004s] ( 12/395) commonware-parallel policy::tests::cadence_resets_confirmations_on_flip
+        PASS [   0.004s] ( 13/395) commonware-parallel policy::tests::cadence_resets_when_gap_multiple_shrinks
+        PASS [   0.003s] ( 14/395) commonware-parallel policy::tests::choice_local_seed_keeps_serial_due
+        PASS [   0.005s] ( 15/395) commonware-parallel policy::tests::choice_advances_run_cadence_once
+        PASS [   0.003s] ( 16/395) commonware-parallel policy::tests::choice_recovers_after_failed_local_seed
+        PASS [   0.003s] ( 17/395) commonware-parallel policy::tests::choice_second_sample_replaces_slow_seed
+        PASS [   0.003s] ( 18/395) commonware-parallel policy::tests::choice_seeds_then_prefers_faster_placement
+        PASS [   0.003s] ( 19/395) commonware-parallel policy::tests::choice_ties_prefer_wide
+        PASS [   0.011s] ( 20/395) commonware-parallel policy::tests::choice_parallel_estimate_tracks_preferred_placement
+        PASS [   0.008s] ( 21/395) commonware-parallel policy::tests::confined_calls_leave_choice_untouched
+        PASS [   0.008s] ( 22/395) commonware-parallel policy::tests::confined_calls_keep_big_work_parallel
+        PASS [   0.042s] ( 23/395) commonware-parallel policy::tests::confined_calls_compare_own_placement
+        PASS [   0.047s] ( 24/395) commonware-parallel policy::tests::choice_rediscovers_placement_while_serial_wins
+        PASS [   0.049s] ( 25/395) commonware-parallel policy::tests::choice_caps_probes_while_serial_wins
+        PASS [   0.050s] ( 26/395) commonware-parallel policy::tests::choice_ignores_ineligible_serial_when_pacing
+        PASS [   0.041s] ( 27/395) commonware-parallel policy::tests::confined_calls_notice_serial_slowdown
+        PASS [   0.010s] ( 28/395) commonware-parallel policy::tests::confined_local_samples_update_shared_choice
+        PASS [   0.011s] ( 29/395) commonware-parallel policy::tests::confined_flips_reset_confirmations_between_boundaries
+        PASS [   0.003s] ( 30/395) commonware-parallel policy::tests::confined_wide_leaves_local_seed_due
+        PASS [   0.004s] ( 31/395) commonware-parallel policy::tests::confined_seed_preserves_cadence_after_serial
+        PASS [   0.003s] ( 32/395) commonware-parallel policy::tests::defers_serial_seed_when_busy_time_exceeds_budget
+        PASS [   0.003s] ( 33/395) commonware-parallel policy::tests::fast_sample_preserves_established_preference
+        PASS [   0.055s] ( 34/395) commonware-parallel policy::tests::confined_calls_pay_only_own_probes
+        PASS [   0.061s] ( 35/395) commonware-parallel policy::tests::confined_calls_probe_while_serial_wins
+        PASS [   0.026s] ( 36/395) commonware-parallel policy::tests::confined_races_back_off_until_flip
+        PASS [   0.096s] ( 37/395) commonware-parallel policy::tests::big_serial_estimate_biases_parallel
+        PASS [   0.004s] ( 38/395) commonware-parallel policy::tests::local_busy_time_tracks_recent_runs
+        PASS [   0.096s] ( 39/395) commonware-parallel mocks::tests::pending_rejects_single_worker
+        PASS [   0.096s] ( 40/395) commonware-parallel mocks::tests::pending_never_completes_spawned_jobs
+        PASS [   0.035s] ( 41/395) commonware-parallel policy::tests::confined_noisy_races_rediscover_stale_placement
+        PASS [   0.097s] ( 42/395) commonware-parallel policy::tests::blends_preferred_samples_with_integer_math
+        PASS [   0.018s] ( 43/395) commonware-parallel policy::tests::interleaved_callers_keep_independent_cadences
+        PASS [   0.003s] ( 44/395) commonware-parallel policy::tests::never_seeds_serial_when_busy_time_exceeds_budget
+        PASS [   0.003s] ( 45/395) commonware-parallel policy::tests::pre_seed_parallel_samples_blend
+        PASS [   0.100s] ( 46/395) commonware-parallel mocks::tests::seeded_choices_depend_on_the_call_site_and_the_length
+        PASS [   0.100s] ( 47/395) commonware-parallel mocks::tests::inline_runs_spawned_jobs_at_submission
+        PASS [   0.004s] ( 48/395) commonware-parallel policy::tests::placements_gate_serial_on_their_own_busy_time
+        PASS [   0.005s] ( 49/395) commonware-parallel policy::tests::never_runs_serial_on_big_work
+        PASS [   0.003s] ( 50/395) commonware-parallel policy::tests::prefers_parallel_when_it_wins_wall_time
+        PASS [   0.003s] ( 51/395) commonware-parallel policy::tests::prefers_serial_on_tie
+        PASS [   0.003s] ( 52/395) commonware-parallel policy::tests::prefers_serial_when_faster
+        PASS [   0.101s] ( 53/395) commonware-parallel mocks::tests::parallel_explorer_takes_the_most_parallel_shapes
+        PASS [   0.103s] ( 54/395) commonware-parallel mocks::tests::explore_runs_serial_parallel_and_seeded_shapes
+        PASS [   0.003s] ( 55/395) commonware-parallel policy::tests::probes_blend_into_stale_estimates
+        PASS [   0.004s] ( 56/395) commonware-parallel policy::tests::probes_big_serial_when_busy_time_is_affordable
+        PASS [   0.041s] ( 57/395) commonware-parallel policy::tests::confined_calls_rediscover_faster_placement
+        PASS [   0.004s] ( 58/395) commonware-parallel policy::tests::queueing_does_not_gate_serial
+        PASS [   0.004s] ( 59/395) commonware-parallel policy::tests::recovers_from_stale_estimate
+        PASS [   0.005s] ( 60/395) commonware-parallel policy::tests::refreshes_preferred_parallel_sample
+        PASS [   0.005s] ( 61/395) commonware-parallel policy::tests::resamples_serial_when_parallel_wins
+        PASS [   0.005s] ( 62/395) commonware-parallel policy::tests::resample_interval_doubles_per_slowdown_multiple
+        PASS [   0.005s] ( 63/395) commonware-parallel policy::tests::resamples_other_execution
+        PASS [   0.005s] ( 64/395) commonware-parallel policy::tests::resample_interval_is_capped
+        PASS [   0.003s] ( 65/395) commonware-parallel policy::tests::spawn_budget_caps_inline_when_the_overhead_is_inflated
+        PASS [   0.003s] ( 66/395) commonware-parallel policy::tests::serial_runs_leave_the_busy_estimate_untouched
+        PASS [   0.006s] ( 67/395) commonware-parallel policy::tests::seed_offered_once_per_interval
+        PASS [   0.003s] ( 68/395) commonware-parallel policy::tests::spawn_inline_ewma_crossing_the_overhead_revokes_inline
+        PASS [   0.003s] ( 69/395) commonware-parallel policy::tests::spawn_entries_bucket_by_len
+        PASS [   0.005s] ( 70/395) commonware-parallel policy::tests::seeds_serial_once_busy_time_shrinks_into_budget
+        PASS [   0.003s] ( 71/395) commonware-parallel policy::tests::spawn_inline_records_on_cadence_and_probes_offload
+        PASS [   0.003s] ( 72/395) commonware-parallel policy::tests::spawn_keeps_offloading_a_job_bigger_than_the_overhead
+        PASS [   0.004s] ( 73/395) commonware-parallel policy::tests::spawn_placement_learns_external_job_times
+        PASS [   0.004s] ( 74/395) commonware-parallel policy::tests::spawn_placement_recovers_after_spike
+        PASS [   0.004s] ( 75/395) commonware-parallel policy::tests::spawn_placement_recovers_cold_loser
+        PASS [   0.004s] ( 76/395) commonware-parallel policy::tests::spawn_placement_reverts_lucky_probe
+        PASS [   0.005s] ( 77/395) commonware-parallel policy::tests::spawn_overflow_leaves_seeds_untouched
+        PASS [   0.003s] ( 78/395) commonware-parallel policy::tests::spawn_probe_interval_is_capped
+        PASS [   0.003s] ( 79/395) commonware-parallel policy::tests::spawn_probe_learns_the_inline_wall
+        PASS [   0.003s] ( 80/395) commonware-parallel policy::tests::spawn_recorded_accepts_worker_round_trip
+        PASS [   0.005s] ( 81/395) commonware-parallel policy::tests::spawn_placement_slow_probe_stays_damped
+        PASS [   0.003s] ( 82/395) commonware-parallel policy::tests::spawn_records_feed_choose
+        PASS [   0.003s] ( 83/395) commonware-parallel policy::tests::spawn_round_trip_skips_placement
+        PASS [   0.003s] ( 84/395) commonware-parallel policy::tests::spawn_seeds_offload_then_inlines_a_sub_overhead_job
+        PASS [   0.003s] ( 85/395) commonware-parallel policy::tests::spawn_single_worker_always_inlines
+        PASS [   0.003s] ( 86/395) commonware-parallel policy::tests::spawn_uses_job_ewma
+        PASS [   0.008s] ( 87/395) commonware-parallel policy::tests::spawn_populations_keep_independent_cadences
+        PASS [   0.004s] ( 88/395) commonware-parallel policy::tests::spawn_workers_learn_inline_preference
+        PASS [   0.003s] ( 89/395) commonware-parallel policy::tests::starts_parallel_then_seeds_serial_immediately
+        PASS [   0.007s] ( 90/395) commonware-parallel policy::tests::spawn_recovers_stale_inline_estimate
+        PASS [   0.005s] ( 91/395) commonware-parallel rayon::bridge::tests::check_drops
+        PASS [   0.005s] ( 92/395) commonware-parallel rayon::bridge::tests::check_move
+        PASS [   0.018s] ( 93/395) commonware-parallel policy::tests::serial_is_rediscovered_after_growth_settles
+        PASS [   0.006s] ( 94/395) commonware-parallel rayon::bridge::tests::drain_producer_drops_unproduced_items_miri_
+        PASS [   0.007s] ( 95/395) commonware-parallel rayon::bridge::tests::a_stolen_half_splits_again
+        PASS [   0.007s] ( 96/395) commonware-parallel rayon::bridge::tests::collect_drop_on_unwind
+        PASS [   0.004s] ( 97/395) commonware-parallel rayon::bridge::tests::execute
+        PASS [   0.005s] ( 98/395) commonware-parallel rayon::bridge::tests::drain_producer_split_at_miri_
+        PASS [   0.120s] ( 99/395) commonware-parallel mocks::tests::seeded_explorers_repeat_and_vary_their_shapes
+        PASS [   0.007s] (100/395) commonware-parallel rayon::bridge::tests::collect_drop_on_unwind_zst
+        PASS [   0.003s] (101/395) commonware-parallel rayon::bridge::tests::left_produces_fewer_items_drops_miri_
+        PASS [   0.003s] (102/395) commonware-parallel rayon::bridge::tests::left_produces_too_many_items_miri_
+        PASS [   0.004s] (103/395) commonware-parallel rayon::bridge::tests::only_left_result_miri_
+        PASS [   0.003s] (104/395) commonware-parallel rayon::bridge::tests::left_produces_items_with_no_complete_miri_
+        PASS [   0.004s] (105/395) commonware-parallel rayon::bridge::tests::only_right_result_miri_
+        PASS [   0.004s] (106/395) commonware-parallel rayon::bridge::tests::left_produces_fewer_items_miri_
+        PASS [   0.005s] (107/395) commonware-parallel rayon::bridge::tests::left_panics
+        PASS [   0.003s] (108/395) commonware-parallel rayon::bridge::tests::reducer_does_not_preserve_order_miri_
+        PASS [   0.003s] (109/395) commonware-parallel rayon::bridge::tests::produces_items_with_no_complete_miri_
+        PASS [   0.003s] (110/395) commonware-parallel rayon::bridge::tests::produce_too_many_items_miri_
+        PASS [   0.004s] (111/395) commonware-parallel rayon::bridge::tests::produce_fewer_items_miri_
+        PASS [   0.004s] (112/395) commonware-parallel rayon::bridge::tests::par_iter_collect_result
+        PASS [   0.006s] (113/395) commonware-parallel rayon::bridge::tests::operations_require_a_worker
+        PASS [   0.005s] (114/395) commonware-parallel rayon::bridge::tests::reductions_follow_the_tree_of_splits
+        PASS [   0.050s] (115/395) commonware-parallel policy::tests::interleaved_callers_choose_fastest_paths
+        PASS [   0.004s] (116/395) commonware-parallel rayon::bridge::tests::right_panics
+        PASS [   0.003s] (117/395) commonware-parallel rayon::bridge::tests::right_produces_fewer_items_miri_
+        PASS [   0.003s] (118/395) commonware-parallel rayon::bridge::tests::right_produces_too_many_items_miri_
+        PASS [   0.004s] (119/395) commonware-parallel rayon::bridge::tests::right_produces_items_with_no_complete_miri_
+        PASS [   0.004s] (120/395) commonware-parallel rayon::bridge::tests::try_map_drops_every_item_when_an_output_drop_panics
+        PASS [   0.021s] (121/395) commonware-parallel rayon::bridge::tests::a_panicking_fold_drops_every_item_once
+        PASS [   0.005s] (122/395) commonware-parallel rayon::bridge::tests::try_map_stops_at_an_error_and_drops_every_item_once
+        PASS [   0.021s] (123/395) commonware-parallel rayon::bridge::tests::a_panicking_map_drops_every_item_and_output_once
+        PASS [   0.007s] (124/395) commonware-parallel rayon::bridge::tests::try_fold_stops_at_an_error_and_drops_every_item_once
+        PASS [   0.005s] (125/395) commonware-parallel rayon::broadcast::test::broadcast_after_spawn_broadcast
+        PASS [   0.006s] (126/395) commonware-parallel rayon::broadcast::test::broadcast_after_spawn
+        PASS [   0.004s] (127/395) commonware-parallel rayon::broadcast::test::broadcast_pool
+        PASS [   0.004s] (128/395) commonware-parallel rayon::broadcast::test::spawn_broadcast_mutual
+        PASS [   0.007s] (129/395) commonware-parallel rayon::broadcast::test::broadcast_panic_many
+        PASS [   0.005s] (130/395) commonware-parallel rayon::broadcast::test::broadcast_self
+        PASS [   0.004s] (131/395) commonware-parallel rayon::broadcast::test::spawn_broadcast_pool
+        PASS [   0.003s] (132/395) commonware-parallel rayon::join::test::join_context_neither
+        PASS [   0.004s] (133/395) commonware-parallel rayon::broadcast::test::spawn_broadcast_self
+        PASS [   0.004s] (134/395) commonware-parallel rayon::join::test::join_context_second
+        PASS [   0.004s] (135/395) commonware-parallel rayon::join::test::panic_b_still_executes
+        PASS [   0.004s] (136/395) commonware-parallel rayon::join::test::panic_propagate_a
+        PASS [   0.004s] (137/395) commonware-parallel rayon::join::test::panic_propagate_b
+        PASS [   0.004s] (138/395) commonware-parallel rayon::join::test::panic_propagate_both
+        PASS [   0.014s] (139/395) commonware-parallel rayon::broadcast::test::broadcast_mutual
+        PASS [   0.006s] (140/395) commonware-parallel rayon::meter::test::blocked_threads_are_charged_for_the_wait
+        PASS [   0.006s] (141/395) commonware-parallel rayon::meter::test::charges_land_on_the_current_run
+        PASS [   0.006s] (142/395) commonware-parallel rayon::meter::test::broadcasts_charge_the_worker_but_not_the_wait
+        PASS [   0.006s] (143/395) commonware-parallel rayon::meter::test::charges_the_calling_thread_until_it_leaves
+        PASS [   0.012s] (144/395) commonware-parallel rayon::meter::test::context_is_restored_when_op_unwinds
+        PASS [   0.019s] (145/395) commonware-parallel rayon::join::test::sort_in_pool
+        PASS [   0.019s] (146/395) commonware-parallel rayon::join::test::sort
+        PASS [   0.011s] (147/395) commonware-parallel rayon::meter::test::cross_group_installs_charge_the_worker_but_not_the_wait
+        PASS [   0.011s] (148/395) commonware-parallel rayon::meter::test::entering_the_current_context_keeps_charging
+        PASS [   0.030s] (149/395) commonware-parallel rayon::broadcast::test::broadcast_panic_one
+        PASS [   0.071s] (150/395) commonware-parallel policy::tests::interleaved_callers_refresh_local_estimate
+        PASS [   0.011s] (151/395) commonware-parallel rayon::meter::test::contexts_are_scoped_to_their_runs_miri_
+        PASS [   0.011s] (152/395) commonware-parallel rayon::meter::test::nested_runs_charge_the_enclosing_run_once
+        PASS [   0.011s] (153/395) commonware-parallel rayon::meter::test::parked_contexts_charge_nothing_until_resumed_miri_
+        PASS [   0.011s] (154/395) commonware-parallel rayon::meter::test::installs_charge_the_worker_but_not_the_wait
+        PASS [   0.011s] (155/395) commonware-parallel rayon::meter::test::nested_runs_on_workers_charge_the_enclosing_run_once
+        PASS [   0.014s] (156/395) commonware-parallel rayon::meter::test::inline_joins_charge_both_sides
+        PASS [   0.014s] (157/395) commonware-parallel rayon::meter::test::parked_contexts_receive_charges_and_nested_runs_miri_
+        PASS [   0.016s] (158/395) commonware-parallel rayon::meter::test::joins_charge_the_stolen_side_but_not_the_wait
+        PASS [   0.006s] (159/395) commonware-parallel rayon::meter::test::suspension_charges_nothing_and_resumes
+        PASS [   0.006s] (160/395) commonware-parallel rayon::meter::test::parking_nests_and_ignores_no_context_miri_
+        PASS [   0.006s] (161/395) commonware-parallel rayon::meter::test::spawned_broadcasts_charge_nothing
+        PASS [   0.004s] (162/395) commonware-parallel rayon::meter::test::unparked_work_on_a_parked_context_is_charged_miri_
+        PASS [   0.005s] (163/395) commonware-parallel rayon::meter::test::unwinding_nested_run_charges_the_enclosing_run
+        PASS [   0.011s] (164/395) commonware-parallel rayon::meter::test::spawned_jobs_charge_nothing
+        PASS [   0.010s] (165/395) commonware-parallel rayon::registry::injector::tests::contended_admission_keeps_worker_available
+        PASS [   0.009s] (166/395) commonware-parallel rayon::registry::test::broadcast_reaches_only_selected_group_miri_
+        PASS [   0.009s] (167/395) commonware-parallel rayon::registry::test::install_crosses_pools_and_returns
+        PASS [   0.009s] (168/395) commonware-parallel rayon::registry::test::install_crosses_groups_and_returns_miri_
+        PASS [   0.009s] (169/395) commonware-parallel rayon::registry::test::install_panic_restores_previous_placement_miri_
+        PASS [   0.008s] (170/395) commonware-parallel rayon::registry::test::install_propagates_panics_across_placements
+        PASS [   0.007s] (171/395) commonware-parallel rayon::registry::test::install_restores_previous_placement_miri_
+        PASS [   0.008s] (172/395) commonware-parallel rayon::registry::test::local_jobs_help_stolen_wide_children
+        PASS [   0.008s] (173/395) commonware-parallel rayon::registry::test::local_waiters_take_wide_jobs_miri_
+        PASS [   0.011s] (174/395) commonware-parallel rayon::registry::test::pool_drop_runs_queued_jobs_miri_
+        PASS [   0.016s] (175/395) commonware-parallel rayon::registry::test::join_retains_queued_closure_placement_miri_
+        PASS [   0.092s] (176/395) commonware-parallel policy::tests::spawn_workers_preserve_outside_inline_preference
+        PASS [   0.007s] (177/395) commonware-parallel rayon::registry::test::spawn_current_placement_uses_worker_deque
+        PASS [   0.022s] (178/395) commonware-parallel rayon::registry::test::local_jobs_stay_on_group
+        PASS [   0.013s] (179/395) commonware-parallel rayon::registry::test::spawn_external_jobs_honor_placement
+        PASS [   0.009s] (180/395) commonware-parallel rayon::registry::test::spawn_external_jobs_skip_foreign_groups
+        PASS [   0.007s] (181/395) commonware-parallel rayon::registry::test::thread_names_see_worker_positions
+        PASS [   0.014s] (182/395) commonware-parallel rayon::registry::test::spawn_external_jobs_keep_submission_order
+        PASS [   0.024s] (183/395) commonware-parallel rayon::registry::test::spawn_contended_producers_keep_submission_order
+        PASS [   0.032s] (184/395) commonware-parallel rayon::registry::test::local_jobs_wake_only_own_group
+        PASS [   0.009s] (185/395) commonware-parallel rayon::registry::test::wide_deque_jobs_precede_local_injections
+        PASS [   0.011s] (186/395) commonware-parallel rayon::registry::test::wide_deque_jobs_precede_mixed_injections
+        PASS [   0.008s] (187/395) commonware-parallel rayon::registry::test::wide_jobs_help_local_children
+        PASS [   0.007s] (188/395) commonware-parallel rayon::registry::test::wide_jobs_wake_near_group_first
+        PASS [   0.007s] (189/395) commonware-parallel rayon::registry::test::wide_waiters_take_local_jobs_miri_
+        PASS [   0.006s] (190/395) commonware-parallel rayon::registry::test::wide_work_wakes_past_busy_group
+        PASS [   0.006s] (191/395) commonware-parallel rayon::registry::test::workers_form_consecutive_groups
+        PASS [   0.024s] (192/395) commonware-parallel rayon::registry::test::wide_work_survives_concurrent_local_wakes
+        PASS [   0.014s] (193/395) commonware-parallel rayon::registry::test::workers_report_placement_width_miri_
+        PASS [   0.033s] (194/395) commonware-parallel rayon::registry::test::wide_jobs_spread_over_every_group
+        PASS [   0.026s] (195/395) commonware-parallel rayon::registry::test::wide_work_survives_wide_idle_exit
+        PASS [   0.018s] (196/395) commonware-parallel rayon::sort::tests::a_panicking_comparator_keeps_every_element
+        PASS [   0.006s] (197/395) commonware-parallel rayon::sort::tests::an_inconsistent_comparator_still_permutes_the_slice_miri_
+        PASS [   0.005s] (198/395) commonware-parallel rayon::sort::tests::quicksorts_zero_sized_values_miri_
+        PASS [   0.058s] (199/395) commonware-parallel rayon::registry::test::taken_over_thread_keeps_local_jobs
+        PASS [   0.016s] (200/395) commonware-parallel rayon::sort::tests::sorts_presorted_runs
+        PASS [   0.006s] (201/395) commonware-parallel rayon::sort::tests::sorts_zero_sized_values
+        PASS [   0.046s] (202/395) commonware-parallel rayon::sort::tests::quicksorts_presorted_reversed_and_equal_inputs
+        PASS [   0.152s] (203/395) commonware-parallel rayon::meter::test::idle_yields_charge_nothing
+        PASS [   0.016s] (204/395) commonware-parallel rayon::sort::tests::test_split_for_merge
+        PASS [   0.005s] (205/395) commonware-parallel rayon::spawn::test::lifo_order
+        PASS [   0.007s] (206/395) commonware-parallel rayon::spawn::test::spawn_then_join_outside_worker
+        PASS [   0.243s] (207/395) commonware-parallel policy::tests::interleaved_callers_rediscover_faster_local_placement
+        PASS [   0.016s] (208/395) commonware-parallel rayon::spawn::test::spawn_then_join_in_worker
+        PASS [   0.005s] (209/395) commonware-parallel rayon::spawn::test::termination_while_things_are_executing
+        PASS [   0.086s] (210/395) commonware-parallel rayon::sort::tests::a_panicking_comparator_keeps_every_element_in_a_quicksort
+        PASS [   0.006s] (211/395) commonware-parallel rayon::test::check_error_send_sync
+        PASS [   0.005s] (212/395) commonware-parallel rayon::test::pool_operations_require_a_worker
+        PASS [   0.020s] (213/395) commonware-parallel rayon::test::check_config_build
+        PASS [   0.015s] (214/395) commonware-parallel rayon::test::start_callback_called
+        PASS [   0.096s] (215/395) commonware-parallel rayon::sort::tests::quicksorts_short_slices_without_a_pool_miri_
+        PASS [   0.011s] (216/395) commonware-parallel rayon::test::use_current_thread_rejects_a_worker
+        PASS [   0.005s] (217/395) commonware-parallel rayon::thread_pool::test::canceled_sender_wakes_sleeping_worker_miri_
+        PASS [   0.006s] (218/395) commonware-parallel rayon::test::worker_thread_index
+        PASS [   0.007s] (219/395) commonware-parallel rayon::thread_pool::test::duplicate_wakes_during_poll_are_retained_miri_
+        PASS [   0.008s] (220/395) commonware-parallel rayon::thread_pool::test::canceled_sender_wakes_later_group_worker_miri_
+        PASS [   0.006s] (221/395) commonware-parallel rayon::thread_pool::test::failed_thread_stack
+        PASS [   0.007s] (222/395) commonware-parallel rayon::thread_pool::test::mutual_install
+        PASS [   0.007s] (223/395) commonware-parallel rayon::thread_pool::test::nested_waits_service_later_work_miri_
+        PASS [   0.173s] (224/395) commonware-parallel rayon::registry::test::random_placements_complete
+        PASS [   0.008s] (225/395) commonware-parallel rayon::thread_pool::test::panic_propagate
+        PASS [   0.013s] (226/395) commonware-parallel rayon::thread_pool::test::outside_and_foreign_workers_do_not_poll_miri_
+        PASS [   0.006s] (227/395) commonware-parallel rayon::thread_pool::test::queued_work_wakes_sleeping_worker_miri_
+        PASS [   0.011s] (228/395) commonware-parallel rayon::thread_pool::test::queued_work_wakes_later_group_worker_miri_
+        PASS [   0.005s] (229/395) commonware-parallel rayon::thread_pool::test::result_wakes_later_group_worker_miri_
+        PASS [   0.004s] (230/395) commonware-parallel rayon::thread_pool::test::result_wakes_sleeping_worker_miri_
+        PASS [   0.004s] (231/395) commonware-parallel rayon::thread_pool::test::retained_wakers_outlive_ready_panic_and_pool_miri_
+        PASS [   0.004s] (232/395) commonware-parallel rayon::thread_pool::test::self_install
+        PASS [   0.008s] (233/395) commonware-parallel rayon::thread_pool::test::spawn_lifo_order
+        PASS [   0.055s] (234/395) commonware-parallel rayon::test::unstarted_workers_run_nothing_until_the_current_thread_yields
+        PASS [   0.161s] (235/395) commonware-parallel rayon::sort::tests::sorts_stably_at_every_length
+        PASS [   0.312s] (236/395) commonware-parallel rayon::bridge::tests::maps_keep_the_order_of_their_items
+        PASS [   0.035s] (237/395) commonware-parallel test::adaptive_policy_buckets_by_input_size
+        PASS [   0.072s] (238/395) commonware-parallel rayon::thread_pool::test::yield_now_to_spawn
+        PASS [   0.040s] (239/395) commonware-parallel test::adaptive_policy_buckets_by_work_multiplier
+        PASS [   0.043s] (240/395) commonware-parallel test::adaptive_policy_is_scoped_to_rayon
+        PASS [   0.039s] (241/395) commonware-parallel test::adaptive_policy_keys_default_methods_by_external_callsite
+        PASS [   0.060s] (242/395) commonware-parallel test::adaptive_policy_is_shared_by_clones
+        PASS [   0.028s] (243/395) commonware-parallel test::adaptive_policy_keys_partition_map_by_external_callsite
+        PASS [   0.143s] (244/395) commonware-parallel rayon::thread_pool::test::workers_wait_independently_miri_
+        PASS [   0.309s] (245/395) commonware-parallel rayon::registry::test::wide_work_survives_local_idle_exit
+        PASS [   0.024s] (246/395) commonware-parallel test::adaptive_policy_records_all_adaptive_operations
+        PASS [   0.015s] (247/395) commonware-parallel test::adaptive_run_buckets_by_input_size
+        PASS [   0.009s] (248/395) commonware-parallel test::block_on_on_a_worker_is_charged_the_job
+        PASS [   0.159s] (249/395) commonware-parallel rayon::thread_pool::test::workers_stop
+        PASS [   0.010s] (250/395) commonware-parallel test::block_on_on_a_worker_is_charged_another_strategy_s_job
+        PASS [   0.008s] (251/395) commonware-parallel test::block_on_on_a_worker_runs_queued_jobs
+        PASS [   0.009s] (252/395) commonware-parallel test::block_on_outside_the_pool_charges_the_future_s_own_work
+        PASS [   0.009s] (253/395) commonware-parallel test::block_on_outside_the_pool_sums_jobs_and_nested_runs
+        PASS [   0.010s] (254/395) commonware-parallel test::block_on_outside_the_pool_charges_the_job_not_the_wait
+        PASS [   0.014s] (255/395) commonware-parallel test::enclosing_runs_are_charged_for_spawns_of_nested_runs
+        PASS [   0.018s] (256/395) commonware-parallel test::fan_out_outside_the_pool_is_charged_for_its_parks
+        PASS [   0.014s] (257/395) commonware-parallel test::forced_parallel_uses_idle_group
+        PASS [   0.013s] (258/395) commonware-parallel test::inline_spawns_while_waiting_are_charged
+        PASS [   0.019s] (259/395) commonware-parallel test::grouped_jobs_and_runs_complete
+        PASS [   0.010s] (260/395) commonware-parallel test::join_seeds_wide_then_home_group
+        PASS [   0.031s] (261/395) commonware-parallel test::fold_equals_fold_init
+        PASS [   0.010s] (262/395) commonware-parallel test::join_shares_policy_entry_per_callsite
+        PASS [   0.034s] (263/395) commonware-parallel test::fold_init_wide_seed_preserves_order
+        PASS [   0.314s] (264/395) commonware-parallel rayon::sort::tests::test_heapsort
+        PASS [   0.026s] (265/395) commonware-parallel test::local_nested_calls_stay_on_group
+        PASS [   0.031s] (266/395) commonware-parallel test::map_collect_vec_equals_fold
+        PASS [   0.034s] (267/395) commonware-parallel test::map_init_collect_vec_equals_fold_init
+        PASS [   0.015s] (268/395) commonware-parallel test::measured_run_excludes_queueing
+        PASS [   0.018s] (269/395) commonware-parallel test::measured_join_excludes_idle_waits
+        PASS [   0.043s] (270/395) commonware-parallel test::local_calls_use_only_group_workers
+        PASS [   0.013s] (271/395) commonware-parallel test::measured_run_includes_nested_runs
+        PASS [   0.008s] (272/395) commonware-parallel test::narrow_root_runs_wide_unrecorded_miri_
+        PASS [   0.052s] (273/395) commonware-parallel test::local_calls_home_group
+        PASS [   0.014s] (274/395) commonware-parallel test::measured_run_records_busy_time_of_all_items
+        PASS [   0.010s] (275/395) commonware-parallel test::nested_calls_record_current_placement
+        PASS [   0.011s] (276/395) commonware-parallel test::nested_block_on_keeps_the_outer_wake
+        PASS [   0.042s] (277/395) commonware-parallel test::map_partition_collect_vec_returns_valid_results
+        PASS [   0.507s] (278/395) commonware-parallel rayon::bridge::tests::folds_reduce_in_the_order_of_their_items
+        PASS [   0.013s] (279/395) commonware-parallel test::new_keeps_builder_settings
+        PASS [   0.013s] (280/395) commonware-parallel test::panicking_spawns_are_charged_before_they_propagate
+        PASS [   0.013s] (281/395) commonware-parallel test::placed_runs_plan_placement_width
+        PASS [   0.011s] (282/395) commonware-parallel test::rayon_spawn_runs_inline_on_current_thread_single_worker_pool
+        PASS [   0.015s] (283/395) commonware-parallel test::rayon_spawn_propagates_job_panic
+        PASS [   0.010s] (284/395) commonware-parallel test::root_keeps_claim_on_execution_group_miri_
+        PASS [   0.013s] (285/395) commonware-parallel test::rayon_spawn_runs_job_on_pool
+        PASS [   0.011s] (286/395) commonware-parallel test::run_batches_keeps_one_policy_decision_and_fixed_execution
+        PASS [   0.010s] (287/395) commonware-parallel test::run_batches_prepares_borrowed_outputs_once
+        PASS [   0.007s] (288/395) commonware-parallel test::run_batches_preserves_whole_input_without_splitting
+        PASS [   0.008s] (289/395) commonware-parallel test::run_batches_records_only_complete_success
+        PASS [   0.020s] (290/395) commonware-parallel test::root_uses_learned_descendant_width_miri_
+        PASS [   0.007s] (291/395) commonware-parallel test::run_batches_runs_serial_decision_on_calling_thread
+        PASS [   0.008s] (292/395) commonware-parallel test::run_tiles_bound_workers_by_the_grid
+        PASS [   0.009s] (293/395) commonware-parallel test::run_batches_supplies_ordered_balanced_ranges
+        PASS [   0.005s] (294/395) commonware-parallel test::run_tiles_cut_the_share_of_a_stalled_worker
+        PASS [   0.006s] (295/395) commonware-parallel test::run_tiles_do_not_steal_equal_cost_tails
+        PASS [   0.010s] (296/395) commonware-parallel test::run_tiles_cut_the_grid_that_finishes_first
+        PASS [   0.008s] (297/395) commonware-parallel test::run_tiles_do_not_steal_clipped_tails_at_cost
+        PASS [   0.004s] (298/395) commonware-parallel test::run_tiles_serial_runs_reuse_worker_state
+        PASS [   0.004s] (299/395) commonware-parallel test::run_tiles_serial_runs_make_every_row_one_tile
+        PASS [   0.006s] (300/395) commonware-parallel test::run_tiles_share_whole_rows_when_cutting_only_adds_tiles
+        PASS [   0.004s] (301/395) commonware-parallel test::run_tiles_spread_short_rows_across_workers
+        PASS [   0.005s] (302/395) commonware-parallel test::run_tiles_take_a_stalled_workers_last_row
+        PASS [   0.004s] (303/395) commonware-parallel test::sequential_block_on_returns_the_output
+        PASS [   0.003s] (304/395) commonware-parallel test::sequential_maps_size_their_output
+        PASS [   0.007s] (305/395) commonware-parallel test::runs_outside_the_pool_poll_spawns_without_blocking
+        PASS [   0.004s] (306/395) commonware-parallel test::sequential_run_uses_serial_body
+        PASS [   0.004s] (307/395) commonware-parallel test::sequential_spawn_propagates_job_panic
+        PASS [   0.004s] (308/395) commonware-parallel test::sequential_spawn_runs_job
+        PASS [   0.005s] (309/395) commonware-parallel test::single_group_places_outside_calls
+        PASS [   0.005s] (310/395) commonware-parallel test::single_worker_respects_planning_override
+        PASS [   0.006s] (311/395) commonware-parallel test::sort_inherits_worker_placement
+        PASS [   0.012s] (312/395) commonware-parallel test::single_group_calls_use_pool_workers
+        PASS [   0.005s] (313/395) commonware-parallel test::spawn_detached_local_keeps_group_busy_miri_
+        PASS [   0.005s] (314/395) commonware-parallel test::spawn_detached_wide_keeps_groups_busy_miri_
+        PASS [   0.004s] (315/395) commonware-parallel test::spawn_dropped_future_keeps_claims_miri_
+        PASS [   0.004s] (316/395) commonware-parallel test::spawn_driven_inline_on_member_thread
+        PASS [   0.004s] (317/395) commonware-parallel test::spawn_inherits_worker_placement
+        PASS [   0.007s] (318/395) commonware-parallel test::spawn_future_moved_from_outside_to_worker_keeps_helping
+        PASS [   0.004s] (319/395) commonware-parallel test::spawn_inline_leaves_groups_untouched
+        PASS [   0.027s] (320/395) commonware-parallel test::sort_leases_only_its_group
+        PASS [   0.007s] (321/395) commonware-parallel test::spawn_inlines_a_sub_overhead_job
+        PASS [   0.100s] (322/395) commonware-parallel test::nested_calls_use_current_pool
+        PASS [   0.004s] (323/395) commonware-parallel test::spawn_moved_future_helps_grouped_workers_miri_
+        PASS [   0.004s] (324/395) commonware-parallel test::spawn_overflow_leaves_placement_untouched_miri_
+        PASS [   0.007s] (325/395) commonware-parallel test::spawn_worker_records_job_wall
+        PASS [   0.006s] (326/395) commonware-parallel test::spawn_without_policy_always_hands_off
+        PASS [   0.008s] (327/395) commonware-parallel test::spawn_panic_records_nothing
+        PASS [   0.108s] (328/395) commonware-parallel test::parallel_try_fold_matches_sequential
+        PASS [   0.007s] (329/395) commonware-parallel test::spawns_awaited_outside_the_pool_are_charged_once
+        PASS [   0.007s] (330/395) commonware-parallel test::spawn_worker_records_separate_overhead
+        PASS [   0.008s] (331/395) commonware-parallel test::spawns_awaited_on_a_worker_are_charged_once
+        PASS [   0.006s] (332/395) commonware-parallel test::strategy_without_policy_records_nothing
+        PASS [   0.004s] (333/395) commonware-parallel test::taken_over_thread_leaves_no_jobs
+        PASS [   0.006s] (334/395) commonware-parallel test::try_map_collect_vec_parallel_returns_an_error
+        PASS [   0.004s] (335/395) commonware-parallel test::try_map_collect_vec_sequential_short_circuits
+        PASS [   0.085s] (336/395) commonware-parallel test::run_tiles_group_rows_beyond_the_unit_limit
+        PASS [   0.005s] (337/395) commonware-parallel test::unhomed_calls_compare_remote_group
+        PASS [   0.126s] (338/395) commonware-parallel test::parallel_fold_init_matches_sequential
+        PASS [   0.008s] (339/395) commonware-parallel test::try_run_records_success_not_errors
+        PASS [   0.004s] (340/395) commonware-parallel test::waiting_worker_runs_queued_dependencies
+        PASS [   0.006s] (341/395) commonware-parallel test::with_parallelism_overrides_planning_parallelism
+        PASS [   0.019s] (342/395) commonware-parallel test::try_map_collect_vec_returns_first_error
+        PASS [   0.006s] (343/395) commonware-parallel test::with_pool_plans_the_pool_thread_count
+        PASS [   0.050s] (344/395) commonware-parallel test::spawn_keeps_offloading_big_jobs
+        PASS [   0.006s] (345/395) commonware-parallel topology::tests_miri_::current_cache_domain_is_counted
+        PASS [   0.007s] (346/395) commonware-parallel test::worker_spawns_awaited_outside_the_pool_are_charged_at_most_once
+        PASS [   0.007s] (347/395) commonware-parallel topology::tests_miri_::build_accounts_for_all_workers
+        PASS [   0.004s] (348/395) commonware-parallel topology::tests_miri_::fixed_homes_never_move
+        PASS [   0.007s] (349/395) commonware-parallel topology::tests_miri_::linux::build_splits_threads_by_domain_width
+        PASS [   0.007s] (350/395) commonware-parallel topology::tests_miri_::linux::current_cache_domain_follows_the_cpu
+        PASS [   0.023s] (351/395) commonware-parallel test::wide_calls_wake_all_groups
+        PASS [   0.023s] (352/395) commonware-parallel test::wide_nested_calls_span_groups
+        PASS [   0.004s] (353/395) commonware-parallel topology::tests_miri_::linux::group_width_leaves_slack_in_wide_domains
+        PASS [   0.004s] (354/395) commonware-parallel topology::tests_miri_::linux::local_panic_restores_caller_mask
+        PASS [   0.011s] (355/395) commonware-parallel topology::tests_miri_::linux::fixed_homes_use_effective_worker_count
+        PASS [   0.005s] (356/395) commonware-parallel topology::tests_miri_::linux::floating_workers_exclude_established_homes
+        PASS [   0.012s] (357/395) commonware-parallel topology::tests_miri_::linux::build_sizes_groups_by_allowed_cpus
+        PASS [   0.007s] (358/395) commonware-parallel topology::tests_miri_::linux::narrow_domain_takes_no_home
+        PASS [   0.006s] (359/395) commonware-parallel topology::tests_miri_::linux::partition_assigns_allowed_cpus_by_domain
+        PASS [   0.007s] (360/395) commonware-parallel topology::tests_miri_::linux::nudge_moves_caller_home_temporarily
+        PASS [   0.008s] (361/395) commonware-parallel topology::tests_miri_::linux::nudge_leaves_caller_in_place
+        PASS [   0.008s] (362/395) commonware-parallel topology::tests_miri_::linux::nudge_leaves_foreign_workers_in_place
+        PASS [   0.006s] (363/395) commonware-parallel topology::tests_miri_::linux::partition_rejects_inexact_geometry
+        PASS [   0.007s] (364/395) commonware-parallel topology::tests_miri_::linux::reservations_float_at_exact_capacity
+        PASS [   0.007s] (365/395) commonware-parallel topology::tests_miri_::linux::reservations_keep_restricted_home_masks
+        PASS [   0.007s] (366/395) commonware-parallel topology::tests_miri_::linux::reservations_keep_spare_domain_cpus
+        PASS [   0.008s] (367/395) commonware-parallel topology::tests_miri_::linux::reservations_omit_floating_mask_at_capacity
+        PASS [   0.016s] (368/395) commonware-parallel topology::tests_miri_::linux::partition_homes_groups_at_build
+        PASS [   0.015s] (369/395) commonware-parallel topology::tests_miri_::linux::single_group_keeps_first_home_mask
+        PASS [   0.011s] (370/395) commonware-parallel topology::tests_miri_::local_claims_home_set_during_scan
+        PASS [   0.010s] (371/395) commonware-parallel topology::tests_miri_::local_homes_and_reuses_idle_group
+        PASS [   0.013s] (372/395) commonware-parallel topology::tests_miri_::linux::sysfs_discovers_last_level_caches
+        PASS [   0.013s] (373/395) commonware-parallel topology::tests_miri_::linux::unusable_mask_restores_inherited_mask
+        PASS [   0.010s] (374/395) commonware-parallel topology::tests_miri_::local_homes_only_idle_groups
+        PASS [   0.022s] (375/395) commonware-parallel topology::tests_miri_::local_concurrent_callers_share_home
+        PASS [   0.014s] (376/395) commonware-parallel topology::tests_miri_::narrow_group_takes_only_wide_calls
+        PASS [   0.014s] (377/395) commonware-parallel topology::tests_miri_::root_admission_excludes_placement_claims
+        PASS [   0.017s] (378/395) commonware-parallel topology::tests_miri_::root_admission_stays_within_group_width
+        PASS [   0.019s] (379/395) commonware-parallel topology::tests_miri_::local_keeps_home_after_work_finishes
+        PASS [   0.010s] (380/395) commonware-parallel topology::tests_miri_::root_avoids_home_leased_by_others
+        PASS [   0.008s] (381/395) commonware-parallel topology::tests_miri_::root_homes_or_takes_least_loaded
+        PASS [   0.006s] (382/395) commonware-parallel topology::tests_miri_::root_widening_refreshes_group_recency
+        PASS [   0.005s] (383/395) commonware-parallel topology::tests_miri_::single_group_admits_all_roots
+        PASS [   0.004s] (384/395) commonware-parallel topology::tests_miri_::single_group_tracks_only_known_domains
+        PASS [   0.004s] (385/395) commonware-parallel topology::tests_miri_::wide_claims_groups_and_prefers_home
+        PASS [   0.120s] (386/395) commonware-parallel test::try_map_collect_vec_collects_successes
+        PASS [   0.861s] (387/395) commonware-parallel rayon::sort::tests::quicksorts_at_every_length
+        PASS [   1.004s] (388/395) commonware-parallel rayon::broadcast::test::broadcast_sleep_race
+        PASS [   0.530s] (389/395) commonware-parallel test::run_tiles_cover_every_cell_once
+        PASS [   1.007s] (390/395) commonware-parallel rayon::thread_pool::test::panic_thread_name
+        PASS [   1.065s] (391/395) commonware-parallel rayon::thread_pool::test::sleeper_stop
+        PASS [   2.007s] (392/395) commonware-parallel rayon::thread_pool::test::mutual_install_sleepy
+        PASS [   2.550s] (393/395) commonware-parallel rayon::join::test::join_counter_overflow
+        PASS [   2.705s] (394/395) commonware-parallel rayon::broadcast::test::broadcast_mutual_sleepy
+        PASS [   2.706s] (395/395) commonware-parallel rayon::broadcast::test::spawn_broadcast_mutual_sleepy
+────────────
+     Summary [   2.840s] 395 tests run: 395 passed, 0 skipped

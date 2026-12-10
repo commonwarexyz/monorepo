@@ -1,0 +1,25 @@
+tag=regress-idle-queue bin=log-x6/838214bb3c-bin sha256=cd86e6f365f9dcc6
+args=--test-threads=4 iouring::sched::idle::loom_tests iouring::sched::queue::loom_tests --skip test_park_global_return_before_blocking_catch_up
+2026-12-09T22:16:09+00:00
+
+running 15 tests
+test iouring::sched::idle::loom_tests::test_claimed_withdrawal_follows_the_reservation ... ok
+test iouring::sched::idle::loom_tests::test_failed_global_claim_looks_again_for_a_later_publication ... ok
+test iouring::sched::idle::loom_tests::test_last_search_return_observes_a_released_claim ... ok
+test iouring::sched::idle::loom_tests::test_global_push_and_local_backlog_racing_park_return ... ok
+test iouring::sched::idle::loom_tests::test_failed_claim_looks_again_for_a_later_publication ... ok
+test iouring::sched::queue::loom_tests::test_full_overflow_against_a_thief ... ok
+test iouring::sched::idle::loom_tests::test_takes_racing_the_gated_last_search_return ... ok
+test iouring::sched::queue::loom_tests::test_lone_value_pop_against_a_thief ... ok
+test iouring::sched::queue::loom_tests::test_owner_drops_while_a_thief_holds_a_claim ... ok
+test iouring::sched::queue::loom_tests::test_owner_pop_against_two_thieves ... ok
+test iouring::sched::queue::loom_tests::test_push_against_steal_tracks_cells ... ok
+test iouring::sched::queue::loom_tests::test_stolen_values_are_published_and_slots_reused ... ok
+test iouring::sched::queue::loom_tests::test_lone_pops_refill_and_overflow_across_the_maximum_against_a_thief ... ok
+test iouring::sched::queue::loom_tests::test_batch_after_a_release_reuses_the_claimed_slots ... ok
+test iouring::sched::idle::loom_tests::test_backlog_racing_the_gated_last_search_return ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 1526 filtered out; finished in 32.97s
+
+exit=0 wall=32.971410829
+2026-12-09T22:16:42+00:00

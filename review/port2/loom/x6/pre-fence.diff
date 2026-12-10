@@ -1,0 +1,13 @@
+--- a/runtime/src/iouring/sched/idle.rs
++++ b/runtime/src/iouring/sched/idle.rs
+@@ -248,8 +248,9 @@
+     pub fn kick_if(&self, has_work: impl Fn() -> bool) {
+         // Pairs with the fences in `Self::kick` and `Searcher::prepare_park`
+         // as the fence in `Self::kick` does.
++        let has_work = has_work();
+         fence(Ordering::SeqCst);
+-        self.kick_fenced(&self.unparkers, has_work);
++        self.kick_fenced(&self.unparkers, || has_work);
+     }
+ 
+     /// The wake of [`Self::kick`] after its fence, through `targets`, the

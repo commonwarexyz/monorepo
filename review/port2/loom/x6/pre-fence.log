@@ -1,0 +1,22 @@
+2026-12-09T21:59:36+00:00
+   Compiling commonware-runtime v2026.11.0 (/tmp/port2-astra-loom/x6/runtime)
+    Finished `release` profile [optimized] target(s) in 2m 25s
+     Running unittests src/lib.rs (/tmp/port2-astra-loom/target-x6/release/build/commonware-runtime/8b03a77023e1df84/out/commonware_runtime-8b03a77023e1df84)
+
+running 1 test
+
+thread 'iouring::sched::idle::loom_tests::test_backlog_racing_the_gated_last_search_return' (3540229) panicked at /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/loom-0.7.2/src/rt/execution.rs:216:13:
+deadlock; threads = [(Id(0), Blocked(Location(None))), (Id(1), Terminated), (Id(2), Blocked(Location(None)))]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test iouring::sched::idle::loom_tests::test_backlog_racing_the_gated_last_search_return ... FAILED
+
+failures:
+
+failures:
+    iouring::sched::idle::loom_tests::test_backlog_racing_the_gated_last_search_return
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1538 filtered out; finished in 15.84s
+
+error: test failed, to rerun pass `-p commonware-runtime --lib`
+wall=161.362 user=435.429 sys=14.686
+cargo exit status=101

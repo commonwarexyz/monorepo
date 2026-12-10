@@ -1,0 +1,1 @@
+{"batch_width":4096,"case":"timer-heavy","elapsed_ns":148219808,"max_ns":268238,"metric":"ns/op","operations":65536,"p99_ns":239415,"ring_size":1024,"value":239415,"wall_ns_per_timer":2261,"waves":16,"workers":1}

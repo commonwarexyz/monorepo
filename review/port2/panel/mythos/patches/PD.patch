@@ -1,0 +1,18 @@
+diff -ru a/runtime/src/iouring/sched/idle.rs b/runtime/src/iouring/sched/idle.rs
+--- a/runtime/src/iouring/sched/idle.rs	2026-12-05 18:15:33.000000000 +0000
++++ b/runtime/src/iouring/sched/idle.rs	2026-12-09 20:57:52.731689561 +0000
+@@ -645,11 +645,9 @@
+             // backlog. The report of an emptied victim comes from reads after
+             // the steal, which only pick between two wakes that both keep the
+             // duty.
+-            if took_last {
+-                idle.kick_if(|| queues.has_work());
+-            } else {
+-                idle.kick();
+-            }
++            // PROTOTYPE D: every last return is gated on remaining work.
++            let _ = took_last;
++            idle.kick_if(|| queues.has_work());
+         }
+     }
+ 

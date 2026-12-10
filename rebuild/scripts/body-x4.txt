@@ -1,0 +1,13 @@
+A spawn into an empty run queue is marked so a searching worker can
+steal it, but workers take from the global queue before they search,
+and the spawner's later spawns go there. Under load the first child of
+a burst was therefore found only once the rest were gone. A spawn
+refused because the run queue is not empty now sends the previous
+spawn ahead of itself to the global queue when that is all the run
+queue holds and no thief has claimed it, so a burst reaches the global
+queue in order. Only a true single spawn stays with its spawner.
+
+The owner takes the marked value through Owner::pop_lone_marked, which
+checks for an unclaimed marked lone value and then pops with the head
+exchange that arbitrates every pop of a marked lone value against a
+claim, so either the owner or one thief takes it.

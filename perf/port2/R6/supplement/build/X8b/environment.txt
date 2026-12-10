@@ -1,0 +1,19 @@
+repository=/tmp/cand/repo
+revision=a4062ddd05919c5b3f2fc93890a96e59f6488db5
+PATH=/usr/local/cargo/bin:/home/dale/.local/bin:/usr/local/bin:/usr/bin:/bin
+CARGO_TARGET_DIR=/workspace/perf/port2/archive-X8b.BVtA5n77/target
+RUSTC_WRAPPER=unset
+RUSTFLAGS=unset
+RELEASE_DEBUG=line-tables-only
+INCREMENTAL=0
+jobs=15
+pid 3956489's current affinity list: 16-31
+Linux m-35a3a34df3a36976-l6 7.2.13-18.154.amzn2027.aarch64 #4 SMP PREEMPT_DYNAMIC Fri Nov 27 02:47:22 UTC 2026 aarch64 GNU/Linux
+rustc 1.100.1 (20ddd0171 2026-11-25)
+binary: rustc
+commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+commit-date: 2026-11-25
+host: aarch64-unknown-linux-gnu
+release: 1.100.1
+LLVM version: 23.1.5
+cargo 1.100.1 (3acc79c0c 2026-11-05)

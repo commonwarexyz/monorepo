@@ -1,0 +1,6 @@
+   Compiling rustversion v1.0.23
+    Checking scoped-tls v1.0.1
+   Compiling generator v0.8.9
+    Checking loom v0.7.2
+    Checking commonware-runtime v2026.11.0 (/workspace/perf/port2/gate-X3.aQoZ8dMr/src/runtime)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 18.30s

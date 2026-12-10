@@ -1,0 +1,140 @@
+{
+  "samples": 28,
+  "resolved": 28,
+  "timer_errors": [],
+  "threads": [
+    {
+      "tid": 1020084,
+      "name": "perf-micro",
+      "role": "main",
+      "samples": 14,
+      "overruns": 0
+    },
+    {
+      "tid": 1020085,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 14,
+      "overruns": 0
+    },
+    {
+      "tid": 1020086,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 0,
+      "overruns": 0
+    }
+  ],
+  "functions": [
+    [
+      "__aarch64_cas1_acq",
+      8
+    ],
+    [
+      "__aarch64_ldadd1_rel",
+      5
+    ],
+    [
+      "<std::sync::mpmc::waker::SyncWaker>::notify",
+      3
+    ],
+    [
+      "<commonware_runtime::iouring::task::Runnable>::poll",
+      2
+    ],
+    [
+      "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::recv",
+      2
+    ],
+    [
+      "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+      2
+    ],
+    [
+      "commonware_runtime::iouring::task::waker_clone",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::runtime::Local>::is_ready",
+      1
+    ],
+    [
+      "commonware_runtime::iouring::task::waker_wake",
+      1
+    ],
+    [
+      "__aarch64_cas8_acq_rel",
+      1
+    ],
+    [
+      "_dl_mcount_wrapper",
+      1
+    ],
+    [
+      "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+      1
+    ]
+  ],
+  "functions_by_role": {
+    "main": [
+      [
+        "__aarch64_cas1_acq",
+        5
+      ],
+      [
+        "<commonware_runtime::iouring::task::Runnable>::poll",
+        2
+      ],
+      [
+        "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+        2
+      ],
+      [
+        "commonware_runtime::iouring::task::waker_clone",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::runtime::Local>::is_ready",
+        1
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        1
+      ],
+      [
+        "__aarch64_cas8_acq_rel",
+        1
+      ],
+      [
+        "_dl_mcount_wrapper",
+        1
+      ]
+    ],
+    "other": [
+      [
+        "__aarch64_ldadd1_rel",
+        4
+      ],
+      [
+        "__aarch64_cas1_acq",
+        3
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        3
+      ],
+      [
+        "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::recv",
+        2
+      ],
+      [
+        "commonware_runtime::iouring::task::waker_wake",
+        1
+      ],
+      [
+        "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        1
+      ]
+    ]
+  }
+}

@@ -1,0 +1,38 @@
+tag=regress-idle-queue bin=log-x4/fd60dacf67-bin sha256=c408ed14c9c7dfd8
+args=--test-threads=4 iouring::sched::idle::loom_tests iouring::sched::queue::loom_tests
+2026-12-09T22:12:10+00:00
+
+running 28 tests
+test iouring::sched::idle::loom_tests::test_claimed_withdrawal_follows_the_reservation ... ok
+test iouring::sched::idle::loom_tests::test_failed_global_claim_looks_again_for_a_later_publication ... ok
+test iouring::sched::idle::loom_tests::test_kick_races_a_look_that_refuses_a_woken_lone_runnable ... ok
+test iouring::sched::idle::loom_tests::test_last_search_return_observes_a_released_claim ... ok
+test iouring::sched::idle::loom_tests::test_lone_push_racing_the_last_look_then_a_kick ... ok
+test iouring::sched::idle::loom_tests::test_failed_claim_looks_again_for_a_later_publication ... ok
+test iouring::sched::idle::loom_tests::test_parking_look_and_owner_pop_race_for_a_lone_runnable ... ok
+test iouring::sched::idle::loom_tests::test_owner_pop_races_the_look_at_a_woken_lone_runnable ... ok
+test iouring::sched::idle::loom_tests::test_spawned_lone_runnable_is_stolen ... ok
+test iouring::sched::idle::loom_tests::test_takes_racing_the_gated_last_search_return ... ok
+test iouring::sched::idle::loom_tests::test_count_taken_in_a_look_hands_on_its_remainder ... ok
+test iouring::sched::queue::loom_tests::test_claim_never_takes_an_unmarked_lone_value ... ok
+test iouring::sched::queue::loom_tests::test_empty_batch_keeps_a_lone_value_marked_against_a_thief ... ok
+test iouring::sched::queue::loom_tests::test_full_overflow_against_a_thief ... ok
+test iouring::sched::idle::loom_tests::test_search_continues_to_the_last_stealable_runnable ... ok
+test iouring::sched::queue::loom_tests::test_lone_value_pop_against_a_thief ... ok
+test iouring::sched::queue::loom_tests::test_owner_drops_while_a_thief_holds_a_claim ... ok
+test iouring::sched::queue::loom_tests::test_owner_pop_against_two_thieves ... ok
+test iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief::case_1_position_wrap ... ok
+test iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief::case_2_count_wrap ... ok
+test iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief_with_a_second_push::case_1_position_wrap ... ok
+test iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief_with_a_second_push::case_2_count_wrap ... ok
+test iouring::sched::queue::loom_tests::test_push_against_steal_tracks_cells ... ok
+test iouring::sched::queue::loom_tests::test_stolen_values_are_published_and_slots_reused ... ok
+test iouring::sched::queue::loom_tests::test_store_pop_races_a_claim_and_a_refill ... ok
+test iouring::sched::queue::loom_tests::test_lone_pops_refill_and_overflow_across_the_maximum_against_a_thief ... ok
+test iouring::sched::queue::loom_tests::test_batch_after_a_release_reuses_the_claimed_slots ... ok
+test iouring::sched::idle::loom_tests::test_backlog_racing_the_gated_last_search_return ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 1547 filtered out; finished in 38.54s
+
+exit=0 wall=38.548536157
+2026-12-09T22:12:48+00:00

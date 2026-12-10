@@ -1,0 +1,43 @@
+   Compiling zerocopy v0.8.54
+    Checking futures-core v0.3.34
+   Compiling num-traits v0.2.19
+    Checking futures-sink v0.3.34
+    Checking smallvec v1.15.2
+   Compiling syn v2.0.119
+   Compiling getrandom v0.3.4
+    Checking tracing-core v0.1.36
+    Checking bytes v1.12.1
+    Checking zeroize v1.9.0
+    Checking futures-channel v0.3.34
+    Checking parking_lot_core v0.10.0
+    Checking parking_lot_core v0.9.12
+    Checking futures-util v0.3.34
+    Checking dashmap v6.2.1
+    Checking parking_lot v0.13.0
+    Checking num-integer v0.1.46
+    Checking num-bigint v0.4.8
+    Checking num-rational v0.4.2
+    Checking futures-executor v0.3.34
+    Checking futures v0.3.34
+   Compiling tokio-macros v2.7.0
+   Compiling commonware-macros-impl v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros/impl)
+   Compiling thiserror-impl v2.0.18
+   Compiling commonware-codec-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec/macros)
+   Compiling pin-project-internal v1.1.13
+   Compiling tracing-attributes v0.1.31
+   Compiling derive_arbitrary v1.4.2
+    Checking ppv-lite86 v0.2.21
+    Checking ahash v0.8.12
+    Checking rand_chacha v0.10.0
+    Checking tokio v1.52.3
+    Checking arbitrary v1.4.2
+    Checking pin-project v1.1.13
+    Checking tracing v0.1.44
+    Checking thiserror v2.0.18
+    Checking commonware-macros v2026.11.0 (/tmp/port3/snap-rllmqtvq/macros)
+    Checking commonware-formatting v2026.11.0 (/tmp/port3/snap-rllmqtvq/formatting)
+    Checking commonware-codec v2026.11.0 (/tmp/port3/snap-rllmqtvq/codec)
+    Checking commonware-invariants v2026.11.0 (/tmp/port3/snap-rllmqtvq/invariants)
+    Checking commonware-utils v2026.11.0 (/tmp/port3/snap-rllmqtvq/utils)
+    Checking commonware-parallel v2026.11.0 (/tmp/port3/snap-rllmqtvq/parallel)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.10s

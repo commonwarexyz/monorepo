@@ -1,0 +1,5 @@
+Revert the busy share: a take moves one runnable more than an even
+split again, within the run queue's room and half cap, whatever the
+taker's run queue holds. The next commit paces the forced global
+checks by time instead, which addresses the wait between a busy
+worker's checks rather than the size of each take.

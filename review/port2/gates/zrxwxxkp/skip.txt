@@ -1,0 +1,9 @@
+network::audited::tests::test_stress_trait::case_1_tokio_slow_
+network::audited::tests::test_stress_trait::case_2_iouring_slow_
+network::deterministic::tests::test_stress_trait::case_1_tokio_slow_
+network::deterministic::tests::test_stress_trait::case_2_iouring_slow_
+network::iouring::tests::test_stress_trait_slow_
+network::metered::tests::test_stress_trait::case_1_tokio_slow_
+network::metered::tests::test_stress_trait::case_2_iouring_slow_
+network::tokio::tests::test_stress_trait_slow_
+storage::tokio::blob::tests::test_read_many_beyond_single_read_limit

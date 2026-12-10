@@ -1,0 +1,7 @@
+The time-paced global checks of the arm without the busy share, added
+on top of it: forced picks come about 200 us apart while polls are
+long, within two picks and the configured interval, and a forced take
+while recent polls were long, by a worker whose run queue holds at most
+one runnable, takes only the runnable it polls next. Every other take
+keeps the busy share, so this arm and the one without it differ only in
+BUSY_SHARE.

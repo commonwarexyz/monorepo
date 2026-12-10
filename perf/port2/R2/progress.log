@@ -1,0 +1,30 @@
+[2026-12-10T00:22:55Z] Starting R2
+R2 initial plan — 26 cells, 7 arms, 2002 processes, about 58 min
+R2 all cells extended — 26 cells, 7 arms, 2366 processes, about 69 min
+R2 1/26 foreign17-w4 10 blocks
+R2 2/26 foreign17-w8 10 blocks
+R2 3/26 foreign17-p10-w4 10 blocks
+R2 4/26 foreign17-p10-w8 10 blocks
+R2 5/26 foreign17-p30-w4 10 blocks
+R2 6/26 foreign17-p30-w8 10 blocks
+R2 7/26 foreign1-w2 10 blocks
+R2 8/26 foreign1-w4 10 blocks
+R2 9/26 foreign1-w8 10 blocks
+R2 10/26 foreign17-1pw-w4 10 blocks
+R2 11/26 foreign17-1pw-w8 10 blocks
+R2 12/26 offload-burst-w4 10 blocks
+R2 13/26 offload-burst-w8 10 blocks
+R2 14/26 codec-stream-20k-10-w2 10 blocks
+R2 15/26 codec-stream-20k-10-w4 10 blocks
+R2 16/26 codec-stream-20k-10-w8 10 blocks
+R2 17/26 codec-stream-2k-1-w2 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R2 18/26 codec-stream-2k-1-w4 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R2 19/26 codec-stream-2k-1-w8 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R2 20/26 global-transfer-w4 10 blocks
+R2 21/26 fan-out-w4 10 blocks
+R2 22/26 ping4-w4 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R2 23/26 ping4-w8 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R2 24/26 yield-w1 10 blocks
+R2 25/26 timerlat-w4 10 blocks
+R2 26/26 timerlat-w8 10 blocks
+R2 report — /workspace/perf/port2/R2/summary.md (26 cells, 442 ratios, 182 secondary rows)

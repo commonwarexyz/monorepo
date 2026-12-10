@@ -1,0 +1,3 @@
+ITIMER_PROF requested 1 ms; wall 1.001479 s; user 1.001476 s; sys 0.000000 s
+samples=100 hot_first=39 hot_second=61 other=0 checksum=4159775824272201988
+RUSAGE_SELF delta voluntary_ctxt=0 involuntary_ctxt=3 minor_faults=1

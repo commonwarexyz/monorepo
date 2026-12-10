@@ -1,0 +1,1 @@
+{"case":"spawnmany","cpu_ns_per_op":1913.1,"drivers":2,"elapsed_ns":1559046269,"involuntary_ctx_switches_per_op":3.125e-6,"metric":"ns/op","moved_pct":0.00025,"operations":1600000,"ops_per_sec":1026268.451305341,"ring_size":1024,"rounds":800000,"rounds_per_block":40000,"tasks_per_sec":1026268.451305341,"value":974.403918125,"voluntary_ctx_switches_per_op":0.00001375,"workers":2}

@@ -1,0 +1,13 @@
+diff --git a/runtime/src/iouring/sched/queue.rs b/runtime/src/iouring/sched/queue.rs
+index 52724095e7..fed79759dd 100644
+--- a/runtime/src/iouring/sched/queue.rs
++++ b/runtime/src/iouring/sched/queue.rs
+@@ -696,7 +696,7 @@ impl<T> Owner<T> {
+             // a store pops it. Release orders this head after the tail stores
+             // before it, as the exchange does, so a thief that acquires it
+             // loads a tail past the popped position.
+-            if gap == 0 && tail.wrapping_sub(position) == 1 && word & MARKED == 0 {
++            if gap == 0 && tail.wrapping_sub(position) == 1 {
+                 self.0
+                     .head
+                     .store(pack(real.wrapping_add(1), 0), Ordering::Release);

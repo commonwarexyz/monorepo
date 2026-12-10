@@ -1,0 +1,1 @@
+{"metric":"ns/op","value":1046334.148438,"case":"timer_latency","operation":"timer","ops":256,"iterations":256,"elapsed_ns":267861542}

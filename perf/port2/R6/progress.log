@@ -1,0 +1,19 @@
+[2026-12-10T04:06:38Z] Starting R6
+R6 initial plan — 15 cells, 6 distinct arms, 990 processes, about 31 min
+R6 all cells extended — 15 cells, 6 distinct arms, 1170 processes, about 37 min
+R6 1/15 timerlat-p10-w2 10 blocks
+R6 2/15 timerlat-p10-w4 10 blocks
+R6 3/15 timerlat-p10-w8 10 blocks
+R6 4/15 timerlat-p30-w2 10 blocks
+R6 5/15 timerlat-p30-w4 10 blocks
+R6 6/15 timerlat-p30-w8 10 blocks
+R6 7/15 timerlat-w2 10 blocks
+R6 8/15 timerlat-w4 10 blocks
+R6 9/15 timerlat-w8 10 blocks
+R6 10/15 echo-under-saturation-w2 10 blocks
+R6 11/15 echo-under-saturation-w4 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R6 12/15 echo-under-saturation-w8 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R6 13/15 foreign17-w2 10 blocks
+R6 14/15 foreign17-w4 10 blocks
+R6 15/15 foreign17-w8 10 blocks
+R6 report — /workspace/perf/port2/R6/summary.md (15 cells, 120 ratios, 90 secondary rows)

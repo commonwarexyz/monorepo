@@ -1,0 +1,1 @@
+{"case":"io-storm-4096","deadline_ns":10000000,"first_poll_spread_ns":1600507,"max_ns":23351036,"metric":"ns/op","p99_ns":23065371,"receives":4096,"ring_size":1024,"stalled":false,"value":23065371,"workers":4}

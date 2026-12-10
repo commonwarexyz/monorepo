@@ -1,0 +1,29 @@
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> panel-bench/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+ 9 ~ futures.workspace = true
+10 + [lints]
+11 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+ 9 ~ futures.workspace = true
+10 + [lints]
+   |
+warning: `panel-bench` (manifest) generated 1 warning
+   Compiling commonware-runtime v2026.11.0 (/workspace/review/port2/panel/mythos/v/B/src/runtime)
+   Compiling panel-bench v0.1.0 (/workspace/review/port2/panel/mythos/v/B/src/panel-bench)
+warning: variable does not need to be mutable
+   --> panel-bench/src/main.rs:210:29
+    |
+210 |     let (elapsed, mut lats, mut waits) =
+    |                             ----^^^^^
+    |                             |
+    |                             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `panel-bench` (bin "panel-bench") generated 1 warning (run `cargo fix --bin "panel-bench" -p panel-bench` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 11.00s

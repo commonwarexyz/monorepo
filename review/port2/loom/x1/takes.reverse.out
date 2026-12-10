@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'iouring::sched::idle::loom_tests::test_takes_racing_the_gated_last_search_return' (3578790) panicked at /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/loom-0.7.2/src/rt/execution.rs:216:13:
+deadlock; threads = [(Id(0), Blocked(Location(None))), (Id(1), Terminated), (Id(2), Blocked(Location(None)))]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test iouring::sched::idle::loom_tests::test_takes_racing_the_gated_last_search_return ... FAILED
+
+failures:
+
+failures:
+    iouring::sched::idle::loom_tests::test_takes_racing_the_gated_last_search_return
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1573 filtered out; finished in 0.09s
+

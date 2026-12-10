@@ -1,0 +1,11 @@
+tag=clean-park-triple bin=log-x6/838214bb3c-bin sha256=cd86e6f365f9dcc6
+args=--exact iouring::sched::idle::loom_tests::test_global_push_and_local_backlog_racing_park_return
+2026-12-09T22:16:42+00:00
+
+running 1 test
+test iouring::sched::idle::loom_tests::test_global_push_and_local_backlog_racing_park_return ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1540 filtered out; finished in 1.40s
+
+exit=0 wall=1.407571849
+2026-12-09T22:16:44+00:00

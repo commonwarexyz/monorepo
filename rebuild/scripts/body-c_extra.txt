@@ -1,0 +1,5 @@
+Rebased onto the time-paced global checks: a forced take while recent
+polls were long, by a worker whose run queue holds at most one runnable,
+still takes only the runnable it polls next, and every other take aims
+for the busy share as above. Global::take reads the run queue's length
+for it from the same head snapshot as its room.

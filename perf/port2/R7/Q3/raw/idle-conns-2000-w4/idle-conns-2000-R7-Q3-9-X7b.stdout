@@ -1,0 +1,1 @@
+{"case":"idle-conns-2000","cutoff_ns":2000000000,"idle_connections":2000,"idle_receives_by_poll_worker":[500,500,500,500],"idle_receives_started":2000,"metric":"ns/op","p99_ns":45577,"requests_completed":512,"ring_size":1024,"setup_ns":488304270,"stalled":false,"stalled_phase":null,"value":45577,"workers":4}

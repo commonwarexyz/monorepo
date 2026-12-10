@@ -1,0 +1,12 @@
+tag=ctl-triple-count-all bin=log-x4/controlled-bin sha256=3ce18a9575c6241f
+args=--exact iouring::sched::idle::loom_tests::test_global_push_and_local_backlog_racing_park_return
+PORT2_COUNT_ALL=1
+2026-12-09T22:22:11+00:00
+
+running 1 test
+test iouring::sched::idle::loom_tests::test_global_push_and_local_backlog_racing_park_return ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1576 filtered out; finished in 1.24s
+
+exit=0 wall=1.244375475
+2026-12-09T22:22:13+00:00

@@ -1,0 +1,1 @@
+{"batch_width":1024,"case":"fan-out","elapsed_ns":38906485,"metric":"ns/op","operations":32768,"ring_size":1024,"value":1187,"workers":4}

@@ -1,0 +1,26 @@
+diff --git a/runtime/src/iouring/sched/queue.rs b/runtime/src/iouring/sched/queue.rs
+index 52724095e7..7413d27a95 100644
+--- a/runtime/src/iouring/sched/queue.rs
++++ b/runtime/src/iouring/sched/queue.rs
+@@ -578,6 +578,10 @@ impl<T> Owner<T> {
+             let tail = self.0.tail.load(Ordering::Relaxed) as u32;
+             after_snapshot();
+ 
++            if gap != 0 {
++                return Push::Claimed(value);
++            }
++
+             if tail.wrapping_sub(steal(real, gap)) < CAPACITY as u32 {
+                 // SAFETY: the acquired head excludes pending readers, and the
+                 // unpublished tail slot is free.
+@@ -588,10 +592,6 @@ impl<T> Owner<T> {
+                 return Push::Pushed(Widen::widen(tail.wrapping_sub(real as u32)));
+             }
+ 
+-            if gap != 0 {
+-                return Push::Claimed(value);
+-            }
+-
+             assert_eq!(
+                 tail.wrapping_sub(real as u32),
+                 CAPACITY as u32,

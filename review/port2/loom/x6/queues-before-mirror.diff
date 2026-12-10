@@ -1,0 +1,11 @@
+--- a/runtime/src/iouring/sched/queues.rs
++++ b/runtime/src/iouring/sched/queues.rs
+@@ -273,7 +273,7 @@
+     /// that left it, and of every earlier take. Read after the run queues, a
+     /// small length could follow a stale tail and miss that share.
+     pub fn has_work(&self, mine: usize) -> bool {
+-        self.global.len() > mine || self.locals.iter().any(LocalQueue::is_stealable)
++        self.locals.iter().any(LocalQueue::is_stealable) || self.global.len() > mine
+     }
+ 
+     /// Whether a run queue other than worker `index`'s holds an unclaimed

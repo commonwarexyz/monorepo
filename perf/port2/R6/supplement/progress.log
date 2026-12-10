@@ -1,0 +1,10 @@
+[2026-12-10T04:44:07Z] Starting R6-supplement
+[2026-12-10T04:44:17Z] Starting R6-supplement
+R6-supplement initial plan — 5 cells, 6 distinct arms, 402 processes, about 13 min
+R6-supplement all cells extended — 5 cells, 6 distinct arms, 438 processes, about 14 min
+R6-supplement 1/5 timerlat-p10-s750-w4 10 blocks
+R6-supplement 2/5 timerlat-p10-w4 10 blocks
+R6-supplement 3/5 timerlat-p10-s1250-w4 10 blocks
+R6-supplement 4/5 ping4-v2-w4 16 blocks
+R6-supplement 5/5 ping4-v2-w8 16 blocks
+R6-supplement report — /workspace/perf/port2/R6/supplement/summary.md (5 cells, 40 ratios, 30 secondary rows)

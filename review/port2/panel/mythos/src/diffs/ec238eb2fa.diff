@@ -1,0 +1,1881 @@
+ec238eb2fa [runtime/iouring] hand the oldest stolen runnable to the thief
+
+diff --git a/runtime/src/iouring/runtime.rs b/runtime/src/iouring/runtime.rs
+index fae7d49954..554be74503 100644
+--- a/runtime/src/iouring/runtime.rs
++++ b/runtime/src/iouring/runtime.rs
+@@ -150,14 +150,17 @@
+ //! [`super::sched::sleep`]).
+ //!
+ //! A pool worker looks at the global queue first every
+-//! [`Config::with_global_queue_interval`] picks. On other picks it tries the
+-//! global queue if its run queue is empty and the global mirror is nonzero.
+-//! Taking a share returns one runnable to poll next and queues the rest in
+-//! the run queue, no more than it has room for and no more than would fill it
+-//! to half. A pool worker that finds both queues empty after a service pass
+-//! tries to steal before parking, or relies on workers already holding search
+-//! counts when the search cap refuses it. Several workers can recheck the
+-//! same queue.
++//! [`Config::with_global_queue_interval`] picks from its two queues. On other
++//! picks it tries the global queue if its run queue is empty and the global
++//! mirror is nonzero. Taking a share returns one runnable to poll next and
++//! queues the rest in the run queue, no more than it has room for and no more
++//! than would fill it to half. A pool worker that finds both queues empty
++//! after a service pass tries to steal before parking, or relies on workers
++//! already holding search counts when the search cap refuses it. Several
++//! workers can recheck the same queue. A thief polls the oldest runnable it
++//! stole next, ahead of both queues and outside the interval's count, and
++//! offers it to the global queue first if it must run callbacks or unwind
++//! before that poll.
+ //!
+ //! Before parking, the worker checks readiness again because polls and
+ //! callbacks can produce more work. Pool workers coordinate through
+@@ -234,7 +237,7 @@ use super::{
+     },
+     panics::{Panic, Panics},
+     sched::{
+-        idle::{MAX_WORKERS, Searcher},
++        idle::{Look, MAX_WORKERS, Searcher},
+         local::{Local, Role, RootWaker, Scope, Service, Snapshot},
+         pool::{Pick, Pool, Shift},
+         sleep::Sleep,
+@@ -406,13 +409,15 @@ impl Config {
+         self
+     }
+ 
+-    /// Set how often a busy pool worker looks at the global queue first: every
+-    /// `interval`th poll. Defaults to 31.
++    /// Set how often a busy pool worker takes from the global queue before its
++    /// own run queue: every `interval`th time it picks a runnable from the two
++    /// queues. Defaults to 31.
+     ///
+     /// Must be nonzero. A smaller interval starts tasks in the global queue
+     /// sooner at the cost of more synchronization. At 1, a busy worker checks
+-    /// the global queue before every poll and polls its own queued tasks only
+-    /// while the global queue is empty.
++    /// the global queue before every pick and polls its own queued tasks only
++    /// while the global queue is empty. A runnable a worker stole for its next
++    /// poll goes ahead of both queues and is not counted.
+     pub const fn with_global_queue_interval(mut self, interval: u32) -> Self {
+         self.global_queue_interval = interval;
+         self
+@@ -552,8 +557,8 @@ impl Config {
+         self.worker_threads
+     }
+ 
+-    /// Return how often a busy pool worker looks at the global queue first:
+-    /// every Nth poll.
++    /// Return how often a busy pool worker takes from the global queue before
++    /// its own run queue: every Nth pick from the two queues.
+     pub const fn global_queue_interval(&self) -> u32 {
+         self.global_queue_interval
+     }
+@@ -1286,7 +1291,26 @@ impl Worker {
+             let mut shift = role
+                 .is_pool()
+                 .then(|| Shift::new(&shared.pool, shared.cfg.global_queue_interval));
+-            worker.drive(root, &root_waker, shift.as_mut())
++
++            // An unwind out of the drive loop can leave the runnable a steal
++            // kept for this pool worker's next poll, and destroys the root,
++            // whose destructor may wait for that runnable. This is the only
++            // place an unwinding worker offers it, before the root is
++            // destroyed. If worker zero has already closed the global queue,
++            // the offer discards it instead, since the task set closed first.
++            // A normal return holds none, since the drive loop polls it next
++            // or offers it before the callbacks that precede that poll.
++            match catch_unwind(AssertUnwindSafe(|| {
++                worker.drive(root, &root_waker, shift.as_mut())
++            })) {
++                Ok(output) => output,
++                Err(panic) => {
++                    if let Some(shift) = &mut shift {
++                        shift.offer();
++                    }
++                    resume_unwind(panic)
++                }
++            }
+         }));
+         let output = match result {
+             Ok(output) => output,
+@@ -1603,8 +1627,9 @@ impl Worker {
+     /// pool's global queue every [`Config::with_global_queue_interval`] calls,
+     /// otherwise the oldest runnable in this worker's run queue, otherwise a
+     /// share of the global queue. An empty global take falls back to the run
+-    /// queue. `shift` must be this pool worker's, and the caller must hold no
+-    /// Local borrow.
++    /// queue. A runnable a search stole for this pick comes first and is not
++    /// counted (see [`Shift::step`]). `shift` must be this pool worker's, and
++    /// the caller must hold no Local borrow.
+     // The drive loop is instantiated in the caller's crate, so the common case
+     // is inlined there and the global queue sits behind a call.
+     #[inline]
+@@ -1638,21 +1663,29 @@ impl Worker {
+     /// Try to steal from the other run queues, then publish this worker idle
+     /// and look once more. Returns whether to run again instead of waiting,
+     /// because the search stole or observed work or a claim answered the last
+-    /// look, even if that work is gone by the next turn. `searcher` must be
+-    /// this worker's, with its run queue empty and Local unborrowed. A true
+-    /// result leaves no publication but may hold a search count. A false result
+-    /// leaves a live publication for the caller to end through
+-    /// [`Searcher::finish_park`] once its wait or spin returns.
+-    fn search_before_park(&self, searcher: &mut Searcher<'_>) -> bool {
+-        if searcher.search(self.local.borrow_mut().ready_mut()) {
++    /// look, even if observed work is gone by the next turn. A runnable stolen
++    /// for the next poll is left in `shift` (see [`Shift::hold`]). `searcher`
++    /// and `shift` must be this worker's, with its run queue empty and Local
++    /// unborrowed. A true result leaves no publication but may hold a search
++    /// count. A false result leaves a live publication for the caller to end
++    /// through [`Searcher::finish_park`] once its wait or spin returns.
++    fn search_before_park(&self, searcher: &mut Searcher<'_>, shift: &mut Shift<'_>) -> bool {
++        if let Some(runnable) = searcher.search(self.local.borrow_mut().ready_mut()) {
++            shift.hold(runnable);
+             return true;
+         }
+ 
+         #[cfg(test)]
+         tests::at_park(tests::ParkPoint::BeforeIdle);
+ 
+-        if searcher.publish_and_look(self.local.borrow_mut().ready_mut()) {
+-            return true;
++        let look = searcher.publish_and_look(self.local.borrow_mut().ready_mut());
++        match look {
++            Look::Wait => {}
++            Look::Run => return true,
++            Look::Stole(runnable) => {
++                shift.hold(runnable);
++                return true;
++            }
+         }
+ 
+         #[cfg(test)]
+@@ -1878,20 +1911,28 @@ impl Worker {
+             // Steal, then publish idleness before the last look for work. A
+             // push racing this look either shows up here or leaves some worker,
+             // not necessarily this one, woken or running to take it.
+-            if let Some(searcher) = &mut searcher
+-                && self.search_before_park(searcher)
++            if let (Some(searcher), Some(shift)) = (&mut searcher, &mut shift)
++                && self.search_before_park(searcher, shift)
+             {
+                 // Running again ends a search, and the catch-up's callbacks run
+                 // user code.
+                 searcher.leave_search();
+ 
+                 #[cfg(test)]
+-                if !self.local.borrow().ready().is_empty() {
++                if shift.holds() || !self.local.borrow().ready().is_empty() {
+                     tests::at_park(tests::ParkPoint::Took);
+                 }
+ 
+                 if owed {
+-                    self.catch_up(None);
++                    self.service(false);
++
++                    // The callbacks may wait for the stolen runnable, so offer
++                    // it to the other workers before they run.
++                    if self.local.borrow().has_deferred() {
++                        shift.offer();
++                    }
++
++                    self.callbacks(None);
+                 }
+ 
+                 continue;
+diff --git a/runtime/src/iouring/runtime/tests.rs b/runtime/src/iouring/runtime/tests.rs
+index 2591f1a063..87ad80d531 100644
+--- a/runtime/src/iouring/runtime/tests.rs
++++ b/runtime/src/iouring/runtime/tests.rs
+@@ -446,7 +446,8 @@ fn kernel_service() -> (bool, bool) {
+ pub enum ParkPoint {
+     /// After a search or a last look took work and the worker returned its
+     /// search count, before the catch-up of a deferred kernel enter and the
+-    /// worker's next poll. Reached only when its run queue holds a runnable.
++    /// worker's next poll. Reached only when a steal left the worker a
++    /// runnable to poll or its run queue holds one.
+     Took,
+     /// After a turn's service, messages and callbacks, before the worker
+     /// decides whether to go round again, for pending work or a deadline that
+@@ -6779,8 +6780,8 @@ fn test_due_sleep_fires_beside_a_full_run_queue() {
+     });
+ }
+ 
+-/// A task stolen alone runs before another steal can take it, since only a
+-/// spawn marks a lone runnable claimable and a steal marks nothing it moves.
++/// A task stolen alone runs on its thief, which keeps it out of its run queue
++/// for its next poll, so no other steal can take it.
+ ///
+ /// Worker one steals the only task, a lone spawn, and holds it after returning
+ /// its search count until worker zero has searched and looked before its wait
+@@ -6829,13 +6830,16 @@ fn test_stolen_task_is_polled_before_another_steal() {
+     });
+ }
+ 
+-/// The runnables a steal moves keep their order in the thief's run queue, so
+-/// the oldest runs first. The root wakes four idle tasks on worker zero, and
+-/// worker one, woken by that backlog, waits until all four are queued, then
+-/// steals the two oldest. The second wakes itself until the first has run, so
+-/// polling it first would let it hold the first back.
++/// A runnable that a steal kept for the thief's next poll goes ahead of the
++/// runnables the steal queued in the thief's run queue.
++///
++/// The root wakes four idle tasks on worker zero, and worker one, woken by that
++/// backlog, waits until all four are queued, then steals the two oldest. It
++/// keeps the first and queues the second, which wakes itself until the first
++/// has run. Polling the run queue first would let the second hold the first
++/// back.
+ #[test]
+-fn test_stolen_runnables_are_polled_oldest_first() {
++fn test_stolen_runnable_is_polled_before_the_thief_run_queue() {
+     /// Polls after which the second task stops waiting for the first, within
+     /// one batch.
+     const LIMIT: usize = 16;
+@@ -6917,3 +6921,251 @@ fn test_stolen_runnables_are_polled_oldest_first() {
+         "the second task was polled {early} times before the first"
+     );
+ }
++
++/// A worker that stole a task for its next poll offers it to the other workers
++/// before a catch-up's callbacks run, since a callback may wait for exactly
++/// that task.
++///
++/// Worker one, with a receive in its ring, steals the only task, a lone spawn,
++/// in the search before it parks, with its kernel enter deferred. At that steal
++/// it registers an already due timer, which only the catch-up service collects.
++/// The timer's callback blocks on worker one until the stolen task has run,
++/// which only worker two, parked, can do.
++#[test]
++fn test_callback_waiting_for_the_task_its_worker_stole_makes_progress() {
++    /// A callback that blocks until `ran` is set, then records the thread it
++    /// ran on.
++    struct WaitForTask {
++        /// Whether the stolen task ran.
++        ran: Arc<AtomicBool>,
++        /// The thread that finished the callback.
++        done: Mutex<Option<ThreadId>>,
++    }
++
++    impl ArcWake for WaitForTask {
++        fn wake_by_ref(this: &Arc<Self>) {
++            spin_until(
++                || this.ran.load(Ordering::SeqCst),
++                "another worker must run the stolen task",
++            );
++            *this.done.lock() = Some(thread::current().id());
++        }
++    }
++
++    Runner::new(config().with_worker_threads(3)).start(|context| async move {
++        let pool = context.shared.pool.clone();
++        let ran = Arc::new(AtomicBool::new(false));
++        let trigger = Arc::new(WaitForTask {
++            ran: ran.clone(),
++            done: Mutex::new(None),
++        });
++
++        // Worker one, the lowest parked worker, holds a receive in its ring,
++        // so its idle turns defer kernel service.
++        every_worker_waits(&pool).await;
++        let (receiver, _peer) = occupy_worker_one(&context, true);
++        every_worker_waits(&pool).await;
++
++        // At the turn that takes the task, register a timer that is already
++        // due, after the turn's own service, so only the catch-up collects it.
++        // Worker two parks again first if the steal's count return kicked it,
++        // and then nothing wakes it until the offer, so no peer rescues it.
++        let thief = Arc::new(Mutex::new(None));
++        on_next_park(&pool, 1, ParkPoint::Took, {
++            let pool = pool.clone();
++            let thief = thief.clone();
++            let trigger = trigger.clone();
++            move || {
++                *thief.lock() = Some(thread::current().id());
++                assert_eq!(kernel_service(), (true, true), "the enter must be deferred");
++                spin_until(
++                    || is_waiting(&pool, 2) && pool.idle().search_count() == 0,
++                    "worker two must wait",
++                );
++                let local = Local::current().unwrap();
++                let mut local = local.borrow_mut();
++                local.timers_mut().insert_due(waker(trigger));
++            }
++        });
++
++        // A lone spawn wakes no worker, so notify worker one, which steals it
++        // while this root stays in its poll until the callback has finished.
++        let stolen = context.child("stolen").spawn(move |_| async move {
++            ran.store(true, Ordering::SeqCst);
++        });
++        pool.mailbox(1).unparker.unpark();
++        spin_until(|| trigger.done.lock().is_some(), "the callback must finish");
++        let thief = (*thief.lock()).expect("worker one must steal the task");
++        assert_eq!(thief, receiver, "worker one must hold the receive");
++        assert_eq!(
++            *trigger.done.lock(),
++            Some(thief),
++            "the callback must run on the worker that stole the task"
++        );
++        stolen.await.unwrap();
++    });
++}
++
++/// A pool worker whose drive loop unwinds after a steal, before the poll the
++/// steal left it, offers that runnable to the other workers before its root is
++/// destroyed, so another worker runs it.
++///
++/// Worker one steals the only task, a lone spawn, and unwinds, and the root on
++/// worker zero waits until the task has run, which only worker two, parked, can
++/// do.
++#[test]
++fn test_unwinding_worker_offers_the_runnable_it_stole() {
++    let thief = Arc::new(Mutex::new(None));
++    let ran_on = Arc::new(Mutex::new(None));
++    let result = catch_unwind(AssertUnwindSafe(|| {
++        let (thief, ran_on) = (thief.clone(), ran_on.clone());
++        Runner::new(config().with_worker_threads(3)).start(|context| async move {
++            let pool = context.shared.pool.clone();
++            every_worker_waits(&pool).await;
++            on_next_park(&pool, 1, ParkPoint::Took, {
++                let thief = thief.clone();
++                move || {
++                    *thief.lock() = Some(thread::current().id());
++                    panic!("worker one unwinds after its steal");
++                }
++            });
++
++            // A lone spawn wakes no worker, so notify worker one, which steals
++            // it while this root spins and unwinds before its poll.
++            let _task = context.spawn({
++                let ran_on = ran_on.clone();
++                move |_| async move {
++                    *ran_on.lock() = Some(thread::current().id());
++                }
++            });
++
++            pool.mailbox(1).unparker.unpark();
++            spin_until(
++                || ran_on.lock().is_some(),
++                "another worker must run the stolen task",
++            );
++            pending::<()>().await;
++        })
++    }));
++
++    let panic = result.expect_err("the unwinding worker's panic is resumed");
++    assert_eq!(
++        panic.downcast_ref::<&str>(),
++        Some(&"worker one unwinds after its steal")
++    );
++    let thief = (*thief.lock()).expect("worker one must steal");
++    let ran_on = (*ran_on.lock()).expect("the stolen task must run");
++    assert_ne!(ran_on, thief, "the unwinding worker ran the task");
++}
++
++/// A worker zero that unwinds after a steal, before the poll the steal left it,
++/// offers the stolen runnable to the other workers before it destroys its root,
++/// so a root destructor that waits for that task sees it run.
++///
++/// A busy task on another worker spawns the lone task into its own run queue,
++/// worker zero steals it and unwinds, and the third worker, parked, must run
++/// it.
++#[test]
++fn test_root_destructor_after_an_unwind_with_a_stolen_runnable_sees_it_run() {
++    /// Waits a bounded time for the stolen task to run when dropped after the
++    /// steal, then releases the busy task.
++    struct WaitOnDrop {
++        /// Set once worker zero has stolen the lone task.
++        took: Arc<AtomicBool>,
++        /// Set by the lone task.
++        ran: Arc<AtomicBool>,
++        /// Set if the lone task ran within the wait.
++        progressed: Arc<AtomicBool>,
++        /// Ends the busy task.
++        release: Arc<AtomicBool>,
++    }
++
++    impl Drop for WaitOnDrop {
++        fn drop(&mut self) {
++            if self.took.load(Ordering::SeqCst) {
++                let deadline = Instant::now() + TEST_TIMEOUT;
++                while !self.ran.load(Ordering::SeqCst) && Instant::now() < deadline {
++                    std::hint::spin_loop();
++                }
++                self.progressed
++                    .store(self.ran.load(Ordering::SeqCst), Ordering::SeqCst);
++            }
++            self.release.store(true, Ordering::SeqCst);
++        }
++    }
++
++    let took = Arc::new(AtomicBool::new(false));
++    let ran = Arc::new(AtomicBool::new(false));
++    let progressed = Arc::new(AtomicBool::new(false));
++    let release = Arc::new(AtomicBool::new(false));
++    let result = catch_unwind(AssertUnwindSafe(|| {
++        let (took, ran, progressed, release) = (
++            took.clone(),
++            ran.clone(),
++            progressed.clone(),
++            release.clone(),
++        );
++        Runner::new(config().with_worker_threads(3)).start(move |context| async move {
++            let pool = context.shared.pool.clone();
++            let _guard = WaitOnDrop {
++                took: took.clone(),
++                ran: ran.clone(),
++                progressed,
++                release: release.clone(),
++            };
++            every_worker_waits(&pool).await;
++
++            // The busy task lets the wakes of its start settle and waits until
++            // the third worker waits, then spawns the lone task into its own
++            // run queue, which wakes no worker, and keeps its worker busy
++            // until the root is destroyed.
++            let spawned = Arc::new(AtomicBool::new(false));
++            let _busy = spawn_elsewhere(&context, {
++                let context = context.child("busy");
++                let pool = pool.clone();
++                let spawned = spawned.clone();
++                let release = release.clone();
++                let ran = ran.clone();
++                async move {
++                    let other = if thread::current().name() == Some("iouring-pool-1") {
++                        2
++                    } else {
++                        1
++                    };
++                    thread::sleep(Duration::from_millis(50));
++                    spin_until(|| is_waiting(&pool, other), "the third worker must wait");
++                    let _lone = context.child("lone").spawn(move |_| async move {
++                        ran.store(true, Ordering::SeqCst);
++                    });
++                    spawned.store(true, Ordering::SeqCst);
++                    while !release.load(Ordering::SeqCst) {
++                        std::hint::spin_loop();
++                    }
++                }
++            });
++            spin_until(
++                || spawned.load(Ordering::SeqCst),
++                "the busy task must spawn",
++            );
++            assert!(!ran.load(Ordering::SeqCst), "the lone task must still wait");
++
++            // Worker zero steals the lone task once this root waits, and
++            // unwinds before its poll.
++            on_next_park(&pool, 0, ParkPoint::Took, {
++                let took = took.clone();
++                move || {
++                    took.store(true, Ordering::SeqCst);
++                    panic!("worker zero unwinds after its steal");
++                }
++            });
++            pending::<()>().await;
++        })
++    }));
++    let panic = result.expect_err("the unwinding worker's panic is resumed");
++    assert!(extract_panic_message(&*panic).contains("worker zero unwinds after its steal"));
++    assert!(took.load(Ordering::SeqCst), "worker zero must steal");
++    assert!(
++        progressed.load(Ordering::SeqCst),
++        "the root's destructor waited for a task only its unwinding worker could poll"
++    );
++}
+diff --git a/runtime/src/iouring/sched/idle.rs b/runtime/src/iouring/sched/idle.rs
+index 465cff91bc..f796badc6f 100644
+--- a/runtime/src/iouring/sched/idle.rs
++++ b/runtime/src/iouring/sched/idle.rs
+@@ -142,7 +142,8 @@
+ //! to the claimed worker, and the worker's withdrawal acquires it, so the
+ //! worker returns that count after the reservation. A worker leaving a
+ //! successful search releases its count to publish the victim's claim release
+-//! and its own run queue's tail, since no fence separates those updates from
++//! and, when the steal moved more than the runnable it keeps for its next
++//! poll, its own run queue's tail, since no fence separates those updates from
+ //! the return. Every count modification is a read-modify-write, so each one
+ //! extends the release sequences of earlier returns. The last return reads
+ //! those sequences, so its following fence acquires the queue updates. Its
+@@ -160,7 +161,10 @@
+ //! soft. Workers that check at once can all pass it, and wakes reserve counts
+ //! without this cap, so the search count can exceed half the worker count.
+ 
+-use super::queues::{Queues, Ready};
++use super::{
++    queues::{Queues, Ready},
++    task::Runnable,
++};
+ use crate::iouring::engine::park::Unparker;
+ use std::{mem, thread};
+ 
+@@ -442,6 +446,18 @@ pub enum Park {
+     Search,
+ }
+ 
++/// What a pool worker does after [`Searcher::publish_and_look`].
++#[must_use]
++pub enum Look {
++    /// Wait for a wake, as [`Park::Wait`] says.
++    Wait,
++    /// Run again for work observed or a claim, as [`Park::Run`] says.
++    Run,
++    /// Run again, polling this stolen runnable first, as
++    /// [`Searcher::search`] requires.
++    Stole(Runnable),
++}
++
+ /// A pool worker's part in searching and waking: whether its idle bit is
+ /// published, whether it holds a search count, and where its next search
+ /// starts.
+@@ -490,20 +506,22 @@ impl<'a> Searcher<'a> {
+     }
+ 
+     /// Scan the other workers' run queues once and steal half of the first
+-    /// backlog found into `ready`. Returns whether it took any. A worker
+-    /// holding no count first takes one, unless the search count is already at
+-    /// least half the worker count. A count taken or inherited stays held
+-    /// whether or not the steal succeeds, until the worker leaves searching or
+-    /// parks. The worker must be unpublished, and `ready` must be its own empty
+-    /// run queue. A one-worker pool returns `false` without taking a count.
++    /// backlog found. Returns the oldest runnable taken, which the worker must
++    /// poll next or offer to the other workers before it runs user code, and
++    /// moves the rest into `ready`. A worker holding no count first takes one,
++    /// unless the search count is already at least half the worker count. A
++    /// count taken or inherited stays held whether or not the steal succeeds,
++    /// until the worker leaves searching or parks. The worker must be
++    /// unpublished, and `ready` must be its own empty run queue. A one-worker
++    /// pool returns `None` without taking a count.
+     #[must_use]
+-    pub fn search(&mut self, ready: &mut Ready) -> bool {
++    pub fn search(&mut self, ready: &mut Ready) -> Option<Runnable> {
+         let workers = self.idle.workers();
+ 
+         // A one-worker pool has no run queue to steal from, and a worker
+         // without a count needs one, under the cap, before it searches.
+         if workers == 1 || (!self.searching && !self.begin()) {
+-            return false;
++            return None;
+         }
+ 
+         // Each search starts at a random worker, so concurrent searchers spread
+@@ -588,8 +606,9 @@ impl<'a> Searcher<'a> {
+     ///
+     /// [`Park::Wait`] leaves a live publication. The caller ends it through
+     /// [`Self::finish_park`] after its wait, even if that wait does not block.
+-    /// The other results withdraw it. [`Park::Search`] holds exactly one count
+-    /// for the caller's search, while [`Park::Run`] may inherit a claim's count
++    /// The wait lasts until a wake. The other results withdraw the
++    /// publication. [`Park::Search`] holds exactly one count for
++    /// the caller's search, while [`Park::Run`] may inherit a claim's count
+     /// and otherwise hands on a last count returned here.
+     #[must_use]
+     pub fn prepare_park(&mut self, ready: &Ready) -> Park {
+@@ -650,8 +669,9 @@ impl<'a> Searcher<'a> {
+ 
+         // Otherwise this worker takes the count and searches, if another run
+         // queue holds a backlog. A count taken here is this worker's own and
+-        // carries nothing to another thread, so the exchange is relaxed. A
+-        // failed exchange means a count appeared since the load, and that count
++        // carries nothing to another thread, so the exchange is relaxed. Its
++        // last return still hands the duty on, as any count's does. A failed
++        // exchange means a count appeared since the load, and that count
+         // delegates the same way. A lone runnable that a wake queued is no
+         // backlog, so no count is held for it.
+         if !queues.has_stealable(self.index)
+@@ -689,11 +709,11 @@ impl<'a> Searcher<'a> {
+     /// the look asks it to. Requires this worker's empty run queue and no live
+     /// publication, as [`Self::prepare_park`] does.
+     ///
+-    /// `true` leaves the worker unpublished with work observed or stolen, and
+-    /// possibly a held count. `false` leaves it published for the caller to
+-    /// wait and then call [`Self::finish_park`], even if the wait does not block.
+-    #[must_use]
+-    pub fn publish_and_look(&mut self, ready: &mut Ready) -> bool {
++    /// [`Look::Run`] and [`Look::Stole`] leave the worker unpublished with
++    /// work observed or stolen, and possibly a held count. [`Look::Wait`]
++    /// leaves it published for the caller to wait and then call
++    /// [`Self::finish_park`], even if the wait does not block.
++    pub fn publish_and_look(&mut self, ready: &mut Ready) -> Look {
+         // A search that finds nothing keeps its count, and the next publication
+         // returns it. Another worker can pop or claim the backlog between the
+         // look and the steal, so a failed scan must publish and look again.
+@@ -702,11 +722,11 @@ impl<'a> Searcher<'a> {
+         // publication of a call can bring a claim's notification.
+         loop {
+             match self.prepare_park(ready) {
+-                Park::Wait => return false,
+-                Park::Run => return true,
++                Park::Wait => return Look::Wait,
++                Park::Run => return Look::Run,
+                 Park::Search => {
+-                    if self.search(ready) {
+-                        return true;
++                    if let Some(runnable) = self.search(ready) {
++                        return Look::Stole(runnable);
+                     }
+                 }
+             }
+@@ -782,6 +802,52 @@ pub mod tests {
+     };
+     use std::{cell::RefCell, rc::Rc};
+ 
++    impl Searcher<'_> {
++        /// Search as [`Searcher::search`] does, returning whether it stole.
++        ///
++        /// The runnable a steal reserves is queued at the end of `ready`, for
++        /// tests that count or drain that run queue.
++        pub fn searched(&mut self, ready: &mut Ready) -> bool {
++            self.search(ready)
++                .map(|runnable| queue(ready, runnable))
++                .is_some()
++        }
++
++        /// Look as [`Searcher::publish_and_look`] does, returning whether to
++        /// run again.
++        ///
++        /// The runnable a steal reserves is queued at the end of `ready`, as
++        /// [`Self::searched`] queues it.
++        pub fn looked(&mut self, ready: &mut Ready) -> bool {
++            match self.publish_and_look(ready) {
++                Look::Wait => false,
++                Look::Run => true,
++                Look::Stole(runnable) => {
++                    queue(ready, runnable);
++                    true
++                }
++            }
++        }
++    }
++
++    /// Search, then publish and look if the search stole nothing, as the
++    /// drive loop does before it parks. Returns whether to run again, with
++    /// the runnable a steal reserved for the next poll, if any.
++    #[cfg(feature = "loom")]
++    pub fn search_then_look(
++        searcher: &mut Searcher<'_>,
++        ready: &mut Ready,
++    ) -> (bool, Option<Runnable>) {
++        if let Some(runnable) = searcher.search(ready) {
++            return (true, Some(runnable));
++        }
++        match searcher.publish_and_look(ready) {
++            Look::Wait => (false, None),
++            Look::Run => (true, None),
++            Look::Stole(runnable) => (true, Some(runnable)),
++        }
++    }
++
+     impl Idle {
+         /// Wake as [`Idle::kick`] does after its fence, through `targets` in
+         /// place of the workers' unparkers, in worker order.
+@@ -922,12 +988,12 @@ pub mod tests {
+         (pool, parts)
+     }
+ 
+-    /// A steal publishes what it takes in the thief's run queue unmarked, so a
+-    /// runnable stolen alone there cannot be stolen again before the thief
+-    /// polls it.
++    /// A steal hands the oldest runnable it takes to the thief for its next
++    /// poll instead of publishing it in the thief's run queue.
+     ///
+-    /// The count the thief returns before its poll wakes a worker that finds
+-    /// nothing to steal.
++    /// A steal of one runnable leaves that run queue empty, and the count the
++    /// thief returns before its poll wakes a worker that finds nothing to
++    /// steal.
+     #[test]
+     fn test_stolen_runnable_is_left_for_the_thief_poll() {
+         let pool = pool(2);
+@@ -937,23 +1003,23 @@ pub mod tests {
+         assert_eq!(b.prepare_park(&one), Park::Wait);
+ 
+         // Worker zero queues two tasks, waking worker one, which steals the
+-        // oldest, alone and unmarked in its run queue.
++        // oldest for its next poll and publishes none in its run queue.
+         let (first, runnable) = task(&set);
+         pool.enqueue(&mut zero, runnable);
+         let (remaining, runnable) = task(&set);
+         pool.enqueue(&mut zero, runnable);
+         assert_eq!(notifications(&pool.mailbox(1).unparker), 1);
+         b.finish_park();
+-        assert!(b.search(&mut one));
+-        assert_eq!(one.len(), 1);
+-        assert!(!pool.queue(1).is_stealable());
++        let stolen = b.search(&mut one).expect("worker one steals");
++        assert_eq!(task_of(&stolen).as_ptr(), first.as_ptr());
++        assert!(one.is_empty());
+ 
+         // Worker zero runs its other task and parks on worker one's count.
+         zero.pop().expect("the second task remains").discard();
+         remaining.clear();
+         assert!(b.searching);
+-        assert!(!a.search(&mut zero));
+-        assert!(!a.publish_and_look(&mut zero));
++        assert!(!a.searched(&mut zero));
++        assert!(!a.looked(&mut zero));
+ 
+         // Worker one returns its count before its poll, which wakes worker
+         // zero. Its search finds nothing to steal.
+@@ -962,13 +1028,11 @@ pub mod tests {
+         b.leave_search();
+         assert_eq!(notifications(&mailbox.unparker), before + 1);
+         a.finish_park();
+-        assert!(!a.search(&mut zero));
++        assert!(a.search(&mut zero).is_none());
+         a.leave_search();
+         assert_eq!(pool.idle().search_count(), 0);
+ 
+         // Only worker one polls the task.
+-        let stolen = one.pop().expect("the stolen task stays with worker one");
+-        assert_eq!(task_of(&stolen).as_ptr(), first.as_ptr());
+         stolen.discard();
+         first.clear();
+     }
+@@ -1082,7 +1146,7 @@ pub mod tests {
+         // The woken worker holds the count its wake took and steals.
+         parked.finish_park();
+         assert!(parked.searching);
+-        assert!(parked.search(&mut one));
++        assert!(parked.searched(&mut one));
+ 
+         // Its return is the last and hands the duty on, but no worker is parked.
+         parked.leave_search();
+@@ -1105,7 +1169,7 @@ pub mod tests {
+         // take counts and keep them, and the cap then refuses the other two.
+         let mut held = Vec::new();
+         for (searcher, ready) in searchers.iter_mut().zip(&mut readies) {
+-            assert!(!searcher.search(ready));
++            assert!(!searcher.searched(ready));
+             held.push(searcher.searching);
+         }
+ 
+@@ -1134,7 +1198,7 @@ pub mod tests {
+         // Workers zero and one take the two counts the cap allows, and the cap
+         // refuses worker two.
+         for (searcher, ready) in searchers.iter_mut().zip(&mut readies) {
+-            assert!(!searcher.search(ready));
++            assert!(!searcher.searched(ready));
+         }
+ 
+         assert!(searchers[0].searching);
+@@ -1161,7 +1225,7 @@ pub mod tests {
+ 
+         // Worker two resumes with the count its wake took and steals the backlog.
+         searchers[2].finish_park();
+-        assert!(searchers[2].search(&mut readies[2]));
++        assert!(searchers[2].searched(&mut readies[2]));
+         searchers[2].leave_search();
+         assert_eq!(pool.idle().search_count(), 0);
+ 
+@@ -1187,7 +1251,7 @@ pub mod tests {
+ 
+         // The search and the look both refuse the lone runnable, and the
+         // worker parks with no count held and no wake.
+-        assert!(!searcher.search(&mut one));
++        assert!(!searcher.searched(&mut one));
+         searcher.leave_search();
+         assert_eq!(searcher.prepare_park(&one), Park::Wait);
+         assert!(!notified(&pool, 1));
+@@ -1201,7 +1265,7 @@ pub mod tests {
+         // Resumed, it searches with the claim's count.
+         searcher.finish_park();
+         assert!(searcher.searching);
+-        assert!(searcher.search(&mut one));
++        assert!(searcher.searched(&mut one));
+         assert_eq!(pool.idle().search_count(), 1);
+         searcher.leave_search();
+         assert_eq!(pool.idle().search_count(), 0);
+@@ -1225,7 +1289,7 @@ pub mod tests {
+             // In the first round, worker zero keeps the count of a search that
+             // found nothing.
+             if held {
+-                assert!(!holder.search(&mut zero));
++                assert!(!holder.searched(&mut zero));
+             }
+ 
+             // A backlog queued without a kick, as a take leaves it.
+@@ -1257,7 +1321,7 @@ pub mod tests {
+ 
+             // Either way, worker one holds a count and steals the backlog.
+             assert!(searcher.searching);
+-            assert!(searcher.search(&mut one));
++            assert!(searcher.searched(&mut one));
+             searcher.leave_search();
+             assert_eq!(pool.idle().search_count(), 0);
+ 
+@@ -1289,7 +1353,7 @@ pub mod tests {
+         assert_eq!(one.prepare_park(&r1), Park::Wait);
+ 
+         // Worker two searches, finds nothing, and keeps its count.
+-        assert!(!two.search(&mut r2));
++        assert!(!two.searched(&mut r2));
+         assert_eq!(pool.idle().search_count(), 1);
+ 
+         // Worker three fills its run queue and overflows. Its kicks see the
+@@ -1322,7 +1386,7 @@ pub mod tests {
+         // backlog.
+         one.finish_park();
+         assert!(one.searching);
+-        assert!(one.search(&mut r1));
++        assert!(one.searched(&mut r1));
+ 
+         one.leave_search();
+         assert_eq!(pool.idle().search_count(), 0);
+@@ -1383,7 +1447,7 @@ pub mod tests {
+ 
+         // Worker zero resumes with the count its wake took and steals the backlog.
+         searcher.finish_park();
+-        assert!(searcher.search(&mut zero));
++        assert!(searcher.searched(&mut zero));
+         searcher.leave_search();
+         assert_eq!(pool.idle().search_count(), 0);
+ 
+@@ -1426,7 +1490,7 @@ pub mod tests {
+ 
+         // Holding the count of a search that found nothing.
+         let mut searcher = Searcher::new(&pool, 0);
+-        assert!(!searcher.search(&mut zero));
++        assert!(!searcher.searched(&mut zero));
+         assert_eq!(pool.idle().search_count(), 1);
+ 
+         // The drop returns the held count.
+@@ -1477,7 +1541,7 @@ pub mod tests {
+         // Worker two resumes with the count and steals, leaving a clean idle state.
+         let (later, ready, _) = &mut *parts[2].borrow_mut();
+         later.finish_park();
+-        assert!(later.search(ready));
++        assert!(later.searched(ready));
+         later.leave_search();
+         assert_eq!(pool.idle().search_count(), 0);
+         assert!((0..3).all(|index| !pool.idle().is_idle(index)));
+@@ -1539,7 +1603,7 @@ pub mod tests {
+         // Worker two resumes with the count and steals the kicked backlog.
+         let (later, ready, _) = &mut *parts[2].borrow_mut();
+         later.finish_park();
+-        assert!(later.search(ready));
++        assert!(later.searched(ready));
+         later.leave_search();
+         assert_eq!(pool.idle().search_count(), 0);
+         assert!((0..4).all(|index| !pool.idle().is_idle(index)));
+@@ -1579,7 +1643,7 @@ pub mod tests {
+         assert_eq!(pool.idle().search_count(), 1);
+ 
+         // The kept count covers the steal, and its return leaves a clean idle state.
+-        assert!(searcher.search(ready));
++        assert!(searcher.searched(ready));
+         searcher.leave_search();
+         assert_eq!(pool.idle().search_count(), 0);
+         assert!((0..2).all(|index| !pool.idle().is_idle(index)));
+@@ -1621,7 +1685,7 @@ pub mod tests {
+         // The claim ends the last look: worker one is unpublished, notified,
+         // and holds one count.
+         let (searcher, ready, _) = &mut *parts[1].borrow_mut();
+-        assert!(searcher.publish_and_look(ready));
++        assert!(searcher.looked(ready));
+         assert!(notified(pool, 1));
+         assert!(!pool.idle().is_idle(1));
+         assert_eq!(pool.idle().search_count(), 1);
+@@ -1712,7 +1776,7 @@ pub mod tests {
+ #[cfg(all(test, feature = "loom"))]
+ mod loom_tests {
+     use super::{
+-        tests::{WakePoint, clear_wake_hooks, on_wake_point},
++        tests::{WakePoint, clear_wake_hooks, on_wake_point, search_then_look},
+         *,
+     };
+     use crate::iouring::{
+@@ -1824,18 +1888,42 @@ mod loom_tests {
+     /// `pool`, so none waits for work that no longer exists.
+     fn run_queued(pool: &Pool, set: &Tasks, ready: &mut Ready, runs: &Runs) {
+         while let Some(runnable) = ready.pop() {
+-            match runnable.poll(set.id()) {
+-                AfterPoll::Retire(task) => drop(set.remove(&task)),
+-                _ => panic!("a model task completes on its first poll"),
+-            }
+-            if runs.total() == runs.each.len() {
+-                for worker in 0..pool.workers() as u32 {
+-                    pool.mailbox(worker).unparker.unpark();
+-                }
++            run_one(pool, set, runnable, runs);
++        }
++    }
++
++    /// Poll `runnable`, notifying every worker of `pool` if that completes
++    /// the last task of `runs`, as [`run_queued`] does.
++    fn run_one(pool: &Pool, set: &Tasks, runnable: Runnable, runs: &Runs) {
++        match runnable.poll(set.id()) {
++            AfterPoll::Retire(task) => drop(set.remove(&task)),
++            _ => panic!("a model task completes on its first poll"),
++        }
++        if runs.total() == runs.each.len() {
++            for worker in 0..pool.workers() as u32 {
++                pool.mailbox(worker).unparker.unpark();
+             }
+         }
+     }
+ 
++    /// Run what a search or look took, as the drive loop does: return the
++    /// count, poll the runnable the steal reserved, if any, then poll the
++    /// worker's run queue.
++    fn run_taken(
++        pool: &Pool,
++        set: &Tasks,
++        searcher: &mut Searcher<'_>,
++        stolen: Option<Runnable>,
++        ready: &mut Ready,
++        runs: &Runs,
++    ) {
++        searcher.leave_search();
++        if let Some(runnable) = stolen {
++            run_one(pool, set, runnable, runs);
++        }
++        run_queued(pool, set, ready, runs);
++    }
++
+     /// Run worker `index` of `pool`, whose word `parker` owns, through the
+     /// drive loop's search, park and retry until every task of `runs` has
+     /// run: search while holding a count, then publish and look, running
+@@ -1851,9 +1939,9 @@ mod loom_tests {
+         let mut ready = pool.queue(index).owner();
+         while runs.total() < runs.each.len() {
+             let seen = parker.observe();
+-            if searcher.search(&mut ready) || searcher.publish_and_look(&mut ready) {
+-                searcher.leave_search();
+-                run_queued(pool, set, &mut ready, runs);
++            let (run, stolen) = search_then_look(searcher, &mut ready);
++            if run {
++                run_taken(pool, set, searcher, stolen, &mut ready, runs);
+                 continue;
+             }
+             if runs.total() < runs.each.len() {
+@@ -1927,8 +2015,10 @@ mod loom_tests {
+                     let mut ready = pool.queue(1).owner();
+                     let mut searcher = Searcher::new(&pool, 1);
+                     searcher.searching = true;
+-                    assert!(pool.steal(1, 0, &mut ready));
++                    let stolen = pool.steal(1, 0, &mut ready);
++                    let stolen = stolen.expect("the backlog is stolen");
+                     searcher.leave_search();
++                    stolen.discard();
+                     ready.discard();
+                 }
+             });
+@@ -1999,10 +2089,8 @@ mod loom_tests {
+                     let mut stolen = Vec::new();
+                     match searcher.prepare_park(&ready) {
+                         Park::Search => {
+-                            if searcher.search(&mut ready) {
+-                                stolen.extend(std::iter::from_fn(|| ready.pop()));
+-                            }
+-
++                            stolen.extend(searcher.search(&mut ready));
++                            stolen.extend(std::iter::from_fn(|| ready.pop()));
+                             searcher.leave_search();
+                         }
+                         Park::Wait => searcher.finish_park(),
+@@ -2059,9 +2147,8 @@ mod loom_tests {
+                     let mut ready = pool.queue(1).owner();
+                     let mut searcher = Searcher::new(&pool, 1);
+                     searcher.searching = true;
+-                    let _ = searcher.search(&mut ready);
+-                    searcher.leave_search();
+-                    run_queued(&pool, &set, &mut ready, &runs);
++                    let stolen = searcher.search(&mut ready);
++                    run_taken(&pool, &set, &mut searcher, stolen, &mut ready, &runs);
+                 }
+             });
+ 
+@@ -2265,11 +2352,13 @@ mod loom_tests {
+                 move || {
+                     let mut ready = pool.queue(1).owner();
+                     let mut searcher = Searcher::new(&pool, 1);
+-                    if searcher.publish_and_look(&mut ready) {
+-                        searcher.leave_search();
+-                        run_queued(&pool, &set, &mut ready, &runs);
+-                    } else {
+-                        searcher.finish_park();
++                    match searcher.publish_and_look(&mut ready) {
++                        Look::Wait => searcher.finish_park(),
++                        Look::Run => run_taken(&pool, &set, &mut searcher, None, &mut ready, &runs),
++                        Look::Stole(runnable) => {
++                            let stolen = Some(runnable);
++                            run_taken(&pool, &set, &mut searcher, stolen, &mut ready, &runs);
++                        }
+                     }
+                 }
+             });
+@@ -2335,9 +2424,9 @@ mod loom_tests {
+                     match searcher.prepare_park(&ready) {
+                         Park::Wait => searcher.finish_park(),
+                         Park::Search => {
+-                            if searcher.search(&mut ready) {
+-                                searcher.leave_search();
+-                                run_queued(&pool, &set, &mut ready, &runs);
++                            if let Some(runnable) = searcher.search(&mut ready) {
++                                let stolen = Some(runnable);
++                                run_taken(&pool, &set, &mut searcher, stolen, &mut ready, &runs);
+                             }
+                         }
+                         Park::Run => panic!("the global queue is empty"),
+diff --git a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+index 5204dcaf5c..75b2034883 100644
+--- a/runtime/src/iouring/sched/pool.rs
++++ b/runtime/src/iouring/sched/pool.rs
+@@ -100,13 +100,17 @@
+ //! run queues from a random starting point and stops at the first successful
+ //! steal. It takes half of an unclaimed backlog, rounded down, when the
+ //! destination has at least half its slots free, taking a lone runnable only
+-//! if a spawn queued it (see below). It queues what it took in its own run
+-//! queue, unmarked, and runs again, so a runnable it took alone cannot be
+-//! stolen again before its poll. A push offers its run queue to a parked
+-//! worker only once [`KICK`] runnables are queued, so a lone runnable moves
+-//! only to a worker that is already looking for work. [`super::queue`]
+-//! describes the claim and copy, and [`super::idle`] describes the search cap
+-//! and how a backlog wakes a worker.
++//! if a spawn queued it (see below). It keeps the oldest runnable it took for
++//! its next poll, queues the rest in its own run queue, and runs again. The
++//! runnable it keeps is never published, so the thief polls it next without
++//! queueing and popping it. A worker that must run callbacks or unwind before
++//! that poll first offers it to the global queue, where the other workers can
++//! take it, and the push wakes a parked worker if it claims one, so a callback
++//! or destructor that waits for that task does not wait on its thief. A push
++//! offers its run queue to a parked worker only once [`KICK`] runnables are
++//! queued, so a lone runnable moves only to a worker that is already looking
++//! for work. [`super::queue`] describes the claim and copy, and
++//! [`super::idle`] describes the search cap and how a backlog wakes a worker.
+ //!
+ //! A new task's first runnable, which a spawn keeps on its worker only while
+ //! nothing else is queued there, can be stolen even while alone. A spawn asks
+@@ -156,8 +160,10 @@
+ //! closed queue refuses belongs to a task that teardown clears or already has
+ //! cleared, and so does a runnable a worker discards from its own run queue. A
+ //! worker still driving may steal from the run queue of one that is cleaning
+-//! up. It polls what it took, or discards it in its own cleanup, before it
+-//! reaches the barrier.
++//! up. It polls what it took before it reaches the barrier, or, if it unwinds
++//! first, offers the runnable it kept for its next poll to the global queue
++//! before its root is destroyed and discards the rest of its run queue in its
++//! own cleanup.
+ //!
+ //! On the runner's normal path the pool stops after the supervision tree is
+ //! aborted, so the other workers destroy only cancelled tasks and the runner's
+@@ -573,7 +579,8 @@ impl Pool {
+ 
+ /// What a pool worker's [`Shift::step`] picked.
+ pub enum Pick {
+-    /// The oldest runnable in the worker's run queue.
++    /// The runnable a search stole for this pick, or else the oldest runnable
++    /// in the worker's run queue.
+     Ready(Runnable),
+     /// The run queue and the global queue's mirror were both empty.
+     Empty,
+@@ -585,8 +592,9 @@ pub enum Pick {
+ 
+ /// One pool worker's pick cadence for one drive loop: how many picks are left
+ /// before the one that looks at the global queue first, and the policy of
+-/// that fallback. It names no worker state, so the caller supplies the run
+-/// queue pop and keeps its own borrow scope around it.
++/// that fallback, plus the runnable a search stole for the next pick. It does
++/// not borrow the worker's `Local`, so the caller supplies the run queue pop
++/// and keeps its own borrow scope around it.
+ pub struct Shift<'a> {
+     /// The worker's pool.
+     pool: &'a Pool,
+@@ -595,6 +603,11 @@ pub struct Shift<'a> {
+     /// Configured interval between forced global checks. An empty run queue
+     /// can trigger an earlier check.
+     interval: u32,
++    /// The runnable this pool worker's last search stole for its next poll,
++    /// kept out of its run queue so that poll needs no pop. Only this worker
++    /// can reach it here, so a worker that must run user code before that poll
++    /// first offers it to the others through the global queue.
++    held: Option<Runnable>,
+ }
+ 
+ impl<'a> Shift<'a> {
+@@ -605,20 +618,52 @@ impl<'a> Shift<'a> {
+             pool,
+             until_global: interval,
+             interval,
++            held: None,
+         }
+     }
+ 
+-    /// Pick what to poll next: the global queue every `interval` picks,
+-    /// otherwise what `pop` returns from the worker's run queue, otherwise
+-    /// the global queue if its mirror is nonzero. A forced pick neither pops
+-    /// nor reads the mirror here, and a local hit reads no mirror.
++    /// Keep `runnable`, which a search stole, for the next pick.
++    pub fn hold(&mut self, runnable: Runnable) {
++        self.held = Some(runnable);
++    }
++
++    /// Whether a runnable a search stole waits for the next pick.
++    #[cfg(test)]
++    pub const fn holds(&self) -> bool {
++        self.held.is_some()
++    }
++
++    /// Move the runnable a steal left for this worker's next poll, if any, into
++    /// the global queue, where the other workers can take it, so user code this
++    /// worker runs before that poll does not hide it. The push wakes a parked
++    /// worker if it claims one. Otherwise the runnable waits for a worker's
++    /// next global take. A closed queue hands it back, and it is discarded,
++    /// since the task set closed first and teardown clears its task.
++    pub fn offer(&mut self) {
++        if let Some(runnable) = self.held.take() {
++            self.pool.inject(runnable);
++        }
++    }
++
++    /// Pick what to poll next: a runnable a search stole for this pick, then
++    /// the global queue every `interval` picks, otherwise what `pop` returns
++    /// from the worker's run queue, otherwise the global queue if its mirror
++    /// is nonzero. A held pick neither pops, reads the mirror, nor counts
++    /// toward the interval. A forced pick neither pops nor reads the mirror
++    /// here, and a local hit reads no mirror.
+     // The worker's drive loop is instantiated in the caller's crate, so its
+     // common pick path needs to be available for inlining there.
+     #[inline]
+     pub fn step(&mut self, pop: impl FnOnce() -> Option<Runnable>) -> Pick {
+-        // The interval counts every pick, so runnables queued here cannot
+-        // keep the global queue waiting however fast they requeue. A
+-        // countdown keeps a division off this path.
++        // A runnable a search stole goes first, as only this worker can poll
++        // it.
++        if let Some(runnable) = self.held.take() {
++            return Pick::Ready(runnable);
++        }
++
++        // The interval counts every pick from the two queues, so runnables
++        // queued here cannot keep the global queue waiting however fast they
++        // requeue. A countdown keeps a division off this path.
+         self.until_global -= 1;
+         if self.until_global == 0 {
+             self.until_global = self.interval;
+@@ -763,7 +808,7 @@ pub mod tests {
+ 
+         /// Steal from the other run queues into worker `index`'s, as
+         /// [`Queues::steal`] does.
+-        pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
++        pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> Option<Runnable> {
+             self.queues.steal(index, start, ready)
+         }
+ 
+@@ -1090,14 +1135,12 @@ pub mod tests {
+         }
+ 
+         let mut searcher = Searcher::new(&pool, 0);
+-        assert!(searcher.search(&mut zero));
+-
+-        for task in &tasks[..2] {
+-            let runnable = zero.pop().unwrap();
+-            assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+-            runnable.discard();
+-        }
+-
++        let first = searcher.search(&mut zero).expect("the search steals");
++        assert_eq!(task_of(&first).as_ptr(), tasks[0].as_ptr());
++        first.discard();
++        let runnable = zero.pop().unwrap();
++        assert_eq!(task_of(&runnable).as_ptr(), tasks[1].as_ptr());
++        runnable.discard();
+         assert!(zero.is_empty());
+         assert_eq!(two.len(), 3);
+ 
+@@ -1105,14 +1148,13 @@ pub mod tests {
+         // the two after it, and the lone runnable after those stays.
+         let mut other = Searcher::new(&pool, 1);
+         for task in &tasks[2..4] {
+-            assert!(other.search(&mut one));
+-            let runnable = one.pop().unwrap();
++            let runnable = other.search(&mut one).expect("the search steals");
+             assert!(one.is_empty());
+             assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+             runnable.discard();
+         }
+ 
+-        assert!(!other.search(&mut one));
++        assert!(!other.searched(&mut one));
+         assert_eq!(two.len(), 1);
+         searcher.leave_search();
+         other.leave_search();
+@@ -1137,12 +1179,20 @@ pub mod tests {
+                 queue(&mut ready, runnable);
+                 tasks.push(task);
+             }
++
+             let thief = LocalQueue::shared();
+             let mut into = thief.owner();
+             let stolen = catch_unwind(AssertUnwindSafe(|| pool.queue(0).steal_into(&mut into)));
++
+             assert_eq!(stolen.is_err(), exclusive);
++
++            if let Ok(Some(runnable)) = stolen {
++                runnable.discard();
++            }
++
+             ready.discard();
+             into.discard();
++
+             for task in tasks {
+                 task.clear();
+             }
+@@ -1212,22 +1262,21 @@ pub mod tests {
+     /// steal takes it, through the run queue's mark for the newest spawned
+     /// count.
+     ///
+-    /// One that a wake queued alone is neither reported nor taken, and neither
+-    /// is the stolen one, which the steal queued unmarked.
++    /// One that a wake queued alone is neither reported nor taken.
+     #[test]
+     fn test_has_stealable_takes_only_a_spawned_lone_runnable() {
+-        let pool = pool(3);
++        let pool = pool(2);
+         let set = Tasks::new(1);
+-        let (mut zero, mut one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
++        let (mut zero, mut one) = (ready(&pool, 0), ready(&pool, 1));
+ 
+-        // Spawned alone: stealable and stolen, but not stolen again.
++        // Spawned alone: stealable and stolen.
+         let (spawned, runnable) = task(&set);
+         pool.enqueue_spawned(&mut zero, runnable);
+         assert!(pool.has_stealable(1));
+-        assert!(pool.steal(1, 0, &mut one));
+-        assert!(!pool.has_stealable(2));
+-        assert!(!pool.steal(2, 0, &mut two));
+-        let stolen = one.pop().expect("the lone runnable is stolen");
++        let stolen = pool
++            .steal(1, 0, &mut one)
++            .expect("the lone runnable is stolen");
++        assert!(one.is_empty());
+         assert_eq!(task_of(&stolen).as_ptr(), spawned.as_ptr());
+         stolen.discard();
+ 
+@@ -1235,7 +1284,7 @@ pub mod tests {
+         let (woken, runnable) = task(&set);
+         pool.enqueue(&mut zero, runnable);
+         assert!(!pool.has_stealable(1));
+-        assert!(!pool.steal(1, 0, &mut one));
++        assert!(pool.steal(1, 0, &mut one).is_none());
+         zero.pop().unwrap().discard();
+ 
+         for task in [spawned, woken] {
+diff --git a/runtime/src/iouring/sched/queue.rs b/runtime/src/iouring/sched/queue.rs
+index 81c843b1d2..1d8b798c02 100644
+--- a/runtime/src/iouring/sched/queue.rs
++++ b/runtime/src/iouring/sched/queue.rs
+@@ -119,10 +119,11 @@
+ //! # Stealing
+ //!
+ //! A steal takes half the unclaimed backlog, rounded down. It claims the values
+-//! with one exchange on the head, moves them into the thief's own queue,
+-//! releases the claim, then publishes them unmarked with one tail store, so a
+-//! lone value it moves cannot be claimed again. It goes only into a queue
+-//! with at least half its slots free, so the batch always fits.
++//! with one exchange on the head, hands the oldest to the thief, moves the
++//! rest into the thief's own queue, releases the claim, then publishes the
++//! rest with one tail store, unmarked. The value it hands over is never
++//! published, so the thief uses it without a pop. A steal goes only into a
++//! queue with at least half its slots free, so the batch always fits.
+ //! [`Queue::is_stealable`] is a hint about the source's backlog. The claim
+ //! checks the source again, and the steal also checks the destination's room.
+ //!
+@@ -154,15 +155,15 @@
+ //!           +-------+-------+-------+-------+-------+-------+-------+-------+
+ //!           |<------ claimed ------>|<-- popped --->|<-- queued --->|
+ //!
+-//!   2. the thief copies a b c, releases (steal 0 -> 5), then publishes (its tail 0 -> 3)
++//!   2. the thief takes a, copies b c, releases (steal 0 -> 5), then publishes (its tail 0 -> 2)
+ //!           +-------+-------+-------+-------+-------+-------+-------+-------+
+ //!   source  |       |       |       |       |       |   f   |   g   |       |
+ //!           +-------+-------+-------+-------+-------+-------+-------+-------+
+ //!                                                   |<-- queued --->|
+ //!           +-------+-------+-------+-------+-------+-------+-------+-------+
+-//!   thief   |   a   |   b   |   c   |       |       |       |       |       |
++//!   thief   |   b   |   c   |       |       |       |       |       |       |
+ //!           +-------+-------+-------+-------+-------+-------+-------+-------+
+-//!           |<------ queued ------->|
++//!           |<-- queued --->|
+ //! ```
+ //!
+ //! A steal assumes that a thief does not stall between its head load and its
+@@ -411,17 +412,20 @@ impl<T> Queue<T> {
+         gap == 0 && claim_count(available, word) > 0
+     }
+ 
+-    /// Move half the unclaimed backlog, rounded down, into `into`, returning
+-    /// how many values moved. A lone value is claimed only if it was pushed
+-    /// marked.
++    /// Claim half the unclaimed backlog, rounded down, returning its oldest
++    /// value to the caller and moving the rest into `into`. A lone value is
++    /// claimed only if it was pushed marked.
+     ///
+-    /// Moves none when the backlog is empty or a lone unmarked value, while
+-    /// another thief holds a claim, or when `into` has fewer than half its
+-    /// slots free. The claim is released before the values are published
+-    /// unmarked in `into` with one tail store. Panics if `into` belongs to
+-    /// this queue or this queue is exclusive.
++    /// The returned value is never published in `into`, so the caller uses
++    /// it without a pop.
++    ///
++    /// Returns `None` when the backlog is empty or a lone unmarked value,
++    /// while another thief holds a claim, or when `into` has fewer than half
++    /// its slots free. The claim is released before the rest are published in
++    /// `into` with one tail store. Panics if `into` belongs to this queue or
++    /// this queue is exclusive.
+     #[must_use]
+-    pub fn steal_into(&self, into: &mut Owner<T>) -> usize {
++    pub fn steal_into(&self, into: &mut Owner<T>) -> Option<T> {
+         assert!(!self.0.exclusive, "steal source must be a shared queue");
+         assert!(
+             !Arc::ptr_eq(&into.0, &self.0),
+@@ -433,25 +437,28 @@ impl<T> Queue<T> {
+         let tail = into.0.tail.load(Ordering::Relaxed) as u32;
+         let (real, gap) = unpack(into.0.head.load(Ordering::Acquire));
+         if tail.wrapping_sub(steal(real, gap)) > HALF {
+-            return 0;
++            return None;
+         }
+ 
+-        let Some((first, count)) = self.claim() else {
+-            return 0;
+-        };
+-        for offset in 0..count {
++        let (first, count) = self.claim()?;
++
++        // SAFETY: the source claim owns this initialized slot.
++        let oldest = unsafe { self.0.read(first as u32) };
++        for offset in 1..count {
+             // SAFETY: the source claim owns this initialized slot.
+             let value = unsafe { self.0.read((first as u32).wrapping_add(offset)) };
+ 
+             // SAFETY: the destination had half its slots free before the
+             // claim, the owner is borrowed, and thieves only add room.
+-            unsafe { into.0.write(tail.wrapping_add(offset), value) };
++            unsafe { into.0.write(tail.wrapping_add(offset - 1), value) };
+         }
+ 
+         self.release_claim(first, count);
+-        let tail = tail.wrapping_add(count);
+-        into.0.tail.store(tail_word(tail, false), Ordering::Release);
+-        Widen::widen(count)
++        if count > 1 {
++            let tail = tail.wrapping_add(count - 1);
++            into.0.tail.store(tail_word(tail, false), Ordering::Release);
++        }
++        Some(oldest)
+     }
+ 
+     /// Claim half the published backlog, rounded down, returning the first
+@@ -981,7 +988,8 @@ pub mod tests {
+ 
+                     // Keep stealing until a steal finds nothing after the owner is done.
+                     loop {
+-                        if queue.steal_into(&mut into) > 0 {
++                        if let Some(first) = queue.steal_into(&mut into) {
++                            seen.push(first.0);
+                             seen.extend(drain(&mut into).into_iter().map(|value| value.0));
+                         } else if done.load(Ordering::Acquire) {
+                             break;
+@@ -1114,7 +1122,8 @@ pub mod tests {
+     /// and unclaimed.
+     ///
+     /// A pop after a steal took the lone value finds nothing, and the steal
+-    /// publishes the value unmarked in the thief's queue.
++    /// returns the value without publishing anything in the thief's queue, so a
++    /// lone marked value there stays stealable.
+     #[test]
+     fn test_lone_value_pops_or_is_stolen_across_the_maximum() {
+         for start in [0, u64::from(u32::MAX), REAL_MASK] {
+@@ -1126,7 +1135,7 @@ pub mod tests {
+             // An unmarked lone value is not stealable.
+             push(&mut owner, 7);
+             assert!(!queue.is_stealable());
+-            assert_eq!(queue.steal_into(&mut into), 0);
++            assert!(queue.steal_into(&mut into).is_none());
+ 
+             // Either pop moves steal and real together, so no claim appears
+             // held.
+@@ -1142,21 +1151,19 @@ pub mod tests {
+                 assert!(owner.pop().is_none());
+             }
+ 
+-            // The thief's own marked value, popped, leaves no mark on what a
+-            // steal publishes there.
++            // The thief holds a lone marked value of its own.
+             assert!(matches!(into.push_marked(9), Push::Pushed(1)));
+-            assert_eq!(into.pop(), Some(9));
+ 
+             // A steal takes the next lone value, pushed marked, leaving the
+-            // owner nothing.
++            // owner nothing, and keeps the thief's mark.
+             assert!(matches!(owner.push_marked(10), Push::Pushed(1)));
+             assert!(queue.is_stealable());
+-            assert_eq!(queue.steal_into(&mut into), 1);
++            assert_eq!(queue.steal_into(&mut into), Some(10));
+             assert!(owner.pop().is_none());
+             assert!(owner.is_empty());
+             assert!(!queue.is_stealable());
+-            assert!(!destination.is_stealable());
+-            assert_eq!(drain(&mut into), [10]);
++            assert!(destination.is_stealable());
++            assert_eq!(drain(&mut into), [9]);
+         }
+     }
+ 
+@@ -1177,21 +1184,21 @@ pub mod tests {
+             assert!(owner.pop().is_none());
+             assert!(owner.is_empty());
+             assert!(!queue.is_stealable());
+-            assert_eq!(queue.steal_into(&mut into), 0);
++            assert!(queue.steal_into(&mut into).is_none());
+ 
+             // A push behind the claim is the owner's alone until the release,
+             // even marked.
+             assert!(matches!(owner.push_marked(8), Push::Pushed(_)));
+             assert!(!queue.is_stealable());
+-            assert_eq!(queue.steal_into(&mut into), 0);
++            assert!(queue.steal_into(&mut into).is_none());
+             assert_eq!(queue.finish_claim(claim), [7]);
+ 
+             // The release exposes the owner's lone marked value, which a steal
+             // takes.
+             assert!(queue.is_stealable());
+-            assert_eq!(queue.steal_into(&mut into), 1);
++            assert_eq!(queue.steal_into(&mut into), Some(8));
+             assert!(owner.pop().is_none());
+-            assert_eq!(drain(&mut into), [8]);
++            assert!(into.is_empty());
+         }
+     }
+ 
+@@ -1209,7 +1216,7 @@ pub mod tests {
+             // A claim of the oldest value leaves two, so the owner pops both with
+             // the exchange, the second one lone and past the claim.
+             let claim = queue.hold_claim(1);
+-            assert_eq!(queue.steal_into(&mut into), 0);
++            assert!(queue.steal_into(&mut into).is_none());
+             assert_eq!(owner.pop(), Some(1));
+             assert_eq!(owner.pop(), Some(2));
+             assert!(owner.pop().is_none());
+@@ -1217,7 +1224,7 @@ pub mod tests {
+             // The release lifts steal past the owner's pops, leaving the queue empty.
+             assert_eq!(queue.finish_claim(claim), [0]);
+             assert!(!queue.is_stealable());
+-            assert_eq!(queue.steal_into(&mut into), 0);
++            assert!(queue.steal_into(&mut into).is_none());
+             let (real, gap) = unpack(queue.0.head.load(Ordering::Acquire));
+             assert_eq!(gap, 0);
+             assert_eq!(real, (start + 3) & REAL_MASK);
+@@ -1275,12 +1282,15 @@ pub mod tests {
+             let mut into = destination.owner();
+             owner.push_batch(0..CAPACITY);
+ 
+-            // The steal takes the oldest half across the wrap.
+-            assert_eq!(source.steal_into(&mut into), CAPACITY / 2);
++            // The steal takes the oldest half across the wrap, returning the
++            // oldest value and publishing the rest.
++            assert_eq!(source.steal_into(&mut into), Some(0));
++            assert_eq!(into.len(), CAPACITY / 2 - 1);
+ 
+-            // The stolen half, then the owner's remaining half, restore the
+-            // push order.
+-            let mut values = drain(&mut into);
++            // The returned value, the published rest, then the owner's
++            // remaining half, restore the push order.
++            let mut values = vec![0];
++            values.extend(drain(&mut into));
+             values.extend(drain(&mut owner));
+             assert_eq!(values, (0..CAPACITY).collect::<Vec<_>>());
+         }
+@@ -1453,17 +1463,14 @@ pub mod tests {
+             push(&mut owner, 2);
+             assert_eq!(owner.pop(), Some(1));
+             assert!(!queue.is_stealable());
+-            assert_eq!(queue.steal_into(&mut into), 0);
++            assert_eq!(queue.steal_into(&mut into), None);
+ 
+-            // The next marked value moves to the thief, unmarked there, so
+-            // no steal can take it again.
++            // The next marked value is handed to the thief, and nothing is
++            // published in its queue.
+             assert_eq!(owner.pop(), Some(2));
+             assert!(matches!(owner.push_marked(3), Push::Pushed(1)));
+-            assert_eq!(queue.steal_into(&mut into), 1);
+-            assert!(!destination.is_stealable());
+-            let third = Queue::shared();
+-            assert_eq!(destination.steal_into(&mut third.owner()), 0);
+-            assert_eq!(drain(&mut into), [3]);
++            assert_eq!(queue.steal_into(&mut into), Some(3));
++            assert!(drain(&mut into).is_empty());
+ 
+             // A batch publishes its values unmarked, and an empty one leaves
+             // the newest value's mark.
+@@ -1511,10 +1518,11 @@ pub mod tests {
+             // The hint agrees with the steal, which takes half rounded down.
+             let count = if available == 1 { 1 } else { available / 2 };
+             assert_eq!(source.is_stealable(), count != 0);
+-            assert_eq!(source.steal_into(&mut into), count);
++            assert_eq!(source.steal_into(&mut into), Some(0));
+ 
+-            // The thief holds the oldest values, and the owner keeps the rest in order.
+-            assert_eq!(drain(&mut into), (0..count).collect::<Vec<_>>());
++            // The thief holds the oldest values, the first returned and the
++            // rest published, and the owner keeps the rest in order.
++            assert_eq!(drain(&mut into), (1..count).collect::<Vec<_>>());
+             assert_eq!(drain(&mut owner), (count..available).collect::<Vec<_>>());
+         }
+     }
+@@ -1539,13 +1547,15 @@ pub mod tests {
+         assert!(into.is_empty());
+         assert_eq!(into.room(), 0);
+         assert!(!destination.is_stealable());
+-        assert_eq!(source.steal_into(&mut into), 0);
++        assert!(source.steal_into(&mut into).is_none());
+         assert_eq!(owner.len(), CAPACITY);
+ 
+         // Releasing the claim frees every slot, so the steal proceeds.
+         seen.extend(destination.finish_claim(claim));
+         assert_eq!(into.room(), CAPACITY);
+-        assert_eq!(source.steal_into(&mut into), CAPACITY / 2);
++        assert_eq!(source.steal_into(&mut into), Some(CAPACITY));
++        assert_eq!(into.len(), CAPACITY / 2 - 1);
++        seen.push(CAPACITY);
+ 
+         // Every value from both queues is handed out exactly once.
+         seen.extend(drain(&mut into));
+@@ -1570,11 +1580,15 @@ pub mod tests {
+             owner.push_batch(0..CAPACITY);
+             into.push_batch(CAPACITY..CAPACITY + held);
+ 
+-            // The steal moves half the source only if half the destination is free.
+-            assert_eq!(source.steal_into(&mut into), moved);
++            // The steal takes half the source only if half the destination is
++            // free, returning the oldest value and publishing the rest.
++            let first = source.steal_into(&mut into);
++            assert_eq!(first, (moved > 0).then_some(0));
++            assert_eq!(into.len(), held + moved.saturating_sub(1));
+ 
+             // Every value from both queues is handed out exactly once.
+-            let mut seen = drain(&mut into);
++            let mut seen: Vec<_> = first.into_iter().collect();
++            seen.extend(drain(&mut into));
+             seen.extend(drain(&mut owner));
+             seen.sort_unstable();
+             assert_eq!(seen, (0..CAPACITY + held).collect::<Vec<_>>());
+@@ -1611,7 +1625,7 @@ pub mod tests {
+ 
+         // While one thief holds a claim, a second steal moves nothing.
+         let claim = source.hold_claim(HALF);
+-        assert_eq!(source.steal_into(&mut into), 0);
++        assert!(source.steal_into(&mut into).is_none());
+ 
+         // The claim and the owner together hold every value, in push order.
+         let mut seen = source.finish_claim(claim);
+@@ -1718,8 +1732,9 @@ pub mod tests {
+ 
+             // Wait for the push's snapshot, then take half the full queue.
+             start_rx.recv().unwrap();
+-            assert_eq!(queue.steal_into(&mut into), CAPACITY / 2);
+-            let values = drain(&mut into);
++            let mut values = vec![queue.steal_into(&mut into).unwrap()];
++            values.extend(drain(&mut into));
++            assert_eq!(values.len(), CAPACITY / 2);
+             done_tx.send(()).unwrap();
+             values
+         });
+@@ -1946,15 +1961,18 @@ mod loom_tests {
+         }
+     }
+ 
+-    /// Steal once from `queue` into a fresh queue, returning every value taken.
++    /// Steal once from `queue` into a fresh queue, returning every value
++    /// taken: the returned one, then those published in the fresh queue.
+     fn steal_once(queue: &Queue<usize>) -> Vec<usize> {
+         let destination = Queue::shared();
+         let mut into = destination.owner();
+ 
+-        // The thief's queue holds exactly as many values as the steal reports.
+-        let moved = queue.steal_into(&mut into);
+-        let seen = drain(&mut into);
+-        assert_eq!(seen.len(), moved);
++        // A steal that returns nothing publishes nothing.
++        let mut seen: Vec<_> = queue.steal_into(&mut into).into_iter().collect();
++        if seen.is_empty() {
++            assert!(into.is_empty());
++        }
++        seen.extend(drain(&mut into));
+         seen
+     }
+ 
+@@ -2163,7 +2181,13 @@ mod loom_tests {
+                 let mut owner = queue.owner();
+                 assert!(matches!(owner.push_marked(0), Push::Pushed(1)));
+ 
+-                let thief = thread::spawn(move || steal_once(&queue));
++                let thief = thread::spawn(move || {
++                    let destination = Queue::shared();
++                    let mut into = destination.owner();
++                    let first = queue.steal_into(&mut into);
++                    assert!(drain(&mut into).is_empty());
++                    first
++                });
+ 
+                 // The owner pops the first value and queues the second alone.
+                 let mut seen: Vec<_> = owner.pop().into_iter().collect();
+@@ -2172,7 +2196,7 @@ mod loom_tests {
+                 // The thief never takes the second value, and each comes out
+                 // once.
+                 let stolen = thief.join().unwrap();
+-                assert!(!stolen.contains(&1), "an unmarked lone value was claimed");
++                assert_ne!(stolen, Some(1), "an unmarked lone value was claimed");
+                 seen.extend(stolen);
+                 seen.extend(drain(&mut owner));
+                 seen.sort_unstable();
+@@ -2271,10 +2295,12 @@ mod loom_tests {
+ 
+             // One worker steals from each source into the destination.
+             let transferring = thread::spawn(move || {
++                let mut taken = Vec::new();
+                 for queue in sources {
+-                    let _ = queue.steal_into(&mut into);
++                    taken.extend(queue.steal_into(&mut into));
+                 }
+-                into
++
++                (into, taken)
+             });
+ 
+             // A third worker steals what the transfers publish in the destination.
+@@ -2284,16 +2310,19 @@ mod loom_tests {
+                 let mut seen = Vec::new();
+ 
+                 for _ in 0..3 {
+-                    let _ = destination.steal_into(&mut owner);
++                    seen.extend(destination.steal_into(&mut owner));
+                     seen.extend(drain(&mut owner));
+                 }
++
+                 seen
+             });
+ 
+             // Gather what the third worker, the destination, and each source hold.
+             let mut seen = stealing.join().unwrap();
+-            let mut into = transferring.join().unwrap();
++            let (mut into, taken) = transferring.join().unwrap();
++            seen.extend(taken);
+             seen.extend(drain(&mut into));
++
+             for owner in &mut owners {
+                 seen.extend(drain(owner));
+             }
+diff --git a/runtime/src/iouring/sched/queues.rs b/runtime/src/iouring/sched/queues.rs
+index ec496dca0e..34a1f20479 100644
+--- a/runtime/src/iouring/sched/queues.rs
++++ b/runtime/src/iouring/sched/queues.rs
+@@ -245,19 +245,21 @@ impl Queues {
+     }
+ 
+     /// Scan every run queue but worker `index`'s once, from `start`, and steal
+-    /// half of the first backlog found into `ready`. Returns whether a steal
+-    /// moved any runnable. The caller holds a search count and supplies worker
+-    /// `index`'s empty run queue, with `start` inside the pool. A pending claim
+-    /// can leave insufficient room even in an empty destination.
++    /// half of the first backlog found. Returns the oldest runnable stolen,
++    /// for the caller to poll next, and moves the rest into `ready`. The
++    /// returned runnable is never published in `ready`, so that poll needs no
++    /// pop. The caller holds a search count and supplies worker `index`'s
++    /// empty run queue, with `start` inside the pool. A pending claim can
++    /// leave insufficient room even in an empty destination.
+     ///
+     /// A lone runnable is taken only if a spawn queued it.
+     #[inline]
+-    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
++    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> Option<Runnable> {
+         let workers = self.locals.len();
+         (0..workers)
+             .map(|offset| (start + offset) % workers)
+             .filter(|&victim| victim != index as usize)
+-            .any(|victim| self.locals[victim].steal_into(ready) > 0)
++            .find_map(|victim| self.locals[victim].steal_into(ready))
+     }
+ 
+     /// Whether a run queue other than worker `index`'s holds an unclaimed
+diff --git a/runtime/src/iouring/sched/task.rs b/runtime/src/iouring/sched/task.rs
+index 196351b688..6f9b042453 100644
+--- a/runtime/src/iouring/sched/task.rs
++++ b/runtime/src/iouring/sched/task.rs
+@@ -2444,8 +2444,8 @@ mod loom_tests {
+         engine::park::Parker,
+         sched::{
+             idle::{
+-                Park, Searcher,
+-                tests::{WakePoint, clear_wake_hooks, on_wake_point},
++                Look, Park, Searcher,
++                tests::{WakePoint, clear_wake_hooks, on_wake_point, search_then_look},
+             },
+             pool::KICK,
+             queue::{CAPACITY, Push},
+@@ -2606,8 +2606,14 @@ mod loom_tests {
+                 continue;
+             }
+ 
+-            if searcher.search(ready) || searcher.publish_and_look(ready) {
++            // A runnable a steal handed over is polled next, as in the drive
++            // loop.
++            let (again, stolen) = search_then_look(&mut searcher, ready);
++            if again {
+                 searcher.leave_search();
++                if let Some(runnable) = stolen {
++                    complete(pool, set, runnable, completed, tasks);
++                }
+                 continue;
+             }
+             if completed.load(Ordering::Acquire) == tasks {
+@@ -2664,8 +2670,12 @@ mod loom_tests {
+                 continue;
+             }
+ 
+-            if searcher.search(ready) || searcher.publish_and_look(ready) {
++            let (again, stolen) = search_then_look(&mut searcher, ready);
++            if again {
+                 searcher.leave_search();
++                if let Some(runnable) = stolen {
++                    run(set, runnable);
++                }
+                 continue;
+             }
+             if stop.load(Ordering::Acquire) {
+@@ -2958,9 +2968,9 @@ mod loom_tests {
+                 move || {
+                     let mut ready = pool.queue(1).owner();
+                     let mut searcher = Searcher::new(&pool, 1);
+-                    let _ = searcher.search(&mut ready);
++                    let stolen = searcher.search(&mut ready);
+                     searcher.leave_search();
+-                    while let Some(runnable) = ready.pop() {
++                    for runnable in stolen.into_iter().chain(std::iter::from_fn(|| ready.pop())) {
+                         complete(&pool, &set, runnable, &completed, KICK);
+                     }
+                     wait_ran(&ran);
+@@ -3106,7 +3116,7 @@ mod loom_tests {
+             let mut r1 = pool.queue(1).owner();
+             let mut searcher = Searcher::new(&pool, 1);
+             let seen = p1.observe();
+-            assert!(searcher.publish_and_look(&mut r1));
++            assert!(matches!(searcher.publish_and_look(&mut r1), Look::Run));
+             assert!(r1.is_empty(), "the claimed lap must not steal");
+             assert!(!pool.idle().is_idle(1));
+             assert!(pool.idle().is_idle(3));
+@@ -3178,9 +3188,8 @@ mod loom_tests {
+     ///
+     /// A runnable pushed into an empty run queue is queued marked, so a thief
+     /// can also steal it alone, before the second push or after a steal emptied
+-    /// the queue. A thief queues what it steals unmarked, so a stolen lone
+-    /// runnable cannot be stolen again. After a peer runs a task, the owner
+-    /// drains its queue.
++    /// the queue. A thief keeps a lone runnable it steals for its next poll.
++    /// After a peer runs a task, the owner drains its queue.
+     #[test]
+     fn test_backlog_behind_a_busy_worker_is_stolen_with_lone_steals() {
+         backlog_behind_a_busy_worker(spawn_or_enqueue, 4, true);
+@@ -3211,8 +3220,13 @@ mod loom_tests {
+                 move || {
+                     let mut ready = pool.queue(1).owner();
+                     let mut searcher = Searcher::new(&pool, 1);
+-                    let _ = searcher.search(&mut ready);
++                    let stolen = searcher.search(&mut ready);
+                     searcher.leave_search();
++
++                    if let Some(runnable) = stolen {
++                        run(&set, runnable);
++                    }
++
+                     drain(&set, &mut ready);
+                 }
+             });
+@@ -3248,8 +3262,8 @@ mod loom_tests {
+     /// [`spawn_or_enqueue`], at one preemption.
+     ///
+     /// A searcher can also steal a lone runnable queued marked into an empty
+-    /// run queue, and its count's return must still hand the kick on to the
+-    /// parked peer.
++    /// run queue, which it keeps unpublished for its next poll, and its count's
++    /// return must still hand the kick on to the parked peer.
+     #[test]
+     fn test_kick_left_to_a_searcher_is_handed_on_with_lone_steals() {
+         kick_left_to_a_searcher(spawn_or_enqueue, 1);
+@@ -3281,7 +3295,7 @@ mod loom_tests {
+     /// The claim model with a lone runnable, queued marked, as its backlog.
+     ///
+     /// The claimed look took its count for that runnable, which the peer that
+-    /// the last return wakes then steals.
++    /// the last return wakes then steals and keeps for its next poll.
+     #[rstest]
+     #[case::prompt_return(false, false)]
+     #[case::prompt_drop(false, true)]
+@@ -3347,7 +3361,7 @@ mod loom_tests {
+             let mut zero = Searcher::new(&pool, 0);
+             let mut two = Searcher::new(&pool, 2);
+             assert_eq!(zero.prepare_park(&r0), Park::Wait);
+-            assert!(!two.search(&mut r2));
++            assert!(two.search(&mut r2).is_none());
+ 
+             // Worker three overflows. Its kicks see worker two's count, and
+             // the overflow's push claims only worker zero.
+@@ -3455,10 +3469,17 @@ mod loom_tests {
+                 move || {
+                     let mut ready = pool.queue(1).owner();
+                     let mut searcher = Searcher::new(&pool, 1);
+-                    assert!(!searcher.search(&mut ready));
++                    assert!(searcher.search(&mut ready).is_none());
+                     reach(&gate, 1);
+                     await_stage(&gate, 2);
+-                    let _ = searcher.search(&mut ready);
++                    let stolen = searcher.search(&mut ready);
++
++                    // Steals take from the head, so a steal that took the
++                    // oldest task came before any of worker two's.
++                    let first = stolen.as_ref().is_some_and(|runnable| {
++                        runnable.0.as_ptr().addr().get()
++                            == oldest.load(std::sync::atomic::Ordering::Relaxed)
++                    });
+ 
+                     // Loom runs every model thread on one OS thread, so the
+                     // hook would also run for another worker's last return.
+@@ -3476,15 +3497,10 @@ mod loom_tests {
+                     searcher.leave_search();
+                     clear_wake_hooks();
+ 
+-                    // Run what the steal took, counting it. Steals take from
+-                    // the head, so a steal that took the oldest task first
+-                    // came before any of worker two's.
+-                    let mut first = false;
++                    // Run the stolen runnable first, as the drive loop does,
++                    // then what the steal published, counting both.
+                     let mut taken = 0;
+-                    while let Some(runnable) = ready.pop() {
+-                        first |= taken == 0
+-                            && runnable.0.as_ptr().addr().get()
+-                                == oldest.load(std::sync::atomic::Ordering::Relaxed);
++                    for runnable in stolen.into_iter().chain(std::iter::from_fn(|| ready.pop())) {
+                         run(&set, runnable);
+                         taken += 1;
+                     }
+@@ -3560,12 +3576,12 @@ mod loom_tests {
+                 move || {
+                     let mut ready = pool.queue(1).owner();
+                     let mut searcher = Searcher::new(&pool, 1);
+-                    assert!(!searcher.search(&mut ready));
++                    assert!(searcher.search(&mut ready).is_none());
+                     reach(&gate, 1);
+                     await_stage(&gate, 2);
+-                    let _ = searcher.search(&mut ready);
++                    let stolen = searcher.search(&mut ready);
+                     searcher.leave_search();
+-                    while let Some(runnable) = ready.pop() {
++                    for runnable in stolen.into_iter().chain(std::iter::from_fn(|| ready.pop())) {
+                         complete(&pool, &set, runnable, &completed, TASKS);
+                     }
+                 }

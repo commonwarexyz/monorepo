@@ -1,0 +1,30 @@
+== burst 17, 8 workers, 64 local tasks per worker of 5 us each, turnaround 600 us
+main (interval 31, even share)             thr    17.01 k/s  p50      144 us  p99      415 us  takes/burst  12.0
+PR (busy share 4)                          thr    17.05 k/s  p50      370 us  p99      409 us  takes/burst   5.0
+busy share 8                               thr    17.68 k/s  p50      340 us  p99      382 us  takes/burst   3.0
+T: time-scaled, target 200us, growth<=2x   thr    17.01 k/s  p50      144 us  p99      415 us  takes/burst  12.0
+T + busy share 4                           thr    17.05 k/s  p50      370 us  p99      409 us  takes/burst   5.0
+== burst 17, 8 workers, 16 local tasks per worker of 20 us each, turnaround 600 us
+main (interval 31, even share)             thr    11.89 k/s  p50      471 us  p99      931 us  takes/burst  12.0
+PR (busy share 4)                          thr    15.18 k/s  p50      417 us  p99      552 us  takes/burst   5.0
+busy share 8                               thr    16.30 k/s  p50      412 us  p99      477 us  takes/burst   3.0
+T: time-scaled, target 200us, growth<=2x   thr    17.15 k/s  p50      207 us  p99      395 us  takes/burst  11.1
+T + busy share 4                           thr    17.00 k/s  p50      394 us  p99      399 us  takes/burst   5.0
+== burst 17, 4 workers, 64 local tasks per worker of 5 us each, turnaround 600 us
+main (interval 31, even share)             thr    15.87 k/s  p50      338 us  p99      468 us  takes/burst   8.0
+PR (busy share 4)                          thr    15.93 k/s  p50      445 us  p99      460 us  takes/burst   4.1
+busy share 8                               thr    17.11 k/s  p50      355 us  p99      428 us  takes/burst   3.0
+T: time-scaled, target 200us, growth<=2x   thr    15.87 k/s  p50      338 us  p99      468 us  takes/burst   8.0
+T + busy share 4                           thr    15.93 k/s  p50      445 us  p99      460 us  takes/burst   4.1
+== burst 17, 8 workers, 2 local tasks per worker of 100 us each, turnaround 600 us
+main (interval 31, even share)             thr     3.68 k/s  p50     1558 us  p99     4190 us  takes/burst  11.0
+PR (busy share 4)                          thr     7.93 k/s  p50      937 us  p99     1892 us  takes/burst   5.0
+busy share 8                               thr    10.31 k/s  p50      659 us  p99     1549 us  takes/burst   3.0
+T: time-scaled, target 200us, growth<=2x   thr    19.42 k/s  p50      114 us  p99      286 us  takes/burst  11.4
+T + busy share 4                           thr    18.90 k/s  p50      230 us  p99      312 us  takes/burst   5.0
+== burst 17, 8 workers, 1 local tasks per worker of 100 us each, turnaround 600 us
+main (interval 31, even share)             thr     3.68 k/s  p50     1524 us  p99     4190 us  takes/burst  11.0
+PR (busy share 4)                          thr     3.68 k/s  p50     1524 us  p99     4190 us  takes/burst  11.0
+busy share 8                               thr     3.68 k/s  p50     1524 us  p99     4190 us  takes/burst  11.0
+T: time-scaled, target 200us, growth<=2x   thr    20.29 k/s  p50      176 us  p99      250 us  takes/burst  11.9
+T + busy share 4                           thr    19.67 k/s  p50      149 us  p99      278 us  takes/burst   9.0

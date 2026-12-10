@@ -1,0 +1,128 @@
+{
+  "samples": 29,
+  "resolved": 29,
+  "timer_errors": [],
+  "threads": [
+    {
+      "tid": 1020111,
+      "name": "perf-micro",
+      "role": "main",
+      "samples": 15,
+      "overruns": 0
+    },
+    {
+      "tid": 1020112,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 14,
+      "overruns": 0
+    },
+    {
+      "tid": 1020113,
+      "name": "perf-micro",
+      "role": "other",
+      "samples": 0,
+      "overruns": 0
+    }
+  ],
+  "functions": [
+    [
+      "__aarch64_cas1_acq",
+      10
+    ],
+    [
+      "__aarch64_ldadd1_rel",
+      5
+    ],
+    [
+      "commonware_runtime::iouring::task::waker_wake",
+      3
+    ],
+    [
+      "<std::sync::mpmc::waker::SyncWaker>::notify",
+      3
+    ],
+    [
+      "__aarch64_cas8_acq_rel",
+      2
+    ],
+    [
+      "<commonware_runtime::iouring::runtime::Worker>::take_global",
+      2
+    ],
+    [
+      "<commonware_runtime::iouring::task::Runnable>::push_global",
+      1
+    ],
+    [
+      "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+      1
+    ],
+    [
+      "<alloc::collections::vec_deque::VecDeque<commonware_runtime::iouring::task::Runnable> as alloc::collections::vec_deque::spec_extend::SpecExtend<commonware_runtime::iouring::task::Runnable, core::iter::sources::once::Once<commonware_runtime::iouring::task::Runnable>>>::spec_extend",
+      1
+    ],
+    [
+      "<commonware_runtime::iouring::runtime::Local>::is_ready",
+      1
+    ]
+  ],
+  "functions_by_role": {
+    "main": [
+      [
+        "__aarch64_cas1_acq",
+        4
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        3
+      ],
+      [
+        "__aarch64_cas8_acq_rel",
+        2
+      ],
+      [
+        "<commonware_runtime::iouring::runtime::Worker>::take_global",
+        2
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        2
+      ],
+      [
+        "<std::sync::mpmc::array::Channel<core::task::wake::Waker>>::send",
+        1
+      ],
+      [
+        "<commonware_runtime::iouring::runtime::Local>::is_ready",
+        1
+      ]
+    ],
+    "other": [
+      [
+        "__aarch64_cas1_acq",
+        6
+      ],
+      [
+        "commonware_runtime::iouring::task::waker_wake",
+        3
+      ],
+      [
+        "__aarch64_ldadd1_rel",
+        2
+      ],
+      [
+        "<commonware_runtime::iouring::task::Runnable>::push_global",
+        1
+      ],
+      [
+        "<alloc::collections::vec_deque::VecDeque<commonware_runtime::iouring::task::Runnable> as alloc::collections::vec_deque::spec_extend::SpecExtend<commonware_runtime::iouring::task::Runnable, core::iter::sources::once::Once<commonware_runtime::iouring::task::Runnable>>>::spec_extend",
+        1
+      ],
+      [
+        "<std::sync::mpmc::waker::SyncWaker>::notify",
+        1
+      ]
+    ]
+  }
+}

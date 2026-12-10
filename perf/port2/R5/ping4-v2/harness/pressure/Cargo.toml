@@ -1,0 +1,12 @@
+[package]
+name = "perf-pressure"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+commonware-runtime = { path = "../runtime" }
+futures.workspace = true
+libc.workspace = true
+rand.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,27 @@
+[2026-12-10T05:43:05Z] Starting R7-Q3
+R7-Q3 initial plan — 20 cells, 4 distinct arms, 1040 processes, about 26 min
+R7-Q3 all cells extended — 20 cells, 4 distinct arms, 1520 processes, about 37 min
+[2026-12-10T07:07:00Z] Starting R7-Q3
+R7-Q3 initial plan — 20 cells, 4 distinct arms, 1040 processes, about 26 min
+R7-Q3 all cells extended — 20 cells, 4 distinct arms, 1520 processes, about 37 min
+R7-Q3 1/20 timerlat-j-p10-w2 12 blocks
+R7-Q3 2/20 timerlat-j-p10-w4 12 blocks
+R7-Q3 3/20 timerlat-j-p10-w8 12 blocks
+R7-Q3 4/20 timerlat-j-p30-w2 12 blocks
+R7-Q3 5/20 timerlat-j-p30-w4 12 blocks
+R7-Q3 6/20 timerlat-j-p30-w8 12 blocks
+R7-Q3 7/20 timerlat-j-p100-w2 12 blocks
+R7-Q3 8/20 timerlat-j-p100-w4 12 blocks
+R7-Q3 9/20 timerlat-j-p100-w8 12 blocks
+R7-Q3 10/20 echo-j-w2 12 blocks
+R7-Q3 11/20 echo-j-w4 18 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R7-Q3 12/20 echo-j-w8 18 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R7-Q3 13/20 timer_latency-w1 12 blocks
+R7-Q3 14/20 ping_pong_contiguous-w1 12 blocks
+R7-Q3 15/20 timer-heavy-w1 12 blocks
+R7-Q3 16/20 idle-conns-2000-w4 18 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R7-Q3 17/20 io-storm-4096-w4 12 blocks
+R7-Q3 18/20 spawn_join_64-w1 12 blocks
+R7-Q3 19/20 foreign17-w2 12 blocks
+R7-Q3 20/20 foreign17-w4 12 blocks
+R7-Q3 report — /workspace/perf/port2/R7/Q3/summary.md (20 cells, 100 ratios, 80 secondary rows)

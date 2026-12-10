@@ -1,0 +1,11 @@
+OK fmt
+OK diffcheck
+OK build
+OK build-ext
+OK build-loom
+OK clippy
+OK clippy-loom
+OK doc
+tests-exit 0
+tests pass=1665 fail=0      Summary [   9.755s] 1665 tests run: 1665 passed, 9 skipped
+done

@@ -1,0 +1,37 @@
+diff -ru a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+--- a/runtime/src/iouring/sched/pool.rs	2026-12-05 18:15:33.000000000 +0000
++++ b/runtime/src/iouring/sched/pool.rs	2026-12-09 20:57:52.849424712 +0000
+@@ -445,6 +445,10 @@
+         runnable: Runnable,
+     ) -> Result<(), Runnable> {
+         if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
++            // PROTOTYPE A+: a second spawn sends the first along.
++            if let Some(first) = ready.pop_lone_marked() {
++                self.inject(first);
++            }
+             return Err(runnable);
+         }
+         match origin {
+diff -ru a/runtime/src/iouring/sched/queue.rs b/runtime/src/iouring/sched/queue.rs
+--- a/runtime/src/iouring/sched/queue.rs	2026-12-05 18:15:33.000000000 +0000
++++ b/runtime/src/iouring/sched/queue.rs	2026-12-09 20:57:52.848531729 +0000
+@@ -647,6 +647,19 @@
+         }
+     }
+ 
++    /// PROTOTYPE A+: take the only value queued if it was pushed marked.
++    pub fn pop_lone_marked(&mut self) -> Option<T> {
++        let (real, gap) = unpack(self.0.head.load(Ordering::Acquire));
++        let word = self.0.tail.load(Ordering::Relaxed);
++        if gap == 0 && (word as u32).wrapping_sub(real as u32) == 1 && word & MARKED != 0 {
++            // Only the owner pushes, so the pop takes that value or, if a thief
++            // claimed it since, nothing.
++            self.pop()
++        } else {
++            None
++        }
++    }
++
+     /// Take the oldest value available to the owner.
+     ///
+     /// A lone unmarked value pops with a store when no claim is held, as no

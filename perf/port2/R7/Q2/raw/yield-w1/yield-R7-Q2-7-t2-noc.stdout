@@ -1,0 +1,1 @@
+{"case":"yield","elapsed_ns":4946858,"metric":"ns/op","operations":131072,"ring_size":1024,"value":37,"workers":1}

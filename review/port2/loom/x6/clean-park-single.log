@@ -1,0 +1,23 @@
+tag=clean-park-single bin=log-x6/838214bb3c-bin sha256=cd86e6f365f9dcc6
+args=--exact iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up
+2026-12-09T22:16:42+00:00
+
+running 1 test
+test iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up ... FAILED
+
+failures:
+
+---- iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up stdout ----
+
+thread 'iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up' (3586037) panicked at runtime/src/iouring/sched/idle.rs:1802:17:
+Park::Run entered catch-up with a spare asleep and work queued
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1540 filtered out; finished in 0.00s
+
+exit=101 wall=0.003809947
+2026-12-09T22:16:42+00:00

@@ -1,0 +1,59 @@
+diff -ru a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+--- a/runtime/src/iouring/sched/pool.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/pool.rs	2026-12-09 20:57:51.380768534 +0000
+@@ -541,19 +541,45 @@
+     /// Configured interval between forced global checks. An empty run queue
+     /// can trigger an earlier check.
+     interval: u32,
++    /// PROTOTYPE T: the countdown the last forced check started.
++    span: u32,
++    /// PROTOTYPE T: when the last forced check ran.
++    checked: Instant,
+ }
+ 
+ impl<'a> Shift<'a> {
+     /// A cadence for a worker of `pool` that looks at the global queue first
+     /// every `interval` picks. `interval` must be nonzero.
+-    pub const fn new(pool: &'a Pool, interval: u32) -> Self {
++    pub fn new(pool: &'a Pool, interval: u32) -> Self {
+         Self {
+             pool,
+             until_global: interval,
+             interval,
++            span: interval,
++            checked: Instant::now(),
+         }
+     }
+ 
++    /// PROTOTYPE T: the next countdown. Scales the last one so that the next
++    /// forced check follows about GLOBAL_CHECK later, never rarer than the
++    /// configured interval. One clock read per forced check.
++    #[cold]
++    #[inline(never)]
++    fn pace(&mut self) -> u32 {
++        const GLOBAL_CHECK_NS: u64 = 200_000;
++        const FLOOR: u64 = 1;
++        let now = Instant::now();
++        let elapsed = now.duration_since(self.checked).as_nanos() as u64;
++        self.checked = now;
++        // Shrink at once, grow at most twofold per check, so a few short polls
++        // do not send a worker of long polls back to the full interval.
++        let next = (u64::from(self.span) * GLOBAL_CHECK_NS / elapsed.max(1))
++            .min(2 * u64::from(self.span));
++        let top = u64::from(self.interval);
++        self.span = next.clamp(FLOOR.min(top), top) as u32;
++        self.span
++    }
++
+     /// Pick what to poll next: the global queue every `interval` picks,
+     /// otherwise what `pop` returns from the worker's run queue, otherwise
+     /// the global queue if its mirror is nonzero. A forced pick neither pops
+@@ -567,7 +593,7 @@
+         // countdown keeps a division off this path.
+         self.until_global -= 1;
+         if self.until_global == 0 {
+-            self.until_global = self.interval;
++            self.until_global = self.pace();
+             return Pick::Global;
+         }
+         if let Some(runnable) = pop() {

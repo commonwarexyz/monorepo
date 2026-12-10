@@ -1,0 +1,1 @@
+{"batch_width":1024,"case":"global-transfer","elapsed_ns":38954716,"foreign_producers":1,"metric":"ns/op","operations":32768,"ring_size":1024,"value":1188,"workers":4}

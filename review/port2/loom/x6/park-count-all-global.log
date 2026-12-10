@@ -1,0 +1,13 @@
+2026-12-09T22:07:36+00:00
+   Compiling commonware-runtime v2026.11.0 (/tmp/port2-astra-loom/x6/runtime)
+    Finished `release` profile [optimized] target(s) in 2m 26s
+     Running unittests src/lib.rs (/tmp/port2-astra-loom/target-x6/release/build/commonware-runtime/8b03a77023e1df84/out/commonware_runtime-8b03a77023e1df84)
+
+running 1 test
+test iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1540 filtered out; finished in 0.03s
+
+wall=146.992 user=428.289 sys=10.031
+2026-12-09T22:10:03+00:00
+cargo exit status=0

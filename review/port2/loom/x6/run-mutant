@@ -1,0 +1,19 @@
+#!/bin/bash
+set -eu
+cd /tmp/port2-astra-loom/x6
+log_dir=/tmp/port2-astra-loom/log-x6
+tag=${1:?}
+filter=${2:?}
+patch=$log_dir/$tag.diff
+git apply --check "$patch"
+git apply "$patch"
+trap 'git apply -R "$patch"' EXIT
+set +e
+"$log_dir/run-model" "$tag" "$filter"
+status=$?
+set -e
+printf 'cargo exit status=%s\n' "$status" >> "$log_dir/$tag.log"
+if [ "$status" -eq 0 ]; then
+    exit 1
+fi
+rg -n -m 1 'deadlock;' "$log_dir/$tag.log"

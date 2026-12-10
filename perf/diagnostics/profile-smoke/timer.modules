@@ -1,0 +1,5 @@
+aaaad8440000	aaaad8447fb0	aaaad8440000	/usr/bin/true
+ffff9be2c000	ffff9be2ce70	ffff9be2c000	linux-vdso.so.1
+ffff9bdc0000	ffff9bdc194c	ffff9bdc0000	/workspace/perf/diagnostics/sample-preload.so
+ffff9bc00000	ffff9bd9baf3	ffff9bc00000	/lib/aarch64-linux-gnu/libc.so.6
+ffff9bdf0000	ffff9be173b8	ffff9bdf0000	/lib/ld-linux-aarch64.so.1

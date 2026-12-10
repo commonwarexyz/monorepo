@@ -1,0 +1,357 @@
+diff --git a/runtime/src/iouring/sched/idle.rs b/runtime/src/iouring/sched/idle.rs
+index ac2e5fdfb1..37061fd141 100644
+--- a/runtime/src/iouring/sched/idle.rs
++++ b/runtime/src/iouring/sched/idle.rs
+@@ -1700,7 +1700,7 @@ mod loom_tests {
+         engine::park::Parker,
+         sched::{
+             pool::{Pool, tests::pool},
+-            task::{AfterPoll, Task, tests::refs},
++            task::{AfterPoll, Runnable, Task, tests::refs},
+             tasks::Tasks,
+         },
+     };
+@@ -1714,6 +1714,109 @@ mod loom_tests {
+         (pool, parkers.swap_remove(index))
+     }
+ 
++    /// A foreign push and the last parking searcher race. The push claims
++    /// worker zero, which had already observed its parker. Its ring wait is
++    /// rejected, so it returns its count before a blocking catch-up callback.
++    /// Worker two can also run a catch-up callback after Park::Run and before
++    /// its next take. Neither callback can guarantee progress on queued work.
++    /// Optionally a fourth worker makes its own queue stealable and enters a
++    /// long poll. Worker one is the spare that can run the outstanding work.
++    fn park_global_handoff(local_backlog: bool) {
++        use crate::iouring::sched::pool::tests::{push, task};
++
++        let mut builder = loom::model::Builder::new();
++        builder.preemption_bound = Some(3);
++        builder.check(move || {
++            let (pool, parkers) = Pool::new(if local_backlog { 4 } else { 3 });
++            let pool = Arc::new(pool);
++            let set = Tasks::new(1);
++            let mut claimed = Searcher::new(&pool, 0);
++            let mut spare = Searcher::new(&pool, 1);
++            let seen_claimed = parkers[0].observe();
++            let seen_spare = parkers[1].observe();
++            assert_eq!(claimed.prepare_park(&pool.queue(0).owner()), Park::Wait);
++            assert_eq!(spare.prepare_park(&pool.queue(1).owner()), Park::Wait);
++
++            // Worker two searched empty and has not yet published its idle
++            // bit. The production count and Searcher::searching reflect that.
++            pool.idle().searching.store(1, Ordering::Relaxed);
++            let returning = thread::spawn({
++                let pool = pool.clone();
++                move || {
++                    let mut searcher = Searcher::new(&pool, 2);
++                    searcher.searching = true;
++                    let result = searcher.prepare_park(&pool.queue(2).owner());
++                    if result == Park::Wait {
++                        searcher.finish_park();
++                    }
++                    searcher.leave_search();
++                    result
++                }
++            });
++
++            let local = local_backlog.then(|| {
++                let (first_task, first) = task(&set);
++                let (second_task, second) = task(&set);
++                let pool = pool.clone();
++                thread::spawn(move || {
++                    let mut ready = pool.queue(3).owner();
++                    pool.enqueue(&mut ready, first);
++                    pool.enqueue(&mut ready, second);
++                    (ready, first_task, second_task)
++                })
++            });
++
++            let global = push(&pool, &set);
++            // The first claim selects worker zero. If another thread claimed
++            // its bit but has yet to notify it, wait for that notification.
++            // Only an actual ring-arm rejection implies a catch-up callback.
++            let rejected = !parkers[0].arm_ring(seen_claimed).still_idle();
++            if !rejected {
++                let _ = parkers[0].park(seen_claimed, None);
++            }
++            claimed.finish_park();
++            assert!(claimed.searching);
++            claimed.leave_search();
++
++            let park = returning.join().unwrap();
++            let backlog = local.map(|worker| worker.join().unwrap());
++            let woke_spare = parkers[1].moved(seen_spare);
++            assert_eq!(woke_spare, !pool.idle().is_idle(1));
++            assert!(!spare.queues.global().is_empty());
++            if local_backlog {
++                assert!(spare.queues.has_stealable(1));
++            }
++
++            // Record the wake before teardown releases duties. No runnable
++            // has been taken and no further publication is required.
++            spare.finish_park();
++            spare.leave_search();
++            pool.pop().unwrap().discard();
++            global.clear();
++            if let Some((mut ready, first, second)) = backlog {
++                ready.discard();
++                first.clear();
++                second.clear();
++            }
++            if park == Park::Run && rejected {
++                assert!(
++                    woke_spare,
++                    "Park::Run entered catch-up with a spare asleep and work queued"
++                );
++            }
++        });
++    }
++
++    #[test]
++    fn test_park_global_return_before_blocking_catch_up() {
++        park_global_handoff(false);
++    }
++
++    #[test]
++    fn test_global_push_and_local_backlog_racing_park_return() {
++        park_global_handoff(true);
++    }
++
+     /// Runs of the tasks a model queues: per task and in all, with a
+     /// condition variable for an owner that blocks until enough have run.
+     struct Runs {
+@@ -1756,6 +1859,20 @@ mod loom_tests {
+         }
+     }
+ 
++    /// Register a runnable whose first poll records its run and completes it.
++    fn new_run(pool: &Arc<Pool>, set: &Tasks, runs: &Arc<Runs>, index: usize) -> (Task, Runnable) {
++        let runs = runs.clone();
++        let future = std::future::poll_fn(move |_| {
++            runs.each[index].fetch_add(1, Ordering::Relaxed);
++            *runs.all.lock().unwrap() += 1;
++            runs.ran.notify_all();
++            std::task::Poll::Ready(())
++        });
++        let (task, runnable) = Task::new(future, set, Arc::downgrade(pool));
++        assert!(set.insert(task.clone()).is_ok());
++        (task, runnable)
++    }
++
+     /// Queue tasks `range` of `runs` in `ready` through `Pool::enqueue`, as a
+     /// worker's own wakes do, so a push that leaves a stealable backlog kicks.
+     /// Each task completes on its first poll, recording it.
+@@ -1768,15 +1885,7 @@ mod loom_tests {
+     ) -> Vec<Task> {
+         range
+             .map(|index| {
+-                let runs = runs.clone();
+-                let future = std::future::poll_fn(move |_| {
+-                    runs.each[index].fetch_add(1, Ordering::Relaxed);
+-                    *runs.all.lock().unwrap() += 1;
+-                    runs.ran.notify_all();
+-                    std::task::Poll::Ready(())
+-                });
+-                let (task, runnable) = Task::new(future, set, Arc::downgrade(pool));
+-                assert!(set.insert(task.clone()).is_ok());
++                let (task, runnable) = new_run(pool, set, runs, index);
+                 pool.enqueue(ready, runnable);
+                 task
+             })
+@@ -1788,14 +1897,20 @@ mod loom_tests {
+     /// `pool`, so none waits for work that no longer exists.
+     fn run_queued(pool: &Pool, set: &Tasks, ready: &mut Ready, runs: &Runs) {
+         while let Some(runnable) = ready.pop() {
+-            match runnable.poll(set.id()) {
+-                AfterPoll::Retire(task) => drop(set.remove(&task)),
+-                _ => panic!("a model task completes on its first poll"),
+-            }
+-            if runs.total() == runs.each.len() {
+-                for worker in 0..pool.workers() as u32 {
+-                    pool.mailbox(worker).unparker.unpark();
+-                }
++            run_one(pool, set, runnable, runs);
++        }
++    }
++
++    /// Poll `runnable`, notifying every worker of `pool` if that completes
++    /// the last task of `runs`, as [`run_queued`] does.
++    fn run_one(pool: &Pool, set: &Tasks, runnable: Runnable, runs: &Runs) {
++        match runnable.poll(set.id()) {
++            AfterPoll::Retire(task) => drop(set.remove(&task)),
++            _ => panic!("a model task completes on its first poll"),
++        }
++        if runs.total() == runs.each.len() {
++            for worker in 0..pool.workers() as u32 {
++                pool.mailbox(worker).unparker.unpark();
+             }
+         }
+     }
+@@ -2089,6 +2204,166 @@ mod loom_tests {
+         });
+     }
+ 
++    /// A run queue's backlog races the last return of a search count, which
++    /// wakes a parked worker only if it then finds work a woken worker could
++    /// take.
++    ///
++    /// Worker one holds the only count and returns it. Worker zero queues
++    /// two runnables, whose kick skips the wake while it sees that count, and
++    /// blocks as in a long poll until one of them has run on worker two.
++    /// Worker two searches, parks and retries as the drive loop does, and its
++    /// last look also skips the run queues while it sees the count. Either
++    /// the push's fence precedes the return's, and the return's
++    /// check sees the backlog, or the push sees the return and kicks itself. A
++    /// check made before the return's fence can miss the backlog while both the
++    /// kick and the look still see the count, which leaves worker two parked
++    /// and worker zero blocked, and loom reports the deadlock.
++    #[test]
++    fn test_backlog_racing_the_gated_last_search_return() {
++        let mut builder = loom::model::Builder::new();
++        builder.preemption_bound = Some(3);
++        builder.check(|| {
++            let (pool, parker) = pool_with_parker(3, 2);
++            let pool = Arc::new(pool);
++            let set = Arc::new(Tasks::new(1));
++            let runs = Runs::new(2);
++
++            // Worker one still holds the count from an earlier search.
++            pool.idle().searching.store(1, Ordering::Relaxed);
++            let returning = thread::spawn({
++                let pool = pool.clone();
++                move || {
++                    let mut searcher = Searcher::new(&pool, 1);
++                    searcher.searching = true;
++                    searcher.leave_search();
++                }
++            });
++
++            let parking = thread::spawn({
++                let (pool, set, runs) = (pool.clone(), set.clone(), runs.clone());
++                move || {
++                    let mut searcher = Searcher::new(&pool, 2);
++                    search_until_done(&pool, &set, &mut searcher, &parker, 2, &runs);
++                }
++            });
++
++            let mut owner = pool.queue(0).owner();
++            let tasks = enqueue_runs(&pool, &set, &mut owner, &runs, 0..2);
++            runs.wait(1);
++            run_queued(&pool, &set, &mut owner, &runs);
++            returning.join().unwrap();
++            parking.join().unwrap();
++            check_done(&pool, &runs, &owner, tasks);
++        });
++    }
++
++    /// Takes from the global queue race the gated last return of a search
++    /// count.
++    ///
++    /// Worker zero holds one runnable of its own, and three wait in the global
++    /// queue. Worker one returns its count from an earlier search. Worker
++    /// two also holds a count and publishes and looks once before taking,
++    /// searching, parking and retrying as the drive loop does. Worker zero
++    /// takes its share, polls what it took and takes again, then blocks as
++    /// in a long poll until a runnable has run elsewhere. Its first take queues
++    /// one runnable behind its own without a kick, and its second can empty the
++    /// global queue, so the return's check sees that backlog only by reading
++    /// the global queue's length before the run queues. Read in the other
++    /// order, the check can miss both, which leaves worker two parked and
++    /// worker zero blocked, and loom reports the deadlock.
++    #[test]
++    fn test_takes_racing_the_gated_last_search_return() {
++        let mut builder = loom::model::Builder::new();
++        builder.preemption_bound = Some(2);
++        builder.check(|| {
++            let (pool, parker) = pool_with_parker(3, 2);
++            let pool = Arc::new(pool);
++            let set = Arc::new(Tasks::new(1));
++            let runs = Runs::new(4);
++            let mut owner = pool.queue(0).owner();
++            let mut tasks = enqueue_runs(&pool, &set, &mut owner, &runs, 0..1);
++
++            // Both peers hold counts from earlier searches.
++            pool.idle().searching.store(2, Ordering::Relaxed);
++
++            // The other three tasks wait in the global queue.
++            for index in 1..4 {
++                let (task, runnable) = new_run(&pool, &set, &runs, index);
++                assert!(pool.push(runnable).is_ok());
++                tasks.push(task);
++            }
++
++            let returning = thread::spawn({
++                let pool = pool.clone();
++                move || {
++                    let mut searcher = Searcher::new(&pool, 1);
++                    searcher.searching = true;
++                    searcher.leave_search();
++                }
++            });
++
++            let parking = thread::spawn({
++                let (pool, set, runs) = (pool.clone(), set.clone(), runs.clone());
++                move || {
++                    let mut ready = pool.queue(2).owner();
++                    let mut searcher = Searcher::new(&pool, 2);
++                    searcher.searching = true;
++                    let seen = parker.observe();
++
++                    if searcher.publish_and_look(&mut ready) {
++                        searcher.leave_search();
++                        run_queued(&pool, &set, &mut ready, &runs);
++                    } else {
++                        parker.park(seen, None);
++                        searcher.finish_park();
++                    }
++
++                    while runs.total() < runs.each.len() {
++                        let seen = parker.observe();
++
++                        if let Some(runnable) = pool.take(&mut ready) {
++                            searcher.leave_search();
++                            run_one(&pool, &set, runnable, &runs);
++                            run_queued(&pool, &set, &mut ready, &runs);
++                            continue;
++                        }
++
++                        if searcher.search(&mut ready) || searcher.publish_and_look(&mut ready) {
++                            searcher.leave_search();
++                            run_queued(&pool, &set, &mut ready, &runs);
++                            continue;
++                        }
++
++                        if runs.total() < runs.each.len() {
++                            parker.park(seen, None);
++                        }
++
++                        searcher.finish_park();
++                    }
++                }
++            });
++
++            // The owner waits for one run elsewhere beyond its own.
++            let mut needed = 1;
++            if let Some(runnable) = pool.take(&mut owner) {
++                run_one(&pool, &set, runnable, &runs);
++                needed += 1;
++            }
++
++            let second = pool.take(&mut owner);
++            runs.wait(needed);
++
++            if let Some(runnable) = second {
++                run_one(&pool, &set, runnable, &runs);
++            }
++
++            run_queued(&pool, &set, &mut owner, &runs);
++            returning.join().unwrap();
++            parking.join().unwrap();
++            check_done(&pool, &runs, &owner, tasks);
++        });
++    }
++
+     /// A claimed worker returns the count its wake reserved only after that
+     /// reservation. The claim's exchange releases the reservation and the
+     /// worker's withdrawal acquires it, even when the worker withdraws before

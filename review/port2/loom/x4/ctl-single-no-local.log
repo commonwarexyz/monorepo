@@ -1,0 +1,24 @@
+tag=ctl-single-no-local bin=log-x4/controlled-bin sha256=3ce18a9575c6241f
+args=--exact iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up
+PORT2_NO_LOCAL=1
+2026-12-09T22:22:10+00:00
+
+running 1 test
+test iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up ... FAILED
+
+failures:
+
+---- iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up stdout ----
+
+thread 'iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up' (3586653) panicked at runtime/src/iouring/sched/idle.rs:1995:17:
+Park::Run entered catch-up with a spare asleep and work queued
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1576 filtered out; finished in 0.00s
+
+exit=101 wall=0.003672674
+2026-12-09T22:22:10+00:00

@@ -1,0 +1,30 @@
+{
+  "binaries": [
+    "/workspace/perf/frozen-micro/A-7d01f03b8f3859e2a17ac214a5a1aa7f460c2b85/target/release/perf-micro",
+    "/workspace/perf/frozen-micro/B-3f287b97a39f13f99e1389ad46f2a239439f6b38/target/release/perf-micro"
+  ],
+  "sha256": [
+    "1fd161f1c9c69180cdcb169655e82035e6119d77942a20978227a5c1c05035f2",
+    "123bcf9b6b53cc9b9a9e2571719787eb6e14533711e2712225566d4e275a1528"
+  ],
+  "argv": [
+    "foreign_wake_64"
+  ],
+  "cpus": [
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "period_us": 20000,
+  "stock_direction": null,
+  "runs": []
+}

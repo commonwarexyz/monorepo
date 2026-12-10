@@ -1,0 +1,51 @@
+diff -ru a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+--- a/runtime/src/iouring/sched/pool.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/pool.rs	2026-12-09 20:57:51.263054086 +0000
+@@ -385,8 +385,22 @@
+         origin: Origin,
+         runnable: Runnable,
+     ) -> Result<(), Runnable> {
+-        if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
+-            return Err(runnable);
++        if matches!(origin, Origin::Spawn) && self.workers() > 1 {
++            if !ready.is_empty() {
++                return Err(runnable);
++            }
++
++            // PROTOTYPE Q: a spawn on a worker with nothing queued goes to the
++            // global queue without a wake unless the queue already held work.
++            // This worker is awake and takes from the global queue once its
++            // run queue is empty, and it cannot park while the mirror is
++            // nonzero, so the runnable is never left with every worker asleep.
++            match self.queues.global().push_quiet(runnable) {
++                Ok(true) => {}
++                Ok(false) => self.idle.notify_global(),
++                Err(runnable) => runnable.discard(),
++            }
++            return Ok(());
+         }
+         self.enqueue(ready, runnable);
+         Ok(())
+diff -ru a/runtime/src/iouring/sched/queues.rs b/runtime/src/iouring/sched/queues.rs
+--- a/runtime/src/iouring/sched/queues.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/queues.rs	2026-12-09 20:57:51.262110646 +0000
+@@ -143,6 +143,19 @@
+         Ok(())
+     }
+ 
++    /// PROTOTYPE Q: append one runnable and report whether the queue was
++    /// empty before, or hand it back once the queue has closed.
++    pub fn push_quiet(&self, runnable: Runnable) -> Result<bool, Runnable> {
++        let mut queue = self.lock();
++        if !queue.open {
++            return Err(runnable);
++        }
++        let was_empty = queue.runnables.is_empty();
++        queue.runnables.push_back(runnable);
++        self.len.store(queue.runnables.len(), Ordering::Release);
++        Ok(was_empty)
++    }
++
+     /// Take a share of the queue: one runnable more than an even split between
+     /// the pool's workers, whose number `workers` returns. Returns the oldest
+     /// and queues the rest in `ready`, no more than it has room for and no more

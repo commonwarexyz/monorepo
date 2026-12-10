@@ -1,0 +1,22 @@
+2026-12-09T22:05:07+00:00
+   Compiling commonware-runtime v2026.11.0 (/tmp/port2-astra-loom/x6/runtime)
+    Finished `release` profile [optimized] target(s) in 2m 27s
+     Running unittests src/lib.rs (/tmp/port2-astra-loom/target-x6/release/build/commonware-runtime/8b03a77023e1df84/out/commonware_runtime-8b03a77023e1df84)
+
+running 1 test
+
+thread 'iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up' (3573174) panicked at runtime/src/iouring/sched/idle.rs:1802:17:
+Park::Run entered catch-up with a spare asleep and work queued
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up ... FAILED
+
+failures:
+
+failures:
+    iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1540 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p commonware-runtime --lib`
+wall=147.178 user=428.932 sys=9.992
+cargo exit status=101

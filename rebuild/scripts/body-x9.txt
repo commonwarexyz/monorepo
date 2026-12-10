@@ -1,0 +1,13 @@
+A new task's first runnable stays in its spawner's run queue when that
+queue is empty, where it is alone, so no thief takes it and its push
+wakes no one: it waits for the spawner's poll to end. It now stays
+there only while no worker is published idle. With an idle worker the
+spawn goes to the global queue, whose push wakes that worker, so the
+child starts there while its spawner goes on running. The idle set is
+read relaxed, as a hint: a worker that publishes itself just after
+finds the spawn queued alone, as with none idle, and one that withdraws
+just after leaves the push to the spawner, which takes from the global
+queue once its run queue is empty. The run queue needs no mark.
+
+Runtime tests that need a spawn to stay on worker zero hold worker one
+in a poll while they spawn, or use one worker.

@@ -1,0 +1,3 @@
+clippy plain PASS
+clippy loom PASS
+     Summary [   6.659s] 1665 tests run: 1665 passed, 9 skipped

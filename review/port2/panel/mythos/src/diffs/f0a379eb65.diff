@@ -1,0 +1,578 @@
+f0a379eb65 [runtime/iouring] take a larger share of the global queue on busy workers
+
+diff --git a/runtime/src/iouring/runtime.rs b/runtime/src/iouring/runtime.rs
+index 554be74503..143bf65beb 100644
+--- a/runtime/src/iouring/runtime.rs
++++ b/runtime/src/iouring/runtime.rs
+@@ -154,13 +154,15 @@
+ //! picks it tries the global queue if its run queue is empty and the global
+ //! mirror is nonzero. Taking a share returns one runnable to poll next and
+ //! queues the rest in the run queue, no more than it has room for and no more
+-//! than would fill it to half. A pool worker that finds both queues empty
+-//! after a service pass tries to steal before parking, or relies on workers
+-//! already holding search counts when the search cap refuses it. Several
+-//! workers can recheck the same queue. A thief polls the oldest runnable it
+-//! stole next, ahead of both queues and outside the interval's count, and
+-//! offers it to the global queue first if it must run callbacks or unwind
+-//! before that poll.
++//! than would fill it to half. Before those limits, a worker whose run queue
++//! holds two or more runnables and whose interval is above 1 aims for at least
++//! [`BUSY_SHARE`](super::sched::pool::BUSY_SHARE). A pool worker that finds
++//! both queues empty after a service pass tries to steal before parking, or
++//! relies on workers already holding search counts when the search cap
++//! refuses it. Several workers can recheck the same queue. A thief polls the
++//! oldest runnable it stole next, ahead of both queues and outside the
++//! interval's count, and offers it to the global queue first if it must run
++//! callbacks or unwind before that poll.
+ //!
+ //! Before parking, the worker checks readiness again because polls and
+ //! callbacks can produce more work. Pool workers coordinate through
+@@ -417,7 +419,10 @@ impl Config {
+     /// sooner at the cost of more synchronization. At 1, a busy worker checks
+     /// the global queue before every pick and polls its own queued tasks only
+     /// while the global queue is empty. A runnable a worker stole for its next
+-    /// poll goes ahead of both queues and is not counted.
++    /// poll goes ahead of both queues and is not counted. At `u32::MAX`, a
++    /// worker whose run queue never empties takes from the global queue only
++    /// once every four billion or so picks, so global work can wait for
++    /// another worker to run dry.
+     pub const fn with_global_queue_interval(mut self, interval: u32) -> Self {
+         self.global_queue_interval = interval;
+         self
+@@ -1626,10 +1631,12 @@ impl Worker {
+     /// Take the next runnable to poll, as `shift` picks it: a share of the
+     /// pool's global queue every [`Config::with_global_queue_interval`] calls,
+     /// otherwise the oldest runnable in this worker's run queue, otherwise a
+-    /// share of the global queue. An empty global take falls back to the run
+-    /// queue. A runnable a search stole for this pick comes first and is not
+-    /// counted (see [`Shift::step`]). `shift` must be this pool worker's, and
+-    /// the caller must hold no Local borrow.
++    /// share of the global queue. A take on an interval above 1 while the run
++    /// queue holds two or more runnables aims for at least
++    /// [`BUSY_SHARE`](super::sched::pool::BUSY_SHARE). An empty global take
++    /// falls back to the run queue. A runnable a search stole for this pick
++    /// comes first and is not counted (see [`Shift::step`]). `shift` must be
++    /// this pool worker's, and the caller must hold no Local borrow.
+     // The drive loop is instantiated in the caller's crate, so the common case
+     // is inlined there and the global queue sits behind a call.
+     #[inline]
+diff --git a/runtime/src/iouring/sched/idle.rs b/runtime/src/iouring/sched/idle.rs
+index f796badc6f..e43d228a7a 100644
+--- a/runtime/src/iouring/sched/idle.rs
++++ b/runtime/src/iouring/sched/idle.rs
+@@ -788,7 +788,7 @@ pub mod tests {
+         engine::park::{Parker, tests::notifications},
+         sched::{
+             pool::{
+-                KICK, Pool,
++                BUSY_SHARE, KICK, Pool,
+                 tests::{pool, push, ready, task},
+             },
+             queue::CAPACITY,
+@@ -1368,7 +1368,7 @@ pub mod tests {
+         // Worker zero resumes with the claim's count, takes a share, and
+         // returns the count before polling. The return is not the last.
+         zero.finish_park();
+-        pool.take(&mut r0).unwrap().discard();
++        pool.take(&mut r0, BUSY_SHARE).unwrap().discard();
+         zero.leave_search();
+         assert!(pool.idle().is_idle(1));
+         assert!(!notified(&pool, 1));
+diff --git a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+index 75b2034883..5a3b039266 100644
+--- a/runtime/src/iouring/sched/pool.rs
++++ b/runtime/src/iouring/sched/pool.rs
+@@ -35,10 +35,11 @@
+ //! [`Shift`] checks the global queue first every [global queue interval]
+ //! picks. Other picks try the local queue first. An empty local queue
+ //! prompts a global take if its mirror is nonzero, and an empty global
+-//! take falls back to the local queue. A global take appends a batch only
+-//! when the run queue has room below half full. A worker whose run queue
+-//! stays at least half full can take at most one global runnable per
+-//! interval.
++//! take falls back to the local queue. A busy worker can aim for a larger
++//! share, since while it stays busy, what it leaves waits for its next check
++//! unless another worker takes it. A global take appends a batch only when
++//! the run queue has room below half full. A worker whose run queue stays at
++//! least half full can take at most one global runnable per interval.
+ //!
+ //! [global queue interval]: crate::iouring::Config::with_global_queue_interval
+ //!
+@@ -77,12 +78,14 @@
+ //! [`VecDeque`]: std::collections::VecDeque
+ //!
+ //! A take moves a share into the taking worker's run queue under one lock. The
+-//! share is one runnable more than an even split between the workers, within
+-//! the cap above, and that cap also bounds a take's work under the lock to half
+-//! a run queue and one runnable more. The mirror is stored only under the lock,
+-//! so its stores follow the queue's own order. A take stores it after its
+-//! pushes into the run queue, so a worker that reads the length a take left
+-//! also sees the runnables it moved.
++//! share is one runnable more than an even split between the workers, raised to
++//! the taker's busy share, such as [`BUSY_SHARE`], when its run queue holds two
++//! or more runnables, then limited by the global queue's length and the cap
++//! above. That cap also bounds a take's work under the lock to half a run queue
++//! and one runnable more. The mirror is stored only under the lock, so its
++//! stores follow the queue's own order. A take stores it after its pushes into
++//! the run queue, so a worker that reads the length a take left also sees the
++//! runnables it moved.
+ //!
+ //! ```text
+ //! push   lock, refuse if closed, append, store the length, unlock, fence,
+@@ -211,6 +214,25 @@ cfg_if::cfg_if! {
+ /// steal: its owner usually polls it next, sooner than a woken peer could.
+ pub const KICK: usize = 2;
+ 
++/// The busy share a worker can request from [`Pool::take`], the fewest
++/// runnables, the returned one included, that a take into a run queue holding
++/// two or more runnables aims for.
++///
++/// It is a floor on the share before the caps. The take raises one more than an
++/// even split to it, then moves no more than the global queue holds, than the
++/// run queue has room for, or than would fill it to half, so it can move fewer.
++/// A worker that requests a busy share of 1 gets only the even share.
++///
++/// A worker whose run queue holds two or more runnables polls them before it
++/// checks the global queue again, so while it stays busy, what its take leaves
++/// waits for its next check unless another worker takes it first. Taking more
++/// spreads a burst over the workers that look rather than leaving it a runnable
++/// per check. A run queue holding a single runnable, often a task that requeued
++/// itself, keeps the even share: the extras would wait for that one task's next
++/// poll, which can be long, while workers running shorter polls reach the
++/// global queue sooner.
++pub const BUSY_SHARE: usize = 4;
++
+ /// Why a runnable is delivered, which decides whether a pool worker keeps it.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum Origin {
+@@ -392,15 +414,17 @@ impl Pool {
+     }
+ 
+     /// Take a share of the global queue: one runnable more than an even split
+-    /// between the workers, as [`Global::take`] describes. The caller owns
+-    /// `ready` for a worker in this pool and must poll or discard the returned
+-    /// runnable.
++    /// between the workers, raised to `busy_share` if `ready` holds two or more
++    /// runnables, as [`Global::take`] describes. The caller owns `ready` for a
++    /// worker in this pool and must poll or discard the returned runnable.
+     ///
+     /// [`Global::take`]: super::queues::Global::take
+     #[inline]
+     #[must_use]
+-    pub fn take(&self, ready: &mut Ready) -> Option<Runnable> {
+-        self.queues.global().take(ready, || self.workers())
++    pub fn take(&self, ready: &mut Ready, busy_share: usize) -> Option<Runnable> {
++        self.queues
++            .global()
++            .take(ready, || self.workers(), busy_share)
+     }
+ 
+     /// Offer `runnable`, delivered for `origin`, to a pool worker's run queue
+@@ -680,12 +704,18 @@ impl<'a> Shift<'a> {
+     }
+ 
+     /// Return the oldest global runnable and append the rest of its capped
+-    /// share to `ready`, the worker's run queue. Fall back to the oldest run
+-    /// queue runnable if the global queue was empty.
++    /// share to `ready`, the worker's run queue. A take on an interval above 1
++    /// while `ready` holds two or more runnables aims for at least
++    /// [`BUSY_SHARE`]. Fall back to the oldest run queue runnable if the global
++    /// queue was empty.
+     #[inline]
+     #[must_use]
+     pub fn take_global(&self, ready: &mut Ready) -> Option<Runnable> {
+-        self.pool.take(ready).or_else(|| ready.pop())
++        // At an interval of 1 the worker checks again on its next pick, and a
++        // larger share would only queue runnables behind its own work, where
++        // later global arrivals can keep them waiting.
++        let busy_share = if self.interval > 1 { BUSY_SHARE } else { 1 };
++        self.pool.take(ready, busy_share).or_else(|| ready.pop())
+     }
+ 
+     /// Both steps of a pick on a bare run queue, for models that drive the
+@@ -851,11 +881,13 @@ pub mod tests {
+             let tasks: Vec<Task> = (0..queued).map(|_| push(&pool, &set)).collect();
+ 
+             let mut ready = ready(&pool, 0);
+-            let mut moved = vec![pool.take(&mut ready).unwrap()];
++            let mut moved = vec![pool.take(&mut ready, BUSY_SHARE).unwrap()];
+             while let Some(runnable) = ready.pop() {
+                 moved.push(runnable);
+             }
++
+             assert_eq!(moved.len(), taken);
++
+             for (runnable, task) in moved.iter().zip(&tasks) {
+                 assert_eq!(task_of(runnable).as_ptr(), task.as_ptr());
+             }
+@@ -863,7 +895,9 @@ pub mod tests {
+             for runnable in moved {
+                 runnable.discard();
+             }
++
+             pool.close();
++
+             for task in tasks {
+                 task.clear();
+             }
+@@ -943,15 +977,15 @@ pub mod tests {
+             let set = Tasks::new(1);
+             let mut ready = ready(&pool, 0);
+             let mut tasks = Vec::new();
+-
+             for _ in 0..held {
+                 let (task, runnable) = task(&set);
+                 queue(&mut ready, runnable);
+                 tasks.push(task);
+             }
++
+             tasks.extend((0..300).map(|_| push(&pool, &set)));
+ 
+-            let first = pool.take(&mut ready).unwrap();
++            let first = pool.take(&mut ready, BUSY_SHARE).unwrap();
+             let moved = ready.len() - held + 1;
+             assert_eq!(
+                 moved,
+@@ -961,15 +995,116 @@ pub mod tests {
+ 
+             first.discard();
+             ready.discard();
++
++            while let Some(runnable) = pool.pop() {
++                runnable.discard();
++            }
++
++            for task in tasks {
++                task.clear();
++            }
++        }
++    }
++
++    /// With a busy share of `BUSY_SHARE`, a take into a run queue that holds
++    /// two or more runnables moves at least `BUSY_SHARE`, or one more than an
++    /// even split when that is larger, within what the global queue holds and
++    /// the run queue's room below half.
++    ///
++    /// A take into a run queue holding none or one, such as a task that
++    /// requeued itself, moves one more than an even split. Neither moves more
++    /// than the global queue holds.
++    #[test]
++    fn test_busy_take_moves_at_least_the_busy_share() {
++        for (held, queued, taken) in [
++            (0, 8, 2),
++            (1, 8, 2),
++            (2, 8, BUSY_SHARE),
++            (2, 3, 3),
++            (0, 40, 6),
++            (2, 40, 6),
++        ] {
++            let pool = pool(8);
++            let set = Tasks::new(1);
++            let mut ready = ready(&pool, 0);
++            let mut tasks = Vec::new();
++
++            for _ in 0..held {
++                let (task, runnable) = task(&set);
++                queue(&mut ready, runnable);
++                tasks.push(task);
++            }
++
++            tasks.extend((0..queued).map(|_| push(&pool, &set)));
++
++            let first = pool.take(&mut ready, BUSY_SHARE).unwrap();
++            assert_eq!(
++                ready.len() - held + 1,
++                taken,
++                "a take into a run queue holding {held} with {queued} queued globally"
++            );
++
++            first.discard();
++            ready.discard();
++
+             while let Some(runnable) = pool.pop() {
+                 runnable.discard();
+             }
++
+             for task in tasks {
+                 task.clear();
+             }
+         }
+     }
+ 
++    /// With a busy share of 1, as a worker that checks the global queue before
++    /// every pick takes, a busy run queue gets only the even share.
++    ///
++    /// Three workers, each holding two runnables, take in turn before each
++    /// pick, and a new global runnable arrives after each. The second global
++    /// runnable starts on the second pick. Queued behind the first worker's own
++    /// work instead, it would never run, since every later pick finds a global
++    /// runnable first.
++    #[test]
++    fn test_take_with_a_busy_share_of_one_leaves_the_rest_global() {
++        let pool = pool(3);
++        let set = Tasks::new(1);
++        let mut owners: Vec<_> = (0..3).map(|index| ready(&pool, index)).collect();
++        let mut tasks = Vec::new();
++        for ready in &mut owners {
++            for _ in 0..2 {
++                let (task, runnable) = task(&set);
++                queue(ready, runnable);
++                tasks.push(task);
++            }
++        }
++
++        let queued = [push(&pool, &set), push(&pool, &set)];
++
++        let mut polled = Vec::new();
++        for pick in 0..2 {
++            let runnable = pool.take(&mut owners[pick % 3], 1).unwrap();
++            polled.push(task_of(&runnable).as_ptr());
++            runnable.discard();
++            tasks.push(push(&pool, &set));
++        }
++
++        let held: Vec<_> = owners.iter().map(Ready::len).collect();
++
++        for mut ready in owners {
++            ready.discard();
++        }
++
++        pool.close();
++
++        for task in tasks.iter().chain(&queued) {
++            task.clear();
++        }
++
++        assert_eq!(polled, [queued[0].as_ptr(), queued[1].as_ptr()]);
++        assert_eq!(held, [2, 2, 2]);
++    }
++
+     /// A take counts the slots a thief's claim holds as full, since the thief
+     /// reads them after the owner has popped past them. While a claim of half
+     /// the run queue is held on an otherwise empty one, a take returns one
+@@ -986,14 +1121,17 @@ pub mod tests {
+             queue(&mut ready, runnable);
+             tasks.push(task);
+         }
++
+         let claim = pool.queue(0).hold_claim(HALF as u32);
++
+         while let Some(runnable) = ready.pop() {
+             runnable.discard();
+         }
++
+         assert_eq!(ready.room(), 0);
+         tasks.extend((0..200).map(|_| push(&pool, &set)));
+ 
+-        pool.take(&mut ready).unwrap().discard();
++        pool.take(&mut ready, BUSY_SHARE).unwrap().discard();
+         assert!(ready.is_empty());
+ 
+         // Released, the claim's slots are free again, and a take queues the
+@@ -1001,13 +1139,16 @@ pub mod tests {
+         for runnable in pool.queue(0).finish_claim(claim) {
+             runnable.discard();
+         }
+-        pool.take(&mut ready).unwrap().discard();
++
++        pool.take(&mut ready, BUSY_SHARE).unwrap().discard();
+         assert_eq!(ready.len() + 1, 199 / 2 + 1);
+ 
+         ready.discard();
++
+         while let Some(runnable) = pool.pop() {
+             runnable.discard();
+         }
++
+         for task in tasks {
+             task.clear();
+         }
+diff --git a/runtime/src/iouring/sched/queues.rs b/runtime/src/iouring/sched/queues.rs
+index 34a1f20479..af67dcbdee 100644
+--- a/runtime/src/iouring/sched/queues.rs
++++ b/runtime/src/iouring/sched/queues.rs
+@@ -144,18 +144,26 @@ impl Global {
+     }
+ 
+     /// Take a share of the queue: one runnable more than an even split between
+-    /// the pool's workers, whose number `workers` returns. Returns the oldest
+-    /// and queues the rest in `ready`, no more than it has room for and no more
+-    /// than would fill it to half, so a take into a run queue already half full
+-    /// returns only the oldest. `workers` is called only once the queue is
+-    /// locked, so the empty path reads nothing but the mirror.
++    /// the pool's workers, whose number `workers` returns, raised to
++    /// `busy_share` if `ready` holds two or more runnables.
++    ///
++    /// Returns the oldest and queues the rest in `ready`, no more than the
++    /// queue holds, than `ready` has room for, or than would fill it to half,
++    /// so a take into a run queue already half full returns only the oldest.
++    /// `workers` is called only once the queue is locked, so the empty path
++    /// reads nothing but the mirror.
+     ///
+     /// The caller owns `ready` for a worker in this pool and must poll or
+     /// discard the returned runnable. Returns `None` if the mirrored length
+     /// is zero or another take or the close has emptied the queue before it
+     /// is locked.
+     #[must_use]
+-    pub fn take(&self, ready: &mut Ready, workers: impl FnOnce() -> usize) -> Option<Runnable> {
++    pub fn take(
++        &self,
++        ready: &mut Ready,
++        workers: impl FnOnce() -> usize,
++        busy_share: usize,
++    ) -> Option<Runnable> {
+         // The queue is usually empty, so the mirrored length answers that
+         // without the lock.
+         if self.is_empty() {
+@@ -164,11 +172,20 @@ impl Global {
+         let mut queue = self.lock();
+ 
+         // One more than an even split, so a lone runnable still moves and a
+-        // burst spreads over the workers that look. Another take may have
++        // burst spreads over the workers that look. A taker with two or more
++        // runnables queued raises it to at least `busy_share`, since what it
++        // leaves can wait for its next check. With one queued, the extras would
++        // wait for that runnable's whole next poll instead. A busy share of 1
++        // cannot raise the share, so only a larger one reads the run queue's
++        // length here. The caps below can still lower it. Another take may have
+         // emptied the queue since the check above, so the share never exceeds
+         // what is left.
+         let len = queue.runnables.len();
+-        let share = (len / workers() + 1).min(len);
++        let mut share = len / workers() + 1;
++        if busy_share > 1 && ready.len() >= 2 {
++            share = share.max(busy_share);
++        }
++        let share = share.min(len);
+ 
+         // The caller polls the first runnable next, and the run queue takes the
+         // rest. Filling at most its oldest half keeps every taken runnable out
+diff --git a/runtime/src/iouring/sched/sleep.rs b/runtime/src/iouring/sched/sleep.rs
+index e9f7fe139a..d1b76b8191 100644
+--- a/runtime/src/iouring/sched/sleep.rs
++++ b/runtime/src/iouring/sched/sleep.rs
+@@ -2671,7 +2671,12 @@ mod loom_tests {
+             mailbox::{Mailbox, Message},
+             park::Parker,
+         },
+-        sched::{pool::Pool, queues::Ready, task::AfterPoll, tasks::Tasks},
++        sched::{
++            pool::{BUSY_SHARE, Pool},
++            queues::Ready,
++            task::AfterPoll,
++            tasks::Tasks,
++        },
+     };
+     use loom::{
+         sync::atomic::{AtomicBool, AtomicUsize},
+@@ -2820,30 +2825,31 @@ mod loom_tests {
+         }
+     }
+ 
+-    /// Continue from `after`, the result of a poll of the model's only task,
+-    /// as the pool's only worker does. That worker polls again at once after a
+-    /// wake during a poll, and otherwise only a runnable that a wake published
+-    /// to the global queue. Returns whether the task completed.
+-    fn work(pool: &Pool, set: &Tasks, ready: &mut Ready, mut after: AfterPoll) -> bool {
+-        loop {
+-            let runnable = match after {
+-                AfterPoll::Done => match pool.take(ready) {
+-                    Some(runnable) => runnable,
+-                    None => return false,
+-                },
+-                AfterPoll::Requeue(runnable) => runnable,
+-                AfterPoll::Retire(task) => {
+-                    drop(set.remove(&task));
+-                    return true;
+-                }
+-            };
++    #[test]
++    fn test_task_polls_racing_an_ending_observe_it() {
++        /// Continue from `after`, the result of a poll of the model's only
++        /// task, as the pool's only worker does. That worker polls again at
++        /// once after a wake during a poll, and otherwise only a runnable that
++        /// a wake published to the global queue. Returns whether the task
++        /// completed.
++        fn work(pool: &Pool, set: &Tasks, ready: &mut Ready, mut after: AfterPoll) -> bool {
++            loop {
++                let runnable = match after {
++                    AfterPoll::Done => match pool.take(ready, BUSY_SHARE) {
++                        Some(runnable) => runnable,
++                        None => return false,
++                    },
++                    AfterPoll::Requeue(runnable) => runnable,
++                    AfterPoll::Retire(task) => {
++                        drop(set.remove(&task));
++                        return true;
++                    }
++                };
+ 
+-            after = runnable.poll(set.id());
++                after = runnable.poll(set.id());
++            }
+         }
+-    }
+ 
+-    #[test]
+-    fn test_task_polls_racing_an_ending_observe_it() {
+         for (close, adopt) in [(false, false), (false, true), (true, false), (true, true)] {
+             loom::model(move || {
+                 // A pool with no runner, so every wake that publishes a
+diff --git a/runtime/src/iouring/sched/task.rs b/runtime/src/iouring/sched/task.rs
+index 6f9b042453..4d69efbf17 100644
+--- a/runtime/src/iouring/sched/task.rs
++++ b/runtime/src/iouring/sched/task.rs
+@@ -2447,7 +2447,7 @@ mod loom_tests {
+                 Look, Park, Searcher,
+                 tests::{WakePoint, clear_wake_hooks, on_wake_point, search_then_look},
+             },
+-            pool::KICK,
++            pool::{BUSY_SHARE, KICK},
+             queue::{CAPACITY, Push},
+             queues::Ready,
+         },
+@@ -2599,7 +2599,7 @@ mod loom_tests {
+                 return;
+             }
+             let seen = parker.observe();
+-            let next = ready.pop().or_else(|| pool.take(ready));
++            let next = ready.pop().or_else(|| pool.take(ready, BUSY_SHARE));
+             if let Some(runnable) = next {
+                 searcher.leave_search();
+                 complete(pool, set, runnable, completed, tasks);
+@@ -2663,7 +2663,7 @@ mod loom_tests {
+                 return;
+             }
+             let seen = parker.observe();
+-            let next = ready.pop().or_else(|| pool.take(ready));
++            let next = ready.pop().or_else(|| pool.take(ready, BUSY_SHARE));
+             if let Some(runnable) = next {
+                 searcher.leave_search();
+                 run(set, runnable);
+@@ -3137,7 +3137,7 @@ mod loom_tests {
+             // that return, ran a stolen task. Worker three can also take
+             // the pushed task first and block in its poll instead, until
+             // worker zero drains the backlog.
+-            if let Some(blocking) = pool.take(&mut r1) {
++            if let Some(blocking) = pool.take(&mut r1, BUSY_SHARE) {
+                 assert!(r1.is_empty());
+                 complete(&pool, &set, blocking, &completed, tasks);
+             }
+@@ -3371,7 +3371,7 @@ mod loom_tests {
+             // and returns the count. Worker two still holds one, so it is not
+             // the last.
+             zero.finish_park();
+-            let first_zero = pool.take(&mut r0).unwrap();
++            let first_zero = pool.take(&mut r0, BUSY_SHARE).unwrap();
+             zero.leave_search();
+             assert!(r0.is_empty());
+ 
+@@ -3379,7 +3379,7 @@ mod loom_tests {
+             // and takes one runnable.
+             assert_eq!(two.prepare_park(&r2), Park::Run);
+             two.leave_search();
+-            let first_two = pool.take(&mut r2).unwrap();
++            let first_two = pool.take(&mut r2, BUSY_SHARE).unwrap();
+             assert!(r2.is_empty());
+             drop((zero, two));
+             reach(&gate, 2);

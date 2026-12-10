@@ -1,0 +1,3 @@
+   Compiling commonware-runtime v2026.11.0 (/tmp/port2-astra-loom/x1/runtime)
+    Finished `release` profile [optimized] target(s) in 2m 32s
+  Executable unittests src/lib.rs (/tmp/port2-astra-loom/target-x1/release/build/commonware-runtime/8b03a77023e1df84/out/commonware_runtime-8b03a77023e1df84)

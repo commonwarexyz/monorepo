@@ -1,0 +1,23 @@
+A busy worker looks at the global queue first every interval picks, 31
+by default, so behind polls of 100 us global work waits about 3 ms per
+worker. Shift now scales that countdown by time, so that forced picks
+come about 200 us apart. The span shrinks at once, grows at most twofold
+per forced pick, never goes below two picks, so the run queue keeps
+every other pick, and never above the configured interval, so short
+polls keep the interval and its cost.
+
+Only a forced pick that finds the global queue's mirror nonzero reads
+the clock. One that finds it empty has nothing to take, so it keeps the
+span and adds its picks to those the next reading divides by the time
+since the last, which keeps the rate right across skipped checks. A
+worker whose global queue stays empty, as in yield and self-wake loops,
+reads no clock. The first reading, and the first after an idle wait,
+only starts the measurement, so time parked does not read as long
+polls. An interval of two or less is never paced.
+
+A forced take while recent polls were long, by a worker whose run
+queue holds at most one runnable, takes only the runnable it polls
+next, since the rest would wait behind that runnable's long poll alone
+where no thief takes it. Other takes keep the even share. A take reads
+the run queue's length only once the mirror is nonzero, and Global::take
+reads the run queue's length and room from one head snapshot.

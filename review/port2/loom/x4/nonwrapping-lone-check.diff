@@ -1,0 +1,13 @@
+diff --git a/runtime/src/iouring/sched/queue.rs b/runtime/src/iouring/sched/queue.rs
+index 52724095e7..579cf40864 100644
+--- a/runtime/src/iouring/sched/queue.rs
++++ b/runtime/src/iouring/sched/queue.rs
+@@ -644,7 +644,7 @@ impl<T> Owner<T> {
+     pub fn pop_lone_marked(&mut self) -> Option<T> {
+         let (real, gap) = unpack(self.0.head.load(Ordering::Acquire));
+         let word = self.0.tail.load(Ordering::Relaxed);
+-        if gap != 0 || (word as u32).wrapping_sub(real as u32) != 1 || word & MARKED == 0 {
++        if gap != 0 || (word as u32).saturating_sub(real as u32) != 1 || word & MARKED == 0 {
+             return None;
+         }
+         self.pop()

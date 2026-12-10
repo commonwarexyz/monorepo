@@ -1,0 +1,6 @@
+
+running 1 test
+test iouring::sched::idle::loom_tests::test_park_global_return_before_blocking_catch_up ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1540 filtered out; finished in 0.03s
+

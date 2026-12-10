@@ -1,0 +1,14 @@
+Only a service pass fires a sleep, so a sleep that comes due just after
+a pass waits for the whole next batch. With batches paced to 500 us, a
+task that sleeps 1 ms right after each wake comes due just after a pass
+every time: its sleep is registered within a few polls after the pass
+that fired the previous one, and two batches later the deadline has
+passed by those few polls. Its lateness was therefore a full batch,
+about 500 us, at every wake, against about 290 us with batches of 64
+polls of 10 us, whose 640 us period leaves 1.28 ms - 1 ms.
+
+A batch is now capped at the polls that fit before the worker's earliest
+sleep or request deadline after the latest pass, at the time per poll
+the latest timed batch measured, so the pass after it fires the sleep.
+The cap reads the cached deadline bound and no clock, stays off until a
+batch has been timed, and leaves a batch it shortens untimed.

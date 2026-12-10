@@ -1,0 +1,1 @@
+{"metric":"ns/op","value":33.552874,"case":"self_wake_1","operation":"wake","ops":4194304,"iterations":64,"elapsed_ns":140730953}

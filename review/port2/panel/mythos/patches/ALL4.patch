@@ -1,0 +1,268 @@
+diff -ru a/runtime/src/iouring/runtime.rs b/runtime/src/iouring/runtime.rs
+--- a/runtime/src/iouring/runtime.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/runtime.rs	2026-12-09 20:57:52.618650200 +0000
+@@ -1700,6 +1700,9 @@
+         // loop polls the root for the wakes that such a poll relies on.
+         let _root = RootWaker::install(root_waker);
+ 
++        // PROTOTYPE S: polls in the next batch.
++        let mut batch = BATCH_SIZE as u64;
++
+         loop {
+             if self.panics.failed() {
+                 return None;
+@@ -1714,10 +1717,13 @@
+                 // pace however long each poll runs.
+                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
+ 
+-                for _ in 0..BATCH_SIZE {
++                let batch_started = Instant::now();
++                let mut polled = 0u64;
++                for _ in 0..batch {
+                     let Some(runnable) = self.next_runnable(shift) else {
+                         break;
+                     };
++                    polled += 1;
+ 
+                     // User code can wake a backlog and wait for a peer to run it.
+                     // Return the count so those wakes can kick a parked peer.
+@@ -1748,6 +1754,14 @@
+                         break;
+                     }
+                 }
++
++                // PROTOTYPE S: shrink at once, grow at most twofold.
++                if polled != 0 {
++                    const TURN_NS: u64 = 500_000;
++                    let elapsed = (batch_started.elapsed().as_nanos() as u64).max(1);
++                    let next = ((polled * TURN_NS + elapsed / 2) / elapsed).min(2 * batch);
++                    batch = next.clamp(1, BATCH_SIZE as u64);
++                }
+             }
+ 
+             // The root has no runnable. Its flag also records notifications
+diff -ru a/runtime/src/iouring/sched/idle.rs b/runtime/src/iouring/sched/idle.rs
+--- a/runtime/src/iouring/sched/idle.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/idle.rs	2026-12-09 20:57:52.608942327 +0000
+@@ -220,13 +220,20 @@
+         // what the caller published before this fence: the run queue's new
+         // tail or the return of the last search count.
+         fence(Ordering::SeqCst);
+-        self.kick_fenced(&self.unparkers);
++        self.kick_fenced(&self.unparkers, || true);
++    }
++
++    /// PROTOTYPE D: hand on the duty of the last returned count, waking a
++    /// parked worker only if `has_work` reports work after the fence.
++    pub fn kick_if(&self, has_work: impl Fn() -> bool) {
++        fence(Ordering::SeqCst);
++        self.kick_fenced(&self.unparkers, has_work);
+     }
+ 
+     /// The wake of [`Self::kick`] after its fence, through `targets`, the
+     /// workers' unparkers in worker order. The caller has fenced after
+     /// publishing work or returning the last search count.
+-    fn kick_fenced(&self, targets: &[Unparker]) {
++    fn kick_fenced(&self, targets: &[Unparker], has_work: impl Fn() -> bool) {
+         loop {
+             // A worker holding a count either finds the backlog or hands the
+             // duty on when it returns the last count. The caller's fence
+@@ -240,7 +247,7 @@
+ 
+             // With no worker published idle, there is nobody to wake.
+             let idle = self.set.load(Ordering::Relaxed);
+-            if idle == 0 {
++            if idle == 0 || !has_work() {
+                 return;
+             }
+ 
+@@ -562,9 +569,9 @@
+         // this is the last return, both updates already precede the kick's
+         // fence in this thread.
+         if idle.searching.fetch_sub(1, Ordering::Release) == 1 {
+-            // That was the last count, so wake a parked worker, if any, to carry
+-            // on the search.
+-            idle.kick();
++            // PROTOTYPE D: wake a parked worker only for work that remains.
++            let queues = self.queues;
++            idle.kick_if(|| queues.has_work(0));
+         }
+     }
+ 
+@@ -619,7 +626,8 @@
+         // returns it before any user code.
+         if !queues.global().is_empty() {
+             if !self.withdraw() && last {
+-                idle.kick();
++                // PROTOTYPE D: this worker takes at least one global runnable.
++                idle.kick_if(|| queues.has_work(1));
+             }
+             return Park::Run;
+         }
+diff -ru a/runtime/src/iouring/sched/pool.rs b/runtime/src/iouring/sched/pool.rs
+--- a/runtime/src/iouring/sched/pool.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/pool.rs	2026-12-09 20:57:52.614268383 +0000
+@@ -366,8 +366,8 @@
+     /// [`Global::take`]: super::queues::Global::take
+     #[inline]
+     #[must_use]
+-    pub fn take(&self, ready: &mut Ready) -> Option<Runnable> {
+-        self.queues.global().take(ready, || self.workers())
++    pub fn take(&self, ready: &mut Ready, single: bool) -> Option<Runnable> {
++        self.queues.global().take(ready, || self.workers(), single)
+     }
+ 
+     /// Offer `runnable`, delivered for `origin`, to a pool worker's run queue
+@@ -385,8 +385,22 @@
+         origin: Origin,
+         runnable: Runnable,
+     ) -> Result<(), Runnable> {
+-        if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
+-            return Err(runnable);
++        if matches!(origin, Origin::Spawn) && self.workers() > 1 {
++            if !ready.is_empty() {
++                return Err(runnable);
++            }
++
++            // PROTOTYPE Q: a spawn on a worker with nothing queued goes to the
++            // global queue without a wake unless the queue already held work.
++            // This worker is awake and takes from the global queue once its
++            // run queue is empty, and it cannot park while the mirror is
++            // nonzero, so the runnable is never left with every worker asleep.
++            match self.queues.global().push_quiet(runnable) {
++                Ok(true) => {}
++                Ok(false) => self.idle.notify_global(),
++                Err(runnable) => runnable.discard(),
++            }
++            return Ok(());
+         }
+         self.enqueue(ready, runnable);
+         Ok(())
+@@ -541,19 +555,45 @@
+     /// Configured interval between forced global checks. An empty run queue
+     /// can trigger an earlier check.
+     interval: u32,
++    /// PROTOTYPE T: the countdown the last forced check started.
++    span: u32,
++    /// PROTOTYPE T: when the last forced check ran.
++    checked: Instant,
+ }
+ 
+ impl<'a> Shift<'a> {
+     /// A cadence for a worker of `pool` that looks at the global queue first
+     /// every `interval` picks. `interval` must be nonzero.
+-    pub const fn new(pool: &'a Pool, interval: u32) -> Self {
++    pub fn new(pool: &'a Pool, interval: u32) -> Self {
+         Self {
+             pool,
+             until_global: interval,
+             interval,
++            span: interval,
++            checked: Instant::now(),
+         }
+     }
+ 
++    /// PROTOTYPE T: the next countdown. Scales the last one so that the next
++    /// forced check follows about GLOBAL_CHECK later, never rarer than the
++    /// configured interval. One clock read per forced check.
++    #[cold]
++    #[inline(never)]
++    fn pace(&mut self) -> u32 {
++        const GLOBAL_CHECK_NS: u64 = 200_000;
++        const FLOOR: u64 = 2;
++        let now = Instant::now();
++        let elapsed = now.duration_since(self.checked).as_nanos() as u64;
++        self.checked = now;
++        // Shrink at once, grow at most twofold per check, so a few short polls
++        // do not send a worker of long polls back to the full interval.
++        let next = ((u64::from(self.span) * GLOBAL_CHECK_NS + elapsed.max(1) / 2) / elapsed.max(1))
++            .min(2 * u64::from(self.span));
++        let top = u64::from(self.interval);
++        self.span = next.clamp(FLOOR.min(top), top) as u32;
++        self.span
++    }
++
+     /// Pick what to poll next: the global queue every `interval` picks,
+     /// otherwise what `pop` returns from the worker's run queue, otherwise
+     /// the global queue if its mirror is nonzero. A forced pick neither pops
+@@ -567,7 +607,7 @@
+         // countdown keeps a division off this path.
+         self.until_global -= 1;
+         if self.until_global == 0 {
+-            self.until_global = self.interval;
++            self.until_global = self.pace();
+             return Pick::Global;
+         }
+         if let Some(runnable) = pop() {
+@@ -586,7 +626,9 @@
+     #[inline]
+     #[must_use]
+     pub fn take_global(&self, ready: &mut Ready) -> Option<Runnable> {
+-        self.pool.take(ready).or_else(|| ready.pop())
++        // PROTOTYPE T4: take extras only if this run queue would reach them before another worker's next check.
++        let single = ready.len() * self.pool.workers() >= self.span as usize;
++        self.pool.take(ready, single).or_else(|| ready.pop())
+     }
+ 
+     /// Both steps of a pick on a bare run queue, for models that drive the
+diff -ru a/runtime/src/iouring/sched/queues.rs b/runtime/src/iouring/sched/queues.rs
+--- a/runtime/src/iouring/sched/queues.rs	2026-12-05 17:49:54.000000000 +0000
++++ b/runtime/src/iouring/sched/queues.rs	2026-12-09 20:57:52.612634443 +0000
+@@ -143,6 +143,19 @@
+         Ok(())
+     }
+ 
++    /// PROTOTYPE Q: append one runnable and report whether the queue was
++    /// empty before, or hand it back once the queue has closed.
++    pub fn push_quiet(&self, runnable: Runnable) -> Result<bool, Runnable> {
++        let mut queue = self.lock();
++        if !queue.open {
++            return Err(runnable);
++        }
++        let was_empty = queue.runnables.is_empty();
++        queue.runnables.push_back(runnable);
++        self.len.store(queue.runnables.len(), Ordering::Release);
++        Ok(was_empty)
++    }
++
+     /// Take a share of the queue: one runnable more than an even split between
+     /// the pool's workers, whose number `workers` returns. Returns the oldest
+     /// and queues the rest in `ready`, no more than it has room for and no more
+@@ -155,7 +168,12 @@
+     /// is zero or another take or the close has emptied the queue before it
+     /// is locked.
+     #[must_use]
+-    pub fn take(&self, ready: &mut Ready, workers: impl FnOnce() -> usize) -> Option<Runnable> {
++    pub fn take(
++        &self,
++        ready: &mut Ready,
++        workers: impl FnOnce() -> usize,
++        single: bool,
++    ) -> Option<Runnable> {
+         // The queue is usually empty, so the mirrored length answers that
+         // without the lock.
+         if self.is_empty() {
+@@ -168,7 +186,7 @@
+         // emptied the queue since the check above, so the share never exceeds
+         // what is left.
+         let len = queue.runnables.len();
+-        let share = (len / workers() + 1).min(len);
++        let share = if single { 1 } else { len / workers() + 1 }.min(len);
+ 
+         // The caller polls the first runnable next, and the run queue takes the
+         // rest. Filling at most its oldest half keeps every taken runnable out
+@@ -258,6 +276,14 @@
+             .any(|victim| self.locals[victim].steal_into(ready) > 0)
+     }
+ 
++    /// PROTOTYPE D: whether the global queue holds more than `mine` runnables
++    /// or any run queue holds a stealable backlog, read as a look reads them
++    /// (the length first).
++    pub fn has_work(&self, mine: usize) -> bool {
++        self.global.len.load(Ordering::Acquire) > mine
++            || self.locals.iter().any(LocalQueue::is_stealable)
++    }
++
+     /// Whether a run queue other than worker `index`'s holds an unclaimed
+     /// backlog that a steal would take from. The answer is a snapshot, and
+     /// another worker can pop or claim the backlog before a later steal.

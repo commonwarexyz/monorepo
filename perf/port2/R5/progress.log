@@ -1,0 +1,20 @@
+[2026-12-10T03:22:44Z] Starting R5
+R5 initial plan — 16 cells, 10 distinct arms, 1368 processes, about 39 min
+R5 all cells extended — 16 cells, 10 distinct arms, 1524 processes, about 43 min
+R5 1/16 codec-stream-20k-10-w2 10 blocks
+R5 2/16 codec-stream-20k-10-w4 10 blocks
+R5 3/16 codec-stream-20k-10-w8 10 blocks
+R5 4/16 codec-stream-2k-1-w2 16 blocks
+R5 5/16 codec-stream-2k-1-w4 16 blocks
+R5 6/16 codec-stream-2k-1-w8 16 blocks
+R5 7/16 codec-stream-20k-1-w4 10 blocks
+R5 8/16 codec-stream-2k-10-w4 10 blocks
+R5 9/16 skewed-w2 10 blocks
+R5 10/16 skewed-22-w2 10 blocks
+R5 11/16 spawn-w2 10 blocks
+R5 12/16 sparse-lone-50-w2 10 blocks
+R5 13/16 broadcast-n-16-w2 10 blocks
+R5 14/16 foreign17-p10-w2 10 blocks
+R5 15/16 yield-w1 16 blocks
+R5 16/16 self_wake_1-w1 16 blocks
+R5 report — /workspace/perf/port2/R5/summary.md (16 cells, 238 ratios, 108 secondary rows)

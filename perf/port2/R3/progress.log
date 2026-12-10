@@ -1,0 +1,36 @@
+[2026-12-10T01:19:41Z] Starting R3
+R3 initial plan — 32 cells, 6 arms, 2112 processes, about 64 min
+R3 all cells extended — 32 cells, 6 arms, 2496 processes, about 75 min
+R3 1/32 spawn-w2 10 blocks
+R3 2/32 spawn-w4 10 blocks
+R3 3/32 spawn-w8 10 blocks
+R3 4/32 skewed-w2 10 blocks
+R3 5/32 skewed-w4 10 blocks
+R3 6/32 skewed-w8 10 blocks
+R3 7/32 spawnmany-w2 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R3 8/32 spawnmany-w4 10 blocks
+R3 9/32 spawnmany-w8 10 blocks
+R3 10/32 sparse-lone-5-w2 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R3 11/32 sparse-lone-5-w4 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R3 12/32 sparse-lone-5-w8 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R3 13/32 sparse-lone-50-w2 10 blocks
+R3 14/32 sparse-lone-50-w4 10 blocks
+R3 15/32 sparse-lone-50-w8 10 blocks
+R3 16/32 sparse-lone-200-w2 10 blocks
+R3 17/32 sparse-lone-200-w4 10 blocks
+R3 18/32 sparse-lone-200-w8 10 blocks
+R3 19/32 sparse-lone-1000-w2 10 blocks
+R3 20/32 sparse-lone-1000-w4 10 blocks
+R3 21/32 sparse-lone-1000-w8 10 blocks
+R3 22/32 sparse-lone-50-busy-w2 10 blocks
+R3 23/32 sparse-lone-50-busy-w4 10 blocks
+R3 24/32 sparse-lone-50-busy-w8 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R3 25/32 spawn_join_1-w1 10 blocks
+R3 26/32 spawn_join_64-w1 10 blocks
+R3 27/32 broadcast-n-16-w2 10 blocks
+R3 28/32 broadcast-n-16-w4 10 blocks
+R3 29/32 broadcast-n-16-w8 10 blocks
+R3 30/32 ping4-w2 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R3 31/32 ping4-w4 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R3 32/32 ping4-w8 12 blocks, extra blocks for initial K/K2 noise estimate exceeds 10%
+R3 report — /workspace/perf/port2/R3/summary.md (32 cells, 448 ratios, 192 secondary rows)

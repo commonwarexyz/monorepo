@@ -1,0 +1,57 @@
+fd60dacf674bb95ac080be6054f25b1f90f6eff2
+CI-default Loom preemption settings
+   Compiling commonware-runtime v2026.11.0 (/tmp/port2-astra-loom/x4/runtime)
+    Finished `release` profile [optimized] target(s) in 2m 24s
+     Running unittests src/lib.rs (/tmp/port2-astra-loom/target-x4/release/build/commonware-runtime/8b03a77023e1df84/out/commonware_runtime-8b03a77023e1df84)
+
+running 4 tests
+test iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief::case_1_position_wrap ... FAILED
+
+thread 'iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief_with_a_second_push::case_2_count_wrap' (3567627) panicked at runtime/src/iouring/sched/queue.rs:2184:17:
+assertion failed: matches!(owner.push(2), Push::Pushed(1))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief_with_a_second_push::case_2_count_wrap' (3567627) panicked at /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/loom-0.7.2/src/rt/scheduler.rs:128:13:
+cannot access Loom execution state from outside a Loom model. are you accessing a Loom synchronization primitive from outside a Loom test (a call to `model` or `check`)?
+stack backtrace:
+   0:     0xaaaac85fd8ac - <<std[e6eb3922d1f92d64]::sys::backtrace::BacktraceLock>::print::DisplayBacktrace as core[18579d91e5ac0dfb]::fmt::Display>::fmt
+   1:     0xaaaac8615588 - core[18579d91e5ac0dfb]::fmt::write
+   2:     0xaaaac8603218 - <alloc[e28d75705e8becf9]::vec::Vec<u8> as core[18579d91e5ac0dfb]::io::write::Write>::write_fmt
+   3:     0xaaaac85dbcf0 - std[e6eb3922d1f92d64]::panicking::default_hook::{closure#0}
+   4:     0xaaaac85f489c - std[e6eb3922d1f92d64]::panicking::default_hook
+   5:     0xaaaac855a2a4 - test[446a92290e859873]::test_main_inner::{closure#0}
+   6:     0xaaaac854f1a0 - generator[ddf6609f22a6620b]::detail::gen::catch_unwind_filter::<generator[ddf6609f22a6620b]::detail::gen::gen_init_impl::{closure#0}, ()>::{closure#0}::{closure#0}
+   7:     0xaaaac85f4c70 - std[e6eb3922d1f92d64]::panicking::panic_with_hook
+   8:     0xaaaac85dafcc - std[e6eb3922d1f92d64]::panicking::begin_panic::<&str>::{closure#0}
+   9:     0xaaaac85d5f20 - std[e6eb3922d1f92d64]::sys::backtrace::__rust_end_short_backtrace::<std[e6eb3922d1f92d64]::panicking::begin_panic<&str>::{closure#0}, !>
+  10:     0xaaaac697e95c - std[e6eb3922d1f92d64]::panicking::begin_panic::<&str>
+  11:     0xaaaac76620f4 - <loom[27cdbda2127249f5]::rt::scheduler::Scheduler>::with_state::<<loom[27cdbda2127249f5]::rt::scheduler::Scheduler>::with_execution<<loom[27cdbda2127249f5]::cell::unsafe_cell::UnsafeCell<core[18579d91e5ac0dfb]::option::Option<<commonware_runtime[ffbb5c2ace361598]::utils::handle::Handle<()>>::init<commonware_runtime[ffbb5c2ace361598]::iouring::runtime::tests::test_creation_failure_in_caught_task_leaves_runner_usable::{closure#0}::{closure#0}::{closure#0}::{closure#0}::{closure#0}::{closure#0}>::{closure#0}>>>::with_mut<<commonware_runtime[ffbb5c2ace361598]::iouring::sched::task::Cell<<commonware_runtime[ffbb5c2ace361598]::utils::handle::Handle<()>>::init<commonware_runtime[ffbb5c2ace361598]::iouring::runtime::tests::test_creation_failure_in_caught_task_leaves_runner_usable::{closure#0}::{closure#0}::{closure#0}::{closure#0}::{closure#0}::{closure#0}>::{closure#0}>>::drop_future::{closure#0}, ()>::{closure#0}, bool>::{closure#0}, bool>
+  12:     0xaaaac7666df8 - core[18579d91e5ac0dfb]::ptr::drop_glue::<loom[27cdbda2127249f5]::sync::arc::Arc<crossbeam_utils[2120d072807af68]::cache_padded::CachePadded<commonware_runtime[ffbb5c2ace361598]::iouring::sched::queue::Inner<usize>>>>
+  13:     0xaaaac84ced88 - core[18579d91e5ac0dfb]::ptr::drop_glue::<[loom[27cdbda2127249f5]::rt::scheduler::QueuedSpawn]>
+  14:     0xaaaac84c279c - core[18579d91e5ac0dfb]::ptr::drop_glue::<alloc[e28d75705e8becf9]::collections::vec_deque::VecDeque<loom[27cdbda2127249f5]::rt::scheduler::QueuedSpawn>>
+  15:     0xaaaac84c287c - <loom[27cdbda2127249f5]::rt::scheduler::Scheduler>::tick
+  16:     0xaaaac762c4f8 - <loom[27cdbda2127249f5]::model::Builder>::check::<commonware_runtime[ffbb5c2ace361598]::iouring::sched::queue::loom_tests::check_pop_lone_marked_against_a_thief::{closure#0}>
+  17:     0xaaaac828b444 - tracing_core[665d3bef9d4e6fdc]::dispatcher::with_default::<(), loom[27cdbda2127249f5]::model::model<commonware_runtime[ffbb5c2ace361598]::iouring::sched::queue::loom_tests::check_pop_lone_marked_against_a_thief::{closure#0}>::{closure#0}>
+  18:     0xaaaac81a31ec - tracing[7f15adf084c9fa96]::subscriber::with_default::<(), tracing_subscriber[56c297505aac9d2d]::fmt::Subscriber<tracing_subscriber[56c297505aac9d2d]::fmt::format::DefaultFields, tracing_subscriber[56c297505aac9d2d]::fmt::format::Format<tracing_subscriber[56c297505aac9d2d]::fmt::format::Full, ()>, tracing_subscriber[56c297505aac9d2d]::filter::env::EnvFilter, tracing_subscriber[56c297505aac9d2d]::fmt::writer::TestWriter>, loom[27cdbda2127249f5]::model::model<commonware_runtime[ffbb5c2ace361598]::iouring::sched::queue::loom_tests::check_pop_lone_marked_against_a_thief::{closure#0}>::{closure#0}>
+  19:     0xaaaac76715b0 - loom[27cdbda2127249f5]::model::model::<commonware_runtime[ffbb5c2ace361598]::iouring::sched::queue::loom_tests::check_pop_lone_marked_against_a_thief::{closure#0}>
+  20:     0xaaaac7e423c8 - commonware_runtime[ffbb5c2ace361598]::iouring::sched::queue::loom_tests::check_pop_lone_marked_against_a_thief
+  21:     0xaaaac7a2ef24 - <commonware_runtime[ffbb5c2ace361598]::iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief_with_a_second_push::case_2_count_wrap::{closure#0} as core[18579d91e5ac0dfb]::ops::function::FnOnce<()>>::call_once
+  22:     0xaaaac854fbe0 - test[446a92290e859873]::__rust_begin_short_backtrace::<core[18579d91e5ac0dfb]::result::Result<(), alloc[e28d75705e8becf9]::string::String>, fn() -> core[18579d91e5ac0dfb]::result::Result<(), alloc[e28d75705e8becf9]::string::String>>
+  23:     0xaaaac855a708 - test[446a92290e859873]::run_test::{closure#0}
+  24:     0xaaaac8555ea0 - std[e6eb3922d1f92d64]::sys::backtrace::__rust_begin_short_backtrace::<test[446a92290e859873]::run_test::{closure#1}, ()>
+  25:     0xaaaac855cbd0 - <std[e6eb3922d1f92d64]::thread::lifecycle::spawn_unchecked<test[446a92290e859873]::run_test::{closure#1}, ()>::{closure#1} as core[18579d91e5ac0dfb]::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+  26:     0xaaaac85fc09c - <std[e6eb3922d1f92d64]::sys::thread::unix::Thread>::new::thread_start
+  27:     0xffffa1546258 - <unknown>
+  28:     0xffffa15ae16c - <unknown>
+  29:                0x0 - <unknown>
+
+thread 'iouring::sched::queue::loom_tests::test_pop_lone_marked_against_a_thief_with_a_second_push::case_2_count_wrap' (3567627) panicked at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panicking.rs:233:5:
+panic in a destructor during cleanup
+thread caused non-unwinding panic. aborting.
+error: test failed, to rerun pass `-p commonware-runtime --lib`
+
+Caused by:
+  process didn't exit successfully: `/tmp/port2-astra-loom/target-x4/release/build/commonware-runtime/8b03a77023e1df84/out/commonware_runtime-8b03a77023e1df84 'loom_tests::test_pop_lone_marked_against_a_thief'` (signal: 6, SIGABRT: process abort signal)
+real 146.40
+user 436.09
+sys 11.21

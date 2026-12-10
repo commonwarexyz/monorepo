@@ -1,0 +1,1 @@
+{"metric":"ns/op","value":7478.333832,"case":"ping_pong_contiguous","operation":"round_trip","ops":32768,"iterations":32768,"elapsed_ns":245050043}

@@ -1,0 +1,9 @@
+OK fmt 0s
+OK diffcheck 0s
+OK build 26s
+OK build-loom 48s
+OK clippy 36s
+OK clippy-loom 20s
+tests-exit 0
+tests pass=1662 fail=0      Summary [   9.582s] 1662 tests run: 1662 passed, 9 skipped
+done 2026-12-09T21:25:27Z
