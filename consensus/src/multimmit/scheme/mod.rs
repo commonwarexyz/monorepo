@@ -20,8 +20,10 @@
 //! verification, and assembly once over any such suite. The concrete suites are:
 //!
 //! - [`bls12381`]: BLS multisig ordinary keys with BLS threshold DA and nullification keys, the
-//!   default; and
-//! - [`ed25519`]: Ed25519 for every role, whose aggregates and certificates list signatures.
+//!   default;
+//! - [`ed25519`]: Ed25519 for every role, whose aggregates and certificates list signatures; and
+//! - [`fn_dsa`]: FN-DSA (Falcon) for every role, whose aggregates and certificates list
+//!   signatures.
 //!
 //! # Receipts
 //!
@@ -29,7 +31,7 @@
 //! certificate whose signers it can count (see
 //! [`Parameters::payment_chain`](crate::multimmit::config::Parameters::payment_chain)). Threshold
 //! certificates hide their signers, so an epoch with payments needs a suite whose DA role is
-//! attributable: [`ed25519`], or a BLS suite with [`bls12381::Aggregate`] DA certificates, which
+//! attributable: [`ed25519`], [`fn_dsa`], or a BLS suite with [`bls12381::Aggregate`] DA certificates, which
 //! aggregate ordinary-key signatures with a signer bitmap (the specification's one-signature-scheme
 //! variant). [`Scheme::da_signers`] counts a certificate's signers.
 //!
@@ -86,6 +88,7 @@ use num_traits::ToPrimitive;
 
 pub mod bls12381;
 pub mod ed25519;
+pub mod fn_dsa;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz;
 mod generic;
