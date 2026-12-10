@@ -892,6 +892,7 @@ stability_scope!(BETA {
         ///
         /// The default implementation checks every partition name, waits for `after`, then
         /// removes each blob with [Self::remove] before returning a finished [Removal].
+        // Submission returns a separately awaitable completion.
         #[allow(clippy::async_yields_async)]
         fn start_remove_many(
             &self,
@@ -1988,8 +1989,8 @@ mod tests {
             assert_eq!(blobs, vec![b"blob_b".to_vec()]);
             if counts_batches {
                 let encoded = context.encode();
-                let completed = "storage_removals_completed_total 1";
-                assert!(encoded.contains(completed), "{encoded}");
+                let submitted = "storage_removals_submitted_total 1";
+                assert!(encoded.contains(submitted), "{encoded}");
             }
 
             // Remove the partition
