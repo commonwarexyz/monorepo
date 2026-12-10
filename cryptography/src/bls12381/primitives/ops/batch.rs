@@ -369,8 +369,8 @@ fn reduce_buckets<K, G, S>(
 ) -> (S, Vec<K>, Vec<G>)
 where
     K: Copy + Send + Sync,
-    G: Space<SmallScalar> + Copy + Send + Sync,
-    S: Space<SmallScalar> + Copy + Send + Sync,
+    G: Space<SmallScalar> + Copy,
+    S: Space<SmallScalar> + Copy,
 {
     let mut buckets: Vec<(Vec<G>, Vec<SmallScalar>)> =
         (0..keys.len()).map(|_| (Vec::new(), Vec::new())).collect();
