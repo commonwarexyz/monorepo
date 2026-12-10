@@ -1188,6 +1188,66 @@ mod tests {
     }
 
     #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_start_anchor_starts_above_anchor_and_closes_epoch<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::start_anchor_starts_above_anchor_and_closes_epoch::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_set_anchor_advances_floor_and_keeps_history<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::set_anchor_advances_floor_and_keeps_history::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_pending_anchor_completes_on_restart_without_walkback<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::pending_anchor_completes_on_restart_without_walkback::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_pending_anchor_without_block_clears_on_restart<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::pending_anchor_without_block_clears_on_restart::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_conflicting_set_anchor_keeps_processed_height<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::conflicting_set_anchor_keeps_processed_height::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_genesis_restart_after_height_one_floor_stores_genesis<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::genesis_restart_after_height_one_floor_stores_genesis::<H>();
+    }
+
+    #[rstest]
     // The archived tip is the finalization of block three, above the repaired block.
     #[case::inline_below_tip(PhantomData::<InlineHarness>, false)]
     #[case::deferred_below_tip(PhantomData::<DeferredHarness>, false)]

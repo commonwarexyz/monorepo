@@ -1464,6 +1464,36 @@ mod tests {
         harness::restart_restores_finalization_below_gap_before_floor::<CodingHarness>();
     }
 
+    #[test_traced("WARN")]
+    fn test_coding_start_anchor_starts_above_anchor_and_closes_epoch() {
+        harness::start_anchor_starts_above_anchor_and_closes_epoch::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_set_anchor_advances_floor_and_keeps_history() {
+        harness::set_anchor_advances_floor_and_keeps_history::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_pending_anchor_completes_on_restart_without_walkback() {
+        harness::pending_anchor_completes_on_restart_without_walkback::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_pending_anchor_without_block_clears_on_restart() {
+        harness::pending_anchor_without_block_clears_on_restart::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_conflicting_set_anchor_keeps_processed_height() {
+        harness::conflicting_set_anchor_keeps_processed_height::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_genesis_restart_after_height_one_floor_stores_genesis() {
+        harness::genesis_restart_after_height_one_floor_stores_genesis::<CodingHarness>();
+    }
+
     #[rstest]
     // The archived tip is the finalization of block three, above the repaired block.
     #[case::below_tip(false)]

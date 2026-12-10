@@ -19,6 +19,10 @@ const CUTOFF_EPOCH_KEY: U64 = U64::new(0xFE);
 /// The key used to store the view of the processed round floor when it is a [`Cutoff::Round`].
 const CUTOFF_VIEW_KEY: U64 = U64::new(0xFD);
 
+/// The key used to record an in-flight local anchor height while the anchor block is being
+/// synced to the finalized blocks archive.
+const PENDING_ANCHOR_KEY: U64 = U64::new(0xFC);
+
 /// Last block acknowledged by the application.
 #[derive(Clone, Copy)]
 enum State {
@@ -141,6 +145,27 @@ impl<E: Context> Stream<E> {
         self.synced = false;
     }
 
+    /// Returns the height of any local anchor write that was interrupted before stream metadata
+    /// synced.
+    pub(super) fn pending_anchor(&self) -> Option<Height> {
+        self.metadata
+            .get(&PENDING_ANCHOR_KEY)
+            .map(|height| Height::new(height.0))
+    }
+
+    /// Buffers `height` as an in-flight local anchor. The next [`Self::sync`] makes it durable.
+    pub(super) fn set_pending_anchor(&mut self, height: Height) {
+        self.metadata.put(PENDING_ANCHOR_KEY, UInt(height.get()));
+        self.synced = false;
+    }
+
+    /// Clears any buffered or durable in-flight local anchor marker.
+    pub(super) fn clear_pending_anchor(&mut self) {
+        if self.metadata.remove(&PENDING_ANCHOR_KEY).is_some() {
+            self.synced = false;
+        }
+    }
+
     /// Makes every buffered value durable and skips the metadata sync when nothing is buffered.
     pub(super) async fn sync(mut self) -> Result<Self, metadata::Error> {
         if self.synced {
@@ -226,6 +251,32 @@ mod tests {
             drop(stream);
             let stream = Stream::new(context.child("fourth"), PARTITION).await;
             assert_eq!(stream.cutoff(), later);
+        });
+    }
+
+    #[test]
+    fn test_pending_anchor_round_trips_and_clears() {
+        let runner = deterministic::Runner::default();
+        runner.start(|context| async move {
+            let mut stream = Stream::new(context.child("first"), PARTITION).await;
+            assert_eq!(stream.pending_anchor(), None);
+
+            stream.set_pending_anchor(Height::new(19));
+            assert_eq!(stream.pending_anchor(), Some(Height::new(19)));
+            let stream = stream.sync().await.expect("stream sync must succeed");
+            drop(stream);
+
+            let mut stream = Stream::new(context.child("second"), PARTITION).await;
+            assert_eq!(stream.pending_anchor(), Some(Height::new(19)));
+            stream.acknowledge(Height::new(19));
+            stream.clear_pending_anchor();
+            assert_eq!(stream.pending_anchor(), None);
+            let stream = stream.sync().await.expect("stream sync must succeed");
+            drop(stream);
+
+            let stream = Stream::new(context.child("third"), PARTITION).await;
+            assert_eq!(stream.pending_anchor(), None);
+            assert_eq!(stream.processed_height(), Some(Height::new(19)));
         });
     }
 }
