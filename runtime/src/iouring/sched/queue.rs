@@ -632,6 +632,24 @@ impl<T> Owner<T> {
         }
     }
 
+    /// Take the only value queued if it was pushed marked and no claim is
+    /// held, or nothing.
+    ///
+    /// A thief may claim that value between this check and the pop. The pop
+    /// takes a marked lone value with an exchange on the head, as
+    /// [`Self::pop`] describes, so either the exchange or the thief's claim
+    /// moves `real` first, and the loser finds the queue empty. Only the owner
+    /// pushes, so the pop cannot return any other value.
+    #[must_use]
+    pub fn pop_lone_marked(&mut self) -> Option<T> {
+        let (real, gap) = unpack(self.0.head.load(Ordering::Acquire));
+        let word = self.0.tail.load(Ordering::Relaxed);
+        if gap != 0 || (word as u32).wrapping_sub(real as u32) != 1 || word & MARKED == 0 {
+            return None;
+        }
+        self.pop()
+    }
+
     /// Take the oldest value available to the owner.
     ///
     /// A lone unmarked value pops with a store when no claim is held, as no
@@ -1158,6 +1176,32 @@ pub mod tests {
             assert!(!destination.is_stealable());
             assert_eq!(drain(&mut into), [10]);
         }
+    }
+
+    /// A lone marked value pops through [`Owner::pop_lone_marked`], while an
+    /// unmarked one, two values, or a lone value a steal took first leave it
+    /// nothing.
+    #[test]
+    fn test_pop_lone_marked_takes_only_an_unclaimed_lone_spawn() {
+        let queue = Queue::shared();
+        let destination = Queue::shared();
+        let mut owner = queue.owner();
+        let mut into = destination.owner();
+
+        assert!(matches!(owner.push_marked(1), Push::Pushed(1)));
+        assert_eq!(owner.pop_lone_marked(), Some(1));
+        assert!(owner.is_empty());
+
+        push(&mut owner, 2);
+        assert_eq!(owner.pop_lone_marked(), None);
+        assert!(matches!(owner.push_marked(3), Push::Pushed(2)));
+        assert_eq!(owner.pop_lone_marked(), None);
+        assert_eq!(drain(&mut owner), [2, 3]);
+
+        assert!(matches!(owner.push_marked(4), Push::Pushed(1)));
+        assert_eq!(queue.steal_into(&mut into), 1);
+        assert_eq!(owner.pop_lone_marked(), None);
+        assert_eq!(drain(&mut into), [4]);
     }
 
     /// A held claim of a lone value leaves the owner nothing to pop and blocks

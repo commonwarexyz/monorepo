@@ -132,6 +132,13 @@
 //! [`KICK`] is two, so it moves only if a worker searches, or looks before
 //! parking, while it waits.
 //!
+//! A second spawn, which finds the run queue holding only the first, sends the
+//! first to the global queue ahead of itself, unless a thief has claimed it.
+//! Workers take from the global queue before they search, so otherwise the
+//! first child of a burst would be found only once the rest were gone. The
+//! owner's pop of the marked runnable races a claim as any pop of a marked
+//! lone value does (see [`super::queue`]), and one of the two takes it.
+//!
 //! # Lifecycle
 //!
 //! Worker zero runs on the runner's thread. It starts the others one at a time,
@@ -419,8 +426,10 @@ impl Pool {
     /// `ready`. A woken runnable is always admitted. A new task's first
     /// runnable is admitted only when `ready` is empty or the pool has one
     /// worker, and is handed back otherwise, for the caller to push into the
-    /// global queue once it holds no worker borrow. An admitted woken runnable
-    /// is handed to [`Self::enqueue`], and an admitted first runnable to
+    /// global queue once it holds no worker borrow. A refused first runnable
+    /// sends ahead of it the previous spawn's, if that is all `ready` holds and
+    /// no thief has claimed it. An admitted woken runnable is handed to
+    /// [`Self::enqueue`], and an admitted first runnable to
     /// [`Self::enqueue_spawned`], which marks it so another worker may steal it
     /// at once. Their documentation says where it ends up. The caller owns
     /// `ready` for a worker in this pool, and the runnable belongs to this
@@ -433,6 +442,11 @@ impl Pool {
         runnable: Runnable,
     ) -> Result<(), Runnable> {
         if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
+            // The previous spawn, still alone, goes first, so a burst reaches
+            // the global queue in order.
+            if let Some(first) = ready.pop_lone_marked() {
+                self.inject(first);
+            }
             return Err(runnable);
         }
         match origin {
@@ -955,6 +969,57 @@ pub mod tests {
         }
         pool.close();
         for task in tasks {
+            task.clear();
+        }
+    }
+
+    /// A spawn refused because the run queue holds the previous spawn alone
+    /// sends that one to the global queue ahead of itself, while a woken
+    /// runnable alone stays with its worker.
+    #[test]
+    fn test_second_spawn_sends_the_first_along() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let mut ready = ready(&pool, 0);
+        let mut tasks = Vec::new();
+        let mut spawn = |ready: &mut Ready| {
+            let (task, runnable) = task(&set);
+            let ptr = task.as_ptr();
+            tasks.push(task);
+            if let Err(runnable) = pool.place(ready, Origin::Spawn, runnable) {
+                assert!(pool.push(runnable).is_ok());
+            }
+            ptr
+        };
+
+        // The first spawn stays, and the second sends it along, in order.
+        let first = spawn(&mut ready);
+        assert_eq!(ready.len(), 1);
+        let second = spawn(&mut ready);
+        assert!(ready.is_empty());
+        let order: Vec<_> = iter::from_fn(|| pool.pop()).collect();
+        assert_eq!(
+            order
+                .iter()
+                .map(|r| task_of(r).as_ptr())
+                .collect::<Vec<_>>(),
+            [first, second]
+        );
+
+        // A woken runnable alone stays, and the spawn goes to the global queue.
+        let (woken, runnable) = task(&set);
+        assert!(pool.place(&mut ready, Origin::Wake, runnable).is_ok());
+        let third = spawn(&mut ready);
+        let kept = ready.pop().expect("the woken runnable stays");
+        assert_eq!(task_of(&kept).as_ptr(), woken.as_ptr());
+        let global = pool.pop().expect("the spawn went to the global queue");
+        assert_eq!(task_of(&global).as_ptr(), third);
+
+        for runnable in order.into_iter().chain([kept, global]) {
+            runnable.discard();
+        }
+        pool.close();
+        for task in tasks.into_iter().chain([woken]) {
             task.clear();
         }
     }
