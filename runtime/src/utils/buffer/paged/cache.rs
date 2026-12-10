@@ -5582,12 +5582,22 @@ mod tests {
         let bound: u64 = Widen::widen(kept + 2);
         let page_size: usize = PAGE_SIZE.widen();
         let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(kept + 2));
+
+        // Fill every slot, then free slots 0 and 1. The scan passes both before yielding, so it
+        // cannot remove pages inserted into them during the yield.
+        cache_ref.cache(0, &vec![1; page_size * 2], 0);
         cache_ref.cache(0, &vec![1; page_size * kept], bound * PAGE_SIZE_U64);
+        CacheRef::evict_range(cache_ref.cache.write(), 0, 0..2);
+        {
+            let cache = cache_ref.cache.read();
+            assert!(cache.cache.key_at(0).is_none());
+            assert!(cache.cache.key_at(1).is_none());
+        }
         let kept_pages = || bound..bound + Widen::widen(kept);
         assert!(kept_pages().all(|page| cache_ref.is_cached(0, page)));
 
-        // At the yield, another thread caches pages 0 and 1. Both lie below the bound, and two
-        // slots are vacant, so only the bound keeps them out.
+        // At the yield, another thread caches pages 0 and 1. Both lie below the bound, and the
+        // only vacant slots are behind the scan, so only the bound keeps them out.
         let churn_ref = cache_ref.clone();
         let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
             churn_ref.cache(0, &vec![2; page_size * 2], 0);
