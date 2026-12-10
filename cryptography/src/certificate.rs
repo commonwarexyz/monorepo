@@ -899,6 +899,27 @@ impl<S: Scheme, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
     }
 }
 
+/// Derives a certificate codec configuration for a specific `Scope`.
+///
+/// Single-scheme configurations (`()` and `usize`) do not vary by scope and return themselves.
+/// Multi-era configurations resolve `scope` to the active era's configuration.
+pub trait ScopeCfg<Scope>: Clone + Send + Sync + 'static {
+    /// Returns the certificate codec configuration for `scope`.
+    fn for_scope(&self, scope: Scope) -> Result<Self, CodecError>;
+}
+
+impl<Scope> ScopeCfg<Scope> for () {
+    fn for_scope(&self, _scope: Scope) -> Result<Self, CodecError> {
+        Ok(())
+    }
+}
+
+impl<Scope> ScopeCfg<Scope> for usize {
+    fn for_scope(&self, _scope: Scope) -> Result<Self, CodecError> {
+        Ok(*self)
+    }
+}
+
 // Modules containing #[macro_export] macros must use verbose cfg.
 #[cfg(not(any(
     commonware_stability_BETA,
@@ -908,6 +929,18 @@ impl<S: Scheme, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
     commonware_stability_RESERVED
 )))] // ALPHA
 pub mod individual;
+
+#[cfg(all(
+    feature = "std",
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))] // ALPHA
+pub mod multi;
 
 #[cfg(feature = "mocks")]
 pub mod mocks;

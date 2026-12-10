@@ -2,10 +2,10 @@ use super::SyncState;
 use commonware_codec::Read;
 use commonware_consensus::{
     marshal::{Start, core::Variant},
-    simplex::{scheme::EpochCfg, types::Finalization},
-    types::Height,
+    simplex::types::Finalization,
+    types::{Epoch, Height},
 };
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::{Scheme, ScopeCfg};
 use commonware_storage::{
     Context,
     metadata::{self, Metadata},
@@ -26,7 +26,7 @@ const SYNC_STATE_KEY: FixedBytes<1> = fixed_bytes!("C0");
 pub struct SyncPlan<E, S, V>
 where
     E: Context,
-    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     V: Variant,
 {
     metadata: Metadata<E, FixedBytes<1>, SyncState<S, V::Commitment>>,
@@ -35,7 +35,7 @@ where
 impl<E, S, V> SyncPlan<E, S, V>
 where
     E: Context,
-    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     V: Variant,
 {
     /// Loads the state sync metadata stored under `partition_prefix`, creating it if needed.

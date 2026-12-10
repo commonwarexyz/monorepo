@@ -2,14 +2,14 @@
 
 use crate::{
     Epochable, Viewable,
-    simplex::scheme::{self, CertificateVerifier, EpochCfg},
+    simplex::scheme::{self, CertificateVerifier},
     types::{Attributable, Epoch, Participant, Round, View},
 };
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use commonware_cryptography::{
     Digest,
-    certificate::{AssemblyError, Attestation, Scheme},
+    certificate::{AssemblyError, Attestation, Scheme, ScopeCfg},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, iter::NonEmpty, max, non_empty};
@@ -423,7 +423,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Certificate<S, D> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Certificate<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -564,7 +564,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Artifact<S, D> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Artifact<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -1047,13 +1047,13 @@ impl<S: Scheme, D: Digest> EncodeSize for Notarization<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Notarization<S, D> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Notarization<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
         // The proposal names the epoch. A multi-era config resolves it before reading the cert.
         let proposal = Proposal::read(reader)?;
-        let cfg = cfg.for_epoch(proposal.round.epoch())?;
+        let cfg = cfg.for_scope(proposal.round.epoch())?;
         let certificate = S::Certificate::read_cfg(reader, &cfg)?;
 
         Ok(Self {
@@ -1314,13 +1314,13 @@ impl<S: Scheme> EncodeSize for Nullification<S> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>> Read for Nullification<S> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>> Read for Nullification<S> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
         // The round names the epoch. A multi-era config resolves it before reading the cert.
         let round = Round::read(reader)?;
-        let cfg = cfg.for_epoch(round.epoch())?;
+        let cfg = cfg.for_scope(round.epoch())?;
         let certificate = S::Certificate::read_cfg(reader, &cfg)?;
 
         Ok(Self { round, certificate })
@@ -1598,13 +1598,13 @@ impl<S: Scheme, D: Digest> EncodeSize for Finalization<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Finalization<S, D> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Finalization<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
         // The proposal names the epoch. A multi-era config resolves it before reading the cert.
         let proposal = Proposal::read(reader)?;
-        let cfg = cfg.for_epoch(proposal.round.epoch())?;
+        let cfg = cfg.for_scope(proposal.round.epoch())?;
         let certificate = S::Certificate::read_cfg(reader, &cfg)?;
 
         Ok(Self {
@@ -1855,7 +1855,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Activity<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: EpochCfg>>, D: Digest> Read for Activity<S, D> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Activity<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {

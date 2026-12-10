@@ -29,7 +29,6 @@ use crate::{
     simplex::{
         scheme::{
             Scheme, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519 as ed25519_scheme,
-            multi,
         },
         types::{Activity, Context, Finalization, Finalize, Notarization, Notarize, Proposal},
     },
@@ -44,6 +43,7 @@ use commonware_cryptography::{
     bls12381::primitives::variant::MinPk,
     certificate::{
         ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, Verifier, mocks::Fixture,
+        multi,
     },
     ed25519::{PrivateKey, PublicKey},
     sha256::{Digest as Sha256Digest, Sha256},
@@ -7932,9 +7932,10 @@ pub type S2 = ed25519_scheme::Scheme;
 
 /// Flat multi-era verifier over [S] and [S2].
 pub mod both {
-    use super::{S, S2};
+    use super::{Epoch, S, S2};
 
-    crate::impl_simplex_multi!(
+    commonware_cryptography::impl_certificate_multi!(
+        Epoch;
         First => S,
         Second => S2,
     );
@@ -8145,7 +8146,7 @@ pub fn scheme_change<H: TestHarness>() {
             ..
         } = ed25519_scheme::fixture(&mut test_rng(), NAMESPACE, NUM_VALIDATORS);
         assert_eq!(participants, right_participants);
-        let provider = |schedule: &multi::Schedule<both::Era>| {
+        let provider = |schedule: &multi::Schedule<Epoch, both::Era>| {
             both::Provider::new(
                 schedule.clone(),
                 ConstantProvider::<S, Epoch>::new(left_verifier.clone()),

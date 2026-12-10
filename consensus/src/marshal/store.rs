@@ -2,11 +2,14 @@
 
 use crate::{
     Block,
-    simplex::{scheme::EpochCfg, types::Finalization},
-    types::Height,
+    simplex::types::Finalization,
+    types::{Epoch, Height},
 };
 use commonware_codec::{Codec, Read};
-use commonware_cryptography::{Digest, Digestible, certificate::Scheme};
+use commonware_cryptography::{
+    Digest, Digestible,
+    certificate::{Scheme, ScopeCfg},
+};
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
     archive::{self, Archive, Identifier, immutable, prunable},
@@ -245,7 +248,7 @@ where
     E: Storage + Metrics + Clock,
     B: Digest,
     C: Digest,
-    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     type BlockDigest = B;
     type Commitment = C;
@@ -350,7 +353,7 @@ where
     E: Storage + Metrics + Clock,
     B: Digest,
     C: Digest,
-    S: Scheme<Certificate: Read<Cfg: EpochCfg>>,
+    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     type BlockDigest = B;
     type Commitment = C;

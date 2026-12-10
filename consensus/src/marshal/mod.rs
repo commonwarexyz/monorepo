@@ -180,7 +180,7 @@
 //!
 //! ## Scheme Changes
 //!
-//! Marshal uses one certificate scheme type. With [`crate::impl_simplex_multi!`], an application
+//! Marshal uses one certificate scheme type. With [`commonware_cryptography::impl_certificate_multi!`], an application
 //! generates a flat, zero-`dyn` multi-era verifier scheme whose provider selects the active era by
 //! epoch. The wrapper preserves each scheme's native certificate encoding with no tag byte, so
 //! marshal can read certificates stored or served by peers running the original schemes.

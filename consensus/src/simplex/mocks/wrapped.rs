@@ -321,7 +321,7 @@ mod tests {
     use super::*;
     use crate::{
         simplex::{
-            scheme::{bls12381_multisig, ed25519, multi},
+            scheme::{bls12381_multisig, ed25519},
             types::{Finalization, Finalize, Proposal},
         },
         types::{Epoch, View},
@@ -329,7 +329,7 @@ mod tests {
     use commonware_codec::Decode as _;
     use commonware_cryptography::{
         bls12381::primitives::variant::MinPk,
-        certificate::{ConstantProvider, Provider as _},
+        certificate::{ConstantProvider, Provider as _, multi},
         ed25519::PublicKey as Ed25519PublicKey,
         sha256::Digest as Sha256Digest,
     };
@@ -337,14 +337,15 @@ mod tests {
     mod both {
         use super::*;
 
-        crate::impl_simplex_multi!(
+        commonware_cryptography::impl_certificate_multi!(
+            Epoch;
             Ed25519 => ed25519::Scheme,
             Multisig => bls12381_multisig::Scheme<Ed25519PublicKey, MinPk>,
         );
     }
 
     /// Checks that a wrapped scheme inherits epoch-driven decoding automatically through its
-    /// certificate's `EpochCfg`, without forwarding any hook on `Verifier`.
+    /// certificate's `ScopeCfg`, without forwarding any hook on `Verifier`.
     #[test]
     fn test_wrapped_scheme_decodes_by_scope() {
         let mut rng = test_rng();
