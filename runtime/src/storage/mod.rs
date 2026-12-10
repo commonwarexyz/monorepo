@@ -8,10 +8,10 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     use commonware_formatting::hex;
     use commonware_utils::Widen;
     use std::{
-        fs::{self, File},
+        fs::{self, File, OpenOptions},
         io::{self, Read as _, Seek as _, SeekFrom, Write as _},
         ops::RangeInclusive,
-        os::unix::fs::MetadataExt as _,
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
         path::Path,
     };
 
@@ -23,7 +23,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     cfg_if! {
         if #[cfg(target_os = "linux")] {
             use once_cell::sync::OnceCell;
-            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt as _};
+            use std::os::fd::AsRawFd;
 
             /// Return the `O_DIRECT` descriptor memoized in `direct` for `file`, opening it on
             /// first use.
@@ -90,7 +90,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     }
 
     /// Open the directory of `partition` at `path` for the sync that makes the removal of its
-    /// blob `name` durable. A missing partition holds no such blob.
+    /// blob `name` durable. A missing partition, or a `path` that is not a directory, holds no
+    /// such blob. The open fails at once rather than waiting when `path` names a FIFO.
     ///
     /// A removal opens the directory before it unlinks the blob, so the descriptor it may keep
     /// for the unlinked blob (see [unlink]) is never the one its directory sync needed.
@@ -99,14 +100,20 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         partition: &str,
         name: &[u8],
     ) -> Result<File, Error> {
-        File::open(path).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
-            _ => Error::BlobOpenFailed(
-                path.to_string_lossy().to_string(),
-                "directory".to_string(),
-                e.into(),
-            ),
-        })
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                    Error::BlobMissing(partition.into(), hex(name))
+                }
+                _ => Error::BlobOpenFailed(
+                    path.to_string_lossy().to_string(),
+                    "directory".to_string(),
+                    e.into(),
+                ),
+            })
     }
 
     /// Syncs the open directory `dir` at `path` (see [sync_dir]).
@@ -129,13 +136,19 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     /// durable and cannot fail the removal.
     ///
     /// Returns `None` when the file cannot be opened, in which case the unlink may free its
-    /// blocks itself.
+    /// blocks itself. The open neither follows a symbolic link nor waits on a FIFO, so a symbolic
+    /// link is unlinked itself and returns `None`.
     /// Also returns `None` when the file still has a name after the unlink, as with a second
     /// hard link or on a file system that unlinks an open file by renaming it. That file is
     /// closed before returning, so a renamed entry leaves the directory ahead of the caller's
     /// directory sync.
     pub(crate) fn unlink(path: &Path) -> io::Result<Option<File>> {
-        let file = File::open(path).ok();
+        // A read-only open of a FIFO would otherwise wait for a writer.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+            .ok();
         fs::remove_file(path)?;
         Ok(file.filter(|file| file.metadata().is_ok_and(|metadata| metadata.nlink() == 0)))
     }
