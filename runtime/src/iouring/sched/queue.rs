@@ -119,11 +119,10 @@
 //! # Stealing
 //!
 //! A steal takes half the unclaimed backlog, rounded down. It claims the values
-//! with one exchange on the head, hands the oldest to the thief, moves the
-//! rest into the thief's own queue, releases the claim, then publishes the
-//! rest with one tail store, unmarked. The value it hands over is never
-//! published, so the thief uses it without a pop. A steal goes only into a
-//! queue with at least half its slots free, so the batch always fits.
+//! with one exchange on the head, moves them into the thief's own queue,
+//! releases the claim, then publishes them unmarked with one tail store, so a
+//! lone value it moves cannot be claimed again. It goes only into a queue
+//! with at least half its slots free, so the batch always fits.
 //! [`Queue::is_stealable`] is a hint about the source's backlog. The claim
 //! checks the source again, and the steal also checks the destination's room.
 //!
@@ -155,15 +154,15 @@
 //!           +-------+-------+-------+-------+-------+-------+-------+-------+
 //!           |<------ claimed ------>|<-- popped --->|<-- queued --->|
 //!
-//!   2. the thief takes a, copies b c, releases (steal 0 -> 5), then publishes (its tail 0 -> 2)
+//!   2. the thief copies a b c, releases (steal 0 -> 5), then publishes (its tail 0 -> 3)
 //!           +-------+-------+-------+-------+-------+-------+-------+-------+
 //!   source  |       |       |       |       |       |   f   |   g   |       |
 //!           +-------+-------+-------+-------+-------+-------+-------+-------+
 //!                                                   |<-- queued --->|
 //!           +-------+-------+-------+-------+-------+-------+-------+-------+
-//!   thief   |   b   |   c   |       |       |       |       |       |       |
+//!   thief   |   a   |   b   |   c   |       |       |       |       |       |
 //!           +-------+-------+-------+-------+-------+-------+-------+-------+
-//!           |<-- queued --->|
+//!           |<------ queued ------->|
 //! ```
 //!
 //! A steal assumes that a thief does not stall between its head load and its
@@ -412,20 +411,17 @@ impl<T> Queue<T> {
         gap == 0 && claim_count(available, word) > 0
     }
 
-    /// Claim half the unclaimed backlog, rounded down, returning its oldest
-    /// value to the caller and moving the rest into `into`. A lone value is
-    /// claimed only if it was pushed marked.
+    /// Move half the unclaimed backlog, rounded down, into `into`, returning
+    /// how many values moved. A lone value is claimed only if it was pushed
+    /// marked.
     ///
-    /// The returned value is never published in `into`, so the caller uses
-    /// it without a pop.
-    ///
-    /// Returns `None` when the backlog is empty or a lone unmarked value,
-    /// while another thief holds a claim, or when `into` has fewer than half
-    /// its slots free. The claim is released before the rest are published in
-    /// `into` with one tail store. Panics if `into` belongs to this queue or
-    /// this queue is exclusive.
+    /// Moves none when the backlog is empty or a lone unmarked value, while
+    /// another thief holds a claim, or when `into` has fewer than half its
+    /// slots free. The claim is released before the values are published
+    /// unmarked in `into` with one tail store. Panics if `into` belongs to
+    /// this queue or this queue is exclusive.
     #[must_use]
-    pub fn steal_into(&self, into: &mut Owner<T>) -> Option<T> {
+    pub fn steal_into(&self, into: &mut Owner<T>) -> usize {
         assert!(!self.0.exclusive, "steal source must be a shared queue");
         assert!(
             !Arc::ptr_eq(&into.0, &self.0),
@@ -437,28 +433,25 @@ impl<T> Queue<T> {
         let tail = into.0.tail.load(Ordering::Relaxed) as u32;
         let (real, gap) = unpack(into.0.head.load(Ordering::Acquire));
         if tail.wrapping_sub(steal(real, gap)) > HALF {
-            return None;
+            return 0;
         }
 
-        let (first, count) = self.claim()?;
-
-        // SAFETY: the source claim owns this initialized slot.
-        let oldest = unsafe { self.0.read(first as u32) };
-        for offset in 1..count {
+        let Some((first, count)) = self.claim() else {
+            return 0;
+        };
+        for offset in 0..count {
             // SAFETY: the source claim owns this initialized slot.
             let value = unsafe { self.0.read((first as u32).wrapping_add(offset)) };
 
             // SAFETY: the destination had half its slots free before the
             // claim, the owner is borrowed, and thieves only add room.
-            unsafe { into.0.write(tail.wrapping_add(offset - 1), value) };
+            unsafe { into.0.write(tail.wrapping_add(offset), value) };
         }
 
         self.release_claim(first, count);
-        if count > 1 {
-            let tail = tail.wrapping_add(count - 1);
-            into.0.tail.store(tail_word(tail, false), Ordering::Release);
-        }
-        Some(oldest)
+        let tail = tail.wrapping_add(count);
+        into.0.tail.store(tail_word(tail, false), Ordering::Release);
+        Widen::widen(count)
     }
 
     /// Claim half the published backlog, rounded down, returning the first
@@ -988,8 +981,7 @@ pub mod tests {
 
                     // Keep stealing until a steal finds nothing after the owner is done.
                     loop {
-                        if let Some(first) = queue.steal_into(&mut into) {
-                            seen.push(first.0);
+                        if queue.steal_into(&mut into) > 0 {
                             seen.extend(drain(&mut into).into_iter().map(|value| value.0));
                         } else if done.load(Ordering::Acquire) {
                             break;
@@ -1122,8 +1114,7 @@ pub mod tests {
     /// and unclaimed.
     ///
     /// A pop after a steal took the lone value finds nothing, and the steal
-    /// returns the value without publishing anything in the thief's queue, so a
-    /// lone marked value there stays stealable.
+    /// publishes the value unmarked in the thief's queue.
     #[test]
     fn test_lone_value_pops_or_is_stolen_across_the_maximum() {
         for start in [0, u64::from(u32::MAX), REAL_MASK] {
@@ -1135,7 +1126,7 @@ pub mod tests {
             // An unmarked lone value is not stealable.
             push(&mut owner, 7);
             assert!(!queue.is_stealable());
-            assert!(queue.steal_into(&mut into).is_none());
+            assert_eq!(queue.steal_into(&mut into), 0);
 
             // Either pop moves steal and real together, so no claim appears
             // held.
@@ -1151,19 +1142,21 @@ pub mod tests {
                 assert!(owner.pop().is_none());
             }
 
-            // The thief holds a lone marked value of its own.
+            // The thief's own marked value, popped, leaves no mark on what a
+            // steal publishes there.
             assert!(matches!(into.push_marked(9), Push::Pushed(1)));
+            assert_eq!(into.pop(), Some(9));
 
             // A steal takes the next lone value, pushed marked, leaving the
-            // owner nothing, and keeps the thief's mark.
+            // owner nothing.
             assert!(matches!(owner.push_marked(10), Push::Pushed(1)));
             assert!(queue.is_stealable());
-            assert_eq!(queue.steal_into(&mut into), Some(10));
+            assert_eq!(queue.steal_into(&mut into), 1);
             assert!(owner.pop().is_none());
             assert!(owner.is_empty());
             assert!(!queue.is_stealable());
-            assert!(destination.is_stealable());
-            assert_eq!(drain(&mut into), [9]);
+            assert!(!destination.is_stealable());
+            assert_eq!(drain(&mut into), [10]);
         }
     }
 
@@ -1184,21 +1177,21 @@ pub mod tests {
             assert!(owner.pop().is_none());
             assert!(owner.is_empty());
             assert!(!queue.is_stealable());
-            assert!(queue.steal_into(&mut into).is_none());
+            assert_eq!(queue.steal_into(&mut into), 0);
 
             // A push behind the claim is the owner's alone until the release,
             // even marked.
             assert!(matches!(owner.push_marked(8), Push::Pushed(_)));
             assert!(!queue.is_stealable());
-            assert!(queue.steal_into(&mut into).is_none());
+            assert_eq!(queue.steal_into(&mut into), 0);
             assert_eq!(queue.finish_claim(claim), [7]);
 
             // The release exposes the owner's lone marked value, which a steal
             // takes.
             assert!(queue.is_stealable());
-            assert_eq!(queue.steal_into(&mut into), Some(8));
+            assert_eq!(queue.steal_into(&mut into), 1);
             assert!(owner.pop().is_none());
-            assert!(into.is_empty());
+            assert_eq!(drain(&mut into), [8]);
         }
     }
 
@@ -1216,7 +1209,7 @@ pub mod tests {
             // A claim of the oldest value leaves two, so the owner pops both with
             // the exchange, the second one lone and past the claim.
             let claim = queue.hold_claim(1);
-            assert!(queue.steal_into(&mut into).is_none());
+            assert_eq!(queue.steal_into(&mut into), 0);
             assert_eq!(owner.pop(), Some(1));
             assert_eq!(owner.pop(), Some(2));
             assert!(owner.pop().is_none());
@@ -1224,7 +1217,7 @@ pub mod tests {
             // The release lifts steal past the owner's pops, leaving the queue empty.
             assert_eq!(queue.finish_claim(claim), [0]);
             assert!(!queue.is_stealable());
-            assert!(queue.steal_into(&mut into).is_none());
+            assert_eq!(queue.steal_into(&mut into), 0);
             let (real, gap) = unpack(queue.0.head.load(Ordering::Acquire));
             assert_eq!(gap, 0);
             assert_eq!(real, (start + 3) & REAL_MASK);
@@ -1282,15 +1275,12 @@ pub mod tests {
             let mut into = destination.owner();
             owner.push_batch(0..CAPACITY);
 
-            // The steal takes the oldest half across the wrap, returning the
-            // oldest value and publishing the rest.
-            assert_eq!(source.steal_into(&mut into), Some(0));
-            assert_eq!(into.len(), CAPACITY / 2 - 1);
+            // The steal takes the oldest half across the wrap.
+            assert_eq!(source.steal_into(&mut into), CAPACITY / 2);
 
-            // The returned value, the published rest, then the owner's
-            // remaining half, restore the push order.
-            let mut values = vec![0];
-            values.extend(drain(&mut into));
+            // The stolen half, then the owner's remaining half, restore the
+            // push order.
+            let mut values = drain(&mut into);
             values.extend(drain(&mut owner));
             assert_eq!(values, (0..CAPACITY).collect::<Vec<_>>());
         }
@@ -1463,14 +1453,17 @@ pub mod tests {
             push(&mut owner, 2);
             assert_eq!(owner.pop(), Some(1));
             assert!(!queue.is_stealable());
-            assert_eq!(queue.steal_into(&mut into), None);
+            assert_eq!(queue.steal_into(&mut into), 0);
 
-            // The next marked value is handed to the thief, and nothing is
-            // published in its queue.
+            // The next marked value moves to the thief, unmarked there, so
+            // no steal can take it again.
             assert_eq!(owner.pop(), Some(2));
             assert!(matches!(owner.push_marked(3), Push::Pushed(1)));
-            assert_eq!(queue.steal_into(&mut into), Some(3));
-            assert!(drain(&mut into).is_empty());
+            assert_eq!(queue.steal_into(&mut into), 1);
+            assert!(!destination.is_stealable());
+            let third = Queue::shared();
+            assert_eq!(destination.steal_into(&mut third.owner()), 0);
+            assert_eq!(drain(&mut into), [3]);
 
             // A batch publishes its values unmarked, and an empty one leaves
             // the newest value's mark.
@@ -1518,11 +1511,10 @@ pub mod tests {
             // The hint agrees with the steal, which takes half rounded down.
             let count = if available == 1 { 1 } else { available / 2 };
             assert_eq!(source.is_stealable(), count != 0);
-            assert_eq!(source.steal_into(&mut into), Some(0));
+            assert_eq!(source.steal_into(&mut into), count);
 
-            // The thief holds the oldest values, the first returned and the
-            // rest published, and the owner keeps the rest in order.
-            assert_eq!(drain(&mut into), (1..count).collect::<Vec<_>>());
+            // The thief holds the oldest values, and the owner keeps the rest in order.
+            assert_eq!(drain(&mut into), (0..count).collect::<Vec<_>>());
             assert_eq!(drain(&mut owner), (count..available).collect::<Vec<_>>());
         }
     }
@@ -1547,15 +1539,13 @@ pub mod tests {
         assert!(into.is_empty());
         assert_eq!(into.room(), 0);
         assert!(!destination.is_stealable());
-        assert!(source.steal_into(&mut into).is_none());
+        assert_eq!(source.steal_into(&mut into), 0);
         assert_eq!(owner.len(), CAPACITY);
 
         // Releasing the claim frees every slot, so the steal proceeds.
         seen.extend(destination.finish_claim(claim));
         assert_eq!(into.room(), CAPACITY);
-        assert_eq!(source.steal_into(&mut into), Some(CAPACITY));
-        assert_eq!(into.len(), CAPACITY / 2 - 1);
-        seen.push(CAPACITY);
+        assert_eq!(source.steal_into(&mut into), CAPACITY / 2);
 
         // Every value from both queues is handed out exactly once.
         seen.extend(drain(&mut into));
@@ -1580,15 +1570,11 @@ pub mod tests {
             owner.push_batch(0..CAPACITY);
             into.push_batch(CAPACITY..CAPACITY + held);
 
-            // The steal takes half the source only if half the destination is
-            // free, returning the oldest value and publishing the rest.
-            let first = source.steal_into(&mut into);
-            assert_eq!(first, (moved > 0).then_some(0));
-            assert_eq!(into.len(), held + moved.saturating_sub(1));
+            // The steal moves half the source only if half the destination is free.
+            assert_eq!(source.steal_into(&mut into), moved);
 
             // Every value from both queues is handed out exactly once.
-            let mut seen: Vec<_> = first.into_iter().collect();
-            seen.extend(drain(&mut into));
+            let mut seen = drain(&mut into);
             seen.extend(drain(&mut owner));
             seen.sort_unstable();
             assert_eq!(seen, (0..CAPACITY + held).collect::<Vec<_>>());
@@ -1625,7 +1611,7 @@ pub mod tests {
 
         // While one thief holds a claim, a second steal moves nothing.
         let claim = source.hold_claim(HALF);
-        assert!(source.steal_into(&mut into).is_none());
+        assert_eq!(source.steal_into(&mut into), 0);
 
         // The claim and the owner together hold every value, in push order.
         let mut seen = source.finish_claim(claim);
@@ -1732,9 +1718,8 @@ pub mod tests {
 
             // Wait for the push's snapshot, then take half the full queue.
             start_rx.recv().unwrap();
-            let mut values = vec![queue.steal_into(&mut into).unwrap()];
-            values.extend(drain(&mut into));
-            assert_eq!(values.len(), CAPACITY / 2);
+            assert_eq!(queue.steal_into(&mut into), CAPACITY / 2);
+            let values = drain(&mut into);
             done_tx.send(()).unwrap();
             values
         });
@@ -1961,18 +1946,15 @@ mod loom_tests {
         }
     }
 
-    /// Steal once from `queue` into a fresh queue, returning every value
-    /// taken: the returned one, then those published in the fresh queue.
+    /// Steal once from `queue` into a fresh queue, returning every value taken.
     fn steal_once(queue: &Queue<usize>) -> Vec<usize> {
         let destination = Queue::shared();
         let mut into = destination.owner();
 
-        // A steal that returns nothing publishes nothing.
-        let mut seen: Vec<_> = queue.steal_into(&mut into).into_iter().collect();
-        if seen.is_empty() {
-            assert!(into.is_empty());
-        }
-        seen.extend(drain(&mut into));
+        // The thief's queue holds exactly as many values as the steal reports.
+        let moved = queue.steal_into(&mut into);
+        let seen = drain(&mut into);
+        assert_eq!(seen.len(), moved);
         seen
     }
 
@@ -2181,13 +2163,7 @@ mod loom_tests {
                 let mut owner = queue.owner();
                 assert!(matches!(owner.push_marked(0), Push::Pushed(1)));
 
-                let thief = thread::spawn(move || {
-                    let destination = Queue::shared();
-                    let mut into = destination.owner();
-                    let first = queue.steal_into(&mut into);
-                    assert!(drain(&mut into).is_empty());
-                    first
-                });
+                let thief = thread::spawn(move || steal_once(&queue));
 
                 // The owner pops the first value and queues the second alone.
                 let mut seen: Vec<_> = owner.pop().into_iter().collect();
@@ -2196,7 +2172,7 @@ mod loom_tests {
                 // The thief never takes the second value, and each comes out
                 // once.
                 let stolen = thief.join().unwrap();
-                assert_ne!(stolen, Some(1), "an unmarked lone value was claimed");
+                assert!(!stolen.contains(&1), "an unmarked lone value was claimed");
                 seen.extend(stolen);
                 seen.extend(drain(&mut owner));
                 seen.sort_unstable();
@@ -2295,12 +2271,10 @@ mod loom_tests {
 
             // One worker steals from each source into the destination.
             let transferring = thread::spawn(move || {
-                let mut taken = Vec::new();
                 for queue in sources {
-                    taken.extend(queue.steal_into(&mut into));
+                    let _ = queue.steal_into(&mut into);
                 }
-
-                (into, taken)
+                into
             });
 
             // A third worker steals what the transfers publish in the destination.
@@ -2310,19 +2284,16 @@ mod loom_tests {
                 let mut seen = Vec::new();
 
                 for _ in 0..3 {
-                    seen.extend(destination.steal_into(&mut owner));
+                    let _ = destination.steal_into(&mut owner);
                     seen.extend(drain(&mut owner));
                 }
-
                 seen
             });
 
             // Gather what the third worker, the destination, and each source hold.
             let mut seen = stealing.join().unwrap();
-            let (mut into, taken) = transferring.join().unwrap();
-            seen.extend(taken);
+            let mut into = transferring.join().unwrap();
             seen.extend(drain(&mut into));
-
             for owner in &mut owners {
                 seen.extend(drain(owner));
             }
