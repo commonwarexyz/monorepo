@@ -43,6 +43,10 @@
 //!   `-- panics (first failure retained through cleanup)
 //! ```
 //!
+//! A pool worker's [`Shift`] keeps the pick cadence for one call to
+//! [`Worker::drive`]. The drive loop holds its [`Searcher`] for idle
+//! publication and search counts.
+//!
 //! [`Scope`] installs checked thread-local access. Task polls, callbacks, and
 //! user destructors run outside local borrows. [`Worker::callbacks`] swaps the
 //! local [`Deferred`] batch into the worker before running it, so callbacks can
@@ -113,13 +117,14 @@
 //! expires the due timers of a peer stalled in a long poll (see
 //! [`super::sleep`]).
 //!
-//! A pool worker takes a share of the global queue every
-//! [`Config::with_global_queue_interval`] takes and whenever its own run queue
-//! is empty. Taking a share returns one runnable to poll next and queues the
-//! rest in the run queue, no more than it has room for and no more than would
-//! fill it to half. A pool worker that finds both queues empty after a service
-//! pass tries to steal before parking, or relies on workers already holding
-//! search counts when the search cap refuses it.
+//! A pool worker looks at the global queue first every
+//! [`Config::with_global_queue_interval`] picks. On other picks it tries the
+//! global queue if its run queue is empty and the global mirror is nonzero.
+//! Taking a share returns one runnable to poll next and queues the rest in the
+//! run queue, no more than it has room for and no more than would fill it to
+//! half. A pool worker that finds both queues empty after a service pass tries
+//! to steal before parking, or relies on workers already holding search counts
+//! when the search cap refuses it.
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through
@@ -195,7 +200,7 @@ use super::{
     mailbox::{Mailbox, Message},
     panics::{Panic, Panics},
     park::Parker,
-    pool::Pool,
+    pool::{Pick, Pool, Shift},
     queues::Ready,
     slab::Id,
     sleep::{RESCUE_INTERVAL, Sleep, Timers},
@@ -1481,12 +1486,6 @@ pub struct Worker {
     /// checks its sources of work, and on each pass of the cleanup loop. A wait
     /// blocks only while the word still carries it.
     seen_seq: u32,
-    /// Calls to [`Self::next_runnable`] left until the one that looks at the
-    /// pool's global queue.
-    until_global: u32,
-    /// Configured interval between forced global checks. An empty run queue
-    /// can trigger an earlier check.
-    global_queue_interval: u32,
     /// Earliest time of this pool worker's next check of its peers' timers.
     /// A check reads every peer's published bound, so spacing checks by
     /// [`RESCUE_INTERVAL`] keeps that cost off most service passes. That
@@ -1525,7 +1524,6 @@ impl Worker {
         if local.role().is_pool() {
             local.shared.pool.enter();
         }
-        let global_queue_interval = local.shared.cfg.global_queue_interval;
         let local = Rc::new(RefCell::new(local));
         let mut worker = Self {
             local: local.clone(),
@@ -1535,8 +1533,6 @@ impl Worker {
             inbox: Vec::new(),
             parker,
             seen_seq: 0,
-            until_global: global_queue_interval,
-            global_queue_interval,
             rescue_at: Instant::now(),
             backlog: false,
             finished: false,
@@ -1600,8 +1596,13 @@ impl Worker {
         // The catch owns the root, including when interrupted. Worker and TLS stay
         // outside it so root destruction can orphan operations or spawn more work.
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let root = build();
-            worker.drive(pin!(root), &root_waker)
+            let root = pin!(build());
+
+            // A pool worker's pick cadence, for the whole drive loop.
+            let mut shift = role
+                .is_pool()
+                .then(|| Shift::new(&shared.pool, shared.cfg.global_queue_interval));
+            worker.drive(root, &root_waker, shift.as_mut())
         }));
         let output = match result {
             Ok(output) => output,
@@ -2011,43 +2012,31 @@ impl Worker {
         outcome
     }
 
-    /// Take the next runnable to poll: a share of the pool's global queue every
-    /// [`Config::with_global_queue_interval`] calls, otherwise the oldest
-    /// runnable in this worker's run queue, otherwise a share of the global
-    /// queue. An empty global take falls back to the run queue. `pool` must be
-    /// this worker's pool, and the caller must hold no Local borrow.
+    /// Take the next runnable to poll, as `shift` picks it: a share of the
+    /// pool's global queue every [`Config::with_global_queue_interval`] calls,
+    /// otherwise the oldest runnable in this worker's run queue, otherwise a
+    /// share of the global queue. An empty global take falls back to the run
+    /// queue. `shift` must be this pool worker's, and the caller must hold no
+    /// Local borrow.
     // The drive loop is instantiated in the caller's crate, so the common case
     // is inlined there and the global queue sits behind a call.
     #[inline]
     #[must_use]
-    fn next_runnable(&mut self, pool: &Pool) -> Option<Runnable> {
-        // The interval counts every take, so runnables queued here cannot
-        // keep the global queue waiting however fast they requeue. A
-        // countdown keeps a division off this path.
-        self.until_global -= 1;
-        if self.until_global == 0 {
-            self.until_global = self.global_queue_interval;
-        } else {
-            if let Some(runnable) = self.local.borrow_mut().ready_mut().pop() {
-                return Some(runnable);
-            }
-            if !pool.has_global() {
-                return None;
-            }
+    fn next_runnable(&self, shift: &mut Shift<'_>) -> Option<Runnable> {
+        match shift.step(|| self.local.borrow_mut().ready_mut().pop()) {
+            Pick::Ready(runnable) => Some(runnable),
+            Pick::Empty => None,
+            Pick::Global => Self::take_global(&self.local, shift),
         }
-        Self::take_global(&self.local, pool)
     }
 
-    /// Return the oldest global runnable and append the rest of its capped
-    /// share to the run queue. Fall back to the oldest run queue runnable if
-    /// the global queue was empty. `local` must be an unborrowed pool worker
-    /// of `pool`.
+    /// Take a share of the global queue through `shift`, falling back to the
+    /// run queue, with Local borrowed only inside. `local` must be an
+    /// unborrowed pool worker of `shift`'s pool.
     #[inline(never)]
     #[must_use]
-    fn take_global(local: &RefCell<Local>, pool: &Pool) -> Option<Runnable> {
-        let mut local = local.borrow_mut();
-        let ready = local.ready_mut();
-        pool.take(ready).or_else(|| ready.pop())
+    fn take_global(local: &RefCell<Local>, shift: &Shift<'_>) -> Option<Runnable> {
+        shift.take_global(local.borrow_mut().ready_mut())
     }
 
     /// Try to steal from the other run queues, then publish this worker idle
@@ -2076,14 +2065,16 @@ impl Worker {
         false
     }
 
-    /// Drive tasks and one separately pinned root through bounded service turns.
-    /// Returns the root output, or `None` with the first failure retained in the
-    /// worker through root destruction. The caller then closes registration and
-    /// cleans up the worker.
+    /// Drive tasks and one separately pinned root through bounded service
+    /// turns. Returns the root output, or `None` with the first failure
+    /// retained in the worker through root destruction. The caller then closes
+    /// registration and cleans up the worker. A pool worker passes its pick
+    /// cadence as `shift`.
     fn drive<Fut: Future>(
         &mut self,
         mut root: Pin<&mut Fut>,
         root_waker: &Waker,
+        mut shift: Option<&mut Shift<'_>>,
     ) -> Option<Fut::Output> {
         let (mailbox, shared, spinner_cfg, role) = {
             let local = self.local.borrow();
@@ -2130,13 +2121,13 @@ impl Worker {
             // Bound task polling so a self-waking task cannot starve the root,
             // mailbox, or io_uring service. A dedicated worker polls only its
             // root.
-            if let (Some(pool), Some(searcher)) = (pool, &mut searcher) {
+            if let (Some(pool), Some(searcher), Some(shift)) = (pool, &mut searcher, &mut shift) {
                 // While expiry is behind, a slice of polling ends the batch,
                 // so budgeted passes keep pace however long each poll runs.
                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
                 for _ in 0..BATCH_SIZE {
-                    let Some(runnable) = self.next_runnable(pool) else {
+                    let Some(runnable) = self.next_runnable(shift) else {
                         break;
                     };
 

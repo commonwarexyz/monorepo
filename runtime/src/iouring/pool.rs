@@ -31,12 +31,12 @@
 //! the same path, with a batch when moving the newest half. Other workers can
 //! steal from the run queue.
 //!
-//! Workers take a share of the global queue whenever their own run queue runs
-//! dry and once every [global queue interval] of takes, so the global queue
-//! makes progress however busy a worker is. A take queues a batch only in a run
-//! queue under half full, so a worker whose run queue stays at least half full
-//! takes one runnable per interval. A worker with nothing ready searches the
-//! other run queues before parking, after servicing its own I/O and messages.
+//! [`Shift`] checks the global queue first every [global queue interval] picks.
+//! Other picks try the local queue first. An empty local queue prompts a global
+//! take if its mirror is nonzero, and an empty global take falls back to the
+//! local queue. A global take appends a batch only when the run queue has room
+//! below half full. A worker whose run queue stays at least half full can take
+//! at most one global runnable per interval.
 //!
 //! [global queue interval]: super::Config::with_global_queue_interval
 //!
@@ -503,6 +503,90 @@ impl Pool {
     }
 }
 
+/// What a pool worker's [`Shift::step`] picked.
+pub enum Pick {
+    /// The oldest runnable in the worker's run queue.
+    Ready(Runnable),
+    /// The run queue and the global queue's mirror were both empty.
+    Empty,
+    /// Take a share of the global queue, through [`Shift::take_global`]: the
+    /// countdown ran out, or the run queue was empty and the mirror was not.
+    Global,
+}
+
+/// One pool worker's pick cadence for one drive loop: how many picks are left
+/// before the one that looks at the global queue first, and the policy of that
+/// fallback. It names no worker state, so the caller supplies the run queue pop
+/// and keeps its own borrow scope around it.
+pub struct Shift<'a> {
+    /// The worker's pool.
+    pool: &'a Pool,
+    /// Picks left until the one that looks at the pool's global queue first.
+    until_global: u32,
+    /// Configured interval between forced global checks. An empty run queue
+    /// can trigger an earlier check.
+    interval: u32,
+}
+
+impl<'a> Shift<'a> {
+    /// A cadence for a worker of `pool` that looks at the global queue first
+    /// every `interval` picks. `interval` must be nonzero.
+    pub const fn new(pool: &'a Pool, interval: u32) -> Self {
+        Self {
+            pool,
+            until_global: interval,
+            interval,
+        }
+    }
+
+    /// Pick what to poll next: the global queue every `interval` picks,
+    /// otherwise what `pop` returns from the worker's run queue, otherwise the
+    /// global queue if its mirror is nonzero. A forced pick neither pops nor
+    /// reads the mirror here, and a local hit reads no mirror.
+    // The worker's drive loop is instantiated in the caller's crate, so its
+    // common pick path needs to be available for inlining there.
+    #[inline]
+    pub fn step(&mut self, pop: impl FnOnce() -> Option<Runnable>) -> Pick {
+        // The interval counts every pick, so runnables queued here cannot keep
+        // the global queue waiting however fast they requeue. A countdown keeps
+        // a division off this path.
+        self.until_global -= 1;
+        if self.until_global == 0 {
+            self.until_global = self.interval;
+            return Pick::Global;
+        }
+        if let Some(runnable) = pop() {
+            return Pick::Ready(runnable);
+        }
+        if self.pool.has_global() {
+            Pick::Global
+        } else {
+            Pick::Empty
+        }
+    }
+
+    /// Return the oldest global runnable and append the rest of its capped
+    /// share to `ready`, the worker's run queue. Fall back to the oldest run
+    /// queue runnable if the global queue was empty.
+    #[inline]
+    #[must_use]
+    pub fn take_global(&self, ready: &mut Ready) -> Option<Runnable> {
+        self.pool.take(ready).or_else(|| ready.pop())
+    }
+
+    /// Both steps of a pick on a bare run queue, for models that drive the real
+    /// cadence without a worker.
+    #[cfg(test)]
+    #[must_use]
+    pub fn next(&mut self, ready: &mut Ready) -> Option<Runnable> {
+        match self.step(|| ready.pop()) {
+            Pick::Ready(runnable) => Some(runnable),
+            Pick::Empty => None,
+            Pick::Global => self.take_global(ready),
+        }
+    }
+}
+
 /// Pool fixtures, the hook that pauses a run queue at its overflow, and tests
 /// of queueing, stealing, and shutdown.
 #[cfg(test)]
@@ -662,6 +746,68 @@ pub mod tests {
             for task in tasks {
                 task.clear();
             }
+        }
+    }
+
+    /// A shift picks the global queue first every interval, its run queue
+    /// otherwise, and the global queue when the run queue is empty and the
+    /// mirror is not. A forced pick of an empty global queue falls back to the
+    /// run queue.
+    #[test]
+    fn test_shift_picks_the_global_queue_every_interval() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let mut ready = ready(&pool, 0);
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let (task, runnable) = task(&set);
+            queue(&mut ready, runnable);
+            tasks.push(task);
+        }
+        tasks.extend((0..2).map(|_| push(&pool, &set)));
+        let mut shift = Shift::new(&pool, 3);
+        let mut pick = |ready: &mut Ready| {
+            shift
+                .next(ready)
+                .map(|runnable| (task_of(&runnable).as_ptr(), runnable))
+        };
+
+        // Two local hits, then the forced pick takes the whole global queue
+        // (one more than half of two runnables), polling the oldest and
+        // queueing the other behind the last local runnable.
+        let mut order = Vec::new();
+        let mut taken = Vec::new();
+        for _ in 0..5 {
+            let (ptr, runnable) = pick(&mut ready).expect("a runnable is queued");
+            order.push(ptr);
+            taken.push(runnable);
+        }
+        let expected = [0, 1, 3, 2, 4].map(|at| tasks[at].as_ptr());
+        assert_eq!(order, expected);
+
+        // A forced pick of an empty global queue falls back to the run queue.
+        let (local, runnable) = task(&set);
+        queue(&mut ready, runnable);
+        tasks.push(local);
+        let (ptr, runnable) = pick(&mut ready).expect("the run queue is the fallback");
+        assert_eq!(ptr, tasks[5].as_ptr());
+        taken.push(runnable);
+
+        // An ordinary miss reads the empty mirror.
+        assert!(pick(&mut ready).is_none());
+
+        // A miss with a nonzero mirror takes from the global queue.
+        tasks.push(push(&pool, &set));
+        let (ptr, runnable) = pick(&mut ready).expect("the push is taken");
+        assert_eq!(ptr, tasks[6].as_ptr());
+        taken.push(runnable);
+
+        for runnable in taken {
+            runnable.discard();
+        }
+        pool.close();
+        for task in tasks {
+            task.clear();
         }
     }
 
