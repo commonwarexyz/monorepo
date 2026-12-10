@@ -21,7 +21,7 @@ pub use reservation::Reservation;
 
 #[derive(Clone, Debug)]
 pub struct Config<N: Array> {
-    pub public_key: N,
+    pub name: N,
     pub mailbox_size: NonZeroUsize,
     pub max_peers_per_set: usize,
     pub tracked_peer_sets: NonZeroUsize,

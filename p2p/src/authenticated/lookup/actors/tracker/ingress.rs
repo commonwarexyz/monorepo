@@ -3,7 +3,7 @@ use crate::{
     AddressedPeerSet, BlockedSubscription, Ingress, PeerSetSubscription, TrackedPeers,
     authenticated::{
         Suite,
-        dialing::Dialable,
+        dialing::{Decision, Dialable, Pair},
         lookup::actors::{peer, tracker::Metadata},
     },
     sizing::peer_set_size,
@@ -18,7 +18,7 @@ use commonware_utils::{
     channel::{mpsc, oneshot, ring},
     ordered::{Map, Set},
 };
-use std::{collections::VecDeque, fmt, net::IpAddr, sync::Arc};
+use std::{collections::VecDeque, net::IpAddr};
 
 /// Messages that can be sent to the tracker actor.
 #[derive(Debug)]
@@ -47,7 +47,7 @@ pub enum Message<N: Array, S> {
 
     /// Block a peer, disconnecting them if currently connected and preventing future connections
     /// for as long as the peer remains in at least one active peer set.
-    Block { public_key: N },
+    Block { name: N },
     /// Subscribe to the set of peers this node currently blocks.
     SubscribeBlocked { sender: ring::Sender<Set<N>> },
 
@@ -56,14 +56,29 @@ pub enum Message<N: Array, S> {
     /// The tracker answers once it admits the connection. If it refuses the connection, the
     /// channel is dropped.
     Connect {
-        /// The public key of the peer.
-        public_key: N,
+        /// The name of the peer.
+        name: N,
+
+        /// The own suite the handshake of the connection used.
+        own: S,
 
         /// The mailbox of the peer actor.
         peer: peer::Mailbox,
 
         /// One-shot channel answered on admission. Dropped if the connection is refused.
         responder: oneshot::Sender<()>,
+    },
+
+    /// Notify the tracker that this end's router has installed connection `id` with a peer.
+    ///
+    /// If reservation `id` holds the peer's replacement and the tracker still holds that
+    /// replacement, the tracker closes the connection it replaces.
+    Routed {
+        /// The name of the peer.
+        name: N,
+
+        /// The reservation of the connection.
+        id: u64,
     },
 
     /// Request a list of dialable peers.
@@ -74,38 +89,41 @@ pub enum Message<N: Array, S> {
 
     /// Request a reservation for a particular peer to dial.
     ///
-    /// The tracker will respond with an [`Option<(Reservation<N>, Ingress, S)>`], which will be
-    /// `None` if the reservation cannot be granted (e.g., if the peer is already connected,
-    /// blocked or already has an active reservation).
+    /// The tracker responds with the reservation, the address to dial and the [Pair] to dial
+    /// under. It responds with `None` if the reservation cannot be granted (e.g., if no pair
+    /// ranks ahead of the one the peer is connected under, or the peer is blocked or already has
+    /// an active reservation).
     Dial {
-        /// The public key of the peer to reserve.
-        public_key: N,
+        /// The name of the peer to reserve.
+        name: N,
 
-        /// Sender to respond with the reservation, ingress address, and suite.
-        reservation: oneshot::Sender<Option<(Reservation<N>, Ingress, S)>>,
+        /// Sender to respond with the reservation, ingress address, and the pair to dial under.
+        #[allow(clippy::type_complexity)]
+        reservation: oneshot::Sender<Option<(Reservation<N, S>, Ingress, Pair<S>)>>,
     },
 
     /// Check if a peer is acceptable (can accept an incoming connection from them).
     Acceptable {
-        /// The public key of the peer to check.
-        public_key: N,
+        /// The name of the peer to check.
+        name: N,
 
         /// The IP address the peer connected from.
         source_ip: IpAddr,
 
-        /// The sender to respond with the suites to accept the peer under, or none if it is not
-        /// acceptable.
-        responder: oneshot::Sender<Vec<S>>,
+        /// The sender to respond with the decision for the claim: the pairs to accept a
+        /// connection from the peer under, or none if it is not acceptable.
+        responder: oneshot::Sender<Decision<S>>,
     },
 
     /// Request a reservation for a particular peer.
     ///
-    /// The tracker will respond with an [`Option<Reservation<N>>`], which will be `None` if  the
-    /// reservation cannot be granted (e.g., if the peer is already connected, blocked or already
-    /// has an active reservation).
+    /// The tracker will respond with an [`Option<Reservation<N, S>>`], which will be `None` if  the
+    /// reservation cannot be granted (e.g., if the peer is already connected and the pair is not
+    /// preferred over the one it is connected under, blocked or already has an active
+    /// reservation).
     Listen {
-        /// The public key of the peer to reserve.
-        public_key: N,
+        /// The name of the peer to reserve.
+        name: N,
 
         /// The IP address the peer connected from.
         source_ip: IpAddr,
@@ -113,14 +131,23 @@ pub enum Message<N: Array, S> {
         /// The suite the peer was authenticated under.
         suite: S,
 
+        /// The own suite the local node answered under.
+        own: S,
+
+        /// What the tracker answered for the claim of this handshake.
+        decision: Decision<S>,
+
         /// The sender to respond with the reservation.
-        reservation: oneshot::Sender<Option<Reservation<N>>>,
+        reservation: oneshot::Sender<Option<Reservation<N, S>>>,
     },
 
     /// Release a reservation.
     Release {
         /// The metadata of the reservation to release.
         metadata: Metadata<N>,
+
+        /// The identifier of the reservation to release.
+        id: u64,
     },
 }
 
@@ -141,18 +168,25 @@ impl<N: Array, S: Suite> Mailbox<N, S> {
         Self(sender)
     }
 
-    /// Send a `Connect` message to the tracker.
+    /// Send a `Connect` message to the tracker for a connection whose handshake used the own
+    /// suite `own`.
     ///
     /// Returns `true` once the tracker admits the connection, and `false` if it refuses the
     /// connection or is shut down.
-    pub(crate) async fn connect(&self, public_key: N, peer: peer::Mailbox) -> bool {
+    pub(crate) async fn connect(&self, name: N, own: S, peer: peer::Mailbox) -> bool {
         let (responder, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Connect {
-            public_key,
+            name,
+            own,
             peer,
             responder,
         });
         receiver.await.is_ok()
+    }
+
+    /// Send a `Routed` message to the tracker.
+    pub(crate) fn routed(&self, name: N, id: u64) -> Feedback {
+        self.0.enqueue(Message::Routed { name, id })
     }
 
     /// Request dialable peers from the tracker.
@@ -167,74 +201,87 @@ impl<N: Array, S: Suite> Mailbox<N, S> {
     /// Send a `Dial` message to the tracker.
     ///
     /// Returns `None` if the tracker is shut down.
-    pub(crate) async fn dial(&self, public_key: N) -> Option<(Reservation<N>, Ingress, S)> {
+    pub(crate) async fn dial(&self, name: N) -> Option<(Reservation<N, S>, Ingress, Pair<S>)> {
         let (reservation, receiver) = oneshot::channel();
-        let _ = self.0.enqueue(Message::Dial {
-            public_key,
-            reservation,
-        });
+        let _ = self.0.enqueue(Message::Dial { name, reservation });
         receiver.await.ok().flatten()
     }
 
     /// Send an `Acceptable` message to the tracker.
     ///
-    /// Returns the suites to accept the peer under, from its latest peer set to its oldest, or
-    /// none if the peer is not acceptable or the tracker is shut down.
-    pub(crate) async fn acceptable(&self, public_key: N, source_ip: IpAddr) -> Vec<S> {
+    /// Returns the decision for the claim: the pairs to accept a connection from the peer under,
+    /// most preferred first, or none if the peer is not acceptable or the tracker is shut down.
+    /// The tracker keeps nothing for a claim. Hand the decision back to [Self::listen].
+    pub(crate) async fn acceptable(&self, name: N, source_ip: IpAddr) -> Decision<S> {
         let (responder, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Acceptable {
-            public_key,
+            name,
             source_ip,
             responder,
         });
-        receiver.await.unwrap_or_default()
+        receiver.await.unwrap_or(Decision {
+            live: None,
+            pairs: Vec::new(),
+        })
     }
 
-    /// Send a `Listen` message to the tracker for a peer authenticated under `suite`.
+    /// Send a `Listen` message to the tracker for a peer authenticated under `suite` by a
+    /// handshake the local node answered under `own`, with the `decision` the tracker gave for
+    /// the claim of that handshake ([Self::acceptable]).
     ///
     /// Returns `None` if the tracker is shut down.
     pub(crate) async fn listen(
         &self,
-        public_key: N,
+        name: N,
         source_ip: IpAddr,
         suite: S,
-    ) -> Option<Reservation<N>> {
+        own: S,
+        decision: Decision<S>,
+    ) -> Option<Reservation<N, S>> {
         let (reservation, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Listen {
-            public_key,
+            name,
             source_ip,
             suite,
+            own,
+            decision,
             reservation,
         });
         receiver.await.ok().flatten()
     }
 }
 
-/// Allows releasing reservations
-///
-/// The tracker's suite type is erased so a reservation names only its peer.
-#[derive(Clone)]
-pub struct Releaser<N: Array> {
-    release: Arc<dyn Fn(Metadata<N>) -> Feedback + Send + Sync>,
-}
-
-impl<N: Array> fmt::Debug for Releaser<N> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Releaser").finish_non_exhaustive()
+#[cfg(test)]
+impl<N: Array, S: Suite> Mailbox<N, S> {
+    /// Asks the tracker for its decision and reserves a handshake under it, as a listener does
+    /// when no time passes between the two.
+    pub(crate) async fn accept(
+        &self,
+        name: N,
+        source_ip: IpAddr,
+        suite: S,
+        own: S,
+    ) -> Option<Reservation<N, S>> {
+        let decision = self.acceptable(name.clone(), source_ip).await;
+        self.listen(name, source_ip, suite, own, decision).await
     }
 }
 
-impl<N: Array> Releaser<N> {
+/// Allows releasing reservations
+#[derive(Clone, Debug)]
+pub struct Releaser<N: Array, S> {
+    sender: mailbox::Sender<Message<N, S>>,
+}
+
+impl<N: Array, S> Releaser<N, S> {
     /// Create a new releaser.
-    pub(crate) fn new<S: Suite>(sender: mailbox::Sender<Message<N, S>>) -> Self {
-        Self {
-            release: Arc::new(move |metadata| sender.enqueue(Message::Release { metadata })),
-        }
+    pub(crate) const fn new(sender: mailbox::Sender<Message<N, S>>) -> Self {
+        Self { sender }
     }
 
     /// Release a reservation.
-    pub fn release(&mut self, metadata: Metadata<N>) -> Feedback {
-        (self.release)(metadata)
+    pub fn release(&mut self, metadata: Metadata<N>, id: u64) -> Feedback {
+        self.sender.enqueue(Message::Release { metadata, id })
     }
 }
 
@@ -312,19 +359,21 @@ impl<N: Array, S: Suite> crate::AddressableManager for Oracle<N, S> {
     ///
     /// ```text
     ///   tracked sets       set 5: P -> A      set 6: P -> B
-    ///   dial P             under B, the suite of the latest set that names P
-    ///   P dials            accepted under B, or under A unless it has the V2 scheme byte of B
+    ///   dial P             under B, the suite of the latest set that names P, then under A
+    ///                      if a dial fails and set 5 names both
+    ///   P dials            accepted under B or A
     ///   set 5 evicted      a connection made under A is closed
     /// ```
     ///
-    /// The [module documentation](crate::authenticated::lookup) describes how long a suite stays
-    /// accepted and how to change suites.
+    /// The [module documentation](crate::authenticated::lookup) describes the order of the pairs
+    /// a peer is dialed under, how long a suite stays accepted, and how to change keys.
     ///
     /// A tracker compares suite values, so register a peer whose suite does not change with the
-    /// same value as before. A newer set may register a peer under the SAKE V2 scheme byte of an
-    /// older suite with a new key. A claim with that byte is then checked only under the new key.
-    /// A peer still on the older key cannot open a new connection, and its existing connection
-    /// stays while a tracked set registers the suite it was made under.
+    /// same value as before. A newer set may give a peer a new key under the SAKE V2 scheme byte
+    /// of an older suite. The peer is then accepted under either key while a tracked set
+    /// registers it, and a connection under the older key moves to the newer one. Register each
+    /// set through one registry entry created from the node's handshake, as in
+    /// `oracle.track(index, entry.peers(peers))`.
     ///
     /// Peer sets may map several names to one key, and p2p does not check this. An application
     /// that needs one name per key, or that takes keys from parties it does not trust, must check
@@ -350,8 +399,8 @@ impl<N: Array, S: Suite> crate::AddressableManager for Oracle<N, S> {
 impl<N: Array, S: Suite> crate::Blocker for Oracle<N, S> {
     type Name = N;
 
-    fn block(&mut self, public_key: Self::Name) -> Feedback {
-        self.sender.enqueue(Message::Block { public_key })
+    fn block(&mut self, peer: Self::Name) -> Feedback {
+        self.sender.enqueue(Message::Block { name: peer })
     }
 
     fn blocked(&mut self) -> BlockedSubscription<Self::Name> {

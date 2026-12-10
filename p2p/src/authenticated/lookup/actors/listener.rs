@@ -12,7 +12,7 @@ use commonware_runtime::{
     Spawner, StreamOf, spawn_cell,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
-use commonware_stream::Upgrader;
+use commonware_stream::{Admission, Upgrader};
 use commonware_utils::{
     Array, IpAddrExt, NZUsize, channel::ring, concurrency::Limiter, net::SubnetMask,
 };
@@ -143,11 +143,13 @@ where
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) {
-        // Perform handshake under one of the suites accepted for the claimed peer. Keep the
-        // claim and those suites for the log of a failed handshake.
+        // Perform handshake under one of the pairs the tracker admits for the claimed peer. The
+        // tracker keeps nothing for a claim, so this task keeps its decision and hands it back
+        // with the reservation.
         let source_ip = address.ip();
         let mut claimed = None;
         let connection = stream
@@ -157,43 +159,47 @@ where
                     let acceptable = tracker.acceptable(peer.clone(), source_ip);
                     let claimed = &mut claimed;
                     async move {
-                        let suites = acceptable.await;
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            *claimed = Some((peer, suites.clone()));
-                        }
-                        suites.into()
+                        let decision = acceptable.await;
+                        let admission = Admission::new(decision.pairs.clone());
+                        *claimed = Some((peer, decision));
+                        admission
                     }
                 },
                 raw_stream,
                 sink,
             )
             .await;
-        let (peer, suite, _, send, recv) = match connection {
+        let (peer, suite, own, send, recv) = match connection {
             Ok(connection) => connection,
             Err(err) => {
-                let (peer, suites) = claimed.unzip();
+                let (peer, decision) = claimed.unzip();
                 debug!(
                     ?err,
                     ?address,
                     ?peer,
-                    ?suites,
+                    ?decision,
                     "failed to upgrade connection"
                 );
                 return;
             }
         };
-        debug!(?peer, ?address, ?suite, "completed handshake");
+        debug!(?peer, ?address, ?suite, ?own, "completed handshake");
 
-        // Attempt to claim the connection. The tracker refuses a suite that no tracked peer set
-        // registers for the peer.
-        let Some(reservation) = tracker.listen(peer.clone(), source_ip, suite).await else {
+        // Attempt to claim the connection under the decision of this handshake. The tracker
+        // refuses a suite that no tracked peer set registers for the peer now, and a replacement
+        // if the peer no longer has the connection the decision was taken for.
+        let (_, decision) = claimed.expect("a completed handshake asked the bouncer");
+        let Some(reservation) = tracker
+            .listen(peer.clone(), source_ip, suite, own.clone(), decision)
+            .await
+        else {
             debug!(?peer, ?address, "unable to reserve connection to peer");
             return;
         };
         debug!(?peer, ?address, "reserved connection");
 
         // Start peer to handle messages
-        let _ = supervisor.spawn((send, recv), reservation);
+        let _ = supervisor.spawn((send, recv), reservation, own);
     }
 
     #[allow(clippy::type_complexity)]
@@ -205,6 +211,7 @@ where
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) -> Handle<()> {
@@ -220,6 +227,7 @@ where
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) {
@@ -340,6 +348,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authenticated::dialing::Decision;
     use commonware_actor::mailbox;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer as _,
@@ -428,11 +437,15 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
                                 sake::X25519,
                                 sake::Legacy::V1,
                                 cups::Version::V1,
-                            )]);
+                            );
+                            let _ = responder.send(Decision {
+                                live: None,
+                                pairs: vec![(suite, None)],
+                            });
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -600,11 +613,15 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
                                 sake::X25519,
                                 sake::Legacy::V1,
                                 cups::Version::V1,
-                            )]);
+                            );
+                            let _ = responder.send(Decision {
+                                live: None,
+                                pairs: vec![(suite, None)],
+                            });
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -693,11 +710,15 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
                                 sake::X25519,
                                 sake::Legacy::V1,
                                 cups::Version::V1,
-                            )]);
+                            );
+                            let _ = responder.send(Decision {
+                                live: None,
+                                pairs: vec![(suite, None)],
+                            });
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -791,11 +812,15 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
                                 sake::X25519,
                                 sake::Legacy::V1,
                                 cups::Version::V1,
-                            )]);
+                            );
+                            let _ = responder.send(Decision {
+                                live: None,
+                                pairs: vec![(suite, None)],
+                            });
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

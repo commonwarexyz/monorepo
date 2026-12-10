@@ -80,7 +80,7 @@ where
         let (tracker, tracker_mailbox, oracle) = tracker::Actor::new(
             context.child("tracker"),
             tracker::Config {
-                public_key: cfg.handshake.name(),
+                name: cfg.handshake.name(),
                 mailbox_size: cfg.mailbox_size,
                 max_peers_per_set: cfg.max_peers_per_set.get(),
                 tracked_peer_sets: cfg.tracked_peer_sets,
@@ -91,6 +91,7 @@ where
                 listener: listener_mailbox,
                 block_duration: cfg.block_duration,
             },
+            U::pairs,
         );
         let messenger = router::Messenger::unbound();
         let channels = Channels::new(messenger, cfg.max_message_size, max_retained_peers);
@@ -115,9 +116,9 @@ where
     /// # Parameters
     ///
     /// * `channel`: Unique identifier for the channel.
-    /// * `rate`: Per-peer message quota for the channel. Inbound traffic from each connected peer
-    ///   is paced independently. The returned sender applies the same quota independently to each
-    ///   recipient.
+    /// * `rate`: Message quota for the channel. Inbound traffic on each connection is paced
+    ///   independently, so a peer is paced on both of its connections while one replaces the
+    ///   other. The returned sender applies the same quota independently to each recipient.
     ///
     /// # Backpressure
     ///

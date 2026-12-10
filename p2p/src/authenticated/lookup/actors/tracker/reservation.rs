@@ -2,10 +2,11 @@ use super::Metadata;
 use crate::authenticated::lookup::actors::tracker::ingress::Releaser;
 use commonware_utils::Array;
 
-/// Reservation for a peer in the network. This is used to ensure that the peer is reserved only
-/// once, and that the reservation is released when the peer connection fails or is closed.
+/// Reservation for a connection with a peer in the network. This is used to ensure that the peer
+/// holds one connection, and one more while that connection is replaced, and that the reservation
+/// is released when the peer connection fails or is closed.
 #[derive(Debug)]
-pub struct Reservation<N: Array> {
+pub struct Reservation<N: Array, S> {
     /// Metadata about the reservation.
     metadata: Metadata<N>,
 
@@ -15,12 +16,12 @@ pub struct Reservation<N: Array> {
     /// Used to automatically notify the completion of the reservation when it is dropped.
     ///
     /// Stored as an `Option` to avoid unnecessary cloning by `take`ing the value.
-    releaser: Option<Releaser<N>>,
+    releaser: Option<Releaser<N, S>>,
 }
 
-impl<N: Array> Reservation<N> {
+impl<N: Array, S> Reservation<N, S> {
     /// Create a new reservation for a peer.
-    pub const fn new(metadata: Metadata<N>, id: u64, releaser: Releaser<N>) -> Self {
+    pub const fn new(metadata: Metadata<N>, id: u64, releaser: Releaser<N, S>) -> Self {
         Self {
             metadata,
             id,
@@ -39,12 +40,12 @@ impl<N: Array> Reservation<N> {
     }
 }
 
-impl<N: Array> Drop for Reservation<N> {
+impl<N: Array, S> Drop for Reservation<N, S> {
     fn drop(&mut self) {
         let mut releaser = self
             .releaser
             .take()
             .expect("Reservation::drop called twice");
-        releaser.release(self.metadata.clone());
+        releaser.release(self.metadata.clone(), self.id);
     }
 }

@@ -2,8 +2,11 @@ use super::{Metadata, Reservation, metrics::Metrics, record::Record};
 use crate::{
     Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
-        Suite,
-        dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, earliest},
+        Pairs, Suite,
+        dialing::{
+            ConnectResult, Decision, DialStatus, Dialable, Local, Pair, ReserveResult, Slot,
+            Status, Teardown, earliest, remember,
+        },
         lookup::actors::tracker::ingress::Releaser,
     },
     types::Address,
@@ -51,6 +54,17 @@ pub struct Config {
 pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
     context: E,
 
+    /// The name of the local node. Its record holds the suite each tracked peer set registers
+    /// for it.
+    myself: N,
+
+    /// Tells which suites can be the two suites of one connection.
+    pairs: Pairs<S>,
+
+    /// The latest suite of each protocol a peer set registered for the local node, kept after
+    /// its set is evicted. Suites that pair with each other are one protocol.
+    last: Vec<S>,
+
     /// The maximum number of peer sets to track.
     max_sets: NonZeroUsize,
 
@@ -80,7 +94,7 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
     blocked: PrioritySet<N, SystemTime>,
 
     /// The releaser for the tracker actor.
-    releaser: Releaser<N>,
+    releaser: Releaser<N, S>,
 
     /// Number of reservations granted. Used as the next reservation ID.
     reservations: u64,
@@ -91,16 +105,25 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
 
 impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E, N, S> {
     /// Create a new set of records using the given local node information.
-    pub fn init(context: E, myself: N, cfg: Config, releaser: Releaser<N>) -> Self {
+    pub fn init(
+        context: E,
+        myself: N,
+        cfg: Config,
+        releaser: Releaser<N, S>,
+        pairs: Pairs<S>,
+    ) -> Self {
         // Create the list of peers and add myself.
         let mut peers = HashMap::new();
-        peers.insert(myself, Record::myself());
+        peers.insert(myself.clone(), Record::myself());
 
         let metrics = Metrics::init(&context);
         let _ = metrics.tracked.try_set(peers.len() - 1); // Exclude self
 
         Self {
             context,
+            myself,
+            pairs,
+            last: Vec::new(),
             max_sets: cfg.max_sets,
             allow_private_ips: cfg.allow_private_ips,
             allow_dns: cfg.allow_dns,
@@ -116,29 +139,74 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         }
     }
 
-    /// Releases a peer.
-    pub fn release(&mut self, metadata: Metadata<N>) {
-        let peer = metadata.public_key();
+    /// Releases reservation `id` of a peer.
+    ///
+    /// Returns `true` if this released the peer's connection, and `false` if it released a
+    /// replacement. A replacement left behind becomes the peer's connection.
+    pub fn release(&mut self, metadata: Metadata<N>, id: u64) -> bool {
+        let peer = metadata.name();
         let Some(record) = self.peers.get_mut(peer) else {
-            return;
+            return false;
         };
-        record.release();
-        self.metrics.connected.remove_by(peer);
         self.metrics.reserved.dec();
+        if !record.release(id, matches!(metadata, Metadata::Dialer(_))) {
+            // A replacement taken by the dialer did not become the peer's connection.
+            if matches!(metadata, Metadata::Dialer(_)) {
+                self.metrics
+                    .replacement_failures
+                    .get_or_create_by(peer)
+                    .inc();
+            }
+            return false;
+        }
+        if record.status() != Status::Active {
+            self.metrics.connected.remove_by(peer);
+        }
         self.delete_if_needed(peer);
+        true
     }
 
-    /// Marks the reserved connection of a peer as connected.
+    /// Returns whether the peer's session and replacement must be closed because the peer is
+    /// blocked or not tracked, or because the connection is stale.
+    pub fn teardown(&self, peer: &N) -> Teardown {
+        if self.is_blocked(peer) {
+            return Teardown::ALL;
+        }
+        self.peers.get(peer).map_or(Teardown::ALL, Record::teardown)
+    }
+
+    /// Returns which of the peer's connections reservation `id` holds, or `None` if the peer
+    /// does not hold it.
+    pub fn slot(&self, peer: &N, id: u64) -> Option<Slot> {
+        self.peers.get(peer)?.slot(id)
+    }
+
+    /// Returns the suites of the local node, which the pairs to reach a peer under are built
+    /// from.
+    fn local(&self) -> Local<'_, S> {
+        let own = self
+            .peers
+            .get(&self.myself)
+            .map_or(&[][..], |record| record.registered());
+        Local::new(own, &self.last, self.pairs)
+    }
+
+    /// Marks the reserved connection of a peer as connected under the own suite `own` its
+    /// handshake used.
     ///
-    /// Returns [ConnectResult::Rejected] if the peer's address changed since the reservation, or if
-    /// no tracked peer set registers its suite now.
+    /// Returns [ConnectResult::Replacement] if the peer was already connected. The new
+    /// connection then replaces the old one once the old one is released. Returns
+    /// [ConnectResult::Rejected] if the peer's address changed since the reservation, or if no
+    /// tracked peer set registers its peer suite now. A replacement is not ranked again: it was
+    /// judged when it was reserved, and the listener switches to it without hearing from the
+    /// dialer again ([Sessions::connect](crate::authenticated::dialing::Sessions::connect)).
     ///
     /// # Panics
     ///
     /// Panics if the peer has no record or if the peer has no reserved connection.
-    pub fn connect(&mut self, peer: &N) -> ConnectResult {
+    pub fn connect(&mut self, peer: &N, own: S) -> ConnectResult {
         let record = self.peers.get_mut(peer).unwrap();
-        let result = record.connect();
+        let result = record.connect(own);
         if result == ConnectResult::Session {
             let _ = self
                 .metrics
@@ -197,6 +265,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             };
             record.register(index, suite.clone());
             record.increment_primary();
+            if *primary == self.myself {
+                remember(self.pairs, &mut self.last, suite);
+            }
         }
 
         // Peers in both primary and secondary are stored as primary only.
@@ -222,6 +293,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             };
             record.register(index, suite.clone());
             record.increment_secondary();
+            if *secondary == self.myself {
+                remember(self.pairs, &mut self.last, suite);
+            }
         }
         let secondary_set = Set::from_iter_dedup(
             peers
@@ -256,6 +330,14 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
                 record.unregister(removed_index);
                 self.queue_if_needs_teardown(&secondary, &mut kill_peers);
             });
+        }
+
+        // Start each peer whose dial order this registration changed again at its preferred
+        // pair. The suites of the local node are part of every order.
+        let own = self.local().own.to_vec();
+        let local = Local::new(&own, &self.last, self.pairs);
+        for record in self.peers.values_mut() {
+            record.reorder(&local);
         }
 
         Some(Set::from_iter_dedup(kill_peers))
@@ -302,37 +384,55 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
 
     /// Attempt to reserve a peer for the dialer.
     ///
-    /// Returns the reservation with the address to dial and the suite to dial it under. The suite
-    /// is the one the peer's latest peer set registers.
-    /// Returns `None` if the peer is no longer dialable or cannot be reserved. The dialer works
-    /// from a [Self::dialable] snapshot that may predate changes to the peer's record.
-    pub fn dial(&mut self, peer: &N) -> Option<(Reservation<N>, Ingress, S)> {
-        let record = self.peers.get(peer)?;
-
+    /// Returns the reservation with the address to dial and the pair to dial it under: the next candidate in
+    /// dial order ([Record::target]). That is the preferred pair first, an older pair that a
+    /// tracked set registers for both nodes after each failed dial, and for a connected peer
+    /// only a pair ahead of the one it is connected under, to replace that connection.
+    ///
+    /// Returns `None` if the peer is not dialable or cannot be reserved. The dialer works from a
+    /// [Self::dialable] snapshot that may predate changes to the peer's record.
+    pub fn dial(&mut self, peer: &N) -> Option<(Reservation<N, S>, Ingress, Pair<S>)> {
         // Only an unavailable peer is refused here because the reservation enforces the cooldown.
-        let now = self.context.current();
-        if record.dialable(now, self.allow_private_ips, self.allow_dns) == DialStatus::Unavailable {
-            return None;
-        }
+        let record = self.peers.get(peer)?;
+        let pair = record.outbound(self.allow_private_ips, self.allow_dns, &self.local())?;
         let ingress = record.ingress()?;
-        let suite = record.suite()?.clone();
-        let reservation = self.reserve(Metadata::Dialer(peer.clone()), suite.clone())?;
-        Some((reservation, ingress, suite))
+        let reservation = self.reserve(Metadata::Dialer(peer.clone()), pair.clone(), None)?;
+        Some((reservation, ingress, pair))
     }
 
-    /// Attempt to reserve a peer for the listener after a handshake under `suite`.
+    /// Attempt to reserve a peer for the listener after a handshake under `pair`, which the
+    /// listener answered under `decision` ([Self::acceptable]).
     ///
     /// Returns `Some` on success, `None` otherwise.
-    pub fn listen(&mut self, peer: &N, source_ip: IpAddr, suite: S) -> Option<Reservation<N>> {
-        // Re-check the source IP and suite when reserving. The handshake's earlier acceptability
-        // check may be stale if the peer's address changed or its suite was evicted. The
-        // reservation enforces the cooldown and counts a reservation it turns down for it.
+    pub fn listen(
+        &mut self,
+        peer: &N,
+        source_ip: IpAddr,
+        pair: Pair<S>,
+        decision: &Decision<S>,
+    ) -> Option<Reservation<N, S>> {
+        // Re-check the source IP when reserving. The handshake's earlier acceptability check may
+        // be stale if the peer's address changed. The reservation checks the peer suite and the
+        // pair under what the listener admitted before the handshake, without ranking it again.
+        // It enforces the cooldown and counts a reservation it turns down for it.
         let record = self.peers.get(peer)?;
-        if !record.acceptable(source_ip, self.bypass_ip_check) || !record.suites().contains(&suite)
-        {
+        if !record.reachable(source_ip, self.bypass_ip_check) {
             return None;
         }
-        self.reserve(Metadata::Listener(peer.clone()), suite)
+        self.reserve(Metadata::Listener(peer.clone()), pair, Some(decision))
+    }
+
+    /// Asks what the listener would be told for the peer and reserves a handshake under `pair`
+    /// under that answer, as a listener does when no time passes between the two.
+    #[cfg(test)]
+    pub fn accept(
+        &mut self,
+        peer: &N,
+        source_ip: IpAddr,
+        pair: Pair<S>,
+    ) -> Option<Reservation<N, S>> {
+        let decision = self.acceptable(peer, source_ip);
+        self.listen(peer, source_ip, pair, &decision)
     }
 
     /// Returns `true` if the peer is actively blocked (entry exists and has not expired).
@@ -407,6 +507,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     /// Returns dialable peers and the next time another peer may become dialable.
     pub fn dialable(&self) -> Dialable<N> {
         let now = self.context.current();
+        let local = self.local();
         let mut next_query_at: Option<SystemTime> = None;
         let mut peers = Vec::new();
         for (peer, record) in &self.peers {
@@ -414,7 +515,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
                 next_query_at = earliest(next_query_at, blocked_until);
                 continue;
             }
-            match record.dialable(now, self.allow_private_ips, self.allow_dns) {
+            match record.dialable(now, self.allow_private_ips, self.allow_dns, &local) {
                 DialStatus::Now => peers.push(peer.clone()),
                 DialStatus::After(t) => {
                     next_query_at = earliest(next_query_at, t);
@@ -430,20 +531,50 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         }
     }
 
-    /// Returns the suites to accept this peer under, from its latest peer set to its oldest, or
-    /// none if the peer is not acceptable (we cannot accept an incoming connection from them).
+    /// Returns what the listener is told for a claim of this peer: the pairs to accept a
+    /// connection under, most preferred first, each a suite the peer authenticates under with
+    /// the own suite it must dial, or `None` for any key the local node holds. No pair is
+    /// admitted if the peer is not acceptable (we cannot accept an incoming connection from
+    /// them).
+    ///
+    /// A claim is not authenticated, so this borrows the directory and writes nothing. The
+    /// listener keeps the decision with its handshake and hands it back with its reservation
+    /// ([Self::listen]):
+    ///
+    /// ```text
+    ///   claim of P          acceptable(&self) -> Decision        nothing written
+    ///   handshake proves P  listen(.., pair, &Decision)          reserves under the decision
+    /// ```
+    ///
+    /// If a claim wrote state, a party that only sends the name of a peer could keep the real
+    /// peer from connecting, or undo the decision taken for a handshake of that peer while it
+    /// runs.
+    ///
+    /// ```text
+    ///   peer            admitted
+    ///   -------------   -----------------------------------------------------------------
+    ///   no connection   every suite a tracked set registers for it, under any own key
+    ///   connected       exactly the candidate pairs preferred over the pair of the
+    ///                   connection, to replace it. Also each newer suite of the peer that
+    ///                   no tracked set names the local node under, under any own key.
+    ///                   None while the cooldown runs
+    /// ```
     ///
     /// Checks eligibility (peer set membership), blocked status, egress IP match (if not bypass_ip_check),
     /// and connection status.
-    pub fn acceptable(&self, peer: &N, source_ip: IpAddr) -> Vec<S> {
+    pub fn acceptable(&self, peer: &N, source_ip: IpAddr) -> Decision<S> {
+        let refused = Decision {
+            live: None,
+            pairs: Vec::new(),
+        };
         if self.is_blocked(peer) {
-            return Vec::new();
+            return refused;
         }
+        let now = self.context.current();
         self.peers
             .get(peer)
-            .filter(|record| record.acceptable(source_ip, self.bypass_ip_check))
-            .map(Record::suites)
-            .unwrap_or_default()
+            .filter(|record| record.reachable(source_ip, self.bypass_ip_check))
+            .map_or(refused, |record| record.decide(now, &self.local()))
     }
 
     /// Return egress IPs we should listen for (accept incoming connections from).
@@ -509,8 +640,13 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     /// Attempt to reserve a peer.
     ///
     /// Returns `Some(Reservation)` if the peer was successfully reserved, `None` otherwise.
-    fn reserve(&mut self, metadata: Metadata<N>, suite: S) -> Option<Reservation<N>> {
-        let peer = metadata.public_key();
+    fn reserve(
+        &mut self,
+        metadata: Metadata<N>,
+        pair: Pair<S>,
+        decision: Option<&Decision<S>>,
+    ) -> Option<Reservation<N, S>> {
+        let peer = metadata.name();
 
         // Not reservable (must be in a peer set)
         if !self.eligible(peer) {
@@ -520,7 +656,13 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         // Reserve
         let record = self.peers.get_mut(peer).unwrap();
         let id = self.reservations;
-        match record.reserve(&mut self.context, self.peer_connection_cooldown, suite) {
+        match record.reserve(
+            &mut self.context,
+            self.peer_connection_cooldown,
+            id,
+            pair,
+            decision,
+        ) {
             ReserveResult::Reserved => {
                 self.reservations += 1;
                 self.metrics.reserved.inc();
@@ -571,7 +713,10 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
 mod tests {
     use crate::{
         Ingress, TrackedPeers,
-        authenticated::lookup::actors::tracker::{directory::Directory, ingress::Message},
+        authenticated::{
+            dialing::Pair,
+            lookup::actors::tracker::{directory::Directory, ingress::Message},
+        },
         types::Address,
     };
     use commonware_actor::mailbox;
@@ -585,6 +730,15 @@ mod tests {
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
     };
+
+    /// Returns the pair of a connection the listener answered: the peer authenticated under
+    /// `suite` and the local node under the same suite.
+    fn inbound<S: Clone>(suite: S) -> Pair<S> {
+        Pair {
+            own: Some(suite.clone()),
+            peer: suite,
+        }
+    }
 
     fn addr(socket: SocketAddr) -> Address {
         Address::Symmetric(socket)
@@ -612,10 +766,10 @@ mod tests {
             .and_then(|value| value.parse::<i64>().ok())
     }
 
-    fn new_releaser<C: commonware_cryptography::PublicKey>(
+    fn new_releaser<C: commonware_cryptography::PublicKey, S: Send + 'static>(
         metrics: impl commonware_runtime::Metrics,
-    ) -> super::Releaser<C> {
-        let (tx, _rx) = mailbox::new::<Message<C, ()>>(metrics, NZUsize!(1024));
+    ) -> super::Releaser<C, S> {
+        let (tx, _rx) = mailbox::new::<Message<C, S>>(metrics, NZUsize!(1024));
         super::Releaser::new(tx)
     }
 
@@ -641,7 +795,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             let kill_peers = directory
                 .track(
@@ -714,7 +868,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             directory
                 .track(
@@ -723,9 +877,9 @@ mod tests {
                 )
                 .unwrap();
             let reservation = directory
-                .listen(&pk_1, addr_1.ip(), ())
+                .accept(&pk_1, addr_1.ip(), inbound(()))
                 .expect("peer should reserve");
-            directory.connect(&pk_1);
+            directory.connect(&pk_1, ());
 
             let kill_peers = directory
                 .track(
@@ -737,9 +891,9 @@ mod tests {
             assert_eq!(kill_peers, Set::try_from([pk_1.clone()]).unwrap());
             let record = directory.peers.get(&pk_1).unwrap();
             assert!(!record.deletable());
-            directory.release(reservation.metadata().clone());
+            directory.release(reservation.metadata().clone(), reservation.id());
             assert!(!directory.peers.contains_key(&pk_1));
-            assert_eq!(reservation.metadata().public_key(), &pk_1);
+            assert_eq!(reservation.metadata().name(), &pk_1);
         });
     }
 
@@ -769,7 +923,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             assert!(
                 directory
@@ -843,6 +997,7 @@ mod tests {
                 my_pk.clone(),
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             directory.track(
@@ -961,6 +1116,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             directory
@@ -1021,7 +1177,7 @@ mod tests {
         runtime.start(|context| async move {
             // Same pk in primary and secondary maps; deduplicated as primary only.
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             let kill_peers = directory
                 .track(
@@ -1075,7 +1231,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             // Index 0: X is primary, Y is secondary.
             directory
@@ -1164,7 +1320,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             let initial_kill = directory
                 .track(
@@ -1174,9 +1330,9 @@ mod tests {
                 .unwrap();
             assert!(initial_kill.is_empty());
             let reservation = directory
-                .listen(&pk_1, old_addr.ip(), ())
+                .accept(&pk_1, old_addr.ip(), inbound(()))
                 .expect("peer should reserve");
-            directory.connect(&pk_1);
+            directory.connect(&pk_1, ());
 
             let kill_peers = directory
                 .track(
@@ -1199,7 +1355,7 @@ mod tests {
                 Some(Ingress::Socket(new_addr))
             );
             assert_eq!(directory.all().primary, [pk_1.clone()].try_into().unwrap());
-            directory.release(reservation.metadata().clone());
+            directory.release(reservation.metadata().clone(), reservation.id());
             assert_eq!(directory.dialable().peers, vec![pk_1.clone()]);
             assert_eq!(directory.dial(&pk_1).unwrap().1, Ingress::Socket(new_addr));
             assert!(directory.listenable().contains(&new_addr.ip()));
@@ -1234,7 +1390,7 @@ mod tests {
         runtime.start(|context| async move {
             // pk_overlap: primary in set 0 (address addr_overlap_p), secondary in set 1 (addr_overlap_s).
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             assert!(
                 directory
@@ -1306,6 +1462,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
             directory
                 .track(
@@ -1315,10 +1472,10 @@ mod tests {
                 .unwrap();
 
             let _reservation = directory
-                .listen(&pk_1, addr_1.ip(), ())
+                .accept(&pk_1, addr_1.ip(), inbound(()))
                 .expect("peer should reserve");
             let connected_at: i64 = context.current().epoch_millis().try_into().unwrap();
-            directory.connect(&pk_1);
+            directory.connect(&pk_1, ());
 
             context.sleep(Duration::from_secs(5)).await;
 
@@ -1328,13 +1485,96 @@ mod tests {
                 Some(connected_at)
             );
 
-            directory.release(super::Metadata::Listener(pk_1.clone()));
+            directory.release(super::Metadata::Listener(pk_1.clone()), _reservation.id());
 
             let metrics = context.encode();
             assert_eq!(
                 metric_value(&metrics, "directory_connected", &pk_1.to_string()),
                 None
             );
+        });
+    }
+
+    /// Checks that the replacement failures of a peer count only the replacements we dialed that
+    /// were released while the peer kept its connection.
+    #[test]
+    fn test_replacement_failures_metric_counts_released_replacement_dials() {
+        let runtime = deterministic::Runner::default();
+        let my_pk = ed25519::PrivateKey::from_seed(0).public_key();
+        let cooldown = Duration::from_millis(100);
+        let config = super::Config {
+            allow_private_ips: true,
+            allow_dns: true,
+            bypass_ip_check: false,
+            max_sets: NZUsize!(2),
+            peer_connection_cooldown: cooldown,
+            block_duration: Duration::from_secs(100),
+        };
+
+        let pk_1 = ed25519::PrivateKey::from_seed(1).public_key();
+        let addr_1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1235);
+
+        runtime.start(|context| async move {
+            let mut directory = Directory::<_, _, u8>::init(
+                context.child("directory"),
+                my_pk,
+                config,
+                new_releaser(context.child("releaser")),
+                |_, _| true,
+            );
+            let suited = |suite: u8| {
+                let peers: Map<_, _> = [(pk_1.clone(), addr(addr_1))].try_into().unwrap();
+                TrackedPeers::from(peers).map(|_, address| (address, suite))
+            };
+            let failures = || {
+                metric_value(
+                    &context.encode(),
+                    "directory_replacement_failures_total",
+                    &pk_1.to_string(),
+                )
+            };
+
+            // A dial released while the peer has no connection is not a replacement.
+            directory.track(0, suited(1)).unwrap();
+            let (first, _, _) = directory.dial(&pk_1).expect("peer must reserve");
+            assert!(directory.release(first.metadata().clone(), first.id()));
+            assert_eq!(failures(), None);
+
+            // Dial the peer under suite 1 and connect.
+            context.sleep(cooldown * 2).await;
+            let (old, _, _) = directory.dial(&pk_1).expect("peer must reserve");
+            assert_eq!(directory.connect(&pk_1, 0), super::ConnectResult::Session);
+
+            // A replacement we dialed under suite 2 is released next to the connection.
+            directory.track(1, suited(2)).unwrap();
+            context.sleep(cooldown * 2).await;
+            let (failed, _, suite) = directory
+                .dial(&pk_1)
+                .expect("peer must reserve a replacement");
+            assert_eq!(suite.peer, 2);
+            assert!(!directory.release(failed.metadata().clone(), failed.id()));
+            assert_eq!(failures(), Some(1));
+
+            // A replacement the peer dialed is released next to the connection.
+            context.sleep(cooldown * 2).await;
+            let inbound = directory
+                .accept(&pk_1, addr_1.ip(), inbound(2))
+                .expect("peer must reserve a replacement");
+            assert!(!directory.release(inbound.metadata().clone(), inbound.id()));
+            assert_eq!(failures(), Some(1));
+
+            // A replacement we dialed becomes the connection and is released as one.
+            context.sleep(cooldown * 2).await;
+            let (new, _, _) = directory
+                .dial(&pk_1)
+                .expect("peer must reserve a replacement");
+            assert_eq!(
+                directory.connect(&pk_1, 0),
+                super::ConnectResult::Replacement
+            );
+            assert!(directory.release(old.metadata().clone(), old.id()));
+            assert!(directory.release(new.metadata().clone(), new.id()));
+            assert_eq!(failures(), Some(1));
         });
     }
 
@@ -1362,6 +1602,7 @@ mod tests {
                 my_pk.clone(),
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             directory.track(
@@ -1451,7 +1692,8 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk.clone(), config, releaser);
+            let mut directory =
+                Directory::init(context, my_pk.clone(), config, releaser, |_, _| true);
 
             // Add set with asymmetric addresses
             let kill_peers = directory
@@ -1547,7 +1789,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             // Add set with both socket and DNS addresses
             let kill_peers = directory
@@ -1611,7 +1853,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             // Add set with both public and private egress IPs
             let kill_peers = directory
@@ -1677,6 +1919,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Add both peers with the same IP
@@ -1741,6 +1984,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             directory.track(
@@ -1828,6 +2072,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Initially no blocked peers
@@ -1920,6 +2165,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Add all peers
@@ -1980,6 +2226,7 @@ mod tests {
                 my_pk.clone(),
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Blocking myself should be ignored (Myself is unblockable)
@@ -2024,6 +2271,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Block a peer that doesn't exist yet
@@ -2113,6 +2361,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Register a peer
@@ -2191,6 +2440,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Add peer to a set
@@ -2248,6 +2498,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
             directory.track(
                 0,
@@ -2258,8 +2509,9 @@ mod tests {
             let reservation = directory.dial(&pk_1).expect("first dial should succeed");
 
             // Release the reservation.
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(super::Metadata::Dialer(pk_1.clone()));
+            directory.release(super::Metadata::Dialer(pk_1.clone()), id);
 
             // Immediate re-dial is rate-limited.
             assert!(
@@ -2274,7 +2526,7 @@ mod tests {
             // After the jitter window (up to 2x interval), peer becomes dialable again.
             context.sleep(cooldown * 2).await;
             assert!(directory.dialable().peers.contains(&pk_1));
-            let (_reservation, ingress, ()) = directory
+            let (_reservation, ingress, _) = directory
                 .dial(&pk_1)
                 .expect("should succeed after interval");
             assert_eq!(ingress, Ingress::Socket(addr_1));
@@ -2303,6 +2555,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
             directory.track(
                 0,
@@ -2312,8 +2565,9 @@ mod tests {
             // Reserve and release.
             let reservation = directory.dial(&pk_1).expect("first dial should succeed");
             let reserved_at = context.current();
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(super::Metadata::Dialer(pk_1.clone()));
+            directory.release(super::Metadata::Dialer(pk_1.clone()), id);
 
             // next_query_at reflects the jittered next_dial_at (between 1x and 2x interval).
             let interval = cooldown;
@@ -2345,6 +2599,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             let dialable = directory.dialable();
@@ -2375,6 +2630,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
             directory.track(
                 0,
@@ -2416,6 +2672,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
             directory.track(
                 0,
@@ -2468,6 +2725,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
             directory.track(
                 0,
@@ -2515,6 +2773,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Add peer to a set
@@ -2525,7 +2784,7 @@ mod tests {
 
             // Peer should be acceptable before blocking
             assert!(
-                !directory.acceptable(&pk_1, addr_1.ip()).is_empty(),
+                !directory.acceptable(&pk_1, addr_1.ip()).peer().is_empty(),
                 "Peer should be acceptable before blocking"
             );
 
@@ -2534,7 +2793,7 @@ mod tests {
 
             // Peer should NOT be acceptable while blocked
             assert!(
-                directory.acceptable(&pk_1, addr_1.ip()).is_empty(),
+                directory.acceptable(&pk_1, addr_1.ip()).peer().is_empty(),
                 "Blocked peer should not be acceptable"
             );
 
@@ -2544,7 +2803,7 @@ mod tests {
 
             // Peer should be acceptable again after unblock
             assert!(
-                !directory.acceptable(&pk_1, addr_1.ip()).is_empty(),
+                !directory.acceptable(&pk_1, addr_1.ip()).peer().is_empty(),
                 "Peer should be acceptable after unblock"
             );
         });
@@ -2572,6 +2831,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Add peer to a set
@@ -2629,6 +2889,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             // Add peer to a set
@@ -2683,7 +2944,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             directory.track(
                 0,
@@ -2722,7 +2983,8 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(context, my_pk, config, releaser);
+            let mut directory =
+                Directory::<_, _, ()>::init(context, my_pk, config, releaser, |_, _| true);
 
             let success = directory.overwrite(&pk_1, addr(addr_1));
             assert!(!success);
@@ -2750,7 +3012,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             directory.track(
                 0,
@@ -2790,6 +3052,7 @@ mod tests {
                 my_pk,
                 config,
                 new_releaser(context.child("releaser")),
+                |_, _| true,
             );
 
             directory.track(
@@ -2834,7 +3097,7 @@ mod tests {
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
             let mut directory =
-                Directory::<_, _, ()>::init(context, my_pk.clone(), config, releaser);
+                Directory::<_, _, ()>::init(context, my_pk.clone(), config, releaser, |_, _| true);
 
             let success = directory.overwrite(&my_pk, addr(addr_1));
             assert!(!success);
@@ -2859,7 +3122,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
 
             directory.track(
                 0,
@@ -2904,7 +3167,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
             directory.track(0, primary([(pk.clone(), addr(socket))].try_into().unwrap()));
 
             // The dialer queues peers from a dialable snapshot and reserves them later.
@@ -2915,7 +3178,7 @@ mod tests {
             assert!(directory.dialable().peers.is_empty());
 
             // A reservation must not hand the dialer an ingress that DNS policy forbids.
-            let dialed = directory.dial(&pk).map(|(_, ingress, ())| ingress);
+            let dialed = directory.dial(&pk).map(|(_, ingress, _)| ingress);
             assert_eq!(dialed, None, "dial returned a disallowed DNS ingress");
         });
     }
@@ -2938,12 +3201,376 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::init(context, my_pk, config, releaser);
+            let mut directory = Directory::init(context, my_pk, config, releaser, |_, _| true);
             directory.track(0, primary([(pk.clone(), addr(socket))].try_into().unwrap()));
 
             // An effectively permanent block must not overflow the expiry time.
             assert!(directory.block(&pk));
             assert!(!directory.eligible(&pk));
         });
+    }
+
+    /// Cooldown of the directories of [suited_directory].
+    const SUITED_COOLDOWN: Duration = Duration::from_millis(100);
+
+    /// Returns the directory of the local node at seed 0 with `u8` suites that all pair, which
+    /// tracks `max_sets` peer sets.
+    fn suited_directory(
+        context: &deterministic::Context,
+        max_sets: usize,
+    ) -> Directory<deterministic::Context, ed25519::PublicKey, u8> {
+        let config = super::Config {
+            allow_private_ips: true,
+            allow_dns: true,
+            bypass_ip_check: false,
+            max_sets: std::num::NonZeroUsize::new(max_sets).unwrap(),
+            peer_connection_cooldown: SUITED_COOLDOWN,
+            block_duration: Duration::from_secs(100),
+        };
+        Directory::init(
+            context.child("directory"),
+            ed25519::PrivateKey::from_seed(0).public_key(),
+            config,
+            new_releaser(context.child("releaser")),
+            |_, _| true,
+        )
+    }
+
+    /// The peer of [suited_directory] tests and its address.
+    fn suited_peer() -> (ed25519::PublicKey, SocketAddr) {
+        (
+            ed25519::PrivateKey::from_seed(1).public_key(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1235),
+        )
+    }
+
+    /// Returns a peer set that registers the local node under `own` and the peer under
+    /// `suite`, each if given.
+    fn pairing(
+        own: Option<u8>,
+        suite: Option<u8>,
+    ) -> TrackedPeers<Map<ed25519::PublicKey, (Address, u8)>> {
+        let (peer, socket) = suited_peer();
+        let local = (
+            ed25519::PrivateKey::from_seed(0).public_key(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234),
+        );
+        let members: Vec<_> = [(local, own), ((peer, socket), suite)]
+            .into_iter()
+            .filter_map(|((key, socket), suite)| suite.map(|suite| (key, (addr(socket), suite))))
+            .collect();
+        TrackedPeers::from(Map::try_from(members).unwrap())
+    }
+
+    /// Connects the peer of [suited_directory] as the listener under own suite `own` and peer
+    /// suite `suite`, and returns the reservation.
+    fn listened(
+        directory: &mut Directory<deterministic::Context, ed25519::PublicKey, u8>,
+        own: u8,
+        suite: u8,
+    ) -> super::Reservation<ed25519::PublicKey, u8> {
+        let (peer, socket) = suited_peer();
+        let pair = Pair {
+            own: Some(own),
+            peer: suite,
+        };
+        let reservation = directory
+            .accept(&peer, socket.ip(), pair)
+            .expect("peer must reserve");
+        assert_ne!(
+            directory.connect(&peer, own),
+            super::ConnectResult::Rejected
+        );
+        reservation
+    }
+
+    /// Checks that evicting the set that registered only the own suite of a link closes nothing,
+    /// and that a link whose own suite no tracked set registers is never dialed again, whatever
+    /// own suite it runs under. The last own suite a set registered only chooses a dial's key.
+    #[test]
+    fn test_own_suite_eviction_closes_nothing_and_leaves_nothing_to_dial() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 2);
+            let (peer, _) = suited_peer();
+
+            // Set 0 names both under suite 1 and set 1 names the peer alone. Link under (1, 1).
+            directory.track(0, pairing(Some(1), Some(1))).unwrap();
+            directory.track(1, pairing(None, Some(1))).unwrap();
+            let _link = listened(&mut directory, 1, 1);
+            assert!(directory.dialable().peers.is_empty());
+
+            // Set 2 evicts set 0, the only one that registered the own suite. Nothing closes and
+            // the peer is not dialable.
+            let killed = directory.track(2, pairing(None, Some(1))).unwrap();
+            assert!(killed.is_empty());
+            assert!(!directory.teardown(&peer).any());
+            assert!(directory.dialable().peers.is_empty());
+            assert!(directory.dial(&peer).is_none());
+
+            // A link under another own key ranks the same: nothing is ahead of it.
+            let mut directory = suited_directory(&context, 2);
+            directory.track(0, pairing(None, Some(1))).unwrap();
+            let _link = listened(&mut directory, 7, 1);
+            context.sleep(SUITED_COOLDOWN * 2).await;
+            assert!(directory.dialable().peers.is_empty());
+            assert!(
+                directory
+                    .acceptable(&peer, suited_peer().1.ip())
+                    .pairs
+                    .is_empty()
+            );
+        });
+    }
+
+    /// Checks that a claim changes nothing: a failed dial moves the next dial to the older pair
+    /// although claims of the peer arrived before it and while it was reserved, from the peer's
+    /// address and from another. The same dials without claims see the same pairs, the same
+    /// dialable peers and the same metrics. A claim from another address admits nothing.
+    #[test]
+    fn test_claims_change_nothing() {
+        let run = |claims: bool| {
+            deterministic::Runner::default().start(|context| async move {
+                let mut directory = suited_directory(&context, 4);
+                let (peer, socket) = suited_peer();
+                let elsewhere = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+                directory.track(0, pairing(Some(1), Some(1))).unwrap();
+                directory.track(1, pairing(Some(2), Some(2))).unwrap();
+
+                // The peer claims from another address and from its own. Neither changes
+                // anything, and only the claim from its own address may admit a pair.
+                let claim =
+                    |directory: &Directory<deterministic::Context, ed25519::PublicKey, u8>| {
+                        if claims {
+                            assert!(directory.acceptable(&peer, elsewhere).pairs.is_empty());
+                            let _ = directory.acceptable(&peer, socket.ip());
+                        }
+                    };
+
+                // A dial fails. Claims arrive before it and while it is reserved.
+                let mut seen = Vec::new();
+                claim(&directory);
+                seen.push(format!("dialable {:?}", directory.dialable().peers));
+                let (reservation, _, pair) = directory.dial(&peer).expect("peer must reserve");
+                claim(&directory);
+                seen.push(format!("dial {pair:?}"));
+                assert!(directory.release(reservation.metadata().clone(), reservation.id()));
+                context.sleep(SUITED_COOLDOWN * 2).await;
+
+                // The next dial connects. A claim from the peer's address then admits the pair
+                // ahead of it, and one from another address admits nothing.
+                claim(&directory);
+                let (reservation, _, pair) = directory.dial(&peer).expect("peer must reserve");
+                seen.push(format!("dial {pair:?}"));
+                claim(&directory);
+                assert_eq!(directory.connect(&peer, 1), super::ConnectResult::Session);
+                context.sleep(SUITED_COOLDOWN * 2).await;
+                claim(&directory);
+                assert_eq!(
+                    directory.acceptable(&peer, socket.ip()).pairs,
+                    [(2, Some(2))]
+                );
+                assert!(directory.acceptable(&peer, elsewhere).pairs.is_empty());
+                seen.push(format!("dialable {:?}", directory.dialable().peers));
+                drop(reservation);
+                (seen, context.encode())
+            })
+        };
+        let (quiet, quiet_metrics) = run(false);
+        let (claimed, claimed_metrics) = run(true);
+        assert_eq!(quiet, claimed);
+        assert_eq!(quiet_metrics, claimed_metrics);
+
+        // The failed dial moved the next one to the older pair, and the connection under it
+        // leaves the preferred pair to dial as its replacement.
+        let (peer, _) = suited_peer();
+        let dial = |own: u8, suite: u8| {
+            format!(
+                "dial {:?}",
+                Pair {
+                    own: Some(own),
+                    peer: suite
+                }
+            )
+        };
+        let dialable = format!("dialable {:?}", vec![peer]);
+        assert_eq!(quiet, [dialable.clone(), dial(2, 2), dial(1, 1), dialable]);
+    }
+
+    /// Checks that a registration that changes the dial order returns the next dial to the
+    /// preferred pair, also when a second registration before that dial changes the order back.
+    ///
+    /// ```text
+    ///   sets 0, 1     candidates (2, 2) (1, 1)     the dial of (2, 2) fails
+    ///   set 2         candidates (1, 1) (2, 2)
+    ///   set 3         candidates (2, 2) (1, 1)     the next dial is (2, 2)
+    /// ```
+    #[test]
+    fn test_dial_order_restarts_although_a_second_registration_restores_it() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 4);
+            let (peer, _) = suited_peer();
+            let newer = Pair {
+                own: Some(2),
+                peer: 2,
+            };
+            directory.track(0, pairing(Some(1), Some(1))).unwrap();
+            directory.track(1, pairing(Some(2), Some(2))).unwrap();
+
+            // The dial of the preferred pair fails, so the older pair is next.
+            let (failed, _, pair) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(pair, newer);
+            assert!(directory.release(failed.metadata().clone(), failed.id()));
+
+            // Two sets arrive during the cooldown. The first prefers the older pair and the
+            // second the newer one again.
+            directory.track(2, pairing(Some(1), Some(1))).unwrap();
+            directory.track(3, pairing(Some(2), Some(2))).unwrap();
+            context.sleep(SUITED_COOLDOWN * 2).await;
+            let (_reservation, _, pair) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(pair, newer);
+        });
+    }
+
+    /// Checks what a node that no tracked set names admits from a peer that is one set behind.
+    /// The link runs under the oldest suite of the peer. The peer dials under its middle suite,
+    /// which is ahead of the link, and is admitted under any own key. Once the link runs under
+    /// the middle suite, the oldest suite cannot replace it.
+    ///
+    /// ```text
+    ///   suites of the peer   12   11   10     sets 2, 1, 0. No set names the local node
+    ///   link (7, 10)         admits 12 and 11 under any own key
+    ///   link (7, 11)         admits 12
+    /// ```
+    #[test]
+    fn test_node_no_set_names_admits_an_intermediate_peer_suite() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 3);
+            let (peer, socket) = suited_peer();
+            let under = |suite: u8| Pair {
+                own: Some(7),
+                peer: suite,
+            };
+
+            // The peer connects under its oldest suite. Two newer sets follow.
+            directory.track(0, pairing(None, Some(10))).unwrap();
+            let old = listened(&mut directory, 7, 10);
+            directory.track(1, pairing(None, Some(11))).unwrap();
+            directory.track(2, pairing(None, Some(12))).unwrap();
+            context.sleep(SUITED_COOLDOWN * 2).await;
+
+            // The peer has learned set 1 only and dials under suite 11.
+            let decision = directory.acceptable(&peer, socket.ip());
+            assert_eq!(decision.pairs, [(12, None), (11, None)]);
+            let _replacement = directory
+                .listen(&peer, socket.ip(), under(11), &decision)
+                .expect("the suite ahead of the link must reserve");
+            assert_eq!(
+                directory.connect(&peer, 7),
+                super::ConnectResult::Replacement
+            );
+            assert!(directory.release(old.metadata().clone(), old.id()));
+            context.sleep(SUITED_COOLDOWN * 2).await;
+
+            // Only the newest suite is ahead of the link now. The oldest cannot replace it.
+            let decision = directory.acceptable(&peer, socket.ip());
+            assert_eq!(decision.pairs, [(12, None)]);
+            assert!(
+                directory
+                    .listen(&peer, socket.ip(), under(10), &decision)
+                    .is_none()
+            );
+        });
+    }
+
+    /// Checks that the decision of a claim belongs to its handshake. The listener admitted a
+    /// replacement of the link, then a set ranks the link ahead again and a second claim with
+    /// the same name admits nothing. The handshake of the second claim is refused, and the one of
+    /// the first is reserved and connects as the replacement.
+    #[test]
+    fn test_second_claim_does_not_undo_an_admitted_replacement() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 4);
+            let (peer, socket) = suited_peer();
+
+            // Sets 0 and 1 rank (2, 2) ahead of the link under (1, 1). The first claim admits it.
+            directory.track(0, pairing(Some(1), Some(1))).unwrap();
+            let _link = listened(&mut directory, 1, 1);
+            directory.track(1, pairing(Some(2), Some(2))).unwrap();
+            context.sleep(SUITED_COOLDOWN * 2).await;
+            let first = directory.acceptable(&peer, socket.ip());
+            assert_eq!(first.pairs, [(2, Some(2))]);
+
+            // Set 2 makes (1, 1) preferred again before the reservation. A second claim with the
+            // same name admits nothing.
+            directory.track(2, pairing(Some(1), Some(1))).unwrap();
+            let second = directory.acceptable(&peer, socket.ip());
+            assert!(second.pairs.is_empty());
+
+            // Each handshake is reserved under its own decision.
+            let pair = Pair {
+                own: Some(2),
+                peer: 2,
+            };
+            assert!(
+                directory
+                    .listen(&peer, socket.ip(), pair.clone(), &second)
+                    .is_none()
+            );
+            let reservation = directory
+                .listen(&peer, socket.ip(), pair, &first)
+                .expect("the first handshake must reserve");
+            assert_eq!(
+                directory.slot(&peer, reservation.id()),
+                Some(super::Slot::Replacement)
+            );
+            assert_eq!(
+                directory.connect(&peer, 2),
+                super::ConnectResult::Replacement
+            );
+        });
+    }
+
+    /// Checks a replacement the listener admitted after the peer's connection changed: refused
+    /// if a dial under the same pair became the session, and reserved as the session if the old
+    /// one closed and none took its place.
+    #[test]
+    fn test_admitted_replacement_depends_on_the_connection_it_replaces() {
+        for reconnected in [true, false] {
+            deterministic::Runner::default().start(|context| async move {
+                let mut directory = suited_directory(&context, 4);
+                let (peer, socket) = suited_peer();
+                directory.track(0, pairing(Some(1), Some(1))).unwrap();
+                let link = listened(&mut directory, 1, 1);
+                directory.track(1, pairing(Some(2), Some(2))).unwrap();
+                context.sleep(SUITED_COOLDOWN * 2).await;
+                let decision = directory.acceptable(&peer, socket.ip());
+                assert_eq!(decision.pairs, [(2, Some(2))]);
+
+                // The link closes, and a dial under (2, 2) may take its place.
+                assert!(directory.release(link.metadata().clone(), link.id()));
+                context.sleep(SUITED_COOLDOWN * 2).await;
+                let _session = reconnected.then(|| {
+                    let (session, _, pair) = directory.dial(&peer).expect("peer must reserve");
+                    assert_eq!((pair.own, pair.peer), (Some(2), 2));
+                    assert_eq!(directory.connect(&peer, 2), super::ConnectResult::Session);
+                    session
+                });
+                context.sleep(SUITED_COOLDOWN * 2).await;
+
+                // The admitted handshake reserves the peer only if no session replaced the link.
+                let pair = Pair {
+                    own: Some(2),
+                    peer: 2,
+                };
+                let reservation = directory.listen(&peer, socket.ip(), pair, &decision);
+                assert_eq!(reservation.is_none(), reconnected);
+                if let Some(reservation) = reservation {
+                    assert_eq!(
+                        directory.slot(&peer, reservation.id()),
+                        Some(super::Slot::Session)
+                    );
+                }
+            });
+        }
     }
 }

@@ -19,7 +19,7 @@ use rand_core::CryptoRng;
 use std::num::NonZeroUsize;
 use tracing::debug;
 
-pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array> {
+pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array, T> {
     context: ContextCell<E>,
 
     mailbox_size: NonZeroUsize,
@@ -27,15 +27,17 @@ pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receive
     ping_frequency: std::time::Duration,
     max_message_size: u32,
 
-    receiver: mailbox::UnreliableReceiver<Message<S, R, N>>,
+    receiver: mailbox::UnreliableReceiver<Message<S, R, N, T>>,
 
     sent_messages: CounterFamily<metrics::Message<N>>,
     received_messages: CounterFamily<metrics::Message<N>>,
     rate_limited: CounterFamily<metrics::Message<N>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array> Actor<E, S, R, N> {
-    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<Message<S, R, N>>) {
+impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array, T: Suite>
+    Actor<E, S, R, N, T>
+{
+    pub fn new(context: E, cfg: Config) -> (Self, Mailbox<Message<S, R, N, T>>) {
         let sent_messages = context.family("messages_sent", "messages sent");
         let received_messages = context.family("messages_received", "messages received");
         let rate_limited = context.family("messages_rate_limited", "messages rate limited");
@@ -57,7 +59,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
         )
     }
 
-    pub fn start<T: Suite>(
+    pub fn start(
         mut self,
         tracker: tracker::Mailbox<N, T>,
         router: router::Mailbox<N>,
@@ -65,7 +67,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
         spawn_cell!(self.context, self.run(tracker, router))
     }
 
-    async fn run<T: Suite>(mut self, tracker: tracker::Mailbox<N, T>, router: router::Mailbox<N>) {
+    async fn run(mut self, tracker: tracker::Mailbox<N, T>, router: router::Mailbox<N>) {
         select_loop! {
             self.context,
             on_stopped => {
@@ -78,6 +80,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                 match msg {
                     Message::Spawn {
                         peer,
+                        own,
                         connection,
                         reservation,
                     } => {
@@ -106,7 +109,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                             );
 
                             // Register peer with tracker before making it routable
-                            if !tracker.connect(peer.clone(), peer_mailbox).await {
+                            if !tracker.connect(peer.clone(), own, peer_mailbox).await {
                                 debug!(?peer, "tracker refused connection");
                                 drop(reservation);
                                 return;
@@ -124,6 +127,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array>
                                 debug!(?peer, "router shut down during peer setup");
                                 return;
                             };
+
+                            // Let the tracker close the connection this one replaces, now that
+                            // the router has installed this one
+                            let _ = tracker.routed(peer.clone(), connection_id);
 
                             // Run peer
                             let result = peer_actor.run(peer.clone(), connection, channels).await;
@@ -198,7 +205,7 @@ mod tests {
         address: SocketAddr,
         tracker: tracker::Mailbox<PublicKey, u8>,
         oracle: tracker::Oracle<PublicKey, u8>,
-        spawner: Mailbox<Message<Silent, Silent, PublicKey>>,
+        spawner: Mailbox<Message<Silent, Silent, PublicKey, u8>>,
         /// The spawner's task. Stopping it stops the tasks of its connections.
         spawner_task: Handle<()>,
         router: mailbox::UnreliableReceiver<router::Message<PublicKey>>,
@@ -213,7 +220,7 @@ mod tests {
             let (actor, tracker, oracle) = tracker::Actor::new(
                 context.child("tracker"),
                 tracker::Config {
-                    public_key: PrivateKey::from_seed(0).public_key(),
+                    name: PrivateKey::from_seed(0).public_key(),
                     mailbox_size: NZUsize!(16),
                     max_peers_per_set: 16,
                     tracked_peer_sets: NZUsize!(2),
@@ -224,6 +231,7 @@ mod tests {
                     listener,
                     block_duration: Duration::from_secs(100),
                 },
+                |_, _| true,
             );
             actor.start();
             let (router_sender, router) =
@@ -262,16 +270,18 @@ mod tests {
         }
 
         /// Reserves a connection the peer dials under `suite`.
-        async fn listen(&self, suite: u8) -> Option<tracker::Reservation<PublicKey>> {
+        async fn listen(&self, suite: u8) -> Option<tracker::Reservation<PublicKey, u8>> {
             let ip = self.address.ip();
-            self.tracker.listen(self.peer.clone(), ip, suite).await
+            self.tracker
+                .accept(self.peer.clone(), ip, suite, suite)
+                .await
         }
 
         /// Reserves a connection under `suite` and hands it to the spawner.
         async fn spawn(&mut self, suite: u8) {
             let reservation = self.listen(suite).await.expect("peer must reserve");
             assert_eq!(
-                self.spawner.spawn((Silent, Silent), reservation),
+                self.spawner.spawn((Silent, Silent), reservation, suite),
                 Unreliable::new(Feedback::Ok)
             );
         }
@@ -311,6 +321,18 @@ mod tests {
                 _ => panic!("expected the router to be told connection {id} is released"),
             }
         }
+
+        /// Connects the peer under suite 1 and registers suite 2 for it, so that a connection
+        /// under suite 2 replaces this one. Returns the id of the connection.
+        async fn connect_then_prefer(&mut self) -> u64 {
+            self.register(0, 1);
+            self.spawn(1).await;
+            let (id, channels) = self.ready().await;
+            let _ = channels.send(answer());
+            self.register(1, 2);
+            self.context.sleep(COOLDOWN).await;
+            id
+        }
     }
 
     /// Returns the channels a router answers a ready connection with.
@@ -332,7 +354,7 @@ mod tests {
             harness.register(1, 2);
             harness.register(2, 2);
             assert_eq!(
-                harness.spawner.spawn((Silent, Silent), reservation),
+                harness.spawner.spawn((Silent, Silent), reservation, 0),
                 Unreliable::new(Feedback::Ok)
             );
 
@@ -343,6 +365,42 @@ mod tests {
                 "a refused connection must not be routed"
             );
             assert!(harness.listen(2).await.is_some());
+        });
+    }
+
+    /// Checks that a replacement closes the old connection only once the router answers that it
+    /// installed the new one, so the router always holds a connection to the peer:
+    ///
+    /// ```text
+    ///   router told       connections of the peer
+    ///   Ready(old)        old
+    ///   Ready(new)        old, new
+    ///   Release(old)      new
+    /// ```
+    #[test]
+    fn test_replacement_closes_old_connection_once_routed() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(&context);
+            let old = harness.connect_then_prefer().await;
+
+            // Connect a replacement. Until the router answers, the old connection stays open.
+            harness.spawn(2).await;
+            let (new, channels) = harness.ready().await;
+            assert!(new > old, "the replacement must hold a greater id");
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(
+                harness.router.try_recv().is_err(),
+                "the old connection must stay open until the router installs the new one"
+            );
+
+            // Once the router answers, the old connection closes and the new one stays.
+            let _ = channels.send(answer());
+            harness.released(old).await;
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(
+                harness.router.try_recv().is_err(),
+                "connection {new} must stay open"
+            );
         });
     }
 
@@ -402,6 +460,89 @@ mod tests {
             harness.spawn(1).await;
             let (second, _channels) = harness.ready().await;
             assert!(second > first, "a later connection must hold a greater id");
+        });
+    }
+
+    /// Checks that a replacement the tracker revokes while the router has not answered for it
+    /// does not close the old connection, which stays routed.
+    #[test]
+    fn test_revoked_replacement_keeps_old_connection() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(&context);
+            let old = harness.connect_then_prefer().await;
+
+            // Connect a replacement and hold the router's answer.
+            harness.spawn(2).await;
+            let (new, channels) = harness.ready().await;
+            assert!(new > old, "the replacement must hold a greater id");
+
+            // Register sets that evict suite 2 and keep suite 1, so the tracker revokes the
+            // replacement. A request on the same queue returns once the tracker has handled them.
+            harness.register(2, 1);
+            harness.register(3, 1);
+            let _ = harness.tracker.dialable().await;
+
+            // Once the router answers, the replacement closes and the old connection stays.
+            let _ = channels.send(answer());
+            harness.released(new).await;
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(
+                harness.router.try_recv().is_err(),
+                "the old connection must stay open"
+            );
+        });
+    }
+
+    /// Checks that a replacement the tracker refuses leaves the old connection open, is never
+    /// routed, and releases its reservation.
+    #[test]
+    fn test_refused_replacement_keeps_old_connection() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(&context);
+            harness.connect_then_prefer().await;
+
+            // Reserve a replacement under suite 2, then register sets that evict suite 2 and keep
+            // suite 1. The tracker refuses the replacement once it connects.
+            let reservation = harness.listen(2).await.expect("peer must reserve");
+            harness.register(2, 1);
+            harness.register(3, 3);
+            assert_eq!(
+                harness.spawner.spawn((Silent, Silent), reservation, 0),
+                Unreliable::new(Feedback::Ok)
+            );
+
+            // The router hears nothing, and the peer may be replaced again.
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(
+                harness.router.try_recv().is_err(),
+                "a refused replacement must not be routed nor close the old connection"
+            );
+            assert!(harness.listen(3).await.is_some());
+        });
+    }
+
+    /// Checks that a replacement the router does not take leaves the old connection open and
+    /// releases its reservation.
+    #[test]
+    fn test_unrouted_replacement_keeps_old_connection() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(&context);
+            harness.connect_then_prefer().await;
+
+            // The router goes away before it answers for the replacement.
+            harness.spawn(2).await;
+            let (new, channels) = harness.ready().await;
+            drop(channels);
+
+            // Only the replacement is released. The old connection stays open, and after the
+            // cooldown the peer may be replaced again.
+            harness.released(new).await;
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(
+                harness.router.try_recv().is_err(),
+                "the old connection must stay open"
+            );
+            assert!(harness.listen(2).await.is_some());
         });
     }
 }

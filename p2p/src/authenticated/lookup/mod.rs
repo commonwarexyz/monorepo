@@ -66,7 +66,8 @@
 //!   monotonically increasing index, pairing each peer with its address and handshake suite. Use
 //!   this when the peer set composition or suites change. This accepts either a map of primary
 //!   peers or a [`TrackedPeers`](crate::TrackedPeers) value containing both primary and secondary
-//!   peers.
+//!   peers, bound to one registry entry ([`Entry`](commonware_stream::Entry)) that makes the
+//!   suite of each peer from the key the set gives it.
 //! - [`AddressableManager::overwrite`](crate::AddressableManager::overwrite): Update multiple
 //!   peers' addresses in-place without creating a new peer set. Each peer keeps its suites. Use
 //!   this when only peer IPs change while the peer set composition stays the same. Peers not in
@@ -77,30 +78,160 @@
 //!
 //! ```text
 //!   dialer                                   listener
-//!     | suite = latest set[listener]            |
+//!     | pair = (own suite, suite of listener) |
 //!     |-- claimed name ----------------------->| suites = tracked sets[claimed name]
-//!     |<------- handshake under the suite ---->| finds the suite the dialer used
+//!     |<------- handshake under the pair ----->| finds the suites the dialer used
 //! ```
 //!
-//! A peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
-//! under the suite of the latest set that names it and accepted under the suite of any tracked
-//! set, so two peers that register a new suite at different times stay connected. Under SAKE V2,
-//! suites that share a scheme byte are the exception: [Suite Overlap](#suite-overlap) describes
-//! which of them is accepted.
+//! A peer set keeps the suite it registers for a peer until the set is evicted. A peer is
+//! accepted under the suite of any tracked set, so two peers that register a new suite at
+//! different times stay connected.
 //!
-//! A connection keeps running under an older suite while a tracked set registers that suite for
-//! the peer. Once the last such set is evicted, the connection closes. The next dial to the peer
-//! runs under the latest suite, and the peer may connect again under any suite that a tracked set
-//! still registers:
+//! ## Keys and Links
+//!
+//! A node holds every key when it starts, and may hold several keys of one entry. A key serves
+//! every entry of its key type and KEM. A set gives each member one key. A later set may give a
+//! peer a new key under the same scheme byte, or move it to another entry. A node starts using a
+//! key it holds once a tracked set gives it, with no restart. A key the node does not hold fails
+//! only the handshakes that need it. Each tracked set registers its members under one registry
+//! entry, through an [`Entry`](commonware_stream::Entry) value created from the node's
+//! handshake. The network keeps no peer set across a restart, so after a restart the
+//! application registers the sets it tracks again.
+//!
+//! A link is identified by its pair: the own suite and the peer suite, the keys the two ends
+//! authenticated under. A peer is dialed under its candidate pairs in order:
 //!
 //! ```text
-//!   tracked sets      set 5: P -> A      set 6: P -> B
-//!   connected to P    under A
-//!   set 5 evicted     A closed, then dial P under B, or accept P under B
+//!   tracked sets    set 10: local a0, peer b0    set 11: local a1    set 12: peer b2
+//!
+//!   candidates      (a1, b2)   preferred: the peer's newest suite, the newest own suite
+//!                   (a0, b0)   the pair of each tracked set that names both, newest first
+//!
+//!   no link         dial (a1, b2). A failed dial moves to (a0, b0), then wraps around
+//!   link (a0, b0)   dial (a1, b2) to replace it. A connection returns to the first pair
+//!   link (a1, b2)   nothing to dial
 //! ```
 //!
-//! While a connection under an older suite is held, the peer is neither dialed nor offered a
-//! newer suite, even when both suites are registered.
+//! A node that is ahead of its peer reaches it under a pair the peer tracks, and a node that is
+//! behind dials the pairs it knows, which the node ahead accepts while it tracks them. A pair that
+//! several sets register is tried once. New sets that change the candidates return the next dial
+//! to the preferred pair, and sets that leave them unchanged keep its place. Each try is an
+//! ordinary dial, paced by `dial_frequency` and `peer_connection_cooldown`.
+//!
+//! ### Every Failed Dial Moves to the Next Pair
+//!
+//! A failed dial moves the next dial to the next pair, whatever made it fail. That includes a
+//! dial that failed because the peer was dialing at the same moment:
+//!
+//! ```text
+//!   A, candidates (a1, b1) (a0, b0)                B
+//!     dial (a1, b1)  ------x      x--------------  dial     each end refuses the other while
+//!                                                           its own dial is reserved
+//!     dial (a0, b0)  --------------------------->           the next pair, not (a1, b1) again
+//! ```
+//!
+//! A node learns that the peer is dialing from the first frame of a connection, which only
+//! carries a name and proves nothing. If that frame could hold the dial order in place, anyone
+//! who sends it could stop a node from falling back, and the node would not reach a peer that is
+//! behind. So two nodes that dial each other at the same moment may connect under an older pair
+//! first and then move to the preferred one.
+//!
+//! While a link is live, a node dials only the pairs ranked ahead of the link's pair, to replace
+//! it. It never connects again under the pair it has or under an older one:
+//!
+//! ```text
+//!   candidates       (a2, b2)   (a1, b1)   (a0, b0)
+//!
+//!   link (a2, b2)    nothing to dial
+//!   link (a1, b1)    one pair ahead: dial (a2, b2), and (a2, b2) again after each failed dial
+//!   link (a0, b0)    two pairs ahead: dial (a2, b2), (a1, b1), (a2, b2), ... one step for
+//!                    each failed dial, starting again at the newest
+//! ```
+//!
+//! ### A Claim Writes No Tracker State
+//!
+//! A listener decides before the handshake which pairs it admits. Without a link, it admits every
+//! suite a tracked set registers for the dialer, under any key it holds. With a link, it admits
+//! exactly the candidates ahead of the link's pair, the pairs that would replace it, and nothing
+//! during the cooldown or while a replacement is reserved. A dial it refuses never costs the
+//! link.
+//!
+//! A node that no tracked set names under the entry of a peer's suite prefers no own key for
+//! that suite. With a link, it admits each such suite ahead of the link's peer suite under any
+//! key it holds, so a peer that has not learned the newest set yet still moves its link:
+//!
+//! ```text
+//!   suites of P      v2   v1   v0       newest first, no tracked set names the local node
+//!   link under v0    admits v2 and v1
+//!   link under v1    admits v2
+//! ```
+//!
+//! The first frame of a dialer claims a name and is not authenticated, so the tracker answers it
+//! without writing anything. The decision travels with the handshake, and the listener hands it
+//! back when it reserves the connection:
+//!
+//! ```text
+//!   listener                               tracker
+//!     claim of P  ----- acceptable ----->  decides, writes nothing
+//!                 <---- decision --------
+//!     handshake under an admitted pair
+//!     reserve     ----- decision ------->  reserves under that decision
+//! ```
+//!
+//! If a claim wrote tracker state, a party that only sends the name of a peer could keep the
+//! real peer from connecting, or undo the decision taken for a handshake of that peer while it
+//! runs.
+//!
+//! ### A Replacement Is Judged Once at Each End
+//!
+//! The dialer judges a replacement when it reserves the dial, and the listener before it answers
+//! the handshake. Neither judges it again when the handshake completes, whatever sets were
+//! registered meanwhile, so the dialer installs what it dialed:
+//!
+//! ```text
+//!   dialer, link (a0, b0)                         listener, link (a0, b0)
+//!     reserves (a1, b0): ahead of (a0, b0)
+//!     ---------- handshake under (a1, b0) ------->  admits (a1, b0): ahead of (a0, b0)
+//!                                                   installs (a1, b0), closes (a0, b0)
+//!     installs (a1, b0), closes (a0, b0)
+//! ```
+//!
+//! The listener switches to the replacement when the handshake completes, without hearing from
+//! the dialer again. A dialer that judged the replacement again at that point, and dropped it
+//! because a set registered meanwhile ranks it behind, would leave both ends without a link. If
+//! the sets now prefer another pair, the node upgrades again as it does from any link: it dials
+//! the pairs ahead of the one it has.
+//!
+//! A replacement connects while the old connection carries traffic:
+//!
+//! ```text
+//!   link to P         (a0, b0)
+//!   dial or accept    (a1, b0), a candidate ahead of (a0, b0)
+//!   (a1, b0) up       each end installs it in its router, then its tracker closes (a0, b0)
+//! ```
+//!
+//! Only eviction of the peer's suite closes a link. The own suite leaving the tracked sets never
+//! does, and the node keeps moving the link to its newest own key. A link whose pair is no longer
+//! a candidate ranks last. Peers never named together in a tracked set have no assurance of
+//! connecting.
+//!
+//! When a replacement takes over, this end's router has installed it before the tracker asks the
+//! old connection to close. The tracker asks only if the replacement is still its pending
+//! replacement when it learns of the installation. A replacement that the tracker refused or
+//! withdrew before then, or that the listener refused before the handshake completed, leaves the
+//! old connection open. This does not cover:
+//!
+//! - A replacement that ends on its own once installed, as when the far end dropped it right
+//!   after the handshake because both peers dialed at once, or on an error. The old connection is
+//!   still asked to close, and this end can be without a connection to P until the two connect
+//!   again, after `peer_connection_cooldown`.
+//! - The far end, which closes the old connection at its own step and can be first.
+//! - A block, a peer suite that no tracked set registers any more, or a changed address, which
+//!   close a connection at once, whatever the state of a replacement.
+//!
+//! Through a replacement, an end's router keeps a connection to P as long as the replacement stays
+//! registered until the old connection is released. Messages queued on a connection when it
+//! closes may be dropped.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -123,54 +254,42 @@
 //!   track 7    6: P -> B    7: P -> B    B
 //! ```
 //!
-//! Under SAKE V2 the scheme byte is an index into the application's registry of protocols, each
-//! a key type and KEM. It does not identify a key, so a newer set may register P under the byte
-//! of A with a new key B. That changes P's key within one protocol. The newest suite of P is the
-//! one registered by the tracked set with the highest index that names P. A listener checks a
-//! V2 claim with byte b once, under the newest suite of P with byte b, so a new connection is
-//! not checked under A:
-//!
-//! ```text
-//!   A and B share a byte    P holds A                      P holds B
-//!   track 6                 new connection refused         accepted under B
-//!                           connection under A stays open
-//!   track 7                 connection under A closed      accepted under B
-//! ```
-//!
-//! A connection under A stays open until set 5 is evicted.
-//! A node holds one signer per key type and KEM, so P changes its key by restarting with the new
-//! one ([`Sake::with`](commonware_stream::sake::Sake::with)).
-//!
 //! During the overlap:
 //!
 //! - A peer without a connection is accepted under every suite a tracked set registers for it,
-//!   except a V2 suite with the byte of a newer one, so its name is as strong as the weakest of
-//!   those suites. Whoever can complete the handshake of an accepted old suite from an address
-//!   the peer is accepted from can connect under the name while the peer has no connection.
-//! - A peer that is behind dials the old suite, which the peers ahead of it refuse once they
-//!   evict the old sets. They reach it only if it already accepts the suite they dial under.
-//!   They do not reach a peer they never dial, which stays cut off until it tracks the newer
-//!   sets: a secondary peer or a peer whose address cannot be reached.
-//!   So register the next suite before the change, in a set older than the one that carries the
-//!   current suite, and track enough sets to keep both. After a restart, register a set that
-//!   gives the peer the next suite again.
+//!   so its name is as strong as the weakest of those suites. Whoever can complete the handshake
+//!   of an accepted old suite from an address the peer is accepted from can connect under the
+//!   name while the peer has no connection.
+//! - A party on the network path can keep two peers on the old suite by dropping the handshakes
+//!   of the new one, which can differ in size. Once the old suite is evicted, the peers stay
+//!   apart while it drops them.
+//! - A node that is ahead reaches a node that is behind only under the pair of a set both track.
+//!   Once it evicts every such set, the two stay apart until the node behind tracks the newer
+//!   sets. So register the next suite in a newer set while the set that carries the current
+//!   suite is still tracked, and track enough sets to keep both until the nodes behind have
+//!   caught up. The network keeps no peer
+//!   set across a restart, so after a restart register the tracked sets again, including the one
+//!   that gives the peer the next suite.
 //!
-//! A suite also carries what the two ends of a connection must run alike. With `SakeCups`
-//! that is the SAKE version and the CUPS version. The two ends must also run the same KEM, which
-//! `SakeCups` fixes in its type. Each end uses the suites it registers for the other:
+//! A suite carries what the two ends of a connection must run alike. With `SakeCups`, the
+//! cipher is fixed by the upgrader type and the suite carries the key type, KEM, SAKE version
+//! (and V2 scheme byte), and CUPS version. Each end uses the suites it registers for the other:
 //!
 //! ```text
 //!   X dials Y      X runs the suite X registers for Y
 //!                  Y accepts under a suite Y registers for X
 //! ```
 //!
-//! A peer set that every node registers alike must therefore give all peers that connect to
-//! each other the same versions. To move one peer at a time, each node registers its
-//! own sets, with the new suite for the peers it runs that suite with. A mismatch fails the
-//! handshake, often with the error a wrong key gives. Two ends that differ only in CUPS version
-//! complete the handshake and then fail to open each other's records. The listener logs a failed
-//! handshake with the claimed name and the suites it offered, and the dialer with the suite it
-//! ran, both at debug level.
+//! All peers sharing a peer set index must agree on its membership and suites, and any two peers
+//! connecting under a set must share the same configuration, version, and scheme byte. A listener
+//! runs the record version of the suite it selects, and it cannot tell apart two suites that
+//! differ only in CUPS version. Changing only the CUPS record version of a peer therefore also
+//! requires a different handshake suite, for example a new V2 scheme byte. Upgrade node software
+//! so every peer configures the new suite locally before registering a shared set that introduces
+//! it, using the overlap procedure above. A mismatch fails the handshake, often with the error a
+//! wrong key gives. Two ends that differ only in CUPS version complete the handshake and then
+//! fail to open each other's records. The listener logs a failed handshake with the claimed name
+//! and the suites it offered, and the dialer with the suite it ran, both at debug level.
 //!
 //! ## Known Limits
 //!
@@ -219,9 +338,10 @@
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
-//! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
-//!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
-//!   with the number of connected peers.
+//! - `rate` (per channel): The same quota is enforced independently for inbound traffic on each
+//!   connection and outbound traffic to each recipient. A peer has one connection, and two while
+//!   one replaces the other, so its inbound traffic can use two quotas for that time. Aggregate
+//!   inbound traffic can scale with the number of connected peers.
 //!
 //! _Users should consider these rate limits as best-effort protection against moderate abuse. Targeted abuse (e.g. DDoS)
 //! must be mitigated with an external proxy (that limits inbound connection attempts to authorized IPs)._
@@ -259,7 +379,7 @@
 //! use commonware_p2p::{authenticated::lookup::{self, Network}, Address, AddressableManager, Sender, Recipients};
 //! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
-//! use commonware_stream::{cups::{self, Cups}, sake::{self, Sake}};
+//! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Sake}};
 //! use commonware_utils::{NZU32, NZUsize, ordered::Map};
 //! use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 //!
@@ -294,15 +414,28 @@
 //! // In production, use a more conservative configuration like `Config::recommended`.
 //! const MAX_MESSAGE_SIZE: u32 = 1_024; // 1KB
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
+//! let handshake = Cups::<_, ChaCha20Poly1305>::new(
+//!     Sake::new(
+//!         signer.public_key(),
+//!         Duration::from_secs(5),
+//!         Duration::from_secs(10),
+//!     )
+//!     .with(signer.clone(), sake::X25519),
+//! );
+//!
+//! // Create the registry entries the handshake runs
+//! //
+//! // A legacy entry names each peer by its key. A named entry makes each name a label for the
+//! // key a peer set gives it, at SAKE V2 with its scheme byte. Creating an entry the handshake
+//! // holds no key for panics.
+//! let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+//!     sake::X25519,
+//!     sake::Legacy::V1,
+//!     cups::Version::V1,
+//! );
+//! let named = handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
 //! let p2p_cfg = lookup::Config::local(
-//!     Cups::<_, ChaCha20Poly1305>::new(
-//!         Sake::new(
-//!             signer.public_key(),
-//!             Duration::from_secs(5),
-//!             Duration::from_secs(10),
-//!         )
-//!         .with(signer.clone(), sake::X25519),
-//!     ),
+//!     handshake,
 //!     application_namespace,
 //!     my_addr,
 //!     max_peers_per_set,
@@ -318,19 +451,20 @@
 //!     // Register authorized peers
 //!     //
 //!     // In production, this would be updated as new peer sets are created (like when
-//!     // the composition of a validator set changes).
-//!     let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-//!         sake::X25519,
-//!         sake::Legacy::V1,
-//!         cups::Version::V1,
-//!     );
-//!     let peers: Map<_, (Address, _)> = [
-//!         (signer.public_key(), (my_addr.into(), suite.clone())),
-//!         (peer1, (peer1_addr.into(), suite.clone())),
-//!         (peer2, (peer2_addr.into(), suite.clone())),
-//!         (peer3, (peer3_addr.into(), suite)),
+//!     // the composition of a validator set changes). Each set registers all of its peers
+//!     // under one entry: addresses alone for the legacy entry, the address and key of each name
+//!     // for a named one.
+//!     let peers: Map<_, Address> = [
+//!         (signer.public_key(), my_addr.into()),
+//!         (peer1, peer1_addr.into()),
+//!         (peer2, peer2_addr.into()),
+//!         (peer3, peer3_addr.into()),
 //!     ].try_into().unwrap();
-//!     oracle.track(0, peers);
+//!     oracle.track(0, legacy.peers(peers.clone()));
+//!     let keys = Map::from_iter_dedup(
+//!         peers.into_iter().map(|(name, address)| (name.clone(), (address, name))),
+//!     );
+//!     oracle.track(1, named.peers(keys));
 //!
 //!     // Register a channel
 //!     let (mut sender, receiver) = network.register(0, Quota::per_second(NZU32!(1)));

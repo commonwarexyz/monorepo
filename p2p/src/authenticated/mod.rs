@@ -58,3 +58,8 @@ impl<P: PublicKey> Keyed<P> for SakeCupsSuite {
         Self::keyed::<P, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
     }
 }
+
+/// Tells whether two suites can be the two suites of one connection, as
+/// [Upgrader::pairs](commonware_stream::Upgrader::pairs) of the network's handshake does. The
+/// first is the own suite and the second the suite of the peer.
+pub(crate) type Pairs<S> = fn(&S, &S) -> bool;
