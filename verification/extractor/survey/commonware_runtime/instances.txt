@@ -1,0 +1,96 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets-survey.toml sip128 f7c4563b8cff3a606f1c21b392af3e23
+core.ops.drop.Drop commonware_runtime.utils.handle.FactoryGuard
+commonware_codec.codec.Write commonware_runtime.utils.buffer.paged.Checksum
+commonware_codec.codec.Read commonware_runtime.utils.buffer.paged.Checksum
+core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
+core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBuf
+core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
+core.convert.AsRef commonware_runtime.iobuf.owner.BytesOwner (Array U8)
+core.convert.From Commonware.RawBytes.Bytes commonware_runtime.iobuf.buf.IoBuf
+core.convert.AsRef commonware_runtime.iobuf.buf.IoBufMut (Array U8)
+core.convert.From commonware_runtime.iobuf.owner.Owner commonware_runtime.iobuf.owner.Descriptor
+core.default.Default commonware_runtime.iobuf.buf.IoBuf
+core.default.Default commonware_runtime.iobuf.buf.IoBufMut
+bytes.buf.buf_mut.BufMut commonware_runtime.iobuf.buf.IoBufMut
+core.convert.From commonware_runtime.iobuf.buf.IoBufMut (Array U8)
+core.convert.AsRef commonware_runtime.iobuf.buf.IoBuf (Array U8)
+bytes.buf.buf_impl.Buf commonware_runtime.iobuf.buf.IoBuf
+core.default.Default commonware_runtime.iobuf.bufs.IoBufs
+bytes.buf.buf_impl.Buf commonware_runtime.iobuf.bufs.IoBufs
+core.convert.From commonware_runtime.iobuf.bufs.IoBufs commonware_runtime.iobuf.buf.IoBufMut
+core.clone.Clone commonware_runtime.utils.buffer.paged.cache.CacheRef
+bytes.buf.buf_impl.Buf commonware_runtime.iobuf.buf.IoBufMut
+core.default.Default commonware_runtime.iobuf.bufs.IoBufsMut
+bytes.buf.buf_impl.Buf commonware_runtime.iobuf.bufs.IoBufsMut
+core.default.Default commonware_runtime.ReadOptions
+core.convert.From (commonware_runtime.utils.buffer.paged.writer.Writer _ commonware_runtime.utils.buffer.paged.writer.Append) (commonware_runtime.utils.buffer.paged.writer.Writer _ commonware_runtime.utils.buffer.paged.writer.Recovering)
+core.clone.Clone commonware_runtime.iobuf.buf.IoBuf
+core.convert.AsMut commonware_runtime.iobuf.buf.IoBufMut (Array U8)
+core.default.Default commonware_runtime.utils.buffer.paged.cache.BatchRegistry
+core.convert.From commonware_runtime.iobuf.bufs.IoBufs commonware_runtime.iobuf.buf.IoBuf
+core.clone.Clone commonware_runtime.utils.handle.MetricHandle
+core.ops.drop.Drop (commonware_runtime.utils.handle.AbortOnDrop _)
+core.ops.drop.Drop commonware_runtime.utils.handle.TaskGuard
+core.ops.drop.Drop (commonware_runtime.utils.handle.HandleGroup _)
+core.clone.Clone (commonware_runtime.utils.buffer.paged.view.View _)
+core.clone.Clone commonware_runtime.utils.buffer.paged.view.Tail
+core.clone.Clone (commonware_runtime.utils.buffer.paged.sealed.Sealed _)
+bytes.buf.buf_impl.Buf commonware_runtime.utils.buffer.paged.read.ReplayBuf
+commonware_codec.buf.Buf commonware_runtime.utils.buffer.paged.read.ReplayBuf
+bytes.buf.buf_impl.Buf (commonware_runtime.utils.buffer.paged.read.Replay _)
+commonware_codec.buf.Buf (commonware_runtime.utils.buffer.paged.read.Replay _)
+core.ops.drop.Drop commonware_runtime.utils.buffer.paged.cache.Subscription
+core.ops.drop.Drop commonware_runtime.utils.buffer.paged.cache.RetireGuard
+core.convert.From commonware_runtime.iobuf.bufs.IoBufsMut commonware_runtime.iobuf.buf.IoBufMut
+core.convert.From commonware_runtime.iobuf.buf.IoBufMut commonware_runtime.iobuf.buf.IoBuf
+core.ops.drop.Drop commonware_runtime.utils.buffer.paged.cache.PageFetchGuard
+futures_core.stream.Stream commonware_runtime.utils.buffer.paged.cache.Subscription
+core.clone.TrivialClone commonware_runtime.utils.buffer.paged.view.Tail
+core.marker.Copy commonware_runtime.utils.buffer.paged.view.Tail
+core.marker.Copy (commonware_runtime.utils.buffer.paged.view.View _)
+commonware_codec.codec.FixedSize commonware_runtime.utils.buffer.paged.Checksum
+core.marker.Unpin (commonware_runtime.utils.handle.Completion _)
+core.future.future.Future (commonware_runtime.utils.handle.Completion _)
+core.future.future.Future (commonware_runtime.utils.handle.Handle _)
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.PageFetchGuard
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.RetireGuard
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.Subscription
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.BatchState
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.Batch
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.BatchRegistry
+Commonware.Cell commonware_runtime.utils.buffer.paged.writer.Recovering
+Commonware.Cell commonware_runtime.iobuf.bufs.IoBufsMutInner
+Commonware.Cell commonware_runtime.iobuf.bufs.IoBufsMut
+Commonware.Cell commonware_runtime.utils.buffer.paged.writer.Append
+Commonware.Cell (commonware_runtime.utils.buffer.paged.sealed.SealedInner _)
+Commonware.Cell (commonware_runtime.utils.buffer.paged.sealed.Sealed _)
+Commonware.Cell (commonware_runtime.utils.buffer.paged.view.Cursor _)
+Commonware.Cell commonware_runtime.utils.buffer.paged.view.Tail
+Commonware.Cell (commonware_runtime.utils.buffer.paged.view.View _)
+Commonware.Cell commonware_runtime.utils.buffer.paged.read.BufferState
+Commonware.Cell commonware_runtime.utils.buffer.paged.read.ReplayBuf
+Commonware.Cell commonware_runtime.iobuf.owner.BytesOwner
+Commonware.Cell commonware_runtime.ReadOptions
+Commonware.Cell commonware_runtime.iobuf.owner.OwnerCell
+Commonware.Cell commonware_runtime.iobuf.owner.Fields
+Commonware.Cell commonware_runtime.iobuf.owner.Format
+Commonware.Cell commonware_runtime.iobuf.owner.Storage
+Commonware.Cell commonware_runtime.iobuf.owner.Record
+Commonware.Cell commonware_runtime.iobuf.owner.Descriptor
+Commonware.Cell commonware_runtime.iobuf.owner.Owner
+Commonware.Cell commonware_runtime.iobuf.bufs.IoBufsInner
+Commonware.Cell commonware_runtime.iobuf.bufs.IoBufs
+Commonware.Cell commonware_runtime.utils.buffer.paged.tip.Buffer
+Commonware.Cell commonware_runtime.iobuf.buf.IoBuf
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.PageFetchEntry
+Commonware.Cell commonware_runtime.iobuf.buf.IoBufMut
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.Cache
+Commonware.Cell commonware_runtime.utils.buffer.paged.cache.CacheRef
+Commonware.Cell commonware_runtime.Error
+Commonware.Cell commonware_runtime.BlobVersion
+Commonware.Cell commonware_runtime.BlobLayout
+Commonware.Cell commonware_runtime.utils.buffer.paged.ActiveChecksum
+Commonware.Cell commonware_runtime.utils.buffer.paged.Slot
+Commonware.Cell commonware_runtime.utils.buffer.paged.Checksum
+Commonware.Cell commonware_runtime.utils.abort.Registered
+Commonware.Cell commonware_runtime.WriteOptions

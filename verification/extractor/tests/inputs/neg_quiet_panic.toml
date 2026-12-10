@@ -1,0 +1,1 @@
+quiet_events = ["neg_quiet_panic::f | test: no reason holds"]

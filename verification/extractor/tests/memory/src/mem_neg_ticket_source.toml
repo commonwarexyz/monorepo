@@ -1,0 +1,3 @@
+tickets = ["futures_util::future::future::shared::Shared | shares the reply of the ticket it was made from"]
+no_drop = ["futures_util::future::future::shared::Shared | releases one reference to a ticket and its stored reply | destructors: futures_util::future::future::shared::Shared"]
+cells = ["futures_util::future::future::shared::Shared | the world stores its one reply"]

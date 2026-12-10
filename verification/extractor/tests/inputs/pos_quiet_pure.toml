@@ -1,0 +1,1 @@
+quiet_events = ["pos_quiet_pure::f | test: half reads its argument only"]

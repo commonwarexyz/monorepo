@@ -1,0 +1,3 @@
+memory = ["weak"]
+weak = ["atomics_neg_both::* | test"]
+atomic_cells = ["atomics_neg_both::f | test"]

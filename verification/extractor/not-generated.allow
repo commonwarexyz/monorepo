@@ -1,0 +1,21 @@
+# Commonware items that the extracted code uses and that are not generated from their Rust source.
+# One item per line: its Lean name or instance, a tab, the reason. verification/check.sh fails on an
+# item that is missing here and on a line that matches no item, so this file only shrinks.
+# A line may be added only when an accounting fix reveals an item that was already not generated.
+# The runtime traits Blob, Storage, Clock and Supervisor are the runtime boundary and are not listed.
+# Two sections. The first lists Commonware code still to generate: it only shrinks and ends empty.
+# The second lists the runtime's own future plumbing, which this phase models with the runtime
+# boundary (DESIGN.md section 6) and the phase that proves the runtime backends proves.
+commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_page_fault	takes the write lock of the page cache (its Cell instance is generated) and then: the entry API of a HashMap has no Lends model (Entry::Occupied::into_mut, VacantEntry::insert), BatchRegistry::unregister_retired, Subscription::select and PageSource::wait are blocked (targets.toml), and the functions of Shared stay opaque (wakers)
+commonware_runtime.utils.buffer.paged.view.View.read_into_slots	runtime/src/utils/buffer/paged/view.rs:295: split_read_ranges makes a Vec of disjoint &mut windows of one buffer, which no rule of the borrow pass follows, and the misses are read by read_after_misses, which awaits read_after_page_fault
+commonware_runtime.utils.buffer.paged.view.View.try_read_many_sync_into	runtime/src/utils/buffer/paged/view.rs:328: split_read_ranges makes a Vec of disjoint &mut windows of one buffer, which no rule of the borrow pass follows; read_cached_many writes through them and map_misses calls an FnMut more than once
+commonware_runtime.utils.buffer.paged.view.View.try_read_ranges_sync_into	runtime/src/utils/buffer/paged/view.rs:354: split_read_ranges makes a Vec of disjoint &mut windows of one buffer, which no rule of the borrow pass follows; read_cached_many writes through them and map_misses calls an FnMut more than once
+# Modelled with the runtime this phase
+commonware_runtime.utils.handle.Handle	runtime/src/utils/handle.rs: hand-written Future::poll over tokio's oneshot. Modelled with the runtime boundary in Std/Handle.lean, proved with the runtime backends
+commonware_runtime.utils.handle.Handle.await	runtime/src/utils/handle.rs: hand-written Future::poll over tokio's oneshot. Modelled with the runtime boundary in Std/Handle.lean, proved with the runtime backends
+commonware_runtime.utils.handle.Handle.drop	runtime/src/utils/handle.rs: dropping a Handle drops its state, the receiver of a reply or a boxed completion future. Modelled with the runtime boundary in Std/HandleDrop.lean as the drop of its future where it stands, proved with the runtime backends
+commonware_runtime.utils.handle.Handle.from_future	runtime/src/utils/handle.rs: hand-written Future::poll over tokio's oneshot. Modelled with the runtime boundary in Std/Handle.lean, proved with the runtime backends
+commonware_runtime.utils.handle.Handle.ready	runtime/src/utils/handle.rs: hand-written Future::poll over tokio's oneshot. Modelled with the runtime boundary in Std/Handle.lean, proved with the runtime backends
+commonware_utils.futures.shared.State	utils/src/futures/shared.rs: the state every clone of a Shared refers to, which holds the inner future, its output and the wakers of the waiting clones. Wakers are not modelled (DESIGN.md 6.2), so it and every function that reads it stay opaque. Shared, WeakShared and Inner are generated over it. It was inside the opaque Shared before they were
+instance <commonware_runtime::Handle<()> as futures::Future>	runtime/src/utils/handle.rs: hand-written Future::poll over tokio's oneshot. Modelled with the runtime boundary in Std/Handle.lean, proved with the runtime backends
+instance <utils::handle::Handle<()> as futures::Future>	runtime/src/utils/handle.rs: hand-written Future::poll over tokio's oneshot. Modelled with the runtime boundary in Std/Handle.lean, proved with the runtime backends

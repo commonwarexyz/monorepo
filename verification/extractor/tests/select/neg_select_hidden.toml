@@ -1,0 +1,2 @@
+roots = ["select_cases::neg_select_hidden::f", "select_cases::common::Loud::Drop"]
+cells = ["core::sync::atomic::* | test"]

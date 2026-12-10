@@ -1,0 +1,2 @@
+roots = ["lean_overlap_local_binder::call_vec", "lean_overlap_local_binder::RefSlice::Tag"]
+opaque = ["lean_overlap_local_binder::Marker | test: a trait of another crate", "lean_overlap_local_binder::Tag | test: a trait of another crate"]

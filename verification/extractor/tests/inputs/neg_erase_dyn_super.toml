@@ -1,0 +1,3 @@
+erase = ["neg_erase_dyn_super::erased_sink | test", "neg_erase_dyn_super::MyErased | test"]
+erased_objects = ["neg_erase_dyn_super::MyErased | test: every impl is free of effects"]
+opaque = ["neg_erase_dyn_super::RealMut | test: a trait of another crate"]

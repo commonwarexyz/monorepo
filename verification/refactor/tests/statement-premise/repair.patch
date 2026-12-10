@@ -1,0 +1,13 @@
+diff --git a/verification/lean/Commonware/Proofs/Interface/MetadataReal.lean b/verification/lean/Commonware/Proofs/Interface/MetadataReal.lean
+index c3e23039c..59f4cec85 100644
+--- a/verification/lean/Commonware/Proofs/Interface/MetadataReal.lean
++++ b/verification/lean/Commonware/Proofs/Interface/MetadataReal.lean
+@@ -102,7 +102,7 @@ script sees at most 240 keys and room for a commit (`ScriptOk`).
+   point whose CRC-32C verifies and that a reopen takes.
+ -/
+ theorem script_real {a : View U64 V64 Unit} {s : Store} {w : World} (h : realSpec.Rep a s w)
+-    (p : List (Call U64 V64)) (hp : ScriptOk realSpec.Fits a p) :
++    (p : List (Call U64 V64)) (hp : ScriptOk realSpec.Fits a p) (_hroom : 0 < a.room) :
+     wpv (realSpec.ScriptCrash a p) (Spec.runScript (realOps Storage U64 V64 Unit) p s)
+       (realSpec.scriptPost a p) w :=
+   realSpec.script h p hp

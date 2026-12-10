@@ -1,0 +1,1 @@
+quiet_events = ["pos_quiet_moved::f | test: x > 0 holds at the event | panics: pos_quiet_moved.rs: x - 1"]

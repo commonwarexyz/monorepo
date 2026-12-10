@@ -1,0 +1,1 @@
+opaque = ["neg_default_super_unnamed::T | test: a generated class", "neg_default_super_unnamed::Base | test: a generated class", "neg_default_super_unnamed::ext::* | test: another crate"]

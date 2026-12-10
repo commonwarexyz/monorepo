@@ -1,0 +1,19 @@
+# rejected: line 17: visible bytes of slot 0: runtime xabab, model x
+# scenario removed_resize seed 3
+# faults Config { open_rate: None, read_rate: None, write_rate: None, sync_rate: None, resize_rate: Some(ResizeConfig { failure_rate: 1.0, partial_rate: 1.0 }), remove_rate: None, scan_rate: None }
+run 0
+disk p0 x61 none
+disk p0 x62 none
+disk p0 x63 none
+disk p1 x61 none
+disk p1 x62 none
+disk p1 x63 none
+open 0 p0 x61 ok 0
+vis 0 x
+remove p0 x61 ok
+write 0 0 xabababababababababababababababab 1 err blobmissing
+vis 0 xabababababababababababababababab
+resize 0 17 err injected
+vis 0 xabab
+crash
+end

@@ -1,0 +1,5 @@
+# The extractor links rustc's internal crates, so it pins the compiler whose MIR it reads.
+[toolchain]
+channel = "nightly-2026-11-12"
+components = ["rustc-dev", "llvm-tools-preview", "rust-src"]
+profile = "minimal"

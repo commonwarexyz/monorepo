@@ -1,0 +1,1 @@
+opaque = ["pos_overlap_binder_unmet::Fixed | test: a generated class", "pos_overlap_binder_unmet::Size | test: a generated class"]

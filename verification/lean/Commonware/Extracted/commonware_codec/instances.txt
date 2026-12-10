@@ -1,0 +1,31 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+commonware_codec.varint.sealed.UPrim U32
+commonware_codec.codec.EncodeSize (commonware_codec.varint.UInt _)
+commonware_codec.codec.EncodeSize Usize
+core.convert.From U32 (commonware_codec.varint.UInt U32)
+commonware_codec.codec.Read (commonware_codec.varint.UInt _)
+commonware_codec.codec.Read Usize
+commonware_codec.codec.Write (commonware_codec.varint.UInt _)
+commonware_codec.codec.Write Usize
+commonware_codec.codec.Read U64
+commonware_codec.codec.Write U64
+commonware_codec.codec.Read U32
+commonware_codec.codec.Write U32
+commonware_codec.codec.Read U16
+commonware_codec.codec.Write U16
+commonware_codec.buf.OwnedBytes Commonware.RawBytes.Bytes
+commonware_codec.codec.Read Commonware.RawBytes.Bytes
+core.fmt.Debug commonware_codec.error.Error
+core.fmt.Display commonware_codec.error.Error
+core.convert.From (commonware_codec.config.RangeCfg _) (core.ops.range.RangeInclusive _)
+commonware_codec.codec.EncodeSize _
+bytes.buf.buf_impl.Buf commonware_codec.buf.Copying
+commonware_codec.buf.Buf commonware_codec.buf.Copying
+commonware_codec.codec.EncodeFixed _
+commonware_codec.extensions.ReadExt _
+commonware_codec.codec.FixedSize U16
+commonware_codec.codec.FixedSize U32
+commonware_codec.codec.FixedSize U64
+Commonware.Cell commonware_codec.buf.Copying
+Commonware.Cell (commonware_codec.varint.Decoder _)
+Commonware.Cell (commonware_codec.varint.UInt _)

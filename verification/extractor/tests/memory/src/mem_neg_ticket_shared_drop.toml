@@ -1,0 +1,2 @@
+tickets = ["futures_util::future::future::shared::Shared | shares the reply of the ticket it was made from"]
+cells = ["futures_util::future::future::shared::Shared | the world stores its one reply"]

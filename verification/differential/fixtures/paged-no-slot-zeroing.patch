@@ -1,0 +1,37 @@
+diff --git a/runtime/src/utils/buffer/paged/writer.rs b/runtime/src/utils/buffer/paged/writer.rs
+index c95c820..2b34655 100644
+--- a/runtime/src/utils/buffer/paged/writer.rs
++++ b/runtime/src/utils/buffer/paged/writer.rs
+@@ -196,7 +196,7 @@ impl<B: Blob> Recovery<B> {
+         let capacity = adjusted_capacity(capacity, page_size);
+ 
+         // A valid tail may still include unsynced writes from the wrapped blob handle.
+-        let mut sync_state = if invalid_data_found {
++        let sync_state = if invalid_data_found {
+             SyncState::Clean
+         } else {
+             SyncState::Dirty
+@@ -205,23 +205,6 @@ impl<B: Blob> Recovery<B> {
+         // The next rewrite of a partial tail page lands its checksum in the other slot. If a torn
+         // write left part of a checksum there, a second torn write could complete it over bytes
+         // beyond the valid length, so that slot is zeroed before the page can be rewritten.
+-        if let Some((_, active, false)) = &partial_page_state {
+-            let slot_offset = pages * (page_size + CHECKSUM_SIZE) - CHECKSUM_SIZE
+-                + Widen::<u64>::widen(active.slot.other().offset());
+-            warn!(
+-                page = pages - 1,
+-                "zeroing checksum slot left by a torn write"
+-            );
+-            sync_state
+-                .write_at(
+-                    &blob,
+-                    slot_offset,
+-                    Checksum::slot_bytes(0, 0).to_vec(),
+-                    WriteOptions::SYNC | WriteOptions::DONT_CACHE,
+-                )
+-                .await?;
+-        }
+-
+         // Retain a partial page in the tip buffer; complete pages remain backed by the blob.
+         let (current_page, partial_page_state, partial_data) = match partial_page_state {
+             Some((partial_page, crc_record, _)) => {

@@ -1,0 +1,995 @@
+# measured: the repair this rename needed before verification/fields.toml named the fields of Inner. The build still failed at one more site
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalAppend.lean b/verification/lean/Commonware/Proofs/FixedJournalAppend.lean
+index 85b697c26..73c980709 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalAppend.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalAppend.lean
+@@ -247,7 +247,7 @@ together. -/
+ theorem SyncReady.tip_step {A : Type} {G : Geom} {lo : Nat} {home : Config Unit}
+     {j j' : Inner Storage A} {k : U64} {w w' : World} (h : SyncReady G lo home j k w)
+     (hs : TipStep j.blobs j'.blobs w w') (hcp : j'.checkpoint = j.checkpoint)
+-    (hholds : Holds G lo j'.blobs j'.bounds.«end» k w')
++    (hholds : Holds G lo j'.blobs j'.range.«end» k w')
+     (hbufs : Buf.Bufs w' ((storeContract 0).handles j.checkpoint.metadata ++
+       PagedInv.handles j'.blobs.tail)) :
+     SyncReady G lo home j' k w' := by
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalCheckpointScope.lean b/verification/lean/Commonware/Proofs/FixedJournalCheckpointScope.lean
+index ebea5402c..f46ce7d0d 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalCheckpointScope.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalCheckpointScope.lean
+@@ -521,14 +521,14 @@ watermark and no boundary hint. -/
+ theorem newBytes_syncStore {j : Inner Storage A} {w : World}
+     (hl : (storeContract 0).Live j.checkpoint.metadata w)
+     (hw : WmOnly ((storeContract 0).abs j.checkpoint.metadata).staged)
+-    (hb : isMultiple j.bounds.start j.perBlob = true) :
++    (hb : isMultiple j.range.start j.perBlob = true) :
+     (newBytes (R3Always.syncStore j)._0).size = 29 := by
+   have hv : (storeContract 0).Valid j.checkpoint.metadata := (storeContract 0).valid_of_live _ _ hl
+-  have hst := staged_persistS (storeContract 0) j.checkpoint j.perBlob j.bounds.start
+-    j.bounds.«end»
++  have hst := staged_persistS (storeContract 0) j.checkpoint j.perBlob j.range.start
++    j.range.«end»
+   have he : stagedOf (R3Always.syncStore j)._0 =
+-      persisted ((storeContract 0).abs j.checkpoint.metadata).staged j.perBlob j.bounds.start
+-        j.bounds.«end» :=
++      persisted ((storeContract 0).abs j.checkpoint.metadata).staged j.perBlob j.range.start
++        j.range.«end» :=
+     congrArg Commonware.Proofs.Metadata.State.staged (hst.1 hv)
+   have hl' : Live (R3Always.syncStore j) w := (hst.2.1 w hl).1
+   refine newBytes_wmOnly hl'.valid ?_ ?_
+@@ -541,7 +541,7 @@ theorem newBytes_syncStore {j : Inner Storage A} {w : World}
+ holds the watermark only and a pruning boundary at a multiple of the items per blob. -/
+ theorem wmOnly_syncEntries {j : Inner Storage A}
+     (hw : WmOnly ((storeContract 0).abs j.checkpoint.metadata).staged)
+-    (hb : isMultiple j.bounds.start j.perBlob = true) : WmOnly (syncEntries j) :=
++    (hb : isMultiple j.range.start j.perBlob = true) : WmOnly (syncEntries j) :=
+   wmOnly_persisted hw hb _
+ 
+ /--
+@@ -559,15 +559,15 @@ crash state of the start.
+ theorem sync_copiesLe_inner [PagedInv.PathEnv] (j : Inner Storage A) (k : U64) {w : World}
+     (hr : SyncReady G lo home j k w)
+     (hw : WmOnly ((storeContract 0).abs j.checkpoint.metadata).staged)
+-    (hb : isMultiple j.bounds.start j.perBlob = true)
++    (hb : isMultiple j.range.start j.perBlob = true)
+     (hc : CrashSafe (CopiesLe home.partition 29) w) :
+     (Inner.sync.closure_0 j).Always (SafeAt (CopiesLe home.partition 29)) w := by
+   unfold Inner.sync.closure_0
+   simp only [M.onDrops_singleton, M.always_withDrops_bind, M.onDrop_pure_bind, M.always_onDrop,
+     start_sync_call, pure_bind]
+-  refine always_then ((start_sync_always hr.part j.blobs j.bounds.«end» hr.rest
++  refine always_then ((start_sync_always hr.part j.blobs j.range.«end» hr.rest
+       hr.holds).mono fun _ h => h.mono fun d hd => ?_)
+-    (start_sync_spec hr.part j.blobs j.bounds.«end» k hr.rest hr.holds j.checkpoint.metadata
++    (start_sync_spec hr.part j.blobs j.range.«end» k hr.rest hr.holds j.checkpoint.metadata
+       hr.apart) ?_
+   · obtain ⟨⟨d₀, hd₀, he⟩, -⟩ := hd
+     exact copiesLe_of_view he (hc d₀ hd₀)
+@@ -593,9 +593,9 @@ theorem sync_copiesLe_inner [PagedInv.PathEnv] (j : Inner Storage A) (k : U64) {
+         (hkept₂.liveRest hr.live hr.home hr.rest.rest hrest₂.rest hkeep₂).1
+       simp only [pure_bind, mark_durable_eq, core.num.nonzero.NonZero.get, persist_call,
+         Future.await]
+-      have hA := copiesLe_persist_always j.checkpoint j.perBlob j.bounds.start j.bounds.«end»
++      have hA := copiesLe_persist_always j.checkpoint j.perBlob j.range.start j.range.«end»
+         hlive₂ hr.room (FixedJournal.Real.fits_persist_la hlive₂ hr.keys
+-          j.perBlob j.bounds.start j.bounds.«end») hr.home (tame_of_rest hrest₂)
++          j.perBlob j.range.start j.range.«end») hr.home (tame_of_rest hrest₂)
+         (B := 29) (Nat.le_of_eq (newBytes_syncStore hlive₂ hw hb)) hv₂.2
+       rw [M.always_withDrops_bind]
+       refine M.always_bind.mpr ⟨hA, fun r₃ w₃ hr₃ => ?_⟩
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalClearSplice.lean b/verification/lean/Commonware/Proofs/FixedJournalClearSplice.lean
+index 88d2a6d21..ec41452d1 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalClearSplice.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalClearSplice.lean
+@@ -225,7 +225,7 @@ theorem init_clears (cfg : JCfg) (hA : commonware_codec.codec.FixedSize.SIZE (Se
+     (hbytes : R3Open.OpenBytes (A := A) n G lo (homeOf cfg.partition) cfg
+       (durableOf (homeOf cfg.partition).partition d) (rebootCells d tape cs)) :
+     wp (Inner.init.closure_0 (A := A) ctx cfg)
+-      { ok := fun r _ => ∀ j, r = .Ok j → j.bounds = ⟨spliceT, spliceT⟩
++      { ok := fun r _ => ∀ j, r = .Ok j → j.range = ⟨spliceT, spliceT⟩
+         panic := True, crash := fun _ => True, div := True }
+       (rebootCells d tape cs) := by
+   refine wp_mono (R3Main.journal_recovery cfg hA hn ctx hd hreb tape cs hbytes) ?_
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalComplete.lean b/verification/lean/Commonware/Proofs/FixedJournalComplete.lean
+index 49bf2bcf2..aa61289fb 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalComplete.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalComplete.lean
+@@ -404,7 +404,7 @@ theorem init_complete [PathEnv] [commonware_codec.codec.FixedSize A] (cfg : JCfg
+     (hlo : ∀ k j f, Linked w.disk j f (nmOf G k) → lo ≤ k.toNat)
+     (hh : hintOf e = none) (hcl : clearOf e = none) :
+     wpv (CrashSafe fun d => Backed G lo d K) (Inner.init.closure_0 (A := A) ctx cfg)
+-      { ok := fun res _ => ∀ j, res = .Ok j → K.toNat ≤ j.bounds.«end».toNat
++      { ok := fun res _ => ∀ j, res = .Ok j → K.toNat ≤ j.range.«end».toNat
+         panic := True, crash := fun _ => True, div := True } w := by
+   have hpart : G.part ≠ (homeOf cfg.partition).partition := R3Open.blobs_ne_home hbytes.part
+   have hopen := R3Open.openLaw_model (A := A) (n := n) (G := G) (lo := lo)
+@@ -569,7 +569,7 @@ theorem journal_complete [PathEnv] [commonware_codec.codec.FixedSize A] (cfg : J
+     (hh : hintOf (durableOf (homeOf cfg.partition).partition d) = none)
+     (hcl : clearOf (durableOf (homeOf cfg.partition).partition d) = none) :
+     wpv (CrashSafe fun d2 => Backed G lo d2 K) (Inner.init.closure_0 (A := A) ctx cfg)
+-      { ok := fun res _ => ∀ j, res = .Ok j → K.toNat ≤ j.bounds.«end».toNat
++      { ok := fun res _ => ∀ j, res = .Ok j → K.toNat ≤ j.range.«end».toNat
+         panic := True, crash := fun _ => True, div := True } (rebootCells d tape cs) := by
+   have he : CrashSafe (fun d2 => dur n (homeOf cfg.partition) d2 =
+       durableOf (homeOf cfg.partition).partition d) (rebootCells d tape cs) := fun d2 hd2 => by
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3Live.lean b/verification/lean/Commonware/Proofs/FixedJournalR3Live.lean
+index 1051ad231..01e5645b0 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3Live.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3Live.lean
+@@ -53,14 +53,14 @@ def commitPost [PathEnv] (G : Geom) (lo : Nat) (home : Config Unit) (j : Inner S
+     (w : World) : Post (core.result.Result (Inner Storage A) JError) where
+   ok r w' := CrashSafe (fun d => Backed G lo d k) w' ∧ Old (copiesView home.partition) w w' ∧
+     ∀ j', r = .Ok j' →
+-      CrashSafe (fun d => Backed G lo d j.bounds.«end») w' ∧ Rest home w' ∧
++      CrashSafe (fun d => Backed G lo d j.range.«end») w' ∧ Rest home w' ∧
+       HomeKept 0 home w w' ∧
+       Buf.Keeps (Buf.foot w ((storeContract 0).handles j.checkpoint.metadata)) w w' ∧
+-      Holds G lo j'.blobs j.bounds.«end» j.bounds.«end» w' ∧
+-      j'.checkpoint = j.checkpoint ∧ j'.bounds = j.bounds ∧
++      Holds G lo j'.blobs j.range.«end» j.range.«end» w' ∧
++      j'.checkpoint = j.checkpoint ∧ j'.range = j.range ∧
+       j'.items_per_blob = j.items_per_blob ∧
+-      j'.barrier = ⟨maxU64 j.barrier.boundary j.bounds.«end»,
+-        keepAbove j.bounds.«end» j.barrier.pending⟩ ∧
++      j'.barrier = ⟨maxU64 j.barrier.boundary j.range.«end»,
++        keepAbove j.range.«end» j.barrier.pending⟩ ∧
+       Apart j'.checkpoint.metadata j'.blobs w'
+   crash w' := CrashSafe (fun d => Backed G lo d k) w' ∧ Old (copiesView home.partition) w w'
+ 
+@@ -162,7 +162,7 @@ Outcomes. Ok or Err: `commitPost`. Panic: never. Crash: backing of `k` and old e
+ Div: never (the call terminates).
+ -/
+ theorem commit_model (j : Inner Storage A) (k : U64) {w : World} (hr : Rest home w)
+-    (hpart : G.part ≠ home.partition) (hh : Holds G lo j.blobs j.bounds.«end» k w)
++    (hpart : G.part ≠ home.partition) (hh : Holds G lo j.blobs j.range.«end» k w)
+     (hap : Apart j.checkpoint.metadata j.blobs w)
+     (h2 : j.checkpoint.metadata._0.state.blobs.size = 2) :
+     wp (Inner.commit.closure_0 j) (commitPost G lo home j k w) w := by
+@@ -173,7 +173,7 @@ theorem commit_model (j : Inner Storage A) (k : U64) {w : World} (hr : Rest home
+   simp only [M.onDrops_singleton, M.withDrops_singleton, wp_withDrops, M.onDrop_pure_bind,
+     wp_onDrop, wp_withDrop, start_sync_call, pure_bind, wp_bind,
+     wp_await]
+-  refine wp_mono (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh j.checkpoint.metadata hap)
++  refine wp_mono (start_sync_spec hpart j.blobs j.range.«end» k hr hh j.checkpoint.metadata hap)
+     ?_ False.elim ?_ False.elim
+   · rintro r w₁ ⟨hk₁, hres⟩
+     cases r with
+@@ -231,7 +231,7 @@ of at most `k` and reopens the checkpoint store. Outcomes. Ok or Err: `Safe`. Pa
+ Crash: `Safe`. Div: never.
+ -/
+ theorem commit_safe (j : Inner Storage A) (k : U64) {w : World} (hr : Rest home w)
+-    (hpart : G.part ≠ home.partition) (hh : Holds G lo j.blobs j.bounds.«end» k w)
++    (hpart : G.part ≠ home.partition) (hh : Holds G lo j.blobs j.range.«end» k w)
+     (hap : Apart j.checkpoint.metadata j.blobs w)
+     (h2 : j.checkpoint.metadata._0.state.blobs.size = 2)
+     (hwm : CrashSafe (fun d => Journal.WmLe ((storeContract 0).durable home d) k) w)
+@@ -323,7 +323,7 @@ every item below `bounds.end` known durable. `commitPost` re-establishes every f
+ -/
+ theorem commit_ready {j j' : Inner Storage A} {k : U64} {w w' : World}
+     (hr : SyncReady G lo home j k w) (hpost : (commitPost G lo home j k w).ok (.Ok j') w') :
+-    SyncReady G lo home j' j.bounds.«end» w' := by
++    SyncReady G lo home j' j.range.«end» w' := by
+   obtain ⟨-, -, hok⟩ := hpost
+   obtain ⟨-, hrest, hkept, hkeep, hh', hcp, hbd, -, -, hap'⟩ := hok j' rfl
+   refine ⟨hrest, hr.part, ?_, ?_, ?_, ?_, ?_, hap'⟩
+@@ -342,10 +342,10 @@ theorem commit_ready {j j' : Inner Storage A} {k : U64} {w w' : World}
+ `bounds.end`, when it showed one of at most `k` before and `k` is at most `bounds.end`. -/
+ theorem commit_wm {j j' : Inner Storage A} {k : U64} {w w' : World}
+     (hwm : CrashSafe (fun d => Journal.WmLe ((storeContract 0).durable home d) k) w)
+-    (hle : RInt.toInt k ≤ RInt.toInt j.bounds.«end»)
++    (hle : RInt.toInt k ≤ RInt.toInt j.range.«end»)
+     (hpost : (commitPost G lo home j k w).ok (.Ok j') w') :
+-    CrashSafe (fun d => Journal.WmLe ((storeContract 0).durable home d) j.bounds.«end») w' :=
+-  Old.crashSafe (P := fun e => Journal.WmLe e j.bounds.«end») hpost.2.1.copies_durable
++    CrashSafe (fun d => Journal.WmLe ((storeContract 0).durable home d) j.range.«end») w' :=
++  Old.crashSafe (P := fun e => Journal.WmLe e j.range.«end») hpost.2.1.copies_durable
+     (fun d hd => (hwm d hd).mono hle)
+ 
+ omit [PathEnv] in
+@@ -360,7 +360,7 @@ Outcomes. Ok: `Buf.Keeps` of the buffer cells of `st` from `w`. Err: nothing cla
+ crash, divergence: nothing claimed here (`commit_model` states them).
+ -/
+ theorem commit_keeps (j : Inner Storage A) (k : U64) {w : World} (hr : Rest home w)
+-    (hpart : G.part ≠ home.partition) (hh : Holds G lo j.blobs j.bounds.«end» k w)
++    (hpart : G.part ≠ home.partition) (hh : Holds G lo j.blobs j.range.«end» k w)
+     (hap : Apart j.checkpoint.metadata j.blobs w)
+     (h2 : j.checkpoint.metadata._0.state.blobs.size = 2) (st : Store)
+     (haps : Apart st j.blobs w) :
+@@ -375,8 +375,8 @@ theorem commit_keeps (j : Inner Storage A) (k : U64) {w : World} (hr : Rest home
+   simp only [M.onDrops_singleton, M.withDrops_singleton, wp_withDrops, M.onDrop_pure_bind,
+     wp_onDrop, wp_withDrop, start_sync_call, pure_bind, wp_bind, wp_await]
+   refine wp_mono (Journal.wp_and
+-      (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh j.checkpoint.metadata hap)
+-      (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh st haps)) ?_ (fun _ => trivial)
++      (start_sync_spec hpart j.blobs j.range.«end» k hr hh j.checkpoint.metadata hap)
++      (start_sync_spec hpart j.blobs j.range.«end» k hr hh st haps)) ?_ (fun _ => trivial)
+     (fun _ _ => trivial) (fun _ => trivial)
+   rintro r w₁ ⟨⟨hk₁, hres⟩, -, hres'⟩
+   cases r with
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3LiveAlways.lean b/verification/lean/Commonware/Proofs/FixedJournalR3LiveAlways.lean
+index 59d2dc152..8f6700d1d 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3LiveAlways.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3LiveAlways.lean
+@@ -313,7 +313,7 @@ the checkpoint copies that a crash state of the world of the call showed, and ba
+ `R3Live.commit_model`.
+ -/
+ theorem commit_always (j : Inner Storage A) (k : U64) {w : World} (hr : Rest home w)
+-    (hpart : G.part ≠ home.partition) (hh : Holds G lo j.blobs j.bounds.«end» k w)
++    (hpart : G.part ≠ home.partition) (hh : Holds G lo j.blobs j.range.«end» k w)
+     (hap : Apart j.checkpoint.metadata j.blobs w) :
+     (Inner.commit.closure_0 j).Always (SafeAt (StopD G lo home k w)) w := by
+   unfold Inner.commit.closure_0
+@@ -321,8 +321,8 @@ theorem commit_always (j : Inner Storage A) (k : U64) {w : World} (hr : Rest hom
+     M.always_withDrops_bind, M.onDrop_pure_bind, M.always_onDrop, M.always_withDrop_bind,
+     start_sync_call,
+     pure_bind]
+-  refine always_then (start_sync_always hpart j.blobs j.bounds.«end» hr hh)
+-    (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh j.checkpoint.metadata hap) ?_
++  refine always_then (start_sync_always hpart j.blobs j.range.«end» hr hh)
++    (start_sync_spec hpart j.blobs j.range.«end» k hr hh j.checkpoint.metadata hap) ?_
+   rintro r w₁ ⟨-, hres⟩ hv₁
+   cases r with
+   | Err e =>
+@@ -403,8 +403,8 @@ theorem persist_always (hpart : G.part ≠ home.partition) (cp : Checkpoint Stor
+ /-- The store handle whose commit `Inner::sync` makes: the checkpoint of `j` with the boundary
+ and the end staged as watermark. -/
+ noncomputable def syncStore (j : Inner Storage A) : Store :=
+-  (persistS (storeContract 0) j.checkpoint j.perBlob j.bounds.start
+-    j.bounds.«end»).metadata
++  (persistS (storeContract 0) j.checkpoint j.perBlob j.range.start
++    j.range.«end»).metadata
+ 
+ /--
+ The crash predicate of `Inner::sync` called in world `w`, in one crash state: the bytes of
+@@ -416,7 +416,7 @@ the checkpoint store reopens, or the crash state shows that torn image.
+ def SyncD (G : Geom) (lo : Nat) (home : Config Unit) (j : Inner Storage A) (k : U64)
+     (w : World) (d : Disk) : Prop :=
+   Backed G lo d k ∧ ((∃ d₀, crashStates w d₀ ∧ dur 0 home d = dur 0 home d₀) ∨
+-    Backed G lo d j.bounds.«end» ∧
++    Backed G lo d j.range.«end» ∧
+       (dur 0 home d = syncEntries j ∨ TornView (syncStore j) w (copiesView home.partition d))) ∧
+     (Opens home.partition d ∨ TornView (syncStore j) w (copiesView home.partition d))
+ 
+@@ -440,9 +440,9 @@ theorem sync_always (j : Inner Storage A) (k : U64) {w : World}
+     M.always_withDrops_bind, M.onDrop_pure_bind, M.always_onDrop, M.always_withDrop_bind,
+     start_sync_call,
+     pure_bind]
+-  refine always_then ((start_sync_always hr.part j.blobs j.bounds.«end» hr.rest
++  refine always_then ((start_sync_always hr.part j.blobs j.range.«end» hr.rest
+       hr.holds).mono fun _ h => h.mono fun _ => syncD_of_stopD hop)
+-    (start_sync_spec hr.part j.blobs j.bounds.«end» k hr.rest hr.holds j.checkpoint.metadata
++    (start_sync_spec hr.part j.blobs j.range.«end» k hr.rest hr.holds j.checkpoint.metadata
+       hr.apart) ?_
+   rintro r w₁ ⟨-, hres⟩ hv₁
+   cases r with
+@@ -466,22 +466,22 @@ theorem sync_always (j : Inner Storage A) (k : U64) {w : World}
+       cases u
+       have hlive₂ : (storeContract 0).Live j.checkpoint.metadata w₂ :=
+         (hkept₂.liveRest hr.live hr.home hr.rest.rest hrest₂.rest hkeep₂).1
+-      have hpf := Journal.Model.persist_frame j.checkpoint j.perBlob j.bounds.start
+-        j.bounds.«end» (bufs_left hr.apart.bufs) hkeep₂
++      have hpf := Journal.Model.persist_frame j.checkpoint j.perBlob j.range.start
++        j.range.«end» (bufs_left hr.apart.bufs) hkeep₂
+       have hback₂ := hback rfl
+       simp only [pure_bind, hdq, mark_durable_eq, core.num.nonzero.NonZero.get, persist_call,
+         Future.await]
+       have hP := persist_always hr.part j.checkpoint j.perBlob
+-        j.bounds.start j.bounds.«end» hlive₂ hr.home hr.room hr.keys (tame_of_rest hrest₂)
+-        (I := fun d => Backed G lo d k ∧ Backed G lo d j.bounds.«end»)
++        j.range.start j.range.«end» hlive₂ hr.home hr.room hr.keys (tame_of_rest hrest₂)
++        (I := fun d => Backed G lo d k ∧ Backed G lo d j.range.«end»)
+         (fun d d' hs h => ⟨backed_local G lo k d d' hs h.1, backed_local G lo _ d d' hs h.2⟩)
+         (fun d hd => ⟨hk₂ d hd, hback₂ d hd⟩)
+-      have hO := (opens_persist_v (n := 0) j.checkpoint j.perBlob j.bounds.start
+-        j.bounds.«end» hlive₂ hr.room (FixedJournal.Real.fits_persist_la hlive₂ hr.keys
+-          j.perBlob j.bounds.start j.bounds.«end») hr.home (tame_of_rest hrest₂)
++      have hO := (opens_persist_v (n := 0) j.checkpoint j.perBlob j.range.start
++        j.range.«end» hlive₂ hr.room (FixedJournal.Real.fits_persist_la hlive₂ hr.keys
++          j.perBlob j.range.start j.range.«end») hr.home (tame_of_rest hrest₂)
+         (hkept₂.2.copies_opens hop)).always
+       have hps := R3Pub.home_staged (staged_persistS (storeContract 0) j.checkpoint
+-        j.perBlob j.bounds.start j.bounds.«end»)
++        j.perBlob j.range.start j.range.«end»)
+         ((storeContract 0).valid_of_live _ _ hlive₂) hr.home
+       have hA := (hP.and hO).mono (V' := SafeAt (SyncD G lo home j k w)) fun v hv =>
+         ⟨hv.1.1, fun d hd => by
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3Main.lean b/verification/lean/Commonware/Proofs/FixedJournalR3Main.lean
+index 26ba805f6..82bbfda9c 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3Main.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3Main.lean
+@@ -217,7 +217,7 @@ theorem rest_reboot {d : Disk} (hwf : d.WellFormed) (tape : Nat → Nat) (cs : L
+ stops in, up to a torn image of its commit that verifies. -/
+ abbrev SyncOrderT (G : Geom) (lo : Nat) (home : Config Unit) (j : Inner Storage A) (k : U64)
+     (w w' : World) : Prop :=
+-  CommitOrder 0 G lo home (syncEntries j) j.bounds.«end» k (TornView (syncStore j) w) w w'
++  CommitOrder 0 G lo home (syncEntries j) j.range.«end» k (TornView (syncStore j) w) w w'
+ 
+ /-- The postcondition of `Inner::sync`: `SyncOrderT` wherever the call stops, `SyncDone` after
+ Ok. No panic, no divergence. -/
+@@ -241,7 +241,7 @@ theorem sync_model_wp (j : Inner Storage A) (k : U64) {w : World}
+   unfold Inner.sync.closure_0
+   simp only [M.onDrops_singleton, M.withDrops_singleton, wp_withDrops, M.onDrop_pure_bind,
+     wp_onDrop, wp_withDrop, Journal.Model.start_sync_call, pure_bind, wp_bind, wp_await]
+-  refine wp_mono (Journal.Model.start_sync_spec hr.part j.blobs j.bounds.«end» k hr.rest
++  refine wp_mono (Journal.Model.start_sync_spec hr.part j.blobs j.range.«end» k hr.rest
+     hr.holds j.checkpoint.metadata hr.apart) ?_ False.elim ?_ False.elim
+   · rintro r w₁ ⟨hk₁, hres⟩
+     cases r with
+@@ -272,23 +272,23 @@ theorem sync_model_wp (j : Inner Storage A) (k : U64) {w : World}
+           cases u
+           have hlive₂ : (storeContract 0).Live j.checkpoint.metadata w₂ :=
+             (hkept₂.liveRest hr.live hr.home hr.rest.rest hrest₂.rest hkeep₂).1
+-          have hpf := Journal.Model.persist_frame j.checkpoint j.perBlob j.bounds.start
+-            j.bounds.«end» (bufs_left hr.apart.bufs) hkeep₂
++          have hpf := Journal.Model.persist_frame j.checkpoint j.perBlob j.range.start
++            j.range.«end» (bufs_left hr.apart.bufs) hkeep₂
+           have hback₂ := hback rfl
+           have hfit := FixedJournal.Real.fits_persist_la hlive₂ hr.keys j.perBlob
+-            j.bounds.start j.bounds.«end»
++            j.range.start j.range.«end»
+           have hkeep := persist_holds (n := 0) hr.part j.checkpoint j.perBlob
+-            j.bounds.start j.bounds.«end» hlive₂ hr.home hr.room hfit hrest₂ (hholds rfl) hap₂
++            j.range.start j.range.«end» hlive₂ hr.home hr.room hfit hrest₂ (hholds rfl) hap₂
+           simp only [Post.bind_ok, pure_bind, hdq, mark_durable_eq,
+             core.num.nonzero.NonZero.get, persist_call, wp_bind, wp_withDrop, wp_withDrops,
+             wp_await]
+-          have hopens := opens_persist (n := 0) j.checkpoint j.perBlob j.bounds.start
+-            j.bounds.«end» hlive₂ hr.room hfit hr.home (hkept₂.2.copies_opens hop)
++          have hopens := opens_persist (n := 0) j.checkpoint j.perBlob j.range.start
++            j.range.«end» hlive₂ hr.room hfit hr.home (hkept₂.2.copies_opens hop)
+           have hps := home_staged (n := 0) (staged_persistS (storeContract 0) j.checkpoint
+-            j.perBlob j.bounds.start j.bounds.«end»)
++            j.perBlob j.range.start j.range.«end»)
+             ((storeContract 0).valid_of_live _ _ hlive₂) hr.home
+           refine wp_mono (Journal.wp_and (Journal.wp_and (persist_both_safe (n := 0) (lo := lo)
+-            hr.part j.checkpoint j.perBlob j.bounds.start j.bounds.«end» hlive₂ hr.home
++            hr.part j.checkpoint j.perBlob j.range.start j.range.«end» hlive₂ hr.home
+             hr.room hfit hrest₂) hkeep) hopens) ?_ (fun h => h.1.1.1.1.elim) ?_
+             (fun h => h.1.1.1.1.elim)
+           · rintro r₃ w₃ ⟨⟨⟨⟨hcommit, hframe⟩, hrest₃⟩, hholds₃, hap₃⟩, hop₃⟩
+@@ -376,8 +376,8 @@ theorem syncD_jCrash {j : Inner Storage A} {k : U64} {w : World}
+     show Journal.WmLe (dur 0 home d) k
+     rw [he]
+     exact hwm d₀ hd₀
+-  · refine .inl ⟨hop, .inl ⟨j.bounds.«end», ?_, he⟩⟩
+-    show Journal.WmLe (dur 0 home d) j.bounds.«end»
++  · refine .inl ⟨hop, .inl ⟨j.range.«end», ?_, he⟩⟩
++    show Journal.WmLe (dur 0 home d) j.range.«end»
+     rw [hn]
+     intro x hx
+     simp only [syncEntries, wmOf_persisted, Option.some.injEq] at hx
+@@ -447,15 +447,15 @@ no checkpoint, so no torn image arises. Every other checkpoint store of `home` w
+ apart from the blob set stays usable on Ok (`journal_commit_others`).
+ -/
+ theorem journal_commit (j : Inner Storage A) (k : U64) {w : World}
+-    (hr : SyncReady G lo home j k w) (hle : RInt.toInt k ≤ RInt.toInt j.bounds.«end»)
++    (hr : SyncReady G lo home j k w) (hle : RInt.toInt k ≤ RInt.toInt j.range.«end»)
+     (hwm : CrashSafe (fun d => Journal.WmLe ((storeContract 0).durable home d) k) w)
+     (hop : CrashSafe (Opens home.partition) w) :
+     wpv (SafeAt fun d => Opens home.partition d ∧
+         Journal.WmLe ((storeContract 0).durable home d) k ∧ Backed G lo d k)
+       (do let fut ← Inner.commit j; Future.await fut)
+       { ok := fun r w' => Journal.Model.Safe G lo home w' ∧ ∀ j', r = .Ok j' →
+-          SyncReady G lo home j' j.bounds.«end» w' ∧
+-          CrashSafe (fun d => Journal.WmLe ((storeContract 0).durable home d) j.bounds.«end») w'
++          SyncReady G lo home j' j.range.«end» w' ∧
++          CrashSafe (fun d => Journal.WmLe ((storeContract 0).durable home d) j.range.«end») w'
+         crash := fun w' => Journal.Model.Safe G lo home w' } w := by
+   rw [R3Live.commit_call, pure_bind]
+   refine ⟨?_, (commit_always j k hr.rest hr.part hr.holds hr.apart).mono fun _ hv => hv.mono
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3MainAlways.lean b/verification/lean/Commonware/Proofs/FixedJournalR3MainAlways.lean
+index bfbbf4e32..113d59144 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3MainAlways.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3MainAlways.lean
+@@ -70,19 +70,19 @@ theorem syncReady_withTape {j : Inner Storage A} {k : U64} (h : SyncReady G lo h
+ theorem syncCrc_withTape {j : Inner Storage A} {k : U64} (hr : SyncReady G lo home j k w)
+     (h : SyncCrc j w) : SyncCrc j (w.withTape τ) := by
+   have he : ∀ i, i < 2 → copiesOf (w.withTape τ)
+-      (persistS (storeContract 0) j.checkpoint j.perBlob j.bounds.start
+-        j.bounds.«end»).metadata._0 i =
+-      copiesOf w (persistS (storeContract 0) j.checkpoint j.perBlob j.bounds.start
+-        j.bounds.«end»).metadata._0 i := fun i hi => by
++      (persistS (storeContract 0) j.checkpoint j.perBlob j.range.start
++        j.range.«end»).metadata._0 i =
++      copiesOf w (persistS (storeContract 0) j.checkpoint j.perBlob j.range.start
++        j.range.«end»).metadata._0 i := fun i hi => by
+     rw [(R3TornDisk.persistS_copies (n := 0) _ _ _ _ (w.withTape τ)).2,
+       (R3TornDisk.persistS_copies (n := 0) _ _ _ _ w).2]
+     exact copiesOf_withTape τ hr.live hi
+   intro d hd
+   refine h d ?_
+   have ht := tgt_lt_two (persistS (storeContract 0) j.checkpoint j.perBlob
+-    j.bounds.start j.bounds.«end»).metadata._0
++    j.range.start j.range.«end»).metadata._0
+   have h1 : 1 - tgt (persistS (storeContract 0) j.checkpoint j.perBlob
+-    j.bounds.start j.bounds.«end»).metadata._0 < 2 := by omega
++    j.range.start j.range.«end»).metadata._0 < 2 := by omega
+   revert hd
+   simp only [storeContract_torn]
+   show CollisionAt _ _ d → CollisionAt _ _ d
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3PubInit.lean b/verification/lean/Commonware/Proofs/FixedJournalR3PubInit.lean
+index 93ae63d57..e360fa5bd 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3PubInit.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3PubInit.lean
+@@ -413,14 +413,14 @@ structure Recovered (n : Nat) (G : Geom) (lo : Nat) (home : Config Unit) (e0 : C
+   home_eq : ((storeContract n).abs j.checkpoint.metadata).home = home
+   settled : CrashSafe
+     (fun d => dur n home d = ((storeContract n).abs j.checkpoint.metadata).staged) w'
+-  holds : Holds G (blobOf j.bounds.«end» j.perBlob).toNat j.blobs j.bounds.«end»
+-    j.bounds.«end» w'
+-  backed : CrashSafe (fun d => Backed G lo d j.bounds.«end») w'
++  holds : Holds G (blobOf j.range.«end» j.perBlob).toNat j.blobs j.range.«end»
++    j.range.«end» w'
++  backed : CrashSafe (fun d => Backed G lo d j.range.«end») w'
+   wm : ∃ m : U64, wmOf ((storeContract n).abs j.checkpoint.metadata).staged = some m ∧
+-    j.barrier = ⟨m, none⟩ ∧ RInt.toInt m ≤ RInt.toInt j.bounds.«end»
++    j.barrier = ⟨m, none⟩ ∧ RInt.toInt m ≤ RInt.toInt j.range.«end»
+   no_clear : clearOf ((storeContract n).abs j.checkpoint.metadata).staged = none
+-  above : ∀ x, wmOf e0 = some x → RInt.toInt x ≤ RInt.toInt j.bounds.«end»
+-  cleared : ∀ t, clearOf e0 = some t → j.bounds = ⟨t, t⟩
++  above : ∀ x, wmOf e0 = some x → RInt.toInt x ≤ RInt.toInt j.range.«end»
++  cleared : ∀ t, clearOf e0 = some t → j.range = ⟨t, t⟩
+   room : n ≤ ((storeContract n).abs j.checkpoint.metadata).headroom + 2
+   keys : CpKeys ((storeContract n).abs j.checkpoint.metadata).staged
+   apart : Model.Apart j.checkpoint.metadata j.blobs w'
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3PubModel.lean b/verification/lean/Commonware/Proofs/FixedJournalR3PubModel.lean
+index 2a91a72ce..cbc84510c 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3PubModel.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3PubModel.lean
+@@ -526,7 +526,7 @@ theorem init_spec (cfg : JCfg)
+               cases hx
+               exact hle
+             have hp := hpub j hj
+-            have hend : j.bounds.«end» = r.bounds.«end» := by
++            have hend : j.range.«end» = r.bounds.«end» := by
+               rw [hp.bounds]
+               exact repairSize_max r
+             obtain ⟨m, hm, hbar, hle, -, -⟩ := hp.wm
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3PubPublish.lean b/verification/lean/Commonware/Proofs/FixedJournalR3PubPublish.lean
+index eb6f50737..318d45d90 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3PubPublish.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3PubPublish.lean
+@@ -199,7 +199,7 @@ when the recovery's do, and the store is apart from the blob set.
+ structure Published (n : Nat) (G : Geom) (lo : Nat) (home : Config Unit)
+     (r : Recovery Storage A) (max_size : U64) (j : Inner Storage A) (w' : World) : Prop where
+   rest : Rest home w'
+-  bounds : j.bounds = ⟨r.bounds.start, repairSize r max_size⟩
++  bounds : j.range = ⟨r.bounds.start, repairSize r max_size⟩
+   per_blob : j.perBlob = r.cfg.items_per_blob.val
+   live : (storeContract n).Live j.checkpoint.metadata w'
+   home_eq : ((storeContract n).abs j.checkpoint.metadata).home = home
+diff --git a/verification/lean/Commonware/Proofs/Glue/JournalModelSync.lean b/verification/lean/Commonware/Proofs/Glue/JournalModelSync.lean
+index 34a24b31d..b19f8a085 100644
+--- a/verification/lean/Commonware/Proofs/Glue/JournalModelSync.lean
++++ b/verification/lean/Commonware/Proofs/Glue/JournalModelSync.lean
+@@ -104,7 +104,7 @@ structure SyncReady (G : Geom) (lo : Nat) (home : Config Unit) (j : Inner Storag
+   home : ((storeContract 0).abs j.checkpoint.metadata).home = home
+   room : 0 < ((storeContract 0).abs j.checkpoint.metadata).headroom
+   keys : CpKeys ((storeContract 0).abs j.checkpoint.metadata).staged
+-  holds : Holds G lo j.blobs j.bounds.«end» k w
++  holds : Holds G lo j.blobs j.range.«end» k w
+   apart : Apart j.checkpoint.metadata j.blobs w
+ 
+ end ready
+@@ -119,14 +119,14 @@ call, whose copies the commit replaces.
+ -/
+ def SyncCrc (j : Inner Storage A) (w : World) : Prop :=
+   (storeContract 0).Crc
+-    (persistS (storeContract 0) j.checkpoint j.perBlob j.bounds.start j.bounds.«end»).metadata
++    (persistS (storeContract 0) j.checkpoint j.perBlob j.range.start j.range.«end»).metadata
+     w
+ 
+ /-- The checkpoint entries `Inner::sync` commits: the boundary and `bounds.end` as
+ watermark. -/
+ noncomputable def syncEntries (j : Inner Storage A) : CpEntries :=
+-  persisted ((storeContract 0).abs j.checkpoint.metadata).staged j.perBlob j.bounds.start
+-    j.bounds.«end»
++  persisted ((storeContract 0).abs j.checkpoint.metadata).staged j.perBlob j.range.start
++    j.range.«end»
+ 
+ /--
+ Ordering claim (a) between the world `w` of the call and a world `w'` it stops in. Every
+@@ -140,7 +140,7 @@ def SyncOrder (G : Geom) (lo : Nat) (home : Config Unit) (j : Inner Storage A) (
+   CrashSafe (fun d => Backed G lo d k) w' ∧
+     OldOrNew ((storeContract 0).durable home) w w' (syncEntries j) ∧
+     (Old ((storeContract 0).durable home) w w' ∨
+-      CrashSafe (fun d => Backed G lo d j.bounds.«end») w') ∧
++      CrashSafe (fun d => Backed G lo d j.range.«end») w') ∧
+     CrashSafe (Opens home.partition) w'
+ 
+ section done
+@@ -161,16 +161,16 @@ What an Ok return of `Inner::sync` adds, for the returned journal `j'` in the wo
+ -/
+ structure SyncDone (G : Geom) (lo : Nat) (home : Config Unit) (j j' : Inner Storage A)
+     (w' : World) : Prop where
+-  bounds : j'.bounds = j.bounds
++  bounds : j'.range = j.range
+   rest : Rest home w'
+   live : (storeContract 0).Live j'.checkpoint.metadata w'
+   home_eq : ((storeContract 0).abs j'.checkpoint.metadata).home = home
+   staged : ((storeContract 0).abs j'.checkpoint.metadata).staged = syncEntries j
+   room : ((storeContract 0).abs j.checkpoint.metadata).headroom ≤
+     ((storeContract 0).abs j'.checkpoint.metadata).headroom + 1
+-  holds : Holds G lo j'.blobs j.bounds.«end» j.bounds.«end» w'
++  holds : Holds G lo j'.blobs j.range.«end» j.range.«end» w'
+   durable : CrashSafe (fun d => (storeContract 0).durable home d = syncEntries j) w'
+-  backed : CrashSafe (fun d => Backed G lo d j.bounds.«end») w'
++  backed : CrashSafe (fun d => Backed G lo d j.range.«end») w'
+   apart : Apart j'.checkpoint.metadata j'.blobs w'
+   opens : CrashSafe (Opens home.partition) w'
+   ipb : j'.items_per_blob = j.items_per_blob
+@@ -344,7 +344,7 @@ theorem sync_order (j : Inner Storage A) (k : U64) {w : World}
+   simp only [M.onDrops_singleton, M.withDrops_singleton, wp_withDrops, M.onDrop_pure_bind,
+     wp_onDrop, wp_withDrop, start_sync_call, pure_bind, wp_bind,
+     wp_await]
+-  refine wp_mono (start_sync_spec hr.part j.blobs j.bounds.«end» k hr.rest hr.holds
++  refine wp_mono (start_sync_spec hr.part j.blobs j.range.«end» k hr.rest hr.holds
+     j.checkpoint.metadata hr.apart) ?_ False.elim ?_ False.elim
+   · rintro r w₁ ⟨hk₁, hres⟩
+     cases r with
+@@ -375,27 +375,27 @@ theorem sync_order (j : Inner Storage A) (k : U64) {w : World}
+             (hkept₂.liveRest hr.live hr.home hr.rest.rest hrest₂.rest hkeep₂).1
+           have hback₂ := hback rfl
+           have hfit := FixedJournal.Real.fits_persist_la hlive₂ hr.keys j.perBlob
+-            j.bounds.start j.bounds.«end»
++            j.range.start j.range.«end»
+           have hkeep : wp (Checkpoint.persist.closure_0 j.checkpoint j.perBlob
+-              j.bounds.start j.bounds.«end»)
+-              { ok := fun r w' => Holds G lo blobs' j.bounds.«end» j.bounds.«end» w' ∧
++              j.range.start j.range.«end»)
++              { ok := fun r w' => Holds G lo blobs' j.range.«end» j.range.«end» w' ∧
+                   ∀ c, r = .Ok c → Apart c.metadata blobs' w',
+                 panic := True, crash := fun _ => True, div := True } w₂ := by
+             rw [persist_eq (storeContract 0) _ _ _ _ ((storeContract 0).valid_of_live _ _ hlive₂)]
+             exact commit_holds_cp hr.part (staged_persistS (storeContract 0) j.checkpoint
+-              j.perBlob j.bounds.start j.bounds.«end») hlive₂ hr.home hr.room hfit
++              j.perBlob j.range.start j.range.«end») hlive₂ hr.home hr.room hfit
+               hrest₂ (hholds rfl) (hap₂.congr (handles_persistS _ _ _ _))
+           simp only [Post.bind_ok, pure_bind, hdq, mark_durable_eq,
+             core.num.nonzero.NonZero.get, persist_call, wp_bind, wp_withDrops, wp_await]
+-          have hpf := persist_frame j.checkpoint j.perBlob j.bounds.start
+-            j.bounds.«end» (bufs_left hr.apart.bufs) hkeep₂
++          have hpf := persist_frame j.checkpoint j.perBlob j.range.start
++            j.range.«end» (bufs_left hr.apart.bufs) hkeep₂
+           have hcrc₂ : (storeContract 0).Crc (persistS (storeContract 0) j.checkpoint
+-              j.perBlob j.bounds.start j.bounds.«end»).metadata w₂ :=
++              j.perBlob j.range.start j.range.«end»).metadata w₂ :=
+             (storeCrc_frame 0 hpf.1 hpf.2).mpr hcrc
+-          have hopens := opens_persist (n := 0) j.checkpoint j.perBlob j.bounds.start
+-            j.bounds.«end» hlive₂ hr.room hfit hr.home (hkept₂.2.copies_opens hop)
++          have hopens := opens_persist (n := 0) j.checkpoint j.perBlob j.range.start
++            j.range.«end» hlive₂ hr.room hfit hr.home (hkept₂.2.copies_opens hop)
+           refine wp_mono (wp_and (wp_and (persist_both (syncFrame (lo := lo) hr.part)
+-            (commitRest home) j.checkpoint j.perBlob j.bounds.start j.bounds.«end»
++            (commitRest home) j.checkpoint j.perBlob j.range.start j.range.«end»
+             hlive₂ hr.home hr.room hfit hrest₂) hkeep) hopens) ?_ (fun h => h.1.1.1.1.elim) ?_
+             (fun h => h.1.1.1.1.elim)
+           · rintro r₃ w₃ ⟨⟨⟨⟨hcommit, hframe⟩, hrest₃⟩, hholds₃⟩, hop₃⟩
+@@ -464,13 +464,13 @@ most the position `k` that the blob set knew durable. -/
+ theorem SyncOrder.safe {j : Inner Storage A} {k : U64} {w w' : World}
+     (hwm : CrashSafe (fun d => WmLe ((storeContract 0).durable home d) k) w)
+     (h : SyncOrder G lo home j k w w') : Safe G lo home w' := by
+-  have hnew : wmOf (syncEntries j) = some j.bounds.«end» := wmOf_persisted _ _ _ _
++  have hnew : wmOf (syncEntries j) = some j.range.«end» := wmOf_persisted _ _ _ _
+   refine ⟨?_, h.2.2.2⟩
+   rcases h.2.2.1 with hold | hback
+   · exact ⟨k, Old.crashSafe (P := fun e => WmLe e k) hold hwm, h.1⟩
+-  · by_cases hle : RInt.toInt k ≤ RInt.toInt j.bounds.«end»
+-    · refine ⟨j.bounds.«end», ?_, hback⟩
+-      refine OldOrNew.crashSafe (P := fun e => WmLe e j.bounds.«end») h.2.1
++  · by_cases hle : RInt.toInt k ≤ RInt.toInt j.range.«end»
++    · refine ⟨j.range.«end», ?_, hback⟩
++      refine OldOrNew.crashSafe (P := fun e => WmLe e j.range.«end») h.2.1
+         (fun d hd => (hwm d hd).mono hle) ?_
+       intro n hn
+       rw [hnew] at hn
+@@ -525,8 +525,8 @@ theorem SyncDone.ready {j j' : Inner Storage A} {w' : World} (hd : SyncDone G lo
+     (hpart : G.part ≠ home.partition)
+     (hkeys : CpKeys ((storeContract 0).abs j.checkpoint.metadata).staged)
+     (hroom : 1 < ((storeContract 0).abs j.checkpoint.metadata).headroom) :
+-    SyncReady G lo home j' j.bounds.«end» w' ∧
+-      CrashSafe (fun d => WmLe ((storeContract 0).durable home d) j.bounds.«end») w' := by
++    SyncReady G lo home j' j.range.«end» w' ∧
++      CrashSafe (fun d => WmLe ((storeContract 0).durable home d) j.range.«end») w' := by
+   refine ⟨⟨hd.rest, hpart, hd.live, hd.home_eq, ?_, ?_, ?_, hd.apart⟩, fun d hc => ?_⟩
+   · have := hd.room
+     omega
+@@ -534,10 +534,10 @@ theorem SyncDone.ready {j j' : Inner Storage A} {w' : World} (hd : SyncDone G lo
+     exact hkeys.persisted _ _ _
+   · rw [hd.bounds]
+     exact hd.holds
+-  · show WmLe ((storeContract 0).durable home d) j.bounds.«end»
++  · show WmLe ((storeContract 0).durable home d) j.range.«end»
+     rw [hd.durable d hc]
+     intro n hn
+-    rw [show wmOf (syncEntries j) = some j.bounds.«end» from wmOf_persisted _ _ _ _] at hn
++    rw [show wmOf (syncEntries j) = some j.range.«end» from wmOf_persisted _ _ _ _] at hn
+     cases hn
+     exact Int.le_refl _
+ 
+diff --git a/verification/lean/Commonware/Proofs/Interface/JournalMutants.lean b/verification/lean/Commonware/Proofs/Interface/JournalMutants.lean
+index e442f2f01..a2d79e3d0 100644
+--- a/verification/lean/Commonware/Proofs/Interface/JournalMutants.lean
++++ b/verification/lean/Commonware/Proofs/Interface/JournalMutants.lean
+@@ -52,19 +52,19 @@ theorem toNat_succ_ne (x : U64) : (x + 1).toNat ≠ x.toNat := by
+ 
+ /-- The handle with one more item in its bounds. -/
+ def grow (s : Journal Storage A) : Journal Storage A :=
+-  { s with _0 := { s._0 with bounds := ⟨s._0.bounds.start, s._0.bounds.«end» + 1⟩ } }
++  { s with _0 := { s._0 with range := ⟨s._0.range.start, s._0.range.«end» + 1⟩ } }
+ 
+ /-- A handle with one more item stands for no view that the handle stands for. -/
+ theorem grow_not_rep {a b : View JCfg} {s : Journal Storage A} {w w' : World}
+     (h : RealRep a s w) (hb : RealRep b (grow s) w') (hs : b.size = a.size) : False := by
+-  have h1 : (s._0.bounds.«end» + 1).toNat = b.size := hb.size
+-  have h2 : s._0.bounds.«end».toNat = a.size := h.size
++  have h1 : (s._0.range.«end» + 1).toNat = b.size := hb.size
++  have h2 : s._0.range.«end».toNat = a.size := h.size
+   exact toNat_succ_ne _ (by rw [h1, h2, hs])
+ 
+ /-! ## Reads -/
+ 
+ /-- `Journal::size` mutated: one more than the end of the bounds. -/
+-def sizeBad (s : Journal Storage A) : M U64 := pure (s._0.bounds.«end» + 1)
++def sizeBad (s : Journal Storage A) : M U64 := pure (s._0.range.«end» + 1)
+ 
+ /-- The size clause is false for `sizeBad`. -/
+ theorem sizeBad_breaks_size {a : View JCfg} {s : Journal Storage A} {w : World}
+@@ -74,11 +74,11 @@ theorem sizeBad_breaks_size {a : View JCfg} {s : Journal Storage A} {w : World}
+   have he := congrArg (fun m => M.result m w) hx
+   simp only [sizeBad, M.result_pure, Outcome.ok.injEq, and_true] at he
+   subst he
+-  have h2 : s._0.bounds.«end».toNat = a.size := h.size
++  have h2 : s._0.range.«end».toNat = a.size := h.size
+   exact toNat_succ_ne _ (hn.trans h2.symm)
+ 
+ /-- `Journal::pruning_boundary` mutated: one more than the start of the bounds. -/
+-def pruningBad (s : Journal Storage A) : M U64 := pure (s._0.bounds.start + 1)
++def pruningBad (s : Journal Storage A) : M U64 := pure (s._0.range.start + 1)
+ 
+ /-- The pruning boundary clause is false for `pruningBad`. -/
+ theorem pruningBad_breaks_pruning {a : View JCfg} {s : Journal Storage A} {w : World}
+@@ -88,7 +88,7 @@ theorem pruningBad_breaks_pruning {a : View JCfg} {s : Journal Storage A} {w : W
+   have he := congrArg (fun m => M.result m w) hx
+   simp only [pruningBad, M.result_pure, Outcome.ok.injEq, and_true] at he
+   subst he
+-  have h2 : s._0.bounds.start.toNat = a.start := h.start
++  have h2 : s._0.range.start.toNat = a.start := h.start
+   exact toNat_succ_ne _ (hn.trans h2.symm)
+ 
+ /-! ## Sync and commit -/
+@@ -202,7 +202,7 @@ theorem appendPanic_breaks_append {a : View JCfg} {s : Journal Storage U64} {w :
+ was, so the item is not counted. -/
+ def appendStay (s : Journal Storage U64) (_x : U64) :
+     M (Future (core.result.Result (Journal Storage U64 × U64) JError)) :=
+-  pure (pure (.Ok (s, s._0.bounds.«end»)))
++  pure (pure (.Ok (s, s._0.range.«end»)))
+ 
+ /-- The append clause is false for `appendStay`. -/
+ theorem appendStay_breaks_append {a : View JCfg} {s : Journal Storage U64} {w : World} (x : U64)
+@@ -210,16 +210,16 @@ theorem appendStay_breaks_append {a : View JCfg} {s : Journal Storage U64} {w :
+     ¬ wpv (SafeAt (KeptBy (realLive (A := U64)).Keeps a)) (call (appendStay s x))
+       (appendPost (realLive (A := U64)).Rep (realLive (A := U64)).Keeps a x) w := by
+   intro hw
+-  have hp : call (appendStay s x) = pure (.Ok (s, s._0.bounds.«end»)) := pure_bind _ _
++  have hp : call (appendStay s x) = pure (.Ok (s, s._0.range.«end»)) := pure_bind _ _
+   rw [hp, wpv_pure] at hw
+-  have h1 : s._0.bounds.«end».toNat = a.size + 1 := hw.1.2.size
+-  have h2 : s._0.bounds.«end».toNat = a.size := h.size
++  have h1 : s._0.range.«end».toNat = a.size + 1 := hw.1.2.size
++  have h2 : s._0.range.«end».toNat = a.size := h.size
+   omega
+ 
+ /-- `Journal::append` mutated: it counts the item and answers the position after it. -/
+ def appendNext (s : Journal Storage U64) (_x : U64) :
+     M (Future (core.result.Result (Journal Storage U64 × U64) JError)) :=
+-  pure (pure (.Ok (grow s, s._0.bounds.«end» + 1)))
++  pure (pure (.Ok (grow s, s._0.range.«end» + 1)))
+ 
+ /-- The append clause is false for `appendNext`: the position it answers is not `size`. -/
+ theorem appendNext_breaks_append {a : View JCfg} {s : Journal Storage U64} {w : World} (x : U64)
+@@ -227,9 +227,9 @@ theorem appendNext_breaks_append {a : View JCfg} {s : Journal Storage U64} {w :
+     ¬ wpv (SafeAt (KeptBy (realLive (A := U64)).Keeps a)) (call (appendNext s x))
+       (appendPost (realLive (A := U64)).Rep (realLive (A := U64)).Keeps a x) w := by
+   intro hw
+-  have hp : call (appendNext s x) = pure (.Ok (grow s, s._0.bounds.«end» + 1)) := pure_bind _ _
++  have hp : call (appendNext s x) = pure (.Ok (grow s, s._0.range.«end» + 1)) := pure_bind _ _
+   rw [hp, wpv_pure] at hw
+-  have h2 : s._0.bounds.«end».toNat = a.size := h.size
++  have h2 : s._0.range.«end».toNat = a.size := h.size
+   exact toNat_succ_ne _ (hw.1.1.trans h2.symm)
+ 
+ /-- The generated functions with `appendStay` in place of `Journal::append`. -/
+@@ -246,12 +246,12 @@ theorem appendStay_breaks_script {a : View JCfg} {s : Journal Storage U64} {w :
+   intro hw
+   have hrun : Live.runScript badAppends [.append x] s = pure (.Ok s) := by
+     show call (appendStay s x) >>= _ = _
+-    rw [show call (appendStay s x) = pure (.Ok (s, s._0.bounds.«end»)) from pure_bind _ _,
++    rw [show call (appendStay s x) = pure (.Ok (s, s._0.range.«end»)) from pure_bind _ _,
+       pure_bind]
+     rfl
+   rw [hrun, wpv_pure] at hw
+-  have h1 : s._0.bounds.«end».toNat = a.size + 1 := hw.1.size
+-  have h2 : s._0.bounds.«end».toNat = a.size := h.size
++  have h1 : s._0.range.«end».toNat = a.size + 1 := hw.1.size
++  have h2 : s._0.range.«end».toNat = a.size := h.size
+   omega
+ 
+ /-! ## A healthy machine
+diff --git a/verification/lean/Commonware/Proofs/JournalFields.lean b/verification/lean/Commonware/Proofs/JournalFields.lean
+index 1b2ef62df..5abd9ba5a 100644
+--- a/verification/lean/Commonware/Proofs/JournalFields.lean
++++ b/verification/lean/Commonware/Proofs/JournalFields.lean
+@@ -34,7 +34,7 @@ abbrev Inner.make (blobs : commonware_storage.journal.contiguous.blobs.Writable
+     (checkpoint : commonware_storage.journal.contiguous.checkpoint.Checkpoint E)
+     (bounds : core.ops.range.Range U64) (n : U64) (hn : n ≠ 0)
+     (barrier : commonware_storage.journal.durability.Barrier) : Inner E A :=
+-  { blobs := blobs, checkpoint := checkpoint, bounds := bounds, items_per_blob := ⟨n, hn⟩,
++  { blobs := blobs, checkpoint := checkpoint, range := bounds, items_per_blob := ⟨n, hn⟩,
+     metrics := ⟨⟩, barrier := barrier, _phantom := ⟨⟩ }
+ 
+ end commonware_storage.journal.contiguous.fixed
+diff --git a/verification/lean/Commonware/Proofs/JournalRealClauses.lean b/verification/lean/Commonware/Proofs/JournalRealClauses.lean
+index 2596a129e..aacc18fed 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealClauses.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealClauses.lean
+@@ -105,7 +105,7 @@ def TornR (j : Inner Storage A) (w : World) (d : Disk) : Prop :=
+     EntriesOf j.checkpoint.metadata e ∧
+     Interface.Metadata.Spec.runScript (Commonware.Proofs.Metadata.realOps Storage U64 V64 Unit) p
+       j.checkpoint.metadata = pure (.Ok s) ∧
+-    EntriesOf s (persisted e j.perBlob j.bounds.start j.bounds.«end») ∧ realSpec.Torn s w d
++    EntriesOf s (persisted e j.perBlob j.range.start j.range.«end») ∧ realSpec.Torn s w d
+ 
+ /-- The boxed state `j` of a journal handle in world `w` stands for view `a`. -/
+ structure RepI (a : View JCfg) (j : Inner Storage A) (w : World) : Prop where
+@@ -117,8 +117,8 @@ structure RepI (a : View JCfg) (j : Inner Storage A) (w : World) : Prop where
+       Commonware.Proofs.Journal.WmLe ((storeContract 0).durable (homeOf a.cfg.partition) d) k) w
+   /-- Every crash state reopens the checkpoint store. -/
+   opens : CrashSafe (Opens (homeOf a.cfg.partition).partition) w
+-  size : j.bounds.«end».toNat = a.size
+-  start : j.bounds.start.toNat = a.start
++  size : j.range.«end».toNat = a.size
++  start : j.range.start.toNat = a.start
+   le : a.synced ≤ a.size
+   /-- The store has room for the syncs of the view and one more commit. -/
+   room : a.room < ((storeContract 0).abs j.checkpoint.metadata).headroom
+@@ -132,7 +132,7 @@ structure RepI (a : View JCfg) (j : Inner Storage A) (w : World) : Prop where
+   /-- The checkpoint stages the watermark only. -/
+   wm_only : Scope.WmOnly ((storeContract 0).abs j.checkpoint.metadata).staged
+   /-- The pruning boundary is a multiple of the items per blob. -/
+-  aligned : isMultiple j.bounds.start j.perBlob = true
++  aligned : isMultiple j.range.start j.perBlob = true
+ 
+ /-! ## Facts the clauses use -/
+ 
+@@ -295,16 +295,16 @@ theorem tornR_of_view {G : Geom} {lo : Nat} {home : Config Unit} {j : Inner Stor
+     (ht : TornView (R3Always.syncStore j) w (copiesView home.partition d)) : TornR j w d := by
+   have hv : (storeContract 0).Valid j.checkpoint.metadata :=
+     (storeContract 0).valid_of_live _ _ hr.live
+-  have hst := staged_persistS (storeContract 0) j.checkpoint j.perBlob j.bounds.start
+-    j.bounds.«end»
++  have hst := staged_persistS (storeContract 0) j.checkpoint j.perBlob j.range.start
++    j.range.«end»
+   have hp : (R3Always.syncStore j)._0.partition = home.partition :=
+     R3Pub.home_staged hst hv hr.home
+   have he : ((storeContract 0).abs (R3Always.syncStore j)).staged =
+-      persisted ((storeContract 0).abs j.checkpoint.metadata).staged j.perBlob j.bounds.start
+-        j.bounds.«end» :=
++      persisted ((storeContract 0).abs j.checkpoint.metadata).staged j.perBlob j.range.start
++        j.range.«end» :=
+     congrArg State.staged (hst.1 hv)
+   refine ⟨_, _, R3Always.syncStore j, entriesOf_abs _, run_persist j.checkpoint j.perBlob
+-    j.bounds.start j.bounds.«end» hv, ?_, (R3Pub.tornView_iff (n := 0) hp).mp ht⟩
++    j.range.start j.range.«end» hv, ?_, (R3Pub.tornView_iff (n := 0) hp).mp ht⟩
+   rw [← he]
+   exact entriesOf_abs _
+ 
+@@ -347,7 +347,7 @@ Premises: `RepI a j w`.
+ theorem commit_inner (a : View JCfg) (j : Inner Storage A) (w : World) (h : RepI a j w) :
+     wpv (SafeAt (KeptBy (KeepsR (A := A)) a)) (Inner.commit.closure_0 j) (commitPostI a) w := by
+   obtain ⟨⟨k, hk, hr, hwm⟩, hop, hsize, hstart, hle, hroom, hlo, hpb, hsc, hwo, hali⟩ := h
+-  have hle' : RInt.toInt k ≤ RInt.toInt j.bounds.«end» := toInt_le (by omega)
++  have hle' : RInt.toInt k ≤ RInt.toInt j.range.«end» := toInt_le (by omega)
+   have hV : ∀ v, SafeAt (R3Always.StopD (geomOf (A := A) a.cfg) (loOf a.cfg a.start)
+       (homeOf a.cfg.partition) k w) v → SafeAt (KeptBy (KeepsR (A := A)) a) v := by
+     rintro v ⟨ht, hc⟩
+@@ -376,7 +376,7 @@ theorem commit_inner (a : View JCfg) (j : Inner Storage A) (w : World) (h : RepI
+     have hready := R3Live.commit_ready hr ⟨hk', hold, hok⟩
+     have hwm' := R3Live.commit_wm hwm hle' ⟨hk', hold, hok⟩
+     have hsafe := R3Live.commitPost_safe hwm hop hk' hold
+-    refine ⟨⟨j.bounds.«end», hsize, hready, hwm'⟩, hsafe.2, ?_, ?_, Nat.le_refl _, ?_, hlo,
++    refine ⟨⟨j.range.«end», hsize, hready, hwm'⟩, hsafe.2, ?_, ?_, Nat.le_refl _, ?_, hlo,
+       by unfold Inner.perBlob; rw [hipb]; exact hpb, Scope.ScopeD.old hold hsc,
+       by rw [hcp]; exact hwo, ?_⟩
+     · rw [hbd]; exact hsize
+@@ -384,7 +384,7 @@ theorem commit_inner (a : View JCfg) (j : Inner Storage A) (w : World) (h : RepI
+     · show a.room < ((storeContract 0).abs j'.checkpoint.metadata).headroom
+       rw [hcp]
+       exact hroom
+-    · show isMultiple j'.bounds.start j'.items_per_blob.val = true
++    · show isMultiple j'.range.start j'.items_per_blob.val = true
+       rw [hbd, hipb]
+       exact hali
+ 
+@@ -451,7 +451,7 @@ theorem sync_inner (a : View JCfg) (j : Inner Storage A) (w : World) (h : RepI a
+     have hd := hpost.2 j' rfl
+     obtain ⟨hr', hwm'⟩ := hd.ready hr.part hr.keys (by omega)
+     have hws := Scope.wmOnly_syncEntries hwo hali
+-    refine ⟨⟨j.bounds.«end», hsize, hr', hwm'⟩, hd.opens, ?_, ?_, Nat.le_refl _, ?_, hlo,
++    refine ⟨⟨j.range.«end», hsize, hr', hwm'⟩, hd.opens, ?_, ?_, Nat.le_refl _, ?_, hlo,
+       by unfold Inner.perBlob; rw [hd.ipb]; exact hpb, fun d hd' => ⟨?_, hv.2.2 d hd'⟩,
+       by rw [hd.staged]; exact hws, ?_⟩
+     · rw [hd.bounds]; exact hsize
+@@ -462,7 +462,7 @@ theorem sync_inner (a : View JCfg) (j : Inner Storage A) (w : World) (h : RepI a
+     · show Scope.WmOnly ((storeContract 0).durable (homeOf a.cfg.partition) d)
+       rw [hd.durable d hd']
+       exact hws
+-    · show isMultiple j'.bounds.start j'.items_per_blob.val = true
++    · show isMultiple j'.range.start j'.items_per_blob.val = true
+       rw [hd.bounds, hd.ipb]
+       exact hali
+ 
+@@ -489,12 +489,12 @@ def rewrap (s : Journal Storage A) :
+   | .Err e => .Err e
+ 
+ /-- `Journal::size` reads the end of the bounds of the boxed state. -/
+-theorem size_eq (s : Journal Storage A) : Journal.size s = pure s._0.bounds.«end» := by
++theorem size_eq (s : Journal Storage A) : Journal.size s = pure s._0.range.«end» := by
+   simp [Journal.size, Inner.size]
+ 
+ /-- `Journal::pruning_boundary` reads the start of the bounds of the boxed state. -/
+ theorem pruning_eq (s : Journal Storage A) :
+-    Journal.pruning_boundary s = pure s._0.bounds.start := by
++    Journal.pruning_boundary s = pure s._0.range.start := by
+   simp [Journal.pruning_boundary, Inner.pruning_boundary]
+ 
+ /-- `Journal::sync` awaits `Inner::sync` of the boxed state and puts the result back. A drop
+@@ -552,12 +552,12 @@ def RealTorn (s : Journal Storage A) (w : World) (d : Disk) : Prop := TornR s._0
+ 
+ theorem size_clause (a : View JCfg) (s : Journal Storage A) (w : World) (h : RealRep a s w) :
+     ∃ x : U64, (realOps (A := A)).size s = pure x ∧ x.toNat = a.size :=
+-  ⟨s._0.bounds.«end», size_eq s, h.size⟩
++  ⟨s._0.range.«end», size_eq s, h.size⟩
+ 
+ theorem pruning_clause (a : View JCfg) (s : Journal Storage A) (w : World)
+     (h : RealRep a s w) :
+     ∃ x : U64, (realOps (A := A)).pruningBoundary s = pure x ∧ x.toNat = a.start :=
+-  ⟨s._0.bounds.start, pruning_eq s, h.start⟩
++  ⟨s._0.range.start, pruning_eq s, h.start⟩
+ 
+ theorem sync_clause (a : View JCfg) (s : Journal Storage A) (w : World) (h : RealRep a s w)
+     (hr : 0 < a.room) :
+@@ -624,26 +624,26 @@ pruning boundary at a multiple of the items per blob.
+ theorem repI_of_recovered {n lo : Nat} {cfg : JCfg} {e0 : CpEntries} {j : Inner Storage A}
+     {w : World} (hn : 3 ≤ n)
+     (h : Recovered n (geomOf (A := A) cfg) lo (homeOf cfg.partition) e0 j w)
+-    (hblob : j.bounds.«end».toNat / cfg.items_per_blob.val.toNat =
+-      j.bounds.start.toNat / cfg.items_per_blob.val.toNat)
++    (hblob : j.range.«end».toNat / cfg.items_per_blob.val.toNat =
++      j.range.start.toNat / cfg.items_per_blob.val.toNat)
+     (hwo : Scope.WmOnly ((storeContract 0).abs j.checkpoint.metadata).staged)
+     (hcop : CrashSafe (Scope.CopiesLe (homeOf cfg.partition).partition 29) w)
+-    (hal : isMultiple j.bounds.start j.perBlob = true) :
+-    RepI (A := A) ⟨cfg, j.bounds.«end».toNat, j.bounds.start.toNat, j.bounds.«end».toNat,
++    (hal : isMultiple j.range.start j.perBlob = true) :
++    RepI (A := A) ⟨cfg, j.range.«end».toNat, j.range.start.toNat, j.range.«end».toNat,
+       ((storeContract 0).abs j.checkpoint.metadata).headroom - 1⟩ j w := by
+   have hroom : 0 < ((storeContract 0).abs j.checkpoint.metadata).headroom := by
+     have h1 : n ≤ ((storeContract 0).abs j.checkpoint.metadata).headroom + 2 := h.room
+     omega
+-  have hlo : (blobOf j.bounds.«end» j.perBlob).toNat =
+-      loOf cfg j.bounds.start.toNat := by
+-    have h1 := toInt_blobOf j.bounds.«end» j.perBlob
++  have hlo : (blobOf j.range.«end» j.perBlob).toNat =
++      loOf cfg j.range.start.toNat := by
++    have h1 := toInt_blobOf j.range.«end» j.perBlob
+     simp only [toInt_eq_toNat] at h1
+-    have h3 : (blobOf j.bounds.«end» j.perBlob).toNat =
+-        j.bounds.«end».toNat / j.perBlob.toNat := by exact_mod_cast h1
++    have h3 : (blobOf j.range.«end» j.perBlob).toNat =
++        j.range.«end».toNat / j.perBlob.toNat := by exact_mod_cast h1
+     have h4 : j.perBlob.toNat = cfg.items_per_blob.val.toNat := h.per_blob
+     rw [h3, h4]
+     exact hblob
+-  refine ⟨⟨j.bounds.«end», rfl, ⟨h.rest, (R3Open.partNames_holds cfg.partition).1, h.live,
++  refine ⟨⟨j.range.«end», rfl, ⟨h.rest, (R3Open.partNames_holds cfg.partition).1, h.live,
+     h.home_eq, hroom, h.keys, ?_, h.apart⟩, ?_⟩, h.opens, rfl, rfl, Nat.le_refl _, ?_, ?_,
+     h.per_blob, ?_, hwo, hal⟩
+   · rw [← hlo]
+@@ -660,8 +660,8 @@ theorem repI_of_recovered {n lo : Nat} {cfg : JCfg} {e0 : CpEntries} {j : Inner
+   · show ((storeContract 0).abs j.checkpoint.metadata).headroom - 1 <
+       ((storeContract 0).abs j.checkpoint.metadata).headroom
+     omega
+-  · show j.bounds.start.toNat / cfg.items_per_blob.val.toNat * cfg.items_per_blob.val.toNat ≤
+-      j.bounds.«end».toNat
++  · show j.range.start.toNat / cfg.items_per_blob.val.toNat * cfg.items_per_blob.val.toNat ≤
++      j.range.«end».toNat
+     rw [← hblob]
+     exact Nat.div_mul_le_self _ _
+   · intro d hd
+@@ -778,7 +778,7 @@ theorem init_handle_complete (cfg : JCfg)
+     (hh : hintOf (durableOf (homeOf cfg.partition).partition d) = none)
+     (hcl : clearOf (durableOf (homeOf cfg.partition).partition d) = none) :
+     wpv (CrashSafe fun d2 => Backed G lo d2 K) (call ((realOps (A := A)).init ctx cfg))
+-      { ok := fun res _ => ∀ s, res = .Ok s → K.toNat ≤ s._0.bounds.«end».toNat
++      { ok := fun res _ => ∀ s, res = .Ok s → K.toNat ≤ s._0.range.«end».toNat
+         panic := True, crash := fun _ => True, div := True } (rebootCells d tape cs) := by
+   have hj := R3Pub.journal_complete (A := A) cfg hA hn ctx hd hreb tape cs hbytes hK hwm hbk
+     hpres hlo hh hcl
+@@ -811,11 +811,11 @@ theorem rep_of_init {n lo : Nat} {cfg : JCfg} {ctx : Storage} {p : U64} {w w' :
+     {s : Journal Storage A} (hn : 3 ≤ n)
+     (h : (initPostJ n (geomOf (A := A) cfg) lo (homeOf cfg.partition) ctx cfg p w).ok
+       (.Ok s) w')
+-    (hblob : s._0.bounds.«end».toNat / cfg.items_per_blob.val.toNat =
+-      s._0.bounds.start.toNat / cfg.items_per_blob.val.toNat)
++    (hblob : s._0.range.«end».toNat / cfg.items_per_blob.val.toNat =
++      s._0.range.start.toNat / cfg.items_per_blob.val.toNat)
+     (hwo : Scope.WmOnly ((storeContract 0).abs s._0.checkpoint.metadata).staged)
+     (hcop : CrashSafe (Scope.CopiesLe (homeOf cfg.partition).partition 29) w')
+-    (hal : isMultiple s._0.bounds.start s._0.perBlob = true) :
++    (hal : isMultiple s._0.range.start s._0.perBlob = true) :
+     ∃ a : View JCfg, a.cfg = cfg ∧ a.synced = a.size ∧ RealRep a s w' ∧
+       ∃ d, crashStates w d ∧ ∀ x : U64,
+         wmOf (R3Pub.dur n (homeOf cfg.partition) d) = some x → x.toNat ≤ a.synced := by
+@@ -920,10 +920,10 @@ theorem append_inner (a : View JCfg) (j : Inner Storage U64) (w : World) (x : U6
+       Nat.mod_eq_of_lt hsm]
+   have hpage : PagedTip.un j.blobs.tail.buffer.len + 8 < psOf j.blobs.tail := by
+     rw [hlen, hps, hpsG]; exact hf3
+-  have hn1 : j.bounds.«end».toNat + 1 < 2 ^ 64 := by rw [hsize]; exact hf1
++  have hn1 : j.range.«end».toNat + 1 < 2 ^ 64 := by rw [hsize]; exact hf1
+   unfold Inner.append.closure_0
+   rw [M.onDrops_pure_bind, wpv_onDrops]
+-  have h1 : UInt64.toNat j.bounds.«end» + UInt64.toNat 1 < 2 ^ 64 := hn1
++  have h1 : UInt64.toNat j.range.«end» + UInt64.toNat 1 < 2 ^ 64 := hn1
+   have hdrop : (letI : core.marker.Destruct JError := commonware_storage.journal.Error.instDestruct
+       core.mem.drop_glue commonware_storage.journal.Error.SizeOverflow) = pure () := rfl
+   simp only [core.num.U64.checked_add_eq, h1, ite_true, pure_bind, core.option.Option.ok_or,
+@@ -971,7 +971,7 @@ theorem append_inner (a : View JCfg) (j : Inner Storage U64) (w : World) (x : U6
+     rw [h0] at hpbj
+     simp at hpbj
+     omega
+-  have hmodne : ((j.bounds.«end» + 1) % j.perBlob == 0) = false := by
++  have hmodne : ((j.range.«end» + 1) % j.perBlob == 0) = false := by
+     rw [beq_eq_false_iff_ne]
+     intro h0
+     have h1 := congrArg UInt64.toNat h0
+@@ -994,7 +994,7 @@ theorem append_inner (a : View JCfg) (j : Inner Storage U64) (w : World) (x : U6
+   simp only [M.onDrops_bind, wpv_onDrops, core.num.nonzero.NonZero.get,
+     pure_bind, core.num.U64.is_multiple_of_eq, hne0, hmodne, Bool.false_eq_true, ite_false,
+     core.ops.try_trait.Try.branch, Inner.finish_append]
+-  have hend1 : (j.bounds.«end» + 1).toNat = j.bounds.«end».toNat + 1 := by
++  have hend1 : (j.range.«end» + 1).toNat = j.range.«end».toNat + 1 := by
+     rw [UInt64.toNat_add]
+     simp only [UInt64.toNat_one]
+     exact Nat.mod_eq_of_lt hn1
+@@ -1018,26 +1018,26 @@ theorem append_inner (a : View JCfg) (j : Inner Storage U64) (w : World) (x : U6
+     rw [Nat.div_eq_of_lt (by rw [hlen']; exact hpage)]
+     exact hF
+   have t' : Journal.Model.TailAt (geomOf (A := U64) a.cfg) (loOf a.cfg a.start)
+-      { j.blobs.tail with buffer := b' } g (j.bounds.«end» + 1) w' :=
++      { j.blobs.tail with buffer := b' } g (j.range.«end» + 1) w' :=
+     Journal.Model.TailAt.of_buffer t hinv' (by rw [hsz', hitem]) (by rw [hpb, hsize]; exact hlo)
+       (by rw [hpb, hsize]; omega) hend1
+   have hkn' := Journal.Model.Knows.of_buffer (b' := b') hkn hTS.pending_eq
+   have hholds : Holds (geomOf (A := U64) a.cfg) (loOf a.cfg a.start)
+-      { j.blobs with tail := { j.blobs.tail with buffer := b' } } (j.bounds.«end» + 1) k w' :=
++      { j.blobs with tail := { j.blobs.tail with buffer := b' } } (j.range.«end» + 1) k w' :=
+     ⟨hpred, hfit', hsm', (hTS.history hhist hta).1, hout, hTS.tipApart hhist hta, g, t', hkn'⟩
+   have hbufs₂ : Buf.Bufs w' ((storeContract 0).handles j.checkpoint.metadata ++
+       PagedInv.handles { j.blobs.tail with buffer := b' }) :=
+     Buf.perm (hs := [.bufs b'.«prefix», .mut b'.tail] ++ _) hbufs' List.perm_append_comm
+   refine ⟨⟨?_, ?_⟩, hsafe'⟩
+-  · show (((j.bounds.«end» + 1).toNat - (1 : U64).toNat).toUInt64).toNat = a.size
++  · show (((j.range.«end» + 1).toNat - (1 : U64).toNat).toUInt64).toNat = a.size
+     rw [hend1, show (1 : U64).toNat = 1 from rfl, Nat.add_sub_cancel, ← hsize]
+     simp
+   · have hready := Journal.Model.SyncReady.tip_step (j' := { j with
+       blobs := { j.blobs with tail := { j.blobs.tail with buffer := b' } },
+-      bounds := { j.bounds with «end» := j.bounds.«end» + 1 } }) hr hTS rfl hholds hbufs₂
++      range := { j.range with «end» := j.range.«end» + 1 } }) hr hTS rfl hholds hbufs₂
+     refine ⟨⟨k, hk, hready, hTS.crashSafe hwm⟩, hTS.crashSafe hop, ?_, hstart, ?_, hroom, ?_,
+       hpbj, hTS.crashSafe hsc, hwo, hali⟩
+-    · show (j.bounds.«end» + 1).toNat = a.size + 1
++    · show (j.range.«end» + 1).toNat = a.size + 1
+       rw [hend1, hsize]
+     · show a.synced ≤ a.size + 1
+       omega

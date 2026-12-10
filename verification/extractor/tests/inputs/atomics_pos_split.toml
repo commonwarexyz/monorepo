@@ -1,0 +1,3 @@
+memory = ["weak"]
+weak = ["atomics_pos_split::f | test"]
+atomic_cells = ["atomics_pos_split::g | test"]

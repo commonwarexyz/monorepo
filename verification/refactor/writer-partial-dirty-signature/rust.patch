@@ -1,0 +1,46 @@
+# refactor: change the signature of the private fn Writer::partial_page_dirty: a bool
+# refactor: (full pages precede the partial page) in place of their count
+diff --git a/runtime/src/utils/buffer/paged/writer.rs b/runtime/src/utils/buffer/paged/writer.rs
+index c95c82054..2812828a1 100644
+--- a/runtime/src/utils/buffer/paged/writer.rs
++++ b/runtime/src/utils/buffer/paged/writer.rs
+@@ -864,17 +864,17 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+         Ok((self, offset))
+     }
+ 
+-    /// Whether a partial page of `partial_len` bytes needs a write when `full_pages` full
+-    /// pages precede it in the same flush and `flushed` is the last flushed partial state: an
++    /// Whether a partial page of `partial_len` bytes needs a write when `after_full_pages` says
++    /// that full pages precede it in the same flush and `flushed` is the last flushed partial state: an
+     /// empty tip never writes, a moved tip always writes, and an unmoved tip writes only when
+     /// its length changed.
+     fn partial_page_dirty(
+-        full_pages: usize,
++        after_full_pages: bool,
+         partial_len: usize,
+         flushed: Option<&ActiveChecksum>,
+     ) -> bool {
+         partial_len != 0
+-            && (full_pages > 0 || flushed.is_none_or(|state| state.len as usize != partial_len))
++            && (after_full_pages || flushed.is_none_or(|state| state.len as usize != partial_len))
+     }
+ 
+     /// Whether a flush would emit any physical page write.
+@@ -886,7 +886,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+         }
+         write_partial_page
+             && Self::partial_page_dirty(
+-                full_pages,
++                full_pages > 0,
+                 self.buffer.len() % page_size,
+                 self.partial_page_state.as_ref(),
+             )
+@@ -1150,7 +1150,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+             return (write_buffer, None);
+         }
+ 
+-        if !Self::partial_page_dirty(pages_to_write, partial_page.len(), flushed) {
++        if !Self::partial_page_dirty(pages_to_write > 0, partial_page.len(), flushed) {
+             return (write_buffer, None);
+         }
+         let partial_len = partial_page.len();

@@ -1,0 +1,83 @@
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealDestroy.lean b/verification/lean/Commonware/Proofs/MetadataRealDestroy.lean
+index 30cdbd5e4..b995b0e1f 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealDestroy.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealDestroy.lean
+@@ -96,7 +96,7 @@ theorem destroy_idle (s : Store) (w : World) (hl : LiveIdle s w) :
+   refine wp_dropWraps_live hl hb (fun w2 hw2 => ?_)
+ 
+   -- First iteration: remove the older copy.
+-  simp only [hcur, hsub, array_into_iter, pure_bind]
++  simp only [hcur, commonware_storage.metadata.storage.other_slot, hsub, array_into_iter, pure_bind]
+   rw [wp_rustLoop_unfold]
+   simp only [array_iter_next, List.head?_cons, List.tail_cons, wp_bind, pure_bind, bind_assoc,
+     string_deref, commonware_storage.metadata.storage.BLOB_NAMES, wp_massert, index_lt_two htl,
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealDestroyHealthy.lean b/verification/lean/Commonware/Proofs/MetadataRealDestroyHealthy.lean
+index 26f1cb993..5f265de6d 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealDestroyHealthy.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealDestroyHealthy.lean
+@@ -130,7 +130,7 @@ theorem destroy_wph (s : Store) (w : World) (hl : LiveIdle s w)
+   refine wph_dropWraps hl hb fun w2 hw2 => ?_
+ 
+   -- First iteration: remove the older copy.
+-  simp only [hcur, hsub, array_into_iter, pure_bind]
++  simp only [hcur, commonware_storage.metadata.storage.other_slot, hsub, array_into_iter, pure_bind]
+   refine wph_bind (wph_rustLoop_unfold ?_)
+   simp only [array_iter_next, List.head?_cons, List.tail_cons, bind_assoc, pure_bind,
+     string_deref, commonware_storage.metadata.storage.BLOB_NAMES, index_lt_two htl,
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealFrameBufs.lean b/verification/lean/Commonware/Proofs/MetadataRealFrameBufs.lean
+index c3c155388..fe453059b 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealFrameBufs.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealFrameBufs.lean
+@@ -459,8 +459,11 @@ theorem wpd_destroy (hl : Live s w) (hb : Bufs w (bufsOf s._0 ++ hs)) :
+     refine wpd_mono (wpd_dropWraps _ hb1) (fun _ w2 hd => ?_) (fun _ => trivial)
+       (fun _ _ => trivial) (fun _ => trivial)
+     have hF := hdrop w2 hd
++    have hos : commonware_storage.metadata.storage.other_slot r2.state.cursor =
++        Usize.sub 1 r2.state.cursor := by
++      simp [commonware_storage.metadata.storage.other_slot]
+     show wpd _ _ w2
+-    rw [wpd_bind]
++    rw [hos, wpd_bind]
+     refine wpd_mono (wpd_within (noCell_stable w2.cells) (noCell_usize_sub _ _) rfl)
+       (fun t230 w3 hc3 => ?_) (fun _ => trivial) (fun _ _ => trivial) (fun _ => trivial)
+     show wpd _ _ w3
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealPubOps.lean b/verification/lean/Commonware/Proofs/MetadataRealPubOps.lean
+index 9abfe4911..782128587 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealPubOps.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealPubOps.lean
+@@ -209,6 +209,7 @@ theorem inner_getMut_eq (s : Store) (k : U64) {cb : Copies} (hv : ValidAt s._0 c
+     have h1 : RInt.toInt (⟨1⟩ : Usize) < 2 := by decide
+     rcases cursor_cases s._0 hv.cursor with hc | hc <;>
+     · simp [hc, hb, hs0, hs1, h0, h1, massert, core.slice.index_usize, core.slice.set_usize,
++        commonware_storage.metadata.storage.other_slot,
+         alloc.collections.btree.set.BTreeSet.insert_eq, hclone, putS, hins, hset, hsame,
+         markAt, mark, cur, tgt, core.ops.try_trait.Try.branch]
+ 
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealSyncHealthy.lean b/verification/lean/Commonware/Proofs/MetadataRealSyncHealthy.lean
+index 0f70ce78c..7da877e87 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealSyncHealthy.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealSyncHealthy.lean
+@@ -889,7 +889,8 @@ theorem write_wph {lent : List (InnerS → M Unit)} (s : InnerS) (w : World)
+   rw [closure_eq]
+   unfold Piece.body
+   simp only [M.onDrops_pure_bind, wph_onDrops_iff, hcur2, massert, ite_true, pure_bind,
+-    index_wrap hci, hadd, core.option.Option.expect, hsub]
++    index_wrap hci, hadd, core.option.Option.expect,
++    commonware_storage.metadata.storage.other_slot, hsub]
+   by_cases hks : keyStable s
+   · have hlt : U64.lt s.state.key_order_changed
+         (wat s.state.blobs s.state.cursor.val.toNat).version = true := u64_lt_true hks
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWrite.lean b/verification/lean/Commonware/Proofs/MetadataRealWrite.lean
+index f55ba249a..7d69d0b6c 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWrite.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWrite.lean
+@@ -62,7 +62,8 @@ theorem write_reduce {lent : List (InnerS → M Unit)} (V : World → Prop) (s :
+   rw [closure_eq]
+   unfold Piece.body
+   simp only [M.onDrops_pure_bind, wpv_onDrops, hcur2, massert, ite_true, pure_bind,
+-    index_wrap hci, hadd, core.option.Option.expect, hsub]
++    index_wrap hci, hadd, core.option.Option.expect,
++    commonware_storage.metadata.storage.other_slot, hsub]
+   by_cases hks : keyStable s
+   · have hlt : U64.lt s.state.key_order_changed
+         (wat s.state.blobs s.state.cursor.val.toNat).version = true := u64_lt_true hks

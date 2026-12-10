@@ -1,0 +1,2 @@
+roots = ["select_cases::pos_select_drops4::f", "select_cases::common::Loud::Drop"]
+cells = ["core::sync::atomic::* | test"]

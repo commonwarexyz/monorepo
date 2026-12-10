@@ -1,0 +1,583 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+cell	commonware_runtime.BlobLayout
+cell	commonware_runtime.BlobVersion
+cell	commonware_runtime.Error
+cell	commonware_runtime.Name
+cell	commonware_runtime.ReadOptions
+cell	commonware_runtime.WriteOptions
+cell	commonware_runtime.iobuf.buf.IoBuf
+cell	commonware_runtime.iobuf.buf.IoBufMut
+cell	commonware_runtime.iobuf.bufs.IoBufs
+cell	commonware_runtime.iobuf.bufs.IoBufsInner
+cell	commonware_runtime.iobuf.bufs.IoBufsMut
+cell	commonware_runtime.iobuf.bufs.IoBufsMutInner
+cell	commonware_runtime.iobuf.owner.BytesOwner
+cell	commonware_runtime.iobuf.owner.Descriptor
+cell	commonware_runtime.iobuf.owner.Fields
+cell	commonware_runtime.iobuf.owner.Format
+cell	commonware_runtime.iobuf.owner.Owner
+cell	commonware_runtime.iobuf.owner.OwnerCell
+cell	commonware_runtime.iobuf.owner.Record
+cell	commonware_runtime.iobuf.owner.Storage
+cell	commonware_runtime.utils.buffer.paged.ActiveChecksum
+cell	commonware_runtime.utils.buffer.paged.Checksum
+cell	commonware_runtime.utils.buffer.paged.Slot
+cell	commonware_runtime.utils.buffer.paged.cache.Batch
+cell	commonware_runtime.utils.buffer.paged.cache.BatchRegistry
+cell	commonware_runtime.utils.buffer.paged.cache.BatchState
+cell	commonware_runtime.utils.buffer.paged.cache.Cache
+cell	commonware_runtime.utils.buffer.paged.cache.CacheRef
+cell	commonware_runtime.utils.buffer.paged.cache.PageFetchEntry
+cell	commonware_runtime.utils.buffer.paged.cache.RetireGuard
+cell	commonware_runtime.utils.buffer.paged.cache.Subscription
+cell	commonware_runtime.utils.buffer.paged.read.BufferState
+cell	commonware_runtime.utils.buffer.paged.read.ReplayBuf
+cell	commonware_runtime.utils.buffer.paged.sealed.Sealed	0
+cell	commonware_runtime.utils.buffer.paged.sealed.SealedInner	0
+cell	commonware_runtime.utils.buffer.paged.tip.Buffer
+cell	commonware_runtime.utils.buffer.paged.view.Cursor	1
+cell	commonware_runtime.utils.buffer.paged.view.Tail
+cell	commonware_runtime.utils.buffer.paged.view.View	1
+cell	commonware_runtime.utils.buffer.paged.writer.Append
+cell	commonware_runtime.utils.buffer.paged.writer.Recovering
+drop	commonware_runtime.BlobLayout
+drop	commonware_runtime.BlobVersion
+drop	commonware_runtime.Error
+drop	commonware_runtime.Name
+drop	commonware_runtime.ReadOptions
+drop	commonware_runtime.WriteOptions
+drop	commonware_runtime.iobuf.buf.IoBuf
+drop	commonware_runtime.iobuf.buf.IoBufMut
+drop	commonware_runtime.iobuf.bufs.IoBufs	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBuf))
+drop	commonware_runtime.iobuf.bufs.IoBufsInner	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBuf))
+drop	commonware_runtime.iobuf.bufs.IoBufsMut	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))
+drop	commonware_runtime.iobuf.bufs.IoBufsMutInner	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))
+drop	commonware_runtime.iobuf.owner.BytesOwner
+drop	commonware_runtime.iobuf.owner.Descriptor
+drop	commonware_runtime.iobuf.owner.Fields
+drop	commonware_runtime.iobuf.owner.Format
+drop	commonware_runtime.iobuf.owner.Owner
+drop	commonware_runtime.iobuf.owner.OwnerCell
+drop	commonware_runtime.iobuf.owner.Record
+drop	commonware_runtime.iobuf.owner.Storage
+drop	commonware_runtime.utils.buffer.Completion
+drop	commonware_runtime.utils.buffer.SyncState
+drop	commonware_runtime.utils.buffer.paged.ActiveChecksum
+drop	commonware_runtime.utils.buffer.paged.Checksum
+drop	commonware_runtime.utils.buffer.paged.Slot
+drop	commonware_runtime.utils.buffer.paged.cache.Batch	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBuf))
+drop	commonware_runtime.utils.buffer.paged.cache.BatchRegistry
+drop	commonware_runtime.utils.buffer.paged.cache.BatchState	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBuf))
+drop	commonware_runtime.utils.buffer.paged.cache.Cache	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))
+drop	commonware_runtime.utils.buffer.paged.cache.CacheRef
+drop	commonware_runtime.utils.buffer.paged.cache.PageFetchEntry
+drop	commonware_runtime.utils.buffer.paged.cache.RetireGuard
+drop	commonware_runtime.utils.buffer.paged.cache.Subscription
+drop	commonware_runtime.utils.buffer.paged.read.BufferState
+drop	commonware_runtime.utils.buffer.paged.read.Inflight	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))
+drop	commonware_runtime.utils.buffer.paged.read.PageReader	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))
+drop	commonware_runtime.utils.buffer.paged.read.Replay	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))
+drop	commonware_runtime.utils.buffer.paged.read.ReplayBuf
+drop	commonware_runtime.utils.buffer.paged.sealed.Sealed	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBuf))
+drop	commonware_runtime.utils.buffer.paged.sealed.SealedInner	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBuf))
+drop	commonware_runtime.utils.buffer.paged.tip.Buffer	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBuf))	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))
+drop	commonware_runtime.utils.buffer.paged.view.Cursor	(t core/t.marker/t.Destruct (P 1 I))
+drop	commonware_runtime.utils.buffer.paged.view.Tail
+drop	commonware_runtime.utils.buffer.paged.view.View
+drop	commonware_runtime.utils.buffer.paged.writer.Append
+drop	commonware_runtime.utils.buffer.paged.writer.Recovering
+drop	commonware_runtime.utils.buffer.paged.writer.Writer	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBuf))	(t core/t.marker/t.Destruct (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))
+fn	commonware_runtime.Arc_Global.Blob.read_at	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.Arc_Global.Blob.read_at_buf	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.convert/t.Into (P 1 impl%20Into<IoBufsMut>%20+%20Send) (A commonware_runtime/t.iobuf/t.bufs/t.IoBufsMut))
+fn	commonware_runtime.Arc_Global.Blob.read_many	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.Arc_Global.Blob.resize	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.Arc_Global.Blob.start_read_many	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.Arc_Global.Blob.start_sync	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.Arc_Global.Blob.sync	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.Arc_Global.Blob.write_at	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.convert/t.Into (P 1 impl%20Into<IoBufs>%20+%20Send) (A commonware_runtime/t.iobuf/t.bufs/t.IoBufs))
+fn	commonware_runtime.BlobLayout.Clone.clone
+fn	commonware_runtime.BlobVersion.Clone.clone
+fn	commonware_runtime.Error.Clone.clone
+fn	commonware_runtime.ReadOptions.DONT_CACHE
+fn	commonware_runtime.ReadOptions.Default.default
+fn	commonware_runtime.WriteOptions.BitOrAssign_commonware_runtime_WriteOptions.bitor_assign
+fn	commonware_runtime.WriteOptions.BitOr_commonware_runtime_WriteOptions.bitor
+fn	commonware_runtime.WriteOptions.DONT_CACHE
+fn	commonware_runtime.WriteOptions.SYNC
+fn	commonware_runtime.WriteOptions.contains
+fn	commonware_runtime.WriteOptions.without
+fn	commonware_runtime.iobuf.buf.Bytes.From_commonware_runtime_iobuf_buf_IoBuf.«from»
+fn	commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
+fn	commonware_runtime.iobuf.buf.IoBuf.Buf.advance
+fn	commonware_runtime.iobuf.buf.IoBuf.Buf.chunk
+fn	commonware_runtime.iobuf.buf.IoBuf.Buf.copy_to_bytes
+fn	commonware_runtime.iobuf.buf.IoBuf.Buf.copy_to_slice
+fn	commonware_runtime.iobuf.buf.IoBuf.Buf.remaining
+fn	commonware_runtime.iobuf.buf.IoBuf.Buf.try_copy_to_slice
+fn	commonware_runtime.iobuf.buf.IoBuf.Clone.clone
+fn	commonware_runtime.iobuf.buf.IoBuf.Default.default
+fn	commonware_runtime.iobuf.buf.IoBuf.Drop.drop
+fn	commonware_runtime.iobuf.buf.IoBuf.From_alloc_vec_Vec.«from»
+fn	commonware_runtime.iobuf.buf.IoBuf.From_bytes_bytes_Bytes.«from»
+fn	commonware_runtime.iobuf.buf.IoBuf.From_bytes_bytes_mut_BytesMut.«from»
+fn	commonware_runtime.iobuf.buf.IoBuf.copy_from_slice
+fn	commonware_runtime.iobuf.buf.IoBuf.is_empty
+fn	commonware_runtime.iobuf.buf.IoBuf.len'
+fn	commonware_runtime.iobuf.buf.IoBuf.promote
+fn	commonware_runtime.iobuf.buf.IoBuf.retain
+fn	commonware_runtime.iobuf.buf.IoBuf.slice	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.ops/t.range/t.RangeBounds (P 0 impl%20RangeBounds<usize>) (p usize))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.ops/t.range/t.RangeBounds (P 0 impl%20RangeBounds<usize>) (p usize))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))
+fn	commonware_runtime.iobuf.buf.IoBuf.split_to
+fn	commonware_runtime.iobuf.buf.IoBuf.try_into_mut
+fn	commonware_runtime.iobuf.buf.IoBufMut.AsMut_Slice.as_mut
+fn	commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+fn	commonware_runtime.iobuf.buf.IoBufMut.Buf.advance
+fn	commonware_runtime.iobuf.buf.IoBufMut.Buf.chunk
+fn	commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_bytes
+fn	commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_slice
+fn	commonware_runtime.iobuf.buf.IoBufMut.Buf.remaining
+fn	commonware_runtime.iobuf.buf.IoBufMut.Buf.try_copy_to_slice
+fn	commonware_runtime.iobuf.buf.IoBufMut.BufMut.advance_mut
+fn	commonware_runtime.iobuf.buf.IoBufMut.BufMut.chunk_mut
+fn	commonware_runtime.iobuf.buf.IoBufMut.BufMut.put	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 T))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 T))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 T))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))
+fn	commonware_runtime.iobuf.buf.IoBufMut.BufMut.put_bytes
+fn	commonware_runtime.iobuf.buf.IoBufMut.BufMut.put_slice
+fn	commonware_runtime.iobuf.buf.IoBufMut.BufMut.remaining_mut
+fn	commonware_runtime.iobuf.buf.IoBufMut.Default.default
+fn	commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+fn	commonware_runtime.iobuf.buf.IoBufMut.From_RefSlice.«from»
+fn	commonware_runtime.iobuf.buf.IoBufMut.From_alloc_vec_Vec.«from»
+fn	commonware_runtime.iobuf.buf.IoBufMut.From_commonware_runtime_iobuf_buf_IoBuf.«from»
+fn	commonware_runtime.iobuf.buf.IoBufMut.as_mut_ptr
+fn	commonware_runtime.iobuf.buf.IoBufMut.capacity
+fn	commonware_runtime.iobuf.buf.IoBufMut.clear
+fn	commonware_runtime.iobuf.buf.IoBufMut.freeze
+fn	commonware_runtime.iobuf.buf.IoBufMut.is_empty
+fn	commonware_runtime.iobuf.buf.IoBufMut.len'
+fn	commonware_runtime.iobuf.buf.IoBufMut.set_len
+fn	commonware_runtime.iobuf.buf.IoBufMut.truncate
+fn	commonware_runtime.iobuf.buf.IoBufMut.try_with_alignment
+fn	commonware_runtime.iobuf.buf.IoBufMut.with_alignment
+fn	commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+fn	commonware_runtime.iobuf.buf.IoBufMut.zeroed
+fn	commonware_runtime.iobuf.buf.IoBufMut.zeroed_with_alignment
+fn	commonware_runtime.iobuf.buf.panic_split_to
+fn	commonware_runtime.iobuf.buf.panic_try_get
+fn	commonware_runtime.iobuf.buf.resolve_range	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.ops/t.range/t.RangeBounds (P 0 impl%20RangeBounds<usize>) (p usize))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.ops/t.range/t.RangeBounds (P 0 impl%20RangeBounds<usize>) (p usize))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))	(t core/t.marker/t.Destruct (P 0 impl%20RangeBounds<usize>))
+fn	commonware_runtime.iobuf.bufs.IoBufs.Buf.advance
+fn	commonware_runtime.iobuf.bufs.IoBufs.Buf.chunk
+fn	commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored
+fn	commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufs.Buf.copy_to_bytes
+fn	commonware_runtime.iobuf.bufs.IoBufs.Buf.has_remaining
+fn	commonware_runtime.iobuf.bufs.IoBufs.Buf.remaining
+fn	commonware_runtime.iobuf.bufs.IoBufs.Buf.remaining.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufs.Default.default
+fn	commonware_runtime.iobuf.bufs.IoBufs.From_alloc_vec_Vec_U8_Global.«from»
+fn	commonware_runtime.iobuf.bufs.IoBufs.From_commonware_runtime_iobuf_buf_IoBuf.«from»
+fn	commonware_runtime.iobuf.bufs.IoBufs.From_commonware_runtime_iobuf_buf_IoBufMut.«from»
+fn	commonware_runtime.iobuf.bufs.IoBufs.append
+fn	commonware_runtime.iobuf.bufs.IoBufs.canonicalize
+fn	commonware_runtime.iobuf.bufs.IoBufs.chunk_count
+fn	commonware_runtime.iobuf.bufs.IoBufs.coalesce
+fn	commonware_runtime.iobuf.bufs.IoBufs.coalesce.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufs.for_each_chunk
+fn	commonware_runtime.iobuf.bufs.IoBufs.from_chunks_iter	(t core/t.iter/t.traits/t.collect/t.IntoIterator (P 0 impl%20IntoIterator<Item%20=%20IoBuf>))
+fn	commonware_runtime.iobuf.bufs.IoBufs.from_chunks_iter.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufs.is_empty
+fn	commonware_runtime.iobuf.bufs.IoBufs.iter
+fn	commonware_runtime.iobuf.bufs.IoBufs.iter.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufs.len
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Buf.advance
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunk
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Buf.copy_to_bytes
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Buf.has_remaining
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.Default.default
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.From_commonware_runtime_iobuf_buf_IoBufMut.«from»
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.canonicalize
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.capacity
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.capacity.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.coalesce
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.coalesce.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.copy_from_slice
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.copy_from_slice.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.for_each_chunk_mut
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.freeze
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.from_chunks_iter	(t core/t.iter/t.traits/t.collect/t.IntoIterator (P 0 impl%20IntoIterator<Item%20=%20IoBufMut>))
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter	(t core/t.iter/t.traits/t.collect/t.IntoIterator (P 0 impl%20IntoIterator<Item%20=%20IoBufMut>))
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter.closure_0
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.is_empty
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.len
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.set_len
+fn	commonware_runtime.iobuf.bufs.IoBufsMut.set_len.closure_0
+fn	commonware_runtime.iobuf.bufs.advance_chunked_front	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.iobuf.bufs.advance_small_chunks	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))
+fn	commonware_runtime.iobuf.bufs.copy_to_bytes_chunked	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_0	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))
+fn	commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_1	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))
+fn	commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_2	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))
+fn	commonware_runtime.iobuf.bufs.copy_to_bytes_small_chunks	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))
+fn	commonware_runtime.iobuf.bufs.copy_to_bytes_small_chunks.closure_0	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))
+fn	commonware_runtime.iobuf.bufs.fill_vectored_from_chunks	(t core/t.iter/t.traits/t.collect/t.IntoIterator (P 1 I))
+fn	commonware_runtime.iobuf.bufs.fill_vectored_from_chunks.closure_0
+fn	commonware_runtime.iobuf.owner.BytesOwner.AsRef_Slice.as_ref
+fn	commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
+fn	commonware_runtime.iobuf.owner.Descriptor.base
+fn	commonware_runtime.iobuf.owner.Descriptor.fields
+fn	commonware_runtime.iobuf.owner.Descriptor.into_record
+fn	commonware_runtime.iobuf.owner.Descriptor.into_record_inline
+fn	commonware_runtime.iobuf.owner.Descriptor.layout
+fn	commonware_runtime.iobuf.owner.Descriptor.new
+fn	commonware_runtime.iobuf.owner.Descriptor.release
+fn	commonware_runtime.iobuf.owner.Descriptor.tail
+fn	commonware_runtime.iobuf.owner.Descriptor.with_tail
+fn	commonware_runtime.iobuf.owner.Descriptor.without_tail
+fn	commonware_runtime.iobuf.owner.FORMAT
+fn	commonware_runtime.iobuf.owner.FORMAT_64
+fn	commonware_runtime.iobuf.owner.Format.pack
+fn	commonware_runtime.iobuf.owner.Format.size_shift
+fn	commonware_runtime.iobuf.owner.Format.tail_field
+fn	commonware_runtime.iobuf.owner.Format.tail_mask
+fn	commonware_runtime.iobuf.owner.Format.tail_shift
+fn	commonware_runtime.iobuf.owner.Format.unpack
+fn	commonware_runtime.iobuf.owner.Format.with_tail
+fn	commonware_runtime.iobuf.owner.Owner.From_commonware_runtime_iobuf_owner_Descriptor.«from»
+fn	commonware_runtime.iobuf.owner.Owner.adopt_vec
+fn	commonware_runtime.iobuf.owner.Owner.allocate
+fn	commonware_runtime.iobuf.owner.Owner.allocate.closure_0
+fn	commonware_runtime.iobuf.owner.Owner.clone_shared
+fn	commonware_runtime.iobuf.owner.Owner.descriptor
+fn	commonware_runtime.iobuf.owner.Owner.discard
+fn	commonware_runtime.iobuf.owner.Owner.drop_shared_race_final
+fn	commonware_runtime.iobuf.owner.Owner.drop_unless_unique
+fn	commonware_runtime.iobuf.owner.Owner.drop_view
+fn	commonware_runtime.iobuf.owner.Owner.empty
+fn	commonware_runtime.iobuf.owner.Owner.frozen
+fn	commonware_runtime.iobuf.owner.Owner.frozen.closure_0
+fn	commonware_runtime.iobuf.owner.Owner.into_bytes
+fn	commonware_runtime.iobuf.owner.Owner.is_empty
+fn	commonware_runtime.iobuf.owner.Owner.is_unique
+fn	commonware_runtime.iobuf.owner.Owner.native
+fn	commonware_runtime.iobuf.owner.Owner.native.closure_0
+fn	commonware_runtime.iobuf.owner.Owner.new
+fn	commonware_runtime.iobuf.owner.Owner.record
+fn	commonware_runtime.iobuf.owner.Owner.refs
+fn	commonware_runtime.iobuf.owner.Owner.release_record
+fn	commonware_runtime.iobuf.owner.Owner.release_unique
+fn	commonware_runtime.iobuf.owner.Owner.release_view
+fn	commonware_runtime.iobuf.owner.Owner.storage
+fn	commonware_runtime.iobuf.owner.Owner.with_refs
+fn	commonware_runtime.iobuf.owner.OwnerCell.empty
+fn	commonware_runtime.iobuf.owner.OwnerCell.get
+fn	commonware_runtime.iobuf.owner.OwnerCell.load
+fn	commonware_runtime.iobuf.owner.OwnerCell.new
+fn	commonware_runtime.iobuf.owner.OwnerCell.promote
+fn	commonware_runtime.iobuf.owner.OwnerCell.retain_mut
+fn	commonware_runtime.iobuf.owner.OwnerCell.set
+fn	commonware_runtime.iobuf.owner.native_record
+fn	commonware_runtime.iobuf.panic_advance
+fn	commonware_runtime.utils.buffer.Completion.From_commonware_runtime_utils_handle_Handle.«from»
+fn	commonware_runtime.utils.buffer.Completion.handle
+fn	commonware_runtime.utils.buffer.Completion.wait
+fn	commonware_runtime.utils.buffer.Completion.wait.closure_0
+fn	commonware_runtime.utils.buffer.SyncState.is_clean
+fn	commonware_runtime.utils.buffer.SyncState.resize	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))
+fn	commonware_runtime.utils.buffer.SyncState.resize.closure_0	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))
+fn	commonware_runtime.utils.buffer.SyncState.start_sync	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))
+fn	commonware_runtime.utils.buffer.SyncState.start_sync.closure_0	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))
+fn	commonware_runtime.utils.buffer.SyncState.sync	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))
+fn	commonware_runtime.utils.buffer.SyncState.sync.closure_0	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))
+fn	commonware_runtime.utils.buffer.SyncState.wait_for_pending
+fn	commonware_runtime.utils.buffer.SyncState.wait_for_pending.closure_0
+fn	commonware_runtime.utils.buffer.SyncState.write_at	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.convert/t.Into (P 1 impl%20Into<crate::IoBufs>%20+%20Send) (A commonware_runtime/t.iobuf/t.bufs/t.IoBufs))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))
+fn	commonware_runtime.utils.buffer.SyncState.write_at.closure_0	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.convert/t.Into (P 1 impl%20Into<crate::IoBufs>%20+%20Send) (A commonware_runtime/t.iobuf/t.bufs/t.IoBufs))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t commonware_runtime/t.Blob (P 0 impl%20crate::Blob))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<crate::IoBufs>%20+%20Send))
+fn	commonware_runtime.utils.buffer.paged.ActiveChecksum.new
+fn	commonware_runtime.utils.buffer.paged.Checksum.Read.read_cfg	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_runtime.utils.buffer.paged.Checksum.Write.write	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))
+fn	commonware_runtime.utils.buffer.paged.Checksum.authoritative
+fn	commonware_runtime.utils.buffer.paged.Checksum.get_slot
+fn	commonware_runtime.utils.buffer.paged.Checksum.new
+fn	commonware_runtime.utils.buffer.paged.Checksum.other_slot_is_inert
+fn	commonware_runtime.utils.buffer.paged.Checksum.other_slot_is_inert.closure_0
+fn	commonware_runtime.utils.buffer.paged.Checksum.slot_bytes
+fn	commonware_runtime.utils.buffer.paged.Checksum.slot_len_bytes
+fn	commonware_runtime.utils.buffer.paged.Checksum.to_bytes
+fn	commonware_runtime.utils.buffer.paged.Checksum.validate_page
+fn	commonware_runtime.utils.buffer.paged.Checksum.validate_slot
+fn	commonware_runtime.utils.buffer.paged.Slot.offset
+fn	commonware_runtime.utils.buffer.paged.Slot.other
+fn	commonware_runtime.utils.buffer.paged.cache.BatchRegistry.Default.default
+fn	commonware_runtime.utils.buffer.paged.cache.BatchRegistry.retire_on_drop
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.cache'
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.cache.closure_0
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.get_page
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.hint_index
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.locate
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.new
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.new.closure_0
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.offset_to_page
+fn	commonware_runtime.utils.buffer.paged.cache.Cache.read_at
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.Clone.clone
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.cache'
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.cache_pages	(t core/t.marker/t.Destruct (P 1 impl%20Iterator<Item%20=%20&'a%20[u8]>))	(t core/t.iter/t.traits/t.iterator/t.Iterator (P 1 impl%20Iterator<Item%20=%20&'a%20[u8]>))
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.new
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.next_id'
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.offset_to_page
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size'
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.cache.CacheRef.read_cached
+fn	commonware_runtime.utils.buffer.paged.cache.RetireGuard.Drop.drop
+fn	commonware_runtime.utils.buffer.paged.cache.Subscription.Drop.drop
+fn	commonware_runtime.utils.buffer.paged.cache.Subscription.joining
+fn	commonware_runtime.utils.buffer.paged.cache.Subscription.starting
+fn	commonware_runtime.utils.buffer.paged.cache.Subscription.take
+fn	commonware_runtime.utils.buffer.paged.cache.cacheable_page
+fn	commonware_runtime.utils.buffer.paged.cache.fetch_cacheable_page	(t commonware_runtime/t.Blob (P 0 impl%20Blob))
+fn	commonware_runtime.utils.buffer.paged.cache.fetch_cacheable_page.closure_0	(t commonware_runtime/t.Blob (P 0 impl%20Blob))
+fn	commonware_runtime.utils.buffer.paged.get_page_with_checksum_from_blob	(t commonware_runtime/t.Blob (P 0 impl%20Blob))
+fn	commonware_runtime.utils.buffer.paged.get_page_with_checksum_from_blob.closure_0	(t commonware_runtime/t.Blob (P 0 impl%20Blob))
+fn	commonware_runtime.utils.buffer.paged.page_size
+fn	commonware_runtime.utils.buffer.paged.physical_page
+fn	commonware_runtime.utils.buffer.paged.physical_page.closure_0
+fn	commonware_runtime.utils.buffer.paged.read.Inflight.wait
+fn	commonware_runtime.utils.buffer.paged.read.Inflight.wait.closure_0
+fn	commonware_runtime.utils.buffer.paged.read.Inflight.«end»
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.blob_size
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.fill	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.fill.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.new	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.page_size'
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.physical_page_size'
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.read_batch	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.seek_to_page
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.start_batch	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.start_batch.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.top_up	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.PageReader.top_up.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance
+fn	commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk
+fn	commonware_runtime.utils.buffer.paged.read.Replay.Buf.copy_to_bytes
+fn	commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining
+fn	commonware_runtime.utils.buffer.paged.read.Replay.Buf.try_copy_to_slice
+fn	commonware_runtime.utils.buffer.paged.read.Replay.blob_size
+fn	commonware_runtime.utils.buffer.paged.read.Replay.ensure	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.Replay.ensure.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted
+fn	commonware_runtime.utils.buffer.paged.read.Replay.new	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.read.Replay.seek_to
+fn	commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.advance
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.chunk
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.chunk.closure_0
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.remaining
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.try_copy_to_slice
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.chunk_range
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.clear
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.new
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.page_len
+fn	commonware_runtime.utils.buffer.paged.read.ReplayBuf.push
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.Clone.clone
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.new
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.partial_offset
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.partial_offset.closure_0
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_many_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_many_into.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_ranges_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_ranges_into.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.convert/t.Into (P 1 impl%20Into<IoBufMut>%20+%20Send) (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.convert/t.Into (P 1 impl%20Into<IoBufMut>%20+%20Send) (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 1 impl%20Into<IoBufMut>%20+%20Send))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.replay	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.size
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_many_sync_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_ranges_sync_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.view
+fn	commonware_runtime.utils.buffer.paged.sealed.Sealed.view.closure_0
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.allocate_growth
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.allocate_page
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.append
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.drain_full_pages
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.drain_full_pages.closure_0
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.is_empty
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.len'
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.parts
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.replace
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.retire_tail
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.size
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.tail_spare
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.try_append
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.try_append_value	(t commonware_codec/t.codec/t.EncodeSize (P 0 T))	(t commonware_codec/t.codec/t.Write (P 0 T))	(t commonware_codec/t.codec/t.Write (P 0 T))
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.«from»
+fn	commonware_runtime.utils.buffer.paged.tip.Buffer.«partial»
+fn	commonware_runtime.utils.buffer.paged.validate_physical_page
+fn	commonware_runtime.utils.buffer.paged.view.Cursor.copy_into	(t core/t.iter/t.traits/t.iterator/t.Iterator (P 1 I))
+fn	commonware_runtime.utils.buffer.paged.view.Tail.Clone.clone
+fn	commonware_runtime.utils.buffer.paged.view.Tail.copy_into
+fn	commonware_runtime.utils.buffer.paged.view.Tail.cursor
+fn	commonware_runtime.utils.buffer.paged.view.Tail.cursor.closure_0
+fn	commonware_runtime.utils.buffer.paged.view.View.Clone.clone
+fn	commonware_runtime.utils.buffer.paged.view.View.checked_end
+fn	commonware_runtime.utils.buffer.paged.view.View.copy_tail_overlap
+fn	commonware_runtime.utils.buffer.paged.view.View.fill	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.fill.closure_0	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_at	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.view.View.read_into	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_into.closure_0	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_many_into	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_many_into.closure_0	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_many_into.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.view.View.read_ranges_into	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_ranges_into.closure_0	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_up_to	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.convert/t.Into (P 2 impl%20Into<IoBufMut>%20+%20Send) (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.convert/t.Into (P 2 impl%20Into<IoBufMut>%20+%20Send) (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))	(t commonware_runtime/t.Blob (P 1 B))
+fn	commonware_runtime.utils.buffer.paged.view.View.try_read_sync_into
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.append	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.append.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.append_full_pages	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.clone/t.Clone (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.clone/t.Clone (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.marker/t.Destruct (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))	(t core/t.iter/t.traits/t.iterator/t.Iterator (P 3 impl%20Iterator<Item%20=%20&'a%20IoBuf>%20+%20Clone))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.append_full_pages.closure_0
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.append_full_pages.closure_1
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.append_owned	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.append_owned.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.build_crc_record
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.flush_internal	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.flush_internal.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.flush_internal.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.has_flush_work
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.partial_page_dirty
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.partial_page_dirty.closure_0
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_at	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_at.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_into.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_many_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_many_into.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_ranges_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_ranges_into.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.convert/t.Into (P 2 impl%20Into<IoBufMut>%20+%20Send) (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))	(t core/t.convert/t.Into (P 2 impl%20Into<IoBufMut>%20+%20Send) (A commonware_runtime/t.iobuf/t.buf/t.IoBufMut))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 2 impl%20Into<IoBufMut>%20+%20Send))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.replay	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.replay.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.replay.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.size
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.start_sync	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.start_sync.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.sync	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.sync.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.to_physical_pages
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.try_append
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.try_append_value	(t commonware_codec/t.codec/t.EncodeSize (P 2 T))	(t commonware_codec/t.codec/t.Write (P 2 T))	(t commonware_codec/t.codec/t.Write (P 2 T))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.try_read_many_sync_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.try_read_ranges_sync_into	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.try_read_sync_into
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.view
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.From_commonware_runtime_utils_buffer_paged_writer_Writer.«from»
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.new	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.new.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_last_valid_page	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_last_valid_page.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range.closure_0	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_1
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.sealed_handle	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink_to_partial	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink_to_partial.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.sync_shrunk_page	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.sync_shrunk_page.closure_0	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.sync_shrunk_page.closure_0.closure_0
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate.closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.«open»	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.«open».closure_0	(t core/t.marker/t.Destruct (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t commonware_runtime/t.Blob (P 0 B))	(t core/t.marker/t.Destruct (P 0 B))
+fn	commonware_runtime.utils.buffer.paged.writer.adjusted_capacity
+fn	commonware_runtime.utils.buffer.paged.writer.too_big_for_buffer
+impl	commonware_runtime/impl#10
+impl	commonware_runtime/impl#11	(t commonware_runtime/t.Blob (P 0 B))
+impl	commonware_runtime/impl#13
+impl	commonware_runtime/impl#22
+impl	commonware_runtime/impl#38
+impl	commonware_runtime/impl#53
+impl	commonware_runtime/impl#9
+impl	commonware_runtime/t.iobuf/t.buf/impl#16
+impl	commonware_runtime/t.iobuf/t.buf/impl#17
+impl	commonware_runtime/t.iobuf/t.buf/impl#18
+impl	commonware_runtime/t.iobuf/t.buf/impl#19
+impl	commonware_runtime/t.iobuf/t.buf/impl#24
+impl	commonware_runtime/t.iobuf/t.buf/impl#3
+impl	commonware_runtime/t.iobuf/t.buf/impl#31
+impl	commonware_runtime/t.iobuf/t.buf/impl#32
+impl	commonware_runtime/t.iobuf/t.buf/impl#34
+impl	commonware_runtime/t.iobuf/t.buf/impl#35
+impl	commonware_runtime/t.iobuf/t.buf/impl#4
+impl	commonware_runtime/t.iobuf/t.buf/impl#41
+impl	commonware_runtime/t.iobuf/t.buf/impl#42
+impl	commonware_runtime/t.iobuf/t.buf/impl#43
+impl	commonware_runtime/t.iobuf/t.buf/impl#46
+impl	commonware_runtime/t.iobuf/t.buf/impl#49
+impl	commonware_runtime/t.iobuf/t.buf/impl#6
+impl	commonware_runtime/t.iobuf/t.buf/impl#7
+impl	commonware_runtime/t.iobuf/t.bufs/impl#1
+impl	commonware_runtime/t.iobuf/t.bufs/impl#15
+impl	commonware_runtime/t.iobuf/t.bufs/impl#19
+impl	commonware_runtime/t.iobuf/t.bufs/impl#21
+impl	commonware_runtime/t.iobuf/t.bufs/impl#4
+impl	commonware_runtime/t.iobuf/t.bufs/impl#5
+impl	commonware_runtime/t.iobuf/t.bufs/impl#6
+impl	commonware_runtime/t.iobuf/t.bufs/impl#9
+impl	commonware_runtime/t.iobuf/t.owner/impl#2
+impl	commonware_runtime/t.iobuf/t.owner/impl#4
+impl	commonware_runtime/t.iobuf/t.owner/impl#5
+impl	commonware_runtime/t.utils/t.buffer/impl#1
+impl	commonware_runtime/t.utils/t.buffer/t.paged/impl#3
+impl	commonware_runtime/t.utils/t.buffer/t.paged/impl#4
+impl	commonware_runtime/t.utils/t.buffer/t.paged/impl#5
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.cache/impl#12
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.cache/impl#13
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.cache/impl#3
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.cache/impl#6
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.read/impl#3
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.read/impl#4
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.read/impl#6	(t commonware_runtime/t.Blob (P 0 B))
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.read/impl#7
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.sealed/impl
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.view/impl#2
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.view/impl#3
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.view/impl#5
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.view/impl#6
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.view/impl#7
+impl	commonware_runtime/t.utils/t.buffer/t.paged/t.writer/impl#1

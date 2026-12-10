@@ -1,0 +1,2 @@
+memory = ["weak"]
+atomic_cells = ["atomics_pos_cells::* | test"]

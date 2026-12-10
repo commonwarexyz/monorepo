@@ -1,0 +1,47 @@
+# refactor: extract the private helper Inner::end_pos for the reads of bounds.end in size and append (storage/src/journal/contiguous/fixed.rs)
+diff --git a/storage/src/journal/contiguous/fixed.rs b/storage/src/journal/contiguous/fixed.rs
+index 100544c55..118310af8 100644
+--- a/storage/src/journal/contiguous/fixed.rs
++++ b/storage/src/journal/contiguous/fixed.rs
+@@ -1257,7 +1257,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+     pub(crate) async fn commit(mut self: Box<Self>) -> Result<Box<Self>, Error> {
+         let _timer = self.metrics.commit_timer();
+         self.metrics.commit_calls.inc();
+-        let size = self.bounds.end;
++        let size = self.end_pos();
+         let (blobs, handle) = self.blobs.start_sync().await?;
+         self.blobs = blobs;
+         handle.await?;
+@@ -1271,7 +1271,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         self.metrics.sync_calls.inc();
+ 
+         // Complete data durability before advancing the checkpoint that acknowledges it.
+-        let size = self.bounds.end;
++        let size = self.end_pos();
+         let (blobs, handle) = self.blobs.start_sync().await?;
+         self.blobs = blobs;
+         handle.await?;
+@@ -1314,15 +1314,21 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+ 
+     /// Return the total number of items in the journal, irrespective of pruning. The next value
+     /// appended to the journal will be at this position.
+-    pub const fn size(&self) -> u64 {
++    /// Return the next append position.
++    #[inline]
++    const fn end_pos(&self) -> u64 {
+         self.bounds.end
+     }
+ 
++    pub const fn size(&self) -> u64 {
++        self.end_pos()
++    }
++
+     /// See [Journal::append].
+     pub(crate) async fn append(mut self: Box<Self>, item: &A) -> Result<(Box<Self>, u64), Error> {
+         let _timer = self.metrics.append_timer();
+         self.metrics.append_calls.inc();
+-        let new_size = self.bounds.end.checked_add(1).ok_or(Error::SizeOverflow)?;
++        let new_size = self.end_pos().checked_add(1).ok_or(Error::SizeOverflow)?;
+         if self.blobs.try_append_value(item).is_none() {
+             return self
+                 .append_many_inner(Many::Flat(std::slice::from_ref(item)))

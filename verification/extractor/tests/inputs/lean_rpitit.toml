@@ -1,0 +1,1 @@
+opaque = ["lean_rpitit::Src | test: a generated class"]

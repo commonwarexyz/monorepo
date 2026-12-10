@@ -1,0 +1,1 @@
+opaque = ["rdx_uw_rpit_named::ext::* | test: another crate", "rdx_uw_rpit_named::Store | test: an interface, as commonware_runtime::Blob"]

@@ -1,0 +1,5 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Items referenced by the extracted code that are not extracted.
+# Each needs a hand-written model with this Lean name.
+crc_fast.CrcAlgorithm	type crc_fast::CrcAlgorithm
+crc_fast.checksum	fn crc_fast::checksum: for<'a> fn(crc_fast::CrcAlgorithm, &'a [u8]) -> u64

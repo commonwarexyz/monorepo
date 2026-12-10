@@ -1,0 +1,2 @@
+erase = ["pos_erase_dyn_listed::erased_sink | test", "pos_erase_dyn_listed::Describe | test"]
+erased_objects = ["pos_erase_dyn_listed::Describe | test: every impl only reads"]

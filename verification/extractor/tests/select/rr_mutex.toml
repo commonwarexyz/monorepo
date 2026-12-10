@@ -1,0 +1,4 @@
+roots = ["select_cases::rr_mutex::f", "select_cases::rr_mutex::D::Drop"]
+cells = ["core::sync::atomic::* | test", "lock_api::* | test", "parking_lot::* | test"]
+drop_models = ["lock_api::mutex::MutexGuard | test | destructors: lock_api::mutex::MutexGuard"]
+unwind_edges = ["select_cases::rr_mutex::*"]

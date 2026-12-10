@@ -1,0 +1,9 @@
+# fixtures/metadata-fix.patch: the open of the metadata store keeps a copy that failed validation
+# (and a shrinking rewrite syncs before its resize). A commit torn so that all its bytes but the
+# version land fails validation and stays. The next commit of the same version, torn so that only
+# its version lands, completes it: the store returns a commit that an open had dropped. The
+# journal keeps its checkpoint in such a store and loses items the same way. Each line is one
+# bounded search and one class it must show (selftest.sh, README "The crash search").
+metadata 2 1 40 | lost: complementary torn writes
+metadata 2 1 40 | lost: a torn write, after a crash
+journal 2 1 60 | lost: complementary torn writes

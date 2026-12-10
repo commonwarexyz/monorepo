@@ -1,0 +1,38 @@
+# refactor: split the body of the pub fn Writer::needs_sync into two private functions,
+# refactor: sync_pending (runtime/src/utils/buffer/paged/mod.rs) and Writer::flush_pending (writer.rs)
+diff --git a/runtime/src/utils/buffer/paged/mod.rs b/runtime/src/utils/buffer/paged/mod.rs
+index 67813db46..29dc7c593 100644
+--- a/runtime/src/utils/buffer/paged/mod.rs
++++ b/runtime/src/utils/buffer/paged/mod.rs
+@@ -56,6 +56,13 @@ use commonware_cryptography::{Crc32, crc32};
+ use std::num::NonZeroU16;
+ 
+ mod cache;
++
++/// Whether a sync state still owes a sync: a write or a resize since the last one, or a started
++/// sync not yet waited for.
++fn sync_pending(state: &super::SyncState) -> bool {
++    !state.is_clean()
++}
++
+ mod read;
+ mod sealed;
+ mod tip;
+diff --git a/runtime/src/utils/buffer/paged/writer.rs b/runtime/src/utils/buffer/paged/writer.rs
+index c95c82054..a26a0b6f8 100644
+--- a/runtime/src/utils/buffer/paged/writer.rs
++++ b/runtime/src/utils/buffer/paged/writer.rs
+@@ -1010,7 +1010,12 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+ 
+     /// Whether [Self::sync] would write buffered bytes, sync the blob, or observe a started sync.
+     pub fn needs_sync(&self) -> bool {
+-        !self.sync_state.is_clean() || self.has_flush_work(true)
++        super::sync_pending(&self.sync_state) || self.flush_pending()
++    }
++
++    /// Whether a flush with the partial page would emit a physical page write.
++    fn flush_pending(&self) -> bool {
++        self.has_flush_work(true)
+     }
+ 
+     /// Returns a borrowed view over this blob.

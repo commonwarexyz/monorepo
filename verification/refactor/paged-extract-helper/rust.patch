@@ -1,0 +1,49 @@
+# refactor: extract the private helper Writer::logical_size for the reads of buffer.size() in size, append and snapshot (runtime/src/utils/buffer/paged/writer.rs)
+diff --git a/runtime/src/utils/buffer/paged/writer.rs b/runtime/src/utils/buffer/paged/writer.rs
+index c95c82054..b7f8dcc12 100644
+--- a/runtime/src/utils/buffer/paged/writer.rs
++++ b/runtime/src/utils/buffer/paged/writer.rs
+@@ -745,7 +745,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+             return self.append_owned(IoBuf::copy_from_slice(buf)).await;
+         }
+ 
+-        let offset = self.buffer.size();
++        let offset = self.logical_size();
+         if self.buffer.append(buf) {
+             self.flush_internal(false, false).await?;
+         }
+@@ -781,7 +781,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+     /// payloads while preserving the invariant that the buffer starts at `current_page`.
+     pub async fn append_owned(mut self, buf: IoBuf) -> Result<(Self, u64), Error> {
+         let page_size: usize = self.cache_ref.page_size().widen();
+-        let offset = self.buffer.size();
++        let offset = self.logical_size();
+ 
+         // Buffer the append unless `buf` is too big for the buffer.
+         if !too_big_for_buffer(
+@@ -1003,9 +1003,15 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+         Ok(sync)
+     }
+ 
++    /// Return the current logical size including buffered bytes.
++    #[inline]
++    const fn logical_size(&self) -> u64 {
++        self.buffer.size()
++    }
++
+     /// Returns the size of the blob.
+     pub const fn size(&self) -> u64 {
+-        self.buffer.size()
++        self.logical_size()
+     }
+ 
+     /// Whether [Self::sync] would write buffered bytes, sync the blob, or observe a started sync.
+@@ -1019,7 +1025,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+             blob: &self.blob,
+             cache_ref: &self.cache_ref,
+             id: self.id,
+-            size: self.buffer.size(),
++            size: self.logical_size(),
+             tail_offset: self.buffer.offset,
+             tail: Tail::Buffered(&self.buffer),
+         }

@@ -1,0 +1,22 @@
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealClauses.lean b/verification/lean/Commonware/Proofs/MetadataRealClauses.lean
+index 533811de0..dba1be0c0 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealClauses.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealClauses.lean
+@@ -39,7 +39,7 @@ def roomAt (cfg : Config Unit) (d : Disk) : Nat :=
+ 
+ /-- The entries fit one blob page: at most 240 keys. -/
+ def Fits240 (m : Entries U64 V64) : Prop :=
+-  ∃ ks : List U64, ks.length ≤ 240 ∧ ∀ k, m k ≠ none → k ∈ ks
++  ∃ ks : List U64, ks.length ≤ 200 ∧ ∀ k, m k ≠ none → k ∈ ks
+ 
+ /-- Disk `d'` shows the copies of `d` after resets of the copies that fail validation, each
+ stopped by a crash at any length (`CutC`). -/
+@@ -74,7 +74,7 @@ theorem small_of_fits {s : Store} {cb : Copies} (hv : ValidAt s._0 cb)
+     exact Option.some_ne_none v
+   have := List.Nodup.length_le_of_subset hnd hsub
+   simp only [List.length_map] at this
+-  exact Nat.le_trans this hlen
++  exact Nat.le_trans this (Nat.le_trans hlen (by decide))
+ 
+ /-- A crash state of a new run on a crash state `d` shows the bytes of `d`. -/
+ theorem bytesAt_reboot {w0 : World} {d : Disk} (hc : crashStates w0 d) (tape : Nat → Nat)

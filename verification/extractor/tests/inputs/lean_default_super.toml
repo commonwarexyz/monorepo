@@ -1,0 +1,1 @@
+opaque = ["lean_default_super::T | test: a generated class", "lean_default_super::Base | test: a generated class"]

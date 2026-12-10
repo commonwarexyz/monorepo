@@ -1,0 +1,30 @@
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3PubPending.lean b/verification/lean/Commonware/Proofs/FixedJournalR3PubPending.lean
+index a625b2cfa..d5616bd62 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3PubPending.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3PubPending.lean
+@@ -53,7 +53,9 @@ theorem needs_sync_eq (wr : Wr Storage) (hps : 0 < PagedInv.psOf wr) :
+     Writer.needs_sync wr = pure (needsSyncB wr) := by
+   unfold Writer.needs_sync needsSyncB
+   dsimp only
+-  simp only [PagedSync.is_clean_eq, pure_bind, PagedInv.has_flush_work_eq wr true hps]
++  simp only [commonware_runtime.utils.buffer.paged.sync_pending, Writer.flush_pending,
++    PagedSync.is_clean_eq, pure_bind,
++    PagedInv.has_flush_work_eq wr true hps]
+   cases PagedSync.cleanB wr.sync_state <;> rfl
+ 
+ /-- A writer that needs no sync made all its bytes durable. In a `Clean` state the ghost is the
+diff --git a/verification/lean/Commonware/Proofs/PagedRealClauses.lean b/verification/lean/Commonware/Proofs/PagedRealClauses.lean
+index bd431554a..7a406389b 100644
+--- a/verification/lean/Commonware/Proofs/PagedRealClauses.lean
++++ b/verification/lean/Commonware/Proofs/PagedRealClauses.lean
+@@ -559,7 +559,9 @@ theorem needs_sync_pure {Phase : Type} (s : Writer Blob Phase) (hps : 0 < psOf s
+     Writer.needs_sync s = pure (needsSyncOf s) := by
+   unfold Writer.needs_sync needsSyncOf
+   dsimp only
+-  simp only [PagedSync.is_clean_eq, pure_bind, PagedInv.has_flush_work_eq s true hps]
++  simp only [commonware_runtime.utils.buffer.paged.sync_pending, Writer.flush_pending,
++    PagedSync.is_clean_eq, pure_bind,
++    PagedInv.has_flush_work_eq s true hps]
+   cases PagedSync.cleanB s.sync_state <;> rfl
+ 
+ /-- A writer that needs no sync made all its bytes durable. In a `Clean` state the ghost is the

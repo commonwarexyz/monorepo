@@ -1,0 +1,1 @@
+opaque = ["lean_overlap_use_binder::Marker | test: a trait of another crate", "lean_overlap_use_binder::Tag | test: a trait of another crate"]

@@ -1,0 +1,190 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Items referenced by the extracted code that are not extracted.
+# Each needs a hand-written model with this Lean name.
+Commonware.Std.FnSt.run	helper: a call of a callable with state (DESIGN.md 4.4)
+Commonware.Std.Lends.lends	helper: what a handle leaves in the place it borrows (DESIGN.md 4.4)
+ahash.random_state.RandomState	type ahash::RandomState
+ahash.random_state.RandomState.hash_one	fn ahash::RandomState::hash_one: for<'a> fn(&'a ahash::RandomState, T) -> u64
+alloc.alloc.Global	type std::alloc::Global
+alloc.vec.Vec	type std::vec::Vec
+alloc.vec.Vec.is_empty	fn std::vec::Vec::<T, A>::is_empty: for<'a> fn(&'a std::vec::Vec<T, A>) -> bool
+alloc.vec.Vec.len	fn std::vec::Vec::<T, A>::len: for<'a> fn(&'a std::vec::Vec<T, A>) -> usize
+alloc.vec.Vec.pop	fn std::vec::Vec::<T, A>::pop: for<'a> fn(&'a mut std::vec::Vec<T, A>) -> std::option::Option<T>
+alloc.vec.Vec.push	fn std::vec::Vec::<T, A>::push: for<'a> fn(&'a mut std::vec::Vec<T, A>, T)
+alloc.vec.Vec_Global.new	fn std::vec::Vec::<T>::new: fn() -> std::vec::Vec<T>
+alloc.vec.Vec_Global.with_capacity	fn std::vec::Vec::<T>::with_capacity: fn(usize) -> std::vec::Vec<T>
+alloc.vec.from_elem_global	fn std::vec::from_elem_global: fn(T, usize) -> std::vec::Vec<T>
+alloc.vec.into_iter.IntoIter	type std::vec::IntoIter
+bytes.buf.buf_impl.Buf	trait bytes::Buf
+bytes.buf.buf_mut.BufMut	trait bytes::BufMut
+commonware_codec.buf.Buf	trait commonware_codec::Buf
+commonware_codec.codec.EncodeSize	trait commonware_codec::EncodeSize
+commonware_codec.codec.Read	trait commonware_codec::Read
+commonware_codec.codec.Write	trait commonware_codec::Write
+commonware_utils.Widen	trait Widen
+commonware_utils.futures.shared.State	type futures::shared::State
+core.alloc.Allocator	trait std::alloc::Allocator
+core.bool.Bool.then_some	fn core::bool::<impl bool>::then_some: fn(bool, T) -> std::option::Option<T>
+core.clone.Clone	trait std::clone::Clone
+core.cmp.Ord	trait std::cmp::Ord
+core.cmp.PartialEq	trait std::cmp::PartialEq
+core.cmp.PartialOrd	trait std::cmp::PartialOrd
+core.convert.From	trait std::convert::From
+core.convert.Into	trait std::convert::Into
+core.convert.instFromSelf	helper: the hand model of impl<T> From<T> for T, whose from(t) is t. Its head From X X is also the head of impl<T> From<T> for Box<T>, Box<T> being T in Lean
+core.default.Default	trait std::default::Default
+core.fmt.Arguments	type std::fmt::Arguments
+core.fmt.Debug	trait std::fmt::Debug
+core.fmt.instDebugAbsentEntry	helper: the hand model of impl<T: Debug, A: Allocator> Debug for AbsentEntry<'_, T, A> of hashbrown 0.17.1: write_str of its name, which reads nothing of the table
+core.fmt.instDebugOption	helper: the hand model of the derived impl Debug for Option<T>
+core.fmt.instDebugUsize	helper: the hand model of impl Debug for usize
+core.future.future.Future	trait futures::Future
+core.hash.Hash	trait std::hash::Hash
+core.iter.adapters.enumerate.Enumerate	type std::iter::Enumerate
+core.iter.adapters.enumerate.instIteratorEnumerate	helper: the hand model of impl<I: Iterator> Iterator for Enumerate<I> (Std/Adapters.lean)
+core.iter.adapters.map.Map	type std::iter::Map
+core.iter.range.Step	trait std::iter::Step
+core.iter.traits.collect.FromIterator	trait std::iter::FromIterator
+core.iter.traits.collect.IntoIterator	trait std::iter::IntoIterator
+core.iter.traits.iterator.Iterator	trait std::iter::Iterator
+core.marker.Destruct	trait std::marker::Destruct
+core.marker.Destruct.none	helper: the destructor of a type whose drop runs no code
+core.mem.drop_glue	helper: the destructor of a value whose drop is not modelled
+core.mem.drop_glue_if	helper: a destructor that runs when its flag is set
+core.mem.replace	fn std::mem::replace: for<'a> fn(&'a mut T, T) -> T
+core.mem.take	fn std::mem::take: for<'a> fn(&'a mut T) -> T
+core.num.U64.from_be_bytes	fn core::num::<impl u64>::from_be_bytes: fn([u8; core::::num::{impl#9}::from_be_bytes::{constant#0}]) -> u64
+core.num.U64.to_be_bytes	fn core::num::<impl u64>::to_be_bytes: fn(u64) -> [u8; core::::num::{impl#9}::to_be_bytes::{constant#0}]
+core.num.Usize.checked_mul	fn core::num::<impl usize>::checked_mul: fn(usize, usize) -> std::option::Option<usize>
+core.num.Usize.div_ceil	fn core::num::<impl usize>::div_ceil: fn(usize, usize) -> usize
+core.num.Usize.saturating_sub	fn core::num::<impl usize>::saturating_sub: fn(usize, usize) -> usize
+core.num.Usize.wrapping_add	fn core::num::<impl usize>::wrapping_add: fn(usize, usize) -> usize
+core.num.Usize.wrapping_sub	fn core::num::<impl usize>::wrapping_sub: fn(usize, usize) -> usize
+core.num.nonzero.NonZero	type std::num::NonZero
+core.num.nonzero.NonZero.get	fn std::num::NonZero::<T>::get: fn(std::num::NonZero<T>) -> T
+core.ops.control_flow.ControlFlow	type std::ops::ControlFlow
+core.ops.deref.Deref	trait std::ops::Deref
+core.ops.deref.DerefMut	trait std::ops::DerefMut
+core.ops.index.Index	trait std::ops::Index
+core.ops.index.IndexMut	trait std::ops::IndexMut
+core.ops.range.Range	type std::ops::Range
+core.ops.range.RangeFrom	type std::ops::RangeFrom
+core.ops.range.RangeInclusive	type std::ops::RangeInclusive
+core.ops.range.RangeInclusive.new	fn std::ops::RangeInclusive::<Idx>::new: fn(Idx, Idx) -> std::ops::RangeInclusive<Idx>
+core.ops.try_trait.FromResidual	trait std::ops::FromResidual
+core.ops.try_trait.Try	trait std::ops::Try
+core.option.Option.as_ref	fn std::option::Option::<T>::as_ref: for<'a> fn(&'a std::option::Option<T>) -> std::option::Option<&'a T>
+core.option.Option.expect	fn std::option::Option::<T>::expect: for<'a> fn(std::option::Option<T>, &'a str) -> T
+core.option.Option.filter	fn std::option::Option::<T>::filter: fn(std::option::Option<T>, P) -> std::option::Option<T>
+core.option.Option.get_or_insert	fn std::option::Option::<T>::get_or_insert: for<'a> fn(&'a mut std::option::Option<T>, T) -> &'a mut T
+core.option.Option.is_none	fn std::option::Option::<T>::is_none: for<'a> fn(&'a std::option::Option<T>) -> bool
+core.option.Option.map	fn std::option::Option::<T>::map: fn(std::option::Option<T>, F) -> std::option::Option<U>
+core.option.Option.map'lend	fn std::option::Option::<T>::map that uses up a handle and returns its final state
+core.option.Option.take	fn std::option::Option::<T>::take: for<'a> fn(&'a mut std::option::Option<T>) -> std::option::Option<T>
+core.option.Option.unwrap	fn std::option::Option::<T>::unwrap: fn(std::option::Option<T>) -> T
+core.option.Option.unwrap_or	fn std::option::Option::<T>::unwrap_or: fn(std::option::Option<T>, T) -> T
+core.option.Option.unwrap_or_else	fn std::option::Option::<T>::unwrap_or_else: fn(std::option::Option<T>, F) -> T
+core.option.Option_RefT.copied	fn std::option::Option::<&T>::copied: fn(std::option::Option<&T>) -> std::option::Option<T>
+core.panicking.AssertKind	type core::panicking::AssertKind
+core.panicking.assert_failed	fn core::panicking::assert_failed: for<'a, 'b, 'c> fn(core::panicking::AssertKind, &'a T, &'b U, std::option::Option<std::fmt::Arguments<'c>>) -> !
+core.result.Result.expect	fn std::result::Result::<T, E>::expect: for<'a> fn(std::result::Result<T, E>, &'a str) -> T
+core.result.Result.map	fn std::result::Result::<T, E>::map: fn(std::result::Result<T, E>, F) -> std::result::Result<U, E>
+core.slice.Slice.get	fn core::slice::<impl [T]>::get: for<'a> fn(&'a [T], I) -> std::option::Option<&'a <I as std::slice::SliceIndex<[T]>>::Output>
+core.slice.Slice.len	fn core::slice::<impl [T]>::len: for<'a> fn(&'a [T]) -> usize
+core.slice.Slice.reverse	fn core::slice::<impl [T]>::reverse: for<'a> fn(&'a mut [T])
+core.slice.index.SliceIndex	trait std::slice::SliceIndex
+core.slice.index_usize	helper: a[i] as a read
+core.slice.instIndexMutRangeFrom	helper: the hand model of impl IndexMut<usize> for Vec<T, A>, and the models of impl IndexMut<I> for [T] at each range of usize: impl IndexMut<I> for Vec<T, A> indexes the vector as a slice (alloc/src/vec/mod.rs: IndexMut::index_mut(&mut **self, index))
+core.slice.instIndexRangeFrom	helper: the hand model of impl Index<usize> for Vec<T, A>, and the models of impl Index<I> for [T] at each range of usize: impl Index<I> for Vec<T, A> indexes the vector as a slice (alloc/src/vec/mod.rs: Index::index(&**self, index))
+core.slice.raw_len	helper the extractor emits for slice references
+core.slice.set_usize	helper: a[i] = v
+core.sync.atomic.Atomic	type std::sync::atomic::Atomic
+core.sync.atomic.Ordering	type std::sync::atomic::Ordering
+core.task.poll.Poll	type std::task::Poll
+core.task.poll.Poll.map	fn std::task::Poll::<T>::map: fn(std::task::Poll<T>, F) -> std::task::Poll<U>
+futures_core.stream.Stream	trait futures::Stream
+futures_util.future.either.Either	type futures::future::Either
+futures_util.future.try_join_all.TryJoinAll	type futures::future::TryJoinAll
+futures_util.future.try_join_all.try_join_all	fn futures::future::try_join_all: fn(I) -> futures::future::TryJoinAll<<I as std::iter::IntoIterator>::Item>
+futures_util.stream.futures_unordered.FuturesUnordered	type futures::stream::FuturesUnordered
+futures_util.stream.futures_unordered.FuturesUnordered.clear	fn futures::stream::FuturesUnordered::<Fut>::clear: for<'a> fn(&'a mut futures::stream::FuturesUnordered<Fut>)
+futures_util.stream.futures_unordered.FuturesUnordered.len	fn futures::stream::FuturesUnordered::<Fut>::len: for<'a> fn(&'a futures::stream::FuturesUnordered<Fut>) -> usize
+futures_util.stream.stream.StreamExt	trait futures::StreamExt
+hashbrown.alloc.inner.Global	type hashbrown::alloc::inner::Global
+hashbrown.table.AbsentEntry	type hashbrown::hash_table::AbsentEntry
+hashbrown.table.HashTable	type hashbrown::HashTable
+hashbrown.table.HashTable.find	fn hashbrown::HashTable::<T, A>::find: for<'a> fn(&'a hashbrown::HashTable<T, A>, u64, impl FnMut(&T) -> bool) -> std::option::Option<&'a T>
+hashbrown.table.HashTable.find_entry	fn hashbrown::HashTable::<T, A>::find_entry: for<'a> fn(&'a mut hashbrown::HashTable<T, A>, u64, impl FnMut(&T) -> bool) -> std::result::Result<hashbrown::hash_table::OccupiedEntry<'a, T, A>, hashbrown::hash_table::AbsentEntry<'a, T, A>>
+hashbrown.table.HashTable.insert_unique	fn hashbrown::HashTable::<T, A>::insert_unique: for<'a> fn(&'a mut hashbrown::HashTable<T, A>, u64, T, impl Fn(&T) -> u64) -> hashbrown::hash_table::OccupiedEntry<'a, T, A>
+hashbrown.table.HashTable_Global.with_capacity	fn hashbrown::HashTable::<T>::with_capacity: fn(usize) -> hashbrown::HashTable<T>
+hashbrown.table.OccupiedEntry	type hashbrown::hash_table::OccupiedEntry
+hashbrown.table.OccupiedEntry.remove	fn hashbrown::hash_table::OccupiedEntry::<'a, T, A>::remove: fn(hashbrown::hash_table::OccupiedEntry<'a, T, A>) -> (T, hashbrown::hash_table::VacantEntry<'a, T, A>)
+hashbrown.table.VacantEntry	type hashbrown::hash_table::VacantEntry
+instance <&K as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq<&B> for &A>
+instance <&K as std::hash::Hash>	impl core::hash::impls::<impl std::hash::Hash for &T>
+instance <F as futures::TryFuture>	impl <F as futures::TryFuture>
+instance <ahash::RandomState as std::default::Default>	impl <ahash::RandomState as std::default::Default>
+instance <commonware_codec::Error as std::convert::From<commonware_codec::Error>>	impl <T as std::convert::From<T>>
+instance <commonware_codec::RangeCfg<usize> as std::convert::From<std::ops::RangeInclusive<usize>>>	impl <commonware_codec::RangeCfg<T> as std::convert::From<std::ops::RangeInclusive<T>>>
+instance <futures::stream::FuturesUnordered<futures::try_join_all::Indexed<F>> as futures::Stream>	impl <futures::stream::FuturesUnordered<Fut> as futures::Stream>
+instance <futures::stream::FuturesUnordered<futures::try_join_all::Indexed<F>> as futures::StreamExt>	impl <T as futures::StreamExt>
+instance <futures::stream::FuturesUnordered<futures::try_join_all::Indexed<F>> as std::iter::FromIterator<futures::try_join_all::Indexed<F>>>	impl <futures::stream::FuturesUnordered<Fut> as std::iter::FromIterator<Fut>>
+instance <futures::try_join_all::Bounded<<impl IntoIterator<Item = F> as std::iter::IntoIterator>::IntoIter> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <hashbrown::alloc::inner::Global as hashbrown::alloc::inner::Allocator>	impl <hashbrown::alloc::inner::Global as hashbrown::alloc::inner::Allocator>
+instance <hashbrown::hash_table::AbsentEntry<'_, usize> as std::fmt::Debug>	impl <hashbrown::hash_table::AbsentEntry<'_, T, A> as std::fmt::Debug>
+instance <std::alloc::Global as std::alloc::Allocator>	impl <std::alloc::Global as std::alloc::Allocator>
+instance <std::iter::Enumerate<<impl IntoIterator<Item = F> as std::iter::IntoIterator>::IntoIter> as std::iter::Iterator>	impl <std::iter::Enumerate<I> as std::iter::Iterator>
+instance <std::iter::Map<std::iter::Enumerate<<impl IntoIterator<Item = F> as std::iter::IntoIterator>::IntoIter>, {closure@utils/src/futures/try_join_all.rs:157:14: 157:31}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::ops::Range<usize>, {closure@utils/src/futures/try_join_all.rs:159:41: 159:44}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::vec::IntoIter<std::option::Option<T>>, fn(std::option::Option<T>) -> T {std::option::Option::<T>::unwrap}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::ops::Range<usize> as std::iter::Iterator>	impl std::iter::range::<impl std::iter::Iterator for std::ops::Range<A>>
+instance <std::ops::RangeFrom<usize> as std::slice::SliceIndex<[usize]>>	impl <std::ops::RangeFrom<usize> as std::slice::SliceIndex<[T]>>
+instance <std::ops::RangeInclusive<usize> as std::convert::Into<commonware_codec::RangeCfg<usize>>>	impl <T as std::convert::Into<U>>
+instance <std::option::Option<&V> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<&cache::Entry<K, V>> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<&cache::Entry<K, V>> as std::ops::Try>	impl <std::option::Option<T> as std::ops::Try>
+instance <std::option::Option<usize> as std::cmp::PartialEq>	impl <std::option::Option<T> as std::cmp::PartialEq>
+instance <std::option::Option<usize> as std::fmt::Debug>	impl <std::option::Option<T> as std::fmt::Debug>
+instance <std::option::Option<usize> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<usize> as std::ops::Try>	impl <std::option::Option<T> as std::ops::Try>
+instance <std::result::Result<sequence::vec_u64::VecU64, commonware_codec::Error> as std::ops::FromResidual<std::result::Result<!, commonware_codec::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<usize, commonware_codec::Error> as std::ops::FromResidual<std::result::Result<!, commonware_codec::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<usize, commonware_codec::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::vec::IntoIter<std::option::Option<T>> as std::iter::Iterator>	impl <std::vec::IntoIter<T, A> as std::iter::Iterator>
+instance <std::vec::Vec<T> as std::iter::FromIterator<T>>	impl <std::vec::Vec<T> as std::iter::FromIterator<T>>
+instance <std::vec::Vec<cache::Entry<K, V>> as std::ops::Deref>	impl <std::vec::Vec<T, A> as std::ops::Deref>
+instance <std::vec::Vec<cache::Entry<K, V>> as std::ops::Index<usize>>	impl <std::vec::Vec<T, A> as std::ops::Index<I>>
+instance <std::vec::Vec<cache::Entry<K, V>> as std::ops::IndexMut<usize>>	impl <std::vec::Vec<T, A> as std::ops::IndexMut<I>>
+instance <std::vec::Vec<cache::GhostSlot<K>> as std::ops::Index<usize>>	impl <std::vec::Vec<T, A> as std::ops::Index<I>>
+instance <std::vec::Vec<cache::GhostSlot<K>> as std::ops::IndexMut<usize>>	impl <std::vec::Vec<T, A> as std::ops::IndexMut<I>>
+instance <std::vec::Vec<cache::ResidentSlot> as std::ops::Deref>	impl <std::vec::Vec<T, A> as std::ops::Deref>
+instance <std::vec::Vec<cache::ResidentSlot> as std::ops::DerefMut>	impl <std::vec::Vec<T, A> as std::ops::DerefMut>
+instance <std::vec::Vec<cache::ResidentSlot> as std::ops::Index<usize>>	impl <std::vec::Vec<T, A> as std::ops::Index<I>>
+instance <std::vec::Vec<std::option::Option<T>> as std::default::Default>	impl <std::vec::Vec<T> as std::default::Default>
+instance <std::vec::Vec<std::option::Option<T>> as std::iter::FromIterator<std::option::Option<T>>>	impl <std::vec::Vec<T> as std::iter::FromIterator<T>>
+instance <std::vec::Vec<std::option::Option<T>> as std::iter::IntoIterator>	impl <std::vec::Vec<T, A> as std::iter::IntoIterator>
+instance <std::vec::Vec<std::option::Option<T>> as std::ops::Index<usize>>	impl <std::vec::Vec<T, A> as std::ops::Index<I>>
+instance <std::vec::Vec<std::option::Option<T>> as std::ops::IndexMut<usize>>	impl <std::vec::Vec<T, A> as std::ops::IndexMut<I>>
+instance <std::vec::Vec<usize> as std::ops::Index<std::ops::RangeFrom<usize>>>	impl <std::vec::Vec<T, A> as std::ops::Index<I>>
+instance <std::vec::Vec<usize> as std::ops::IndexMut<std::ops::RangeFrom<usize>>>	impl <std::vec::Vec<T, A> as std::ops::IndexMut<I>>
+instance <u16 as std::num::ZeroablePrimitive>	impl <u16 as std::num::ZeroablePrimitive>
+instance <u64 as std::convert::From<u16>>	impl std::convert::num::<impl std::convert::From<u16> for u64>
+instance <u64 as std::default::Default>	impl <u64 as std::default::Default>
+instance <usize as commonware_codec::EncodeSize>	impl commonware_codec::types::primitives::<impl commonware_codec::EncodeSize for usize>
+instance <usize as commonware_codec::Read>	impl commonware_codec::types::primitives::<impl commonware_codec::Read for usize>
+instance <usize as commonware_codec::Write>	impl commonware_codec::types::primitives::<impl commonware_codec::Write for usize>
+instance <usize as std::clone::Clone>	impl std::clone::impls::<impl std::clone::Clone for usize>
+instance <usize as std::cmp::Eq>	impl std::cmp::impls::<impl std::cmp::Eq for usize>
+instance <usize as std::cmp::Ord>	impl std::cmp::impls::<impl std::cmp::Ord for usize>
+instance <usize as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq for usize>
+instance <usize as std::cmp::PartialOrd>	impl std::cmp::impls::<impl std::cmp::PartialOrd for usize>
+instance <usize as std::convert::From<u16>>	impl std::convert::num::<impl std::convert::From<u16> for usize>
+instance <usize as std::fmt::Debug>	impl core::fmt::num::<impl std::fmt::Debug for usize>
+instance <usize as std::iter::Step>	impl <usize as std::iter::Step>
+instance <usize as std::num::ZeroablePrimitive>	impl <usize as std::num::ZeroablePrimitive>
+instance <usize as std::slice::SliceIndex<[cache::Entry<K, V>]>>	impl <usize as std::slice::SliceIndex<[T]>>
+instance <usize as std::slice::SliceIndex<[cache::GhostSlot<K>]>>	impl <usize as std::slice::SliceIndex<[T]>>
+instance <usize as std::slice::SliceIndex<[cache::ResidentSlot]>>	impl <usize as std::slice::SliceIndex<[T]>>
+instance <usize as std::slice::SliceIndex<[std::option::Option<T>]>>	impl <usize as std::slice::SliceIndex<[T]>>
+lock_api.mutex.Mutex	type parking_lot::lock_api::Mutex
+parking_lot.raw_mutex.RawMutex	type parking_lot::RawMutex

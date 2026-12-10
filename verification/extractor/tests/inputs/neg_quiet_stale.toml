@@ -1,0 +1,1 @@
+quiet_events = ["neg_quiet_stale::f | test | panics: neg_quiet_stale.rs: x & 1"]

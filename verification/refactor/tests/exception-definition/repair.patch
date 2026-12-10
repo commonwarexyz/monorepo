@@ -1,0 +1,12 @@
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealCut.lean b/verification/lean/Commonware/Proofs/MetadataRealCut.lean
+--- a/verification/lean/Commonware/Proofs/MetadataRealCut.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealCut.lean
+@@ -167,7 +167,7 @@
+ CRC-32C verifies and that decides the reopen (`CutTornAt`, read from the bytes the buffers of
+ the copies show in `w`). -/
+ noncomputable abbrev tornCutAt (x : Store) (w : World) (d : Disk) : Prop :=
+-  CutTornAt x._0 (copiesOf w x._0) d
++  (fun d' => CutTornAt x._0 (copiesOf w x._0) d') d
+ 
+ /--
+ Every cut of a crash state part way through a commit reopens to the entries of the copy at

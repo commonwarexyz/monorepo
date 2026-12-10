@@ -1,0 +1,10 @@
+# fixtures/metadata-reset-nosync.patch: the open of the metadata store resets a copy that failed
+# validation (a resize to 0) without syncing the reset. A crash in the next commit may undo the
+# reset, and a tear of that commit may complete what the copy held: the store returns a commit
+# that an open had dropped, or a reset stopped part way leaves a copy that loads stale entries.
+# The journal keeps its checkpoint in such a store. Each line is one bounded search and one class
+# it must show (selftest.sh, README "The crash search").
+metadata 2 1 40 | lost: complementary torn writes
+metadata 2 1 40 | lost: a reset stopped part way
+journal 2 1 60 | lost: complementary torn writes
+journal 2 1 60 | open-error: a reset stopped part way

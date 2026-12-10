@@ -1,0 +1,246 @@
+# refactor: rename the field Inner.bounds to range (storage/src/journal/contiguous/fixed.rs)
+# refactor: verification/fields.toml keeps the proof-side name bounds of the field
+diff --git a/storage/src/journal/contiguous/fixed.rs b/storage/src/journal/contiguous/fixed.rs
+index 100544c55..d3a300165 100644
+--- a/storage/src/journal/contiguous/fixed.rs
++++ b/storage/src/journal/contiguous/fixed.rs
+@@ -381,7 +381,7 @@ pub(super) struct Inner<E: Context, A> {
+     checkpoint: Checkpoint<E>,
+ 
+     /// The readable positions; `bounds.end` is the next append position.
+-    bounds: Range<u64>,
++    range: Range<u64>,
+ 
+     /// The maximum number of items per blob.
+     items_per_blob: NonZeroU64,
+@@ -1013,7 +1013,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+                     .expect("recovery watermark must exist after init"),
+             ),
+             checkpoint,
+-            bounds,
++            range: bounds,
+             items_per_blob,
+             metrics: Arc::new(metrics),
+             _phantom: PhantomData,
+@@ -1221,7 +1221,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         let (blobs, handle) = self.blobs.start_sync().await?;
+         self.blobs = blobs;
+         let completion: SyncCompletion = handle.boxed().shared();
+-        self.barrier.record(self.bounds.end, completion.clone());
++        self.barrier.record(self.range.end, completion.clone());
+         Ok((self, Handle::from_future(completion)))
+     }
+ 
+@@ -1257,7 +1257,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+     pub(crate) async fn commit(mut self: Box<Self>) -> Result<Box<Self>, Error> {
+         let _timer = self.metrics.commit_timer();
+         self.metrics.commit_calls.inc();
+-        let size = self.bounds.end;
++        let size = self.range.end;
+         let (blobs, handle) = self.blobs.start_sync().await?;
+         self.blobs = blobs;
+         handle.await?;
+@@ -1271,7 +1271,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         self.metrics.sync_calls.inc();
+ 
+         // Complete data durability before advancing the checkpoint that acknowledges it.
+-        let size = self.bounds.end;
++        let size = self.range.end;
+         let (blobs, handle) = self.blobs.start_sync().await?;
+         self.blobs = blobs;
+         handle.await?;
+@@ -1280,7 +1280,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         // Publish the durable prefix as the recovery watermark.
+         self.checkpoint = self
+             .checkpoint
+-            .persist(self.items_per_blob.get(), self.bounds.start, size)
++            .persist(self.items_per_blob.get(), self.range.start, size)
+             .await?;
+         Ok(self)
+     }
+@@ -1293,7 +1293,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         self.blobs = blobs;
+         let reader = Reader {
+             blobs: snapshot,
+-            bounds: self.bounds.clone(),
++            bounds: self.range.clone(),
+             items_per_blob: self.items_per_blob,
+             metrics: self.metrics.clone(),
+             _phantom: PhantomData,
+@@ -1305,7 +1305,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+     pub(super) fn reader(&self) -> Reader<'_, E, A> {
+         Reader {
+             blobs: self.blobs.reader(),
+-            bounds: self.bounds.clone(),
++            bounds: self.range.clone(),
+             items_per_blob: self.items_per_blob,
+             metrics: self.metrics.clone(),
+             _phantom: PhantomData,
+@@ -1315,14 +1315,14 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+     /// Return the total number of items in the journal, irrespective of pruning. The next value
+     /// appended to the journal will be at this position.
+     pub const fn size(&self) -> u64 {
+-        self.bounds.end
++        self.range.end
+     }
+ 
+     /// See [Journal::append].
+     pub(crate) async fn append(mut self: Box<Self>, item: &A) -> Result<(Box<Self>, u64), Error> {
+         let _timer = self.metrics.append_timer();
+         self.metrics.append_calls.inc();
+-        let new_size = self.bounds.end.checked_add(1).ok_or(Error::SizeOverflow)?;
++        let new_size = self.range.end.checked_add(1).ok_or(Error::SizeOverflow)?;
+         if self.blobs.try_append_value(item).is_none() {
+             return self
+                 .append_many_inner(Many::Flat(std::slice::from_ref(item)))
+@@ -1401,7 +1401,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+ 
+         // Reject the append before writing anything if it would push the size past `u64::MAX`.
+         // This keeps the in-loop size arithmetic safe.
+-        self.bounds
++        self.range
+             .end
+             .checked_add(items_count as u64)
+             .ok_or(Error::SizeOverflow)?;
+@@ -1410,13 +1410,13 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         let mut written = 0;
+         while written < items_count {
+             let batch_count = super::batch_count_to_blob_boundary(
+-                self.bounds.end,
++                self.range.end,
+                 items_count - written,
+                 self.items_per_blob.get(),
+             );
+             let start = written * A::SIZE;
+             let end = start + batch_count * A::SIZE;
+-            let new_size = self.bounds.end + batch_count as u64;
++            let new_size = self.range.end + batch_count as u64;
+ 
+             // Buffer a batch in place when it fits. Otherwise own the writer across the flush.
+             if self
+@@ -1436,7 +1436,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+ 
+     // Advance appended bounds and rotate a full tail. Both append paths use the same ordering.
+     async fn advance_tail(mut self: Box<Self>, new_size: u64) -> Result<Box<Self>, Error> {
+-        self.bounds.end = new_size;
++        self.range.end = new_size;
+         if new_size.is_multiple_of(self.items_per_blob.get()) {
+             self.blobs = self.blobs.seal_tail().await?;
+         }
+@@ -1446,16 +1446,16 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+     // Record state metrics once after a successful append, including multi-blob batches.
+     fn finish_append(&self) -> u64 {
+         self.metrics.update(
+-            self.bounds.end,
+-            self.bounds.start,
++            self.range.end,
++            self.range.start,
+             self.items_per_blob.get(),
+         );
+-        self.bounds.end - 1
++        self.range.end - 1
+     }
+ 
+     /// Return the location before which all items have been pruned.
+     pub const fn pruning_boundary(&self) -> u64 {
+-        self.bounds.start
++        self.range.start
+     }
+ 
+     /// See [Journal::prune].
+@@ -1480,14 +1480,14 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         let (blobs, sync) = self.blobs.start_sync().await?;
+         self.blobs = blobs;
+         sync.await?;
+-        self.barrier.mark_durable(self.bounds.end);
++        self.barrier.mark_durable(self.range.end);
+ 
+         self.blobs = self.blobs.prune(min_blob).await?;
+-        self.bounds.start = new_boundary;
++        self.range.start = new_boundary;
+ 
+         self.metrics.update(
+-            self.bounds.end,
+-            self.bounds.start,
++            self.range.end,
++            self.range.start,
+             self.items_per_blob.get(),
+         );
+ 
+@@ -1543,7 +1543,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         new_size: u64,
+     ) -> Result<Box<Self>, Error> {
+         // Live reset advances the append position. Prefix selection belongs to initialization.
+-        if new_size < self.bounds.end {
++        if new_size < self.range.end {
+             return Err(Error::ItemOutOfRange(new_size));
+         }
+ 
+@@ -1560,7 +1560,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+             .blobs
+             .clear(super::position_to_blob(new_size, self.items_per_blob.get()))
+             .await?;
+-        self.bounds = new_size..new_size;
++        self.range = new_size..new_size;
+         self.barrier = Barrier::new(new_size);
+ 
+         // Complete the clear in the checkpoint.
+@@ -1570,8 +1570,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+             .await?;
+ 
+         self.metrics.update(
+-            self.bounds.end,
+-            self.bounds.start,
++            self.range.end,
++            self.range.start,
+             self.items_per_blob.get(),
+         );
+         Ok(self)
+@@ -1591,7 +1591,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
+         if new_size == u64::MAX {
+             return Err(Error::SizeOverflow);
+         }
+-        if new_size < self.bounds.end {
++        if new_size < self.range.end {
+             return Err(Error::ItemOutOfRange(new_size));
+         }
+         self.checkpoint = self.checkpoint.stage_clear(new_size).await?;
+@@ -2055,7 +2055,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
+     type Item = A;
+ 
+     fn bounds(&self) -> Range<u64> {
+-        self.0.bounds.clone()
++        self.0.range.clone()
+     }
+ 
+     async fn read(&self, pos: u64) -> Result<A, Error> {
+@@ -2083,7 +2083,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
+         let blobs = self.0.blobs.reader();
+         replay_stream(
+             &blobs,
+-            self.0.bounds.clone(),
++            self.0.range.clone(),
+             self.0.items_per_blob,
+             range,
+             buffer,
+@@ -2109,7 +2109,7 @@ impl<E: Context, A: CodecFixedShared> Mutable for Journal<E, A> {
+         self.0
+             .blobs
+             .prune_target(min_position, self.0.items_per_blob.get())
+-            .map_or(self.0.bounds.start, |(_, start)| start)
++            .map_or(self.0.range.start, |(_, start)| start)
+     }
+ 
+     async fn start_sync(self) -> Result<(Self, Handle<()>), Error> {
+diff --git a/verification/fields.toml b/verification/fields.toml
+--- a/verification/fields.toml
++++ b/verification/fields.toml
+@@ -208,7 +208,7 @@
+ [commonware_storage::journal::contiguous::fixed::Inner]
+ blobs = "blobs"
+ checkpoint = "checkpoint"
+-bounds = "bounds"
++bounds = "range"
+ items_per_blob = "items_per_blob"
+ metrics = "metrics"
+ barrier = "barrier"

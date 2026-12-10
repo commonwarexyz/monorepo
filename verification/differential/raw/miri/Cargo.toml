@@ -1,0 +1,13 @@
+[package]
+name = "raw-miri"
+version = "0.0.1"
+description = "Run the programs of raw/programs.rs under Miri, one case per run."
+edition = "2021"
+publish = false
+
+# A workspace of its own: the crate needs nothing but std, so Miri builds only it.
+[workspace]
+
+[[bin]]
+name = "raw-miri"
+path = "main.rs"

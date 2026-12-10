@@ -1,0 +1,35 @@
+[package]
+name = "commonware-differential"
+version = "0.0.1"
+description = "Record storage traces from the deterministic runtime for replay against the Lean model."
+edition = "2024"
+publish = false
+
+# A workspace of its own keeps this crate out of the monorepo workspace without editing the root
+# manifest. Cargo.lock starts as a copy of the root lock so versions match the monorepo.
+[workspace]
+
+[[bin]]
+name = "commonware-differential"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1.12.1"
+commonware-codec = { path = "../../codec" }
+commonware-cryptography = { path = "../../cryptography" }
+commonware-formatting = { path = "../../formatting" }
+commonware-runtime = { path = "../../runtime", features = ["test-utils"] }
+commonware-storage = { path = "../../storage" }
+commonware-utils = { path = "../../utils" }
+const-hex = "1.19.1"
+crc-fast = { version = "1.10.0", default-features = false, features = ["std"] }
+futures = "0.3.34"
+governor = "0.10.4"
+hashbrown = { version = "0.17.1", default-features = false }
+rand = { version = "0.10.2", default-features = false }
+tracing = "0.1.44"
+
+[profile.release]
+# Production code panics on arithmetic overflow in debug builds. The pure cases compare panics,
+# so the release build keeps the same checks.
+overflow-checks = true

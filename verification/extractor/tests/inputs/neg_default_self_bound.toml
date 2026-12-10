@@ -1,0 +1,1 @@
+opaque = ["neg_default_self_bound::T | test: a generated class"]

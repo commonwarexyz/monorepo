@@ -1,0 +1,1 @@
+dyn_futures = ["futures_cases::neg_dyn_boxed_poll::f"]

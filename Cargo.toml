@@ -68,6 +68,7 @@ exclude = [
     ".github/dylints/owned_span_parent",
     ".github/dylints/span_name_style",
     ".github/dylints/tracing_int_fields",
+    "verification/extractor",
 ]
 resolver = "2"
 

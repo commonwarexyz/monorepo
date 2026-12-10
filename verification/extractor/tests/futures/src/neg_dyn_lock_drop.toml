@@ -1,0 +1,3 @@
+dyn_futures = ["futures_cases::neg_dyn_lock_drop::f"]
+cells = ["core::sync::atomic::* | test", "lock_api::* | test: a lock is a handle to a cell in the world", "parking_lot::* | test: as lock_api"]
+drop_models = ["lock_api::mutex::MutexGuard | test: the guard model of Std/Sync.lean stores the value of the guard and unlocks | destructors: lock_api::mutex::MutexGuard"]

@@ -1,0 +1,62 @@
+# rejected: line 36: write: runtime err blobmissing, model ok
+# seed 21075 mode Edges
+# faults Config { open_rate: Some(0.3333333333333333), read_rate: Some(0.3333333333333333), write_rate: Some(WriteConfig { failure_rate: 0.3333333333333333, retention_rate: 1.0, mode: Prefix }), sync_rate: Some(0.05), resize_rate: Some(ResizeConfig { failure_rate: 0.3333333333333333, partial_rate: 0.5 }), remove_rate: None, scan_rate: Some(0.05) }
+run 0
+disk p0 x61 none
+disk p0 x62 none
+disk p0 x63 none
+disk p1 x61 none
+disk p1 x62 none
+disk p1 x63 none
+part p0 missing
+part p1 missing
+open 0 p0 x63 ok 0
+vis 0 x
+dur p0 x61 none
+dur p0 x62 none
+dur p0 x63 x
+dur p1 x61 none
+dur p1 x62 none
+dur p1 x63 none
+remove p0 x63 ok
+dur p0 x61 none
+dur p0 x62 none
+dur p0 x63 none
+dur p1 x61 none
+dur p1 x62 none
+dur p1 x63 none
+write 0 6 xdcb64bb5f1e4da65ea894d4c 0 ok
+vis 0 x000000000000dcb64bb5f1e4da65ea894d4c
+dur p0 x61 none
+dur p0 x62 none
+dur p0 x63 none
+dur p1 x61 none
+dur p1 x62 none
+dur p1 x63 none
+write 0 48 x11f6f1e6 0 err blobmissing
+vis 0 x000000000000dcb64bb5f1e4da65ea894d4c00000000000000000000000000000000000000000000000000000000000011f6f1e6
+dur p0 x61 none
+dur p0 x62 none
+dur p0 x63 none
+dur p1 x61 none
+dur p1 x62 none
+dur p1 x63 none
+sync 0 err blobmissing
+dur p0 x61 none
+dur p0 x62 none
+dur p0 x63 none
+dur p1 x61 none
+dur p1 x62 none
+dur p1 x63 none
+drop 0
+crash
+run 1
+disk p0 x61 none
+disk p0 x62 none
+disk p0 x63 none
+disk p1 x61 none
+disk p1 x62 none
+disk p1 x63 none
+part p0 present
+part p1 missing
+end

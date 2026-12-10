@@ -1,0 +1,11 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Items referenced by the extracted code that are not extracted.
+# Each needs a hand-written model with this Lean name.
+alloc.string.String	type std::string::String
+const_hex.encode	fn const_hex::encode: fn(T) -> std::string::String
+core.convert.AsRef	trait std::convert::AsRef
+core.marker.Destruct	trait std::marker::Destruct
+core.marker.Destruct.none	helper: the destructor of a type whose drop runs no code
+core.slice.instAsRefSlice	helper: the hand model of impl AsRef<[T]> for [T], the elements. [T; N] and Vec<T> are Array T in Lean too, with impls of AsRef<[T]> of their own
+instance <&[u8] as std::convert::AsRef<[u8]>>	impl <&T as std::convert::AsRef<U>>
+instance <[u8] as std::convert::AsRef<[u8]>>	impl <[T] as std::convert::AsRef<[T]>>

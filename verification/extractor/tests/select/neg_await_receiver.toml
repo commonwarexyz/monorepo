@@ -1,0 +1,3 @@
+roots = ["select_cases::neg_await_receiver::f", "select_cases::common::Loud::Drop"]
+cells = ["core::sync::atomic::* | test"]
+unwind_edges = ["select_cases::neg_await_receiver::*"]

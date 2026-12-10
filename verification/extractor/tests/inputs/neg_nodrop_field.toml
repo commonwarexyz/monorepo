@@ -1,0 +1,1 @@
+no_drop = ["neg_nodrop_field::Holder | test: claims its drop runs no code"]

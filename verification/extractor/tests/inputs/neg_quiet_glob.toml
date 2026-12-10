@@ -1,0 +1,1 @@
+quiet_drop = ["neg_quiet_glob::ext::* | test"]

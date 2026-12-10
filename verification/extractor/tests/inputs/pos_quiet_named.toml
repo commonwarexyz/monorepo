@@ -1,0 +1,1 @@
+quiet_drop = ["pos_quiet_named::ext::Buf | releases memory only | destructors: pos_quiet_named::ext::Buf"]

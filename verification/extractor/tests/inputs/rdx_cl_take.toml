@@ -1,0 +1,3 @@
+cells = ["core::cell::RefCell | test", "core::cell::Ref | test", "core::cell::RefMut | test"]
+drop_models = ["core::cell::RefMut | test | destructors: core::cell::BorrowRefMut", "core::cell::Ref | test | destructors: core::cell::BorrowRef"]
+sync_lent = ["rdx_cl_take::TakeCleanup::disarm", "rdx_cl_take::take"]

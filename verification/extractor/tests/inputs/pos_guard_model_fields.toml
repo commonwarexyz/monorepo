@@ -1,0 +1,1 @@
+drop_models = ["pos_guard_model_fields::ext::Guard | test | destructors: dyn core::future::future::Future, pos_guard_model_fields::ext::Guard"]
