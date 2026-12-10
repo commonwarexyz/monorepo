@@ -299,9 +299,6 @@ trait Mode: Send + Sync {
     /// Returns the public key type of this configuration.
     fn key_type(&self) -> TypeId;
 
-    /// Returns the keyed [Suite] that names no version for this configuration.
-    fn keyed_suite(&self) -> Suite;
-
     /// Encoded size of the `Syn` of this configuration.
     fn syn_size(&self) -> usize;
 
@@ -400,13 +397,6 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 
     fn key_type(&self) -> TypeId {
         TypeId::of::<S::PublicKey>()
-    }
-
-    fn keyed_suite(&self) -> Suite {
-        Suite {
-            id: Id::of::<S::PublicKey, K>(),
-            kind: Kind::Keyed { version: None },
-        }
     }
 
     fn syn_size(&self) -> usize {
@@ -717,19 +707,6 @@ impl<N: Array> Sake<N> {
                 Version::V0 | Version::V1 => None,
             },
         }
-    }
-
-    /// Returns the keyed suite naming no version when this handshake holds a single configuration
-    /// and `name` decodes as a public key of that configuration.
-    ///
-    /// Returns `None` when the handshake holds zero or multiple configurations, or when `name` is
-    /// not the encoding of a key of that configuration.
-    pub fn default_suite(&self, name: &N) -> Option<Suite> {
-        let [(_, mode)] = self.modes.as_slice() else {
-            return None;
-        };
-        mode.decode_key(&name.encode()).ok()?;
-        Some(mode.keyed_suite())
     }
 }
 

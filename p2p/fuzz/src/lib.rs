@@ -231,6 +231,7 @@ impl NetworkScheme for Discovery {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer.topo.base_port).into(),
+                commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
             )]
         } else {
             Vec::new()

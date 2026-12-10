@@ -213,10 +213,6 @@ where
         verified
     }
 
-    fn default_suite(&self, name: &U::Name) -> Option<U::Suite> {
-        self.recorded.inner.default_suite(name)
-    }
-
     fn is_keyed(&self, name: &U::Name, suite: &U::Suite) -> bool {
         self.recorded.inner.is_keyed(name, suite)
     }
@@ -330,7 +326,7 @@ fn launch<U>(
     world: &World,
     upgrader: U,
     port: u16,
-    bootstrapper: (Name, SocketAddr),
+    bootstrapper: (Name, SocketAddr, U::Suite),
 ) -> (OracleOf<U>, Vec<Handle<()>>)
 where
     U: discovery::Upgrader<Name = Name>,
@@ -344,7 +340,7 @@ where
         NAMESPACE,
         address,
         address,
-        vec![(bootstrapper.0, bootstrapper.1.into())],
+        vec![(bootstrapper.0, bootstrapper.1.into(), bootstrapper.2)],
         NZUsize!(8),
         MAX_MESSAGE_SIZE,
         NZUsize!(1_000),
@@ -390,11 +386,10 @@ fn start(
     index: usize,
     set: u64,
 ) {
-    let bootstrapper = if index == 0 { 1 } else { 0 };
-    let bootstrapper = (
-        peers[bootstrapper].name.clone(),
-        peers[bootstrapper].address(),
-    );
+    let bootstrapper_index = if index == 0 { 1 } else { 0 };
+    let bootstrapper_name = peers[bootstrapper_index].name.clone();
+    let bootstrapper_addr = peers[bootstrapper_index].address();
+    let bootstrapper_pq = post_quantum_suite(peers[bootstrapper_index].key.public_key());
     let peer = &mut peers[index];
     peer.set = set;
     peer.port = port(set, index);
@@ -419,6 +414,11 @@ fn start(
                 failed: Default::default(),
                 verified: world.stock_verified.clone(),
             };
+            let bootstrapper = (
+                bootstrapper_name,
+                bootstrapper_addr,
+                Suite::keyed::<Name, _>(sake::X25519),
+            );
             let (oracle, tasks) = launch(context, world, upgrader, peer.port, bootstrapper);
             (Manager::Stock(oracle), tasks)
         }
@@ -433,6 +433,12 @@ fn start(
                 failed: world.failed.clone(),
                 verified: world.verified.clone(),
             };
+            let bootstrapper_suite = if set >= 7 {
+                bootstrapper_pq
+            } else {
+                legacy_suite()
+            };
+            let bootstrapper = (bootstrapper_name, bootstrapper_addr, bootstrapper_suite);
             let (oracle, tasks) = launch(context, world, upgrader, peer.port, bootstrapper);
             (Manager::Multi(oracle), tasks)
         }
@@ -1069,20 +1075,11 @@ fn staged_rollout_keeps_peers_connected() {
         check_opened(&context, &peers, &opened, behind);
         one_connection(&world, &peers);
 
-        // Stage 5: the joiner starts on Multi with its ML-DSA-65 configuration alone. Until it
-        // registers a peer set, no suite reaches its bootstrapper, so it dials nobody.
+        // Stage 5: the joiner starts on Multi with its ML-DSA-65 configuration alone and
+        // bootstraps from peer 0 under peer 0's post-quantum suite. Every peer registers set 7,
+        // which names the joiner. The joiner reaches every peer, and no other connection opens.
         let ((since, _), opened) = (log(), received(&context, &peers, "greeting"));
-        let dials = world.dialed.lock().len();
         start(&context, &world, &mut peers, 6, 7);
-        context.sleep(GOSSIP * 2).await;
-        assert_eq!(
-            world.dialed.lock().len(),
-            dials,
-            "the joiner must not dial before a peer set names its bootstrapper"
-        );
-
-        // Every peer registers set 7, which names the joiner. The joiner reaches every peer, and
-        // no other connection opens.
         let joiner = |local: usize, peer: usize| local == 6 || peer == 6;
         track(&mut peers, 0..7, 7);
         settle(&context, &world, &peers, 8).await;

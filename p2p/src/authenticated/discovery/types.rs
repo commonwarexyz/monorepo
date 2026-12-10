@@ -752,21 +752,19 @@ impl<N: Array, S: 'static, G: Encode + 'static> Myself<N, S, G> {
         })
     }
 
-    /// Signs a named [NamedInfo] with the local key of the configuration `suite` selects,
-    /// returning both the raw typed signature and the encoded [NamedInfo].
-    fn sign_named(&self, suite: &S) -> Option<(NamedInfo<N>, G, Vec<u8>, IoBuf)> {
+    /// Signs a named [NamedInfo] with the local key of the configuration `suite` selects.
+    fn sign_named(&self, suite: &S) -> Option<NamedInfo<N>> {
         let scheme = self.keys.scheme(suite)?;
         let namespace = named_namespace(&self.namespace);
         let message = NamedInfo::payload(&self.public_key, &self.ingress, self.timestamp, scheme);
         let signature = self.keys.sign(suite, &namespace, message.as_ref())?;
-        let info = NamedInfo {
+        Some(NamedInfo {
             ingress: self.ingress.clone(),
             timestamp: self.timestamp,
             public_key: self.public_key.clone(),
             scheme,
             signature: signature.encode().into(),
-        };
-        Some((info, signature, namespace, message))
+        })
     }
 
     /// Returns the local greeting record signed for a connection under `suite`, or `None` if no
@@ -775,28 +773,17 @@ impl<N: Array, S: 'static, G: Encode + 'static> Myself<N, S, G> {
         if self.keys.local_is_keyed(suite) {
             self.sign_keyed(suite).map(Signed::Keyed)
         } else {
-            self.sign_named(suite).map(|(info, ..)| Signed::Named(info))
+            self.sign_named(suite).map(Signed::Named)
         }
     }
 
-    /// Returns the local record signed for `suite` if it verifies under the key `suite` gives the
-    /// local name, as every peer that registers `suite` for the local node checks.
+    /// Returns the local record signed for `suite`, or `None` if no local signing key or scheme
+    /// byte is available for the suite.
     pub fn attest(&self, suite: &S) -> Option<Signed<N, G>> {
         if self.keys.is_keyed(&self.public_key, suite) {
-            self.sign_keyed(suite)
-                .filter(|info| info.verify(self.keys.as_ref(), suite, &self.namespace))
-                .map(Signed::Keyed)
+            self.sign_keyed(suite).map(Signed::Keyed)
         } else {
-            let (info, signature, namespace, message) = self.sign_named(suite)?;
-            self.keys
-                .verify(
-                    &self.public_key,
-                    suite,
-                    &namespace,
-                    message.as_ref(),
-                    &signature,
-                )
-                .then_some(Signed::Named(info))
+            self.sign_named(suite).map(Signed::Named)
         }
     }
 
@@ -1006,9 +993,9 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// Validate a `NamedPeers` message.
     ///
     /// Legacy `keyed` entries must verify under the key each peer's name is. Each `named` entry
-    /// is checked against all currently tracked named suites for `(public_key, scheme)`: entries
-    /// matching no tracked suite are skipped, while entries matching at least one suite must
-    /// verify under at least one of them or the whole message is rejected.
+    /// is checked against the tracked named suite for `(public_key, scheme)`: entries matching no
+    /// tracked suite are skipped, while an entry matching a tracked suite must verify under it or
+    /// the whole message is rejected.
     #[allow(clippy::type_complexity)]
     pub fn validate_named_peers(
         &self,
@@ -1045,22 +1032,15 @@ impl<U: Upgrader> InfoVerifier<U> {
         let mut verified = Vec::new();
         for info in peers.named {
             self.check(clock, &info.public_key, info.timestamp)?;
-            let candidates = self.matching_suites(&info.public_key, info.scheme);
-            if candidates.is_empty() {
+            let Some(suite) = self.matching_suite(&info.public_key, info.scheme) else {
                 continue;
-            }
+            };
             let message =
                 NamedInfo::payload(&info.public_key, &info.ingress, info.timestamp, info.scheme);
-            let mut matched = false;
-            for suite in candidates {
-                if self.verify_named_with_suite(&info, &suite, message.as_ref()) {
-                    verified.push((Signed::Named(info.clone()), suite));
-                    matched = true;
-                }
-            }
-            if !matched {
+            if !self.verify_named_with_suite(&info, &suite, message.as_ref()) {
                 return Err(Error::InvalidSignature);
             }
+            verified.push((Signed::Named(info), suite));
         }
         Ok((peers.keyed, verified))
     }
@@ -1109,22 +1089,16 @@ impl<U: Upgrader> InfoVerifier<U> {
         Ok(())
     }
 
-    /// Returns currently tracked named suites for `(peer, scheme)`, newest set first.
-    fn matching_suites(&self, peer: &U::Name, scheme: u8) -> Vec<U::Suite>
+    /// Returns the tracked named suite for `(peer, scheme)`, newest set first.
+    fn matching_suite(&self, peer: &U::Name, scheme: u8) -> Option<U::Suite>
     where
         U::Suite: Clone,
     {
         let known = self.known.read();
         known
-            .get(peer)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|(s, _)| *s == scheme)
-                    .map(|(_, suite)| suite.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+            .get(peer)?
+            .iter()
+            .find_map(|(s, suite)| (*s == scheme).then(|| suite.clone()))
     }
 
     /// Checks that the information is not about the verifier and is not from the future.

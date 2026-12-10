@@ -73,12 +73,23 @@ impl NetworkConfig {
         Ok(())
     }
 
-    /// Dial addresses for every peer except `local`.
-    pub fn bootstrappers(&self, local: &PublicKey) -> Vec<(PublicKey, commonware_p2p::Ingress)> {
+    /// Dial addresses and suites for every peer except `local`.
+    pub fn bootstrappers(
+        &self,
+        local: &PublicKey,
+    ) -> Vec<
+        commonware_p2p::authenticated::discovery::Bootstrapper<
+            PublicKey,
+            commonware_stream::SakeCupsSuite,
+        >,
+    > {
+        let suite = commonware_stream::SakeCupsSuite::keyed::<PublicKey, _>(
+            commonware_stream::sake::X25519,
+        );
         self.peers
             .iter()
             .filter(|peer| &peer.public_key != local)
-            .map(|peer| (peer.public_key.clone(), peer.dial.into()))
+            .map(|peer| (peer.public_key.clone(), peer.dial.into(), suite.clone()))
             .collect()
     }
 }

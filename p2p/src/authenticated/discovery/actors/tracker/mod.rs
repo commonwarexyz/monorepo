@@ -29,9 +29,8 @@ pub struct Config<N: Array, S, G> {
     /// Shared map of tracked named suites per peer, read by peer actors when verifying
     /// incoming named address records.
     pub known: KnownSuites<N, S>,
-    /// Each bootstrapper with its configured address and the suite that follows from its name,
-    /// if one does.
-    pub bootstrappers: Vec<(N, Ingress, Option<S>)>,
+    /// Each bootstrapper with its configured address and fallback suite.
+    pub bootstrappers: Vec<(N, Ingress, S)>,
     pub allow_private_ips: bool,
     pub allow_dns: bool,
     pub mailbox_size: NonZeroUsize,

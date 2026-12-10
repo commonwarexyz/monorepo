@@ -97,7 +97,7 @@ where
         let persistent_peers = Set::from_iter_dedup(
             cfg.bootstrappers
                 .iter()
-                .map(|(peer, _)| peer.clone())
+                .map(|(peer, _, _)| peer.clone())
                 .filter(|peer| peer != &local),
         )
         .len();
@@ -121,25 +121,12 @@ where
             ip_namespace,
         );
 
-        // A bootstrapper that no tracked peer set names is reached under the suite that follows
-        // from its name. One whose name gives none waits for a peer set that names it.
-        let bootstrappers = cfg
-            .bootstrappers
-            .iter()
-            .map(|(peer, ingress)| {
-                (
-                    peer.clone(),
-                    ingress.clone(),
-                    cfg.handshake.default_suite(peer),
-                )
-            })
-            .collect();
         let (tracker, tracker_mailbox, oracle) = tracker::Actor::new(
             context.child("tracker"),
             tracker::Config {
                 myself,
                 known: info_verifier.known(),
-                bootstrappers,
+                bootstrappers: cfg.bootstrappers.clone(),
                 allow_private_ips: cfg.allow_private_ips,
                 allow_dns: cfg.allow_dns,
                 mailbox_size: cfg.mailbox_size,
@@ -431,10 +418,10 @@ mod tests {
         });
     }
 
-    /// Checks that a stock network reaches a bootstrapper that no tracked peer set names under the
-    /// suite the handshake gives its name: the keyed suite.
+    /// Checks that a network reaches a bootstrapper that no tracked peer set names under its
+    /// configured suite.
     #[test]
-    fn test_bootstrapper_suite_follows_from_its_name() {
+    fn test_bootstrapper_uses_configured_suite() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let boot = PrivateKey::from_seed(1).public_key();
             let address = SocketAddr::from(([127, 0, 0, 1], 7000));

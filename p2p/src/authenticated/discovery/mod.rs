@@ -28,19 +28,11 @@
 //! set, so two peers that register a new suite at different times stay connected.
 //!
 //! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
-//! follows from each peer's name ([`Keyed`]). A bootstrapper that no tracked set names is reached
-//! under the suite the handshake gives its name ([`Records::default_suite`]). On a
-//! [`SakeCups`](commonware_stream::SakeCups) network whose peers are named by their keys (the name
-//! type is the key type), both give the suite that says the peer holds the key it is named by. A
-//! handshake whose names select no suite, such as `sake::Multi`, reaches a bootstrapper only while
-//! a tracked set names it.
-//!
-//! The suite a handshake gives a name takes the name for a key. A set that registers another
-//! suite for a bootstrapper refutes it for good, unless both suites give the bootstrapper the key
-//! its name is. That bootstrapper is then reached only while a tracked set names it. Before a set
-//! names it, a label of the type of a key cannot be told from a key. On a network with such
-//! labels, track a set that names each bootstrapper before each start of the [Network]. A set
-//! tracked before the start applies before any connection.
+//! follows from each peer's name ([`Keyed`]). Each entry in [`Config::bootstrappers`] carries an
+//! explicit suite used whenever no tracked peer set names that bootstrapper. Any tracked peer set
+//! overrides the bootstrapper's configured suite while active, and evicting the last set that
+//! names it restores the bootstrapper's configured suite. Every suite registered in a peer set or
+//! bootstrapper list must be configured on the local handshake.
 //!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic. When a
@@ -66,11 +58,11 @@
 //! scheme byte ([`Records::scheme`]) and a length-prefixed signature over the peer name, address,
 //! timestamp, and scheme byte in a domain-separated namespace. Because the wire encoding is
 //! self-delimited, a receiver decodes named greetings and gossip without consulting peer sets and
-//! verifies each record against the tracked suites it holds for that `(name, scheme)` pair. A
+//! verifies each record against the tracked suite it holds for that `(name, scheme)` pair. A
 //! record whose `(name, scheme)` matches no tracked suite is skipped so peer-set skew does not
-//! drop other records in the same message. Assigning a fresh scheme byte across a whole new peer
-//! set separates its records from stale records of an evicted set; a fresh scheme byte must be
-//! shared across all peers in that set rather than applied to a single rotated peer alone.
+//! drop other records in the same message. Each active named suite for a peer uses a distinct
+//! scheme byte; assigning a fresh scheme byte across a whole new peer set separates its records
+//! from stale records of an evicted set.
 //!
 //! ## Discovery
 //!
@@ -92,8 +84,7 @@
 //!   `Info` with the one timestamp it takes when it starts, so the peer attested again since.
 //!   One node at a time holds a name, with every key of that name. If the peer no longer signs
 //!   under that suite, the bit stays '0' while the newer `Info` is held, and peers answer it with
-//!   the `Info` already held. A peer under a suite the sender's handshake cannot read is marked
-//!   '1', as no `Info` under it would be of use.
+//!   the `Info` already held.
 //!
 //! Even if a peer has some knowledge of the address of a peer in the set, if they fail to dial that
 //! peer a (configurable) number of times, they will assume that information is stale and mark it as
@@ -155,9 +146,9 @@
 //!   key, and dropped if there is none.
 //! - `Payload::NamedPeers` holds legacy `keyed` entries alongside self-delimited `named` entries.
 //!   Keyed entries are verified like `Payload::Peers`. Each named entry is checked against the
-//!   receiver's currently tracked named suites for `(public_key, scheme)`: an entry whose
-//!   `(public_key, scheme)` matches no tracked suite is skipped, while one that matches at least
-//!   one tracked suite must verify under at least one of them or the connection is closed.
+//!   receiver's currently tracked named suite for `(public_key, scheme)`: an entry whose
+//!   `(public_key, scheme)` matches no tracked suite is skipped, while one that matches a tracked
+//!   suite must verify under it or the connection is closed.
 //!
 //! A node answers with `Payload::Peers` whenever every record of the reply allows it, so a network
 //! that registers no named suites exchanges the bytes it always has.
@@ -173,16 +164,14 @@
 //! strictly newer than that of the record held under the suite of the connection.
 //!
 //! To initiate the discovery process, a peer needs a list of `bootstrappers` (defined in
-//! [Config]): known peer names and their corresponding socket addresses. The peer attempts
-//! to dial these bootstrappers, performs the handshake, sends its own `Info`, and then sends a
-//! `BitVec` for the relevant peer set(s) (initially only knowing its own address, marked as '1').
-//! It then waits for responses, learning about other peers through the `Payload::Peers` and
-//! `Payload::NamedPeers` messages received. Bootstrapper information is persisted, and connections
-//! to them are maintained even if they aren't part of any tracked peer sets, as long as the
-//! handshake gives their names a suite ([`Records::default_suite`]) that no peer set has refuted. A
-//! bootstrapper without such a suite is dialed and accepted only while a tracked set names it,
-//! under that set's suite, at its configured address until a record of it is held. Different peers
-//! can have different bootstrapper lists.
+//! [Config]): known peer names, their ingress addresses, and the suite used to reach each one when
+//! no tracked peer set names it. The peer attempts to dial these bootstrappers, performs the
+//! handshake, sends its own `Info`, and then sends a `BitVec` for the relevant peer set(s)
+//! (initially only knowing its own address, marked as '1'). It then waits for responses, learning
+//! about other peers through the `Payload::Peers` and `Payload::NamedPeers` messages received.
+//! Bootstrapper information is persisted, and connections to them are maintained even if they
+//! aren't part of any tracked peer sets, under their configured suite (or the suite of any tracked
+//! peer set naming them while active). Different peers can have different bootstrapper lists.
 //!
 //! _Note: If a peer (listener) receives a connection request from another peer (dialer) that
 //! belongs to a tracked peer set, the listener will accept the connection, even if the
@@ -269,7 +258,7 @@
 //! use commonware_p2p::{authenticated::discovery::{self, Network}, Ingress, Manager, Sender, Recipients};
 //! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
-//! use commonware_stream::{cups::{self, Cups}, sake::{self, Sake}};
+//! use commonware_stream::{SakeCupsSuite, cups::{self, Cups}, sake::{self, Sake}};
 //! use commonware_utils::{ordered::Set, NZU32, NZUsize};
 //! use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 //!
@@ -294,7 +283,8 @@
 //! //
 //! // In production, it is likely that the address of bootstrappers will be some public address.
 //! let bootstrapper_addr: Ingress = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3001).into();
-//! let bootstrappers = vec![(peer1.clone(), bootstrapper_addr)];
+//! let bootstrapper_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519);
+//! let bootstrappers = vec![(peer1.clone(), bootstrapper_addr, bootstrapper_suite)];
 //!
 //! // Configure namespace
 //! //
@@ -411,13 +401,6 @@ pub trait Records<N: Array, S>: Clone + Send + Sync + 'static {
         signature: &Self::Signature,
     ) -> bool;
 
-    /// Returns the suite that follows from the name of a peer, if one does.
-    ///
-    /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
-    /// not at all while there is none. It stops for good once a peer set registers another suite
-    /// for the bootstrapper, unless both suites give it the key its name is.
-    fn default_suite(&self, name: &N) -> Option<S>;
-
     /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of
     /// the name's own type.
     ///
@@ -497,10 +480,6 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
         Self::verify(self, name, suite, namespace, message, signature)
     }
 
-    fn default_suite(&self, name: &N) -> Option<sake::Suite> {
-        Self::default_suite(self, name)
-    }
-
     fn is_keyed(&self, name: &N, suite: &sake::Suite) -> bool {
         Self::is_keyed(self, name, suite)
     }
@@ -562,11 +541,6 @@ where
     ) -> bool {
         self.handshake
             .verify(name, &suite.handshake, namespace, message, signature)
-    }
-
-    /// Returns the suite of the handshake that follows from the name, with no record version.
-    fn default_suite(&self, name: &H::Name) -> Option<cups::Suite<H::Suite>> {
-        self.handshake.default_suite(name).map(cups::Suite::new)
     }
 
     fn is_keyed(&self, name: &H::Name, suite: &cups::Suite<H::Suite>) -> bool {
@@ -3067,63 +3041,6 @@ mod tests {
     }
 
     /// Checks the suite each handshake gives a peer from its name alone. A single-configuration
-    /// [Sake] gives the keyed suite that names no version to a name that is a key of its signer's
-    /// type and nothing to another name, [Cups] adds no record version, and a multi-configuration
-    /// [Sake] gives nothing. For single-configuration [SakeCups] the suite is the one [Keyed]
-    /// gives.
-    #[test]
-    fn test_suite_follows_from_the_name() {
-        let signer = ed25519::PrivateKey::from_seed(0);
-
-        // A stock upgrader gives every Ed25519 name the suite Keyed gives it.
-        let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
-        for seed in 0..4 {
-            let name = ed25519::PrivateKey::from_seed(seed).public_key();
-            assert_eq!(
-                Records::default_suite(&stock, &name),
-                Some(<SakeCupsSuite as Keyed<_>>::keyed(&name))
-            );
-            assert_eq!(
-                Records::default_suite(&stock.handshake, &name),
-                Some(sake::Suite::keyed::<ed25519::PublicKey, _>(
-                    sake::X25519,
-                    None
-                ))
-            );
-        }
-
-        // A secp256r1 name is not the encoding of an Ed25519 key, so it gives no suite.
-        let name = standard::PrivateKey::from_seed(0).public_key();
-        let labeled = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                name.clone(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer.clone(), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
-        );
-        assert_eq!(Records::default_suite(&labeled.handshake, &name), None);
-        assert_eq!(Records::default_suite(&labeled, &name), None);
-
-        // A name alone selects no configuration when multiple configurations are added.
-        let multi = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer.clone(), sake::X25519, sake::Version::V1)
-            .with(Secp256r1::from_seed(0), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
-        );
-        assert_eq!(Records::default_suite(&multi, &signer.public_key()), None);
-        assert_eq!(
-            Records::default_suite(&multi.handshake, &signer.public_key()),
-            None
-        );
-    }
-
     /// Checks which suites give a peer the key its name is. Under [Sake] a keyed suite does at
     /// any version, and so does a label for the name's own key. A label for another key does not,
     /// and no suite does when names are not of the type of the signer's keys, although the two
@@ -3156,8 +3073,8 @@ mod tests {
         assert!(Records::is_keyed(&stock, &name, &suite(keyed)));
         assert!(!Records::is_keyed(&stock, &name, &suite(labeled(&other))));
 
-        // Names are of another type than the signer's keys. The name gives a suite, but the key
-        // that suite gives is not the name.
+        // Names are of another type than the signer's keys, so even a keyed suite whose key
+        // encodes alike does not give the name as the key.
         let key = recoverable::PrivateKey::from_seed(0);
         let wide = standard::PublicKey::decode(key.public_key().encode()).unwrap();
         let typed = Sake::new(
@@ -3167,7 +3084,6 @@ mod tests {
         )
         .with(key, sake::X25519, sake::Version::V1);
         let keyed = sake::Suite::keyed::<recoverable::PublicKey, _>(sake::X25519, None);
-        assert_eq!(Records::default_suite(&typed, &wide), Some(keyed.clone()));
         assert!(!Records::is_keyed(&typed, &wide, &keyed));
 
         // A handshake of several configurations, under Cups.
@@ -3281,7 +3197,11 @@ mod tests {
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {
-                    vec![(names[0].clone(), local_address(BASE_PORT).into())]
+                    vec![(
+                        names[0].clone(),
+                        local_address(BASE_PORT).into(),
+                        SakeCupsSuite::named(keys[0].public_key(), sake::X25519, 0),
+                    )]
                 };
                 let port = BASE_PORT + u16::try_from(i).unwrap();
                 let handshake = Sake::new(
@@ -3423,7 +3343,11 @@ mod tests {
             let bootstrappers = if i == 0 {
                 Vec::new()
             } else {
-                vec![(names[0].clone(), self.address(0).into())]
+                vec![(
+                    names[0].clone(),
+                    self.address(0).into(),
+                    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
+                )]
             };
             let mut config = Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(handshake, cups::Version::V1),
@@ -3672,63 +3596,6 @@ mod tests {
         });
     }
 
-    /// Returns the value of the gauge that records when the peer of test index `index` last
-    /// connected to `peer`, from `metrics`.
-    fn connected_at(metrics: &str, index: usize, peer: &ed25519::PublicKey) -> Option<String> {
-        let (index, peer) = (format!("index=\"{index}\""), format!("peer=\"{peer}\""));
-        metrics
-            .lines()
-            .find(|line| {
-                line.contains("directory_connected")
-                    && line.contains(&index)
-                    && line.contains(&peer)
-            })
-            .and_then(|line| line.split_whitespace().last())
-            .map(str::to_string)
-    }
-
-    /// Checks that a peer never asks for a record under a suite its handshake has no
-    /// configuration for. Three peers register the same sets: one where all are named by their
-    /// Ed25519 keys, and a later one where the third is a label for its secp256r1 key, a
-    /// configuration the second peer lacks. The second stays connected to the first over many
-    /// gossip rounds that ask about the later set, so it never gets a record it cannot read.
-    #[test_traced]
-    fn test_unconfigured_suite_is_never_asked_for() {
-        deterministic::Runner::timed(Duration::from_secs(300)).start(|context| async move {
-            let peers = MultiPeers::new(3, 4300);
-            let names = peers.names();
-            let mut later = peers.ed25519_set();
-            let labeled = peers.secp256r1_set().get_value(&names[2]).unwrap().clone();
-            *later.get_value_mut(&names[2]).unwrap() = labeled;
-
-            // The first peer bootstraps the others, and the second lacks secp256r1.
-            let mut nodes = Vec::new();
-            for i in 0..names.len() {
-                let handshake = peers.handshake(i, i != 1);
-                let (mut oracle, receiver) = peers.start_with(
-                    &context,
-                    i,
-                    handshake,
-                    peers.address(i),
-                    NZUsize!(4),
-                    Arc::default(),
-                );
-                oracle.track_suites(0, peers.ed25519_set());
-                oracle.track_suites(1, later.clone());
-                nodes.push((oracle, receiver));
-            }
-            for (i, (_, receiver)) in nodes.iter_mut().enumerate() {
-                hear_from(receiver, &others(&names, i), 0).await;
-            }
-
-            // The connection of the second peer to the first lasts through many gossip rounds.
-            let before = connected_at(&context.encode(), 1, &names[0]);
-            assert!(before.is_some());
-            context.sleep(Duration::from_secs(30)).await;
-            assert_eq!(connected_at(&context.encode(), 1, &names[0]), before);
-        });
-    }
-
     /// Checks that peers named by a plain non-key [Array] type discover each other through a
     /// bootstrapper and exchange messages over [Sake].
     #[test_traced]
@@ -3760,7 +3627,11 @@ mod tests {
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {
-                    vec![(names[0].clone(), local_address(BASE_PORT).into())]
+                    vec![(
+                        names[0].clone(),
+                        local_address(BASE_PORT).into(),
+                        SakeCupsSuite::named(keys[0].public_key(), sake::X25519, 0),
+                    )]
                 };
                 let port = BASE_PORT + u16::try_from(i).unwrap();
                 let handshake = Sake::new(

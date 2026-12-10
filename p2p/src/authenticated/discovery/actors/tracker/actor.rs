@@ -439,7 +439,7 @@ mod tests {
     fn default_test_config<C: Signer, S: 'static>(
         context: &impl Clock,
         signer: C,
-        bootstrappers: Vec<(C::PublicKey, Ingress, Option<S>)>,
+        bootstrappers: Vec<(C::PublicKey, Ingress, S)>,
     ) -> Config<C::PublicKey, S, C::Signature> {
         Config {
             myself: Myself::keyed(
@@ -634,7 +634,7 @@ mod tests {
             let cfg_with_boot = default_test_config(
                 &context,
                 PrivateKey::from_seed(0),
-                vec![(boot_pk.clone(), boot_addr.into(), Some(()))],
+                vec![(boot_pk.clone(), boot_addr.into(), ())],
             );
             let TestHarness {
                 mailbox: new_mailbox,
@@ -1248,7 +1248,7 @@ mod tests {
             let cfg_initial = default_test_config(
                 &context,
                 PrivateKey::from_seed(0),
-                vec![(boot_pk.clone(), boot_addr.into(), Some(()))],
+                vec![(boot_pk.clone(), boot_addr.into(), ())],
             );
             let TestHarness { mailbox, .. } = setup_actor(context.child("actor"), cfg_initial);
 
@@ -1363,7 +1363,7 @@ mod tests {
             let cfg_initial = default_test_config(
                 &context,
                 PrivateKey::from_seed(0),
-                vec![(boot_pk.clone(), boot_addr.into(), Some(()))],
+                vec![(boot_pk.clone(), boot_addr.into(), ())],
             );
 
             let TestHarness { mailbox, .. } = setup_actor(context.child("actor"), cfg_initial);
@@ -1698,7 +1698,7 @@ mod tests {
             let cfg = default_test_config(
                 &context,
                 signer,
-                vec![(boot_pk.clone(), boot_addr.into(), Some(0))],
+                vec![(boot_pk.clone(), boot_addr.into(), 0)],
             );
             let (mailbox, mut oracle) = setup_suites(context.child("actor"), cfg);
 

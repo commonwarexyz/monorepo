@@ -489,10 +489,6 @@ impl Mode for Counting {
         self.inner.key_type()
     }
 
-    fn keyed_suite(&self) -> Suite {
-        self.inner.keyed_suite()
-    }
-
     fn syn_size(&self) -> usize {
         self.inner.syn_size()
     }

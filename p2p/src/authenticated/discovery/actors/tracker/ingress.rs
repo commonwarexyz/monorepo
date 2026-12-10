@@ -458,10 +458,8 @@ impl<N: Array, S: Suite> Oracle<N, S> {
     ///   set 5 evicted      a connection made under A is closed
     /// ```
     ///
-    /// A bootstrapper that no tracked peer set names is reached under the suite the handshake gives
-    /// its name ([Records::default_suite](crate::authenticated::discovery::Records::default_suite)), and not at
-    /// all if it gives none. A peer set that registers another suite for a bootstrapper ends that
-    /// for good, unless both suites give the bootstrapper the key its name is.
+    /// Any tracked peer set overrides a bootstrapper's configured suite while active. Evicting the
+    /// last set that names a bootstrapper restores its configured suite.
     ///
     /// A peer's address records are verified under the key its suite gives it, as its
     /// connections are. A record learned for a peer is kept while a tracked set registers the
