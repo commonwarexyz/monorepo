@@ -1315,7 +1315,7 @@ impl Local {
     }
 
     /// This pool worker's run queue. Panics on a dedicated worker.
-    pub const fn ready(&self) -> &Ready {
+    const fn ready(&self) -> &Ready {
         &self
             .seat
             .as_ref()

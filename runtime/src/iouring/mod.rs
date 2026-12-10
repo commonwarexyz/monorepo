@@ -70,11 +70,14 @@
 //! Open workers never refuse I/O or limit how much network I/O is in flight. A
 //! network request is submitted to the kernel as soon as its worker's
 //! submission queue has room and waits there for its socket, so a receive
-//! waiting on its peer cannot hold back the send that answers it. A network
-//! request whose deadline passes, and a network request or read whose future is
-//! dropped or whose worker closes before staging, end without reaching the
-//! kernel. Each worker keeps at most [`Config::with_storage_queue_depth`]
-//! storage requests in flight, and further ones wait on the worker in order.
+//! waiting on its peer cannot hold back the send that answers it. An unstaged
+//! network request ends without reaching the kernel once its worker finds its
+//! deadline due. An unstaged network request or read ends the same way once
+//! its worker handles the drop of its future or closes. The worker finds
+//! deadlines due in whole timer ticks and learns of a drop on another worker
+//! from a message, so it can still stage a request shortly after either. Each
+//! worker keeps at most [`Config::with_storage_queue_depth`] storage requests
+//! in flight, and further ones wait on the worker in order.
 //! [`Config::with_ring_size`] only bounds how many requests one submission
 //! passes to the kernel. Completions that do not fit in the completion queue
 //! wait in the kernel. A completion the kernel drops fails its worker, and the
