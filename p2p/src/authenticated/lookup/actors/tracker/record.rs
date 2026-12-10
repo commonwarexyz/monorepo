@@ -1,5 +1,7 @@
 use crate::{
-    authenticated::dialing::{ConnectResult, DialStatus, ReserveResult, Sessions, Status},
+    authenticated::dialing::{
+        ConnectResult, DialStatus, ReserveResult, Sessions, Slot, Status, Teardown,
+    },
     types::{self, Ingress},
 };
 use commonware_runtime::Clock;
@@ -29,7 +31,7 @@ pub struct Record<S> {
     /// Suite each tracked peer set registers for the peer, oldest set first.
     suites: Vec<(u64, S)>,
 
-    /// The connection with the peer.
+    /// The connection with the peer and the connection reserved to replace it.
     sessions: Sessions<S>,
 
     /// Number of primary peer sets this peer is part of.
@@ -133,11 +135,25 @@ impl<S: Clone + PartialEq> Record<S> {
         self.sessions.status()
     }
 
-    /// Returns `true` if a reservation under `suite` must wait at `now` for the cooldown of the
-    /// peer's last reservation. A suite preferred over the suite of that reservation does not
-    /// wait, as [Sessions::preferred] describes.
-    pub fn cooling(&self, now: SystemTime, suite: &S) -> bool {
-        now < self.next_reservable_at && !self.sessions.preferred(&self.suites()).contains(suite)
+    /// Return the suites to start a handshake with the peer under at `now`, most preferred
+    /// first.
+    ///
+    /// A peer without a connection may use any suite it is accepted under. A peer whose
+    /// connection runs under another suite than the latest may use any suite preferred over it,
+    /// to replace that connection. For a peer with a connection, nothing is admitted while
+    /// [Self::cooling] is true: [Self::reserve] would turn the replacement down after the
+    /// handshake, when its dialer may already have moved traffic to it.
+    pub fn admitted(&self, now: SystemTime) -> Vec<S> {
+        if !matches!(self.status(), Status::Inert) && self.cooling(now) {
+            return Vec::new();
+        }
+        self.sessions.open(&self.suites()).to_vec()
+    }
+
+    /// Returns `true` if a reservation must wait at `now` for the cooldown of the peer's last
+    /// reservation.
+    pub fn cooling(&self, now: SystemTime) -> bool {
+        now < self.next_reservable_at
     }
 
     /// Increase the count of primary peer sets this peer is part of.
@@ -160,25 +176,30 @@ impl<S: Clone + PartialEq> Record<S> {
         self.secondary_sets = self.secondary_sets.checked_sub(1).unwrap();
     }
 
-    /// Attempt to reserve the peer for connection.
+    /// Attempt to reserve a connection with the peer under `suite` for reservation `id`.
     ///
-    /// Checks that the peer is not ourselves, is currently inert, and that
-    /// `suite` need not wait for the cooldown ([Self::cooling]). On success, computes a jittered
-    /// `next_dial_at` and sets `next_reservable_at` to `now + interval`.
+    /// Checks that the peer is not ourselves, that `suite` is one the peer is accepted under and
+    /// (if it has a connection) may replace it, and that the peer is not waiting for its cooldown
+    /// ([Self::cooling]). On
+    /// success, computes a jittered `next_dial_at` and sets `next_reservable_at` to
+    /// `now + interval`.
     pub fn reserve(
         &mut self,
         context: &mut (impl Rng + Clock),
         interval: Duration,
+        id: u64,
         suite: S,
     ) -> ReserveResult {
-        if matches!(self.address, Address::Myself) || !matches!(self.status(), Status::Inert) {
+        if matches!(self.address, Address::Myself)
+            || !self.sessions.reservable(&self.suites(), &suite)
+        {
             return ReserveResult::Unavailable;
         }
         let now = context.current();
-        if self.cooling(now, &suite) {
+        if self.cooling(now) {
             return ReserveResult::RateLimited;
         }
-        self.sessions.reserve(suite);
+        self.sessions.reserve(id, suite);
         self.next_reservable_at = now.saturating_add_ext(interval);
         self.next_dial_at = self.next_reservable_at.add_jittered(context, interval / 2);
         ReserveResult::Reserved
@@ -186,16 +207,25 @@ impl<S: Clone + PartialEq> Record<S> {
 
     /// Marks the reserved connection as connected.
     ///
-    /// The peer must have the status [Status::Reserved].
+    /// The peer must have the status [Status::Reserved], or the status [Status::Active] with a
+    /// reserved replacement.
     ///
     /// Returns [ConnectResult::Rejected] if the reservation was invalidated.
     pub fn connect(&mut self) -> ConnectResult {
         self.sessions.connect()
     }
 
-    /// Releases any reservation on the peer.
-    pub fn release(&mut self) {
-        self.sessions.release();
+    /// Releases reservation `id`.
+    ///
+    /// Returns `true` if this released the peer's connection, and `false` if it released a
+    /// replacement. A replacement left behind becomes the peer's connection.
+    pub fn release(&mut self, id: u64) -> bool {
+        self.sessions.release(id)
+    }
+
+    /// Returns which connection reservation `id` holds, or `None` if the peer does not hold it.
+    pub fn slot(&self, id: u64) -> Option<Slot> {
+        self.sessions.slot(id)
     }
 
     /// Returns `true` if this peer can be blocked.
@@ -211,9 +241,14 @@ impl<S: Clone + PartialEq> Record<S> {
         !matches!(self.status(), Status::Inert)
     }
 
-    /// Returns `true` when reserved or active connection state should be torn down.
-    pub fn needs_teardown(&self) -> bool {
+    /// Returns whether the peer's connection and its replacement should be torn down.
+    pub fn teardown(&self) -> Teardown {
         self.sessions.teardown(self.eligible())
+    }
+
+    /// Returns `true` when a reserved or active connection should be torn down.
+    pub fn needs_teardown(&self) -> bool {
+        self.teardown().any()
     }
 
     /// Returns the number of primary peer sets this peer is part of.
@@ -246,7 +281,7 @@ impl<S: Clone + PartialEq> Record<S> {
         allow_private_ips: bool,
         allow_dns: bool,
     ) -> DialStatus {
-        if self.status() != Status::Inert || !self.is_outbound_target() {
+        if !self.sessions.available(self.suite()) || !self.is_outbound_target() {
             return DialStatus::Unavailable;
         }
         let ingress = match &self.address {
@@ -257,9 +292,7 @@ impl<S: Clone + PartialEq> Record<S> {
             return DialStatus::Unavailable;
         }
 
-        // A dial runs under the first suite. It waits for the last reservation unless that
-        // suite is preferred over the suite of that reservation.
-        if self.next_dial_at > now && self.sessions.preferred(&self.suites()).is_empty() {
+        if self.next_dial_at > now {
             DialStatus::After(self.next_dial_at)
         } else {
             DialStatus::Now
@@ -271,9 +304,9 @@ impl<S: Clone + PartialEq> Record<S> {
     /// A peer is acceptable if:
     /// - The peer is eligible (in a peer set, not ourselves)
     /// - The source IP matches the expected egress IP for this peer (if not bypass_ip_check)
-    /// - We are not already connected or reserved
+    /// - We are not already connected or reserved, or our connection is replaceable
     pub fn acceptable(&self, source_ip: IpAddr, bypass_ip_check: bool) -> bool {
-        if !self.eligible() || self.status() != Status::Inert {
+        if !self.eligible() || !self.sessions.available(self.suite()) {
             return false;
         }
         if bypass_ip_check {
@@ -405,16 +438,17 @@ mod tests {
     fn test_status_transitions_reserve_connect_release() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<()>::known(test_address());
+            record.register(0, ());
 
             assert_eq!(record.status(), Status::Inert);
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, ()),
+                record.reserve(&mut context, Duration::ZERO, 0, ()),
                 ReserveResult::Reserved
             );
             assert_eq!(record.status(), Status::Reserved);
 
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, ()),
+                record.reserve(&mut context, Duration::ZERO, 0, ()),
                 ReserveResult::Unavailable,
                 "Cannot re-reserve when Reserved"
             );
@@ -424,21 +458,21 @@ mod tests {
             assert_eq!(record.status(), Status::Active);
 
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, ()),
+                record.reserve(&mut context, Duration::ZERO, 0, ()),
                 ReserveResult::Unavailable,
                 "Cannot reserve when Active"
             );
             assert_eq!(record.status(), Status::Active);
 
-            record.release();
+            record.release(0);
             assert_eq!(record.status(), Status::Inert);
 
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, ()),
+                record.reserve(&mut context, Duration::ZERO, 0, ()),
                 ReserveResult::Reserved
             );
             assert_eq!(record.status(), Status::Reserved);
-            record.release();
+            record.release(0);
             assert_eq!(record.status(), Status::Inert);
         });
     }
@@ -447,12 +481,13 @@ mod tests {
     fn test_needs_teardown_after_losing_eligibility() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<()>::known(test_address());
+            record.register(0, ());
             record.increment_primary();
 
             assert!(!record.needs_teardown());
             assert!(!record.is_reserved_or_connected());
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, ()),
+                record.reserve(&mut context, Duration::ZERO, 0, ()),
                 ReserveResult::Reserved
             );
             assert!(!record.needs_teardown());
@@ -466,7 +501,7 @@ mod tests {
             assert!(record.needs_teardown());
             assert!(record.is_reserved_or_connected());
 
-            record.release();
+            record.release(0);
             assert!(!record.needs_teardown());
             assert!(!record.is_reserved_or_connected());
         });
@@ -476,9 +511,10 @@ mod tests {
     fn test_reserved_connect_rejected_after_address_change() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<()>::known(test_address());
+            record.register(0, ());
             record.increment_primary();
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, ()),
+                record.reserve(&mut context, Duration::ZERO, 0, ()),
                 ReserveResult::Reserved
             );
 
@@ -490,7 +526,7 @@ mod tests {
             assert_eq!(record.connect(), ConnectResult::Rejected);
             assert_eq!(record.status(), Status::Reserved);
 
-            record.release();
+            record.release(0);
             assert!(!record.needs_teardown());
         });
     }
@@ -507,8 +543,9 @@ mod tests {
     fn test_connect_when_active_panics() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<()>::known(test_address());
+            record.register(0, ());
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, ()),
+                record.reserve(&mut context, Duration::ZERO, 0, ()),
                 ReserveResult::Reserved
             );
             record.connect();
@@ -520,7 +557,7 @@ mod tests {
     #[should_panic]
     fn test_release_when_inert_panics() {
         let mut record = Record::<()>::known(test_address());
-        record.release();
+        record.release(0);
     }
 
     #[test]
@@ -529,6 +566,7 @@ mod tests {
             assert!(!Record::<()>::myself().deletable());
 
             let mut record = Record::<()>::known(test_address());
+            record.register(0, ());
             assert_eq!(record.primary_sets, 0);
             assert_eq!(record.status(), Status::Inert);
             assert!(record.deletable());
@@ -537,7 +575,7 @@ mod tests {
             assert!(!record.deletable());
 
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, ()),
+                record.reserve(&mut context, Duration::ZERO, 0, ()),
                 ReserveResult::Reserved
             );
             assert!(!record.deletable());
@@ -545,7 +583,7 @@ mod tests {
             record.connect();
             assert!(!record.deletable());
 
-            record.release();
+            record.release(0);
             assert!(!record.deletable());
 
             record.decrement_primary();
@@ -585,14 +623,16 @@ mod tests {
             assert!(!record_not_eligible.acceptable(egress_ip, false));
 
             let mut record_reserved = Record::<()>::known(types::Address::Symmetric(public_socket));
+            record_reserved.register(0, ());
             record_reserved.increment_primary();
-            record_reserved.reserve(&mut context, Duration::ZERO, ());
+            record_reserved.reserve(&mut context, Duration::ZERO, 0, ());
             assert!(!record_reserved.acceptable(egress_ip, false));
 
             let mut record_connected =
                 Record::<()>::known(types::Address::Symmetric(public_socket));
+            record_connected.register(0, ());
             record_connected.increment_primary();
-            record_connected.reserve(&mut context, Duration::ZERO, ());
+            record_connected.reserve(&mut context, Duration::ZERO, 0, ());
             record_connected.connect();
             assert!(!record_connected.acceptable(egress_ip, false));
         });
@@ -615,14 +655,16 @@ mod tests {
             assert!(!record_not_eligible.acceptable(egress_ip, true));
 
             let mut record_reserved = Record::<()>::known(types::Address::Symmetric(public_socket));
+            record_reserved.register(0, ());
             record_reserved.increment_primary();
-            record_reserved.reserve(&mut context, Duration::ZERO, ());
+            record_reserved.reserve(&mut context, Duration::ZERO, 0, ());
             assert!(!record_reserved.acceptable(egress_ip, true));
 
             let mut record_connected =
                 Record::<()>::known(types::Address::Symmetric(public_socket));
+            record_connected.register(0, ());
             record_connected.increment_primary();
-            record_connected.reserve(&mut context, Duration::ZERO, ());
+            record_connected.reserve(&mut context, Duration::ZERO, 0, ());
             record_connected.connect();
             assert!(!record_connected.acceptable(egress_ip, true));
 
@@ -634,16 +676,17 @@ mod tests {
     fn test_reserve_sets_next_dial() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<()>::known(test_address());
+            record.register(0, ());
             record.increment_primary();
             let now = context.current();
             assert_eq!(record.dialable(now, true, true), DialStatus::Now);
 
             let interval = Duration::from_secs(1);
             assert_eq!(
-                record.reserve(&mut context, interval, ()),
+                record.reserve(&mut context, interval, 0, ()),
                 ReserveResult::Reserved
             );
-            record.release();
+            record.release(0);
 
             // Immediately after release, dialable returns After with jittered time.
             let status = record.dialable(now, true, true);
@@ -661,35 +704,33 @@ mod tests {
     fn test_reserve_rate_limited() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<()>::known(test_address());
+            record.register(0, ());
             let interval = Duration::from_secs(5);
 
             assert_eq!(
-                record.reserve(&mut context, interval, ()),
+                record.reserve(&mut context, interval, 0, ()),
                 ReserveResult::Reserved
             );
-            record.release();
+            record.release(0);
 
             // Immediate re-reserve is rate-limited.
             assert_eq!(
-                record.reserve(&mut context, interval, ()),
+                record.reserve(&mut context, interval, 0, ()),
                 ReserveResult::RateLimited
             );
 
             // After interval elapses, reserve succeeds again.
             context.sleep(interval).await;
             assert_eq!(
-                record.reserve(&mut context, interval, ()),
+                record.reserve(&mut context, interval, 0, ()),
                 ReserveResult::Reserved
             );
         });
     }
 
-    /// Checks the rule of [Record::cooling]. After a reservation, a preferred suite reserves at
-    /// once and the peer is dialable under it. The reserved suite, every suite below it, and a
-    /// suite the peer is not accepted under wait. A suite the peer is no longer accepted under
-    /// holds no accepted suite back.
+    /// Checks that every reservation obeys [Record::cooling], including a preferred suite.
     #[test]
-    fn test_preferred_suite_skips_the_cooldown() {
+    fn test_replacement_waits_for_cooldown() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<u8>::known(test_address());
             record.increment_primary();
@@ -699,33 +740,16 @@ mod tests {
             let interval = Duration::from_secs(5);
             let now = context.current();
 
-            // A reservation under the middle suite holds back itself and the older suite.
+            // Any reservation starts the cooldown for every suite.
             assert_eq!(
-                record.reserve(&mut context, interval, 2),
+                record.reserve(&mut context, interval, 0, 2),
                 ReserveResult::Reserved
             );
-            record.release();
-            assert!(record.cooling(now, &1));
-            assert!(record.cooling(now, &2));
-            assert!(!record.cooling(now, &3));
-            assert!(record.cooling(now, &4));
-            for suite in [1, 2] {
-                assert_eq!(
-                    record.reserve(&mut context, interval, suite),
-                    ReserveResult::RateLimited
-                );
-            }
-            assert_eq!(record.dialable(now, true, true), DialStatus::Now);
-
-            // The latest suite reserves at once. Every suite then waits.
-            assert_eq!(
-                record.reserve(&mut context, interval, 3),
-                ReserveResult::Reserved
-            );
-            record.release();
+            record.release(0);
+            assert!(record.cooling(now));
             for suite in [1, 2, 3] {
                 assert_eq!(
-                    record.reserve(&mut context, interval, suite),
+                    record.reserve(&mut context, interval, 1, suite),
                     ReserveResult::RateLimited
                 );
             }
@@ -734,14 +758,52 @@ mod tests {
                 DialStatus::After(_)
             ));
 
-            // Once the reserved suite is no longer accepted, the remaining suites reserve.
-            record.unregister(2);
-            assert!(!record.cooling(now, &1));
-            assert_eq!(record.dialable(now, true, true), DialStatus::Now);
+            // Once the cooldown elapses, the preferred suite can reserve.
+            context.sleep(interval).await;
+            assert!(!record.cooling(context.current()));
             assert_eq!(
-                record.reserve(&mut context, interval, 2),
+                record.reserve(&mut context, interval, 1, 3),
                 ReserveResult::Reserved
             );
+        });
+    }
+
+    /// Checks which suites a peer with a connection is admitted under: none during the
+    /// cooldown or while a replacement is reserved, and preferred suites once the cooldown
+    /// ends.
+    #[test]
+    fn test_admitted_within_the_cooldown() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let mut record = Record::<u8>::known(test_address());
+            record.increment_primary();
+            for (index, suite) in [(0, 1), (1, 2), (2, 3)] {
+                record.register(index, suite);
+            }
+            let interval = Duration::from_secs(5);
+            let now = context.current();
+
+            // Connect under the oldest suite. Nothing is admitted during the cooldown.
+            assert_eq!(
+                record.reserve(&mut context, interval, 0, 1),
+                ReserveResult::Reserved
+            );
+            assert_eq!(record.connect(), ConnectResult::Session);
+            assert!(record.admitted(now).is_empty());
+            assert_eq!(record.admitted(now + interval), [3, 2]);
+
+            // After the cooldown, a reserved replacement takes the only free slot.
+            context.sleep(interval).await;
+            let later = context.current();
+            assert_eq!(
+                record.reserve(&mut context, interval, 1, 2),
+                ReserveResult::Reserved
+            );
+            assert!(record.admitted(later).is_empty());
+
+            // Once it is released, replacement waits for the new cooldown to end.
+            assert!(!record.release(1));
+            assert!(record.admitted(later).is_empty());
+            assert_eq!(record.admitted(later + interval), [3, 2]);
         });
     }
 
@@ -813,15 +875,16 @@ mod tests {
     fn test_reserve_with_unbounded_cooldown_does_not_panic() {
         deterministic::Runner::default().start(|mut context| async move {
             let mut record = Record::<()>::known(test_address());
+            record.register(0, ());
 
             // An effectively unbounded cooldown must saturate the dial deadline too.
             assert_eq!(
-                record.reserve(&mut context, Duration::MAX, ()),
+                record.reserve(&mut context, Duration::MAX, 0, ()),
                 ReserveResult::Reserved
             );
-            record.release();
+            record.release(0);
             assert_eq!(
-                record.reserve(&mut context, Duration::MAX, ()),
+                record.reserve(&mut context, Duration::MAX, 0, ()),
                 ReserveResult::RateLimited
             );
         });
