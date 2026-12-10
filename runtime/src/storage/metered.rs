@@ -161,13 +161,15 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
             return removal;
         }
 
-        // A batch still running is counted as finished once its completion is next polled.
+        // A batch still running is counted as finished once its completion is next polled. Its
+        // outcome is recorded before it stops counting as pending, so a reader that sees none
+        // pending finds every outcome recorded.
         self.metrics.storage_removals_pending.inc();
         let metrics = self.metrics.clone();
         Removal::submitted(async move {
             let result = removal.await;
-            metrics.storage_removals_pending.dec();
             metrics.finish_removals(&result);
+            metrics.storage_removals_pending.dec();
             result
         })
     }
