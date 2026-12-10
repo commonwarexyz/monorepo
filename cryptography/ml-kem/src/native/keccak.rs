@@ -431,12 +431,28 @@ pub mod fuzz {
         (SHAKE256, SHAKE),
     ];
 
+    /// Draws the length of an input of a function with a rate of `rate` bytes, at most two
+    /// blocks and a byte.
+    ///
+    /// One draw in two chooses a length at or next to the end of a block, where the padding
+    /// fills the last byte of a block, starts a block of its own, or follows one byte of input.
+    pub fn length(u: &mut Unstructured<'_>, rate: usize) -> arbitrary::Result<usize> {
+        if u.arbitrary()? {
+            let blocks = u.int_in_range(1..=2)?;
+            Ok(blocks * rate + u.int_in_range(0..=2)? - 1)
+        } else {
+            u.int_in_range(0..=2 * rate + 1)
+        }
+    }
+
     /// One computation in a state of a [States].
     #[derive(Debug)]
     struct Sponge {
         rate: usize,
         end: u8,
         input: Vec<u8>,
+        /// Number of bytes of each block that the first of two calls to [States::add_bytes] adds.
+        split: usize,
         /// Number of blocks of output to read. A SHA-3 function reads its digest from one block.
         blocks: usize,
     }
@@ -446,21 +462,24 @@ pub mod fuzz {
     struct Sponges(Vec<Sponge>);
 
     impl Sponges {
-        /// Draws inputs that end before, at, and after the end of a block.
+        /// Draws up to [STATES] computations, each with an input whose length [length] draws.
         fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
             let sponges = (0..u.int_in_range(1..=STATES)?)
                 .map(|_| {
                     let (rate, end) = *u.choose(&FUNCTIONS)?;
-                    let len = u.int_in_range(0..=2 * rate + 1)?;
+                    let split = u.int_in_range(0..=rate)?;
+                    let blocks = if end == SHAKE {
+                        u.int_in_range(1..=3)?
+                    } else {
+                        1
+                    };
+                    let len = length(u, rate)?;
                     Ok(Sponge {
                         rate,
                         end,
                         input: u.bytes(len)?.to_vec(),
-                        blocks: if end == SHAKE {
-                            u.int_in_range(1..=3)?
-                        } else {
-                            1
-                        },
+                        split,
+                        blocks,
                     })
                 })
                 .collect::<arbitrary::Result<_>>()?;
@@ -508,7 +527,9 @@ pub mod fuzz {
                     }
                     let rest = &sponge.input[absorbed[state]..];
                     let block = &rest[..rest.len().min(sponge.rate)];
-                    states.add_bytes(state, 0, block);
+                    let (first, second) = block.split_at(sponge.split.min(block.len()));
+                    states.add_bytes(state, 0, first);
+                    states.add_bytes(state, first.len(), second);
                     absorbed[state] += block.len();
                     if block.len() < sponge.rate {
                         states.pad(state, block.len(), sponge.rate, sponge.end);

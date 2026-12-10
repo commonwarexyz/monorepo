@@ -204,7 +204,7 @@ pub mod fuzz {
     use super::*;
     use crate::native::{
         backends,
-        keccak::fuzz::{FUNCTIONS, reference},
+        keccak::fuzz::{FUNCTIONS, length, reference},
         sample::fuzz::{reference_matrix, reference_noise},
     };
     use arbitrary::{Arbitrary, Unstructured};
@@ -238,8 +238,8 @@ pub mod fuzz {
     }
 
     impl Input {
-        /// Draws a stream of any kind. The parts of a digest end before, at, and after the end
-        /// of a block.
+        /// Draws a stream of any kind. [length] draws the length of the input of a digest, and
+        /// the input splits into its two parts at any byte.
         fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
             Ok(match u.int_in_range(0..=3)? {
                 0 => Self::Matrix {
@@ -254,20 +254,19 @@ pub mod fuzz {
                 },
                 _ => {
                     let (rate, end) = *u.choose(&FUNCTIONS)?;
-                    let mut part = || {
-                        let len = u.int_in_range(0..=2 * rate + 1)?;
-                        Ok(u.bytes(len)?.to_vec())
-                    };
-                    let parts = [part()?, part()?];
 
                     // A SHA-3 function gives no more bytes than its digest holds, which is half
                     // of what its rate leaves of the state.
                     let limit = if end == SHA3 { (200 - rate) / 2 } else { rate };
+                    let len = u.int_in_range(0..=limit)?;
+                    let total = length(u, rate)?;
+                    let split = u.int_in_range(0..=total)?;
+                    let (first, second) = u.bytes(total)?.split_at(split);
                     Self::Digest {
                         rate,
                         end,
-                        parts,
-                        len: u.int_in_range(0..=limit)?,
+                        parts: [first.to_vec(), second.to_vec()],
+                        len,
                     }
                 }
             })
