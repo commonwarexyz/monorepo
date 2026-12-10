@@ -37,8 +37,6 @@ pub enum Error {
     AlreadyPrunedToSection(u64),
     #[error("section out of range: {0}")]
     SectionOutOfRange(u64),
-    #[error("section not flushed: {0}")]
-    SectionNotFlushed(u64),
     #[error("offset overflow")]
     OffsetOverflow,
     #[error("replay interrupted")]
