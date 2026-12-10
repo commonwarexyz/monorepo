@@ -5,15 +5,16 @@ use commonware_consensus::simplex::{
     marshal::core::{Mailbox as MarshalMailbox, Variant},
     scheme::Scheme,
 };
+use commonware_cryptography::PublicKey;
 use commonware_utils::channel::oneshot;
 use std::collections::VecDeque;
 
 /// Messages sent to the DKG probe actor.
 pub(crate) enum Message<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     /// Subscribe to the probe artifact (see [`Mailbox::subscribe`]).
     Subscribe {
@@ -31,9 +32,9 @@ where
 
 impl<S, V> Policy for Message<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     type Overflow = VecDeque<Self>;
 
@@ -46,18 +47,18 @@ where
 #[derive(Clone)]
 pub struct Mailbox<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     sender: Sender<Message<S, V>>,
 }
 
 impl<S, V> Mailbox<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
     pub(crate) const fn new(sender: Sender<Message<S, V>>) -> Self {
         Self { sender }

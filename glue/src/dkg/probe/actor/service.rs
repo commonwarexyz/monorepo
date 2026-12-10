@@ -16,6 +16,7 @@ use commonware_consensus::{
     },
     types::Epoch,
 };
+use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, ContextCell, Metrics, Spawner};
@@ -30,10 +31,10 @@ use tracing::debug;
 pub(super) struct Service<E, S, V, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
-    B: Blocker<Name = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    B: Blocker<Name = S::Name>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
@@ -46,16 +47,16 @@ where
 impl<E, S, V, B> Service<E, S, V, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment>,
+    S: Scheme<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
-    B: Blocker<Name = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    B: Blocker<Name = S::Name>,
 {
     /// Runs the serving loop until the actor shuts down.
     pub(super) async fn run(
         mut self,
-        mut sender: impl Sender<Name = S::PublicKey>,
-        mut receiver: impl Receiver<Name = S::PublicKey>,
+        mut sender: impl Sender<Name = S::Name>,
+        mut receiver: impl Receiver<Name = S::Name>,
     ) {
         let mut mailbox_drained = false;
         select_loop! {

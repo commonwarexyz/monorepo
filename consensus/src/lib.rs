@@ -136,8 +136,11 @@ stability_scope!(ALPHA, cfg(any(test, feature = "mocks")) {
 stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     use crate::simplex::marshal::ancestry::Ancestry;
     use commonware_actor::Feedback;
-    use commonware_cryptography::{Digest, PublicKey, certificate::Scheme};
-    use commonware_utils::channel::{fallible::OneshotExt, oneshot, ring};
+    use commonware_cryptography::{Digest, certificate::Scheme};
+    use commonware_utils::{
+        Array,
+        channel::{fallible::OneshotExt, oneshot, ring},
+    };
     use std::future::Future;
 
     mod reporter;
@@ -386,8 +389,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// Digest that identifies the item to broadcast.
         type Digest: Digest;
 
-        /// Identity key of a network participant.
-        type PublicKey: PublicKey;
+        /// Name of a network participant.
+        type Name: Array;
 
         /// Directive for how to broadcast an item.
         ///

@@ -20,21 +20,21 @@ pub struct Team<D: EngineDefinition> {
     definition: D,
 
     /// All participant public keys in order.
-    participants: Vec<D::PublicKey>,
+    participants: Vec<D::Name>,
 
     /// Running task handles, keyed by public key.
-    handles: BTreeMap<D::PublicKey, Handle<()>>,
+    handles: BTreeMap<D::Name, Handle<()>>,
 
     /// Inspectable state per validator.
-    states: BTreeMap<D::PublicKey, D::State>,
+    states: BTreeMap<D::Name, D::State>,
 
     /// Restart count per validator (monotonically increasing).
-    restart_counts: BTreeMap<D::PublicKey, u32>,
+    restart_counts: BTreeMap<D::Name, u32>,
 }
 
 impl<D: EngineDefinition> Team<D> {
     /// Create a new team with the given participants.
-    pub const fn new(definition: D, participants: Vec<D::PublicKey>) -> Self {
+    pub const fn new(definition: D, participants: Vec<D::Name>) -> Self {
         Self {
             definition,
             participants,
@@ -50,9 +50,9 @@ impl<D: EngineDefinition> Team<D> {
     pub async fn start_one(
         &mut self,
         ctx: &deterministic::Context,
-        oracle: &Oracle<D::PublicKey, deterministic::Context>,
-        pk: D::PublicKey,
-        monitor: mpsc::UnboundedSender<FinalizationUpdate<D::PublicKey>>,
+        oracle: &Oracle<D::Name, deterministic::Context>,
+        pk: D::Name,
+        monitor: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
         delayed: bool,
     ) {
         // Abort existing handle if present
@@ -75,7 +75,7 @@ impl<D: EngineDefinition> Team<D> {
         // Register channels
         let control = oracle.control(pk.clone());
         let channel_specs = self.definition.channels();
-        let mut channels: Vec<ChannelPair<D::PublicKey>> = Vec::with_capacity(channel_specs.len());
+        let mut channels: Vec<ChannelPair<D::Name>> = Vec::with_capacity(channel_specs.len());
         for (channel_id, quota) in &channel_specs {
             let pair = control
                 .register(*channel_id, *quota)
@@ -91,7 +91,7 @@ impl<D: EngineDefinition> Team<D> {
                 context: validator_ctx,
                 index,
                 delayed,
-                public_key: &pk,
+                name: &pk,
                 oracle,
                 channels,
                 participants: &self.participants,
@@ -109,10 +109,10 @@ impl<D: EngineDefinition> Team<D> {
     pub async fn start(
         &mut self,
         ctx: &deterministic::Context,
-        oracle: &Oracle<D::PublicKey, deterministic::Context>,
+        oracle: &Oracle<D::Name, deterministic::Context>,
         link: Link,
-        monitor: mpsc::UnboundedSender<FinalizationUpdate<D::PublicKey>>,
-        delayed: &BTreeSet<D::PublicKey>,
+        monitor: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
+        delayed: &BTreeSet<D::Name>,
     ) {
         // Link all participants
         let participants = self.participants.clone();
@@ -142,7 +142,7 @@ impl<D: EngineDefinition> Team<D> {
     /// Crash a validator by aborting its task handle.
     ///
     /// Returns `true` if the validator was running and is now crashed.
-    pub fn crash(&mut self, pk: &D::PublicKey) -> bool {
+    pub fn crash(&mut self, pk: &D::Name) -> bool {
         self.handles.remove(pk).is_some_and(|handle| {
             handle.abort();
             info!(target: "simulator", ?pk, "crashed validator");
@@ -154,9 +154,9 @@ impl<D: EngineDefinition> Team<D> {
     pub async fn restart(
         &mut self,
         ctx: &deterministic::Context,
-        oracle: &Oracle<D::PublicKey, deterministic::Context>,
-        pk: D::PublicKey,
-        monitor: mpsc::UnboundedSender<FinalizationUpdate<D::PublicKey>>,
+        oracle: &Oracle<D::Name, deterministic::Context>,
+        pk: D::Name,
+        monitor: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
         delayed: bool,
     ) {
         info!(target: "simulator", ?pk, "restarting validator");
@@ -172,12 +172,12 @@ impl<D: EngineDefinition> Team<D> {
     }
 
     /// Get the public keys of all currently active validators.
-    pub fn active_keys(&self) -> Vec<D::PublicKey> {
+    pub fn active_keys(&self) -> Vec<D::Name> {
         self.handles.keys().cloned().collect()
     }
 
     /// Get a validator's inspectable state if it is currently active.
-    pub fn active_state(&self, pk: &D::PublicKey) -> Option<&D::State> {
+    pub fn active_state(&self, pk: &D::Name) -> Option<&D::State> {
         if !self.handles.contains_key(pk) {
             return None;
         }
@@ -185,7 +185,7 @@ impl<D: EngineDefinition> Team<D> {
     }
 
     /// All participants (including crashed ones).
-    pub fn participants(&self) -> &[D::PublicKey] {
+    pub fn participants(&self) -> &[D::Name] {
         &self.participants
     }
 }

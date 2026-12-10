@@ -47,19 +47,22 @@
 //! The [`Scheme::is_attributable()`] associated function signals whether evidence can be safely
 //! exposed to third parties.
 //!
-//! # Identity Keys vs Signing Keys
+//! # Names vs Signing Keys
 //!
-//! A participant may supply both an identity key and a signing key. The identity key
-//! is used for assigning a unique order to the participant set and authenticating connections
-//! whereas the signing key is used for producing and verifying signatures/certificates.
+//! A participant has a name and a signing key. The name gives the participant its position in
+//! the ordered participant set, and a certificate refers to its signers by that position. The
+//! signing key produces and verifies signatures and certificates. A name is any fixed-size value
+//! ([`Verifier::Name`]). Whether it is also a key, and what that key is used for, is up to the
+//! network.
 //!
 #![cfg_attr(
     feature = "bls12381",
     doc = "Some cryptographic schemes are only performant when used in batch verification (like
 [`bls12381_multisig`]) and/or are refreshed frequently (like [`bls12381_threshold`])."
 )]
-//! Refer to [ed25519] for an example of a scheme that uses the same key for both purposes.
+//! Refer to [ed25519] for an example of a scheme whose signing key is also the name.
 
+use crate::Digest;
 #[cfg(feature = "bls12381")]
 pub use crate::bls12381::certificate::{
     multisig as bls12381_multisig, threshold as bls12381_threshold,
@@ -67,7 +70,6 @@ pub use crate::bls12381::certificate::{
 pub use crate::ed25519::certificate as ed25519;
 #[commonware_macros::stability(ALPHA)]
 pub use crate::secp256r1::certificate as secp256r1;
-use crate::{Digest, PublicKey};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
@@ -76,7 +78,9 @@ use commonware_codec::{
     ReadExt, Write, types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set};
+use commonware_utils::{
+    Array, Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set,
+};
 use core::{fmt::Debug, hash::Hash};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, SeedableRng};
@@ -250,8 +254,8 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     /// Fault model used to compute certificate quorums.
     type Faults: Faults;
 
-    /// Public key type for participant identity used to order and index the participant set.
-    type PublicKey: PublicKey;
+    /// Name type for participant identity used to order and index the participant set.
+    type Name: Array;
 
     /// Certificate assembled from a set of attestations.
     type Certificate: Clone + Debug + Eq + Hash + Send + Sync + Codec;
@@ -391,8 +395,8 @@ pub trait Scheme: Verifier {
     /// holds no participant identity.
     fn me(&self) -> Option<Membership>;
 
-    /// Returns the ordered set of participant public identity keys managed by the scheme.
-    fn participants(&self) -> &Set<Self::PublicKey>;
+    /// Returns the ordered set of participant names managed by the scheme.
+    fn participants(&self) -> &Set<Self::Name>;
 
     /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier or member
     /// instance).
@@ -643,7 +647,7 @@ impl<S: Scheme> Scoped<S> {
 impl<S: Scheme> Verifier for Scoped<S> {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Certificate = S::Certificate;
 
     fn verify_certificate<R, D>(
@@ -1665,7 +1669,7 @@ mod tests {
     impl<S: Scheme> Verifier for Recording<S> {
         type Subject<'a, D: Digest> = S::Subject<'a, D>;
         type Faults = S::Faults;
-        type PublicKey = S::PublicKey;
+        type Name = S::Name;
         type Certificate = S::Certificate;
 
         fn verify_certificate<R, D>(
@@ -1709,7 +1713,7 @@ mod tests {
             self.inner.me()
         }
 
-        fn participants(&self) -> &Set<Self::PublicKey> {
+        fn participants(&self) -> &Set<Self::Name> {
             self.inner.participants()
         }
 

@@ -75,7 +75,7 @@ pub struct Engine<
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Scheme, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::Name>,
     T: Strategy,
 > {
     context: ContextCell<E>,
@@ -114,7 +114,7 @@ pub struct Engine<
     tip: Height,
 
     /// Tracks the tips of all validators.
-    safe_tip: SafeTip<<P::Scheme as Verifier>::PublicKey>,
+    safe_tip: SafeTip<<P::Scheme as Verifier>::Name>,
 
     /// The keys represent the set of all `Height` values for which we are attempting to form a
     /// certificate, but do not yet have one. Values may be [Pending::Unverified] or [Pending::Verified],
@@ -153,7 +153,7 @@ impl<
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Scheme, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::Name>,
     T: Strategy,
 > Engine<E, P, D, A, Z, M, B, T>
 {
@@ -211,8 +211,8 @@ impl<
     pub fn start(
         mut self,
         network: (
-            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
-            impl Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::Name>,
+            impl Receiver<Name = <P::Scheme as Verifier>::Name>,
         ),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
@@ -222,8 +222,8 @@ impl<
     async fn run(
         mut self,
         network: (
-            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
-            impl Receiver<Name = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::Name>,
+            impl Receiver<Name = <P::Scheme as Verifier>::Name>,
         ),
     ) {
         let (mut sender, mut receiver) = wrap((), network.0, network.1);
@@ -422,7 +422,7 @@ impl<
         height: Height,
         digest: D,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::Name>,
             TipAck<P::Scheme, D>,
         >,
     ) -> Self {
@@ -578,7 +578,7 @@ impl<
         mut self,
         height: Height,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::Name>,
             TipAck<P::Scheme, D>,
         >,
     ) -> Self {
@@ -633,7 +633,7 @@ impl<
     fn validate_ack(
         &mut self,
         ack: &Ack<P::Scheme, D>,
-        sender: &<P::Scheme as Verifier>::PublicKey,
+        sender: &<P::Scheme as Verifier>::Name,
     ) -> Result<(), Error> {
         // Validate epoch
         {
@@ -755,7 +755,7 @@ impl<
         &self,
         ack: Ack<P::Scheme, D>,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Scheme as Verifier>::PublicKey>,
+            impl Sender<Name = <P::Scheme as Verifier>::Name>,
             TipAck<P::Scheme, D>,
         >,
     ) {

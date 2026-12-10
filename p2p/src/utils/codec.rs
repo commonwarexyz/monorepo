@@ -399,14 +399,14 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct MockReceiver<P: commonware_cryptography::PublicKey> {
-        receiver: mpsc::UnboundedReceiver<crate::Message<P>>,
+    struct MockReceiver<N: Array> {
+        receiver: mpsc::UnboundedReceiver<crate::Message<N>>,
         capacity: NonZeroUsize,
     }
 
-    impl<P: commonware_cryptography::PublicKey> crate::Receiver for MockReceiver<P> {
+    impl<N: Array> crate::Receiver for MockReceiver<N> {
         type Error = io::Error;
-        type Name = P;
+        type Name = N;
 
         async fn recv(&mut self) -> Result<crate::Message<Self::Name>, Self::Error> {
             self.receiver
@@ -421,15 +421,15 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct CountingReceiver<P: commonware_cryptography::PublicKey> {
-        receiver: mpsc::UnboundedReceiver<crate::Message<P>>,
+    struct CountingReceiver<N: Array> {
+        receiver: mpsc::UnboundedReceiver<crate::Message<N>>,
         received: Arc<AtomicUsize>,
         capacity: NonZeroUsize,
     }
 
-    impl<P: commonware_cryptography::PublicKey> crate::Receiver for CountingReceiver<P> {
+    impl<N: Array> crate::Receiver for CountingReceiver<N> {
         type Error = io::Error;
-        type Name = P;
+        type Name = N;
 
         async fn recv(&mut self) -> Result<crate::Message<Self::Name>, Self::Error> {
             self.received.fetch_add(1, Ordering::SeqCst);

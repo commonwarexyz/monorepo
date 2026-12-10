@@ -3337,7 +3337,7 @@ mod tests {
 
     impl Relay for Wrapper {
         type Digest = D;
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Plan = Plan<PublicKey>;
 
         fn broadcast(&mut self, digest: Self::Digest, plan: Self::Plan) -> Feedback {
@@ -6721,7 +6721,7 @@ mod tests {
     }
 
     impl crate::simplex::marshal::core::Buffer<Standard<B>> for RecordingBuffer {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         async fn find_by_digest(&self, digest: D) -> Option<Digested<B>> {
             self.find(digest)
@@ -7030,7 +7030,7 @@ mod tests {
     where
         R: Reporter<Activity = Update<B>>,
         P: Provider<Scope = Epoch, Scheme = S>,
-        Buf: crate::simplex::marshal::core::Buffer<Standard<B>, PublicKey = PublicKey>,
+        Buf: crate::simplex::marshal::core::Buffer<Standard<B>, Name = PublicKey>,
     {
         let config = Config {
             provider,

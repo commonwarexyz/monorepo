@@ -585,7 +585,7 @@ impl CertifiableAutomaton for MockApplication {}
 
 impl Relay for MockApplication {
     type Digest = TestDigest;
-    type PublicKey = TestPublicKey;
+    type Name = TestPublicKey;
     type Plan = Plan<TestPublicKey>;
 
     fn broadcast(&mut self, payload: Self::Digest, _plan: Self::Plan) -> Feedback {

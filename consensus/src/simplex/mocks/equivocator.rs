@@ -22,7 +22,7 @@ pub struct Config<S: certificate::Scheme, L: elector::Config<S>, H: Hasher> {
     pub scheme: S,
     pub elector: L,
     pub epoch: Epoch,
-    pub relay: Arc<Relay<H::Digest, S::PublicKey>>,
+    pub relay: Arc<Relay<H::Digest, S::Name>>,
 }
 
 pub struct Equivocator<
@@ -35,7 +35,7 @@ pub struct Equivocator<
     scheme: S,
     elector: L::Elector,
     epoch: Epoch,
-    relay: Arc<Relay<H::Digest, S::PublicKey>>,
+    relay: Arc<Relay<H::Digest, S::Name>>,
     sent: HashSet<View>,
 }
 
@@ -57,7 +57,7 @@ impl<E: Clock + Rng + Spawner, S: Scheme<H::Digest>, L: elector::Config<S>, H: H
 
     pub fn start(
         mut self,
-        vote_network: (impl Sender<Name = S::PublicKey>, impl Receiver),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver),
         certificate_network: (impl Sender, impl Receiver),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(vote_network, certificate_network))
@@ -65,7 +65,7 @@ impl<E: Clock + Rng + Spawner, S: Scheme<H::Digest>, L: elector::Config<S>, H: H
 
     async fn run(
         mut self,
-        vote_network: (impl Sender<Name = S::PublicKey>, impl Receiver),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver),
         certificate_network: (impl Sender, impl Receiver),
     ) {
         let (mut vote_sender, _) = vote_network;

@@ -65,7 +65,7 @@ use commonware_codec::{
 #[commonware_macros::stability(ALPHA)]
 use commonware_cryptography::bls12381::tle;
 use commonware_cryptography::{
-    Digest, PublicKey,
+    Digest,
     bls12381::primitives::{
         group::Share,
         ops::{self, batch, threshold},
@@ -80,7 +80,7 @@ use commonware_cryptography::{
 use commonware_macros::stability;
 use commonware_parallel::Strategy;
 use commonware_utils::{
-    N3f1,
+    Array, N3f1,
     iter::NonEmpty,
     non_empty,
     ordered::{Quorum, Set},
@@ -94,10 +94,10 @@ use std::{
 
 /// The role-specific data for a BLS12-381 threshold scheme participant.
 #[derive(Clone, Debug)]
-enum Role<P: PublicKey, V: Variant> {
+enum Role<N: Array, V: Variant> {
     Signer {
         /// Participants in the committee.
-        participants: Set<P>,
+        participants: Set<N>,
         /// The public polynomial, used for the group identity, and partial signatures.
         polynomial: Sharing<V>,
         /// Local share used to generate partial signatures.
@@ -107,10 +107,10 @@ enum Role<P: PublicKey, V: Variant> {
     },
     Verifier {
         /// Participants in the committee.
-        participants: Set<P>,
+        participants: Set<N>,
         /// The public polynomial, used for the group identity, and partial signatures.
         polynomial: Sharing<V>,
-        /// Index of the local identity key, known only for a member.
+        /// Index of the local participant name, known only for a member.
         index: Option<Participant>,
         /// Pre-computed namespaces for domain separation.
         namespace: Namespace,
@@ -132,23 +132,24 @@ enum Role<P: PublicKey, V: Variant> {
 /// evaluated public polynomial and its own index, but no share), a verifier (with the evaluated
 /// public polynomial), or an external verifier that only checks recovered certificates.
 #[derive(Clone, Debug)]
-pub struct Scheme<P: PublicKey, V: Variant> {
-    role: Role<P, V>,
+pub struct Scheme<N: Array, V: Variant> {
+    role: Role<N, V>,
 }
 
-impl<P: PublicKey, V: Variant> Scheme<P, V> {
+impl<N: Array, V: Variant> Scheme<N, V> {
     /// Constructs a signer instance with a private share and evaluated public polynomial.
     ///
-    /// The participant identity keys are used for committee ordering and indexing.
+    /// The participant names are used for committee ordering and indexing.
     /// The polynomial can be evaluated to obtain public verification keys for partial
     /// signatures produced by committee members.
     ///
     /// * `namespace`: base namespace for domain separation
-    /// * `participants`: ordered set of participant identity keys
+    /// * `participants`: ordered set of participant names
     /// * `polynomial`: public polynomial for threshold verification
     /// * `share`: local threshold share for signing
     ///
-    /// Returns `None` if the share's public key does not match any participant.
+    /// Returns `None` if the share's public key does not match the polynomial evaluated at its
+    /// index.
     ///
     /// # Panics
     ///
@@ -156,7 +157,7 @@ impl<P: PublicKey, V: Variant> Scheme<P, V> {
     /// committee, or if the share index does not identify a committee participant.
     pub fn signer(
         namespace: &[u8],
-        participants: Set<P>,
+        participants: Set<N>,
         polynomial: Sharing<V>,
         share: Share,
     ) -> Option<Self> {
@@ -190,7 +191,7 @@ impl<P: PublicKey, V: Variant> Scheme<P, V> {
 
     /// Produces a verifier that can authenticate votes but does not hold signing state.
     ///
-    /// The participant identity keys are used for committee ordering and indexing.
+    /// The participant names are used for committee ordering and indexing.
     /// The polynomial can be evaluated to obtain public verification keys for partial
     /// signatures produced by committee members.
     ///
@@ -198,14 +199,14 @@ impl<P: PublicKey, V: Variant> Scheme<P, V> {
     /// scheme reports its membership.
     ///
     /// * `namespace`: base namespace for domain separation
-    /// * `participants`: ordered set of participant identity keys
+    /// * `participants`: ordered set of participant names
     /// * `polynomial`: public polynomial for threshold verification
     ///
     /// # Panics
     ///
     /// Panics if the polynomial's participant count or degree does not match the
     /// committee.
-    pub fn verifier(namespace: &[u8], participants: Set<P>, polynomial: Sharing<V>) -> Self {
+    pub fn verifier(namespace: &[u8], participants: Set<N>, polynomial: Sharing<V>) -> Self {
         Self::verifier_with_index(namespace, participants, polynomial, None)
     }
 
@@ -213,20 +214,20 @@ impl<P: PublicKey, V: Variant> Scheme<P, V> {
     /// own place in the participant set.
     ///
     /// The instance cannot sign, and [`certificate::Scheme::me`] returns [`Membership::Member`] at
-    /// the position of `public_key` in `participants`. Returns `None` if `public_key` is not a
+    /// the position of `name` in `participants`. Returns `None` if `name` is not a
     /// participant.
     ///
     /// # Panics
     ///
-    /// Panics if `public_key` is a participant and the polynomial's participant count or degree
+    /// Panics if `name` is a participant and the polynomial's participant count or degree
     /// does not match the committee.
     pub fn member(
         namespace: &[u8],
-        participants: Set<P>,
+        participants: Set<N>,
         polynomial: Sharing<V>,
-        public_key: &P,
+        name: &N,
     ) -> Option<Self> {
-        let index = participants.index(public_key)?;
+        let index = participants.index(name)?;
         Some(Self::verifier_with_index(
             namespace,
             participants,
@@ -239,7 +240,7 @@ impl<P: PublicKey, V: Variant> Scheme<P, V> {
     /// polynomial against the committee.
     fn verifier_with_index(
         namespace: &[u8],
-        participants: Set<P>,
+        participants: Set<N>,
         polynomial: Sharing<V>,
         index: Option<Participant>,
     ) -> Self {
@@ -281,8 +282,8 @@ impl<P: PublicKey, V: Variant> Scheme<P, V> {
         }
     }
 
-    /// Returns the ordered set of participant public identity keys in the committee.
-    pub fn participants(&self) -> &Set<P> {
+    /// Returns the ordered set of participant names in the committee.
+    pub fn participants(&self) -> &Set<N> {
         match &self.role {
             Role::Signer { participants, .. } => participants,
             Role::Verifier { participants, .. } => participants,
@@ -520,7 +521,7 @@ impl<V: Variant> Seed<V> {
     }
 
     /// Verifies the threshold signature on this [Seed].
-    pub fn verify<P: PublicKey>(&self, scheme: &Scheme<P, V>) -> bool {
+    pub fn verify<N: Array>(&self, scheme: &Scheme<N, V>) -> bool {
         let seed_message = self.round.encode();
 
         ops::verify_message::<V>(
@@ -611,7 +612,7 @@ pub trait Seedable<V: Variant> {
     fn seed(&self) -> Seed<V>;
 }
 
-impl<P: PublicKey, V: Variant, D: Digest> Seedable<V> for Notarization<Scheme<P, V>, D> {
+impl<N: Array, V: Variant, D: Digest> Seedable<V> for Notarization<Scheme<N, V>, D> {
     /// Returns the seed carried by the notarization's certificate.
     ///
     /// # Panics
@@ -626,7 +627,7 @@ impl<P: PublicKey, V: Variant, D: Digest> Seedable<V> for Notarization<Scheme<P,
     }
 }
 
-impl<P: PublicKey, V: Variant, D: Digest> Seedable<V> for Finalization<Scheme<P, V>, D> {
+impl<N: Array, V: Variant, D: Digest> Seedable<V> for Finalization<Scheme<N, V>, D> {
     /// Returns the seed carried by the finalization's certificate.
     ///
     /// # Panics
@@ -651,10 +652,10 @@ fn seed_message_from_subject<D: Digest>(subject: &Subject<'_, D>) -> bytes::Byte
     }
 }
 
-impl<P: PublicKey, V: Variant> certificate::Verifier for Scheme<P, V> {
+impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
-    type PublicKey = P;
+    type Name = N;
     type Certificate = Certificate<V>;
 
     fn verify_certificate<R, D>(
@@ -758,7 +759,7 @@ impl<P: PublicKey, V: Variant> certificate::Verifier for Scheme<P, V> {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {}
 }
 
-impl<P: PublicKey, V: Variant> certificate::Scheme for Scheme<P, V> {
+impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
     type Signature = Signature<V>;
 
     fn me(&self) -> Option<Membership> {
@@ -769,7 +770,7 @@ impl<P: PublicKey, V: Variant> certificate::Scheme for Scheme<P, V> {
         }
     }
 
-    fn participants(&self) -> &Set<Self::PublicKey> {
+    fn participants(&self) -> &Set<Self::Name> {
         self.participants()
     }
 

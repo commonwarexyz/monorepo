@@ -20,7 +20,7 @@ pub struct Config<
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Scheme, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<Name = <P::Scheme as Verifier>::PublicKey>,
+    B: Blocker<Name = <P::Scheme as Verifier>::Name>,
     T: Strategy,
 > {
     /// Tracks the current state of consensus (to determine which participants should

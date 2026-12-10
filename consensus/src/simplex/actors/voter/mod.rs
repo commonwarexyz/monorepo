@@ -25,7 +25,7 @@ pub struct Config<
     B: Blocker,
     D: Digest,
     A: CertifiableAutomaton,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
 > {
     pub scheme: S,
@@ -353,8 +353,8 @@ mod tests {
     /// Helper to set up a voter actor for tests.
     async fn setup_voter<E, S, L>(
         context: &E,
-        oracle: &commonware_p2p::simulated::Oracle<S::PublicKey, deterministic::Context>,
-        participants: &[S::PublicKey],
+        oracle: &commonware_p2p::simulated::Oracle<S::Name, deterministic::Context>,
+        participants: &[S::Name],
         schemes: &[S],
         elector: L,
         options: VoterOptions,
@@ -362,12 +362,12 @@ mod tests {
         Mailbox<S, Sha256Digest>,
         mailbox::Receiver<batcher::Message<S, Sha256Digest>>,
         mailbox::Receiver<resolver::MailboxMessage<S, Sha256Digest>>,
-        Arc<mocks::relay::Relay<Sha256Digest, S::PublicKey>>,
+        Arc<mocks::relay::Relay<Sha256Digest, S::Name>>,
         mocks::reporter::Reporter<E, S, L, Sha256Digest>,
     )
     where
         E: Clock + CryptoRng + Spawner + Storage + Metrics,
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         L: elector::Config<S>,
     {
         let signing = schemes[options.local_index].clone();
@@ -735,8 +735,8 @@ mod tests {
 
     async fn start_voter_with_floor<S, L>(
         context: &mut deterministic::Context,
-        oracle: &Oracle<S::PublicKey, deterministic::Context>,
-        participants: &[S::PublicKey],
+        oracle: &Oracle<S::Name, deterministic::Context>,
+        participants: &[S::Name],
         schemes: &[S],
         elector: L,
         start: VoterFloorStart<S>,
@@ -744,12 +744,12 @@ mod tests {
         Mailbox<S, Sha256Digest>,
         mailbox::Receiver<batcher::Message<S, Sha256Digest>>,
         mailbox::Receiver<resolver::MailboxMessage<S, Sha256Digest>>,
-        Arc<mocks::relay::Relay<Sha256Digest, S::PublicKey>>,
+        Arc<mocks::relay::Relay<Sha256Digest, S::Name>>,
         mocks::reporter::Reporter<deterministic::Context, S, L, Sha256Digest>,
         Handle<()>,
     )
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         L: elector::Config<S>,
     {
         let VoterFloorStart {
@@ -1299,7 +1299,7 @@ mod tests {
     /// 3. Send a finalization for view 300 (should be processed).
     fn stale_backfill<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1543,7 +1543,7 @@ mod tests {
     ///    relative to the current last_finalized.
     fn append_old_interesting_view<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1833,7 +1833,7 @@ mod tests {
     /// Test that voter can process finalization from batcher without notarization.
     fn finalization_without_notarization_certificate<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1960,7 +1960,7 @@ mod tests {
 
     fn certificate_conflicts_proposal<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2105,7 +2105,7 @@ mod tests {
 
     fn proposal_conflicts_certificate<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2238,7 +2238,7 @@ mod tests {
 
     fn certificate_verifies_proposal<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2425,7 +2425,7 @@ mod tests {
     /// 3. Our proposal should be dropped when the conflict is detected
     fn drop_our_proposal_on_conflict<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -2633,7 +2633,7 @@ mod tests {
 
     fn populate_resolver_on_restart<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3128,7 +3128,7 @@ mod tests {
     /// immediately rather than waiting for `leader_timeout`.
     fn startup_update_timeout_hint_nullifies_recovered_view<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3555,7 +3555,7 @@ mod tests {
 
     fn stall_timeout_nullifies_current_view<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3668,7 +3668,7 @@ mod tests {
 
     fn finalize_resumes_after_same_term_heal<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -6923,7 +6923,7 @@ mod tests {
     /// reported.
     fn recovered_finalization_is_reported<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -7033,7 +7033,7 @@ mod tests {
     /// way halts the network.
     fn missed_notarization_is_fetched<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 4;
@@ -7187,7 +7187,7 @@ mod tests {
     /// immediately rather than waiting for the timeout.
     fn verification_failure_emits_nullify_immediately<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -7410,7 +7410,7 @@ mod tests {
     /// Tests that a leader-nullify timeout hint fast-paths local nullify construction.
     fn leader_nullify_timeout_hint_fast_paths_nullify<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -7618,7 +7618,7 @@ mod tests {
     /// immediately instead of waiting for timeout.
     fn dropped_propose_emits_nullify_immediately<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -7783,7 +7783,7 @@ mod tests {
     /// immediately instead of waiting for timeout.
     fn dropped_verify_emits_nullify_immediately<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8296,7 +8296,7 @@ mod tests {
     /// instead of waiting for the local timeout.
     fn invalid_ancestry_emits_nullify_immediately<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8446,7 +8446,7 @@ mod tests {
     /// prior successful participation.
     fn dropped_verify_still_votes_after_prior_participation<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -8723,7 +8723,7 @@ mod tests {
     /// After restart, certify should not be called for either view.
     fn no_recertification_after_replay<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8992,7 +8992,7 @@ mod tests {
     /// must never call `automaton.verify` for the produced payload.
     fn no_self_verify_when_proposing<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -9161,7 +9161,7 @@ mod tests {
     ///   `automaton.verify` call for a payload the voter built itself).
     fn no_self_propose_or_verify_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -9416,7 +9416,7 @@ mod tests {
     /// run loop.
     fn nullify_after_crash_in_propose_window<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -9705,7 +9705,7 @@ mod tests {
     /// `automaton.verify` call.
     fn no_self_verify_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -9982,7 +9982,7 @@ mod tests {
     /// view and the certify observer fires for that view.
     fn certifies_own_proposal_when_proposing<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -10163,7 +10163,7 @@ mod tests {
     /// observing a leader-owned proposal certificate during catch-up.
     fn certifies_own_proposal_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -10423,7 +10423,7 @@ mod tests {
     /// proposals on a leader-owned view.
     fn certify_observer_fires_for_external_leader_proposal<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -10621,7 +10621,7 @@ mod tests {
     /// 4. Verify that no Certified message is sent to the resolver.
     fn certification_cancelled_on_finalization<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -10918,7 +10918,7 @@ mod tests {
         mut fixture: F,
         elector: L,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -11093,7 +11093,7 @@ mod tests {
     /// should still trigger certification.
     fn late_notarization_after_nullification_still_certifies<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11203,7 +11203,7 @@ mod tests {
     /// This test does NOT send a notarize vote first (we timeout before receiving a proposal).
     fn certification_after_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11322,7 +11322,7 @@ mod tests {
     /// This test runs when we are NOT the leader (receiving proposal from another participant).
     fn certification_after_notarize_timeout_as_follower<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11474,7 +11474,7 @@ mod tests {
     /// This test runs when we ARE the leader (proposing ourselves).
     fn certification_after_notarize_timeout_as_leader<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11617,7 +11617,7 @@ mod tests {
     /// and continues to make progress (via voting to nullify the view that could not be certified).
     fn cancelled_certification_does_not_hang<S, F>(mut fixture: F, traces: TraceStorage)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11757,7 +11757,7 @@ mod tests {
     /// 3. Mailbox messages carry their enqueue span into voter processing.
     fn view_spans_track_automaton_boundary<S, F>(mut fixture: F, traces: TraceStorage)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11887,7 +11887,7 @@ mod tests {
     /// 2. no immediate timeout/nullify for that view after restart.
     fn cancelled_certification_recertifies_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12175,7 +12175,7 @@ mod tests {
     /// The `timeout` function only votes to nullify `self.view` (current view).
     fn only_finalization_rescues_validator<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 4;
@@ -12371,7 +12371,7 @@ mod tests {
     /// since the f+1 honest who voted notarize need to also vote nullify.
     fn certification_failure_allows_nullify_after_notarize<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12512,7 +12512,7 @@ mod tests {
     /// voter to recover purely through its timeout mechanism.
     fn pending_certification_nullifies_on_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12665,7 +12665,7 @@ mod tests {
     ///    certificate progress occurs.
     fn proposal_clears_leader_timeout_before_certification_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12810,7 +12810,7 @@ mod tests {
     ///    remains pending.
     fn recovered_proposal_clears_leader_timeout_before_certification_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12943,7 +12943,7 @@ mod tests {
     /// the next view must start with a fresh leader timeout.
     fn next_view_gets_fresh_timeout_after_prior_view_nullifies<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -13088,7 +13088,7 @@ mod tests {
     ///    advancing to view 2.
     fn first_view_progress_without_timeout<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -13271,7 +13271,7 @@ mod tests {
     /// 3. Restart, replay both artifacts, and advance without re-certifying.
     fn successful_certification_replayed_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -13725,7 +13725,7 @@ mod tests {
     /// for the view (not re-certify or advance).
     fn failed_certification_replayed_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -13989,7 +13989,7 @@ mod tests {
     ///    and the voter re-enters the same view (since it was never finalized).
     fn nullify_and_nullification_replayed_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -14278,7 +14278,7 @@ mod tests {
     /// (e.g., because the leader is inactive or has already nullified the view).
     fn batcher_update_triggers_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -14458,7 +14458,7 @@ mod tests {
         restart: Floor<S, Sha256Digest>,
     ) -> Handle<()>
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
     {
         let epoch = floor.epoch();
         let floor_view = floor.view();

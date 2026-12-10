@@ -353,11 +353,11 @@ impl SingleDbEngine {
 }
 
 impl EngineDefinition for SingleDbEngine {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Engine = Handle<()>;
     type State = MockValidatorState<Standard<Block>>;
 
-    fn participants(&self) -> Vec<Self::PublicKey> {
+    fn participants(&self) -> Vec<Self::Name> {
         self.participants.clone()
     }
 
@@ -394,12 +394,12 @@ impl EngineDefinition for SingleDbEngine {
         ])
     }
 
-    async fn init(&self, ctx: InitContext<'_, Self::PublicKey>) -> (Self::Engine, Self::State) {
+    async fn init(&self, ctx: InitContext<'_, Self::Name>) -> (Self::Engine, Self::State) {
         let InitContext {
             context,
             index,
             delayed,
-            public_key,
+            name: public_key,
             oracle,
             channels,
             participants: _,
