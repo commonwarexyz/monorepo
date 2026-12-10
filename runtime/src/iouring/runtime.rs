@@ -15,7 +15,8 @@
 //! child modules hold the state and lifecycle specific to each worker kind:
 //!
 //! - [`pool`]: pool workers' OS threads ([`pool::Threads`]), ordinary-task
-//!   polling, stealing, and pool shutdown cleanup.
+//!   polling and the size of its batches ([`pool::Batches`]), stealing, and
+//!   pool shutdown cleanup.
 //! - [`dedicated`]: dedicated tasks' launch gate ([`dedicated::Gate`]) and
 //!   thread launch.
 //! - [`blocking`]: the blocking pool ([`blocking::Pool`]), blocking threads and
@@ -210,9 +211,10 @@
 //! Each turn polls a bounded batch of tasks and checks the root's wake flag,
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
 //! Deferred callbacks run between these phases. A turn observes its worker's
-//! word after the polls and before it checks any source of work. While the
+//! word after the polls and before it checks any source of work. A pool worker
+//! sizes its batches so that a turn lasts about [`pool::BATCH_TIME`]. While the
 //! latest service pass left due sleeps, request deadlines, cancellations, or
-//! kernel task work behind, a pool worker ends its batch once it has polled for
+//! kernel task work behind, it also ends its batch once it has polled for
 //! [`pool::BACKLOG_SLICE`] and its run queue has room. A pool worker's service
 //! also expires the due timers of a peer stalled in a long poll (see
 //! [`super::sched::timers`]).
@@ -1434,8 +1436,8 @@ pub struct Worker {
     /// the kernel's task work at its budget. While set, the next polling batch
     /// also ends once it has polled for [`pool::BACKLOG_SLICE`] and the run
     /// queue has room, so the remaining due timers get their next budgeted pass
-    /// without waiting for a full batch of long polls. A pool worker limits its
-    /// own sleep fires to its run queue's room, with a cap of one when the
+    /// without waiting for a paced batch of long polls. A pool worker limits
+    /// its own sleep fires to its run queue's room, with a cap of one when the
     /// queue is full. Refiles and request deadlines still draw from the full
     /// expiry budgets. Cleared by a pass that leaves none of these behind. A
     /// pass that runs out of budget while draining a detached wheel bucket can
@@ -1444,6 +1446,9 @@ pub struct Worker {
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
+    /// The size of this worker's batches of task polls. A solo worker polls
+    /// only its root, so it never times or sizes a batch.
+    batches: pool::Batches,
     /// This worker's share of the pending-operations gauge as last reported:
     /// the requests its driver tracked after its latest service pass or its
     /// closure.
@@ -1472,6 +1477,7 @@ impl Worker {
             parker,
             seen_seq: 0,
             backlog: false,
+            batches: pool::Batches::new(),
             reported_pending: 0,
             finished: false,
         }
@@ -1829,16 +1835,26 @@ impl Worker {
     }
 
     /// Run a service pass (see [`Local::service`]), record whether it left a
-    /// backlog, report the requests still pending, and return whether kernel
-    /// service was deferred to an idle wait.
+    /// backlog, report the requests still pending, time the batch before it if
+    /// it polled its full size, and return whether kernel service was deferred
+    /// to an idle wait.
     fn service(&mut self, defer_kernel_service: bool) -> bool {
         let Service {
             kernel_deferred,
             behind,
             pending,
+            now,
         } = self.local.borrow_mut().service(defer_kernel_service);
         self.backlog = behind;
         self.report_pending(pending);
+
+        // A test's shift of the service clock is not time that the batch took.
+        #[cfg(test)]
+        if super::sched::timers::tests::take_clock_step() {
+            self.batches.rest();
+        }
+
+        self.batches.pass(now);
         kernel_deferred
     }
 
@@ -2117,6 +2133,8 @@ impl Worker {
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them.
             self.local.borrow_mut().mark_clock_stale();
+
+            self.batches.rest();
         }
     }
 }
