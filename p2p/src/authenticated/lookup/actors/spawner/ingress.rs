@@ -1,23 +1,23 @@
 use crate::authenticated::{Mailbox, lookup::actors::tracker::Reservation};
 use commonware_actor::{Feedback, Unreliable, mailbox::UnreliablePolicy};
-use commonware_cryptography::PublicKey;
 use commonware_stream::{Receiver, Sender};
+use commonware_utils::Array;
 use std::collections::VecDeque;
 
 /// Messages that can be processed by the spawner actor.
-pub enum Message<S: Sender, R: Receiver, P: PublicKey> {
+pub enum Message<S: Sender, R: Receiver, N: Array> {
     /// Notify the spawner to create a new task for the given peer.
     Spawn {
         /// The peer's public key.
-        peer: P,
+        peer: N,
         /// The connection to the peer.
         connection: (S, R),
         /// The reservation for the peer.
-        reservation: Reservation<P>,
+        reservation: Reservation<N>,
     },
 }
 
-impl<S: Sender, R: Receiver, P: PublicKey> UnreliablePolicy for Message<S, R, P> {
+impl<S: Sender, R: Receiver, N: Array> UnreliablePolicy for Message<S, R, N> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -28,7 +28,7 @@ impl<S: Sender, R: Receiver, P: PublicKey> UnreliablePolicy for Message<S, R, P>
     }
 }
 
-impl<S: Sender, R: Receiver, P: PublicKey> Mailbox<Message<S, R, P>> {
+impl<S: Sender, R: Receiver, N: Array> Mailbox<Message<S, R, N>> {
     /// Send a message to the actor to spawn a new task for the given peer.
     ///
     /// This may be rejected when the spawner is backlogged, or return closed after shutdown, which
@@ -36,7 +36,7 @@ impl<S: Sender, R: Receiver, P: PublicKey> Mailbox<Message<S, R, P>> {
     pub fn spawn(
         &mut self,
         connection: (S, R),
-        reservation: Reservation<P>,
+        reservation: Reservation<N>,
     ) -> Unreliable<Feedback> {
         self.0.enqueue(Message::Spawn {
             peer: reservation.metadata().public_key().clone(),
@@ -128,7 +128,7 @@ mod tests {
                 context.child("dialer"),
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                remote_pk,
+                remote_pk.clone(),
                 SakeCupsSuite::keyed::<PublicKey, _>(
                     sake::X25519,
                     sake::Version::V1,
@@ -156,13 +156,12 @@ mod tests {
             let peer_1 = PrivateKey::from_seed(1).public_key();
             let peer_2 = PrivateKey::from_seed(2).public_key();
 
-            let (mut spawner, mut receiver) =
-                Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
-                    context.child("spawner_mailbox"),
-                    NZUsize!(1),
-                );
+            let (mut spawner, mut receiver) = Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
+                context.child("spawner_mailbox"),
+                NZUsize!(1),
+            );
             let (tracker_sender, mut tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey>>(
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(10),
                 );

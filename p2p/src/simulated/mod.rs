@@ -202,8 +202,8 @@ pub use network::{
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, AddressableTrackedPeers, Blocker as _, CheckedSender as _,
-        Ingress, LimitedSender as _, Manager, Provider, Receiver, Recipients, Sender, TrackedPeers,
+        Address, AddressableManager, Blocker as _, CheckedSender as _, Ingress, LimitedSender as _,
+        Manager, Provider, Receiver, Recipients, Sender, TrackedPeers,
     };
     use commonware_cryptography::{
         Signer as _,
@@ -2568,7 +2568,7 @@ mod tests {
 
             manager.track(
                 7,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, Address>::try_from([(pk1.clone(), addr1)]).unwrap(),
                     Map::<_, Address>::try_from([(pk2, addr2)]).unwrap(),
                 ),
@@ -2608,7 +2608,7 @@ mod tests {
 
             manager.track(
                 11,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, Address>::try_from([(pk.clone(), addr_primary.clone())]).unwrap(),
                     Map::<_, Address>::try_from([(pk.clone(), addr_secondary)]).unwrap(),
                 ),
@@ -3165,7 +3165,7 @@ mod tests {
             let mut socket = oracle.control(pk2).socket_manager();
             socket.track(
                 9,
-                AddressableTrackedPeers::new(
+                TrackedPeers::new(
                     Map::<_, Address>::try_from([(pk1.clone(), addr)]).unwrap(),
                     Map::default(),
                 ),
