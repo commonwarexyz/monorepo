@@ -261,7 +261,6 @@ impl<S: UnlimitedSender, E: Clock> CheckedSender<'_, S, E> {
     ///
     /// The rate limit is applied to `recipients` exactly as it is to the checked recipients in
     /// [`CheckedSender::send_with_receipt`](crate::CheckedSender::send_with_receipt).
-    #[commonware_macros::stability(BETA)]
     pub(crate) fn send_to(
         self,
         recipients: Recipients<S::PublicKey>,
@@ -927,7 +926,7 @@ mod tests {
 
             // Send to many peers without ever addressing Recipients::All
             let rounds = 8u64;
-            let per_round = 2 * MIN_PRUNE_AT as u64;
+            let per_round = 128u64;
             for round in 0..rounds {
                 for i in 0..per_round {
                     let peer = key(round * per_round + i);

@@ -582,10 +582,9 @@ where
             return None;
         }
 
-        let pending_deadline = self.pending.peek().map(|(_, order)| order.deadline);
         match self.waiter {
-            Waiter::Ready => pending_deadline,
-            Waiter::Until(deadline) => pending_deadline.max(Some(deadline)),
+            Waiter::Ready => self.pending.peek().map(|(_, order)| order.deadline),
+            Waiter::Until(deadline) => Some(deadline),
             Waiter::Parked => None,
         }
     }
@@ -2235,13 +2234,14 @@ mod tests {
         });
     }
 
-    /// A failed available-peer submission must retry before a later quota deadline.
+    /// A scan with a failed submission and a rate-limited peer wakes at the earlier of the retry
+    /// and the refill.
     #[test]
-    fn test_failed_submission_retry_precedes_later_rate_limit() {
-        for retry_delay in [
-            Duration::from_millis(100),
-            Duration::ZERO,
-            Duration::from_secs(2),
+    fn test_failed_scan_wakes_at_earlier_of_retry_and_refill() {
+        for (retry_delay, wake) in [
+            (Duration::from_millis(100), Duration::from_millis(100)),
+            (Duration::ZERO, Duration::from_millis(1)),
+            (Duration::from_secs(2), Duration::from_secs(1)),
         ] {
             Runner::default().start(|context| async move {
                 let mut fetcher = create_test_fetcher(context.child("fetcher"));
@@ -2268,14 +2268,9 @@ mod tests {
                 fetcher.add_targets(MockKey(1), [limited_peer, rejecting_peer]);
                 fetcher.add_ready(MockKey(1));
                 fetcher.fetch(&mut sender);
-                let fallback = if retry_delay.is_zero() {
-                    Duration::from_millis(1)
-                } else {
-                    retry_delay
-                };
                 assert_eq!(
                     fetcher.get_pending_deadline(),
-                    Some(context.current() + fallback.min(Duration::from_secs(1)))
+                    Some(context.current() + wake)
                 );
             });
         }
@@ -3399,6 +3394,9 @@ mod tests {
             let peer = PrivateKey::from_seed(1).public_key();
             let other = PrivateKey::from_seed(2).public_key();
             fetcher.reconcile(slice::from_ref(&peer));
+
+            // Give the peer a score that a failure penalty would lower.
+            fetcher.record_response(&peer, Duration::from_millis(1), 1_024);
             let before = peer_weight(&fetcher, &peer);
             let mut sender = WrappedSender::new(RedirectMockSender(other));
 
