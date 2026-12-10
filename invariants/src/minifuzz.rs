@@ -114,11 +114,11 @@ impl Branch {
         Self::try_from_hex(s).expect("invalid MINIFUZZ_BRANCH hex format (expected 24 hex chars)")
     }
 
-    const fn next(self) -> Self {
+    const fn advance(self, step: u32) -> Self {
         Self {
             seed: self.seed,
-            thread: self.thread.wrapping_add(1),
-            size: self.size.saturating_add(1),
+            thread: self.thread.wrapping_add(step),
+            size: self.size.saturating_add(step),
         }
     }
 
@@ -317,6 +317,7 @@ pub struct Builder {
     min_iterations: u64,
     seed: Option<u64>,
     reproduce: Option<Branch>,
+    partition: Option<(u32, u32)>,
 }
 
 impl Default for Builder {
@@ -326,6 +327,7 @@ impl Default for Builder {
             min_iterations: 100,
             seed: None,
             reproduce: None,
+            partition: None,
         }
     }
 }
@@ -377,17 +379,46 @@ impl Builder {
         }
     }
 
+    /// Partitions branch exploration across `partitions` parallel invocations, visiting every
+    /// `partitions`-th branch starting at `partition`.
+    ///
+    /// Each partition explores distinct branch threads while still reaching deep branch sizes.
+    /// Ignored when reproducing a specific branch via [Self::with_reproduce] or
+    /// `MINIFUZZ_BRANCH`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `partitions == 0` or `partition >= partitions`.
+    pub const fn with_partition(self, partition: u32, partitions: u32) -> Self {
+        assert!(partitions > 0, "partitions must be non-zero");
+        assert!(partition < partitions, "partition must be < partitions");
+        Self {
+            partition: Some((partition, partitions)),
+            ..self
+        }
+    }
+
     /// Runs the fuzz test. Panics if a failure is found.
     pub fn test(
         self,
         mut s: impl FnMut(&mut arbitrary::Unstructured<'_>) -> Result<(), arbitrary::Error>,
     ) {
-        let mut branch = match (self.reproduce, self.seed) {
-            (Some(b), _) => b,
-            (None, Some(seed)) => Branch::new(seed),
-            (None, None) => {
-                branch_from_env().unwrap_or_else(|| Branch::new(UnwrapErr(SysRng).next_u64()))
+        let (mut branch, step) = match (self.reproduce, self.seed) {
+            (Some(b), _) => (b, 1),
+            (None, Some(seed)) => {
+                let (offset, step) = self.partition.unwrap_or((0, 1));
+                (Branch::new(seed).advance(offset), step)
             }
+            (None, None) => branch_from_env().map_or_else(
+                || {
+                    let (offset, step) = self.partition.unwrap_or((0, 1));
+                    (
+                        Branch::new(UnwrapErr(SysRng).next_u64()).advance(offset),
+                        step,
+                    )
+                },
+                |b| (b, 1),
+            ),
         };
         let mut sampler = Sampler::new(branch);
         let mut tries: u64 = 0;
@@ -441,7 +472,7 @@ impl Builder {
                     }
                 }
             }
-            branch = branch.next();
+            branch = branch.advance(step);
             sampler.switch(branch);
         }
         eprintln!("failed to find, final: {}", branch);
@@ -572,5 +603,56 @@ mod tests {
                 assert_ne!(v, 42);
                 Ok(())
             });
+    }
+
+    #[test]
+    fn partition_explores_disjoint_branches_at_full_depth() {
+        // With search_limit(25) across 4 partitions, each partition starts at size = p and steps
+        // by 4, covering 100 total tries with distinct branch streams.
+        let mut all_samples = Vec::new();
+        for partition in 0..4 {
+            let mut samples = Vec::new();
+            super::Builder::default()
+                .with_seed(42)
+                .with_search_limit(25)
+                .with_partition(partition, 4)
+                .test(|u| {
+                    let bytes: [u8; 8] = u.arbitrary()?;
+                    samples.push(bytes);
+                    Ok(())
+                });
+            assert_eq!(samples.len(), 25);
+            all_samples.push(samples);
+        }
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(all_samples[i], all_samples[j]);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MINIFUZZ_BRANCH = 0x")]
+    fn partition_is_ignored_when_reproducing() {
+        super::Builder::default()
+            .with_partition(3, 4)
+            .with_reproduce("0x0000000000000000000000a0")
+            .test(|u| {
+                let v: u8 = u.arbitrary()?;
+                assert_ne!(v, 42);
+                Ok(())
+            });
+    }
+
+    #[test]
+    #[should_panic(expected = "partitions must be non-zero")]
+    fn partition_rejects_zero_partitions() {
+        let _ = super::Builder::default().with_partition(0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "partition must be < partitions")]
+    fn partition_rejects_out_of_range_partition() {
+        let _ = super::Builder::default().with_partition(4, 4);
     }
 }
