@@ -22,7 +22,8 @@ RUN apt-get update && apt-get install --assume-yes --no-install-recommends \
   libc6-dev-riscv64-cross \
   binutils-riscv64-linux-gnu \
   llvm \
-  clang
+  clang \
+  && rm -rf /var/lib/apt/lists/*
 
 # Copy the RISC-V GNU toolchain from the previous stage
 COPY --from=rv-bare /opt/riscv /opt/riscv
@@ -30,7 +31,7 @@ COPY --from=rv-bare /opt/riscv /opt/riscv
 # Install Rustup and Rust
 ENV RUST_VERSION=nightly
 ENV PATH="/root/.cargo/bin:${PATH}"
-RUN curl https://sh.rustup.rs -sSf | bash -s -- -y --default-toolchain ${RUST_VERSION} --component rust-src
+RUN curl https://sh.rustup.rs -sSf | bash -s -- -y --profile minimal --default-toolchain ${RUST_VERSION} --component rust-src
 
 # Add the RV toolchain to the path
 ENV PATH="/opt/riscv/bin:${PATH}"

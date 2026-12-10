@@ -909,8 +909,23 @@ jobs:
       with:
         rust-cache-enabled: false
         targets: aarch64-unknown-none-softfloat,x86_64-unknown-none
+    - name: Cache no_std Cargo registry
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/no-std-cargo
+        key: no-std-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          no-std-cargo-${{ runner.os }}-${{ runner.arch }}-
     - name: Check no_std compatibility
+      env:
+        NO_STD_CARGO_CACHE: ${{ runner.temp }}/no-std-cargo
       run: ./.github/scripts/check_no_std.sh
+    - name: Fix no_std Cargo cache ownership
+      if: always()
+      run: |
+        if [ -d "$RUNNER_TEMP/no-std-cargo" ]; then
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/no-std-cargo"
+        fi
     # Soft-float targets lack the vector baseline, so SIMD must build and dispatch to scalar.
     - name: Check SIMD fallback on soft-float targets
       run: |
