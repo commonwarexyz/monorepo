@@ -9,6 +9,7 @@ use private::Backend;
 use rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
+/// Length of a shared secret.
 pub(super) const SHARED_SECRET_LENGTH: usize = 32;
 
 /// Length of the key generation seed `d || z`.
@@ -44,7 +45,7 @@ pub(super) mod private {
 
     /// An implementation of FIPS 203 for the parameter set `V`.
     ///
-    /// Encapsulation keys and ciphertexts are encodings of the sizes of `V`.
+    /// The methods take encapsulation keys and ciphertexts as encodings of the sizes of `V`.
     pub trait Backend<V> {
         /// Decapsulation key as the implementation holds it, zeroized on drop.
         type DecapsulationKey: Send + 'static;
@@ -63,14 +64,15 @@ pub(super) mod private {
         ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>>;
 
         /// Decapsulates `ct` with `ML-KEM.Decaps_internal`. Returns `None` if the implementation
-        /// rejects the key.
+        /// rejects the key or the ciphertext.
         fn decapsulate(
             dk: Self::DecapsulationKey,
             ct: &[u8],
         ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>>;
 
         /// Decodes the FIPS 203 decapsulation key `dk`. An implementation that checks the key
-        /// while it decodes returns `None` for a key that fails.
+        /// while it decodes returns `None` for a key that fails the hash check of FIPS 203
+        /// (Section 7.3).
         #[cfg(test)]
         fn decode(dk: &[u8]) -> Option<Self::DecapsulationKey>;
 
@@ -79,7 +81,8 @@ pub(super) mod private {
         fn encode(dk: &Self::DecapsulationKey) -> Vec<u8>;
     }
 
-    /// Parameters of a [super::Variant] that only this crate uses.
+    /// The implementation of FIPS 203 that a [super::Variant] runs. The trait is sealed, so only
+    /// this crate implements [super::Variant].
     pub trait Sealed: Sized {
         /// Implementation of FIPS 203 that this target runs.
         type Backend: Backend<Self>;
@@ -93,6 +96,10 @@ pub type EncapsulationKey<V> = <V as Variant>::EncapsulationKey;
 pub type Ciphertext<V> = <V as Variant>::Ciphertext;
 
 /// Decapsulation key of the parameter set `V`, zeroized on drop.
+///
+/// The key has no encoding, so it cannot be stored or loaded. It holds the form of the key that
+/// the implementation of the build decapsulates with, whose size the crate documentation gives.
+/// [Kem::decapsulate] consumes the key, so a key decapsulates one ciphertext.
 pub struct DecapsulationKey<V: Variant>(<V::Backend as Backend<V>>::DecapsulationKey);
 
 /// ML-KEM-512 as a key encapsulation mechanism, NIST security category 1.

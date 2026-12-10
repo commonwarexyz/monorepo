@@ -1,7 +1,8 @@
 //! Expansion of seeds into the matrix and the noise of ML-KEM (FIPS 203, Section 4.2.2).
 //!
-//! The matrix and the noise each expand one SHAKE stream per polynomial. [Matrix] and [Noise] are
-//! those streams, which [super::stream::run] runs side by side.
+//! Each polynomial of the matrix and of the noise comes from the output of its own SHAKE
+//! computation. [Matrix] and [Noise] are those computations, as streams that
+//! [super::stream::run] runs side by side.
 //!
 //! # Rejection
 //!
@@ -13,7 +14,7 @@
 //!
 //! A coefficient of the noise is the number of ones among `eta` bits of a stream, minus the number
 //! of ones among the next `eta` bits. A fixed number of bytes gives the 256 coefficients, and the
-//! kernels count the ones of all the coefficients of a word at once, without a branch.
+//! kernels count the ones of every coefficient of a vector at once, without a branch.
 use super::{
     field::{Q, reduce_once},
     keccak::{SHAKE, SHAKE128, SHAKE256, States},
@@ -31,8 +32,8 @@ const CANDIDATES: usize = 16;
 /// Number of words of a block of SHAKE256.
 const NOISE_WORDS: usize = SHAKE256 / 8;
 
-/// Number of words of a block of SHAKE256 that hold whole groups of 32 coefficients of noise with
-/// `eta = 3`. A group takes three words.
+/// Number of words of a block of SHAKE256 that [binomial3] can take. Noise with `eta = 3` takes
+/// three words for every 32 coefficients, and a block holds five times three words and two more.
 const WHOLE_WORDS: usize = NOISE_WORDS / 3 * 3;
 
 /// Number of words of a block of SHAKE256 after the whole groups.
@@ -54,8 +55,9 @@ struct RejectUniform<'a> {
 }
 
 impl RejectUniform<'_> {
-    /// Number of steps of x86v4c that load a vector at their own candidates. A load reads eight
-    /// words, and the last two steps would read past the block, so both load its last eight words.
+    /// Number of steps of x86v4c that load the vector that starts at their own candidates. A load
+    /// reads eight words, and the last two steps would read past the block, so both load its
+    /// last eight words.
     const WHOLE_STEPS: usize = 5;
 
     /// The 32-bit lanes of the last eight words of a block where the candidates of the last two
@@ -64,15 +66,16 @@ impl RejectUniform<'_> {
 
     /// The lanes of a loaded vector that hold the candidates of each 128-bit group. Group `g` of
     /// four candidates starts at byte `6 * g`, which is in lane `floor(3 * g / 2)`. A group holds
-    /// six bytes, so [Self::SPREAD] reads its first two lanes only. The indices of the other two
-    /// pass the last lane in the last load, where they wrap and do no harm.
+    /// six bytes, so [Self::SPREAD] reads its first two lanes only. In the last load the indices
+    /// of the other two pass the last lane, and the permutation takes them modulo the number of
+    /// lanes.
     const GROUPS: [u32; 16] = [0, 1, 2, 3, 1, 2, 3, 4, 3, 4, 5, 6, 4, 5, 6, 7];
 
     /// Byte indices that copy the two bytes of each of the four candidates of a 128-bit group to
     /// a lane. The first candidate of a pair is in the first and second of three bytes, and the
-    /// second candidate is in the second and third. The six bytes of a group start at its first
-    /// byte if the group is even, and at its third byte if it is odd. An index with its top bit
-    /// set gives a zero byte.
+    /// second candidate is in the second and third. The six bytes of group `g` start at byte 0
+    /// of the lanes that [Self::GROUPS] gives the group if `g` is even, and at byte 2 if `g` is
+    /// odd. An index with its top bit set gives a zero byte.
     const SPREAD: [u8; 64] = {
         let mut spread = [0x80; 64];
         let mut lane = 0;
@@ -147,7 +150,8 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
         accepted
     }
 
-    /// Tests sixteen candidates at a time and packs the ones to keep with one instruction.
+    /// Tests sixteen candidates at a time and packs the ones to keep with one instruction,
+    /// VPCOMPRESSD.
     #[inline(always)]
     fn x86_v4c(self, simd: S) -> usize
     where
@@ -204,18 +208,18 @@ impl<S: X86V4C> Tables<S> {
             simd.u32_shr::<4>(pairs),
         );
 
-        // Subtracting `q` sets bit 31 of the difference for a candidate below `q`. `keep` has no
-        // other bit set, so the top bits of its bytes have one bit set for each candidate to
-        // keep, the last bit of a half byte.
+        // Subtracting `q` sets bit 31 of the difference for a candidate below `q`, and `keep`
+        // holds that bit alone. The top bits of the bytes of `keep` then have bit `4i + 3` set
+        // if candidate `i` is one to keep, which is the top bit of half byte `i`.
         let below = simd.u32_sub(candidates, simd.u32_splat(u32::from(Q)));
         let keep = simd.u32_and(below, simd.u32_splat(1 << 31));
         let kept = simd.u32_compress(candidates, keep);
         let bits = simd.u8_movemask(simd.u32_as_u8(keep));
 
         // Count the bits. Adding each half byte to the next leaves a count of at most two in
-        // every byte, and the multiplication adds the eight bytes into the top one. The backend
-        // does not enable the instruction that counts bits, and the count that the compiler
-        // emits without it is longer than this one.
+        // every byte, and the multiplication adds the eight bytes into the top one. x86v4c does
+        // not enable POPCNT, and the count that the compiler emits without it takes more
+        // instructions than this one.
         let pairs = ((bits >> 3) + (bits >> 7)) & 0x0f0f_0f0f_0f0f_0f0f;
         let count = (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
 
@@ -329,7 +333,7 @@ fn binomial2<S: Simd>(simd: S, words: &[u64], poly: &mut Poly) {
 const BLOCK_WORDS: usize = WHOLE_WORDS;
 
 /// Number of groups of 24 bits that [binomial3] expands at a time: eight for every three words,
-/// and then enough of zeros to fill the vectors of every backend.
+/// then enough groups of zeros to fill the vectors of every backend.
 const BLOCK_GROUPS: usize = (8 * BLOCK_WORDS / 3).next_multiple_of(MAX_LANES / 2);
 
 /// Sets `coefficients` from the bytes of `words`, 32 coefficients from every three words and
@@ -337,7 +341,7 @@ const BLOCK_GROUPS: usize = (8 * BLOCK_WORDS / 3).next_multiple_of(MAX_LANES / 2
 ///
 /// `words` holds a multiple of three words, at most [BLOCK_WORDS]. The coefficients are residues
 /// of numbers between -3 and 3, below `q`. The time taken does not depend on the bytes, and the
-/// function zeroizes its copies of them.
+/// function zeroizes the two buffers that it fills from them.
 fn binomial3<S: Simd>(simd: S, words: &[u64], coefficients: &mut [u16]) {
     // Three bytes give four coefficients. Three words hold eight groups of three bytes, and each
     // group takes a lane of 32 bits.
@@ -371,7 +375,8 @@ fn binomial3<S: Simd>(simd: S, words: &[u64], coefficients: &mut [u16]) {
             for (groups, coefficients) in pieces {
                 // Add the three bits of each triple, which leaves eight sums in a group. A
                 // coefficient is one sum minus the next. Adding 3 to each first sum keeps
-                // every difference positive, so no difference borrows from the next.
+                // every difference from going below zero, so no difference borrows from the
+                // next.
                 let bits = simd.u32_load(groups);
                 let ones = simd.u32_splat(0x24_9249);
                 let sums = simd.u32_add(
@@ -419,8 +424,8 @@ fn binomial3<S: Simd>(simd: S, words: &[u64], coefficients: &mut [u16]) {
     zeroize::optimization_barrier(&expanded);
 }
 
-/// The stream that expands one polynomial of the secret or of the noise: its coefficients come
-/// from the bytes of `PRF(seed, nonce)` and are between `-eta` and `eta` (FIPS 203, Algorithm 8 on
+/// The stream that expands one polynomial of the noise: its coefficients come from the bytes of
+/// `PRF(seed, nonce)` and are between `-eta` and `eta` (FIPS 203, Algorithm 8 on
 /// the output of the function `PRF` of Section 4.1).
 ///
 /// The coefficients are residues below `q`. The seed is secret, so the stream zeroizes the words

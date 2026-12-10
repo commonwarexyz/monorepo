@@ -1,14 +1,13 @@
 //! SHA-3 and SHAKE computations that share permutations.
 //!
-//! Almost all the time of ML-KEM goes to Keccak. Much of what it hashes does not depend on the
-//! rest: each polynomial of the matrix and of the noise expands from its own input, and
+//! Most of the time of ML-KEM goes to Keccak, and many of its hashes take inputs that no other
+//! hash produces: each polynomial of the matrix and of the noise expands from its own input, and
 //! encapsulation hashes the key that the matrix expands from. A [Stream] is one such computation,
 //! and [run] gives each stream one of the eight states of a [States], so that up to eight streams
 //! share every permutation. A stream that ends leaves its state to the next stream.
 //!
 //! On a backend whose vectors have fewer than eight lanes of 64 bits, a permutation costs one
-//! pass per vector of states in use. [run] fills the first states first, which keeps the streams
-//! in as few vectors as it can.
+//! pass per vector of states in use. [run] starts a stream in the first state that is free.
 use super::{
     keccak::{SHA3, SHA3_256, SHA3_512, SHAKE, SHAKE256, STATES, States},
     poly::Poly,
@@ -22,7 +21,8 @@ pub struct Digest<'a> {
     /// Rate in bytes of the function.
     rate: usize,
 
-    /// The byte that ends the input of the function.
+    /// The byte of the function that holds its domain separation bits and the first bit of the
+    /// padding: [SHA3] or [SHAKE].
     end: u8,
 
     /// The two parts of the input.
@@ -34,6 +34,7 @@ pub struct Digest<'a> {
     /// Whether the state has absorbed the last block of the input, with its padding.
     padded: bool,
 
+    /// Where the digest writes the first bytes of its output.
     output: &'a mut [u8],
 }
 
@@ -69,7 +70,7 @@ pub enum Stream<'a> {
     Digest(Digest<'a>),
     /// The expansion of one polynomial of the matrix.
     Matrix(Matrix<'a>),
-    /// The expansion of one polynomial of the secret or of the noise.
+    /// The expansion of one polynomial of the noise.
     Noise(Noise<'a>),
 }
 
@@ -178,7 +179,8 @@ pub fn run<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) 
         }
         states.permute(simd, active);
 
-        // One kernel continues every stream, so that the streams of a kind share its constants.
+        // Continue every stream in one kernel, so that streams of the same kind share the vector
+        // constants that the kernel loads.
         simd.execute(
             #[inline(always)]
             |simd: S| {

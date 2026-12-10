@@ -3,9 +3,14 @@
 //! An encoding packs the coefficients of a polynomial `bits` bits each, least significant bit
 //! first. A key packs the 12 bits of every coefficient. A ciphertext first compresses each
 //! coefficient to fewer bits: [compress] maps a coefficient `x` to the nearest integer to
-//! `x * 2^bits / q`, and [decompress] maps a compressed `y` back to the nearest integer to
-//! `y * q / 2^bits`. A coefficient that goes through both comes back within about `q / 2^(bits+1)`
-//! of where it started.
+//! `x * 2^bits / q`, modulo `2^bits`, and [decompress] maps a compressed `y` back to the nearest
+//! integer to `y * q / 2^bits`. A coefficient that goes through both comes back within
+//! `round(q / 2^(bits+1))` of where it started, modulo `q`.
+//!
+//! [pack] and [unpack] move eight coefficients at a time, which fill a whole number of bytes. Each
+//! builds the two halves of the eight in 64-bit words, in one loop per width so that every shift
+//! is by a constant. [compress] and [decompress] multiply instead of dividing, since a division
+//! could take time that depends on a secret coefficient.
 use super::{
     field::Q,
     poly::{N, Poly},
@@ -141,7 +146,7 @@ pub fn is_canonical(polys: &[Poly]) -> bool {
 /// The kernel first estimates the quotient of `x * 2^bits` by `q` as
 /// `t = floor(x * m / 2^16)` with `m = floor(2^(16 + bits) / q)`. Rounding `m` down takes less than
 /// `x / 2^16 < 1` from the quotient, and rounding `t` down takes less than one more, so `t` is the
-/// quotient or one less. The remainder `r = x * 2^bits - t * q` is therefore in `[0, 2q)`, which
+/// quotient or one less. The remainder `r = x * 2^bits - t * q` is therefore in `[0, 2q)`. That
 /// fits a lane, so the kernel computes only the low half of each of the two products.
 ///
 /// `x * 2^bits / q` is `t + r / q`. The nearest integer is `t`, plus one if `r` is at least

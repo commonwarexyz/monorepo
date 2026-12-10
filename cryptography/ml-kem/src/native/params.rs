@@ -10,11 +10,10 @@ pub trait Parameters: 'static {
     /// Rows and columns of the matrix `A` (`k`).
     const K: usize;
 
-    /// Bound on the coefficients of the secret and the noise of a key, and of the randomness of a
-    /// ciphertext (`eta1`).
+    /// Bound on the coefficients of `s` and `e` of a key and of `y` of a ciphertext (`eta1`).
     const ETA1: usize;
 
-    /// Bound on the coefficients of the noise of a ciphertext (`eta2`).
+    /// Bound on the coefficients of `e1` and `e2` of a ciphertext (`eta2`).
     const ETA2: usize;
 
     /// Bits of a compressed coefficient of the vector `u` of a ciphertext (`d_u`).

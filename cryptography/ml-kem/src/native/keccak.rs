@@ -34,12 +34,12 @@ pub const SHA3_256: usize = 136;
 /// Rate in bytes of SHA3-512.
 pub const SHA3_512: usize = 72;
 
-/// The byte that ends the input of a SHAKE function: the bits 1111 that the function appends,
-/// and then the first one bit of the padding.
+/// The domain separation bits 1111 that a SHAKE function appends to its input, followed by the
+/// first one bit of the padding, as one byte.
 pub const SHAKE: u8 = 0x1f;
 
-/// The byte that ends the input of a SHA-3 function: the bits 01 that the function appends, and
-/// then the first one bit of the padding.
+/// The domain separation bits 01 that a SHA-3 function appends to its input, followed by the
+/// first one bit of the padding, as one byte.
 pub const SHA3: u8 = 0x06;
 
 /// Number of states of a [States]: the most lanes of 64 bits that a vector has on any backend.
@@ -185,7 +185,7 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
         d[x] = words.xor(c[(x + 4) % 5], words.rotate_left::<1>(c[(x + 1) % 5]));
     }
 
-    // Rho and pi: rotate each word by its offset and move it to word `(y, 2x + 3y)`.
+    // Rho and pi: rotate each word by its offset and move it to word `(y, (2x + 3y) mod 5)`.
     let mut b = *a;
     macro_rules! rho_pi {
         ($($from:literal => $to:literal, $offset:literal;)*) => {$(
@@ -220,14 +220,16 @@ fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
     }
 }
 
-/// Applies Keccak-p[1600, 24] to the states of `words` whose bit is set in `active`.
+/// Applies Keccak-p[1600, 24] to the states of `words` whose bit is set in `active`, and to any
+/// other state that shares a vector with one of them.
 struct Permute<'a> {
     words: &'a mut [[u64; STATES]; WORDS],
     active: u8,
 }
 
 impl Permute<'_> {
-    /// Permutes the states from `first` on that share a vector, as lanes of 25 vectors.
+    /// Permutes the states of the vector that starts at state `first`, as the lanes of 25
+    /// vectors.
     #[inline(always)]
     fn vector<S: Simd>(&mut self, simd: S, first: usize) {
         let words = Vectors(simd);
@@ -253,9 +255,8 @@ impl Permute<'_> {
         }
     }
 
-    /// Returns the bits of `active` for the states that share a vector with state `first`, the
-    /// first state of the vector.
-    const fn group<S: Simd>(&self, first: usize) -> u32 {
+    /// Returns the bits of `active` for the states of the vector that starts at state `first`.
+    const fn lanes<S: Simd>(&self, first: usize) -> u32 {
         (self.active as u32 >> first) & ((1 << S::U64_LANES) - 1)
     }
 }
@@ -263,22 +264,22 @@ impl Permute<'_> {
 impl<S: Simd> Operation<S> for Permute<'_> {
     type Output = ();
 
-    /// Permutes each vector of states that holds an active state. A state that is active alone
-    /// in its vector permutes in 64-bit registers, which takes less time than a vector whose
-    /// other lanes hold nothing.
+    /// Permutes each vector of states that holds an active state. The kernel permutes a state
+    /// that is active alone in its vector in 64-bit registers, which takes less time than a
+    /// vector whose other lanes hold nothing.
     #[inline(always)]
     fn portable(mut self, simd: S) {
         for first in (0..STATES).step_by(S::U64_LANES) {
-            let group = self.group::<S>(first);
-            if group.is_power_of_two() {
-                self.registers(first + group.trailing_zeros() as usize);
-            } else if group != 0 {
+            let lanes = self.lanes::<S>(first);
+            if lanes.is_power_of_two() {
+                self.registers(first + lanes.trailing_zeros() as usize);
+            } else if lanes != 0 {
                 self.vector(simd, first);
             }
         }
     }
 
-    /// Permutes the eight states in one vector of states, whatever their number. With AVX-512
+    /// Permutes all eight states as one vector, however many of them are active. With AVX-512
     /// that takes less time than 64-bit registers take for one state.
     #[inline(always)]
     fn x86_v4c(mut self, simd: S)
@@ -302,8 +303,9 @@ pub struct States {
 
 impl Drop for States {
     fn drop(&mut self) {
-        // The barrier makes the compiler keep the store, which fills whole vectors. The
-        // implementation of `zeroize` for a slice would store one word at a time.
+        // Assign zeros to all the words, which the compiler stores as whole vectors, and pass
+        // them to the barrier so that the compiler keeps the store. The implementation of
+        // `zeroize` for a slice would store one word at a time.
         self.words = [[0; STATES]; WORDS];
         zeroize::optimization_barrier(self);
     }
@@ -333,7 +335,8 @@ impl States {
         }
     }
 
-    /// Adds `bytes` to the bytes of state `state` that start at `offset`.
+    /// Adds `bytes` to the bytes of state `state` that start at `offset`. The bytes must end
+    /// within the 200 bytes of the state.
     pub fn add_bytes(&mut self, state: usize, offset: usize, bytes: &[u8]) {
         // Split off the bytes that complete the word at `offset`, then add whole words.
         let (head, bytes) = bytes.split_at(bytes.len().min(offset.wrapping_neg() % 8));
@@ -357,14 +360,16 @@ impl States {
         self.add_few_bytes(state, rate - 1, &[0x80]);
     }
 
-    /// Copies the first words of state `state` to `words`, as many as `words` holds.
+    /// Copies the first words of state `state` to `words`, as many as `words` holds, which must
+    /// be at most 25.
     pub fn read_words(&self, state: usize, words: &mut [u64]) {
         for (output, word) in words.iter_mut().zip(&self.words) {
             *output = word[state];
         }
     }
 
-    /// Copies the first bytes of state `state` to `bytes`, as many as `bytes` holds.
+    /// Copies the first bytes of state `state` to `bytes`, as many as `bytes` holds, which must
+    /// be at most 200.
     pub fn read_bytes(&self, state: usize, bytes: &mut [u8]) {
         for (chunk, word) in bytes.chunks_mut(8).zip(&self.words) {
             chunk.copy_from_slice(&word[state].to_le_bytes()[..chunk.len()]);
@@ -374,9 +379,9 @@ impl States {
     /// Applies Keccak-p[1600, 24] to every state whose bit is set in `active`, where bit `j`
     /// stands for state `j`.
     ///
-    /// A vector permutes every one of its lanes, so the kernel may also permute the states that
-    /// share a vector with an active state. A caller keeps nothing in a state that it does not
-    /// name.
+    /// The kernel permutes whole vectors, so it may also permute the states that share a vector
+    /// with an active state. A state that `active` does not name must hold nothing that the
+    /// caller needs.
     pub fn permute<S: Simd>(&mut self, simd: S, active: u8) {
         const { assert!(STATES.is_multiple_of(S::U64_LANES)) };
         simd.execute(Permute {

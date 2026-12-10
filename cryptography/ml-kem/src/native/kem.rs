@@ -9,23 +9,23 @@
 //! To encrypt a message of 256 bits, a sender draws small vectors `y` and `e1` and a small
 //! polynomial `e2`. The ciphertext holds `u = A^T * y + e1` and `v = t^T * y + e2 + mu`, where
 //! coefficient `i` of `mu` is `q / 2` rounded if bit `i` of the message is set, and zero if not.
-//! The ciphertext keeps only the top bits of each coefficient.
+//! The ciphertext keeps each coefficient rounded to a few bits (see [encode::compress]).
 //!
-//! The receiver computes `v - s^T * u`. That is `mu` plus `e^T * y + e2 - s^T * e1` and what the
-//! rounding of the ciphertext changed, all of which is small. Each coefficient is therefore nearer
-//! to `q / 2` or to zero, which gives a bit of the message.
+//! The receiver computes `v - s^T * u`. That is `mu` plus `e^T * y + e2 - s^T * e1` plus the
+//! error of the rounding, and all of these are small. Each coefficient therefore lies near
+//! `q / 2` or near zero modulo `q`, and which of the two gives a bit of the message.
 //!
 //! Encapsulation encrypts a random message. It derives `y`, `e1`, and `e2` from a hash of the
 //! message and of the encapsulation key, and the same hash gives the shared secret. Decapsulation
 //! decrypts, encrypts the result again in the same way, and compares the two ciphertexts. If they
-//! differ, no one encapsulated the ciphertext to this key, and decapsulation returns a secret
-//! derived from the ciphertext and from a seed `z` that only the decapsulation key holds.
+//! are equal it returns the shared secret of that hash. If they differ it returns a hash of the
+//! ciphertext and of a seed `z` that only the decapsulation key holds.
 //!
 //! # Representation
 //!
 //! [DecapsulationKey] holds `A`, `t`, and `s` in the domain of the NTT, where two polynomials
-//! multiply value by value. Encryption transforms `y`, multiplies in that domain, and transforms
-//! each product back.
+//! multiply as 128 pairs of remainders (see [ntt]). Encryption transforms `y`, multiplies in that
+//! domain, and transforms each product back.
 #[cfg(test)]
 use super::field::Q;
 use super::{
@@ -63,7 +63,7 @@ const KEY_POLY: usize = encode::bytes(KEY_BITS);
 /// A decapsulation key, expanded once so that decapsulation starts from the matrix and from the
 /// transforms of `s` and `t`.
 ///
-/// The secret parts of the key are zeroized on drop.
+/// Dropping the key zeroizes `s`, its twist, and `z`.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DecapsulationKey<const K: usize> {
     /// The seed `rho` of the matrix, which only the encoding of the key in tests needs.
@@ -83,8 +83,10 @@ pub struct DecapsulationKey<const K: usize> {
     #[zeroize(skip)]
     h: [u8; SEED],
 
-    /// The secret vector `s`, in the domain of the NTT, and its [ntt::twist].
+    /// The secret vector `s`, in the domain of the NTT.
     s: [Poly; K],
+
+    /// The [ntt::twist] of `s`.
     s_twisted: [Poly; K],
 
     /// The seed `z` of the secret that decapsulation returns for a ciphertext it rejects.
@@ -150,8 +152,9 @@ fn noise<'a>(
 fn equal(a: &[u8], b: &[u8]) -> Choice {
     assert_eq!(a.len(), b.len());
 
-    // Gather the differences between all the bytes in one word, eight bytes at a time. Comparing
-    // the bytes one pair at a time would put a barrier against the optimizer after each pair.
+    // Gather the differences between all the bytes in one word, eight bytes at a time. The slice
+    // comparison of `subtle` compares one pair of bytes at a time and puts a barrier against the
+    // optimizer after each pair, where one word of differences takes one barrier.
     let (a_words, a_rest) = a.as_chunks::<8>();
     let (b_words, b_rest) = b.as_chunks::<8>();
     let mut differences = 0;
@@ -179,12 +182,13 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
     assert_eq!(ek.len(), P::ENCAPSULATION_KEY);
     let (d, z) = seed.split_at(SEED);
 
-    // Split the hash of `d` into the seed of the matrix and the seed of `s` and `e`.
+    // Split `G(d || k)` into the seed `rho` of the matrix and the seed `sigma` of `s` and `e`.
     let mut seeds = Zeroizing::new([0; 2 * SEED]);
     stream::run(simd, [Stream::sha3_512(d, &[K as u8], &mut seeds)]);
     let (rho, sigma) = halves(&seeds);
 
-    // The polynomials of the matrix expand side by side with those of `s` and then `e`.
+    // Expand the polynomials of the matrix in the same permutations as those of `s` and then
+    // `e`.
     let mut key = DecapsulationKey::zero();
     let mut secrets = [const { [Poly::ZERO; K] }; 2];
     stream::run(
@@ -221,8 +225,8 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
 /// randomness that `r` expands to, and writes the ciphertext to `ct` (`K-PKE.Encrypt`, FIPS 203,
 /// Algorithm 14, from line 9).
 ///
-/// The stream `alongside`, if there is one, runs side by side with the streams that expand `r`.
-/// The function zeroizes what it computes from `m` and `r` other than the ciphertext.
+/// The stream `alongside`, if there is one, runs in the same permutations as the streams that
+/// expand `r`. The function zeroizes the polynomials that it computes from `m` and `r`.
 fn encrypt<S: Simd, P: Parameters, const K: usize>(
     simd: S,
     a: &[[Poly; K]],
@@ -232,8 +236,8 @@ fn encrypt<S: Simd, P: Parameters, const K: usize>(
     ct: &mut [u8],
     alongside: Option<Stream<'_>>,
 ) {
-    // The index of a stream counts the polynomials of `y`, then those of `e1`, then `e2`. The
-    // last polynomial of `e` in use is `e2`.
+    // The nonces of the streams count the polynomials of `y`, then those of `e1`, then `e2`. `e`
+    // holds `e1` in its first `K` polynomials and `e2` in the next.
     let mut y = [Poly::ZERO; K];
     let mut e = [Poly::ZERO; MAX_K + 1];
     let e = &mut e[..K + 1];
@@ -311,7 +315,7 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
     }
     let rho = rho.try_into().expect("a seed must hold 32 bytes");
 
-    // The key hashes side by side with the polynomials of the matrix that it expands to.
+    // Hash the key in the same permutations that expand the matrix from its `rho`.
     let mut a = [const { [Poly::ZERO; K] }; K];
     let mut h = [0; SEED];
     stream::run(
@@ -344,7 +348,8 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     const { assert!(K == P::K && K <= MAX_K) };
     assert_eq!(ct.len(), P::CIPHERTEXT);
 
-    // Decrypt: the message is the top bit of each coefficient of `v - s^T * u` (`K-PKE.Decrypt`,
+    // Decrypt: a bit of the message is a coefficient of `v - s^T * u` compressed to one bit, which
+    // is one if the coefficient is nearer to `q / 2` than to zero modulo `q` (`K-PKE.Decrypt`,
     // FIPS 203, Algorithm 15).
     let (c1, c2) = ct.split_at(encode::bytes(P::DU) * K);
     let mut u = [Poly::ZERO; K];
@@ -369,8 +374,8 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     encode::pack(&w, 1, m.as_mut_slice());
     w.zeroize();
 
-    // Encrypt the message again, as the sender of `ct` would have. The secret of a rejected
-    // ciphertext, a hash of `z` and `ct`, hashes side by side with the randomness.
+    // Encrypt the message again, as the sender of `ct` would have. Hash `z` and `ct` into the
+    // secret of a rejected ciphertext in the same permutations that expand `r`.
     let mut hashes = Zeroizing::new([0; 2 * SEED]);
     stream::run(simd, [Stream::sha3_512(m.as_slice(), &key.h, &mut hashes)]);
     let (secret, r) = halves(&hashes);
@@ -394,7 +399,8 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
         *output = u8::conditional_select(rejection, secret, accept);
     }
 
-    // The barrier makes the compiler keep the store, which fills whole vectors.
+    // Zeroize the second ciphertext, which the decrypted message determines. The compiler stores
+    // the zeros as whole vectors, and the barrier makes it keep the store.
     expected = [0; MAX_CIPHERTEXT];
     zeroize::optimization_barrier(&expected);
     output

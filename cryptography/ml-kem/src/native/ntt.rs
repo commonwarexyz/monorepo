@@ -3,8 +3,8 @@
 //! `Z_q` has primitive 256th roots of unity and no primitive 512th root, so `X^256 + 1` splits
 //! into 128 factors `X^2 - gamma` and no further. [forward] maps a polynomial to its remainders
 //! modulo those factors, and [inverse] maps the remainders back. A remainder has two coefficients,
-//! which the domain stores as an even value and the odd value after it. Polynomials multiply
-//! remainder by remainder in that domain, which [dot] does.
+//! which a polynomial in that domain holds as an even value and the odd value after it. [dot]
+//! multiplies two polynomials in that domain remainder by remainder.
 //!
 //! # Levels
 //!
@@ -159,8 +159,8 @@ static TWIST: Factors<N> = Factors::twist();
 /// `2^16 / 128 mod q`, which the last level of [inverse] multiplies every sum by.
 const INVERSE_SCALE: u16 = field::mul(field::R, field::pow(128, Q as u32 - 2));
 
-/// [INVERSE_SCALE] times the factor of the last level of [inverse], which multiplies every
-/// difference.
+/// [INVERSE_SCALE] times the factor of the last level of [inverse]. The last level multiplies
+/// every difference by it.
 const INVERSE_LAST: u16 = field::mul(INVERSE_SCALE, ZETAS[1]);
 
 /// Largest number of 32-bit lanes of a vector on any backend.
@@ -291,9 +291,9 @@ fn level<S: Simd, const FORWARD: bool, const LEN: usize>(
 /// apart, given their factor `w` and its Shoup quotient.
 ///
 /// The butterfly of [forward] turns `(a, b)` into `(a + w * b, a - w * b)`. Both outputs are below
-/// the bound of `a` plus `2q`. [mul_shoup] needs `b` below `2^15`, which is a little less than
-/// `10q`. The first five levels take inputs below `9q`. The level `LEN = 4` would take inputs
-/// below `11q`, so it first subtracts `6q` from every input that is at least `6q`.
+/// the bound of `a` plus `2q`. [mul_shoup] needs `b` below `2^15 = 32768`, which is less than
+/// `10q = 33290`. The first five levels take inputs below `9q`. The level `LEN = 4` would take
+/// inputs below `11q`, so it first subtracts `6q` from every input that is at least `6q`.
 ///
 /// The butterfly of [inverse] turns `(a, b)` into `(a + b, w * (b - a))`. Both inputs must be below
 /// `LEN / 2 * q`, or below `4q` from `LEN = 8` on. The product is below `2q`. The sum is below
@@ -488,7 +488,7 @@ pub fn dot<S: Simd>(simd: S, a: &[&Poly], b: &[Poly], twisted: &[Poly], output: 
                     let y = simd.u16_load(&b.0[index * lanes..]);
                     let z = simd.u16_load(&twisted.0[index * lanes..]);
 
-                    // Rotating a 32-bit lane by half swaps the two values of a pair.
+                    // Rotating a 32-bit lane by 16 bits swaps the two values of a pair.
                     let swapped = simd.u32_as_u16(simd.u32_rotate_right::<16>(simd.u16_as_u32(y)));
                     even = simd.u32_add(even, simd.u16_mul_add_pairs(x, z));
                     odd = simd.u32_add(odd, simd.u16_mul_add_pairs(x, swapped));

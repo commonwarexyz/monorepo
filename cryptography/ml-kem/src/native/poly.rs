@@ -24,8 +24,9 @@ impl Poly {
 
 impl Zeroize for Poly {
     fn zeroize(&mut self) {
-        // The barrier makes the compiler keep the store, which fills whole vectors. The
-        // implementation of `zeroize` for a slice would store one coefficient at a time.
+        // Assign zeros to all the coefficients, which the compiler stores as whole vectors, and
+        // pass them to the barrier so that the compiler keeps the store. The implementation of
+        // `zeroize` for a slice would store one coefficient at a time.
         self.0 = [0; N];
         zeroize::optimization_barrier(self);
     }

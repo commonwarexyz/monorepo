@@ -110,7 +110,8 @@ impl<S: Simd> Operation<S> for ShoupQuotient<S> {
 /// Lanes below `2m` come out below `m`.
 #[inline(always)]
 pub fn trim<S: Simd>(simd: S, a: S::U16, m: u16) -> S::U16 {
-    // Subtracting `m` from a lane below `m` wraps to a larger lane.
+    // Subtracting `m` from a lane below `m` wraps to a number above the lane, so the minimum
+    // keeps the lane.
     simd.u16_min(a, simd.u16_sub(a, simd.u16_splat(m)))
 }
 
@@ -125,9 +126,9 @@ pub fn reduce_once<S: Simd>(simd: S, a: S::U16) -> S::U16 {
 /// Makes every lane canonical, whatever its value.
 ///
 /// The kernel estimates the quotient of `a` by `q` as `t = floor(a * 19 / 2^16)`, where
-/// `19 = floor(2^16 / q)`. Rounding 19 down takes less than `a * 2285 / (q * 2^16) < 0.69` from the
-/// quotient, and rounding `t` down takes less than one more. So `t` is the quotient or one less, and
-/// `a - t * q` is in `[0, 2q)`.
+/// `19 = floor(2^16 / q)`. Rounding 19 down takes `a * 2285 / (q * 2^16)` from the quotient, which
+/// is below 0.69, and rounding `t` down takes less than one more. So `t` is the quotient or one
+/// less, and `a - t * q` is in `[0, 2q)`.
 #[inline(always)]
 pub fn reduce<S: Simd>(simd: S, a: S::U16) -> S::U16 {
     const { assert!((1u32 << 16) / Q as u32 == 19) };

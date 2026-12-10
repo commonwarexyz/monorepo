@@ -1,4 +1,67 @@
 //! Implementation of FIPS 203 in this crate, on the vector instructions of [commonware_simd].
+//!
+//! [Native] runs key generation, encapsulation, and decapsulation, each as one [Operation] that
+//! [dispatch] runs on the backend of the CPU. The three share the kernels of these modules:
+//!
+//! ```text
+//!   module   contents
+//!   ------   ---------------------------------------------------------------
+//!   kem      key generation, encapsulation, and decapsulation
+//!   stream   the hashes of an operation, side by side in the states of keccak
+//!   sample   expansion of seeds into the matrix and the noise
+//!   encode   polynomials as bytes, and the compression of a ciphertext
+//!   ntt      the number-theoretic transform and products in its domain
+//!   poly     polynomials and their sums and differences
+//!   field    arithmetic modulo q
+//!   keccak   eight states of SHA-3 and SHAKE, and their permutation
+//!   params   the three parameter sets
+//! ```
+//!
+//! # Coefficients
+//!
+//! A [poly::Poly] stores the 256 coefficients of a polynomial as `u16`s. A `u16` stands for the
+//! residue of its coefficient modulo `q = 3329`, so a negative coefficient, such as one of the
+//! noise, is stored as its residue. `q` has 12 bits and a `u16` holds any number below `19q`, so a
+//! kernel skips a reduction where the next step accepts the larger number. Each kernel states how
+//! large its inputs may be and how large its outputs get. The comments call the 256 numbers of a
+//! polynomial in the domain of the NTT its values, and the small polynomials `s`, `e`, `y`, `e1`,
+//! and `e2` of FIPS 203 the noise.
+//!
+//! # Backends
+//!
+//! A kernel is generic over a [Simd] backend and computes on the vectors of that backend. A
+//! vector holds 32 coefficients on AVX-512, sixteen on AVX2, eight on NEON and SVE2, and four on
+//! scalar words. A kernel enters the backend through [Simd::execute], which compiles the kernel
+//! with the instructions of the backend enabled. The vector helpers that a kernel calls are
+//! `#[inline(always)]`, so the compiler builds them with the same instructions. [encode] packs
+//! and unpacks bytes in 64-bit words on every backend.
+//!
+//! An [Operation] can carry a second method for one backend beside the portable one, for a kernel
+//! that an instruction of that backend speeds up. [sample] packs the candidates it keeps with one
+//! instruction of AVX-512, and [field] takes the high half of a product with one instruction of
+//! NEON. [keccak] permutes a state that is alone in its vector in 64-bit registers, except on
+//! AVX-512, where a vector of eight states takes less time.
+//!
+//! # Hashes
+//!
+//! Most of the time of an operation goes to Keccak, and many of the hashes of an operation take
+//! inputs that no other hash of it produces. [stream] runs such hashes together, eight states to
+//! a permutation. [kem] decides which hashes run together. A hash whose input comes from the
+//! output of another runs after it.
+//!
+//! # Tests
+//!
+//! Every module of kernels but `field` ends in a `fuzz` module. Its `Plan` draws inputs, runs a
+//! kernel on every emulated backend and on the backend of the CPU, and checks that the backends
+//! agree. A plan also compares the output with a reference: the same computation written from
+//! FIPS 203 one coefficient or one bit at a time, exact integer arithmetic, or the `sha3` crate.
+//! The plan of `kem` has no reference for a whole exchange. It checks that the receiver gets the
+//! secret of the sender and that a modified ciphertext gives the secret of a rejection, and the
+//! tests of the crate compare whole keys, ciphertexts, and secrets with the ACVP vectors of NIST
+//! and with aws-lc.
+//!
+//! The tests of a module run its plans from a fixed seed, and the fuzz target of the crate runs
+//! them on the inputs of the fuzzer.
 use crate::{
     MlKem512, MlKem768, MlKem1024,
     scheme::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend},
