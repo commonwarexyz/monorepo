@@ -1750,11 +1750,11 @@ mod tests {
         types::{Epoch, Height, View},
     };
     use bytes::Bytes;
-    use commonware_codec::{Encode, FixedSize};
+    use commonware_codec::{Encode, FixedSize, Read};
     use commonware_coding::{Config as CodingConfig, ReedSolomon};
     use commonware_cryptography::{
         Committable, Digest, Sha256, Signer,
-        certificate::{Membership, Scoped, Subject},
+        certificate::{Membership, Scoped, Subject, Verifier},
         ed25519::{PrivateKey, PublicKey},
         impl_certificate_ed25519,
         sha256::Digest as Sha256Digest,
@@ -1868,6 +1868,12 @@ mod tests {
         fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
             self.schemes.get(&scope).cloned().map(Scoped::scheme)
         }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+            Scheme::certificate_codec_config_unbounded()
+        }
     }
 
     /// A one-epoch scheme provider that churns to `None` after a fixed number
@@ -1899,6 +1905,12 @@ mod tests {
                 return None;
             }
             Some(Scoped::scheme(Arc::clone(&self.scheme)))
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+            Scheme::certificate_codec_config_unbounded()
         }
     }
 

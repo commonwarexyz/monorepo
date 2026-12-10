@@ -281,7 +281,7 @@ mod tests {
                 .with_attribute("public_key", participant);
 
             // Create Provider and register scheme for epoch
-            let provider = mocks::Provider::new();
+            let provider = mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
             assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
             // Create monitor
@@ -457,7 +457,8 @@ mod tests {
                 let context = context
                     .child("participant")
                     .with_attribute("public_key", participant);
-                let provider = mocks::Provider::new();
+                let provider =
+                    mocks::Provider::new(ed25519::Scheme::certificate_codec_config_unbounded());
                 if index == 4 {
                     provider.register(
                         epoch,
@@ -623,7 +624,8 @@ mod tests {
                             .with_attribute("public_key", participant);
 
                         // Create Provider and register scheme for epoch
-                        let provider = mocks::Provider::new();
+                        let provider =
+                            mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
                         assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
                         // Create monitor
@@ -763,7 +765,8 @@ mod tests {
                         .with_attribute("public_key", participant);
 
                     // Create Provider and register scheme for epoch
-                    let provider = mocks::Provider::new();
+                    let provider =
+                        mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
                     assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
                     // Create monitor
@@ -846,7 +849,8 @@ mod tests {
                         .with_attribute("public_key", participant);
 
                     // Create Provider and register scheme for epoch
-                    let provider = mocks::Provider::new();
+                    let provider =
+                        mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
                     assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
                     // Create monitor
@@ -1136,7 +1140,7 @@ mod tests {
                 let context = context.child("participant").with_attribute("public_key", participant);
 
                 // Create Provider and register scheme for epoch
-                let provider = mocks::Provider::new();
+                let provider = mocks::Provider::new(fixture.schemes[0].certificate_codec_config());
                 assert!(provider.register(epoch, fixture.schemes[idx].clone()));
 
                 // Create monitor

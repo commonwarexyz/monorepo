@@ -125,10 +125,12 @@
 //! [`Inline`]: commonware_consensus::simplex::marshal::standard::Inline
 //! [`coding::Marshaled`]: commonware_consensus::simplex::marshal::coding::Marshaled
 
+use commonware_codec::Read;
 use commonware_consensus::{
     CertifiableBlock, Epochable, Handoff, Viewable, simplex::marshal::ancestry::Ancestry,
+    types::Epoch,
 };
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::{Scheme, ScopeCfg};
 use db::DatabaseSet;
 use std::future::Future;
 
@@ -179,7 +181,7 @@ pub struct Input<Upstream, Provider> {
 pub trait Application<E>: Clone + Send + 'static {
     /// The signing scheme used by the application and by the marshal supplied through
     /// [`Config::marshal`](crate::stateful::Config::marshal).
-    type SigningScheme: Scheme;
+    type SigningScheme: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>;
 
     /// Consensus metadata for a block (for example its proposer, epoch, and view).
     type Context: Clone + Epochable + Viewable + Send;

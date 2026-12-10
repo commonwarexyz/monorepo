@@ -944,7 +944,7 @@ impl<
         let cfg = JConfig {
             partition: self.journal_partition.clone(),
             compression: self.journal_compression,
-            codec_config: P::Scheme::certificate_codec_config_unbounded(),
+            codec_config: self.provider.certificate_codec_config_unbounded(),
             page_cache: self.journal_page_cache.clone(),
             write_buffer: self.journal_write_buffer,
             replay_buffer: self.journal_replay_buffer,
@@ -1074,7 +1074,8 @@ mod tests {
             let epoch = Epoch::new(111);
             let Fixture { schemes, .. } =
                 ed25519::fixture(&mut context, b"aggregation-recovery-failure", 4);
-            let provider = mocks::Provider::new();
+            let provider =
+                mocks::Provider::new(ed25519::Scheme::certificate_codec_config_unbounded());
             assert!(provider.register(
                 epoch,
                 WrappedScheme::new(schemes[0].clone(), Behavior::RecoveryFailure),
@@ -1106,7 +1107,8 @@ mod tests {
                 participants,
                 ..
             } = ed25519::fixture(&mut context, b"aggregation-digest-not-pending", 4);
-            let provider = mocks::Provider::new();
+            let provider =
+                mocks::Provider::new(ed25519::Scheme::certificate_codec_config_unbounded());
             assert!(provider.register(
                 epoch,
                 WrappedScheme::new(schemes[0].clone(), Behavior::Honest),
@@ -1167,7 +1169,8 @@ mod tests {
             let epoch = Epoch::new(111);
             let Fixture { schemes, .. } =
                 ed25519::fixture(&mut context, b"aggregation-certificate-confirmed", 4);
-            let provider = mocks::Provider::new();
+            let provider =
+                mocks::Provider::new(ed25519::Scheme::certificate_codec_config_unbounded());
             assert!(provider.register(
                 epoch,
                 WrappedScheme::new(schemes[0].clone(), Behavior::Honest),

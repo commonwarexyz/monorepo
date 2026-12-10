@@ -178,7 +178,6 @@ mod tests {
     use commonware_cryptography::{
         Digested, Digestible as _, Hasher as _,
         bls12381::{dkg::feldman_desmedt::deal, primitives::sharing::Mode},
-        certificate::Verifier as _,
         sha256::Sha256,
     };
     use commonware_macros::select;
@@ -731,6 +730,7 @@ mod tests {
                 max_participants: NZU32!(16),
                 max_supported_mode: max_supported_mode(),
                 block_codec_config: (),
+                certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(),
             },
             state_sync,
         )
@@ -1443,6 +1443,8 @@ mod tests {
                     max_participants: NZU32!(16),
                     max_supported_mode: max_supported_mode(),
                     block_codec_config: (),
+                    certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(
+                    ),
                 },
                 Some(StateSync {
                     info: info.clone(),
@@ -1668,6 +1670,8 @@ mod tests {
                     max_participants: NZU32!(16),
                     max_supported_mode: max_supported_mode(),
                     block_codec_config: (),
+                    certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(
+                    ),
                 },
                 None,
             )
@@ -1721,6 +1725,7 @@ mod tests {
                         max_participants: NZU32!(16),
                         max_supported_mode: max_supported_mode(),
                         block_codec_config: (),
+                        certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(),
                     },
                     None,
                 )

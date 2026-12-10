@@ -280,10 +280,13 @@ fn report<'tcx>(
 ) {
     let tcx = cx.tcx;
     // Removing a bound that carries an associated item constraint (`Trait<Assoc = X>`,
-    // `Fn(A) -> B`) also drops the constraint, whose clause lies within its span.
+    // `Fn(A) -> B`) or a nested associated type bound (`Trait<Assoc: Bound>`) also drops
+    // the constraint, whose clause lies within its span. A nested bound's span is strictly
+    // inside the bound that carries it.
     let constrained = |span: Span| {
         own.iter().any(|&(c, s)| {
-            matches!(c.kind().skip_binder(), ty::ClauseKind::Projection(_)) && span.contains(s)
+            span.contains(s)
+                && (s != span || matches!(c.kind().skip_binder(), ty::ClauseKind::Projection(_)))
         })
     };
     let trait_method = item.is_some_and(|item| {
