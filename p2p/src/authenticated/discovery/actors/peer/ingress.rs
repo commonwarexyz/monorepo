@@ -1,23 +1,26 @@
 use crate::authenticated::discovery::types;
 use commonware_actor::mailbox::{self, UnreliablePolicy};
-use commonware_cryptography::PublicKey;
 use commonware_runtime::Metrics;
+use commonware_utils::Array;
 use std::{collections::VecDeque, fmt, num::NonZeroUsize};
 
 /// Messages that can be sent to the peer [super::Actor].
 #[derive(Clone, Debug)]
-pub enum Message<C: PublicKey> {
+pub enum Message<N: Array> {
     /// Send a bit vector to the peer.
     BitVec(types::BitVec),
 
-    /// Send a list of [types::Info] to the peer.
-    Peers(Vec<types::Info<C>>),
+    /// Send a list of legacy [types::Info] to the peer, each signed by the key its name is.
+    Peers(Vec<types::Info<N>>),
+
+    /// Send a batch of legacy keyed and self-delimited named peer records to the peer.
+    NamedPeers(types::NamedPeers<N>),
 
     /// Kill the peer actor.
     Kill,
 }
 
-impl<C: PublicKey> UnreliablePolicy for Message<C> {
+impl<N: Array> UnreliablePolicy for Message<N> {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) -> bool {
@@ -31,13 +34,13 @@ impl<C: PublicKey> UnreliablePolicy for Message<C> {
     }
 }
 
-pub struct Mailbox<C: PublicKey>(mailbox::UnreliableSender<Message<C>>);
+pub struct Mailbox<N: Array>(mailbox::UnreliableSender<Message<N>>);
 
-impl<C: PublicKey> Mailbox<C> {
+impl<N: Array> Mailbox<N> {
     pub fn new(
         metrics: impl Metrics,
         size: NonZeroUsize,
-    ) -> (Self, mailbox::UnreliableReceiver<Message<C>>) {
+    ) -> (Self, mailbox::UnreliableReceiver<Message<N>>) {
         let (sender, receiver) = mailbox::new_unreliable(metrics, size);
         (Self(sender), receiver)
     }
@@ -46,8 +49,12 @@ impl<C: PublicKey> Mailbox<C> {
         let _ = self.0.enqueue(Message::BitVec(bit_vec));
     }
 
-    pub fn peers(&self, peers: Vec<types::Info<C>>) {
+    pub fn peers(&self, peers: Vec<types::Info<N>>) {
         let _ = self.0.enqueue(Message::Peers(peers));
+    }
+
+    pub fn named_peers(&self, peers: types::NamedPeers<N>) {
+        let _ = self.0.enqueue(Message::NamedPeers(peers));
     }
 
     pub fn kill(&self) {
@@ -55,13 +62,13 @@ impl<C: PublicKey> Mailbox<C> {
     }
 }
 
-impl<C: PublicKey> Clone for Mailbox<C> {
+impl<N: Array> Clone for Mailbox<N> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-impl<C: PublicKey> fmt::Debug for Mailbox<C> {
+impl<N: Array> fmt::Debug for Mailbox<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Mailbox").finish()
     }
