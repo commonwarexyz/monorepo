@@ -457,8 +457,6 @@ impl<N: Array, S: Clone + PartialEq, G: Clone> Record<N, S, G> {
         allow_private_ips: bool,
         allow_dns: bool,
     ) -> DialStatus {
-        // A bootstrapper whose name gives no suite has none to dial under until a tracked peer
-        // set names it.
         let suite = self.suite();
         if suite.is_none() || !self.sessions.available(suite) || !self.is_outbound_target() {
             return DialStatus::Unavailable;

@@ -49,10 +49,10 @@
 //! A peer's name is a label, and an address record is valid relative to a suite: its signature
 //! must verify under the key that suite gives the peer, as the handshake would authenticate it.
 //! A node signs its own record with its key of the configuration a suite selects. A record made
-//! under a suite that gives the peer the key its name is ([`Records::is_keyed`]) is a legacy
-//! `Info` that verifies under the name alone, as every record does on a network of peers named by
-//! their keys. Such a network must keep the type of its names while nodes on older software
-//! remain, as that type is what reads and verifies their records.
+//! under a suite with no scheme byte ([`Records::scheme`] returns `None`) is a legacy `Info`
+//! that verifies under the name alone, as every record does on a network of peers named by their
+//! keys. Such a network must keep the type of its names while nodes on older software remain, as
+//! that type is what reads and verifies their records.
 //!
 //! A record made under any other suite is a named record (`NamedInfo`) carrying the suite's
 //! scheme byte ([`Records::scheme`]) and a length-prefixed signature over the peer name, address,
@@ -401,28 +401,9 @@ pub trait Records<N: Array, S>: Clone + Send + Sync + 'static {
         signature: &Self::Signature,
     ) -> bool;
 
-    /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of
-    /// the name's own type.
-    ///
-    /// What the peer signs under such a suite must be a signature of the name's own type: it
-    /// encodes as one and verifies under the name alone. An address record made under the suite
-    /// is then the record a network of peers named by their keys exchanges.
-    ///
-    /// Returns `false` if there is no configuration for the suite.
-    fn is_keyed(&self, name: &N, suite: &S) -> bool;
-
-    /// Returns whether the local peer is named by its key under the configuration `suite`
-    /// selects, so its greeting on a connection under `suite` uses the legacy keyed format.
-    ///
-    /// Returns `false` if there is no configuration for the suite.
-    fn local_is_keyed(&self, suite: &S) -> bool;
-
     /// Returns the scheme byte carried in named address records signed under `suite`, or `None`
-    /// if the suite has no scheme byte or no configuration was added for it.
-    ///
-    /// Every suite that this upgrader accepts for a peer must either satisfy
-    /// [Self::local_is_keyed] (legacy keyed greeting) or return `Some(scheme)` here (named
-    /// greeting).
+    /// if the suite uses legacy keyed records (`Greeting` / `Peers`, verified under the peer's
+    /// name alone) or has no configuration.
     fn scheme(&self, suite: &S) -> Option<u8>;
 
     /// Returns the configuration to read a [Self::Signature] made by a key of the name's own type
@@ -480,14 +461,6 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
         Self::verify(self, name, suite, namespace, message, signature)
     }
 
-    fn is_keyed(&self, name: &N, suite: &sake::Suite) -> bool {
-        Self::is_keyed(self, name, suite)
-    }
-
-    fn local_is_keyed(&self, suite: &sake::Suite) -> bool {
-        Self::local_is_keyed(self, suite)
-    }
-
     fn scheme(&self, suite: &sake::Suite) -> Option<u8> {
         Self::scheme(self, suite)
     }
@@ -543,14 +516,6 @@ where
             .verify(name, &suite.handshake, namespace, message, signature)
     }
 
-    fn is_keyed(&self, name: &H::Name, suite: &cups::Suite<H::Suite>) -> bool {
-        self.handshake.is_keyed(name, &suite.handshake)
-    }
-
-    fn local_is_keyed(&self, suite: &cups::Suite<H::Suite>) -> bool {
-        self.handshake.local_is_keyed(&suite.handshake)
-    }
-
     fn scheme(&self, suite: &cups::Suite<H::Suite>) -> Option<u8> {
         self.handshake.scheme(&suite.handshake)
     }
@@ -585,10 +550,7 @@ mod tests {
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
-    use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, ed25519,
-        secp256r1::{recoverable, standard},
-    };
+    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519, secp256r1::standard};
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
         Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Spawner,
@@ -3041,72 +3003,6 @@ mod tests {
     }
 
     /// Checks the suite each handshake gives a peer from its name alone. A single-configuration
-    /// Checks which suites give a peer the key its name is. Under [Sake] a keyed suite does at
-    /// any version, and so does a label for the name's own key. A label for another key does not,
-    /// and no suite does when names are not of the type of the signer's keys, although the two
-    /// types encode alike. [Cups] answers as its handshake does, including with multiple
-    /// configurations.
-    #[test]
-    fn test_keyed_suites_give_the_name_as_the_key() {
-        let signer = ed25519::PrivateKey::from_seed(0);
-        let name = ed25519::PrivateKey::from_seed(1).public_key();
-        let other = ed25519::PrivateKey::from_seed(2).public_key();
-        let labeled = |key: &ed25519::PublicKey| sake::Suite::named(key.clone(), sake::X25519, 0);
-
-        // Names are keys of the signer's type.
-        let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
-        for version in [None, Some(sake::Version::V0), Some(sake::Version::V1)] {
-            let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, version);
-            assert!(Records::is_keyed(&stock.handshake, &name, &keyed));
-        }
-        assert!(Records::is_keyed(&stock.handshake, &name, &labeled(&name)));
-        assert!(!Records::is_keyed(
-            &stock.handshake,
-            &name,
-            &labeled(&other)
-        ));
-        let suite = |handshake| cups::Suite {
-            handshake,
-            version: Some(cups::Version::V0),
-        };
-        let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, None);
-        assert!(Records::is_keyed(&stock, &name, &suite(keyed)));
-        assert!(!Records::is_keyed(&stock, &name, &suite(labeled(&other))));
-
-        // Names are of another type than the signer's keys, so even a keyed suite whose key
-        // encodes alike does not give the name as the key.
-        let key = recoverable::PrivateKey::from_seed(0);
-        let wide = standard::PublicKey::decode(key.public_key().encode()).unwrap();
-        let typed = Sake::new(
-            wide.clone(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .with(key, sake::X25519, sake::Version::V1);
-        let keyed = sake::Suite::keyed::<recoverable::PublicKey, _>(sake::X25519, None);
-        assert!(!Records::is_keyed(&typed, &wide, &keyed));
-
-        // A handshake of several configurations, under Cups.
-        let multi = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519, sake::Version::V1)
-            .with(Secp256r1::from_seed(0), sake::X25519, sake::Version::V1),
-            cups::Version::V1,
-        );
-        let suite = |handshake| cups::Suite {
-            handshake,
-            version: None,
-        };
-        let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, None);
-        let label = sake::Suite::named(other, sake::X25519, 0);
-        assert!(Records::is_keyed(&multi, &name, &suite(keyed)));
-        assert!(!Records::is_keyed(&multi, &name, &suite(label)));
-    }
-
     /// Applies the timing of [Config::test] to `config`.
     fn tune<U: Upgrader>(config: &mut Config<U>) {
         config.peer_connection_cooldown = Duration::from_millis(250);
@@ -3522,7 +3418,7 @@ mod tests {
             namespace: GOSSIP_NAMESPACE.to_vec(),
             keys: Arc::new(stock.clone()),
         }
-        .greeting(&suite)
+        .sign(&suite)
         .unwrap() else {
             panic!("expected legacy keyed record");
         };
@@ -3533,7 +3429,7 @@ mod tests {
             namespace: GOSSIP_NAMESPACE.to_vec(),
             keys: Arc::new(multi.clone()),
         }
-        .greeting(&suite)
+        .sign(&suite)
         .unwrap() else {
             panic!("expected legacy keyed record");
         };

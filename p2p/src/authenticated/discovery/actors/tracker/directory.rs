@@ -270,8 +270,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     /// Using a list of peer information, each verified under the key its name is, update the
     /// records.
     ///
-    /// A record is kept under every suite its peer is accepted under that gives the peer the key
-    /// its name is ([types::Keys::is_keyed]). A record of a peer with no such suite is dropped.
+    /// A record is kept under every legacy keyed suite its peer is accepted under
+    /// ([types::Keys::scheme] returns `None`). A record of a peer with no such suite is dropped.
     pub fn update_keyed(&mut self, infos: Vec<types::Info<N, G>>) {
         for info in infos {
             let peer = info.public_key.clone();
@@ -283,7 +283,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
             let keys = &self.myself.keys;
             let mut updated = false;
             for suite in record.suites() {
-                if !keys.is_keyed(&peer, &suite) {
+                if keys.scheme(&suite).is_some() {
                     continue;
                 }
                 updated |= record.update(suite, Signed::Keyed(info.clone()));
@@ -422,7 +422,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
                 record
                     .suites()
                     .into_iter()
-                    .filter(|suite| !keys.is_keyed(peer, suite))
                     .filter_map(|suite| Some((keys.scheme(&suite)?, suite)))
                     .collect()
             })
@@ -592,7 +591,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     /// The connection ran the configuration `suite` selects, so the peer verifies the record under
     /// the key it registers for the local node with that configuration.
     pub fn greeting(&self, suite: &S) -> Option<Signed<N, G>> {
-        self.myself.greeting(suite)
+        self.myself.sign(suite)
     }
 
     /// Returns all available peer information for a given bit vector.
@@ -646,7 +645,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
     fn attested(&mut self, suite: &S) -> Option<Signed<N, G>> {
         let myself = &self.myself;
         let record = self.peers.get_mut(&myself.public_key)?;
-        record.attested(suite, || myself.attest(suite))
+        record.attested(suite, || myself.sign(suite))
     }
 
     /// Returns true if the peer is eligible for connection.
@@ -2907,54 +2906,50 @@ mod tests {
         });
     }
 
-    /// Checks that a record verified under the key its name is does not count under a suite that
-    /// gives its peer another key. A set that registers such a suite keeps asking for the peer,
-    /// and shares the record it then gets as one that does not verify under its name.
+    /// Checks that a legacy keyed record is not stored under a named suite. A set that registers
+    /// a named suite keeps asking for the peer, and shares the named record it receives as named.
     #[test]
     fn test_keyed_record_is_not_held_under_a_named_suite() {
         deterministic::Runner::default().start(|context| async move {
-            // Suite 1 gives the peer the key its name is. Suite 2 gives it the key of seed 2.
-            let local = PrivateKey::from_seed(9).public_key();
+            // Even suite 0 is keyed (scheme == None). Odd suite 1 is named (scheme == Some(1)).
+            let local_signer = PrivateKey::from_seed(9);
+            let local = local_signer.public_key();
             let peer_signer = PrivateKey::from_seed(1);
             let peer = peer_signer.public_key();
             let myself = Myself {
-                public_key: local.clone(),
-                ingress: test_socket().into(),
-                timestamp: 0,
-                namespace: NAMESPACE.to_vec(),
-                keys: Arc::new(Seeded(Arc::default())),
+                keys: Arc::new(types::Parity(types::Keyed(local_signer.clone()))),
+                ..Myself::keyed(local_signer, NAMESPACE, test_socket(), 0)
             };
             let mut directory = suited_directory(context.child("suited"), myself, 2);
+            directory.track(0, suited_set(&[&local, &peer], 0)).unwrap();
             directory.track(1, suited_set(&[&local, &peer], 1)).unwrap();
-            directory.track(2, suited_set(&[&local, &peer], 2)).unwrap();
             context.sleep(Duration::from_secs(1)).await;
 
             // Connect the peer, so that each record held for it is shared.
-            let _reservation = directory.listen(&peer, 1).expect("peer must reserve");
+            let _reservation = directory.listen(&peer, 0).expect("peer must reserve");
             assert_eq!(directory.connect(&peer, false), ConnectResult::Session);
 
-            // The record counts for the set of suite 1 alone.
+            // A keyed record counts for the keyed set alone.
             directory.update_keyed(vec![create_info(&peer_signer, test_socket(), 10)]);
-            assert!(knows(&directory, 1, &peer));
-            assert!(!knows(&directory, 2, &peer));
-            assert_eq!(shared_as(&mut directory, 1, &peer), [(10, true)]);
-            assert!(shared_as(&mut directory, 2, &peer).is_empty());
+            assert!(knows(&directory, 0, &peer));
+            assert!(!knows(&directory, 1, &peer));
+            assert_eq!(shared_as(&mut directory, 0, &peer), [(10, true)]);
+            assert!(shared_as(&mut directory, 1, &peer).is_empty());
 
-            // A record under the key of suite 2 answers its set. It is shared as a record that
-            // does not verify under its name.
+            // A named record answers the named set and is shared as named.
             let label_signer = PrivateKey::from_seed(2);
             let label = types::NamedInfo::sign(
                 peer.clone(),
                 NAMESPACE,
                 test_socket(),
                 10,
-                2,
+                1,
                 |namespace, message| label_signer.sign(namespace, message),
             );
-            directory.update_peers(vec![(Signed::Named(label), 2)]);
-            assert!(knows(&directory, 2, &peer));
-            assert_eq!(shared_as(&mut directory, 1, &peer), [(10, true)]);
-            assert_eq!(shared_as(&mut directory, 2, &peer), [(10, false)]);
+            directory.update_peers(vec![(Signed::Named(label), 1)]);
+            assert!(knows(&directory, 1, &peer));
+            assert_eq!(shared_as(&mut directory, 0, &peer), [(10, true)]);
+            assert_eq!(shared_as(&mut directory, 1, &peer), [(10, false)]);
         });
     }
 
@@ -3196,14 +3191,6 @@ mod tests {
             key.verify(namespace, message, signature)
         }
 
-        fn is_keyed(&self, name: &PublicKey, suite: &u8) -> bool {
-            matches!(suite, 1 | 2) && PrivateKey::from_seed(u64::from(*suite)).public_key() == *name
-        }
-
-        fn local_is_keyed(&self, _: &u8) -> bool {
-            false
-        }
-
         fn scheme(&self, suite: &u8) -> Option<u8> {
             matches!(suite, 1 | 2).then_some(*suite)
         }
@@ -3300,12 +3287,6 @@ mod tests {
             }
             fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &Signature) -> bool {
                 false
-            }
-            fn is_keyed(&self, _: &PublicKey, suite: &u8) -> bool {
-                *suite == 0
-            }
-            fn local_is_keyed(&self, suite: &u8) -> bool {
-                *suite == 0
             }
             fn scheme(&self, suite: &u8) -> Option<u8> {
                 (*suite != 0).then_some(*suite)

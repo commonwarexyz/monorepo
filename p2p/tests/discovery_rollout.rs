@@ -213,14 +213,6 @@ where
         verified
     }
 
-    fn is_keyed(&self, name: &U::Name, suite: &U::Suite) -> bool {
-        self.recorded.inner.is_keyed(name, suite)
-    }
-
-    fn local_is_keyed(&self, suite: &U::Suite) -> bool {
-        self.recorded.inner.local_is_keyed(suite)
-    }
-
     fn scheme(&self, suite: &U::Suite) -> Option<u8> {
         self.recorded.inner.scheme(suite)
     }

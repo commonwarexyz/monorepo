@@ -674,28 +674,6 @@ impl<N: Array> Sake<N> {
         mode.verify(key.as_ref(), namespace, message, signature.0.as_ref())
     }
 
-    /// Returns whether the key `suite` gives the peer named `name` is `name` itself: a
-    /// configuration was added for the suite, its public keys have the type of the name, and the
-    /// key encodes as the name does.
-    ///
-    /// What the peer signs under such a suite verifies under its name alone, whichever KEM and
-    /// version the suite runs. A keyed suite of a configuration whose keys have another type
-    /// gives the peer another key, even where the two types encode alike.
-    pub fn is_keyed(&self, name: &N, suite: &Suite) -> bool {
-        let name = name.encode();
-        self.mode(&suite.id)
-            .is_some_and(|mode| mode.key_type() == TypeId::of::<N>() && suite.key(&name) == name)
-    }
-
-    /// Returns whether the local peer is identified by its key under the configuration `suite`
-    /// selects: a configuration was added for the suite, its public keys have the type of the
-    /// local name, and its signer holds the key the local name encodes.
-    pub fn local_is_keyed(&self, suite: &Suite) -> bool {
-        self.mode(&suite.id).is_some_and(|mode| {
-            mode.key_type() == TypeId::of::<N>() && mode.keyed(&self.name.encode())
-        })
-    }
-
     /// Returns the SAKE V2 scheme byte of `suite`, or `None` if no configuration was added for
     /// the suite or the suite runs V0 or V1.
     pub fn scheme(&self, suite: &Suite) -> Option<u8> {

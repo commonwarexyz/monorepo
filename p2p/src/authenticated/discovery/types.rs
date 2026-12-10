@@ -680,14 +680,6 @@ pub trait Keys<N, S, G>: Send + Sync + 'static {
     /// gives the peer named `name`.
     fn verify(&self, name: &N, suite: &S, namespace: &[u8], message: &[u8], signature: &G) -> bool;
 
-    /// Returns whether the key `suite` gives the peer named `name` is `name` itself
-    /// ([Records::is_keyed]).
-    fn is_keyed(&self, name: &N, suite: &S) -> bool;
-
-    /// Returns whether the local peer is named by its key under the configuration `suite`
-    /// selects ([Records::local_is_keyed]).
-    fn local_is_keyed(&self, suite: &S) -> bool;
-
     /// Returns the scheme byte of `suite` ([Records::scheme]).
     fn scheme(&self, suite: &S) -> Option<u8>;
 }
@@ -706,14 +698,6 @@ impl<U: Upgrader> Keys<U::Name, U::Suite, U::Signature> for U {
         signature: &U::Signature,
     ) -> bool {
         Records::verify(self, name, suite, namespace, message, signature)
-    }
-
-    fn is_keyed(&self, name: &U::Name, suite: &U::Suite) -> bool {
-        Records::is_keyed(self, name, suite)
-    }
-
-    fn local_is_keyed(&self, suite: &U::Suite) -> bool {
-        Records::local_is_keyed(self, suite)
     }
 
     fn scheme(&self, suite: &U::Suite) -> Option<u8> {
@@ -753,8 +737,7 @@ impl<N: Array, S: 'static, G: Encode + 'static> Myself<N, S, G> {
     }
 
     /// Signs a named [NamedInfo] with the local key of the configuration `suite` selects.
-    fn sign_named(&self, suite: &S) -> Option<NamedInfo<N>> {
-        let scheme = self.keys.scheme(suite)?;
+    fn sign_named(&self, suite: &S, scheme: u8) -> Option<NamedInfo<N>> {
         let namespace = named_namespace(&self.namespace);
         let message = NamedInfo::payload(&self.public_key, &self.ingress, self.timestamp, scheme);
         let signature = self.keys.sign(suite, &namespace, message.as_ref())?;
@@ -767,24 +750,13 @@ impl<N: Array, S: 'static, G: Encode + 'static> Myself<N, S, G> {
         })
     }
 
-    /// Returns the local greeting record signed for a connection under `suite`, or `None` if no
-    /// local signing key or scheme byte is available for the suite.
-    pub fn greeting(&self, suite: &S) -> Option<Signed<N, G>> {
-        if self.keys.local_is_keyed(suite) {
-            self.sign_keyed(suite).map(Signed::Keyed)
-        } else {
-            self.sign_named(suite).map(Signed::Named)
-        }
-    }
-
-    /// Returns the local record signed for `suite`, or `None` if no local signing key or scheme
-    /// byte is available for the suite.
-    pub fn attest(&self, suite: &S) -> Option<Signed<N, G>> {
-        if self.keys.is_keyed(&self.public_key, suite) {
-            self.sign_keyed(suite).map(Signed::Keyed)
-        } else {
-            self.sign_named(suite).map(Signed::Named)
-        }
+    /// Returns the local record signed for `suite`, or `None` if no local signing key is available
+    /// for the suite.
+    pub fn sign(&self, suite: &S) -> Option<Signed<N, G>> {
+        self.keys.scheme(suite).map_or_else(
+            || self.sign_keyed(suite).map(Signed::Keyed),
+            |scheme| self.sign_named(suite, scheme).map(Signed::Named),
+        )
     }
 
     /// Returns the address of the holder of `signer`, named by its key, attested at `timestamp`.
@@ -848,14 +820,6 @@ impl<P: Signer, S> Keys<P::PublicKey, S, P::Signature> for Keyed<P> {
         name.verify(namespace, message, signature)
     }
 
-    fn is_keyed(&self, _: &P::PublicKey, _: &S) -> bool {
-        true
-    }
-
-    fn local_is_keyed(&self, _: &S) -> bool {
-        true
-    }
-
     fn scheme(&self, _: &S) -> Option<u8> {
         None
     }
@@ -881,14 +845,6 @@ impl<P: Signer> Keys<P::PublicKey, u8, P::Signature> for Parity<P> {
         signature: &P::Signature,
     ) -> bool {
         self.0.verify(name, suite, namespace, message, signature)
-    }
-
-    fn is_keyed(&self, _: &P::PublicKey, suite: &u8) -> bool {
-        suite.is_multiple_of(2)
-    }
-
-    fn local_is_keyed(&self, suite: &u8) -> bool {
-        suite.is_multiple_of(2)
     }
 
     fn scheme(&self, suite: &u8) -> Option<u8> {
@@ -1056,7 +1012,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         suite: &U::Suite,
     ) -> Result<(), Error> {
         self.check(clock, &info.public_key, info.timestamp)?;
-        if !self.handshake.is_keyed(&info.public_key, suite) {
+        if self.handshake.scheme(suite).is_some() {
             return Err(Error::InvalidSignature);
         }
         if !info.verify(self.handshake.as_ref(), suite, &self.ip_namespace) {
@@ -1076,9 +1032,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         suite: &U::Suite,
     ) -> Result<(), Error> {
         self.check(clock, &info.public_key, info.timestamp)?;
-        if self.handshake.is_keyed(&info.public_key, suite)
-            || self.handshake.scheme(suite) != Some(info.scheme)
-        {
+        if self.handshake.scheme(suite) != Some(info.scheme) {
             return Err(Error::InvalidSignature);
         }
         let message =
@@ -2010,7 +1964,7 @@ mod tests {
                     namespace: NAMESPACE.to_vec(),
                     keys: Arc::new(keys),
                 }
-                .attest(suite)
+                .sign(suite)
                 .unwrap()
             };
             let Signed::Keyed(first) = make(upgrader(ed25519_1, ml_dsa_1), &keyed_suite) else {

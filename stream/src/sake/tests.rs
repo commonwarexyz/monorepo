@@ -1206,43 +1206,6 @@ fn test_keyed_signature_verifies_under_the_name() {
     assert!(!verifier.verify(&key(0), &secp, NAMESPACE, MESSAGE, &signature));
 }
 
-/// Checks which suites give a peer the key its name is. A keyed suite does at any version,
-/// and so does a label for the name's own key. A label for another key does not, nor a suite
-/// without a configuration, nor a keyed suite of a configuration whose keys have another type
-/// although they encode as the name does.
-#[test]
-fn test_keyed_suites_give_the_name_as_the_key() {
-    let handshake = multi(key(0), 0, &[TestKind::Ed25519]);
-
-    // The key is the name under a keyed suite and under a label for the name's own key.
-    assert!(handshake.is_keyed(&key(1), &keyed(None)));
-    assert!(handshake.is_keyed(&key(1), &keyed(Some(Version::V0))));
-    assert!(handshake.is_keyed(&key(1), &named_suite(1, TestKind::Ed25519)));
-
-    // A label for another key gives that key.
-    assert!(!handshake.is_keyed(&key(1), &named_suite(2, TestKind::Ed25519)));
-    assert!(!handshake.is_keyed(&label(1), &named_suite(1, TestKind::Ed25519)));
-
-    // A suite without a configuration gives no key.
-    let unconfigured = Suite::keyed::<ed25519::PublicKey, _>(MlKem768, None);
-    assert!(!handshake.is_keyed(&key(1), &unconfigured));
-
-    // Two secp256r1 schemes encode keys alike. Only the configuration whose keys have the
-    // type of the name gives the name as the key.
-    type Wide = secp256r1::PublicKey;
-    let standard = secp256r1::PrivateKey::from_seed(0);
-    let handshake: Sake<Wide> =
-        Sake::new(standard.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
-            .with(standard, X25519, Version::V1)
-            .with(recoverable::PrivateKey::from_seed(0), X25519, Version::V1);
-    let name = secp256r1::PrivateKey::from_seed(1).public_key();
-    assert!(handshake.is_keyed(&name, &Suite::keyed::<Wide, _>(X25519, None)));
-    assert!(!handshake.is_keyed(
-        &name,
-        &Suite::keyed::<recoverable::PublicKey, _>(X25519, None)
-    ));
-}
-
 /// Checks that a handshake without the configuration a suite selects neither signs nor
 /// verifies under it.
 #[test]
@@ -1315,31 +1278,16 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
     assert_eq!(handshake.signature_cfg(&secp256r1_suite), None);
 }
 
-/// Checks [Sake::local_is_keyed] and [Sake::scheme] across keyed, named, V0/V1/V2, and
-/// unconfigured suites.
+/// Checks [Sake::scheme] across keyed, named, V0/V1/V2, and unconfigured suites.
 #[test]
-fn test_local_is_keyed_and_scheme() {
+fn test_scheme() {
     let ed_local = ed25519::PrivateKey::from_seed(0);
     let ed_other = ed25519::PrivateKey::from_seed(1);
     let secp = secp256r1::PrivateKey::from_seed(0);
 
-    // Local peer identified by its Ed25519 key.
     let keyed_local = Sake::new(ed_local.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
-        .with(ed_local.clone(), X25519, Version::V1)
+        .with(ed_local, X25519, Version::V1)
         .with(secp.clone(), X25519, Version::V2(7));
-    assert!(keyed_local.local_is_keyed(&Suite::keyed::<ed25519::PublicKey, _>(X25519, None)));
-    assert!(keyed_local.local_is_keyed(&Suite::named(ed_other.public_key(), X25519, 3)));
-    assert!(!keyed_local.local_is_keyed(&Suite::named(secp.public_key(), X25519, 7)));
-    assert!(!keyed_local.local_is_keyed(&Suite::keyed::<ed25519::PublicKey, _>(MlKem768, None)));
-
-    // Local peer identified by a name that does not match its Ed25519 signer.
-    let named_local = Sake::new(label(0), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE).with(
-        ed_local,
-        X25519,
-        Version::V2(5),
-    );
-    assert!(!named_local.local_is_keyed(&Suite::keyed::<ed25519::PublicKey, _>(X25519, None)));
-    assert!(!named_local.local_is_keyed(&Suite::named(ed_other.public_key(), X25519, 5)));
 
     // Scheme byte follows Suite::named, explicit V2 on Suite::keyed, or mode default version.
     assert_eq!(
