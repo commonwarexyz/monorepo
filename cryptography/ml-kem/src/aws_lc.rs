@@ -173,8 +173,8 @@ macro_rules! impl_backend {
             }
 
             #[cfg(test)]
-            fn decode(dk: &[u8]) -> Option<Self::DecapsulationKey> {
-                Some(Zeroizing::new(dk.into()))
+            fn decode(dk: &[u8]) -> Self::DecapsulationKey {
+                Zeroizing::new(dk.into())
             }
 
             #[cfg(test)]

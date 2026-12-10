@@ -26,8 +26,6 @@
 //! [DecapsulationKey] holds `A`, `t`, and `s` in the domain of the NTT, where two polynomials
 //! multiply as 128 pairs of remainders (see [ntt]). Encryption transforms `y`, multiplies in that
 //! domain, and transforms each product back.
-#[cfg(test)]
-use super::field::Q;
 use super::{
     encode, ntt,
     params::Parameters,
@@ -424,27 +422,21 @@ impl<const K: usize> DecapsulationKey<K> {
         dk
     }
 
-    /// Decodes the decapsulation key `dk` of FIPS 203. Returns `None` if `dk` has the wrong
-    /// length, or if the hash that it holds is not the hash of the encapsulation key that it
-    /// holds (the checks of FIPS 203, Section 7.3).
+    /// Decodes the decapsulation key `dk` of FIPS 203, whose coefficients must be below `q`.
     ///
-    /// The 12-bit coefficients of `s` and `t` come out reduced modulo `q`, as `ByteDecode` of
-    /// FIPS 203 returns them.
-    pub fn decode<S: Simd>(simd: S, dk: &[u8]) -> Option<Self> {
-        if dk.len() != 2 * KEY_POLY * K + 3 * SEED {
-            return None;
-        }
-        let packed = &dk[..2 * KEY_POLY * K];
-        let (ek, rest) = dk[KEY_POLY * K..].split_at(KEY_POLY * K + SEED);
+    /// Only tests decode a key, so the function skips the hash check of FIPS 203 (Section 7.3)
+    /// and trusts the hash of the encapsulation key that `dk` holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dk` does not hold exactly the bytes of a decapsulation key.
+    pub fn decode<S: Simd>(simd: S, dk: &[u8]) -> Self {
+        assert_eq!(dk.len(), 2 * KEY_POLY * K + 3 * SEED);
+        let (packed, seeds) = dk.split_at(2 * KEY_POLY * K);
         let mut key = Self::zero();
-        key.rho.copy_from_slice(&ek[KEY_POLY * K..]);
-        key.h.copy_from_slice(&rest[..SEED]);
-        key.z.copy_from_slice(&rest[SEED..]);
-        let mut hash = [0; SEED];
-        stream::run(simd, [Stream::sha3_256(ek, &[], &mut hash)]);
-        if hash != key.h {
-            return None;
-        }
+        key.rho.copy_from_slice(&seeds[..SEED]);
+        key.h.copy_from_slice(&seeds[SEED..2 * SEED]);
+        key.z.copy_from_slice(&seeds[2 * SEED..]);
         for (poly, packed) in key
             .s
             .iter_mut()
@@ -452,13 +444,10 @@ impl<const K: usize> DecapsulationKey<K> {
             .zip(packed.as_chunks::<KEY_POLY>().0)
         {
             encode::unpack(packed, KEY_BITS, poly);
-            for coefficient in &mut poly.0 {
-                *coefficient %= Q;
-            }
         }
         ntt::twist(simd, &key.s, &mut key.s_twisted);
         stream::run(simd, matrix(&key.rho, &mut key.a));
-        Some(key)
+        key
     }
 }
 

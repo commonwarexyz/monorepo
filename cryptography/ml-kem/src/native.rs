@@ -144,7 +144,7 @@ struct Decode<'a, const K: usize>(&'a [u8]);
 
 #[cfg(test)]
 impl<S: Simd, const K: usize> Operation<S> for Decode<'_, K> {
-    type Output = Option<DecapsulationKey<K>>;
+    type Output = DecapsulationKey<K>;
 
     fn portable(self, simd: S) -> Self::Output {
         DecapsulationKey::decode(simd, self.0)
@@ -193,7 +193,7 @@ macro_rules! impl_backend {
             }
 
             #[cfg(test)]
-            fn decode(dk: &[u8]) -> Option<Self::DecapsulationKey> {
+            fn decode(dk: &[u8]) -> Self::DecapsulationKey {
                 dispatch(Decode::<$k>(dk))
             }
 

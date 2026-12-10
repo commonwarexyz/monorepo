@@ -70,11 +70,10 @@ pub(super) mod private {
             ct: &[u8],
         ) -> Option<Secret<[u8; SHARED_SECRET_LENGTH]>>;
 
-        /// Decodes the FIPS 203 decapsulation key `dk`. An implementation that checks the key
-        /// while it decodes returns `None` for a key that fails the hash check of FIPS 203
+        /// Decodes the FIPS 203 decapsulation key `dk`, without the hash check of FIPS 203
         /// (Section 7.3).
         #[cfg(test)]
-        fn decode(dk: &[u8]) -> Option<Self::DecapsulationKey>;
+        fn decode(dk: &[u8]) -> Self::DecapsulationKey;
 
         /// Encodes a decapsulation key as the FIPS 203 decapsulation key `dk`.
         #[cfg(test)]
@@ -210,6 +209,8 @@ impl_kem!(MlKem1024);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    use crate::aws_lc::AwsLc;
     use commonware_codec::DecodeExt;
     use commonware_formatting::from_hex;
     use commonware_utils::{TestRng, test_rng};
@@ -279,15 +280,9 @@ mod tests {
         fields.try_into().unwrap()
     }
 
-    /// Returns the decapsulation key that the FIPS 203 `dk` in `bytes` encodes, or `None` if the
-    /// implementation rejects it.
-    fn decapsulation_key<V: Variant>(bytes: &[u8]) -> Option<DecapsulationKey<V>> {
-        V::Backend::decode(bytes).map(DecapsulationKey)
-    }
-
-    /// Returns the FIPS 203 `dk` that encodes `dk`.
-    fn encoded<V: Variant>(dk: &DecapsulationKey<V>) -> Vec<u8> {
-        V::Backend::encode(&dk.0)
+    /// Returns the bytes of a secret.
+    fn exposed(secret: Secret<[u8; SHARED_SECRET_LENGTH]>) -> [u8; SHARED_SECRET_LENGTH] {
+        secret.expose(|secret| *secret)
     }
 
     /// Runs one exchange of the parameter set `V` from the RNG stream `seed` and returns every
@@ -303,7 +298,7 @@ mod tests {
         let mut rng = TestRng::new(seed);
         let (dk, ek) = V::generate(&mut rng);
         let (ct, shared) = V::encapsulate(&mut rng, &ek).unwrap();
-        (encoded(&dk), ek, ct, shared.expose(|shared| *shared))
+        (V::Backend::encode(&dk.0), ek, ct, exposed(shared))
     }
 
     /// Checks that decapsulation recovers the encapsulated secret.
@@ -316,7 +311,7 @@ mod tests {
         let (dk, ek) = V::generate(&mut rng);
         let (ct, sent) = V::encapsulate(&mut rng, &ek).unwrap();
         let received = V::decapsulate(dk, &ct).unwrap();
-        sent.expose(|sent| received.expose(|received| assert_eq!(sent, received)));
+        assert_eq!(exposed(sent), exposed(received));
     }
 
     /// Checks that every output comes from the RNG alone. The same stream reproduces every
@@ -338,18 +333,21 @@ mod tests {
         assert_ne!(first.2, other.2);
         assert_ne!(first.3, other.3);
 
-        // The stream supplies the FIPS 203 seeds in order.
+        // The stream supplies the FIPS 203 seeds in order: the implementation derives the same
+        // outputs from the bytes drawn.
         let mut rng = TestRng::new(1);
         let mut key_seed = [0u8; KEY_SEED_LENGTH];
         rng.fill_bytes(&mut key_seed);
-        let mut encapsulation_seed = [0u8; ENCAPSULATION_SEED_LENGTH];
-        rng.fill_bytes(&mut encapsulation_seed);
-        let (dk, ek) = generate_from_seed::<V>(&key_seed);
-        let (ct, shared) = encapsulate_from_seed::<V>(&ek, &encapsulation_seed).unwrap();
-        assert_eq!(
-            (encoded(&dk), ek, ct, shared.expose(|shared| *shared)),
-            first
-        );
+        let mut m = [0u8; ENCAPSULATION_SEED_LENGTH];
+        rng.fill_bytes(&mut m);
+        let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
+        let dk = V::Backend::generate(&key_seed, &mut ek);
+        let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
+        let shared = V::Backend::encapsulate(&ek, &m, &mut ct).unwrap();
+        assert_eq!(first.0, V::Backend::encode(&dk));
+        assert_eq!(first.1.as_ref(), ek);
+        assert_eq!(first.2.as_ref(), ct);
+        assert_eq!(first.3, exposed(shared));
     }
 
     /// Checks that encapsulation rejects a key whose coefficients are not reduced modulo q, as
@@ -364,157 +362,194 @@ mod tests {
         assert!(V::encapsulate(test_rng(), &ek).is_none());
     }
 
-    /// Checks that a decapsulation key whose stored hash of the encapsulation key is wrong does
-    /// not decapsulate, as the FIPS 203 hash check requires.
-    #[rstest]
-    #[case::ml_kem_512(MlKem512)]
-    #[case::ml_kem_768(MlKem768)]
-    #[case::ml_kem_1024(MlKem1024)]
-    fn rejects_corrupt_decapsulation_key<V: Variant>(#[case] _kem: V) {
-        let mut rng = test_rng();
-        let (dk, ek) = V::generate(&mut rng);
-        let (ct, _) = V::encapsulate(&mut rng, &ek).unwrap();
-        let mut bytes = encoded(&dk);
-        let hash = bytes.len() - 64;
-        bytes[hash] ^= 1;
-        assert!(
-            decapsulation_key::<V>(&bytes)
-                .and_then(|dk| V::decapsulate(dk, &ct))
-                .is_none()
-        );
+    /// Checks the implementation `$backend` against the NIST ACVP vectors of every parameter
+    /// set.
+    macro_rules! backend_tests {
+        ($name:ident, $backend:ty) => {
+            mod $name {
+                use super::*;
+
+                /// Checks key generation from `d || z` against NIST ACVP vectors.
+                #[rstest]
+                #[case::ml_kem_512(MlKem512)]
+                #[case::ml_kem_768(MlKem768)]
+                #[case::ml_kem_1024(MlKem1024)]
+                fn acvp_key_gen<V: Vectors>(#[case] _kem: V)
+                where
+                    $backend: Backend<V>,
+                {
+                    assert_eq!(V::KEY_GEN.lines().count(), 2);
+                    for line in V::KEY_GEN.lines() {
+                        let [d, z, ek, dk] = fields(line);
+                        let seed: [u8; KEY_SEED_LENGTH] = [d, z].concat().try_into().unwrap();
+                        let mut derived_ek = vec![0u8; ek.len()];
+                        let derived_dk = <$backend as Backend<V>>::generate(&seed, &mut derived_ek);
+                        assert_eq!(derived_ek, ek);
+                        assert_eq!(<$backend as Backend<V>>::encode(&derived_dk), dk);
+                    }
+                }
+
+                /// Checks encapsulation with `m` against NIST ACVP vectors, and that
+                /// decapsulation recovers each secret.
+                #[rstest]
+                #[case::ml_kem_512(MlKem512)]
+                #[case::ml_kem_768(MlKem768)]
+                #[case::ml_kem_1024(MlKem1024)]
+                fn acvp_encapsulate<V: Vectors>(#[case] _kem: V)
+                where
+                    $backend: Backend<V>,
+                {
+                    assert_eq!(V::ENCAPSULATE.lines().count(), 2);
+                    for line in V::ENCAPSULATE.lines() {
+                        let [ek, dk, m, c, k] = fields(line);
+
+                        // Encapsulation yields the expected ciphertext and secret.
+                        let m = m.try_into().unwrap();
+                        let mut ct = vec![0u8; c.len()];
+                        let sent = <$backend as Backend<V>>::encapsulate(&ek, &m, &mut ct);
+                        assert_eq!(ct, c);
+                        assert_eq!(exposed(sent.unwrap()).as_slice(), k);
+
+                        // Decapsulation recovers the secret.
+                        let dk = <$backend as Backend<V>>::decode(&dk);
+                        let received = <$backend as Backend<V>>::decapsulate(dk, &ct);
+                        assert_eq!(exposed(received.unwrap()).as_slice(), k);
+                    }
+                }
+
+                /// Checks decapsulation against NIST ACVP vectors, including the implicit
+                /// rejection secret of a modified ciphertext.
+                #[rstest]
+                #[case::ml_kem_512(MlKem512)]
+                #[case::ml_kem_768(MlKem768)]
+                #[case::ml_kem_1024(MlKem1024)]
+                fn acvp_decapsulate<V: Vectors>(#[case] _kem: V)
+                where
+                    $backend: Backend<V>,
+                {
+                    assert_eq!(V::DECAPSULATE.lines().count(), 2);
+                    for line in V::DECAPSULATE.lines() {
+                        let [dk, c, k] = fields(line);
+                        let dk = <$backend as Backend<V>>::decode(&dk);
+                        let shared = <$backend as Backend<V>>::decapsulate(dk, &c);
+                        assert_eq!(exposed(shared.unwrap()).as_slice(), k);
+                    }
+                }
+            }
+        };
     }
 
-    /// Returns the bytes of a secret.
-    fn exposed(secret: Secret<[u8; SHARED_SECRET_LENGTH]>) -> [u8; SHARED_SECRET_LENGTH] {
-        secret.expose(|secret| *secret)
-    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    backend_tests!(on_aws_lc, AwsLc);
+    commonware_macros::stability_scope!(WIP {
+        backend_tests!(on_native, crate::native::Native);
+    });
 
-    /// Checks that aws-lc and the implementation that this build selects agree on every output:
-    /// keys, ciphertexts, the secret of a ciphertext, and the secret of a ciphertext with one bit
-    /// flipped. Both must also apply the modulus check at the same coefficient: they reject an
-    /// encapsulation key with one coefficient equal to `q` and accept it with `q - 1` there.
+    /// Checks that aws-lc does not decapsulate with a key whose stored hash of the encapsulation
+    /// key is wrong, as the FIPS 203 hash check requires.
+    ///
+    /// aws-lc keeps a decapsulation key as the FIPS 203 `dk` and checks the hash each time it
+    /// decapsulates. The implementation of this crate keeps the key decoded, and only tests
+    /// decode a `dk`, without the check.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[rstest]
     #[case::ml_kem_512(MlKem512)]
     #[case::ml_kem_768(MlKem768)]
     #[case::ml_kem_1024(MlKem1024)]
-    fn backends_agree<V: Variant>(#[case] _kem: V)
+    fn rejects_corrupt_decapsulation_key<V: Variant>(#[case] _kem: V)
     where
-        crate::aws_lc::AwsLc: Backend<V>,
+        AwsLc: Backend<V>,
     {
-        type AwsLc = crate::aws_lc::AwsLc;
-        let mut rng = test_rng();
-        for _ in 0..64 {
-            let mut key_seed = [0u8; KEY_SEED_LENGTH];
-            rng.fill_bytes(&mut key_seed);
-            let mut m = [0u8; ENCAPSULATION_SEED_LENGTH];
-            rng.fill_bytes(&mut m);
+        let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
+        let dk = <AwsLc as Backend<V>>::generate(&[1; KEY_SEED_LENGTH], &mut ek);
+        let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
+        <AwsLc as Backend<V>>::encapsulate(&ek, &[2; ENCAPSULATION_SEED_LENGTH], &mut ct).unwrap();
+        let mut bytes = <AwsLc as Backend<V>>::encode(&dk);
+        assert!(<AwsLc as Backend<V>>::decapsulate(dk, &ct).is_some());
+        let hash = bytes.len() - 64;
+        bytes[hash] ^= 1;
+        let dk = <AwsLc as Backend<V>>::decode(&bytes);
+        assert!(<AwsLc as Backend<V>>::decapsulate(dk, &ct).is_none());
+    }
 
-            // Key generation.
-            let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
-            let dk =
-                <AwsLc as Backend<V>>::encode(&<AwsLc as Backend<V>>::generate(&key_seed, &mut ek));
-            let mut selected_ek = vec![0u8; ek.len()];
-            let selected_dk = V::Backend::generate(&key_seed, &mut selected_ek);
-            assert_eq!(selected_ek, ek);
-            assert_eq!(V::Backend::encode(&selected_dk), dk);
+    commonware_macros::stability_scope!(WIP, cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )) {
+        use crate::native::Native;
 
-            // Encapsulation.
-            let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-            let sent = exposed(<AwsLc as Backend<V>>::encapsulate(&ek, &m, &mut ct).unwrap());
-            let mut selected_ct = vec![0u8; ct.len()];
-            let selected_sent = V::Backend::encapsulate(&ek, &m, &mut selected_ct).unwrap();
-            assert_eq!(selected_ct, ct);
-            assert_eq!(exposed(selected_sent), sent);
+        /// Checks that aws-lc and the implementation of this crate agree on every output: keys,
+        /// ciphertexts, and the secrets of a ciphertext, of the ciphertext with one bit flipped,
+        /// and of random bytes in place of a ciphertext. Both must also apply the modulus check
+        /// at the same coefficient: they reject an encapsulation key with one coefficient equal
+        /// to `q` and accept it with `q - 1` there.
+        #[rstest]
+        #[case::ml_kem_512(MlKem512)]
+        #[case::ml_kem_768(MlKem768)]
+        #[case::ml_kem_1024(MlKem1024)]
+        fn backends_agree<V: Variant>(#[case] _kem: V)
+        where
+            AwsLc: Backend<V>,
+            Native: Backend<V>,
+        {
+            let mut rng = test_rng();
+            for _ in 0..64 {
+                let mut key_seed = [0u8; KEY_SEED_LENGTH];
+                rng.fill_bytes(&mut key_seed);
+                let mut m = [0u8; ENCAPSULATION_SEED_LENGTH];
+                rng.fill_bytes(&mut m);
 
-            // Decapsulation of the ciphertext, and of the ciphertext with one bit flipped.
-            let mut modified = ct.clone();
-            let bit = rng.next_u64() as usize % (8 * ct.len());
-            modified[bit / 8] ^= 1 << (bit % 8);
-            for (ct, valid) in [(&ct, true), (&modified, false)] {
-                let received = exposed(
-                    <AwsLc as Backend<V>>::decapsulate(
-                        <AwsLc as Backend<V>>::decode(&dk).unwrap(),
-                        ct,
-                    )
-                    .unwrap(),
-                );
-                let selected =
-                    V::Backend::decapsulate(V::Backend::decode(&dk).unwrap(), ct).unwrap();
-                assert_eq!(exposed(selected), received);
-                assert_eq!(received == sent, valid);
-            }
+                // Key generation.
+                let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
+                let dk = <AwsLc as Backend<V>>::generate(&key_seed, &mut ek);
+                let dk = <AwsLc as Backend<V>>::encode(&dk);
+                let mut native_ek = vec![0u8; ek.len()];
+                let native_dk = <Native as Backend<V>>::generate(&key_seed, &mut native_ek);
+                assert_eq!(native_ek, ek);
+                assert_eq!(<Native as Backend<V>>::encode(&native_dk), dk);
 
-            // The modulus check. Coefficient `i` takes the 12 bits from bit `12 * i` on.
-            let coefficient = rng.next_u64() as usize % ((ek.len() - 32) * 8 / 12);
-            for (value, accepted) in [(3329u16, false), (3328, true)] {
-                let mut ek = ek.clone();
-                for bit in 0..12 {
-                    let position = 12 * coefficient + bit;
-                    ek[position / 8] &= !(1 << (position % 8));
-                    ek[position / 8] |= ((value >> bit) as u8 & 1) << (position % 8);
+                // Encapsulation.
+                let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
+                let sent = exposed(<AwsLc as Backend<V>>::encapsulate(&ek, &m, &mut ct).unwrap());
+                let mut native_ct = vec![0u8; ct.len()];
+                let native = <Native as Backend<V>>::encapsulate(&ek, &m, &mut native_ct);
+                assert_eq!(native_ct, ct);
+                assert_eq!(exposed(native.unwrap()), sent);
+
+                // Decapsulation of the ciphertext, of the ciphertext with one bit flipped, and of
+                // random bytes.
+                let mut flipped = ct.clone();
+                let bit = rng.next_u64() as usize % (8 * ct.len());
+                flipped[bit / 8] ^= 1 << (bit % 8);
+                let mut random = vec![0u8; ct.len()];
+                rng.fill_bytes(&mut random);
+                for (ct, valid) in [(&ct, true), (&flipped, false), (&random, false)] {
+                    let key = <AwsLc as Backend<V>>::decode(&dk);
+                    let received = exposed(<AwsLc as Backend<V>>::decapsulate(key, ct).unwrap());
+                    let key = <Native as Backend<V>>::decode(&dk);
+                    let native = <Native as Backend<V>>::decapsulate(key, ct).unwrap();
+                    assert_eq!(exposed(native), received);
+                    assert_eq!(received == sent, valid);
                 }
-                let outcome = <AwsLc as Backend<V>>::encapsulate(&ek, &m, &mut ct).map(exposed);
-                let selected = V::Backend::encapsulate(&ek, &m, &mut selected_ct).map(exposed);
-                assert_eq!(outcome.is_some(), accepted);
-                assert_eq!(selected, outcome);
-                if accepted {
-                    assert_eq!(selected_ct, ct);
+
+                // The modulus check. Coefficient `i` takes the 12 bits from bit `12 * i` on.
+                let coefficient = rng.next_u64() as usize % ((ek.len() - 32) * 8 / 12);
+                for (value, accepted) in [(3329u16, false), (3328, true)] {
+                    let mut ek = ek.clone();
+                    for bit in 0..12 {
+                        let position = 12 * coefficient + bit;
+                        ek[position / 8] &= !(1 << (position % 8));
+                        ek[position / 8] |= ((value >> bit) as u8 & 1) << (position % 8);
+                    }
+                    let outcome = <AwsLc as Backend<V>>::encapsulate(&ek, &m, &mut ct);
+                    let native = <Native as Backend<V>>::encapsulate(&ek, &m, &mut native_ct);
+                    assert_eq!(outcome.is_some(), accepted);
+                    assert_eq!(native.map(exposed), outcome.map(exposed));
+                    if accepted {
+                        assert_eq!(native_ct, ct);
+                    }
                 }
             }
         }
-    }
-
-    /// Checks key generation from `d || z` against NIST ACVP vectors.
-    #[rstest]
-    #[case::ml_kem_512(MlKem512)]
-    #[case::ml_kem_768(MlKem768)]
-    #[case::ml_kem_1024(MlKem1024)]
-    fn acvp_key_gen<V: Vectors>(#[case] _kem: V) {
-        for line in V::KEY_GEN.lines() {
-            let [d, z, ek, dk] = fields(line);
-            let seed: [u8; KEY_SEED_LENGTH] = [d, z].concat().try_into().unwrap();
-            let (computed_dk, computed_ek) = generate_from_seed::<V>(&seed);
-            assert_eq!(computed_ek.as_ref(), ek.as_slice());
-            assert_eq!(encoded(&computed_dk), dk);
-        }
-    }
-
-    /// Checks encapsulation with `m` against NIST ACVP vectors, and that decapsulation recovers
-    /// each secret.
-    #[rstest]
-    #[case::ml_kem_512(MlKem512)]
-    #[case::ml_kem_768(MlKem768)]
-    #[case::ml_kem_1024(MlKem1024)]
-    fn acvp_encapsulate<V: Vectors>(#[case] _kem: V) {
-        for line in V::ENCAPSULATE.lines() {
-            let [ek, dk, m, c, k] = fields(line);
-
-            // Encapsulation yields the expected ciphertext and secret.
-            let ek = EncapsulationKey::<V>::decode(ek).unwrap();
-            let m = m.try_into().unwrap();
-            let (ct, shared) = encapsulate_from_seed::<V>(&ek, &m).unwrap();
-            assert_eq!(ct.as_ref(), c.as_slice());
-            shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
-
-            // Decapsulation recovers the secret.
-            let shared = V::decapsulate(decapsulation_key(&dk).unwrap(), &ct).unwrap();
-            shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
-        }
-    }
-
-    /// Checks decapsulation against NIST ACVP vectors, including the implicit rejection secret
-    /// of a modified ciphertext.
-    #[rstest]
-    #[case::ml_kem_512(MlKem512)]
-    #[case::ml_kem_768(MlKem768)]
-    #[case::ml_kem_1024(MlKem1024)]
-    fn acvp_decapsulate<V: Vectors>(#[case] _kem: V) {
-        for line in V::DECAPSULATE.lines() {
-            let [dk, c, k] = fields(line);
-            let ct = Ciphertext::<V>::decode(c).unwrap();
-            let shared = V::decapsulate(decapsulation_key(&dk).unwrap(), &ct).unwrap();
-            shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
-        }
-    }
+    });
 }
