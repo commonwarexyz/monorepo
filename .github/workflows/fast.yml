@@ -33,15 +33,140 @@ env:
   PANDOC_VERSION: 3.8.2.1
 
 jobs:
-  Lint:
+  Fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Resolve rustfmt toolchain
+      id: toolchain
+      run: |
+        version=$(sed -n 's/^rustfmt = "\(.*\)"/\1/p' .github/toolchains.toml)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - name: Run setup
+      uses: ./.github/actions/setup
+      with:
+        toolchain: ${{ steps.toolchain.outputs.version }}
+        components: rustfmt
+        rust-cache-enabled: false
+    - name: Install just
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      with:
+        tool: just@1.59.0
+    - name: Fmt
+      run: just check-fmt
+
+  Clippy:
+    name: "Clippy (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       matrix:
         # GitHub caps concurrent macOS jobs, so pull requests run on Linux only, and the merge queue
         # adds macOS before merging. The expression picks the list from the event. `&os` names the
-        # list so that Tests-Build, Tests and Tests-Subset reuse it as `*os`.
+        # list so that Docs-Check, Tests-Build, Tests and Tests-Subset reuse it as `*os`.
         os: &os ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Configure swap
+      uses: ./.github/actions/swap
+    - name: Resolve clippy toolchain
+      id: toolchain
+      run: |
+        version=$(sed -n 's/^clippy = "\(.*\)"/\1/p' .github/toolchains.toml)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - name: Run setup
+      uses: ./.github/actions/setup
+      with:
+        toolchain: ${{ steps.toolchain.outputs.version }}
+        components: clippy
+        kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
+        kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+        kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+        kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+    - name: Install just
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      with:
+        tool: just@1.59.0
+    - name: Lint
+      run: just clippy
+
+  Dylint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Configure swap
+      uses: ./.github/actions/swap
+    - name: Resolve dylint toolchain
+      id: toolchain
+      run: |
+        version=$(sed -n 's/^channel = "\(.*\)"/\1/p' .github/toolchains.toml)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - name: Run setup
+      uses: ./.github/actions/setup
+      with:
+        toolchain: ${{ steps.toolchain.outputs.version }}
+        components: rustc-dev,llvm-tools-preview
+        kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
+        kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+        kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+        kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+    - name: Install just
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      with:
+        tool: just@1.59.0
+    - name: Cache Dylint tools and libraries
+      id: dylint-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ runner.temp }}/dylint-cache/bin
+          ${{ runner.temp }}/dylint-cache/drivers
+          ${{ runner.temp }}/dylint-cache/libs
+        key: dylint-6.4.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/toolchains.toml', '.github/dylints/**') }}
+    - name: Install Dylint
+      if: steps.dylint-cache.outputs.cache-hit != 'true'
+      run: |
+        cargo install cargo-dylint --version 6.4.0 --locked --root "$RUNNER_TEMP/dylint-cache"
+        cargo install dylint-link --version 6.4.0 --locked --root "$RUNNER_TEMP/dylint-cache"
+    - name: Dylint
+      run: |
+        shopt -s nullglob
+        export PATH="$RUNNER_TEMP/dylint-cache/bin:$PATH"
+        mkdir -p "$RUNNER_TEMP/dylint-cache/drivers" "$RUNNER_TEMP/dylint-cache/libs"
+        export DYLINT_DRIVER_PATH="$RUNNER_TEMP/dylint-cache/drivers"
+        if [ "${{ steps.dylint-cache.outputs.cache-hit }}" = "true" ]; then
+          lib_args=()
+          for lib in "$RUNNER_TEMP/dylint-cache/libs"/*.so; do
+            lib_args+=(--lib-path "$lib")
+          done
+          if [ ${#lib_args[@]} -eq 0 ]; then
+            echo "ERROR: cached Dylint libraries missing" >&2
+            exit 1
+          fi
+          cargo +"${{ steps.toolchain.outputs.version }}" dylint --no-metadata "${lib_args[@]}" --workspace -- --all-targets --features commonware-utils/analysis
+        else
+          just dylint
+          built=("$CARGO_TARGET_DIR"/dylint/libraries/*/release/lib*@*.so)
+          expected=$(find .github/dylints -mindepth 2 -maxdepth 2 -name Cargo.toml | wc -l)
+          if [ "${#built[@]}" -ne "$expected" ]; then
+            echo "ERROR: expected $expected built Dylint libraries, found ${#built[@]}" >&2
+            exit 1
+          fi
+          cp -f "${built[@]}" "$RUNNER_TEMP/dylint-cache/libs/"
+        fi
+
+  Docs-Check:
+    name: "Docs-Check (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        os: *os
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,20 +183,6 @@ jobs:
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
         tool: just@1.59.0
-    - name: Install Dylint
-      if: matrix.os == 'ubuntu-latest'
-      run: |
-        cargo install cargo-dylint --version 6.4.0 --locked
-        cargo install dylint-link --version 6.4.0 --locked
-    - name: Install pinned lint toolchains
-      run: just install-lint-toolchains
-    - name: Fmt
-      run: just check-fmt
-    - name: Lint
-      run: just clippy
-    - name: Dylint
-      if: matrix.os == 'ubuntu-latest'
-      run: just dylint
     - name: Check docs
       run: just check-docs
     - name: Test docs
@@ -80,13 +191,25 @@ jobs:
   Lint-Gate:
     name: "Lints"
     runs-on: ubuntu-latest
-    needs: [Lint, lint-toml, zepter]
+    needs: [Fmt, Clippy, Dylint, Docs-Check, lint-toml, zepter]
     if: always()
     steps:
       - name: Check lint results
         run: |
-          if [ "${{ needs.Lint.result }}" != "success" ]; then
-            echo "Lint failed"
+          if [ "${{ needs.Fmt.result }}" != "success" ]; then
+            echo "Fmt failed"
+            exit 1
+          fi
+          if [ "${{ needs.Clippy.result }}" != "success" ]; then
+            echo "Clippy failed"
+            exit 1
+          fi
+          if [ "${{ needs.Dylint.result }}" != "success" ]; then
+            echo "Dylint failed"
+            exit 1
+          fi
+          if [ "${{ needs.Docs-Check.result }}" != "success" ]; then
+            echo "Docs-Check failed"
             exit 1
           fi
           if [ "${{ needs.lint-toml.result }}" != "success" ]; then
