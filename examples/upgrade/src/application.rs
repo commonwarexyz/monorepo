@@ -13,16 +13,24 @@ use commonware_parallel::Sequential;
 use commonware_runtime::Clock;
 use commonware_utils::{Acknowledgement as _, SystemTimeExt as _, sync::Mutex};
 use futures::StreamExt as _;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tracing::info;
 
 /// Minimum gap between the timestamp of a proposed block and that of its parent, in
 /// milliseconds.
 const BLOCK_INTERVAL: u64 = 250;
 
-/// Farthest the timestamp of a block may be ahead of the verifier's clock for the block to
-/// verify, in milliseconds. The bound tolerates clock drift between honest nodes and keeps a
-/// proposer from dating its block far into the future.
+/// Fixed consensus cutoff for block timestamps: 2200-01-01T00:00:00Z.
+///
+/// Different platforms have different `SystemTime` limits, so a fixed cap keeps
+/// block validity deterministic and prevents `SystemTime` overflow.
+const MAX_BLOCK_TIMESTAMP_MS: u64 = 7_258_118_400_000;
+
+/// Farthest the timestamp of a block may be ahead of the verifier's clock without waiting, in
+/// milliseconds. Blocks farther ahead sleep until the local clock enters this window.
 const MAX_LEAD: u64 = 5_000;
 
 /// Application of the example. Its blocks carry no transactions.
@@ -82,12 +90,18 @@ impl<E: Clock> ConsensusApplication<E> for Application {
         // Wait until the block interval has passed since the parent.
         let now = context.current().epoch_millis();
         let earliest = parent.inner().timestamp.checked_add(BLOCK_INTERVAL)?;
+        if earliest > MAX_BLOCK_TIMESTAMP_MS {
+            return None;
+        }
         if now < earliest {
             context.sleep(Duration::from_millis(earliest - now)).await;
         }
 
         // A timestamp after the parent's keeps the block valid when the local clock is behind.
         let timestamp = context.current().epoch_millis().max(earliest);
+        if timestamp > MAX_BLOCK_TIMESTAMP_MS {
+            return None;
+        }
         let block = Block::new(parent.digest(), parent.height().next(), timestamp);
         Some(Digested::compute(block, &Sequential).await)
     }
@@ -102,9 +116,21 @@ impl<E: Clock> ConsensusApplication<E> for Application {
         let (Some(block), Some(parent)) = (ancestry.next().await, ancestry.next().await) else {
             return false;
         };
+
+        // Reject only on deterministic protocol rules. Never reject on the local clock: verify
+        // gates certification, which Simplex requires to be deterministic across validators.
         let timestamp = block.inner().timestamp;
-        let latest = context.current().epoch_millis().saturating_add(MAX_LEAD);
-        parent.inner().timestamp < timestamp && timestamp <= latest
+        if timestamp <= parent.inner().timestamp || timestamp > MAX_BLOCK_TIMESTAMP_MS {
+            return false;
+        }
+
+        // Wait until the local clock enters the lead window. If the block is dated too far
+        // ahead, consensus cancels this future when the view times out or finalization retires
+        // the round. The cap above keeps this SystemTime addition in range on every platform.
+        let deadline =
+            SystemTime::UNIX_EPOCH + Duration::from_millis(timestamp.saturating_sub(MAX_LEAD));
+        context.sleep_until(deadline).await;
+        true
     }
 }
 
@@ -147,15 +173,15 @@ mod tests {
         types::{Epoch, Round, View},
     };
     use commonware_cryptography::{Signer as _, ed25519};
-    use commonware_runtime::{Runner as _, deterministic};
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use rstest::rstest;
 
-    /// Checks that, with the parent at the local time, a block [MAX_LEAD] ahead of the local
-    /// clock verifies and a block one millisecond farther ahead does not.
+    /// Checks that verification succeeds immediately within [MAX_LEAD] and sleeps until the
+    /// local clock enters the lead window when the block is farther ahead.
     #[rstest]
-    #[case::at_the_bound(MAX_LEAD, true)]
-    #[case::past_the_bound(MAX_LEAD + 1, false)]
-    fn verify_bounds_the_lead_of_a_block(#[case] lead: u64, #[case] verifies: bool) {
+    #[case::at_the_bound(MAX_LEAD, 0)]
+    #[case::past_the_bound(MAX_LEAD + 500, 500)]
+    fn verify_waits_for_lead_window(#[case] lead: u64, #[case] expected_wait: u64) {
         deterministic::Runner::default().start(|context| async move {
             // Build a parent at the local time and a child `lead` ahead of the local clock.
             context.sleep(Duration::from_secs(1)).await;
@@ -174,12 +200,45 @@ mod tests {
             };
             let mut application = Application::new();
             let verified = application
-                .verify((context, consensus), ancestry::from_iter([block, parent]))
+                .verify(
+                    (context.child("verify"), consensus),
+                    ancestry::from_iter([block, parent]),
+                )
                 .await;
-            assert_eq!(
-                verified, verifies,
-                "a block must verify only if its lead of {lead} ms is at most MAX_LEAD"
-            );
+            assert!(verified);
+            assert_eq!(context.current().epoch_millis(), now + expected_wait);
+        });
+    }
+
+    /// Checks that verification rejects timestamps not strictly after the parent or past
+    /// [MAX_BLOCK_TIMESTAMP_MS] without sleeping.
+    #[rstest]
+    #[case::equal_to_parent(1_000)]
+    #[case::past_max_timestamp(MAX_BLOCK_TIMESTAMP_MS + 1)]
+    fn verify_rejects_out_of_range_timestamps(#[case] timestamp: u64) {
+        deterministic::Runner::default().start(|context| async move {
+            context.sleep(Duration::from_secs(1)).await;
+            let now = context.current().epoch_millis();
+            let genesis = Block::genesis().digest();
+            let parent =
+                Digested::compute(Block::new(genesis, Height::new(1), now), &Sequential).await;
+            let block = Block::new(parent.digest(), Height::new(2), timestamp);
+            let block = Digested::compute(block, &Sequential).await;
+
+            let consensus = Context {
+                round: Round::new(Epoch::zero(), View::new(2)),
+                leader: ed25519::PrivateKey::from_seed(0).public_key(),
+                parent: (View::new(1), parent.digest()),
+            };
+            let mut application = Application::new();
+            let verified = application
+                .verify(
+                    (context.child("verify"), consensus),
+                    ancestry::from_iter([block, parent]),
+                )
+                .await;
+            assert!(!verified);
+            assert_eq!(context.current().epoch_millis(), now);
         });
     }
 }
