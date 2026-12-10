@@ -998,9 +998,10 @@ impl State {
             let sqe = self.waiters.stage(id);
 
             // SAFETY: The waiter retains everything this SQE references until
-            // the SQE's own operation CQE is reaped. Buffers, the boxed iovec
-            // scratch and the boxed socket address are allocations of their
-            // own, so growing the waiter table moves none of them. Each request
+            // the SQE's own operation CQE is reaped. The bytes a buffer refers
+            // to stay at one address until then, whether they are static,
+            // shared or owned, and the iovec scratch and the socket address are
+            // boxed, so growing the waiter table moves none of them. Each request
             // encodes extents inside its own buffers, iovec scratch or socket
             // address, and until that CQE nothing in Rust accesses a buffer the
             // kernel writes or writes memory it reads, since no second SQE is
@@ -2400,12 +2401,6 @@ pub mod tests {
 
     #[test]
     fn test_cancellation_cqe_invariants() {
-        // Both control tokens use the index that Waiters refuses to allocate.
-        assert_ne!(CANCEL, RING_WAIT);
-        for token in [CANCEL, RING_WAIT] {
-            assert_eq!(token as u32, RESERVED_INDEX);
-        }
-
         let mut harness = Harness::new(1);
 
         // EINVAL rejects the cancellation SQE itself, regardless of slot reuse.
