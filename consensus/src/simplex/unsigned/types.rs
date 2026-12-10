@@ -262,6 +262,7 @@ where
 ///
 /// Attribution comes from the authenticated peer channel. In the pure variant (`S = Signature`)
 /// every vote carries zero signature bytes.
+/// In the signed-finalize variant `Finalize` carries the sender's signature over `c.id()`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Vote<D: Digest, S = Signature> {
     /// Grade-1 vote endorsing a candidate. The leader's own `Notarize` is its proposal.
@@ -630,6 +631,7 @@ impl arbitrary::Arbitrary<'_> for NullifiedBitmap {
 /// Protocol statement carried on the single wire channel.
 ///
 /// Covers the six vote kinds, `Finalized(c)` statements, and compact `NullifiedBitmap` summaries.
+/// In the signed-finalize variant, `Finalize` carries the sender's signature over `c.id()`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Statement<D: Digest, S = Signature> {
     /// Grade-1 vote endorsing a candidate.
@@ -939,6 +941,11 @@ where
 ///   `Record::Floor` before any other effect. It does not report the configured candidate as a
 ///   finalization. Give Marshal the same trusted floor, and restore application state through the
 ///   preceding height.
+/// - **Signed finalize (`A = Finalization<Scheme<P, Signed<I>>, D>`)**: the node verifies the
+///   configured certificate at startup and builds its candidate from the proposal and the
+///   certificate's `parent_id`. If the configured floor is above the highest finalized view in the
+///   journal, the node writes `Record::Finalized` with its certificate. At each start, the node
+///   reports the certificate of an effective floor above genesis.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Floor<D: Digest, A = Candidate<D>> {
     /// Start from the epoch genesis payload at view 0.
@@ -976,18 +983,40 @@ impl<D: Digest, A> Floor<D, A> {
 /// Wire message carried on the engine's single p2p channel.
 ///
 /// Every message starts with a tag byte. Tag `0` is [`Self::Batch`].
+/// Tag `1` is [`Self::Have`] and tag `2` is [`Self::Finalization`].
 /// When finalizations do not transfer (under [`Unsigned`]), decoding accepts only tag `0`.
 #[derive(Clone, Debug)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) enum Message<D: Digest, F: Finalizer = Unsigned> {
     /// Bounded batch of consensus statements.
     Batch(Batch<D, F::WireSignature>),
+    /// Round whose view is the floor view of the sender at its last periodic tick.
+    Have(Round),
+    /// Finalization certificate sent to one peer.
+    Finalization {
+        /// Finalized proposal.
+        proposal: Proposal<D>,
+        /// Certificate of the proposal.
+        certificate: Certificate<F::Certificate>,
+    },
 }
 
 impl<D: Digest, F: Finalizer> PartialEq for Message<D, F> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Batch(a), Self::Batch(b)) => a == b,
+            (Self::Have(a), Self::Have(b)) => a == b,
+            (
+                Self::Finalization {
+                    proposal: a,
+                    certificate: x,
+                },
+                Self::Finalization {
+                    proposal: b,
+                    certificate: y,
+                },
+            ) => a == b && x == y,
+            _ => false,
         }
     }
 }
@@ -996,10 +1025,26 @@ impl<D: Digest, F: Finalizer> Eq for Message<D, F> {}
 
 impl<D: Digest, F: Finalizer> Write for Message<D, F> {
     fn write(&self, writer: &mut impl BufMut) {
+        debug_assert!(
+            F::TRANSFER.finalizations() || matches!(self, Self::Batch(_)),
+            "a pure engine sends batches only"
+        );
         match self {
             Self::Batch(batch) => {
                 0u8.write(writer);
                 batch.write(writer);
+            }
+            Self::Have(round) => {
+                1u8.write(writer);
+                round.write(writer);
+            }
+            Self::Finalization {
+                proposal,
+                certificate,
+            } => {
+                2u8.write(writer);
+                proposal.write(writer);
+                certificate.write(writer);
             }
         }
     }
@@ -1010,6 +1055,11 @@ impl<D: Digest, F: Finalizer> EncodeSize for Message<D, F> {
         u8::SIZE
             + match self {
                 Self::Batch(batch) => batch.encode_size(),
+                Self::Have(round) => round.encode_size(),
+                Self::Finalization {
+                    proposal,
+                    certificate,
+                } => proposal.encode_size() + certificate.encode_size(),
             }
     }
 }
@@ -1017,14 +1067,22 @@ impl<D: Digest, F: Finalizer> EncodeSize for Message<D, F> {
 impl<D: Digest, F: Finalizer> Read for Message<D, F> {
     type Cfg = (usize, <Certificate<F::Certificate> as Read>::Cfg);
 
-    fn read_cfg(reader: &mut impl Buf, (max_statements, _): &Self::Cfg) -> Result<Self, Error> {
+    fn read_cfg(
+        reader: &mut impl Buf,
+        (max_statements, certificate_cfg): &Self::Cfg,
+    ) -> Result<Self, Error> {
         let tag = u8::read(reader)?;
         match tag {
             0 => Ok(Self::Batch(Batch::read_cfg(reader, max_statements)?)),
-            1 | 2 => Err(Error::Invalid(
+            1 | 2 if !F::TRANSFER.finalizations() => Err(Error::Invalid(
                 "consensus::simplex::unsigned::types::Message",
                 "message kind not used without transferable finalizations",
             )),
+            1 => Ok(Self::Have(Round::read(reader)?)),
+            2 => Ok(Self::Finalization {
+                proposal: Proposal::read(reader)?,
+                certificate: Certificate::read_cfg(reader, certificate_cfg)?,
+            }),
             _ => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -1038,7 +1096,17 @@ where
     F::Certificate: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        Ok(Self::Batch(Batch::arbitrary(u)?))
+        if !F::TRANSFER.finalizations() {
+            return Ok(Self::Batch(Batch::arbitrary(u)?));
+        }
+        match u.int_in_range(0u8..=2)? {
+            0 => Ok(Self::Batch(Batch::arbitrary(u)?)),
+            1 => Ok(Self::Have(arbitrary_valid_round(u)?)),
+            _ => Ok(Self::Finalization {
+                proposal: Proposal::arbitrary(u)?,
+                certificate: Certificate::arbitrary(u)?,
+            }),
+        }
     }
 }
 
@@ -1094,6 +1162,8 @@ pub enum Record<D: Digest, S = Signature, C = Never> {
     ///
     /// In the pure variant it carries a [`Certificate::Receipt`] of the `FV(c)` senders that
     /// decided `c` (`|FV(c)| >= Q` or `|F(c)| >= W`).
+    /// In the signed-finalize variant it always carries the [`Certificate::Finalization`] that
+    /// finalized `c`.
     Finalized {
         /// Candidate that reached finality.
         candidate: Candidate<D>,
@@ -1362,10 +1432,25 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::scheme::{
+            FinalizeSubject, Scheme, Signed, bls12381_multisig, bls12381_threshold,
+            ed25519 as u_ed25519, fn_dsa as u_fn_dsa, ml_dsa as u_ml_dsa, secp256r1 as u_secp256r1,
+        },
+        *,
+    };
+    use crate::simplex::types::Finalization;
     use bytes::Bytes;
-    use commonware_codec::{Decode, DecodeExt, Encode};
-    use commonware_utils::Participant;
+    use commonware_codec::{Decode, DecodeExt, Encode, types::lazy::Lazy};
+    use commonware_cryptography::{
+        bls12381::primitives::variant::{MinPk, MinSig},
+        certificate::{Scheme as CertificateScheme, Verifier as CertVerifier},
+    };
+    use commonware_cryptography_fn_dsa::FnDsa512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_utils::{N3f1, Participant, test_rng};
+
+    mod signed;
 
     fn digest(byte: u8) -> Sha256Digest {
         Sha256Digest::from([byte; 32])
@@ -1913,8 +1998,16 @@ mod tests {
     mod conformance {
         use super::*;
         use commonware_codec::conformance::CodecConformance;
+        use commonware_cryptography::ed25519::{
+            Signature as Ed25519Signature, certificate::Certificate as Ed25519Certificate,
+        };
 
+        type SignedVote = Vote<Sha256Digest, Lazy<Ed25519Signature>>;
+        type SignedStatement = Statement<Sha256Digest, Lazy<Ed25519Signature>>;
+        type SignedBatch = Batch<Sha256Digest, Lazy<Ed25519Signature>>;
+        type SignedRecord = Record<Sha256Digest, Lazy<Ed25519Signature>, Ed25519Certificate>;
         type PureMessage = Message<Sha256Digest, Unsigned>;
+        type SignedMessage = Message<Sha256Digest, Signed<u_ed25519::Scheme>>;
 
         commonware_conformance::conformance_tests! {
             CodecConformance<Id>,
@@ -1924,7 +2017,12 @@ mod tests {
             CodecConformance<Statement<Sha256Digest>>,
             CodecConformance<Batch<Sha256Digest>>,
             CodecConformance<Record<Sha256Digest>>,
+            CodecConformance<SignedVote>,
+            CodecConformance<SignedStatement>,
+            CodecConformance<SignedBatch>,
+            CodecConformance<SignedRecord>,
             CodecConformance<PureMessage>,
+            CodecConformance<SignedMessage>,
         }
     }
 }

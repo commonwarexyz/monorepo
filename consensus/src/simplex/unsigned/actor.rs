@@ -16,6 +16,7 @@
 //!                                      synchronous effects in order:
 //!                                      Broadcast and BroadcastFinalized (prio),
 //!                                      BroadcastBatch, Block,
+//!                                      BroadcastHave, SendFinalization,
 //!                                      Report, Entered (re-arm t_l, t_a), Pruned (abort)
 //!                                                  |
 //!                                                  v
@@ -28,9 +29,9 @@ use crate::{
     simplex::{
         Plan,
         elector::{Elector, Scheduled},
-        types::{Activity, Context},
+        types::{Activity, Context, Finalization},
         unsigned::{
-            scheme::{Finalizer, Scheme, Unsigned},
+            scheme::{Certificate, Finalizer, Scheme, Unsigned},
             state::{BlockReason, Output, State, TimeoutReason},
             types::{Batch, Candidate, Id, MAX_BATCH_SIZE, Message, Record, Statement},
         },
@@ -94,6 +95,8 @@ where
     pub partition: String,
     pub epoch: Epoch,
     pub floor: Candidate<D>,
+    pub floor_cert: Option<Certificate<F::Certificate>>,
+    pub generator: F::Generator,
     pub replay_buffer: NonZeroUsize,
     pub write_buffer: NonZeroUsize,
     pub page_cache: CacheRef,
@@ -128,6 +131,8 @@ enum BlockMetricReason {
     ConflictingNotarize,
     ConflictingFinalize,
     NullifyFinalize,
+    InvalidSignature,
+    InvalidCertificate,
 }
 
 impl From<BlockReason> for BlockMetricReason {
@@ -137,6 +142,8 @@ impl From<BlockReason> for BlockMetricReason {
             BlockReason::ConflictingNotarize => Self::ConflictingNotarize,
             BlockReason::ConflictingFinalize => Self::ConflictingFinalize,
             BlockReason::NullifyFinalize => Self::NullifyFinalize,
+            BlockReason::InvalidSignature => Self::InvalidSignature,
+            BlockReason::InvalidCertificate => Self::InvalidCertificate,
         }
     }
 }
@@ -261,8 +268,14 @@ where
             context.counter("summaries_sent", "number of summary batches broadcast");
         let blocked_peers = context.family("blocked_peers", "number of peer blocks issued");
 
-        let state =
-            State::from_resolved_floor(cfg.epoch, cfg.scheme.clone(), cfg.elector, cfg.floor);
+        let state = State::from_resolved_floor(
+            cfg.epoch,
+            cfg.scheme.clone(),
+            cfg.elector,
+            cfg.floor,
+            cfg.floor_cert,
+            cfg.generator,
+        );
         let now = context.current();
 
         Self {
@@ -441,6 +454,7 @@ where
     ///    the first append to another section and after the last append, so a crash keeps a
     ///    prefix of the records in output order.
     /// 3. All synchronous effects (`Relay`, `Broadcast`, `BroadcastFinalized`, `BroadcastBatch`,
+    ///    `BroadcastHave`, `SendFinalization`,
     ///    `Block`, `Report`, `Entered`, `Pruned` abort) run in order with zero awaits, so
     ///    peer-unblocking sends always go out before any await on the application.
     /// 4. Deferred application calls (`Propose`, `Verify`, `Certify`) and `journal.prune` run
@@ -509,6 +523,23 @@ where
                     Self::flush_live_votes(sender, &mut live_votes);
                     self.summaries_sent.inc();
                     sender.send(Recipients::All, Message::Batch(batch), false);
+                }
+                Output::BroadcastHave(round) => {
+                    Self::flush_live_votes(sender, &mut live_votes);
+                    sender.send(Recipients::All, Message::Have(round), false);
+                }
+                Output::SendFinalization { to, finalization } => {
+                    Self::flush_live_votes(sender, &mut live_votes);
+                    if let Some(peer) = self.scheme.participants().key(to).cloned() {
+                        sender.send(
+                            Recipients::One(peer),
+                            Message::Finalization {
+                                proposal: finalization.proposal,
+                                certificate: finalization.certificate,
+                            },
+                            false,
+                        );
+                    }
                 }
                 Output::Block {
                     sender: peer_id,
@@ -784,6 +815,17 @@ where
                 };
                 let outputs = match message {
                     Message::Batch(batch) => self.state.batch(sender_id, batch),
+                    Message::Have(round) => self.state.have(sender_id, round),
+                    Message::Finalization {
+                        proposal,
+                        certificate,
+                    } => self.state.finalization(
+                        sender_id,
+                        Finalization {
+                            proposal,
+                            certificate,
+                        },
+                    ),
                 };
                 self = self
                     .execute_outputs(

@@ -270,6 +270,9 @@
 //! and at least `f + 1` for statement-finality receipts. Its module docs state how a lagging node
 //! crosses an epoch boundary.
 //!
+//! The signed-finalize variant of signature-free Simplex sets `Transfer::Finalizations`. Its
+//! finalizations carry quorum certificates, and its notarizations carry local signer bitmaps.
+//!
 //! ### Epoch Boundaries
 //!
 //! When `TRANSFER.finalizations()` is `false`, marshal cannot learn the finality of a height

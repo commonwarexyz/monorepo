@@ -5,37 +5,58 @@
 //! - **Pure unsigned** (`F = Unsigned`): no vote carries a signature and every certificate is a
 //!   local [`Certificate::Receipt`] signer bitmap. Verification fails closed and
 //!   `TRANSFER = Transfer::Nothing`.
+//! - **Signed finalize** (`F = Signed<I>`): only `Finalize` votes carry a cryptographic signature
+//!   over the candidate [`Id`] under [`FinalizeSubject`] and [`FinalizeNamespace`]. A quorum of
+//!   valid `Finalize` votes assembles into a transferable [`Certificate::Finalization`] carrying
+//!   `parent_id` and the inner certificate. `verify_certificate` verifies finalizations by
+//!   rebuilding the candidate from the public proposal and `parent_id`, and fails closed on
+//!   notarizations, nullifications, and local receipts. `TRANSFER = Transfer::Finalizations`.
 
 use crate::{
     Epochable as _, Viewable as _,
     simplex::{
         scheme::{Scheme as SimplexScheme, Transfer},
-        types::Subject,
+        types::{Finalization, Subject},
         unsigned::types::{Candidate, Id},
     },
     types::Epoch,
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write,
+    Buf, Codec, Encode, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write,
+    types::lazy::Lazy,
 };
 use commonware_cryptography::{
     Digest, PublicKey,
     certificate::{
-        AssemblyError, Attestation, Membership, Scheme as CertificateScheme, Signers, Verification,
+        AssemblyError, Attestation, Membership, Namespace as CertificateNamespace,
+        Scheme as CertificateScheme, Signers, Subject as CertificateSubject, Verification,
         Verifier,
     },
+    sha256::Digest as Sha256Digest,
 };
-use commonware_parallel::Strategy;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::{
     N3f1, Participant,
     bitmap::BitMap,
     iter::NonEmpty,
     ordered::{Quorum, Set},
+    union,
 };
 use core::{fmt::Debug, hash::Hash};
+use rand::{SeedableRng, rngs::StdRng};
 use rand_core::CryptoRng;
 use std::collections::BTreeSet;
+
+mod signed;
+#[cfg(feature = "mocks")]
+pub use signed::signed_ed25519_fixture;
+pub use signed::{
+    FinalizeNamespace, FinalizeSubject, Signed, bls12381_multisig, bls12381_threshold, ed25519,
+    fn_dsa, ml_dsa, secp256r1,
+};
+#[cfg(test)]
+pub(crate) use signed::{counted, drawing};
 
 /// Uninhabited inner certificate type used by [`Unsigned`].
 ///
@@ -342,6 +363,8 @@ pub(crate) fn validate_floor_candidate<D: Digest>(epoch: Epoch, candidate: &Cand
 /// Signature carried by a `Finalize` vote or statement and by an own `Finalize` journal record.
 ///
 /// [`Unsigned`] carries the zero-size [`Signature`].
+/// [`Signed`] carries a [`Lazy`] inner signature: decoding reads exactly [`Self::SIZE`] bytes and
+/// decodes the signature only when it is first used.
 pub trait FinalizeSignature:
     sealed::Sealed
     + Clone
@@ -391,6 +414,7 @@ impl ArbitrarySignature for Signature {
 /// certificates are assembled and verified.
 ///
 /// Sealed. [`Unsigned`] implements it with zero-size signatures and no certificates.
+/// [`Signed`] implements it by delegating to an inner certificate scheme over [`FinalizeSubject`].
 pub trait Finalizer: sealed::Sealed + Clone + Debug + Send + Sync + 'static {
     /// Signature carried by `Finalize` votes, statements, and own vote records.
     type WireSignature: FinalizeSignature;
@@ -590,6 +614,9 @@ impl Finalizer for Unsigned {
 ///
 /// With `F = Unsigned` (the default), verification rejects every attestation and certificate
 /// because another peer cannot authenticate it.
+/// With `F = Signed<I>`, [`Verifier::verify_certificate`] and [`Verifier::verify_certificates`]
+/// verify [`Certificate::Finalization`] values over [`Subject::Finalize`] by rebuilding the
+/// candidate from the public proposal and `parent_id`, and reject everything else.
 #[derive(Clone, Debug)]
 pub struct Scheme<P: PublicKey, F: Finalizer = Unsigned> {
     participants: Set<P>,
@@ -924,14 +951,19 @@ mod tests {
     use commonware_codec::{Decode, DecodeExt, Encode};
     use commonware_cryptography::{
         Signer as _,
+        bls12381::primitives::variant::{MinPk, MinSig},
         certificate::Scoped,
         ed25519::{PrivateKey, PublicKey},
         sha256::Digest as Sha256Digest,
     };
+    use commonware_cryptography_fn_dsa::FnDsa512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
-    use commonware_utils::{non_empty, test_rng};
+    use commonware_utils::{TryCollect as _, non_empty, ordered::BiMap, test_rng};
     use std::sync::Arc;
+
+    mod signed;
 
     fn sample_proposal() -> Proposal<Sha256Digest> {
         Proposal::new(

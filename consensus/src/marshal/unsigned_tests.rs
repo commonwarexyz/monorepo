@@ -17,7 +17,7 @@ use crate::{
                 setup_network_links, setup_network_with_participants,
             },
         },
-        resolver::p2p as marshal_resolver,
+        resolver::{handler, p2p as marshal_resolver},
         standard::{Inline, Standard},
     },
     simplex::{
@@ -26,11 +26,15 @@ use crate::{
         types::{Activity, Finalization, Notarization, Proposal},
         unsigned::{
             Batch, Candidate, Config as UnsignedEngineConfig, Engine as UnsignedEngine,
-            Finalizer as UnsignedFinalizer, Floor as UnsignedFloor, Scheme as UnsignedScheme,
-            Statement, max_payload_size as unsigned_max_payload_size,
+            Finalizer as UnsignedFinalizer, Floor as UnsignedFloor, Id as UnsignedId,
+            Scheme as UnsignedScheme, Signed as UnsignedSigned, Statement,
+            max_payload_size as unsigned_max_payload_size,
             scheme::{
                 Certificate as UnsignedCertificate, Signature as UnsignedSignature,
-                Unsigned as PureFinalizer, fixture as unsigned_fixture,
+                Unsigned as PureFinalizer, bls12381_multisig as u_bls_m,
+                bls12381_threshold as u_bls_t, ed25519 as unsigned_ed25519,
+                fixture as unsigned_fixture, fn_dsa as u_fn_dsa, ml_dsa as u_ml_dsa,
+                secp256r1 as u_secp, signed_ed25519_fixture,
             },
         },
     },
@@ -40,7 +44,8 @@ use bytes::Bytes;
 use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::Encode as _;
 use commonware_cryptography::{
-    Digested, Digestible as _, Sha256,
+    Digested, Digestible as _, Hasher as _, Sha256,
+    bls12381::primitives::variant::{MinPk, MinSig},
     certificate::{ConstantProvider, Scheme as CertificateScheme},
     sha256::Digest as Sha256Digest,
 };
@@ -50,16 +55,21 @@ use commonware_p2p::{
     simulated::{Link, Oracle},
 };
 use commonware_parallel::Sequential;
+use commonware_resolver::{Delivery, Outcome, Resolution};
 use commonware_runtime::{
     Clock, Handle, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
-use commonware_utils::{NZDuration, NZU64, NZUsize, channel::oneshot, probability, sync::Mutex};
+use commonware_utils::{
+    NZDuration, NZU64, NZUsize, channel::oneshot, probability, sync::Mutex, vec::NonEmptyVec,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
     sync::Arc,
     time::Duration,
 };
+
+mod signed;
 
 type UScheme = UnsignedScheme<K>;
 type UStandard = Standard<B>;

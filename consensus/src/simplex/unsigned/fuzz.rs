@@ -1,22 +1,27 @@
 //! Randomized adversarial fuzz harness for the signature-free Simplex state machine.
+//! Both variants run: pure and signed-finalize.
 //!
 //! Exercises coordinated Byzantine senders, equivocating forks, Byzantine `Finalized` statements
 //! for real chains, random restarts, crash cuts that keep a prefix of a turn's records or all of
 //! them and a prefix of its other effects, `certify` responses above `cv` (both true and false),
 //! and statement-floor adoption without entering a view. The journal model uses the sections of
 //! the actor: it prunes below the floor's section and replays in section order.
+//! Under the signed-finalize variant, faulty senders also sign `Finalize` votes that fail
+//! verification, send `Have`, and hand over valid and tampered certificates.
 //! Checks per-node lock discipline, per-view Echo and Notarized bounds, honest Notarize evidence,
 //! durability ordering, global chain agreement, and fair-suffix liveness. Each floor above genesis
 //! has its record in the node's surviving journal.
+//! Under the signed-finalize variant, that record carries a certificate that verifies for the
+//! exact floor candidate.
 //! After a restart, the current view is at least the view of every own `Echo` record that it
 //! replays. Each process of a node has at most one live `propose` call and calls `propose` at most
 //! once for each view, counted after the view filter of the actor.
 
 use super::{
     actor::section,
-    scheme::{Finalizer, Scheme, Unsigned},
-    sim::{START_FLOOR_VIEW, SimFinalizer, SimFloor},
-    state::{Output, State, TimeoutReason},
+    scheme::{Certificate, Finalizer, Scheme, Unsigned},
+    sim::{START_FLOOR_VIEW, SignedEd, SimFinalizer, SimFloor},
+    state::{BlockReason, Output, State, TimeoutReason},
     types::{
         Batch, Candidate, Id, MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Record, Statement,
         Vote,
@@ -24,12 +29,20 @@ use super::{
 };
 use crate::{
     Viewable,
-    simplex::elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
+    simplex::{
+        elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
+        types::{Finalization, Subject},
+    },
     types::{Epoch, Participant, Round, View},
 };
 use commonware_cryptography::{
-    Sha256, certificate::Scheme as _, ed25519::PublicKey, sha256::Digest as D,
+    Sha256,
+    certificate::{Scheme as _, Verifier as _},
+    ed25519::PublicKey,
+    sha256::Digest as D,
 };
+use commonware_parallel::Sequential;
+use commonware_utils::test_rng;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +54,8 @@ type Out<F> = Output<PublicKey, D, F>;
 enum Msg<F: Finalizer> {
     One(Statement<D, F::WireSignature>),
     Many(Batch<D, F::WireSignature>),
+    Have(Round),
+    Finalization(Finalization<Scheme<PublicKey, F>, D>),
 }
 
 struct Node<F: Finalizer> {
@@ -69,6 +84,8 @@ struct Node<F: Finalizer> {
     echo: BTreeMap<View, BTreeSet<Id>>,
     notarized: BTreeMap<View, BTreeSet<Id>>,
     finalized: BTreeMap<View, Candidate<D>>,
+    /// Senders that the node blocked since its last start.
+    blocked: BTreeSet<Participant>,
     restarts: usize,
     /// Per-node RNG passed to `State::with_floor` on each start, separate from the schedule RNG.
     checks: ChaCha8Rng,
@@ -86,6 +103,8 @@ struct Harness<F: SimFinalizer> {
     nodes: Vec<Node<F>>,
     /// Schemes of all participants, faulty ones included.
     all_schemes: Vec<Scheme<PublicKey, F>>,
+    /// Verifier of the certificates of all participants.
+    verifier: Scheme<PublicKey, F>,
     pool: Vec<(Participant, usize, Msg<F>)>,
     known: BTreeMap<Id, Candidate<D>>,
     /// Blocks, by payload commitment, that some honest node holds, with the parent view and
@@ -95,8 +114,14 @@ struct Harness<F: SimFinalizer> {
     blocks: BTreeMap<D, (View, D)>,
     by_view: BTreeMap<View, Vec<Candidate<D>>>,
     all_final: BTreeMap<View, Candidate<D>>,
+    /// Certificates that honest nodes journaled, by view (signed-finalize only). Faulty
+    /// senders hand them over, also tampered.
+    certs: BTreeMap<View, Finalization<Scheme<PublicKey, F>, D>>,
     stats: BTreeMap<&'static str, u64>,
     byz_on: bool,
+    /// Faulty senders only sign `Finalize` votes, valid or not, and send hand-over traffic,
+    /// so honest nodes block them late (signed-finalize only).
+    quiet_byz: bool,
     chaos: bool,
     log: Vec<String>,
 }
@@ -115,7 +140,7 @@ impl<F: SimFinalizer> Harness<F> {
     /// at view 0).
     fn new(seed: u64, n: usize, byz: usize, floor_view: u64) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let (schemes, _) = F::committee(&mut rng, n as u32);
+        let (schemes, verifier) = F::committee(&mut rng, n as u32);
         let genesis = Candidate::genesis(Epoch::new(0), D::from([0u8; 32]));
         let (configured_floor, floor) = F::start_floor(&schemes, &genesis, floor_view);
         let h = n - byz;
@@ -142,6 +167,7 @@ impl<F: SimFinalizer> Harness<F> {
                 echo: BTreeMap::new(),
                 notarized: BTreeMap::new(),
                 finalized: BTreeMap::new(),
+                blocked: BTreeSet::new(),
                 restarts: 0,
                 checks,
             });
@@ -165,13 +191,16 @@ impl<F: SimFinalizer> Harness<F> {
             configured_floor,
             nodes,
             all_schemes: schemes,
+            verifier,
             pool: Vec::new(),
             known,
             blocks,
             by_view: BTreeMap::new(),
             all_final: BTreeMap::new(),
+            certs: BTreeMap::new(),
             stats: BTreeMap::new(),
             byz_on: true,
+            quiet_byz: false,
             chaos: true,
             log: Vec::new(),
         };
@@ -494,6 +523,7 @@ impl<F: SimFinalizer> Harness<F> {
         nd.requested_views.clear();
         nd.verify = None;
         nd.certify.clear();
+        nd.blocked.clear();
         nd.restarts += 1;
         let before_cv = nd.state.current_view();
         let out = fresh.end_replay();
@@ -609,10 +639,44 @@ impl<F: SimFinalizer> Harness<F> {
                         Record::Notarized { candidate, .. } => {
                             self.learn(candidate);
                         }
+                        Record::Floor(_) if F::TRANSFER.finalizations() => {
+                            self.fail(format!(
+                                "node {i} journaled a Floor record under signed finalize"
+                            ));
+                        }
                         Record::Finalized { candidate, signers } => {
                             self.learn(candidate);
                             // A finalization certificate stands for a quorum of votes.
                             let cnt = signers.receipt_signers().map_or(self.q, |s| s.count());
+                            if F::TRANSFER.finalizations() {
+                                // The verifier takes the parent id from the certificate, so the
+                                // record must name the same one.
+                                let certified = matches!(
+                                    signers,
+                                    Certificate::Finalization { parent_id, .. }
+                                        if *parent_id == candidate.parent_id
+                                ) && self.verifier.verify_certificate(
+                                    &mut test_rng(),
+                                    Subject::Finalize {
+                                        proposal: &candidate.proposal(),
+                                    },
+                                    signers,
+                                    &Sequential,
+                                );
+                                if !certified {
+                                    self.fail(format!(
+                                        "node {i} journaled v{} without a verifying certificate",
+                                        candidate.view()
+                                    ));
+                                }
+                                self.certs.insert(
+                                    candidate.view(),
+                                    Finalization {
+                                        proposal: candidate.proposal(),
+                                        certificate: signers.clone(),
+                                    },
+                                );
+                            }
                             self.log.push(format!(
                                 "node {i} FINAL v{} signers={cnt}",
                                 candidate.view()
@@ -646,6 +710,21 @@ impl<F: SimFinalizer> Harness<F> {
                             self.pool
                                 .push((me, to, Msg::One(Statement::Finalized(c.clone()))));
                         }
+                    }
+                }
+                Output::BroadcastHave(round) => {
+                    for to in 0..self.h {
+                        if to != i {
+                            self.pool.push((me, to, Msg::Have(round)));
+                        }
+                    }
+                }
+                Output::SendFinalization { to, finalization } => {
+                    let to = to.get() as usize;
+                    if to < self.h {
+                        self.pool.push((me, to, Msg::Finalization(finalization)));
+                    } else {
+                        self.stat("answers_to_byzantine");
                     }
                 }
                 Output::BroadcastBatch(b) => {
@@ -741,7 +820,13 @@ impl<F: SimFinalizer> Harness<F> {
                             "honest node {i} blocked honest {sender} for {reason:?}"
                         ));
                     }
+                    self.nodes[i].blocked.insert(sender);
                     self.stat("blocks_of_byzantine");
+                    match reason {
+                        BlockReason::InvalidSignature => self.stat("blocks_invalid_signature"),
+                        BlockReason::InvalidCertificate => self.stat("blocks_invalid_certificate"),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -750,11 +835,13 @@ impl<F: SimFinalizer> Harness<F> {
     /// Checks the floor of node `i` after a completed turn.
     fn check_floor(&self, i: usize) {
         // The surviving journal holds the record of each floor above genesis.
+        // Under the signed-finalize variant, that record is a Finalized record, whose
+        // certificate was checked when it was journaled.
         let floor = self.nodes[i].state.highest_finalized();
         if !floor.view().is_zero()
             && !self.nodes[i].kept.iter().any(|r| match r {
                 Record::Finalized { candidate, .. } => candidate == floor,
-                Record::Floor(candidate) => candidate == floor,
+                Record::Floor(candidate) => !F::TRANSFER.finalizations() && candidate == floor,
                 _ => false,
             })
         {
@@ -778,14 +865,20 @@ impl<F: SimFinalizer> Harness<F> {
         };
         let before_cv = self.nodes[to].state.current_view();
         let before_hf = self.nodes[to].state.highest_finalized().view();
+        let handover = matches!(msg, Msg::Finalization(_));
         let out = match msg {
             Msg::One(s) => self.nodes[to].state.statement(from, s),
             Msg::Many(b) => self.nodes[to].state.batch(from, b),
+            Msg::Have(r) => self.nodes[to].state.have(from, r),
+            Msg::Finalization(f) => self.nodes[to].state.finalization(from, f),
         };
         let after_cv = self.nodes[to].state.current_view();
         let after_hf = self.nodes[to].state.highest_finalized().view();
         if after_hf > before_hf && after_cv == before_cv {
             self.stat("floor_adopted_same_cv");
+        }
+        if handover && after_hf > before_hf && (from.get() as usize) >= self.h {
+            self.stat("installs_from_byzantine");
         }
         self.apply(to, out);
         true
@@ -949,6 +1042,18 @@ impl<F: SimFinalizer> Harness<F> {
         }
         let e = Epoch::new(0);
         let b = Participant::from_usize(self.rng.random_range(self.h..self.n));
+        if self.quiet_byz {
+            if self.rng.random_bool(0.5) {
+                self.byz_handover(b);
+            } else {
+                self.byz_finalize();
+            }
+            return;
+        }
+        if F::TRANSFER.finalizations() && self.rng.random_bool(0.2) {
+            self.byz_handover(b);
+            return;
+        }
         match self.rng.random_range(0..10u8) {
             0 | 1 => {
                 // Fork: new candidates on a plausible parent, proposed by a Byzantine leader if it leads.
@@ -998,12 +1103,20 @@ impl<F: SimFinalizer> Harness<F> {
                     }
                     let from = Participant::from_usize(bz);
                     for to in self.subset() {
+                        // Under the signed-finalize variant, a node that blocked the sender
+                        // drops its input, so the sender skips that node.
+                        if F::TRANSFER.finalizations() && self.nodes[to].blocked.contains(&from) {
+                            continue;
+                        }
                         let s = match self.rng.random_range(0..5u8) {
                             0 => Statement::Notarize(c.clone()),
                             1 => Statement::Echo(c.clone()),
                             2 | 4 => Statement::Notarized(c.clone()),
                             _ => {
-                                let valid = true;
+                                // Under the signed-finalize variant, the signature can fail
+                                // verification.
+                                let valid =
+                                    !F::TRANSFER.finalizations() || self.rng.random_bool(0.5);
                                 Statement::Finalize(
                                     c.clone(),
                                     F::finalize_sig(&self.all_schemes[bz], &c, valid),
@@ -1074,16 +1187,61 @@ impl<F: SimFinalizer> Harness<F> {
         }
     }
 
+    /// Hand-over traffic from faulty sender `b` (signed-finalize only) to nodes that did not
+    /// block it: a `Have` that claims nothing, the highest journaled certificate, or that
+    /// certificate with another payload.
+    fn byz_handover(&mut self, b: Participant) {
+        let kind = self.rng.random_range(0..3u8);
+        let msg = if kind == 0 {
+            Msg::Have(Round::new(Epoch::new(0), View::zero()))
+        } else {
+            let Some(mut fin) = self.certs.values().next_back().cloned() else {
+                return;
+            };
+            if kind == 2 {
+                fin.proposal.payload = self.fresh();
+            }
+            Msg::Finalization(fin)
+        };
+        for to in self.subset() {
+            if !self.nodes[to].blocked.contains(&b) {
+                self.pool.push((b, to, msg.clone()));
+            }
+        }
+        self.stat("byz_handover");
+    }
+
+    /// Every faulty sender signs one known candidate near the tip, validly or not, for nodes
+    /// that did not block it (signed-finalize only).
+    fn byz_finalize(&mut self) {
+        let Some(c) = self.pick_known_near() else {
+            return;
+        };
+        for bz in self.h..self.n {
+            let from = Participant::from_usize(bz);
+            let valid = self.rng.random_bool(0.5);
+            let s =
+                Statement::Finalize(c.clone(), F::finalize_sig(&self.all_schemes[bz], &c, valid));
+            for to in self.subset() {
+                if !self.nodes[to].blocked.contains(&from) {
+                    self.pool.push((from, to, Msg::One(s.clone())));
+                }
+            }
+        }
+    }
+
     fn timeout(&mut self, i: usize, reason: TimeoutReason) {
         let v = self.nodes[i].state.current_view();
         let out = self.nodes[i].state.timeout(v, reason);
         self.check_summary(i, &out);
+        self.check_haves(i, &out, false);
         self.apply(i, out);
     }
 
     fn tick(&mut self, i: usize) {
         let out = self.nodes[i].state.summary_tick();
         self.check_summary(i, &out);
+        self.check_haves(i, &out, true);
         self.apply(i, out);
     }
 
@@ -1095,6 +1253,29 @@ impl<F: SimFinalizer> Harness<F> {
             .count();
         if batches > MAX_SUMMARY_BATCHES_PER_TICK {
             self.fail(format!("node {i} summary emitted {batches} batches"));
+        }
+    }
+
+    /// Under the signed-finalize variant, checks one `Have` of the floor view after a periodic
+    /// tick and none after a timeout.
+    fn check_haves(&self, i: usize, out: &[Out<F>], periodic: bool) {
+        let haves: Vec<Round> = out
+            .iter()
+            .filter_map(|o| match o {
+                Output::BroadcastHave(round) => Some(*round),
+                _ => None,
+            })
+            .collect();
+        let floor = self.nodes[i].state.highest_finalized().view();
+        let expected = if F::TRANSFER.finalizations() && periodic {
+            vec![Round::new(Epoch::new(0), floor)]
+        } else {
+            Vec::new()
+        };
+        if haves != expected {
+            self.fail(format!(
+                "node {i} summary (periodic={periodic}) sent Have {haves:?}, expected {expected:?}"
+            ));
         }
     }
 
@@ -1219,6 +1400,7 @@ fn run_fuzz<F: SimFinalizer>(
     let floored = (FLOORED_SEEDS..FLOORED_SEEDS + floored).map(|seed| (seed, START_FLOOR_VIEW));
     for (seed, floor_view) in seeds.map(|seed| (seed, 0)).chain(floored) {
         let mut h = Harness::<F>::new(seed, n, byz, floor_view);
+        h.quiet_byz = F::TRANSFER.finalizations() && seed % 2 == 1;
         h.adversarial(steps);
         h.check_map_bounds();
         assert!(
@@ -1285,4 +1467,35 @@ fn fuzz_n4_long_runs() {
     assert_section_coverage(&[&stats]);
     assert!(*stats.get("final_by_statements").unwrap_or(&0) > 0);
     assert!(*stats.get("final_by_votes").unwrap_or(&0) > 0);
+}
+
+/// The fuzz harness with signed finalize votes and certificate hand-over: safety, certified
+/// floors, and fair-suffix liveness. Faulty signatures fail quorum attempts at n = 4 and n = 7.
+/// At n = 4, where floors also move before the fair suffix, faulty senders also fail the
+/// hand-over check, and honest nodes answer their `Have` and install the
+/// certificates they hand over. The run at n = 7 does not require one.
+#[test]
+fn fuzz_signed_n4_n7_coordinated_byz_restarts_and_crash_cuts() {
+    let s4 = run_fuzz::<SignedEd>(4, 1, 0..60, 500);
+    let s7 = run_fuzz::<SignedEd>(7, 2, 0..20, 800);
+    assert_section_coverage(&[&s4, &s7]);
+    let n4_only = [
+        "blocks_invalid_certificate",
+        "installs_from_byzantine",
+        "answers_to_byzantine",
+    ];
+    for (stats, extra) in [(&s4, &n4_only[..]), (&s7, &[][..])] {
+        for key in [
+            "crash_cuts",
+            "restarts",
+            "byz_forks",
+            "blocks_invalid_signature",
+        ]
+        .iter()
+        .chain(extra)
+        {
+            assert!(*stats.get(key).unwrap_or(&0) > 0, "{key}: {stats:?}");
+        }
+        assert_eq!(stats.get("final_by_statements"), None);
+    }
 }

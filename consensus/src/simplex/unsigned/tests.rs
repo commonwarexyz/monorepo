@@ -10,9 +10,9 @@ use crate::{
         types::{Activity, Context, Finalization, Notarization, Nullification, Proposal},
         unsigned::{
             Batch, Candidate, Certificate, Config, Engine, Finalizer, Floor, Id, MAX_BATCH_SIZE,
-            MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Scheme, Signature, Statement, Unsigned,
-            Vote, max_payload_size,
-            scheme::fixture,
+            MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Scheme, Signature, Signed, Statement,
+            Unsigned, Vote, max_payload_size,
+            scheme::{ed25519 as u_ed25519, fixture, signed_ed25519_fixture},
             types::{Message, Record},
         },
     },
@@ -59,6 +59,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod signed;
+
 const PAGE_SIZE: NonZeroU16 = NZU16!(4096);
 const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
 const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1000));
@@ -76,6 +78,9 @@ fn pure_batch(
     match Message::<Sha256Digest, Unsigned>::decode_cfg(bytes, &(MAX_BATCH_SIZE, (usize::MAX, ())))?
     {
         Message::Batch(batch) => Ok(batch),
+        Message::Have(_) | Message::Finalization { .. } => {
+            unreachable!("a pure decoder accepts only batches")
+        }
     }
 }
 
@@ -108,6 +113,8 @@ fn finalized_key<P: PublicKeyTrait, D: Digest, F: Finalizer>(
 /// certification and nullification must be a signer receipt with one bit for each committee member
 /// and at least `Q` signers, and a pure finalization must be one with at least `W` signers. A
 /// finalization that is reported again for a view must have the same [`FinalizedKey`].
+/// Under signed finalize, every reported finalization must be a finalization certificate that
+/// verifies.
 #[derive(Clone)]
 pub(super) struct UnsignedReporter<P: PublicKeyTrait, D: Digest, F: Finalizer = Unsigned> {
     scheme: Scheme<P, F>,
@@ -156,6 +163,35 @@ impl<P: PublicKeyTrait, D: Digest, F: Finalizer> UnsignedReporter<P, D, F> {
             .lock()
             .get(&view)
             .map_or(0, |(_, count)| *count)
+    }
+
+    /// Under signed finalize, checks that no view of a reported finalization was also reported
+    /// nullified or notarized for another proposal. A certificate holds `Q` `Finalize` votes, so
+    /// at least `Q - f` honest nodes locked the view, and the view can then have neither a
+    /// nullification nor a rival notarization. A pure receipt does not show whether its signers
+    /// voted or stated.
+    fn assert_local_safety(&self) {
+        if !F::TRANSFER.finalizations() {
+            return;
+        }
+        let finalizations = self.finalizations.lock();
+        let nullifications = self.nullifications.lock();
+        let notarizations = self.notarizations.lock();
+
+        for (view, (fin, _)) in finalizations.iter() {
+            assert!(
+                !nullifications.contains_key(view),
+                "view {view} reported both Finalization and Nullification"
+            );
+            if let Some(nots) = notarizations.get(view) {
+                for not in nots {
+                    assert_eq!(
+                        not.proposal, fin.proposal,
+                        "view {view} reported conflicting Notarization and Finalization"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -233,18 +269,31 @@ impl<P: PublicKeyTrait, D: Digest, F: Finalizer> ReporterTrait for UnsignedRepor
                 let decoded = Finalization::<Scheme<P, F>, D>::decode_cfg(encoded, &cfg)
                     .expect("finalization codec round-trip");
                 assert_eq!(decoded, fin);
-                let signers = fin
-                    .certificate
-                    .receipt_signers()
-                    .expect("pure finalization carries a signer receipt");
-                assert_eq!(signers.len(), n);
-                // Finalization comes from |FV(c)| >= Q (Finalize votes and Finalized
-                // statements) or |F(c)| >= W.
-                assert!(
-                    signers.count() >= weak,
-                    "finalization must carry at least W={weak} distinct in-range signers, got {}",
-                    signers.count()
-                );
+                if F::TRANSFER.finalizations() {
+                    // Under signed finalize votes every reported finalization is a certificate.
+                    assert!(fin.certificate.is_finalization());
+                    assert!(
+                        fin.verify(
+                            &mut test_rng(),
+                            &self.scheme,
+                            &commonware_parallel::Sequential
+                        ),
+                        "reported finalization must verify"
+                    );
+                } else {
+                    let signers = fin
+                        .certificate
+                        .receipt_signers()
+                        .expect("pure finalization carries a signer receipt");
+                    assert_eq!(signers.len(), n);
+                    // Finalization comes from |FV(c)| >= Q (Finalize votes and Finalized
+                    // statements) or |F(c)| >= W.
+                    assert!(
+                        signers.count() >= weak,
+                        "finalization must carry at least W={weak} distinct in-range signers, got {}",
+                        signers.count()
+                    );
+                }
                 let view = fin.view();
                 if let Some(log) = &self.log {
                     log.lock().push(format!("report:finalization:{view}"));
@@ -303,7 +352,7 @@ async fn assert_cluster_safety<F: Finalizer>(
     }
     // Read the reports after the last await, so the check covers every report made before the
     // caller returns.
-    assert_reports_safe(reporters);
+    assert_reports_safe(reporters, None);
 }
 
 /// Verifies that the honest reporters agree on each finalized view and that the finalized
@@ -317,13 +366,21 @@ async fn assert_cluster_safety<F: Finalizer>(
 /// Under the pure variant, `Finalized` statements can decide an ancestor in a view that some
 /// node, the deciding node included, reported nullified or notarized for another proposal. So the
 /// pure reports exclude neither from the view of a finalization.
+/// Under signed finalize, every reported finalization is a certificate, and the reports exclude
+/// both, at each reporter and across reporters.
 /// For each candidate with `Q - f` honest `Finalize` votes, the simulation rejects nullification
 /// of its view and notarization of another candidate there.
+///
+/// `start_floor` is the view of a trusted floor above genesis at which every node started, if
+/// any. The views that its finalization skips lie before the run, so the gap check does not
+/// require them to be nullified. The check covers every other edge.
 pub(super) fn assert_reports_safe<F: Finalizer>(
     reporters: &[UnsignedReporter<PublicKey, Sha256Digest, F>],
+    start_floor: Option<View>,
 ) {
     let mut agreed: BTreeMap<View, FinalizedKey<Sha256Digest>> = BTreeMap::new();
     for reporter in reporters {
+        reporter.assert_local_safety();
         for (view, key) in reporter.finalized_map() {
             if let Some(existing) = agreed.get(&view) {
                 assert_eq!(
@@ -339,6 +396,25 @@ pub(super) fn assert_reports_safe<F: Finalizer>(
     for reporter in reporters {
         let nulls = reporter.nullifications.lock();
         all_nullified.extend(nulls.keys().copied());
+        // As in `assert_local_safety`, only finalization certificates exclude these reports.
+        if !F::TRANSFER.finalizations() {
+            continue;
+        }
+        let nots = reporter.notarizations.lock();
+        for (view, (proposal, _)) in &agreed {
+            assert!(
+                !nulls.contains_key(view),
+                "view {view} was finalized at one honest node and nullified at another"
+            );
+            if let Some(list) = nots.get(view) {
+                for not in list {
+                    assert_eq!(
+                        not.proposal, *proposal,
+                        "view {view} had conflicting notarization at another honest node"
+                    );
+                }
+            }
+        }
     }
     // Check that the finalized proposals lie on one chain of parent views and that every view that
     // a finalized proposal skips was nullified. `Proposal` has no parent id, and a proposal that a
@@ -354,6 +430,9 @@ pub(super) fn assert_reports_safe<F: Finalizer>(
             "finalized view {view} has parent {} >= view",
             proposal.parent
         );
+        if start_floor == Some(*view) {
+            continue;
+        }
         for y in (proposal.parent.get() + 1)..view.get() {
             let yv = View::new(y);
             assert!(
@@ -433,7 +512,7 @@ fn test_reports_safe_takes_gap_witnesses_from_every_generation() {
         .collect();
 
     let fresh_only = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_reports_safe(&fresh);
+        assert_reports_safe(&fresh, None);
     }))
     .expect_err("the fresh reporters hold no witness for view 2");
     let message = fresh_only
@@ -445,7 +524,7 @@ fn test_reports_safe_takes_gap_witnesses_from_every_generation() {
         "{message}"
     );
     reporters.extend(fresh);
-    assert_reports_safe(&reporters);
+    assert_reports_safe(&reporters, None);
 }
 
 async fn start_unsigned_network(

@@ -3,6 +3,7 @@
 //! All protocol rules (R0-R9, CERTIFY, transitive statement finality, durability ordering,
 //! per-sender validity, future view bounds, and periodic summaries) live here with no I/O, clocks
 //! or async tasks.
+//! Under signed finalize, randomized checks draw only from a generator that the caller supplies.
 //! An actor feeds inputs and executes returned [`Output`] values in order, syncing every
 //! [`Output::Record`] before any subsequent effect that depends on it.
 
@@ -28,6 +29,8 @@ use commonware_utils::{Faults, N3f1, bitmap::BitMap, ordered::Quorum};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use thiserror::Error;
 
+mod signed;
+
 /// Timer trigger fed to [`State::timeout`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimeoutReason {
@@ -51,6 +54,10 @@ pub enum BlockReason {
     ConflictingFinalize,
     /// Sender sent both `Nullify` and `Finalize` in the same view.
     NullifyFinalize,
+    /// Sender sent a `Finalize` signature that failed verification.
+    InvalidSignature,
+    /// Sender sent a finalization certificate that is malformed or failed verification.
+    InvalidCertificate,
 }
 
 /// Error returned when replaying an inconsistent or mismatched journal [`Record`].
@@ -79,12 +86,21 @@ pub enum ReplayError {
     /// Journal contained an own `Echo` vote record without its triggering voters.
     #[error("own echo without triggers in view {0}")]
     EchoWithoutTriggers(View),
+    /// Journal contained a finality record that the signed-finalize variant never writes: a
+    /// `Floor` record, or a `Finalized` record with a local receipt, at view 0, with a parent
+    /// view at or above its view, or with a certificate that names another parent id.
+    #[error("invalid finality record in view {0}")]
+    InvalidFinalized(View),
+    /// Journal contained two different finalized candidates for one view, or a finalized
+    /// candidate at the configured floor view that differs from the configured floor.
+    #[error("conflicting finalized candidate in view {0}")]
+    ConflictingFinalized(View),
 }
 
 /// Ordered side effects emitted by [`State`].
 ///
 /// Every [`Output::Record`] precedes the effects (`Broadcast`, `BroadcastFinalized`,
-/// `BroadcastBatch`, `Report`, `Entered`, `Pruned`) that depend on it.
+/// `BroadcastBatch`, `SendFinalization`, `Report`, `Entered`, `Pruned`) that depend on it.
 /// Callers must persist and sync each record first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output<P: PublicKey, D: Digest, F: Finalizer = Unsigned> {
@@ -97,6 +113,16 @@ pub enum Output<P: PublicKey, D: Digest, F: Finalizer = Unsigned> {
     BroadcastFinalized(Candidate<D>),
     /// Broadcast a pre-built summary batch of already-durable statements to all participants.
     BroadcastBatch(Batch<D, F::WireSignature>),
+    /// Broadcast `Have(round)` to all participants: the view of `round` is this node's floor
+    /// view at this periodic tick (signed-finalize variant only).
+    BroadcastHave(Round),
+    /// Send this node's floor certificate to one participant (signed-finalize variant only).
+    SendFinalization {
+        /// Destination participant.
+        to: Participant,
+        /// Floor candidate and its certificate.
+        finalization: Finalization<Scheme<P, F>, D>,
+    },
     /// Relay a locally constructed proposal payload to peers.
     Relay {
         /// Round in which the proposal was built.
@@ -153,6 +179,18 @@ enum CertifyStatus {
     Certified(bool),
 }
 
+/// Verification state of a stored `Finalize` signature.
+///
+/// A peer's signature enters as `Pending` under [`crate::simplex::unsigned::Signed`]. A quorum
+/// attempt gives each pending signature a verdict. The own signature, and every unsigned
+/// `Finalize` vote, is `Verified`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignatureState {
+    Pending,
+    Verified,
+    Invalid,
+}
+
 /// Per-candidate vote sets and monotone quorum predicates in a single view.
 #[derive(Clone, Debug)]
 struct CandidateState<D: Digest, F: Finalizer> {
@@ -160,8 +198,8 @@ struct CandidateState<D: Digest, F: Finalizer> {
     notarize: BTreeSet<Participant>,
     echo: BTreeSet<Participant>,
     notarized_votes: BTreeSet<Participant>,
-    /// `Finalize` senders with their signature.
-    finalize: BTreeMap<Participant, F::WireSignature>,
+    /// `Finalize` senders with their signature and its verification state.
+    finalize: BTreeMap<Participant, (F::WireSignature, SignatureState)>,
     is_notarized: bool,
     notarized_signers: Option<Certificate<Never>>,
     certification_reported: bool,
@@ -205,6 +243,7 @@ impl<D: Digest, F: Finalizer> CandidateState<D, F> {
 
     /// `|N(c)| = |Notarized(c) UNION Finalize(c) UNION F(c)|`. Every stored `Finalize` sender
     /// counts.
+    /// The state of its signature does not matter.
     fn n_count(&self) -> usize {
         self.notarized_votes.len()
             + self
@@ -518,6 +557,7 @@ fn append_nullified_to_bms(epoch: Epoch, bms: &mut Vec<NullifiedBitmap>, view: V
 /// ```text
 ///   replay(Record)* -> end_replay() -> statement / batch / proposed / verified / certified
 ///                                      / timeout / summary_tick
+///                                      / have / finalization
 ///                                                  |
 ///                                                  v
 ///                                            +-----------+
@@ -525,6 +565,7 @@ fn append_nullified_to_bms(epoch: Epoch, bms: &mut Vec<NullifiedBitmap>, view: V
 ///                                            +-----------+ ---> Relay / Broadcast
 ///                                                  |       ---> BroadcastFinalized
 ///                                                  |       ---> BroadcastBatch
+///                                                  |       ---> BroadcastHave / SendFinalization
 ///                                                  |       ---> Propose / Verify / Certify
 ///                                                  |       ---> Entered / Report / Block / Pruned
 ///                                                  v
@@ -550,6 +591,8 @@ where
     started: bool,
     replayed_any: bool,
     configured_floor_view: View,
+    /// Configured non-genesis floor with its certificate (signed-finalize variant only).
+    configured_certificate: Option<(Candidate<D>, Certificate<F::Certificate>)>,
     journal_floor_view: View,
     replayed_notarizations: BTreeMap<(View, Id), (Candidate<D>, Certificate<Never>)>,
     replayed_certifications: BTreeSet<(View, D)>,
@@ -557,12 +600,27 @@ where
     /// Replayed finality records at or above the replay floor, the first one of each view. The
     /// other replayed facts are also kept at or above the replay floor only.
     replayed_finalizations: BTreeMap<View, (Candidate<D>, Certificate<F::Certificate>)>,
+    /// Candidate id of each view with a replayed finality record (signed-finalize variant only),
+    /// for the conflict check. Below the replay floor, replay keeps only this id.
+    replayed_finalized_ids: BTreeMap<View, Id>,
     cv: View,
     /// True after a timer deadline passed in `cv` or after restarting into `cv`.
     cv_stuck: bool,
     /// Monotone counter incremented at the end of every summary emission to omit recent votes.
     tick_seq: u64,
     highest_finalized: Candidate<D>,
+    /// Certificate of `highest_finalized` (signed-finalize variant only, `None` at genesis).
+    floor_cert: Option<Certificate<F::Certificate>>,
+    /// Generator of the engine's randomized checks: each quorum attempt and each check of a
+    /// handed-over certificate draws from it.
+    generator: F::Generator,
+    /// Committee members blocked in this run (signed-finalize variant only). Their later input is
+    /// dropped and none of their pending `Finalize` signatures counts.
+    blocked: BTreeSet<Participant>,
+    /// Floor view at the last periodic tick (signed-finalize variant only, zero before the first).
+    held: View,
+    /// Peers that this node sent its floor certificate since the last periodic tick.
+    answered: BTreeSet<Participant>,
     views: BTreeMap<View, ViewState<D, F>>,
     /// Disjoint maximal contiguous runs `start -> end` of nullified views above `highest_finalized`.
     /// With `eligible_parent_views`, it holds every exit above the floor.
@@ -621,7 +679,7 @@ where
     /// belongs to a different epoch, or `floor` is at view `u64::MAX`.
     #[cfg(test)]
     pub fn new(epoch: Epoch, scheme: Scheme<P>, elector: E, floor: Candidate<D>) -> Self {
-        Self::from_resolved_floor(epoch, scheme, elector, floor)
+        Self::from_resolved_floor(epoch, scheme, elector, floor, None, ())
     }
 }
 
@@ -633,6 +691,11 @@ where
     E: Elector<Scheme<P, F>, Mode = Scheduled>,
 {
     /// Resolves the configured [`Floor`] and creates the state machine on it, as the engine does.
+    /// Under signed finalize, it seeds a generator from `rng`, lends it to the check of a
+    /// configured floor certificate, and keeps it for the checks of the state.
+    ///
+    /// Under [`crate::simplex::unsigned::Signed`], a non-genesis floor carries a finalization
+    /// certificate that is verified here, and the floor candidate is built from it.
     ///
     /// # Panics
     ///
@@ -647,11 +710,13 @@ where
         rng: &mut impl rand_core::CryptoRng,
     ) -> Self {
         let mut generator = F::generator(rng);
-        let (candidate, _) = floor.resolve::<P, F>(epoch, scheme.finalizer(), &mut generator);
-        Self::from_resolved_floor(epoch, scheme, elector, candidate)
+        let (candidate, cert) = floor.resolve::<P, F>(epoch, scheme.finalizer(), &mut generator);
+        Self::from_resolved_floor(epoch, scheme, elector, candidate, cert, generator)
     }
 
     /// Creates a new state machine rooted at `floor`.
+    /// Under signed finalize, the state keeps `generator` for its checks. If the floor carries a
+    /// certificate, the caller has verified it with that generator.
     ///
     /// # Panics
     ///
@@ -662,6 +727,8 @@ where
         scheme: Scheme<P, F>,
         elector: E,
         floor: Candidate<D>,
+        floor_cert: Option<Certificate<F::Certificate>>,
+        generator: F::Generator,
     ) -> Self {
         assert!(
             !scheme.participants().is_empty(),
@@ -705,15 +772,22 @@ where
             started: false,
             replayed_any: false,
             configured_floor_view,
+            configured_certificate: floor_cert.clone().map(|cert| (floor.clone(), cert)),
             journal_floor_view: View::zero(),
             replayed_notarizations: BTreeMap::new(),
             replayed_certifications: BTreeSet::new(),
             replayed_nullifications: BTreeMap::new(),
             replayed_finalizations: BTreeMap::new(),
+            replayed_finalized_ids: BTreeMap::new(),
             cv,
             cv_stuck: false,
             tick_seq: 0,
             highest_finalized: floor,
+            floor_cert,
+            generator,
+            blocked: BTreeSet::new(),
+            held: View::zero(),
+            answered: BTreeSet::new(),
             views: BTreeMap::new(),
             nullified_runs: BTreeMap::new(),
             eligible_parent_views: BTreeSet::new(),
@@ -884,6 +958,48 @@ where
             } if view > self.configured_floor_view && self.tracks(view) => {
                 self.replayed_certifications.insert((view, *payload));
             }
+            Record::Finalized { candidate, signers } if F::TRANSFER.finalizations() => {
+                // These checks run before the tracked-window filter, so they also hold when a
+                // higher record exists.
+                if view.is_zero()
+                    || candidate.parent_view >= view
+                    || !matches!(
+                        signers,
+                        Certificate::Finalization { parent_id, .. }
+                            if *parent_id == candidate.parent_id
+                    )
+                {
+                    return Err(ReplayError::InvalidFinalized(view));
+                }
+                let id = candidate.id();
+                if self
+                    .configured_certificate
+                    .as_ref()
+                    .is_some_and(|(floor, _)| floor.view() == view && floor.id() != id)
+                {
+                    return Err(ReplayError::ConflictingFinalized(view));
+                }
+                match self.replayed_finalized_ids.entry(view) {
+                    Entry::Occupied(entry) => {
+                        if *entry.get() != id {
+                            return Err(ReplayError::ConflictingFinalized(view));
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(id);
+                    }
+                }
+                // Up to 1,023 records of lower views can share the floor's section. Keep the
+                // certificate of the first record of each view at or above the replay floor only.
+                if view >= self.highest_finalized.view() {
+                    self.replayed_finalizations
+                        .entry(view)
+                        .or_insert_with(|| (candidate.clone(), signers.clone()));
+                }
+                if view > self.journal_floor_view {
+                    self.journal_floor_view = view;
+                }
+            }
             Record::Finalized { candidate, signers } => {
                 if view > self.journal_floor_view {
                     self.journal_floor_view = view;
@@ -893,6 +1009,9 @@ where
                         .entry(view)
                         .or_insert_with(|| (candidate.clone(), signers.clone()));
                 }
+            }
+            Record::Floor(_) if F::TRANSFER.finalizations() => {
+                return Err(ReplayError::InvalidFinalized(view));
             }
             Record::Floor(_) if view > self.journal_floor_view => {
                 self.journal_floor_view = view;
@@ -980,6 +1099,15 @@ where
             }
             Record::Nullified { .. } => self.latch_nullified(view),
             Record::Finalized { candidate, .. } => {
+                if F::TRANSFER.finalizations() && view >= self.highest_finalized.view() {
+                    // The floor takes the first journaled certificate of its view, the one
+                    // end_replay reports. At the floor view, the checks above make the ids equal,
+                    // and the journal's certificate replaces the configured one.
+                    self.floor_cert = self
+                        .replayed_finalizations
+                        .get(&view)
+                        .map(|(_, cert)| cert.clone());
+                }
                 self.restore_finalized(candidate);
             }
             Record::Certified {
@@ -995,8 +1123,12 @@ where
     ///
     /// Persists a configured floor above the journal's highest finalized view as `Record::Floor`
     /// under [`Unsigned`].
+    /// Under [`crate::simplex::unsigned::Signed`], it persists it as `Record::Finalized` with its
+    /// certificate.
     /// Re-reports replayed `Notarization`, `Certification`, `Nullification`, and `Finalized`
     /// records strictly above the configured floor and at or above the restored floor.
+    /// Under signed finalize, it also reports the certificate at a configured floor above genesis
+    /// when that floor is the restored floor.
     /// Prunes below any restored floor, enters `1 + highest restored exit` (emitting
     /// [`Output::Entered`] so callers arm `t_l` and `t_a` afresh), re-requests missing
     /// certifications, and evaluates all rules on restored state.
@@ -1022,8 +1154,22 @@ where
         let replayed_nots = std::mem::take(&mut self.replayed_notarizations);
         let replayed_certs = std::mem::take(&mut self.replayed_certifications);
         let replayed_nulls = std::mem::take(&mut self.replayed_nullifications);
-        let replayed_fins = std::mem::take(&mut self.replayed_finalizations);
-        if self.configured_floor_view > self.journal_floor_view {
+        let mut replayed_fins = std::mem::take(&mut self.replayed_finalizations);
+        self.replayed_finalized_ids.clear();
+        if F::TRANSFER.finalizations() {
+            // Replay kept the journaled certificates at or above the restored floor. A configured
+            // floor above the journal is journaled first, once, and reported with them.
+            if let Some((candidate, cert)) = self.configured_certificate.take()
+                && candidate.view() > self.journal_floor_view
+            {
+                outputs.push(Output::Record(Record::Finalized {
+                    candidate: candidate.clone(),
+                    signers: cert.clone(),
+                }));
+                self.journal_floor_view = candidate.view();
+                replayed_fins.insert(candidate.view(), (candidate, cert));
+            }
+        } else if self.configured_floor_view > self.journal_floor_view {
             // Journal a configured floor above the journal's highest finalized view before any
             // other effect so a later restart with a lower configured floor cannot roll back. Use
             // a dedicated Floor record so it is never re-reported as Activity::Finalization.
@@ -1155,6 +1301,7 @@ where
     /// Processes a wire [`Batch`] of statements received directly from `sender`.
     ///
     /// Stops processing the rest of the batch once an [`Output::Block`] names `sender`.
+    /// A block of another participant does not stop it.
     pub fn batch(
         &mut self,
         sender: Participant,
@@ -1733,13 +1880,23 @@ where
 
     /// Periodic summary tick (`t_s`): builds and broadcasts up to `B` summary batches. Omits own
     /// votes cast since the previous periodic or timeout emission.
+    ///
+    /// Under the signed-finalize variant, an identified participant (signer or keyless member)
+    /// also takes the floor view as `held`, forgets which peers it answered, and broadcasts
+    /// `Have` with that view.
     pub fn summary_tick(&mut self) -> Vec<Output<P, D, F>> {
         if !self.started {
             return Vec::new();
         }
         let batches = self.build_summary_inner(true);
         self.advance_tick_seq();
-        batches.into_iter().map(Output::BroadcastBatch).collect()
+        let mut outputs: Vec<_> = batches.into_iter().map(Output::BroadcastBatch).collect();
+        if F::TRANSFER.finalizations() && self.scheme.me().is_some() {
+            self.held = self.highest_finalized.view();
+            self.answered.clear();
+            outputs.push(Output::BroadcastHave(Round::new(self.epoch, self.held)));
+        }
+        outputs
     }
 
     /// Handles the application response to an [`Output::Propose`] request.
@@ -1941,6 +2098,9 @@ where
                 sender,
                 reason: BlockReason::UnknownParticipant,
             });
+            return;
+        }
+        if self.blocked.contains(&sender) {
             return;
         }
         // Wrong epoch is dropped silently, never a fault.
@@ -2190,7 +2350,9 @@ where
                 if cs.statement_supporters.insert(sender) {
                     inserted = true;
                 }
-                if cs.statement_supporters.len() >= self.weak_quorum || cs.fv_count() >= self.quorum
+                if !F::TRANSFER.finalizations()
+                    && (cs.statement_supporters.len() >= self.weak_quorum
+                        || cs.fv_count() >= self.quorum)
                 {
                     is_final = true;
                 }
@@ -2208,7 +2370,7 @@ where
                 if entry.supporters.insert(sender) {
                     inserted = true;
                 }
-                if entry.supporters.len() >= self.weak_quorum {
+                if !F::TRANSFER.finalizations() && entry.supporters.len() >= self.weak_quorum {
                     is_final = true;
                 }
                 parent = Some((entry.candidate.parent_view, entry.candidate.parent_id));
@@ -2350,16 +2512,23 @@ where
         outputs: &mut Vec<Output<P, D, F>>,
     ) {
         let view = candidate.view();
+        debug_assert!(
+            !F::TRANSFER.finalizations() || signers.is_finalization(),
+            "a signed floor moves only by a certificate"
+        );
         outputs.push(Output::Record(Record::Finalized {
             candidate: candidate.clone(),
             signers: signers.clone(),
         }));
         outputs.push(Output::Report(Activity::Finalization(Finalization {
             proposal: candidate.proposal(),
-            certificate: signers,
+            certificate: signers.clone(),
         })));
         if self.me.is_some() {
             outputs.push(Output::BroadcastFinalized(candidate.clone()));
+        }
+        if F::TRANSFER.finalizations() {
+            self.floor_cert = Some(signers);
         }
         self.highest_finalized = candidate;
         self.prune_below(view);
@@ -2367,6 +2536,8 @@ where
     }
 
     /// Emits [`Output::Block`] for `sender`.
+    /// Under the signed-finalize variant, a committee member also enters the blocked set and each
+    /// of its pending `Finalize` signatures, in every view, becomes invalid.
     fn block(
         &mut self,
         sender: Participant,
@@ -2374,6 +2545,31 @@ where
         outputs: &mut Vec<Output<P, D, F>>,
     ) {
         outputs.push(Output::Block { sender, reason });
+        if !F::TRANSFER.finalizations()
+            || self.scheme.participants().key(sender).is_none()
+            || !self.blocked.insert(sender)
+        {
+            return;
+        }
+        for vs in self.views.values_mut() {
+            for cs in vs.candidates.values_mut() {
+                if let Some((_, state)) = cs.finalize.get_mut(&sender)
+                    && *state == SignatureState::Pending
+                {
+                    *state = SignatureState::Invalid;
+                }
+            }
+        }
+    }
+
+    /// Returns the state in which a peer's `Finalize` signature enters: `Pending` when it
+    /// carries a signature, `Verified` when it carries nothing to check.
+    const fn peer_signature_state() -> SignatureState {
+        if F::TRANSFER.finalizations() {
+            SignatureState::Pending
+        } else {
+            SignatureState::Verified
+        }
     }
 
     /// R8 under the pure variant: returns a candidate in `view` that is not finalized and has
@@ -2583,7 +2779,8 @@ where
                 }
                 sv.finalize = Some(id);
                 let (cs, new_tuple) = self.candidate_state(id, &c);
-                cs.finalize.insert(sender, sig.detached());
+                cs.finalize
+                    .insert(sender, (sig.detached(), Self::peer_signature_state()));
                 Ok((true, new_tuple.then_some(id)))
             }
         }
@@ -2720,7 +2917,7 @@ where
                 vs.own.finalize = Some((id, c.clone(), sig.clone(), tick));
                 vs.senders.entry(me).or_default().finalize = Some(id);
                 let (cs, new) = self.candidate_state(id, &c);
-                cs.finalize.insert(me, sig);
+                cs.finalize.insert(me, (sig, SignatureState::Verified));
                 self.refresh_own_value_view(view);
                 new.then_some((view, id))
             }
@@ -3033,7 +3230,13 @@ where
             }
 
             // R8 DECIDE: |FV(c)| >= Q under the pure variant.
-            let decided = self.vote_quorum(view);
+            // Under the signed-finalize variant, a finalization certificate from Finalize
+            // signatures.
+            let decided = if F::TRANSFER.finalizations() {
+                self.certificate_from_signatures(view, outputs)
+            } else {
+                self.vote_quorum(view)
+            };
             if let Some((candidate, signers)) = decided {
                 let vs = self.views.get_mut(&view).expect("view exists");
                 vs.candidates
@@ -3508,6 +3711,7 @@ mod tests {
         unsigned::{
             actor::section,
             scheme::{Signature, fixture},
+            types::Floor,
         },
     };
     use commonware_codec::{Decode, Encode};
@@ -6195,6 +6399,8 @@ mod tests {
             node.scheme.clone(),
             node.elector.clone(),
             genesis,
+            None,
+            F::generator(&mut ChaCha8Rng::seed_from_u64(u64::MAX)),
         );
         for record in records {
             restarted.replay(record).unwrap();
@@ -8440,4 +8646,7 @@ mod tests {
             )));
         }
     }
+
+    /// Tests of the signed-finalize variant.
+    mod signed;
 }

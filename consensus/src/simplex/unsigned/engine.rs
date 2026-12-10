@@ -20,7 +20,8 @@ use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, Storage, 
 use rand_core::CryptoRng;
 use tracing::debug;
 
-/// Signature-free Simplex consensus engine (`F = Unsigned`).
+/// Signature-free Simplex consensus engine, pure (`F = Unsigned`) or signed-finalize
+/// (`F = Signed<I>`).
 ///
 /// Wraps a single consensus actor that owns the protocol state machine, segmented journal,
 /// runtime timers, application interfaces, and one authenticated p2p channel.
@@ -57,13 +58,16 @@ where
     /// Creates a new signature-free Simplex engine after validating `cfg`.
     ///
     /// Under [`Unsigned`], the engine draws nothing from `context`.
+    /// Under the signed-finalize variant, it seeds the generator of its randomized checks from
+    /// `context`, lends it to the check of a configured floor certificate, and then hands it to its
+    /// state machine.
     ///
     /// # Panics
     ///
     /// Panics if `cfg` fails [`Config::assert`].
     pub fn new(mut context: E, cfg: Config<P, L, B, D, A, R, Rep, F>) -> Self {
         let mut generator = F::generator(&mut context);
-        let (elector, floor, _) = cfg.validate(&mut generator);
+        let (elector, floor, floor_cert) = cfg.validate(&mut generator);
         let actor = Actor::new(
             context.child("actor"),
             ActorConfig {
@@ -76,6 +80,8 @@ where
                 partition: cfg.partition,
                 epoch: cfg.epoch,
                 floor,
+                floor_cert,
+                generator,
                 replay_buffer: cfg.replay_buffer,
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,
@@ -97,14 +103,20 @@ where
     ///
     /// # Network Channel
     ///
-    /// `network` must be dedicated to this engine's application and epoch, because any
+    /// `network` must be dedicated to this engine's application, variant and epoch, because any
     /// peer outside this epoch's participant set is blocked on its first message.
+    /// The two variants also encode different messages.
     /// Every message carries a tag byte. It carries bounded [`Batch`](super::Batch) messages: live
     /// votes, the `Finalized` statement of each decision, and summaries of the node's own
     /// statements.
+    /// Under the signed-finalize variant, the channel also carries `Have` rounds and finalization
+    /// certificates sent to one peer.
     /// Peers are authenticated exclusively by their connection identity. The actor blocks unknown
     /// peers, malformed messages and conflicting votes. It drops decoded statements from another
     /// epoch.
+    /// Under signed finalize, it also drops certificates from another epoch, a quorum check can
+    /// identify and block a sender with an invalid signature, and the actor blocks the sender of an
+    /// invalid certificate above the floor.
     /// Size the channel using [`max_payload_size`](super::max_payload_size) and the quota guidance
     /// on [`Config`].
     pub fn start(

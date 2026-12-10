@@ -6,11 +6,17 @@
 //! connection. In the pure variant ([`Unsigned`]) no vote carries a signature and no certificate
 //! exists.
 //!
+//! A second variant shares the engine: in the signed-finalize variant ([`Signed`]) only `Finalize`
+//! votes carry a signature, so a quorum of them is a finalization certificate that convinces third
+//! parties and that peers hand over to each other.
+//!
 //! # Model
 //!
 //! - `n` participants with at most `f = floor((n - 1) / 3)` Byzantine (`Q = n - f`, `W = f + 1`).
 //! - Every count is over distinct committee participants of the engine's epoch. Forwarded votes
 //!   are never trusted.
+//! - Under [`Signed`], a certificate that a peer hands over counts only after it verifies against
+//!   the epoch committee.
 //! - Partial synchrony over authenticated, lossy channels with no synchronized clocks.
 //! - Fixed rotating leader schedule (`RoundRobin`, one view per leader term, no optimistic
 //!   validation, no pipelined handoff).
@@ -33,6 +39,9 @@
 //! The floor is the higher (by view) of the configured [Floor] and the highest `Finalized` or
 //! `Floor` record in the node's own journal. It never moves down.
 //!
+//! Under [`Signed`], the floor is genesis or a candidate whose certificate the node holds in its
+//! own journal.
+//!
 //! # Statements and Mapping to IT-Kuplex
 //!
 //! Statements travel on one wire channel in bounded batches (at most 64 items). A
@@ -52,6 +61,9 @@
 //! (none)               Finalized(c)       Statement "c is final" (in N; pure: in FV, W => final)
 //! ```
 //!
+//! Under [`Signed`], the channel also carries `Have` rounds and handed-over finalization
+//! certificates, and only `Finalize` carries a signature.
+//!
 //! # Local Predicates and Bounds
 //!
 //! Tracked window: views `v >= highest_finalized.view()`. Peer votes count and R3 to R7 run only
@@ -66,6 +78,8 @@
 //! per view and silently drop the rest. Statements for another epoch are also dropped silently.
 //! The local faults are malformed wire bytes, a non-participant sender, conflicting `Notarize` or
 //! `Finalize` votes in one view, and `Nullify` with `Finalize` in one view.
+//! Under [`Signed`], a `Finalize` signature that fails a quorum check and a malformed or invalid
+//! finalization certificate are local faults too.
 //!
 //! The node retains its own votes and journaled facts while it tracks a view. `Q1` and `Q2` use
 //! the votes it currently holds. `F(c)` is computed over each peer's retained `Finalized`
@@ -81,6 +95,7 @@
 //! notarized(c) := |N(c)| >= Q
 //! nullified(v) := |Nullified(v)| >= Q
 //! finalized(c) := |FV(c)| >= Q  OR  (|F(c)| >= W and c's tuple is held)  (Unsigned)
+//! finalized(c) := the node holds a certificate for c                  (Signed)
 //! certified(c) := application answered certify(round, payload) = true
 //! exit(v)      := nullified(v) OR exists c: (notarized(c) AND certified(c)) OR finalized(c)
 //! ```
@@ -140,9 +155,13 @@
 //!   `certified(c)`, if own `Notarize` is unset or `c`, unlocked, neither `Nullify` nor
 //!   `Nullified` was sent, and own `Echo` and `Notarized` contain no candidate other than `c`,
 //!   set lock and send `Finalize(c)`.
+//!   Under [`Signed`], the vote carries a signature over `id(c)`, which is journaled before it is
+//!   sent.
 //! - **R8 DECIDE [any view]**: Upon `finalized(c)` above `highest_finalized.view()`, journal
 //!   `Finalized(c)` and report it. Under [`Unsigned`], `finalized(c)` holds by `|FV(c)| >= Q` or
 //!   `|F(c)| >= W` and the record carries a local receipt.
+//!   Under [`Signed`], only a certificate moves the floor (see below) and the record and the
+//!   report carry it.
 //!   A signer also broadcasts `Finalized(c)` once with its live votes. Then `highest_finalized`
 //!   becomes `c` and views strictly below `c.view()` are pruned. Peer votes and `certify` answers
 //!   for views at or below the new floor are dropped. A receiver that accepts the statement can
@@ -150,10 +169,16 @@
 //!   Under [`Unsigned`], on first start above the journal's finalized view, the configured floor
 //!   is journaled as `Record::Floor` before any other effect so a lower floor cannot roll it back,
 //!   and it is never reported as `Activity::Finalization`.
+//!   Under [`Signed`], a configured floor above genesis carries a verified certificate: a floor
+//!   above the journal is journaled once as `Record::Finalized` with its certificate and reported.
 //!   Replay re-reports journaled `Notarization`, `Nullification`, and `Finalized` records strictly
 //!   above the configured floor and at or above the restored floor, plus `Certification` for
 //!   replayed notarized candidates with a `Certified(true)` record, and prunes the journal
 //!   sections below the section of any restored floor above view 0.
+//!   Under [`Signed`], startup reports the certificate of a restored floor above genesis, also
+//!   when it is the configured floor, and replay rejects a `Floor` record, a receipt in
+//!   `Finalized`, two `Finalized` records for different candidates at the same view, and a
+//!   `Finalized` record that conflicts with the configured floor at its view.
 //! - **R9 STATE / SUMMARY**: Every `t_s` and on any current-view timer (which resets the periodic
 //!   `t_s` deadline when it emits a summary), broadcast at most `B = 4` batches per peer per
 //!   emission (at most `3 * B = 12` batches within one `t_s` window if `t_s`, `t_l`, and `t_a` all
@@ -176,6 +201,8 @@
 //!   Own `Notarized` votes whose certification returned `false` are omitted. Periodic ticks omit
 //!   votes cast since the previous summary emission. Timeout summaries include recent eligible
 //!   votes in the rotation.
+//!   Under [`Signed`], each periodic tick (not a timeout summary) of an identified participant
+//!   also broadcasts `Have` with its floor view (see below).
 //! - **CERTIFY**: Request `certify(round, payload)` the first time `Q1(c)` or `notarized(c)`
 //!   holds for a non-finalized candidate. After a restart, request certification again when the
 //!   node restores or receives the required evidence and has no recorded verdict.
@@ -211,23 +238,80 @@
 //!   slots or raising faults. Under [`Unsigned`], it also counts in `FV(c)`, and either
 //!   `|F(c)| >= W` or `|FV(c)| >= Q` decides `c`, letting lagging or withheld nodes reach
 //!   `notarized(c)` and adopt common finality safely.
+//!   Under [`Signed`], statements never decide.
+//!
+//! # Signed-Finalize Variant
+//!
+//! [`Signed`] wraps an inner certificate scheme. Each `Finalize` vote signs the 32-byte
+//! candidate id [`FinalizeSubject`] under the application namespace followed by the suffix
+//! `_UNSIGNED_FINALIZE_ID`. The id binds epoch, view, parent view, parent id and payload,
+//! so one signature pins the whole ancestry. A [`Certificate::Finalization`] carries the parent
+//! id and the inner certificate. A third party rebuilds the candidate from a `Proposal` and the
+//! parent id and verifies the inner certificate against the epoch committee.
+//!
+//! - **Certificate-only floors**: the floor moves only to a candidate whose certificate the node
+//!   holds: assembled from `Finalize` signatures, handed over by a peer, configured, or replayed
+//!   from its own journal. Every floor move journals `Finalized(c)` with the certificate before it
+//!   reports it, prunes, or states it. `Finalized` statements count in `N(c)` only, so `f`
+//!   faulty senders cannot move a floor.
+//! - **Verification at quorum**: a peer's `Finalize` signature is stored undecoded as pending and
+//!   counts in `N(c)` like a `Notarized` vote. When pending and verified signatures of a candidate
+//!   reach `Q`, one quorum attempt runs: it returns a certificate, or a verdict for each pending
+//!   signature. A failed signature blocks its sender: its pending signatures in every view stop
+//!   counting toward a certificate (the sender stays in `N(c)`), and its later input is dropped
+//!   until the engine restarts. A quorum of verified signatures assembles at once.
+//!   Each engine seeds one generator from its runtime context. Every randomized check of the
+//!   engine draws its coins from it.
+//! - **Hand-over**: a node that missed signatures still gets a certificate from a peer.
+//!
+//! ```text
+//!   peer P (floor view u)                          holder H (floor view w, held h)
+//!   periodic tick: held := u, Have(u) --------->   u < h and P not answered since H's tick?
+//!                                                          |
+//!   verify the certificate, then journal,      <--------- Finalization(floor of H), to P only
+//!   report and move the floor if above its own
+//! ```
+//!
+//!   The node drops a certificate from another epoch. In its own epoch it blocks the sender of a
+//!   receipt, a proposal at view zero or the last view, or a proposal whose parent view is at or
+//!   above its view. It drops a structurally valid certificate at or below the floor. Above the
+//!   floor it verifies once and blocks the sender if verification fails. An installed certificate
+//!   credits no vote and implies no certify result. With every honest node up and reliable
+//!   delivery, each block durable as final at one honest node is covered at every other honest
+//!   signer or keyless member within the gap between two periodic ticks at the holder, the same gap
+//!   at the receiving node, two deliveries, one certificate verification, and the receiving node's
+//!   journal sync. A timeout summary is not a periodic tick. One honest engine at or above the last
+//!   block of a paused chain or a finished epoch must keep running until its peers hold a covering
+//!   certificate.
+//! - **Wire**: every message carries a tag byte: a batch, `Have(round)`, or a finalization sent to
+//!   one peer. The pure variant uses the same tags and accepts only batches.
+//! - **Restarts**: a floor certificate journaled before a crash is reported again from the
+//!   journal with no peer. A crash before that record is synced can lose the certificate.
 //!
 //! # Differences from the [simplex](crate::simplex) Engine
 //!
 //! - Three hops to advance a view in the good case (`Notarize`, `Notarized`, enter) instead of
 //!   two, and three votes per node (`Notarize`, `Notarized`, `Finalize`). Under [`Unsigned`] no
 //!   certificate travels on the wire.
-//! - One p2p channel carrying bounded statement batches and periodic summaries, with no certificate
-//!   channel and no request/response resolver.
+//!   Under [`Signed`], a finalization certificate travels only from a holder to a peer that states
+//!   a lower floor.
+//! - One p2p channel carrying bounded statement batches and periodic summaries (and, under
+//!   [`Signed`], `Have` rounds and handed-over certificates), with no certificate channel and no
+//!   request/response resolver.
 //! - Under [`Unsigned`], certificates reported via [`crate::simplex::types::Activity`] are local
 //!   signer bitmaps with [`crate::simplex::scheme::Scheme::TRANSFER`] set to
 //!   [`crate::simplex::scheme::Transfer::Nothing`]. They cannot convince third parties, and
 //!   channel authentication is safety-critical.
+//!   Under [`Signed`], finalizations are certificates with
+//!   [`crate::simplex::scheme::Transfer::Finalizations`], while notarizations and nullifications
+//!   stay local signer bitmaps.
 //! - A view may report multiple `Notarization` activities. Finalization in a view is unique and
 //!   all finalized candidates across honest nodes lie on one `parent_id` chain.
 //! - Under [`Unsigned`], a node can report a `Finalization` in a view that some node, itself
 //!   included, reported nullified or notarized for another candidate, because `Finalized`
 //!   statements can decide an ancestor in that view.
+//!   Under [`Signed`], a reported `Finalization` is a certificate, so no honest node reports that
+//!   view nullified or notarized for another candidate.
 //! - Finalization has no per-view totality: `Activity::Finalization` fires only for each newly
 //!   decided tip (not skipped ancestor views), `Proposal` carries `(round, parent_view, payload)`
 //!   without `parent_id`, and `CertifiableAutomaton::prepare` is never called. Applications needing
@@ -255,7 +339,13 @@
 //! node further behind than the oldest still-running epoch needs a trusted floor installed out of
 //! band. Learning finality by height from peers is not supported.
 //!
+//! Under [`Signed`], one honest engine of the finished epoch that holds the boundary certificate
+//! is enough: it hands the certificate to every identified participant that states a lower floor
+//! at its periodic ticks. Marshal also fetches finalization certificates by height, and a node
+//! further behind can start from a configured floor that carries a verified certificate.
+//!
 //! Followers outside the participant set are not supported.
+//! Under [`Signed`], they send no `Have`, so no engine hands them a certificate.
 //!
 //! # Architecture
 //!
@@ -311,7 +401,7 @@ mod sim;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
-pub use scheme::{Certificate, Finalizer, Scheme, Signature, Unsigned};
+pub use scheme::{Certificate, FinalizeSubject, Finalizer, Scheme, Signature, Signed, Unsigned};
 pub use types::{
     Batch, Candidate, Floor, Id, MAX_BATCH_SIZE, MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap,
     Statement, Vote, max_payload_size,
