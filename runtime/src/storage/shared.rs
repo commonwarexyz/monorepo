@@ -419,3 +419,127 @@ pub(crate) async fn check_recreate_clean<S: crate::Storage>(storage: &S, pending
         );
     }
 }
+
+/// Reads, writes, resizes, and syncs keep the kernel's error code, and short reads report
+/// insufficient length.
+///
+/// Plain writes that fail record no durability failure. A failed durable write (fused or
+/// multi-batch data phase) keeps its errno and poisons later durability operations. A failed
+/// trailing sync is named like `sync` and poisons later durability operations.
+///
+/// `open` wraps a descriptor as a blob named after its second argument, and `durability` reports
+/// whether a blob is dirty and its retained failure. Linux devices supply the failures: `/dev/full`
+/// rejects writes with `ENOSPC`, and `/dev/null` accepts writes but rejects syncs with `EINVAL`.
+#[cfg(target_os = "linux")]
+pub(crate) async fn check_kernel_errors<B: crate::Blob>(
+    path: &std::path::Path,
+    batch: usize,
+    open: impl Fn(std::fs::File, &[u8]) -> B,
+    durability: impl Fn(&B) -> (bool, Option<Error>),
+) {
+    let options = std::fs::File::options;
+    std::fs::write(path, b"abc").unwrap();
+    let write_only = open(options().write(true).open(path).unwrap(), b"write");
+    let read_only = open(options().read(true).open(path).unwrap(), b"read");
+    let full = open(options().write(true).open("/dev/full").unwrap(), b"full");
+    let multi_full = open(
+        options().write(true).open("/dev/full").unwrap(),
+        b"multi_full",
+    );
+    let multi_read_only = open(options().read(true).open(path).unwrap(), b"multi_read_only");
+    let null = open(
+        options().read(true).write(true).open("/dev/null").unwrap(),
+        b"null",
+    );
+    let batches = || {
+        (0..=batch)
+            .map(|_| crate::IoBuf::from(b"x"))
+            .collect::<crate::IoBufs>()
+    };
+    let io = |result: Result<(), Error>, code| {
+        assert!(
+            matches!(&result, Err(Error::Io(error)) if error.raw_os_error() == Some(code)),
+            "expected I/O error {code}: {result:?}"
+        );
+    };
+    let sync_failed = |result: Result<(), Error>, code| {
+        assert!(
+            matches!(&result, Err(Error::BlobSyncFailed(_, _, error))
+                if error.raw_os_error() == Some(code)),
+            "expected sync failure {code}: {result:?}"
+        );
+    };
+
+    // Reads keep the kernel's error code, and a short read reaches the end of the file.
+    let read = write_only.read_at(0, 1, ReadOptions::default()).await;
+    io(read.map(drop), libc::EBADF);
+    let bytes = read_only
+        .read_at(1, 2, ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(bytes.coalesce().as_ref(), b"bc");
+    for (blob, offset) in [(&read_only, 2), (&null, 0)] {
+        assert!(matches!(
+            blob.read_at(offset, 2, ReadOptions::default()).await,
+            Err(Error::BlobInsufficientLength)
+        ));
+    }
+
+    // Resizes keep the kernel's error code.
+    let result = read_only.resize(1).await;
+    assert!(
+        matches!(&result, Err(Error::BlobResizeFailed(_, _, error))
+            if error.raw_os_error() == Some(libc::EINVAL)),
+        "{result:?}"
+    );
+
+    // Plain writes keep the kernel's error code and record no durability failure.
+    io(
+        read_only.write_at(0, b"x", WriteOptions::default()).await,
+        libc::EBADF,
+    );
+    io(
+        full.write_at(0, b"x", WriteOptions::default()).await,
+        libc::ENOSPC,
+    );
+    assert!(durability(&read_only).1.is_none());
+    assert!(durability(&full).1.is_none());
+
+    // A failed fused SYNC write keeps its error code and poisons later syncs.
+    io(
+        read_only.write_at(0, b"x", WriteOptions::SYNC).await,
+        libc::EBADF,
+    );
+    assert!(matches!(durability(&read_only), (true, Some(_))));
+    sync_failed(read_only.sync().await, libc::EBADF);
+
+    // A failed multi-batch SYNC write data phase keeps its error code and poisons later syncs.
+    io(
+        multi_full.write_at(0, batches(), WriteOptions::SYNC).await,
+        libc::ENOSPC,
+    );
+    assert!(matches!(durability(&multi_full), (true, Some(_))));
+    sync_failed(multi_full.sync().await, libc::ENOSPC);
+    io(
+        multi_read_only
+            .write_at(0, batches(), WriteOptions::SYNC)
+            .await,
+        libc::EBADF,
+    );
+    assert!(matches!(durability(&multi_read_only), (true, Some(_))));
+    sync_failed(multi_read_only.sync().await, libc::EBADF);
+
+    // A multi-batch SYNC write whose trailing sync fails reports BlobSyncFailed and poisons.
+    sync_failed(
+        null.write_at(0, batches(), WriteOptions::SYNC).await,
+        libc::EINVAL,
+    );
+    let (dirty, failure) = durability(&null);
+    assert!(dirty);
+    sync_failed(failure.map_or(Ok(()), Err), libc::EINVAL);
+    sync_failed(null.sync().await, libc::EINVAL);
+    sync_failed(
+        null.write_at(0, b"x", WriteOptions::SYNC).await,
+        libc::EINVAL,
+    );
+}

@@ -1473,7 +1473,7 @@ impl Drop for IoUring {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{cell::Cell, sync::atomic::AtomicU8};
 
     thread_local! {
         /// What this thread's latest enter asked of the kernel.
@@ -2199,14 +2199,17 @@ pub mod tests {
     /// posted.
     #[test]
     fn test_short_submission_still_runs_task_work() {
+        // The receive's buffer outlives any receive the test leaves pending.
+        static BYTE: AtomicU8 = AtomicU8::new(0);
+
         let mut ring = IoUring::new(4).unwrap();
 
         // A receive arms its poll on a socket without data.
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut buf = [0u8; 1];
-        let recv = SqueueEntry::recv(socket.as_raw_fd(), buf.as_mut_ptr(), 1);
-        // SAFETY: The socket and the buffer outlive the receive's completion
-        // below.
+        let recv = SqueueEntry::recv(socket.as_raw_fd(), BYTE.as_ptr(), 1);
+        // SAFETY: The buffer is one static, writable byte that nothing else
+        // reads or writes while the receive is pending, and the kernel holds
+        // its own reference to the socket once it accepts the receive.
         unsafe { ring.submission().push(&recv.with_user_data(1)) };
         assert_eq!(ring.submit().unwrap(), 1);
 

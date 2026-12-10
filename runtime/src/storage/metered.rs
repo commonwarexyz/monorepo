@@ -1,5 +1,5 @@
 use crate::{
-    BlobVersion, Buf, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    BlobVersion, Buf, Error, Handle, IoBufs, IoBufsMut, ReadOptions, Removal, WriteOptions,
     telemetry::{
         metrics::{Counter, Gauge, Register, raw},
         traces::TracedExt as _,
@@ -17,6 +17,10 @@ pub struct Metrics {
     pub storage_write_bytes: Counter,
     pub storage_syncs: Counter,
     pub storage_resizes: Counter,
+    /// Removal batches submitted through this storage's [crate::Storage::start_remove_many]. A
+    /// context that runs a batch through its own [crate::Storage::remove], as the deterministic
+    /// runtime does, counts no batches here.
+    pub storage_removals_submitted: Counter,
 }
 
 impl Metrics {
@@ -56,6 +60,11 @@ impl Metrics {
             storage_resizes: registry.register(
                 "storage_resizes",
                 "Total number of storage resizes",
+                raw::Counter::default(),
+            ),
+            storage_removals_submitted: registry.register(
+                "storage_removals_submitted",
+                "Total number of removal batches submitted",
                 raw::Counter::default(),
             ),
         }
@@ -108,6 +117,16 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         self.inner.remove(partition, name).await
+    }
+
+    async fn start_remove_many(
+        &self,
+        removals: Vec<(String, Vec<u8>)>,
+        after: Option<Removal>,
+    ) -> Removal {
+        let removal = self.inner.start_remove_many(removals, after).await;
+        self.metrics.storage_removals_submitted.inc();
+        removal
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {

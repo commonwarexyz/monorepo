@@ -241,8 +241,8 @@ use super::{
 #[cfg(feature = "external")]
 use crate::Pacer;
 use crate::{
-    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, SinkOf,
-    Spawner as _, StreamOf, Supervisor as _, child_label,
+    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, Removal,
+    SinkOf, Spawner as _, StreamOf, Supervisor as _, child_label,
     network::{
         iouring::{Config as NetworkConfig, Network},
         metered::Network as MeteredNetwork,
@@ -1102,6 +1102,14 @@ impl crate::Storage for Context {
         self.shared.storage.remove(partition, name).await
     }
 
+    async fn start_remove_many(
+        &self,
+        removals: Vec<(String, Vec<u8>)>,
+        after: Option<Removal>,
+    ) -> Removal {
+        self.shared.storage.start_remove_many(removals, after).await
+    }
+
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         self.shared.storage.scan(partition).await
     }
@@ -1726,9 +1734,9 @@ impl Worker {
                     match runnable.poll(owner) {
                         AfterPoll::Done => {}
 
-                        // Queue a self-wake at the tail of the run queue, behind
-                        // the runnables already queued there. Overflow or stealing
-                        // can still move it elsewhere.
+                        // Offer the runnable woken during its poll at the tail
+                        // of this worker's run queue. A full queue or a thief's
+                        // claim can send it to the global queue.
                         AfterPoll::Requeue(runnable) => {
                             pool.enqueue(self.local.borrow_mut().ready_mut(), runnable);
                         }

@@ -189,7 +189,7 @@ impl crate::Storage for Storage {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, Some(name))?;
 
         // Construct the full path
         let path = self.cfg.storage_directory.join(partition).join(hex(name));
@@ -224,7 +224,7 @@ impl crate::Storage for Storage {
                     .truncate(false)
                     .open(&path)
                     .map_err(|e| Error::BlobOpenFailed(partition.clone(), hex(&name), e.into()))?;
-                let raw_len = file.metadata().map_err(|_| Error::ReadFailed)?.len();
+                let raw_len = file.metadata()?.len();
 
                 // Handle the header. Existing blobs have their header read. New blobs and blobs
                 // left torn by an interrupted creation get a fresh header written.
@@ -263,8 +263,7 @@ impl crate::Storage for Storage {
                 // With no predecessor work or debt, the captured file's length is final. Otherwise,
                 // it is read below once outstanding work settles and any debt is flushed.
                 if !owed {
-                    logical_size =
-                        file.metadata().map_err(|_| Error::ReadFailed)?.len() - data_offset;
+                    logical_size = file.metadata()?.len() - data_offset;
                 }
 
                 // Construct the blob while still holding the filesystem lock.
@@ -283,7 +282,7 @@ impl crate::Storage for Storage {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, name)?;
 
         let path = self.cfg.storage_directory.join(partition);
         let storage_directory = self.cfg.storage_directory.clone();
@@ -302,9 +301,12 @@ impl crate::Storage for Storage {
             // Make the removal durable in its containing directory. Only a
             // surviving partition regains its cache entry after a successful sync.
             if let Some(name) = &name {
+                // Distinguish a missing blob from other filesystem failures.
                 let blob_path = path.join(hex(name));
-                fs::remove_file(blob_path)
-                    .map_err(|_| Error::BlobMissing(partition.clone(), hex(name)))?;
+                fs::remove_file(blob_path).map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => Error::BlobMissing(partition.clone(), hex(name)),
+                    _ => Error::Io(error.into()),
+                })?;
 
                 pending.forget(&partition, Some(name));
 
@@ -327,7 +329,7 @@ impl crate::Storage for Storage {
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, None)?;
 
         let path = self.cfg.storage_directory.join(partition);
         let partition = partition.to_string();
@@ -335,15 +337,15 @@ impl crate::Storage for Storage {
             // Distinguish missing partitions from other filesystem failures.
             let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
                 ErrorKind::NotFound => Error::PartitionMissing(partition.clone()),
-                _ => Error::ReadFailed,
+                _ => error.into(),
             })?;
 
             // Make inherited directory entries durable before exposing their blob names.
             partitions.sync_once(&path)?;
             let mut blobs = Vec::new();
             for entry in entries {
-                let entry = entry.map_err(|_| Error::ReadFailed)?;
-                let file_type = entry.file_type().map_err(|_| Error::ReadFailed)?;
+                let entry = entry?;
+                let file_type = entry.file_type()?;
                 if !file_type.is_file() {
                     return Err(Error::PartitionCorrupt(partition));
                 }
@@ -449,6 +451,34 @@ mod tests {
             matches!(result, Err(Error::PartitionMissing(_))),
             "{result:?}"
         );
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&storage_directory);
+    }
+
+    #[tokio::test]
+    async fn test_remove_reports_missing_targets() {
+        let storage_directory =
+            env::temp_dir().join(format!("storage_tokio_remove_missing_{}", random_suffix()));
+        let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
+
+        // A missing partition is reported for a partition removal only.
+        let result = storage.remove("missing", None).await;
+        assert!(
+            matches!(result, Err(Error::PartitionMissing(_))),
+            "{result:?}"
+        );
+        let result = storage.remove("missing", Some(b"blob")).await;
+        assert!(
+            matches!(result, Err(Error::BlobMissing(_, _))),
+            "{result:?}"
+        );
+
+        // A removal that fails for another reason is not reported as a missing blob.
+        let partition_path = storage_directory.join("partition");
+        std::fs::create_dir_all(partition_path.join(hex(b"directory"))).unwrap();
+        let result = storage.remove("partition", Some(b"directory")).await;
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
 
         drop(storage);
         let _ = std::fs::remove_dir_all(&storage_directory);
@@ -1074,7 +1104,7 @@ mod tests {
 
         assert!(matches!(
             storage.scan("partition").await,
-            Err(Error::ReadFailed)
+            Err(Error::Io(error)) if error.kind() == ErrorKind::NotADirectory
         ));
         assert!(matches!(
             storage.scan("missing").await,
