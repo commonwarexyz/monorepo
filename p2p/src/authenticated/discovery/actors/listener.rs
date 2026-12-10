@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox, Named,
+    Keyed, Mailbox,
     discovery::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -52,7 +52,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::Name: PublicKey,
-    U::Suite: Named<U::Name>,
+    U::Suite: Keyed<U::Name>,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         // Create metrics
@@ -108,7 +108,7 @@ where
         let attempt = stream.listen(
             context,
             |peer| {
-                let suite = U::Suite::named(&peer);
+                let suite = U::Suite::keyed(&peer);
                 let acceptable = tracker.acceptable(peer);
                 async move { acceptable.await.then(|| NonEmptyVec::new(suite)) }
             },

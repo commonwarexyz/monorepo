@@ -1,7 +1,7 @@
 //! Actor responsible for dialing peers and establishing connections.
 
 use crate::authenticated::{
-    Mailbox, Named,
+    Keyed, Mailbox,
     discovery::{
         actors::{
             spawner,
@@ -77,7 +77,7 @@ where
 impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::Name: PublicKey,
-    U::Suite: Named<U::Name>,
+    U::Suite: Keyed<U::Name>,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         let attempts = context.family("attempts", "The number of dial attempts made to each peer");
@@ -105,7 +105,7 @@ where
         };
 
         // Every peer is dialed under the suite its name gives.
-        let suite = U::Suite::named(&peer);
+        let suite = U::Suite::keyed(&peer);
 
         // Increment metrics.
         self.attempts.get_or_create_by(&peer).inc();

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD, Named,
+        Keyed, MAX_PAYLOAD_OVERHEAD,
         channels::{self, Channels},
         discovery::types::{Info, InfoVerifier},
         max_size, router,
@@ -50,7 +50,7 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
-    U::Suite: Named<U::Name>,
+    U::Suite: Keyed<U::Name>,
 {
     /// Create a new instance of an `authenticated` network.
     ///

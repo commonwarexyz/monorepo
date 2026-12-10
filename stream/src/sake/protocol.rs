@@ -53,7 +53,7 @@ impl From<HandshakeError> for Error {
 ///   name    suite                    key the peer must hold
 ///   -----   ----------------------   ------------------------
 ///   K       Keyed { version }        K, decoded from the name
-///   N       Labeled { key: K, .. }   K, taken from the suite
+///   N       Named { key: K, .. }   K, taken from the suite
 /// ```
 ///
 /// [Version::V0] and [Version::V1] commit both keys and neither name. They bind a connection to
@@ -64,7 +64,7 @@ impl From<HandshakeError> for Error {
 ///
 /// ```text
 ///                         peer suite
-///   local peer            Keyed { version }                  Labeled { key, scheme }
+///   local peer            Keyed { version }                  Named { key, scheme }
 ///   -------------------   --------------------------------   -----------------------
 ///   named by its key      version, or the configured         V2(scheme)
 ///   named by a label      V2(s) if version or configured     V2(scheme)
@@ -87,7 +87,7 @@ pub enum Suite<P> {
 
     /// The peer's name is a label for a key. The handshake runs [Version::V2] with `scheme`, the
     /// one version that commits names.
-    Labeled {
+    Named {
         /// Key the peer must hold.
         key: P,
 
@@ -122,20 +122,20 @@ impl<P> Suite<P> {
                 }
                 version => Ok(version),
             },
-            Self::Labeled { scheme, .. } => Ok(Version::V2(*scheme)),
+            Self::Named { scheme, .. } => Ok(Version::V2(*scheme)),
         }
     }
 }
 
 impl<P: PublicKey> Suite<P> {
     /// Returns the key the peer whose name encodes to `name` must hold: the key the name encodes
-    /// under a keyed suite, and the key the suite carries under a labeled one.
+    /// under a keyed suite, and the key the suite carries under a named one.
     ///
     /// Fails under a keyed suite if `name` is not the encoding of a key.
     pub fn key(&self, name: &[u8]) -> Result<P, CodecError> {
         match self {
             Self::Keyed { .. } => named(name),
-            Self::Labeled { key, .. } => Ok(key.clone()),
+            Self::Named { key, .. } => Ok(key.clone()),
         }
     }
 
@@ -198,7 +198,7 @@ pub(super) fn named<P: DecodeExt<()> + Encode>(name: &[u8]) -> Result<P, CodecEr
 #[derive(Clone)]
 pub struct Sake<S: Signer, K = X25519, N = <S as Signer>::PublicKey> {
     /// Name the local peer claims. Other peers register it as [Suite::Keyed] if it is the
-    /// encoding of the signer's public key, and as [Suite::Labeled] with that key otherwise.
+    /// encoding of the signer's public key, and as [Suite::Named] with that key otherwise.
     pub name: N,
 
     /// Signer used to authenticate the local peer.
@@ -1143,20 +1143,20 @@ mod test {
         Sha256::hash(&[&seed.to_be_bytes()])
     }
 
-    /// Checks that a listener that accepts two labeled suites for one key, with schemes 3 and 7,
+    /// Checks that a listener that accepts two named suites for one key, with schemes 3 and 7,
     /// runs the one whose scheme the dialer claims.
     #[test]
     fn test_listener_runs_the_claimed_scheme() {
         let dialer = PrivateKey::from_seed(42);
         let listener = PrivateKey::from_seed(24);
-        let scheme = |scheme| Suite::Labeled {
+        let scheme = |scheme| Suite::Named {
             key: dialer.public_key(),
             scheme,
         };
         let (dialed, listened) = handshake(
             sake_handshake(labeled_name(42), dialer.clone(), V1),
             labeled_name(24),
-            Suite::Labeled {
+            Suite::Named {
                 key: listener.public_key(),
                 scheme: 7,
             },
@@ -1176,7 +1176,7 @@ mod test {
         let dialer = PrivateKey::from_seed(42);
         let listener = PrivateKey::from_seed(24);
         let suite = |key: PublicKey, scheme, record| cups::Suite {
-            handshake: Suite::Labeled { key, scheme },
+            handshake: Suite::Named { key, scheme },
             version: Some(record),
         };
         let accepted = vec![
@@ -1203,12 +1203,12 @@ mod test {
         let ((dialed, listened), read) = counted(
             sake_handshake(labeled_name(42), dialer.clone(), V1),
             labeled_name(24),
-            Suite::Labeled {
+            Suite::Named {
                 key: listener.public_key(),
                 scheme: 7,
             },
             sake_handshake(labeled_name(24), listener, V1),
-            vec![Suite::Labeled {
+            vec![Suite::Named {
                 key: dialer.public_key(),
                 scheme: 3,
             }],
@@ -1227,14 +1227,14 @@ mod test {
     fn test_a_relay_cannot_change_the_scheme() {
         let dialer = PrivateKey::from_seed(42);
         let listener = PrivateKey::from_seed(24);
-        let scheme = |scheme| Suite::Labeled {
+        let scheme = |scheme| Suite::Named {
             key: dialer.public_key(),
             scheme,
         };
         let (dialed, listened) = relayed(
             sake_handshake(labeled_name(42), dialer.clone(), V1),
             labeled_name(24),
-            Suite::Labeled {
+            Suite::Named {
                 key: listener.public_key(),
                 scheme: 7,
             },
@@ -1297,7 +1297,7 @@ mod test {
         let keyed = |version| Suite::Keyed {
             version: Some(version),
         };
-        let labeled = Suite::Labeled {
+        let named_suite = Suite::Named {
             key: dialer.public_key(),
             scheme: 1,
         };
@@ -1313,7 +1313,7 @@ mod test {
 
         // V0 and V1 dialers each connect under the keyed suite of their version.
         for version in [V0, V1] {
-            let (dialed, listened) = run(version, vec![labeled.clone(), keyed(V1), keyed(V0)]);
+            let (dialed, listened) = run(version, vec![named_suite.clone(), keyed(V1), keyed(V0)]);
             let (_, used, transcript) = listened.unwrap();
             assert_eq!(used, keyed(version));
             assert_eq!(dialed.unwrap().summarize(), transcript.summarize());
@@ -1325,7 +1325,7 @@ mod test {
         assert!(matches!(listened, Err(Error::UnacceptedScheme(Some(5)))));
 
         // A V1 dialer claims no scheme, and the only accepted suite runs V2.
-        let (dialed, listened) = run(V1, vec![labeled]);
+        let (dialed, listened) = run(V1, vec![named_suite]);
         assert!(dialed.is_err());
         assert!(matches!(listened, Err(Error::UnacceptedScheme(None))));
     }
@@ -1339,13 +1339,13 @@ mod test {
         let (dialed, listened) = handshake(
             sake_handshake(label(), dialer, V1),
             labeled_name(24),
-            Suite::Labeled {
+            Suite::Named {
                 key: listener.public_key(),
                 scheme: 7,
             },
             sake_handshake(labeled_name(24), listener, V1),
             vec![
-                Suite::Labeled {
+                Suite::Named {
                     key: PrivateKey::from_seed(7).public_key(),
                     scheme: 7,
                 },
@@ -1449,7 +1449,7 @@ mod test {
                         MAX_MESSAGE_SIZE,
                         |name| async move {
                             assert_eq!(name, dialer_name);
-                            Some(non_empty_vec![SakeCupsSuite::labeled(accepted, 0)])
+                            Some(non_empty_vec![SakeCupsSuite::named(accepted, 0)])
                         },
                         listener_stream,
                         listener_sink,
@@ -1462,7 +1462,7 @@ mod test {
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     listener_name,
-                    SakeCupsSuite::labeled(listener_key, 0),
+                    SakeCupsSuite::named(listener_key, 0),
                     dialer_stream,
                     dialer_sink,
                 )
@@ -1510,13 +1510,13 @@ mod test {
     #[case(true, Suite::Keyed { version: Some(V0) }, V1, Some(V0), 1)]
     #[case(true, Suite::Keyed { version: Some(V1) }, V0, Some(V1), 1)]
     #[case(true, Suite::Keyed { version: Some(V2(3)) }, V0, Some(V2(3)), 0)]
-    #[case(true, Suite::Labeled { key: PrivateKey::from_seed(0).public_key(), scheme: 5 }, V2(3), Some(V2(5)), 0)]
+    #[case(true, Suite::Named { key: PrivateKey::from_seed(0).public_key(), scheme: 5 }, V2(3), Some(V2(5)), 0)]
     #[case(false, Suite::Keyed { version: None }, V0, None, 1)]
     #[case(false, Suite::Keyed { version: None }, V2(3), Some(V2(3)), 0)]
     #[case(false, Suite::Keyed { version: Some(V0) }, V2(3), None, 1)]
     #[case(false, Suite::Keyed { version: Some(V1) }, V1, None, 1)]
     #[case(false, Suite::Keyed { version: Some(V2(4)) }, V2(3), Some(V2(4)), 0)]
-    #[case(false, Suite::Labeled { key: PrivateKey::from_seed(0).public_key(), scheme: 5 }, V0, Some(V2(5)), 0)]
+    #[case(false, Suite::Named { key: PrivateKey::from_seed(0).public_key(), scheme: 5 }, V0, Some(V2(5)), 0)]
     fn test_version(
         #[case] keyed: bool,
         #[case] suite: Suite<PublicKey>,
@@ -1571,7 +1571,7 @@ mod test {
     }
 
     /// Checks that a keyed suite takes the key from the name and fails on a name that is not a
-    /// key, while a labeled suite takes the key it carries under any name.
+    /// key, while a named suite takes the key it carries under any name.
     #[test]
     fn test_suite_key() {
         let key = PrivateKey::from_seed(1).public_key();
@@ -1582,16 +1582,19 @@ mod test {
             (key.clone(), V1)
         );
         assert!(keyed.resolve(label().as_ref(), true, V1).is_err());
-        let labeled = Suite::Labeled {
+        let named_suite = Suite::Named {
             key: other.clone(),
             scheme: 0,
         };
         assert_eq!(
-            labeled.clone().resolve(&key.encode(), true, V1).unwrap(),
+            named_suite
+                .clone()
+                .resolve(&key.encode(), true, V1)
+                .unwrap(),
             (other.clone(), V2(0))
         );
         assert_eq!(
-            labeled.resolve(label().as_ref(), false, V1).unwrap(),
+            named_suite.resolve(label().as_ref(), false, V1).unwrap(),
             (other, V2(0))
         );
     }
@@ -1620,7 +1623,7 @@ mod test {
                 key_name(&signer)
             };
             let suite = if labeled {
-                Suite::Labeled {
+                Suite::Named {
                     key: signer.public_key(),
                     scheme: 7,
                 }
@@ -1689,13 +1692,13 @@ mod test {
     fn test_listener_rejects_a_keyed_suite_for_a_label(#[case] registered: bool) {
         let dialer = PrivateKey::from_seed(42);
         let listener = PrivateKey::from_seed(24);
-        let labeled = Suite::Labeled {
+        let named_suite = Suite::Named {
             key: dialer.public_key(),
             scheme: 0,
         };
         let mut accepted = vec![Suite::Keyed { version: None }];
         if registered {
-            accepted.push(labeled.clone());
+            accepted.push(named_suite.clone());
         }
         let (dialed, listened) = handshake(
             sake_handshake(label(), dialer, V2(0)),
@@ -1706,7 +1709,7 @@ mod test {
         );
         if registered {
             dialed.unwrap();
-            assert_eq!(listened.unwrap().1, labeled);
+            assert_eq!(listened.unwrap().1, named_suite);
         } else {
             assert!(dialed.is_err());
             assert!(matches!(listened, Err(Error::UnableToDecode(_))));

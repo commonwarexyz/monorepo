@@ -269,7 +269,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
-    Named, Suite,
+    Keyed, Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
