@@ -25,6 +25,9 @@ use zeroize::Zeroize;
 /// Number of words of a block of SHAKE128.
 const MATRIX_WORDS: usize = SHAKE128 / 8;
 
+/// Number of candidates of the matrix that one step of x86v4c tests, from 24 bytes of a block.
+const CANDIDATES: usize = 16;
+
 /// Number of words of a block of SHAKE256.
 const NOISE_WORDS: usize = SHAKE256 / 8;
 
@@ -51,24 +54,13 @@ struct RejectUniform<'a> {
 }
 
 impl RejectUniform<'_> {
-    /// Number of candidates that one step of x86v4c tests, from 24 bytes.
-    const CANDIDATES: usize = 16;
+    /// Number of steps of x86v4c that load a vector at their own candidates. A load reads eight
+    /// words, and the last two steps would read past the block, so both load its last eight words.
+    const WHOLE_STEPS: usize = 5;
 
-    /// The seven loads that cover the 112 candidates of a block. Each entry holds the byte of the
-    /// block where the load starts, and the 32-bit lane of the loaded vector where its 24 bytes of
-    /// candidates start.
-    ///
-    /// A load reads 64 bytes. The last two loads would read past the block if they started at
-    /// their candidates, so both read the last 64 bytes of the block.
-    const VECTORS: [(usize, u32); 7] = [
-        (0, 0),
-        (24, 0),
-        (48, 0),
-        (72, 0),
-        (96, 0),
-        (104, 4),
-        (104, 10),
-    ];
+    /// The 32-bit lanes of the last eight words of a block where the candidates of the last two
+    /// steps start.
+    const LAST_STEPS: [u32; 2] = [4, 10];
 
     /// The lanes of a loaded vector that hold the candidates of each 128-bit group. Group `g` of
     /// four candidates starts at byte `6 * g`, which is in lane `floor(3 * g / 2)`. A group holds
@@ -109,6 +101,25 @@ impl RejectUniform<'_> {
     /// Lane indices that move the first two lanes of each 128-bit group to the first half of a
     /// vector. The second half reads a lane that [Self::NARROW] cleared.
     const PACK: [u32; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 2, 2, 2, 2, 2, 2, 2, 2];
+
+    /// Writes the first `count` lanes of `kept` to `coefficients`, or as many as fit, and returns
+    /// how many it wrote. `kept` holds candidates in its first [CANDIDATES] lanes at most.
+    ///
+    /// The function may overwrite coefficients after the ones it wrote.
+    #[inline(always)]
+    fn write<S: Simd>(simd: S, kept: S::U16, count: usize, coefficients: &mut [u16]) -> usize {
+        // Store the whole vector where there is room for it.
+        if coefficients.len() >= S::U16_LANES {
+            simd.u16_store(kept, coefficients);
+            count
+        } else {
+            let mut lanes = [0; MAX_LANES];
+            simd.u16_store(kept, &mut lanes);
+            let count = coefficients.len().min(count);
+            coefficients[..count].copy_from_slice(&lanes[..count]);
+            count
+        }
+    }
 }
 
 impl<S: Simd> Operation<S> for RejectUniform<'_> {
@@ -142,54 +153,76 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
     where
         S: X86V4C,
     {
-        let groups = simd.u32_load(&Self::GROUPS);
-        let spread = simd.u8_load(&Self::SPREAD);
-        let narrow = simd.u8_load(&Self::NARROW);
-        let pack = simd.u32_load(&Self::PACK);
+        const { assert!(CANDIDATES * (Self::WHOLE_STEPS + 2) * 3 == 2 * SHAKE128) };
+        let tables = Tables {
+            groups: simd.u32_load(&Self::GROUPS),
+            spread: simd.u8_load(&Self::SPREAD),
+            narrow: simd.u8_load(&Self::NARROW),
+            pack: simd.u32_load(&Self::PACK),
+        };
         let mut accepted = 0;
-        for (offset, first_lane) in &Self::VECTORS {
-            // Move the six bytes of every four candidates into a 128-bit group of their own, and
-            // the two bytes of each candidate into a lane. A lane then holds four bits of the
-            // other candidate of its pair: above the candidate in an even lane, and below it in
-            // an odd lane.
-            let bytes = simd.u64_load(&self.block[offset / 8..]);
-            let lanes = simd.u32_permute(
-                simd.u64_as_u32(bytes),
-                simd.u32_add(groups, simd.u32_splat(*first_lane)),
-            );
-            let pairs = simd.u8_as_u32(simd.u8_shuffle128(simd.u32_as_u8(lanes), spread));
-            let candidates = simd.u32_blend128::<0b1010>(
-                simd.u32_and(pairs, simd.u32_splat(0xfff)),
-                simd.u32_shr::<4>(pairs),
-            );
-
-            // Subtracting `q` sets bit 31 of the difference for a candidate below `q`. `keep` has
-            // no other bit set, so the top bits of its bytes count the candidates to keep.
-            let below = simd.u32_sub(candidates, simd.u32_splat(u32::from(Q)));
-            let keep = simd.u32_and(below, simd.u32_splat(1 << 31));
-            let kept = simd.u32_compress(candidates, keep);
-            let count = simd.u8_movemask(simd.u32_as_u8(keep)).count_ones() as usize;
-
-            // Narrow the kept candidates to 16 bits each, in the first half of a vector.
-            let halves = simd.u8_shuffle128(simd.u32_as_u8(kept), narrow);
-            let packed =
-                simd.u8_as_u16(simd.u32_as_u8(simd.u32_permute(simd.u8_as_u32(halves), pack)));
-
-            // Store the whole vector where there is room for it.
-            let rest = &mut self.coefficients[accepted..];
-            if rest.len() >= S::U16_LANES {
-                simd.u16_store(packed, rest);
-                accepted += count;
-            } else {
-                let mut lanes = [0; MAX_LANES];
-                simd.u16_store(packed, &mut lanes);
-                let count = rest.len().min(count);
-                rest[..count].copy_from_slice(&lanes[..count]);
-                accepted += count;
-            }
+        for step in 0..Self::WHOLE_STEPS {
+            // Sixteen candidates take three words.
+            let words = simd.u64_load(&self.block[3 * step..]);
+            let (kept, count) = tables.keep(simd, words, 0);
+            accepted += Self::write(simd, kept, count, &mut self.coefficients[accepted..]);
         }
-        const { assert!(Self::CANDIDATES * Self::VECTORS.len() * 3 == 2 * SHAKE128) };
+        let words = simd.u64_load(&self.block[MATRIX_WORDS - S::U64_LANES..]);
+        for first_lane in Self::LAST_STEPS {
+            let (kept, count) = tables.keep(simd, words, first_lane);
+            accepted += Self::write(simd, kept, count, &mut self.coefficients[accepted..]);
+        }
         accepted
+    }
+}
+
+/// The index vectors of [RejectUniform], loaded once for a block.
+struct Tables<S: Simd> {
+    groups: S::U32,
+    spread: S::U8,
+    narrow: S::U8,
+    pack: S::U32,
+}
+
+impl<S: X86V4C> Tables<S> {
+    /// Tests the sixteen candidates that start at the 32-bit lane `first_lane` of `words`.
+    /// Returns the candidates below `q`, in order in the first lanes of a vector with the other
+    /// lanes zero, and how many there are.
+    #[inline(always)]
+    fn keep(&self, simd: S, words: S::U64, first_lane: u32) -> (S::U16, usize) {
+        // Move the six bytes of every four candidates into a 128-bit group of their own, and the
+        // two bytes of each candidate into a lane. A lane then holds four bits of the other
+        // candidate of its pair: above the candidate in an even lane, and below it in an odd
+        // lane.
+        let lanes = simd.u32_permute(
+            simd.u64_as_u32(words),
+            simd.u32_add(self.groups, simd.u32_splat(first_lane)),
+        );
+        let pairs = simd.u8_as_u32(simd.u8_shuffle128(simd.u32_as_u8(lanes), self.spread));
+        let candidates = simd.u32_blend128::<0b1010>(
+            simd.u32_and(pairs, simd.u32_splat(0xfff)),
+            simd.u32_shr::<4>(pairs),
+        );
+
+        // Subtracting `q` sets bit 31 of the difference for a candidate below `q`. `keep` has no
+        // other bit set, so the top bits of its bytes have one bit set for each candidate to
+        // keep, the last bit of a half byte.
+        let below = simd.u32_sub(candidates, simd.u32_splat(u32::from(Q)));
+        let keep = simd.u32_and(below, simd.u32_splat(1 << 31));
+        let kept = simd.u32_compress(candidates, keep);
+        let bits = simd.u8_movemask(simd.u32_as_u8(keep));
+
+        // Count the bits. Adding each half byte to the next leaves a count of at most two in
+        // every byte, and the multiplication adds the eight bytes into the top one. The backend
+        // does not enable the instruction that counts bits, and the count that the compiler
+        // emits without it is longer than this one.
+        let pairs = ((bits >> 3) + (bits >> 7)) & 0x0f0f_0f0f_0f0f_0f0f;
+        let count = (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+
+        // Narrow the kept candidates to 16 bits each, in the first half of a vector.
+        let halves = simd.u8_shuffle128(simd.u32_as_u8(kept), self.narrow);
+        let packed = simd.u32_permute(simd.u8_as_u32(halves), self.pack);
+        (simd.u8_as_u16(simd.u32_as_u8(packed)), count)
     }
 }
 
@@ -230,6 +263,7 @@ impl<'a> Matrix<'a> {
     }
 
     /// Reads a block of the stream from state `state` and returns whether the polynomial is full.
+    #[inline(always)]
     pub fn step<S: Simd>(&mut self, simd: S, states: &States, state: usize) -> bool {
         let mut block = [0; MATRIX_WORDS];
         states.read_words(state, &mut block);
@@ -379,6 +413,7 @@ impl<'a> Noise<'a> {
     /// A polynomial takes `64 * eta` bytes. That is less than one block of SHAKE256 if `eta` is
     /// 2. If `eta` is 3 it is more than a block, and the first block ends inside a group of 32
     /// coefficients, so the stream keeps the words of that group for the second block.
+    #[inline(always)]
     pub fn step<S: Simd>(&mut self, simd: S, states: &States, state: usize) -> bool {
         let mut words = [0; NOISE_WORDS];
         let full = if self.eta == 2 {

@@ -135,6 +135,7 @@ impl<'a> Stream<'a> {
     ///
     /// A digest adds its next block of input, or reads its output if the input has ended. The
     /// other streams read a block of output.
+    #[inline(always)]
     fn step<S: Simd>(&mut self, simd: S, states: &mut States, state: usize) -> bool {
         match self {
             Self::Digest(digest) => {
@@ -176,13 +177,20 @@ pub fn run<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) 
             return;
         }
         states.permute(simd, active);
-        for (state, slot) in running.iter_mut().enumerate() {
-            if let Some(stream) = slot
-                && stream.step(simd, &mut states, state)
-            {
-                *slot = None;
-            }
-        }
+
+        // One kernel continues every stream, so that the streams of a kind share its constants.
+        simd.execute(
+            #[inline(always)]
+            |simd: S| {
+                for (state, slot) in running.iter_mut().enumerate() {
+                    if let Some(stream) = slot
+                        && stream.step(simd, &mut states, state)
+                    {
+                        *slot = None;
+                    }
+                }
+            },
+        );
     }
 }
 
