@@ -1371,8 +1371,10 @@ pub mod individual;
 #[cfg(feature = "std")]
 pub mod indexed;
 
-#[cfg(test)]
-pub(crate) mod aggregator_tests;
+#[cfg(any(test, feature = "mocks"))]
+#[doc(hidden)]
+#[commonware_macros::stability(ALPHA)]
+pub mod aggregator_tests;
 #[cfg(feature = "mocks")]
 pub mod mocks;
 
