@@ -106,6 +106,11 @@ fn main() {
     let max_peers_per_set = authenticated::peer_set_limit(&validators, &signer.public_key());
 
     // Configure bootstrappers (if provided)
+    let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        sake::X25519,
+        sake::Version::V1,
+        cups::Version::V1,
+    );
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -117,7 +122,7 @@ fn main() {
             let verifier = ed25519::PrivateKey::from_seed(bootstrapper_key).public_key();
             let bootstrapper_address =
                 SocketAddr::from_str(parts[1]).expect("Bootstrapper address not well-formed");
-            bootstrapper_identities.push((verifier, bootstrapper_address.into()));
+            bootstrapper_identities.push((verifier, bootstrapper_address.into(), suite.clone()));
         }
     }
 
@@ -214,11 +219,7 @@ fn main() {
                 INDEXER_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 indexer.clone(),
-                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-                    sake::X25519,
-                    sake::Version::V1,
-                    cups::Version::V1,
-                ),
+                suite.clone(),
                 stream,
                 sink,
             )
@@ -233,7 +234,10 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, validators.clone());
+        let peers = commonware_utils::ordered::Map::from_iter_dedup(
+            validators.iter().cloned().map(|k| (k, suite.clone())),
+        );
+        oracle.track(0, peers);
 
         // Register consensus channels
         //

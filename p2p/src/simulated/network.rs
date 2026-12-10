@@ -2903,11 +2903,7 @@ mod tests {
             assert_eq!(receiver_0.recv().await.unwrap().1, msg_1.as_slice());
             assert_eq!(receiver_1.recv().await.unwrap().1, msg_1.as_slice());
 
-            crate::Manager::track(
-                &mut manager,
-                2,
-                TrackedPeers::primary([primary_2.clone()].try_into().unwrap()),
-            );
+            crate::Manager::track(&mut manager, 2, Set::try_from([primary_2.clone()]).unwrap());
             oracle
                 .add_link(primary_2.clone(), secondary_0.clone(), link.clone())
                 .await

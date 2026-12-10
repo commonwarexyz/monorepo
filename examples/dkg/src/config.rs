@@ -73,13 +73,97 @@ impl NetworkConfig {
         Ok(())
     }
 
-    /// Dial addresses for every peer except `local`.
-    pub fn bootstrappers(&self, local: &PublicKey) -> Vec<(PublicKey, commonware_p2p::Ingress)> {
+    /// Handshake suite shared by bootstrappers and tracked peer sets.
+    pub fn suite() -> commonware_stream::SakeCupsSuite {
+        commonware_stream::SakeCupsSuite::keyed::<PublicKey, _>(
+            commonware_stream::sake::X25519,
+            commonware_stream::sake::Version::V1,
+            commonware_stream::cups::Version::V1,
+        )
+    }
+
+    /// Dial addresses and suites for every peer except `local`.
+    pub fn bootstrappers(
+        &self,
+        local: &PublicKey,
+    ) -> Vec<
+        commonware_p2p::authenticated::discovery::Bootstrapper<
+            PublicKey,
+            commonware_stream::SakeCupsSuite,
+        >,
+    > {
+        let suite = Self::suite();
         self.peers
             .iter()
             .filter(|peer| &peer.public_key != local)
-            .map(|peer| (peer.public_key.clone(), peer.dial.into()))
+            .map(|peer| (peer.public_key.clone(), peer.dial.into(), suite.clone()))
             .collect()
+    }
+}
+
+/// DKG peer manager that registers every epoch peer on a discovery oracle under
+/// [`NetworkConfig::suite`].
+#[derive(Clone, Debug)]
+pub struct DiscoveryManager {
+    oracle: commonware_p2p::authenticated::discovery::Oracle<PublicKey>,
+    suite: commonware_stream::SakeCupsSuite,
+}
+
+impl DiscoveryManager {
+    pub fn new(oracle: commonware_p2p::authenticated::discovery::Oracle<PublicKey>) -> Self {
+        Self {
+            oracle,
+            suite: NetworkConfig::suite(),
+        }
+    }
+}
+
+impl commonware_p2p::Provider for DiscoveryManager {
+    type Name = PublicKey;
+
+    async fn peer_set(
+        &mut self,
+        id: u64,
+    ) -> Option<commonware_p2p::TrackedPeers<commonware_utils::ordered::Set<Self::Name>>> {
+        self.oracle.peer_set(id).await
+    }
+
+    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::Name> {
+        self.oracle.subscribe().await
+    }
+}
+
+impl commonware_p2p::Blocker for DiscoveryManager {
+    type Name = PublicKey;
+
+    fn block(&mut self, public_key: Self::Name) -> commonware_actor::Feedback {
+        self.oracle.block(public_key)
+    }
+
+    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
+        self.oracle.blocked()
+    }
+}
+
+impl commonware_glue::dkg::network::Manager for DiscoveryManager {
+    type Directory = commonware_utils::sequence::Unit;
+    type Error = std::convert::Infallible;
+
+    fn track(
+        &mut self,
+        epoch: commonware_consensus::types::Epoch,
+        peers: commonware_p2p::TrackedPeers<commonware_utils::ordered::Set<Self::Name>>,
+        _directory: &Self::Directory,
+    ) -> Result<(), Self::Error> {
+        use commonware_p2p::Manager as _;
+        let map = |set: commonware_utils::ordered::Set<PublicKey>| {
+            commonware_utils::ordered::Map::from_iter_dedup(
+                set.into_iter().map(|k| (k, self.suite.clone())),
+            )
+        };
+        let peers = commonware_p2p::TrackedPeers::new(map(peers.primary), map(peers.secondary));
+        let _ = self.oracle.track(epoch.get(), peers);
+        Ok(())
     }
 }
 

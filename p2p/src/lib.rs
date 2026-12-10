@@ -323,6 +323,13 @@ stability_scope!(BETA {
         }
     }
 
+    impl<N: Array> From<Set<N>> for TrackedPeers<Map<N, ()>> {
+        /// Registers each primary peer with a unit suite.
+        fn from(primary: Set<N>) -> Self {
+            TrackedPeers::primary(primary).into()
+        }
+    }
+
     impl<N: Array> From<TrackedPeers<Set<N>>> for TrackedPeers<Map<N, ()>> {
         /// Registers nothing for each peer.
         fn from(peers: TrackedPeers<Set<N>>) -> Self {
@@ -368,6 +375,9 @@ stability_scope!(BETA {
 
     /// Interface for managing peer set membership (where peer addresses are not known).
     pub trait Manager: Provider {
+        /// Handshake suite registered for each peer.
+        type Suite;
+
         /// Track a primary and secondary peer set with the given ID.
         ///
         /// The peer set ID passed to this function should be strictly managed, ideally matching the epoch
@@ -376,7 +386,8 @@ stability_scope!(BETA {
         ///
         /// For good connectivity, all peers must track the same peer sets at the same ID.
         ///
-        /// Callers may pass either a list of primary peers or a [`TrackedPeers`] value containing both primary and secondary peers.
+        /// Callers may pass either a map of primary peers or a [`TrackedPeers`] value containing
+        /// both primary and secondary peers, pairing each peer with its [`Suite`](Self::Suite).
         ///
         /// Overlapping keys in [`TrackedPeers`] are allowed; they are deduplicated as primary only.
         ///
@@ -394,7 +405,7 @@ stability_scope!(BETA {
         /// often both gossiping data to them and answering requests from them).
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Set<Self::Name>>> + Send;
+            R: Into<TrackedPeers<Map<Self::Name, Self::Suite>>> + Send;
     }
 
     /// Interface for managing peer set membership (where peer addresses are known).

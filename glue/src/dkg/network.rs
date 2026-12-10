@@ -157,7 +157,7 @@ pub trait Manager: Provider {
 }
 
 /// Key-only peer managers ignore the directory and never fail.
-impl<M: P2pManager> Manager for M {
+impl<M: P2pManager<Suite = ()>> Manager for M {
     type Directory = Unit;
     type Error = Infallible;
 
@@ -313,11 +313,17 @@ mod tests {
     }
 
     impl P2pManager for TestManager {
+        type Suite = ();
+
         fn track<R>(&mut self, id: u64, peers: R) -> Feedback
         where
-            R: Into<TrackedPeers<Set<Self::Name>>> + Send,
+            R: Into<TrackedPeers<Map<Self::Name, Self::Suite>>> + Send,
         {
-            self.tracked.lock().push((id, peers.into()));
+            let peers = peers.into();
+            self.tracked.lock().push((
+                id,
+                TrackedPeers::new(peers.primary.into_keys(), peers.secondary.into_keys()),
+            ));
             self.feedback
         }
     }

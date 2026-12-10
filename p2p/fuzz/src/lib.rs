@@ -16,10 +16,7 @@ use commonware_stream::{
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::{
-    NZU32, NZUsize, TryCollect,
-    ordered::{Map, Set},
-};
+use commonware_utils::{NZU32, NZUsize, TryCollect, ordered::Map};
 use rand::{RngExt as _, seq::SliceRandom};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -43,6 +40,8 @@ pub struct Topology {
     pub tracked_peer_sets: NonZeroUsize,
     /// Map from public key to peer ID.
     pub pk_to_id: HashMap<ed25519::PublicKey, PeerId>,
+    /// Shared peer-set memberships for seeded indices, agreed by all peers.
+    pub seeded_sets: Vec<Vec<PeerId>>,
 }
 
 /// Per-peer view of the network.
@@ -59,7 +58,7 @@ const MAX_OPERATIONS: usize = 30;
 const MAX_PEERS: usize = 8;
 const MIN_PEERS: usize = 4;
 const MAX_MSG_SIZE: u32 = 1024 * 1024; // 1MB
-const MAX_INDEX: u8 = 10;
+const MAX_DYNAMIC_INDICES: u8 = 16;
 const TRACKED_PEER_SETS: NonZeroUsize = NZUsize!(5);
 const MAX_SLEEP_DURATION_MS: u64 = 1000;
 
@@ -166,6 +165,9 @@ pub struct Peer<S, R, O> {
 /// This allows the same fuzzing logic to test multiple network implementations by providing
 /// a common interface for network creation and peer registration.
 pub trait NetworkScheme: Send + 'static {
+    /// Number of peer sets seeded at startup before dynamic operations run.
+    const SEEDED_SETS: usize;
+
     /// The sender type for this network implementation.
     type Sender: Sender<Name = ed25519::PublicKey>;
 
@@ -210,27 +212,28 @@ pub trait NetworkScheme: Send + 'static {
 pub struct Discovery;
 
 impl NetworkScheme for Discovery {
+    const SEEDED_SETS: usize = TRACKED_PEER_SETS.get();
+
     type Sender = discovery::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = discovery::Receiver<ed25519::PublicKey>;
     type Oracle = discovery::Oracle<ed25519::PublicKey>;
 
     async fn create_network(
-        mut context: Context,
+        context: Context,
         peer: &PeerCtx,
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
-        // Collect all peer public keys for potential discovery
-        let peer_pks = peer
-            .topo
-            .peers
-            .iter()
-            .map(|p| p.public_key.clone())
-            .collect::<Vec<_>>();
+        let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            sake::X25519,
+            sake::Version::V1,
+            cups::Version::V1,
+        );
 
         // Set up bootstrappers: all peers except peer 0 bootstrap from peer 0
         let bootstrappers = if peer.id > 0 {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer.topo.base_port).into(),
+                suite.clone(),
             )]
         } else {
             Vec::new()
@@ -266,14 +269,22 @@ impl NetworkScheme for Discovery {
         let (mut network, mut oracle) =
             discovery::Network::new(context.child("fuzzed_discovery_network"), config);
 
-        // Pre-register some peer subsets to seed the network
-        // Each index gets a randomized subset of 3 peers
-        for index in 0..peer.topo.tracked_peer_sets.get() {
-            let mut addrs = peer_pks.clone();
-            addrs.shuffle(&mut context);
-            let subset: Set<_> = addrs[..3]
+        // Pre-register the shared seeded peer sets so every peer agrees on each index
+        for (index, peer_ids) in peer
+            .topo
+            .seeded_sets
+            .iter()
+            .take(Self::SEEDED_SETS)
+            .enumerate()
+        {
+            let subset: Map<_, _> = peer_ids
                 .iter()
-                .cloned()
+                .map(|&id| {
+                    (
+                        peer.topo.peers[id as usize].public_key.clone(),
+                        suite.clone(),
+                    )
+                })
                 .try_collect()
                 .expect("public keys are unique");
             oracle.track(index as u64, subset);
@@ -299,10 +310,15 @@ impl NetworkScheme for Discovery {
         topo: &'a Topology,
         peer_ids: &'a [PeerId],
     ) {
-        // Discovery only needs public keys (addresses discovered via protocol)
-        let peer_pks: Set<_> = peer_ids
+        let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            sake::X25519,
+            sake::Version::V1,
+            cups::Version::V1,
+        );
+        // Discovery needs public keys and handshake suites (addresses discovered via protocol)
+        let peer_pks: Map<_, _> = peer_ids
             .iter()
-            .map(|&id| topo.peers[id as usize].public_key.clone())
+            .map(|&id| (topo.peers[id as usize].public_key.clone(), suite.clone()))
             .try_collect()
             .expect("public keys are unique");
         let _ = oracle.track(index, peer_pks);
@@ -313,12 +329,14 @@ impl NetworkScheme for Discovery {
 pub struct Lookup;
 
 impl NetworkScheme for Lookup {
+    const SEEDED_SETS: usize = TRACKED_PEER_SETS.get() * 2;
+
     type Sender = lookup::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = lookup::Receiver<ed25519::PublicKey>;
     type Oracle = lookup::Oracle<ed25519::PublicKey>;
 
     async fn create_network(
-        mut context: Context,
+        context: Context,
         peer: &PeerCtx,
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
         let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
@@ -354,36 +372,23 @@ impl NetworkScheme for Lookup {
         let (mut network, mut oracle) =
             LookupNetwork::new(context.child("fuzzed_lookup_network"), config);
 
-        // For lookup, we must provide public keys, addresses, and handshake suites
-        let peer_list: Vec<_> = peer
+        // Register the shared seeded peer sets so every peer agrees on each index
+        for (index, peer_ids) in peer
             .topo
-            .peers
+            .seeded_sets
             .iter()
-            .map(|p| {
-                (
-                    p.public_key.clone(),
-                    (Address::from(p.address), suite.clone()),
-                )
-            })
-            .collect();
-
-        // Register multiple peer sets to seed the network
-        // Register all peers for indices 0..TRACKED_PEER_SETS
-        for index in 0..peer.topo.tracked_peer_sets.get() {
-            oracle.track(
-                index as u64,
-                Map::<_, (Address, _)>::try_from(peer_list.clone())
-                    .expect("public keys are unique"),
-            );
-        }
-
-        // Register randomized subsets of 3 peers for indices TRACKED_PEER_SETS..2*TRACKED_PEER_SETS
-        for index in peer.topo.tracked_peer_sets.get()..(peer.topo.tracked_peer_sets.get() * 2) {
-            let mut peers = peer_list.clone();
-            peers.shuffle(&mut context);
-            let subset: Map<_, _> = peers[..3]
+            .take(Self::SEEDED_SETS)
+            .enumerate()
+        {
+            let subset: Map<_, (Address, _)> = peer_ids
                 .iter()
-                .cloned()
+                .map(|&id| {
+                    let p = &peer.topo.peers[id as usize];
+                    (
+                        p.public_key.clone(),
+                        (Address::from(p.address), suite.clone()),
+                    )
+                })
                 .try_collect()
                 .expect("public keys are unique");
             oracle.track(index as u64, subset);
@@ -474,12 +479,27 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
             });
         }
 
+        // Build shared seeded peer sets once so every peer agrees on each index's membership
+        let all_ids: Vec<PeerId> = (0..peer_infos.len() as PeerId).collect();
+        let mut seeded_sets = Vec::with_capacity(N::SEEDED_SETS);
+        for index in 0..N::SEEDED_SETS {
+            if index < TRACKED_PEER_SETS.get() && N::SEEDED_SETS > TRACKED_PEER_SETS.get() {
+                seeded_sets.push(all_ids.clone());
+            } else {
+                let mut subset = all_ids.clone();
+                subset.shuffle(&mut context);
+                subset.truncate(3);
+                seeded_sets.push(subset);
+            }
+        }
+
         // Build topology once
         let topology = Arc::new(Topology {
             peers: peer_infos,
             base_port,
             tracked_peer_sets: TRACKED_PEER_SETS,
             pk_to_id,
+            seeded_sets,
         });
 
         // Create network instances and peer states
@@ -512,6 +532,9 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
         // Track which receivers have pending messages from which senders
         // Receiver index -> set of sender indices that have pending messages for this receiver
         let mut pending_by_receiver: HashMap<u8, HashSet<u8>> = HashMap::new();
+
+        // Shared membership for dynamically registered peer-set indices so all peers agree
+        let mut dynamic_sets: HashMap<u64, Vec<PeerId>> = HashMap::new();
 
         for op in input.operations.into_iter() {
             match op {
@@ -647,26 +670,25 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
                     index,
                     peer_set_size,
                 } => {
-                    // Register a subset of peers under the given index
-                    // Normalize parameters to valid ranges
+                    // Map dynamic indices above the seeded range and reuse one shared subset per
+                    // index so peers stay agreed on membership while varying registration order
                     let peer_idx = (peer_idx as usize) % peers.len();
-                    let index = index % MAX_INDEX;
+                    let index = N::SEEDED_SETS as u64 + u64::from(index % MAX_DYNAMIC_INDICES);
                     let peer_set_size = (peer_set_size as usize).clamp(1, topology.peers.len());
 
-                    // Build a random subset of peer IDs (using a set to avoid duplicates)
-                    let mut peer_ids = HashSet::new();
-                    for _ in 0..peer_set_size {
-                        let id = context.random::<u64>() as usize % topology.peers.len();
-                        peer_ids.insert(id as PeerId);
-                    }
-                    let peer_ids: Vec<_> = peer_ids.into_iter().collect();
+                    let peer_ids = dynamic_sets.entry(index).or_insert_with(|| {
+                        let mut subset: Vec<PeerId> = (0..topology.peers.len() as PeerId).collect();
+                        subset.shuffle(&mut context);
+                        subset.truncate(peer_set_size);
+                        subset
+                    });
 
                     // Register this peer set with the oracle
                     N::register_peers(
                         &mut peers[peer_idx].network.oracle,
-                        index as u64,
+                        index,
                         &topology,
-                        &peer_ids,
+                        peer_ids,
                     )
                     .await;
                 }
