@@ -2,7 +2,7 @@
 
 use super::memory;
 use crate::{
-    BlobVersion, Error, Handle, IoBuf, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    BlobVersion, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     deterministic::BoxDynRng,
 };
 use bytes::Buf;
@@ -32,9 +32,7 @@ use std::{
 enum Op {
     Open,
     Read,
-    Write,
     Sync,
-    Resize,
     Remove,
     Scan,
 }
@@ -53,8 +51,9 @@ pub enum PartialWriteMode {
 }
 
 /// Fault configuration for `write_at` operations and byte retention from failed writes or
-/// successful unsynchronized writes when a crash is simulated. A successful reopen reads only
-/// the blob's durable contents and retires its pending crash outcomes.
+/// successful unsynchronized writes when a crash is simulated. Reopening a blob retires its
+/// pending crash outcomes after either making the previous open's unsynced mutations durable or
+/// discarding them (see [Config::reopen_flush_rate]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WriteConfig {
     /// Probability that a non-empty `write_at` returns an injected failure. An empty write, or one
@@ -109,9 +108,9 @@ impl<'a> arbitrary::Arbitrary<'a> for WriteConfig {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResizeConfig {
     /// Probability that `resize` returns an injected failure, also used independently as the
-    /// probability that a successful unsynchronized resize survives a simulated crash. A
-    /// successful reopen of the blob retires that outcome. A length past the largest file offset
-    /// is never faulted and draws nothing from the fault RNG.
+    /// probability that a successful unsynchronized resize survives a simulated crash. Reopening
+    /// the blob retires that outcome after applying [Config::reopen_flush_rate]. A length past the
+    /// largest file offset is never faulted and draws nothing from the fault RNG.
     pub failure_rate: Probability,
 
     /// Probability that an injected failure resizes to an intermediate size rather than leaving
@@ -166,28 +165,27 @@ pub struct Config {
     /// take effect, one half by default.
     ///
     /// A nonzero rate models the [crate::Blob] contract as the io_uring and Tokio backends
-    /// exercise it. A mutation is accepted on its first poll and then takes effect at a later
-    /// point chosen from the shared RNG: a poll of its own future, or a later storage call that
-    /// drives pending mutations. Mutations pending at the same time therefore take effect in any
-    /// order, and dropping a mutation's future does not cancel it, so it may take effect after
-    /// later operations complete. A read that overlaps pending mutations sees each of them in a
-    /// stage chosen from the RNG: a write not at all, partway, or whole, and a resize before or
-    /// after. A mutation's future completes only once it has taken effect,
-    /// opening a blob first applies every mutation still pending on it, and a simulated crash
-    /// discards mutations that have not taken effect. Zero makes mutations take effect when they
-    /// are first polled, in call order, for tests that pin an order the contract does not
-    /// promise.
+    /// exercise it on in-memory storage. Non-memory backends apply mutations in call order, and
+    /// reads, syncs, opens, removes, and scans never pend. A deferred mutation is accepted on its
+    /// first poll with the fault policy active at that call and takes effect at a later point
+    /// chosen from the shared RNG: a poll of its own future, or a later storage call that drives
+    /// pending mutations. Concurrent pending mutations therefore take effect in any order, and
+    /// dropping a mutation's future does not cancel it. A concurrent read sees each pending
+    /// mutation monotonically, either before or after it takes effect. A mutation's future
+    /// completes only once it has taken effect. Opening a blob first applies every mutation still
+    /// pending on its previous open, and a simulated crash discards mutations that have not taken
+    /// effect. Each deferred poll yields an executor tick, which advances simulated time in large
+    /// write loops. Zero applies mutations on their first poll, in call order.
     ///
-    /// Must be less than one, or a pending mutation never takes effect. Opening a blob requires
-    /// each of its pending mutations to finish in one poll, as the in-memory storage of the
-    /// deterministic runtime does.
+    /// Must be less than one, or a pending mutation never takes effect.
     pub reorder_rate: Probability,
 
     /// Probability that opening a blob again makes the unsynced mutations of its previous open
     /// durable, one half by default.
     ///
-    /// The io_uring and Tokio backends flush a dropped open when the blob is next opened, so
-    /// its unsynced writes and resizes stay readable and survive a later crash. The [crate::Blob]
+    /// Applies through [crate::deterministic::Context], which tracks exclusive logical opens. The
+    /// io_uring and Tokio backends flush a dropped open when the blob is next opened, so its
+    /// unsynced writes and resizes stay readable and survive a later crash. The [crate::Blob]
     /// contract also lets a dropped open's unsynced mutations be discarded, which is what the
     /// open sees otherwise. Either way, the open's mutations land together: none of them is torn
     /// by the reopen. Zero always discards them and one always keeps them.
@@ -196,17 +194,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
-            open_rate: None,
-            read_rate: None,
-            write_rate: None,
-            sync_rate: None,
-            resize_rate: None,
-            remove_rate: None,
-            scan_rate: None,
-            reorder_rate: DEFAULT_REORDER_RATE,
-            reopen_flush_rate: DEFAULT_REOPEN_FLUSH_RATE,
-        }
+        Self::with_rates(DEFAULT_REORDER_RATE, DEFAULT_REOPEN_FLUSH_RATE)
     }
 }
 
@@ -216,9 +204,7 @@ impl Config {
         match op {
             Op::Open => self.open_rate,
             Op::Read => self.read_rate,
-            Op::Write => self.write_rate.map(|config| config.failure_rate),
             Op::Sync => self.sync_rate,
-            Op::Resize => self.resize_rate.map(|config| config.failure_rate),
             Op::Remove => self.remove_rate,
             Op::Scan => self.scan_rate,
         }
@@ -272,7 +258,7 @@ impl Config {
     ///
     /// The real backends promise neither. Use it only for tests that pin a single outcome, such as
     /// storage format conformance, rather than the behavior of a backend.
-    pub const fn in_call_order() -> Self {
+    const fn with_rates(reorder_rate: Probability, reopen_flush_rate: Probability) -> Self {
         Self {
             open_rate: None,
             read_rate: None,
@@ -281,9 +267,13 @@ impl Config {
             resize_rate: None,
             remove_rate: None,
             scan_rate: None,
-            reorder_rate: probability!(0.0),
-            reopen_flush_rate: probability!(0.0),
+            reorder_rate,
+            reopen_flush_rate,
         }
+    }
+
+    pub const fn in_call_order() -> Self {
+        Self::with_rates(probability!(0.0), probability!(0.0))
     }
 
     /// Set the rate at which pending mutations are passed over, zero to apply them in call
@@ -381,7 +371,7 @@ impl<B> PendingMutation<B> {
     }
 }
 
-/// Unresolved entries in issue order within each file generation.
+/// Unresolved entries in application order within each file generation.
 type PendingMutations<B> = Arc<Mutex<Vec<PendingMutation<B>>>>;
 
 /// Evidence detached from the fault model. Callers release namespace locks and the mutation guard
@@ -431,11 +421,9 @@ type MutationWork = BoxFuture<'static, (Result<(), Error>, Vec<IoBufs>)>;
 /// A `write_at` or `resize` accepted on its first poll that may not have taken effect yet
 /// (see [`Config::reorder_rate`]). It stays accepted when its future is dropped.
 struct Accepted {
-    /// File the mutation targets, so that opening it can apply the mutation first.
-    key: FileKey,
-    /// What the mutation does, so that a read overlapping it can see it partway.
-    op: Mutation,
-    /// The mutation, absent once it has taken effect or while a driver polls it.
+    /// File generation the mutation targets, isolating removed incarnations that share a name.
+    generation: Arc<FileGeneration>,
+    /// The mutation, absent once it has taken effect.
     work: Mutex<Option<MutationWork>>,
     /// The mutation's result, until its future takes it.
     result: Mutex<Option<Result<(), Error>>>,
@@ -446,28 +434,10 @@ struct Accepted {
     done: AtomicBool,
 }
 
-/// A mutation accepted on a blob, by its logical offsets.
-#[derive(Clone)]
-enum Mutation {
-    /// `bufs` written at `offset`.
-    Write { offset: u64, bufs: IoBuf },
-    /// A resize to `len`.
-    Resize { len: u64 },
-}
-
-/// How much of one pending mutation a read sees.
-enum Stage {
-    /// The first bytes of a write, written at its offset.
-    Write { offset: u64, bytes: IoBuf },
-    /// A resize to `len`.
-    Resize { len: u64 },
-}
-
 impl Accepted {
-    fn new(key: FileKey, op: Mutation, work: MutationWork) -> Self {
+    fn new(generation: Arc<FileGeneration>, work: MutationWork) -> Self {
         Self {
-            key,
-            op,
+            generation,
             work: Mutex::new(Some(work)),
             result: Mutex::new(None),
             retired: Mutex::new(Vec::new()),
@@ -477,8 +447,10 @@ impl Accepted {
 
     /// Poll the mutation once, returning whether it has taken effect.
     fn drive(&self) -> bool {
-        // A missing mutation has taken effect, or another driver is polling it.
-        let Some(mut work) = self.work.lock().take() else {
+        // Hold the work lock across polling so a concurrent driver waits instead of observing a
+        // transiently empty slot.
+        let mut slot = self.work.lock();
+        let Some(mut work) = slot.take() else {
             return self.is_done();
         };
         match work.poll_unpin(&mut Context::from_waker(Waker::noop())) {
@@ -486,10 +458,12 @@ impl Accepted {
                 *self.result.lock() = Some(result);
                 self.retired.lock().append(&mut retired);
                 self.done.store(true, Ordering::Release);
+                drop(slot);
+                drop(work);
                 true
             }
             Poll::Pending => {
-                *self.work.lock() = Some(work);
+                *slot = Some(work);
                 false
             }
         }
@@ -504,7 +478,7 @@ impl Accepted {
 /// Mutations accepted but not yet applied, shared by every blob of one storage.
 type AcceptedMutations = Arc<Mutex<Vec<Arc<Accepted>>>>;
 
-/// Drive pending mutations: every one on `only`'s file when given, otherwise each with
+/// Drive pending mutations: every one on `only`'s generation when given, otherwise each with
 /// probability one minus the reorder rate. Draws nothing from the RNG while none is pending.
 ///
 /// Returns completed mutations so callers that hold namespace locks drop their buffer owners
@@ -513,7 +487,7 @@ type AcceptedMutations = Arc<Mutex<Vec<Arc<Accepted>>>>;
 fn settle(
     accepted: &AcceptedMutations,
     ctx: &Oracle,
-    only: Option<&FileKey>,
+    only: Option<&Arc<FileGeneration>>,
 ) -> Vec<Arc<Accepted>> {
     // Drive a snapshot without holding the list, since a mutation may record crash evidence.
     let pending = accepted.lock().clone();
@@ -523,18 +497,31 @@ fn settle(
 
     // Mutations left pending after reordering is disabled take effect at once.
     let rate = ctx.config.read().deferral();
-    for mutation in &pending {
-        let due = only.map_or_else(
-            || rate.is_none_or(|rate| !ctx.roll(rate)),
-            |key| mutation.key == *key,
-        );
-        if due {
-            let applied = mutation.drive();
-            assert!(
-                applied || only.is_none(),
-                "a pending mutation must apply before its blob opens again"
-            );
+    let mut due: Vec<&Arc<Accepted>> = pending
+        .iter()
+        .filter(|mutation| {
+            only.map_or_else(
+                || rate.is_none_or(|rate| !ctx.roll(rate)),
+                |generation| Arc::ptr_eq(&mutation.generation, generation),
+            )
+        })
+        .collect();
+
+    // Shuffle when multiple mutations become due together while reordering is active so reopen
+    // and multi-mutation settles do not always land in acceptance order.
+    if due.len() > 1 && rate.is_some() {
+        let mut rng = ctx.rng.lock();
+        for index in (1..due.len()).rev() {
+            due.swap(index, rng.random_range(0..=index));
         }
+    }
+
+    for mutation in due {
+        let applied = mutation.drive();
+        assert!(
+            applied || only.is_none(),
+            "a pending mutation must apply before its blob opens again"
+        );
     }
     let mut retired: Vec<_> = accepted
         .lock()
@@ -594,28 +581,39 @@ impl Oracle {
         self.roll(self.config.read().rate_for(op))
     }
 
-    /// Check if a write fault should be injected.
-    /// Reads config once to avoid nested lock acquisition.
-    fn check_write_fault(&self) -> (bool, Option<(PartialWriteMode, Probability)>) {
+    /// Snapshot the write and sync fault policies active when a write is issued.
+    fn write_policy(&self) -> (Option<WriteConfig>, Option<Probability>) {
         let config = self.config.read();
-        let fail = self.roll(config.rate_for(Op::Write));
-        let retention = config
-            .write_rate
-            .map(|config| (config.mode, config.retention_rate))
-            .filter(|(_, retention_rate)| !retention_rate.is_zero());
+        (config.write_rate, config.sync_rate)
+    }
+
+    /// Snapshot the resize fault policy active when a resize is issued.
+    fn resize_policy(&self) -> Option<ResizeConfig> {
+        self.config.read().resize_rate
+    }
+
+    /// Check if a write fault should be injected under a snapshotted write policy.
+    fn check_write_fault(
+        &self,
+        policy: Option<WriteConfig>,
+    ) -> (bool, Option<(PartialWriteMode, Probability)>) {
+        let Some(config) = policy else {
+            return (false, None);
+        };
+        let fail = self.roll(config.failure_rate);
+        let retention =
+            (!config.retention_rate.is_zero()).then_some((config.mode, config.retention_rate));
         (fail, retention)
     }
 
-    /// Check if a resize fault should be injected and snapshot its crash outcome.
-    /// Reads config once to avoid nested lock acquisition.
-    fn check_resize_fault(&self) -> (bool, Probability, bool) {
-        let config = self.config.read();
-        let Some(resize_config) = config.resize_rate else {
+    /// Check if a resize fault should be injected and snapshot its crash outcome under a
+    /// snapshotted resize policy.
+    fn check_resize_fault(&self, policy: Option<ResizeConfig>) -> (bool, Probability, bool) {
+        let Some(resize_config) = policy else {
             return (false, probability!(0.0), false);
         };
-        let failure_rate = config.rate_for(Op::Resize);
-        let fail = self.roll(failure_rate);
-        let retain = !fail && self.roll(failure_rate);
+        let fail = self.roll(resize_config.failure_rate);
+        let retain = !fail && self.roll(resize_config.failure_rate);
         (fail, resize_config.partial_rate, retain)
     }
 
@@ -727,7 +725,6 @@ impl<S: crate::Storage> Storage<S> {
             generation,
             size: Arc::new(AtomicU64::new(size)),
             accepted: self.accepted.clone(),
-            key,
         }
     }
 
@@ -814,8 +811,11 @@ impl Storage<crate::storage::memory::Storage> {
     /// before dropping the returned evidence.
     pub(crate) fn settle_reopen(&self, partition: &str, name: &[u8]) -> Retired<memory::Blob> {
         let key = (partition.to_owned(), name.to_vec());
-        let settled = settle(&self.accepted, &self.ctx, Some(&key));
         let generation = self.generations.lock().get(&key).and_then(Weak::upgrade);
+        let settled = generation
+            .as_ref()
+            .map(|generation| settle(&self.accepted, &self.ctx, Some(generation)))
+            .unwrap_or_default();
         let has_evidence = generation.as_ref().is_some_and(|generation| {
             self.pending
                 .lock()
@@ -847,10 +847,11 @@ impl Storage<crate::storage::memory::Storage> {
         retired
     }
 
-    /// Replay selected crash outcomes in issue order. Mutations that have not taken effect are
-    /// discarded, as if the crash came first.
+    /// Replay selected crash outcomes in application order. Mutations that have not taken effect
+    /// are discarded, as if the crash came first.
     pub(crate) fn crash(&self) -> Result<(), Error> {
-        drop(std::mem::take(&mut *self.accepted.lock()));
+        let accepted = std::mem::take(&mut *self.accepted.lock());
+        drop(accepted);
         let pending = std::mem::take(&mut *self.pending.lock());
         let mut synced = HashSet::new();
         let mut replay = Vec::with_capacity(pending.len());
@@ -928,11 +929,14 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
         super::validate_names(partition, Some(name))?;
 
         // An earlier open's pending mutations take effect before the blob opens again.
-        drop(settle(
-            &self.accepted,
-            &self.ctx,
-            Some(&(partition.to_string(), name.to_vec())),
-        ));
+        let generation = self
+            .generations
+            .lock()
+            .get(&(partition.to_string(), name.to_vec()))
+            .and_then(Weak::upgrade);
+        if let Some(generation) = generation {
+            drop(settle(&self.accepted, &self.ctx, Some(&generation)));
+        }
         self.open_versioned_unsettled(partition, name, versions)
             .await
     }
@@ -964,8 +968,6 @@ pub struct Blob<B: crate::Blob> {
     size: Arc<AtomicU64>,
     /// Mutations accepted but not yet applied, shared with the blob's storage.
     accepted: AcceptedMutations,
-    /// File the blob opens.
-    key: FileKey,
 }
 
 impl<B: crate::Blob> Blob<B> {
@@ -985,7 +987,6 @@ impl<B: crate::Blob> Blob<B> {
             generation,
             size: Arc::new(AtomicU64::new(size)),
             accepted: Arc::new(Mutex::new(Vec::new())),
-            key: (String::new(), Vec::new()),
         }
     }
 
@@ -1000,7 +1001,6 @@ impl<B: crate::Blob> Blob<B> {
             generation: self.generation.clone(),
             size: self.size.clone(),
             accepted: Arc::new(Mutex::new(Vec::new())),
-            key: self.key.clone(),
         }
     }
 
@@ -1009,101 +1009,19 @@ impl<B: crate::Blob> Blob<B> {
         drop(settle(&self.accepted, &self.ctx, None));
     }
 
-    /// The stages of this blob's pending mutations that a read sees, in a random order, or
-    /// `None` when none is pending. A read that overlaps a mutation is not an atomic snapshot:
-    /// it can see a write not at all, partway, or whole, and a resize before or after.
-    fn read_stages(&self) -> Option<Vec<Stage>> {
-        let pending: Vec<Mutation> = self
-            .accepted
-            .lock()
-            .iter()
-            .filter(|mutation| mutation.key == self.key && !mutation.is_done())
-            .map(|mutation| mutation.op.clone())
-            .collect();
-        if pending.is_empty() {
-            return None;
-        }
-
-        let mut rng = self.ctx.rng.lock();
-        let mut stages = Vec::with_capacity(pending.len());
-        for mutation in pending {
-            match mutation {
-                Mutation::Write { offset, bufs } => {
-                    let seen = rng.random_range(0..=bufs.len());
-                    if seen > 0 {
-                        stages.push(Stage::Write {
-                            offset,
-                            bytes: bufs.slice(..seen),
-                        });
-                    }
-                }
-                Mutation::Resize { len } => {
-                    if rng.random_bool(0.5) {
-                        stages.push(Stage::Resize { len });
-                    }
-                }
-            }
-        }
-
-        // Pending mutations may land in any order.
-        for index in (1..stages.len()).rev() {
-            stages.swap(index, rng.random_range(0..=index));
-        }
-        Some(stages)
+    /// Return whether mutations on this blob should defer through `self.accepted`.
+    ///
+    /// Deferral requires synchronous single-poll backing completion, so only memory-backed blobs
+    /// defer. Non-memory async backends apply mutations in call order.
+    fn should_defer(&self) -> bool {
+        self.memory_blob().is_some() && self.ctx.config.read().deferral().is_some()
     }
 
-    /// Serve a nonempty read from the stages of the pending mutations it may see (see
-    /// [`Self::read_stages`]). Returns `None` without calling `bufs` when none is pending or
-    /// the wrapped storage cannot stage a view.
-    fn read_staged(
-        &self,
-        offset: u64,
-        len: usize,
-        bufs: impl FnOnce() -> IoBufsMut,
-    ) -> Option<Result<IoBufsMut, Error>> {
-        if len == 0 {
-            return None;
-        }
-        let blob = self.memory_blob()?;
-        let stages = self.read_stages()?;
-        Some(
-            blob.read_staged(offset, len, bufs(), |content, data_offset| {
-                for stage in stages {
-                    // Accepted mutations passed range validation, so their physical extents fit.
-                    match stage {
-                        Stage::Write { offset, bytes } => {
-                            let start = (data_offset + offset) as usize;
-                            let end = start + bytes.len();
-                            if content.len() < end {
-                                memory::Blob::stage_resize(content, end);
-                            }
-                            content[start..end].copy_from_slice(bytes.as_ref());
-                        }
-                        Stage::Resize { len } => {
-                            memory::Blob::stage_resize(content, (data_offset + len) as usize);
-                        }
-                    }
-                }
-            }),
-        )
-    }
-
-    /// Apply `mutation` now, or accept it to take effect later when mutations are reordered
+    /// Accept `mutation` to take effect later when mutations are reordered
     /// (see [`Config::reorder_rate`]).
-    async fn mutate(
-        &self,
-        op: impl FnOnce() -> Mutation,
-        mutation: MutationWork,
-    ) -> Result<(), Error> {
-        if self.ctx.config.read().deferral().is_none() {
-            self.drive_pending();
-            let (result, retired) = mutation.await;
-            drop(retired);
-            return result;
-        }
-
+    async fn defer(&self, mutation: MutationWork) -> Result<(), Error> {
         // From here on the mutation takes effect whether or not this future is polled again.
-        let accepted = Arc::new(Accepted::new(self.key.clone(), op(), mutation));
+        let accepted = Arc::new(Accepted::new(self.generation.clone(), mutation));
         self.accepted.lock().push(accepted.clone());
         poll_fn(|cx| {
             // Each poll drives the pending mutations, this one included, passing over each at
@@ -1143,19 +1061,18 @@ impl<B: crate::Blob> Blob<B> {
         Ok(())
     }
 
-    fn preflight_read(&self, offset: u64, len: usize) -> Result<(), Error> {
+    /// Validate a read range without sampling faults. Returns `false` for empty or non-faultable
+    /// ranges that must neither drive pending mutations nor draw from the RNG.
+    fn preflight_read(&self, offset: u64, len: usize) -> Result<bool, Error> {
         if len == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(blob) = self.memory_blob() {
             blob.read_offset(offset, len)?;
         } else if !read_can_fault(offset, len) {
-            return Ok(());
+            return Ok(false);
         }
-        if self.ctx.should_fail(Op::Read) {
-            return Err(injected_io_error().into());
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Track the size after a write up to `end` and pass its result on. A write that reports
@@ -1316,13 +1233,15 @@ impl<B: crate::Blob> Blob<B> {
         offset: u64,
         bufs: IoBufs,
         options: WriteOptions,
+        write_policy: Option<WriteConfig>,
+        sync_rate: Option<Probability>,
     ) -> (Result<(), Error>, Vec<IoBufs>) {
         // Retain the caller's buffers outside the mutation lock so owner destructors always run
         // unlocked, including on multi-chunk coalescing, inner write errors, unwinds, and
         // cancellation.
         let mut retired = vec![bufs.clone()];
         let result = self
-            .write_now_inner(offset, bufs, options, &mut retired)
+            .write_now_inner(offset, bufs, options, write_policy, sync_rate, &mut retired)
             .await;
         (result, retired)
     }
@@ -1332,19 +1251,13 @@ impl<B: crate::Blob> Blob<B> {
         offset: u64,
         bufs: IoBufs,
         options: WriteOptions,
+        write_policy: Option<WriteConfig>,
+        sync_rate: Option<Probability>,
         retired: &mut Vec<IoBufs>,
     ) -> Result<(), Error> {
         let total_bytes = bufs.remaining() as u64;
         let sync = options.contains(WriteOptions::SYNC);
-
-        // An empty write changes nothing, so no fault applies to it.
-        if total_bytes == 0 {
-            return self.inner.write_at(offset, bufs, options).await;
-        }
-
-        // Validate the write range before sampling faults.
-        self.write_range(offset, total_bytes)?;
-        let (should_fail, write_retention) = self.ctx.check_write_fault();
+        let (should_fail, write_retention) = self.ctx.check_write_fault(write_policy);
 
         let _mutation = self.generation.mutation.lock().await;
         if should_fail {
@@ -1402,7 +1315,7 @@ impl<B: crate::Blob> Blob<B> {
             return failure;
         }
 
-        if sync && self.ctx.should_fail(Op::Sync) {
+        if sync && sync_rate.is_some_and(|rate| self.ctx.roll(rate)) {
             let pending = write_retention.map(|retention| (bufs.clone(), retention));
             let result = self
                 .inner
@@ -1431,8 +1344,8 @@ impl<B: crate::Blob> Blob<B> {
     }
 
     /// Apply a `resize`, injecting its faults and recording its crash evidence.
-    async fn resize_now(&self, len: u64) -> Result<(), Error> {
-        let (should_fail, partial_rate, retain) = self.ctx.check_resize_fault();
+    async fn resize_now(&self, len: u64, policy: Option<ResizeConfig>) -> Result<(), Error> {
+        let (should_fail, partial_rate, retain) = self.ctx.check_resize_fault(policy);
         let _mutation = self.generation.mutation.lock().await;
         if should_fail {
             let current = self.size.load(Ordering::Relaxed);
@@ -1460,10 +1373,11 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        self.drive_pending();
-        self.preflight_read(offset, len)?;
-        if let Some(read) = self.read_staged(offset, len, || IoBufMut::with_capacity(len).into()) {
-            return read;
+        if self.preflight_read(offset, len)? {
+            self.drive_pending();
+            if self.ctx.should_fail(Op::Read) {
+                return Err(injected_io_error().into());
+            }
         }
         self.inner.read_at(offset, len, options).await
     }
@@ -1480,15 +1394,13 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
             len <= bufs.capacity(),
             "read length exceeds buffer capacity"
         );
-        self.drive_pending();
-        self.preflight_read(offset, len)?;
-        let mut slot = Some(bufs);
-        if let Some(read) = self.read_staged(offset, len, || slot.take().unwrap()) {
-            return read;
+        if self.preflight_read(offset, len)? {
+            self.drive_pending();
+            if self.ctx.should_fail(Op::Read) {
+                return Err(injected_io_error().into());
+            }
         }
-        self.inner
-            .read_at_buf(offset, len, slot.unwrap(), options)
-            .await
+        self.inner.read_at_buf(offset, len, bufs, options).await
     }
 
     async fn write_at(
@@ -1501,19 +1413,24 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         let bufs = bufs.into();
         let total_bytes = bufs.remaining() as u64;
         if total_bytes == 0 {
-            let (result, retired) = self.write_now(offset, bufs, options).await;
+            return self.inner.write_at(offset, bufs, options).await;
+        }
+        self.write_range(offset, total_bytes)?;
+        let (write_policy, sync_rate) = self.ctx.write_policy();
+        if !self.should_defer() {
+            self.drive_pending();
+            let (result, retired) = self
+                .write_now(offset, bufs, options, write_policy, sync_rate)
+                .await;
             drop(retired);
             return result;
         }
-        self.write_range(offset, total_bytes)?;
-        let accepted = bufs.clone();
-        let op = move || Mutation::Write {
-            offset,
-            bufs: accepted.coalesce(),
-        };
         let blob = self.handle();
-        let write = async move { blob.write_now(offset, bufs, options).await };
-        self.mutate(op, write.boxed()).await
+        let write = async move {
+            blob.write_now(offset, bufs, options, write_policy, sync_rate)
+                .await
+        };
+        self.defer(write.boxed()).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
@@ -1523,10 +1440,14 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         } else if len > i64::MAX as u64 {
             return self.inner.resize(len).await;
         }
+        let policy = self.ctx.resize_policy();
+        if !self.should_defer() {
+            self.drive_pending();
+            return self.resize_now(len, policy).await;
+        }
         let blob = self.handle();
-        let resize = async move { (blob.resize_now(len).await, Vec::new()) };
-        self.mutate(|| Mutation::Resize { len }, resize.boxed())
-            .await
+        let resize = async move { (blob.resize_now(len, policy).await, Vec::new()) };
+        self.defer(resize.boxed()).await
     }
 
     async fn sync(&self) -> Result<(), Error> {
@@ -2564,7 +2485,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_preissued_sync_write_survives_failed_partial_resize() {
-        let h = Harness::new(Config::default().resize(ResizeConfig {
+        let h = Harness::new(Config::in_call_order().resize(ResizeConfig {
             failure_rate: probability!(1.0),
             partial_rate: probability!(1.0),
         }));
@@ -3325,8 +3246,8 @@ mod tests {
             .sync(probability!(0.9));
 
         assert_eq!(config.rate_for(Op::Open), probability!(0.1));
-        assert_eq!(config.rate_for(Op::Write), probability!(0.3));
-        assert_eq!(config.rate_for(Op::Resize), probability!(0.7));
+        assert_eq!(config.write_rate.unwrap().failure_rate, probability!(0.3));
+        assert_eq!(config.resize_rate.unwrap().failure_rate, probability!(0.7));
         assert_eq!(config.rate_for(Op::Sync), probability!(0.9));
     }
 
@@ -3888,8 +3809,9 @@ mod tests {
 
     #[test]
     fn test_reorder_lands_dropped_resize_after_later_sync() {
-        // A resize polled once and dropped stays accepted. It may take effect before a later
-        // write, or after that write and its sync have returned, truncating the synced bytes.
+        // A resize polled once and dropped stays accepted. Verify both outcomes: it lands before
+        // the write+sync (leaving 4 bytes) or lands after sync returned (4 durable bytes at sync,
+        // then truncated on live reads).
         let outcomes: HashSet<_> = (0..32)
             .map(|seed| {
                 run_reordered(seed, probability!(0.5), |context| async move {
@@ -3902,8 +3824,9 @@ mod tests {
                         .await
                         .unwrap();
                     blob.sync().await.unwrap();
+                    let durable_after_sync = context.logical_blob("partition", b"blob").unwrap();
 
-                    // Later calls drive the resize until it has landed.
+                    // Later calls drive any still-pending resize until it lands.
                     let mut truncated = false;
                     for _ in 0..64 {
                         if blob.read_at(0, 4, ReadOptions::default()).await.is_err() {
@@ -3911,75 +3834,236 @@ mod tests {
                             break;
                         }
                     }
-                    truncated
+                    if durable_after_sync.len() == 4 && truncated {
+                        "after_sync"
+                    } else if durable_after_sync.len() == 4 && !truncated {
+                        "before_write"
+                    } else {
+                        "before_sync"
+                    }
                 })
             })
             .collect();
-        assert_eq!(outcomes, HashSet::from([false, true]));
+        assert!(outcomes.contains("after_sync"));
+        assert!(outcomes.contains("before_write"));
     }
 
     #[test]
-    fn test_read_sees_pending_mutations_partway() {
-        // A read overlapping a pending write sees some prefix of it over the old bytes, and a read
-        // past a pending shrink either fails or sees the old bytes.
-        let mut seen = HashSet::new();
-        let mut shrunk = HashSet::new();
+    fn test_read_observes_pending_mutations_monotonically() {
+        // Concurrent reads see a pending write or resize either before or after it takes effect,
+        // and never revert once observed.
+        let mut saw_before_write = false;
+        let mut saw_after_write = false;
+        let mut saw_before_shrink = false;
+        let mut saw_after_shrink = false;
         for seed in 0..64 {
-            let (prefix, failed) = run_reordered(seed, probability!(0.99), |context| async move {
-                let (blob, _) = context.open("partition", b"blob").await.unwrap();
-                blob.write_at(0, b"oooooooo", WriteOptions::SYNC)
-                    .await
-                    .unwrap();
+            let (before_w, after_w, before_s, after_s) =
+                run_reordered(seed, probability!(0.5), |context| async move {
+                    let (blob, _) = context.open("partition", b"blob").await.unwrap();
+                    blob.write_at(0, b"oooooooo", WriteOptions::SYNC)
+                        .await
+                        .unwrap();
 
-                let mut write = Box::pin(blob.write_at(0, b"nnnnnnnn", WriteOptions::default()));
-                let written = futures::poll!(write.as_mut());
-                let read = blob.read_at(0, 8, ReadOptions::default()).await.unwrap();
-                let read = read.coalesce();
-                let prefix = read
-                    .as_ref()
-                    .iter()
-                    .take_while(|byte| **byte == b'n')
-                    .count();
-                assert!(read.as_ref()[prefix..].iter().all(|byte| *byte == b'o'));
-                if written.is_pending() {
-                    write.await.unwrap();
-                }
+                    let mut write =
+                        Box::pin(blob.write_at(0, b"nnnnnnnn", WriteOptions::default()));
+                    let written = futures::poll!(write.as_mut());
+                    let mut observed_new = false;
+                    let mut saw_old = false;
+                    let mut saw_new = false;
+                    for _ in 0..8 {
+                        let read = blob.read_at(0, 8, ReadOptions::default()).await.unwrap();
+                        let bytes = read.coalesce();
+                        if bytes.as_ref() == b"nnnnnnnn" {
+                            observed_new = true;
+                            saw_new = true;
+                        } else {
+                            assert_eq!(bytes.as_ref(), b"oooooooo");
+                            assert!(
+                                !observed_new,
+                                "read regressed after observing pending write"
+                            );
+                            saw_old = true;
+                        }
+                    }
+                    if written.is_pending() {
+                        write.await.unwrap();
+                    }
 
-                let mut resize = Box::pin(blob.resize(2));
-                let resized = futures::poll!(resize.as_mut());
-                let failed = matches!(
-                    blob.read_at(0, 8, ReadOptions::default()).await,
-                    Err(Error::BlobInsufficientLength)
-                );
-                if resized.is_pending() {
-                    resize.await.unwrap();
-                }
-                (prefix, failed)
-            });
-            seen.insert(prefix);
-            shrunk.insert(failed);
+                    let mut resize = Box::pin(blob.resize(2));
+                    let resized = futures::poll!(resize.as_mut());
+                    let mut observed_shrink = false;
+                    let mut saw_pre_shrink = false;
+                    let mut saw_post_shrink = false;
+                    for _ in 0..8 {
+                        match blob.read_at(0, 8, ReadOptions::default()).await {
+                            Err(Error::BlobInsufficientLength) => {
+                                observed_shrink = true;
+                                saw_post_shrink = true;
+                            }
+                            Ok(_) => {
+                                assert!(
+                                    !observed_shrink,
+                                    "read regressed after observing pending shrink"
+                                );
+                                saw_pre_shrink = true;
+                            }
+                            Err(err) => panic!("unexpected read error: {err}"),
+                        }
+                    }
+                    if resized.is_pending() {
+                        resize.await.unwrap();
+                    }
+                    (saw_old, saw_new, saw_pre_shrink, saw_post_shrink)
+                });
+            saw_before_write |= before_w;
+            saw_after_write |= after_w;
+            saw_before_shrink |= before_s;
+            saw_after_shrink |= after_s;
         }
-        assert!(seen.contains(&0) && seen.contains(&8));
-        assert!(seen.iter().any(|prefix| (1..8).contains(prefix)));
-        assert_eq!(shrunk, HashSet::from([false, true]));
+        assert!(saw_before_write && saw_after_write);
+        assert!(saw_before_shrink && saw_after_shrink);
+    }
+
+    #[tokio::test]
+    async fn test_reorder_isolates_removed_generation_from_reopened_blob() {
+        let h = Harness::new(Config::default().reorder(probability!(0.999)));
+        let (old, _) = h.storage.open("partition", b"blob").await.unwrap();
+        h.storage.remove("partition", Some(b"blob")).await.unwrap();
+
+        // Defer a SYNC write on the removed handle. Reopening the same name must not settle or
+        // observe the removed generation's pending mutation.
+        let mut old_write = Box::pin(old.write_at(0, b"EVIL", WriteOptions::SYNC));
+        assert!(futures::poll!(old_write.as_mut()).is_pending());
+        drop(old_write);
+        assert_eq!(h.storage.accepted.lock().len(), 1);
+
+        let (new, len) = h.storage.open("partition", b"blob").await.unwrap();
+        assert_eq!(len, 0);
+        assert_eq!(
+            h.storage.accepted.lock().len(),
+            1,
+            "opening a new generation must not force-settle a removed handle's pending work"
+        );
+        assert!(matches!(
+            new.read_at(0, 4, ReadOptions::default()).await,
+            Err(Error::BlobInsufficientLength)
+        ));
+        drop((old, new));
     }
 
     #[tokio::test]
     async fn test_reorder_open_applies_pending_mutations_first() {
         let h = Harness::new(Config::default().reorder(probability!(0.999)));
         let (blob, _) = h.storage.open("partition", b"blob").await.unwrap();
-        let mut write = Box::pin(blob.write_at(0, b"lost", WriteOptions::default()));
+        let mut write = Box::pin(blob.write_at(0, b"kept", WriteOptions::SYNC));
         assert!(futures::poll!(write.as_mut()).is_pending());
         drop(write);
         drop(blob);
         assert_eq!(h.storage.accepted.lock().len(), 1);
 
-        // The reopen applies the dropped write to its open first. That open was never synced,
-        // so its write is discarded and no crash can replay it into the new open.
+        // Reopening the same generation applies the deferred SYNC write first so its bytes are
+        // durable and visible to the new handle.
         let (blob, len) = h.storage.open("partition", b"blob").await.unwrap();
         assert!(h.storage.accepted.lock().is_empty());
-        assert_eq!(len, 0);
+        assert_eq!(len, 4);
+        assert_eq!(
+            blob.read_at(0, 4, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref(),
+            b"kept"
+        );
         drop(blob);
+    }
+
+    #[test]
+    fn test_reorder_open_shuffles_multiple_pending_mutations() {
+        let outcomes: HashSet<_> = (0..32)
+            .map(|seed| {
+                let h = Harness::with_seed(seed, Config::default().reorder(probability!(0.999)));
+                block_on(async {
+                    let (blob, _) = h.storage.open("partition", b"blob").await.unwrap();
+                    let mut w1 = Box::pin(blob.write_at(0, b"aaaa", WriteOptions::SYNC));
+                    let mut w2 = Box::pin(blob.write_at(0, b"bbbb", WriteOptions::SYNC));
+                    let _ = futures::poll!(w1.as_mut());
+                    let _ = futures::poll!(w2.as_mut());
+                    drop((w1, w2));
+                    drop(blob);
+
+                    let (reopened, len) = h.storage.open("partition", b"blob").await.unwrap();
+                    assert_eq!(len, 4);
+                    reopened
+                        .read_at(0, 4, ReadOptions::default())
+                        .await
+                        .unwrap()
+                        .coalesce()
+                        .as_ref()[0]
+                })
+            })
+            .collect();
+        assert_eq!(outcomes, HashSet::from(*b"ab"));
+    }
+
+    #[tokio::test]
+    async fn test_empty_and_overflow_reads_do_not_drive_pending_or_draw_rng() {
+        // Script only one deferral draw (0 < 0.5) for the write. Any extra RNG draw from empty or
+        // overflowing reads panics the exhausted ScriptedRng.
+        let h = Harness::with_rng(
+            Box::new(ScriptedRng::new([0])),
+            Config::default()
+                .reorder(probability!(0.5))
+                .read(probability!(0.5)),
+        );
+        let (blob, _) = h.storage.open("partition", b"blob").await.unwrap();
+        let mut write = Box::pin(blob.write_at(0, b"data", WriteOptions::default()));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+        assert_eq!(h.storage.accepted.lock().len(), 1);
+
+        let empty = blob.read_at(0, 0, ReadOptions::default()).await.unwrap();
+        assert!(empty.is_empty());
+        assert!(matches!(
+            blob.read_at(i64::MAX as u64, 1, ReadOptions::default())
+                .await,
+            Err(Error::OffsetOverflow)
+        ));
+        assert_eq!(h.storage.accepted.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_deferred_write_uses_issue_time_fault_policy() {
+        let h = Harness::with_rng(
+            Box::new(ScriptedRng::new([0, u64::MAX])),
+            Config::default()
+                .reorder(probability!(0.5))
+                .write(WriteConfig {
+                    failure_rate: probability!(0.0),
+                    retention_rate: probability!(1.0),
+                    mode: PartialWriteMode::Prefix,
+                }),
+        );
+        let (blob, _) = h.storage.open("partition", b"blob").await.unwrap();
+        let mut write = Box::pin(blob.write_at(0, b"data", WriteOptions::default()));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+
+        // Clearing write_rate after acceptance must not strip the issue-time retention policy.
+        h.config.write().write_rate = None;
+        let _ = blob.read_at(0, 4, ReadOptions::default()).await;
+        h.storage.crash().unwrap();
+
+        let (durable, len) = h.inner.open("partition", b"blob").await.unwrap();
+        assert_eq!(len, 4);
+        assert_eq!(
+            durable
+                .read_at(0, 4, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce()
+                .as_ref(),
+            b"data"
+        );
     }
 
     #[tokio::test]

@@ -76,20 +76,39 @@ struct Live {
 /// blob can decide whether the previous open's unsynced mutations become durable.
 #[derive(Default)]
 struct Retained {
-    /// The latest open of each blob, which may still be rejected as a second open.
-    opened: BTreeMap<BlobKey, Live>,
-    /// The latest open of each blob that was admitted as its only open.
+    /// The most recently opened blob, consumed when admitted as the exclusive open.
+    last_opened: Option<(BlobKey, Live)>,
+    /// The latest admitted open of each blob whose live contents may still differ from durable.
     admitted: BTreeMap<BlobKey, Live>,
 }
 
 impl Retained {
-    /// Forget every open of `key`, or of every blob in `partition` without one.
+    /// Forget every open of `name` in `partition`, or of every blob in `partition`.
     fn forget(&mut self, partition: &str, name: Option<&[u8]>) {
-        let keep = |(stored_partition, stored_name): &BlobKey, _: &mut Live| {
-            stored_partition != partition || name.is_some_and(|name| stored_name != name)
-        };
-        self.opened.retain(keep);
-        self.admitted.retain(keep);
+        match name {
+            Some(name) => {
+                let key = (partition.to_owned(), name.to_vec());
+                if self
+                    .last_opened
+                    .as_ref()
+                    .is_some_and(|(stored, _)| *stored == key)
+                {
+                    self.last_opened = None;
+                }
+                self.admitted.remove(&key);
+            }
+            None => {
+                if self
+                    .last_opened
+                    .as_ref()
+                    .is_some_and(|((stored_partition, _), _)| stored_partition == partition)
+                {
+                    self.last_opened = None;
+                }
+                self.admitted
+                    .retain(|(stored_partition, _), _| stored_partition != partition);
+            }
+        }
     }
 }
 
@@ -149,8 +168,8 @@ impl Storage {
     pub(crate) fn take_snapshot(&self) -> Snapshot {
         let mut generations = self.generations.lock();
         generations.current.clear();
-        *self.retained.lock() = Retained::default();
         let mut partitions = self.partitions.lock();
+        *self.retained.lock() = Retained::default();
         Snapshot(std::mem::take(&mut *partitions))
     }
 
@@ -217,14 +236,12 @@ impl Storage {
             generation,
             content: Arc::new(RwLock::new(content.clone())),
         };
-        self.retained
-            .lock()
-            .opened
-            .insert(key.clone(), live.clone());
+        self.retained.lock().last_opened = Some((key.clone(), live.clone()));
         Ok((
             Blob::new(
                 self.partitions.clone(),
                 self.generations.clone(),
+                self.retained.clone(),
                 key,
                 live.content,
                 data_offset,
@@ -239,7 +256,9 @@ impl Storage {
     pub(crate) fn admit_open(&self, partition: &str, name: &[u8]) {
         let key = (partition.to_owned(), name.to_vec());
         let mut retained = self.retained.lock();
-        if let Some(live) = retained.opened.get(&key).cloned() {
+        if let Some((opened_key, live)) = retained.last_opened.take()
+            && opened_key == key
+        {
             retained.admitted.insert(key, live);
         }
     }
@@ -256,14 +275,33 @@ impl Storage {
         flush: impl FnOnce() -> bool,
     ) -> bool {
         let key = (partition.to_owned(), name.to_vec());
-        let Some(live) = self.retained.lock().admitted.get(&key).cloned() else {
-            return false;
+        let live = self.retained.lock().admitted.get(&key).cloned();
+        let Some(live) = live else {
+            // A dropped open whose live contents matched durable released its copy on drop, but
+            // pending crash evidence can still be retired on a flushing reopen.
+            if !has_evidence {
+                return false;
+            }
+            let partitions = self.partitions.lock();
+            let exists = partitions
+                .get(partition)
+                .is_some_and(|blobs| blobs.contains_key(name));
+            return exists && flush();
         };
 
-        // Copy the live contents first, as a sync does, before locking the namespace.
-        let content = live.content.read().clone();
+        // Hold the live read guard across namespace locks (matching sync_inner's lock order) so
+        // contents compare in place and clone only when flushing.
+        let live_content = live.content.read();
         let generations = self.generations.lock();
         if generations.current.get(&key) != Some(&live.generation) {
+            let mut retained = self.retained.lock();
+            if retained
+                .admitted
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.content, &live.content))
+            {
+                retained.admitted.remove(&key);
+            }
             return false;
         }
         let mut partitions = self.partitions.lock();
@@ -273,10 +311,32 @@ impl Storage {
         else {
             return false;
         };
-        if (*durable == content && !has_evidence) || !flush() {
+        let dirty = *durable != *live_content;
+        if !dirty && !has_evidence {
+            let mut retained = self.retained.lock();
+            if retained
+                .admitted
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.content, &live.content))
+            {
+                retained.admitted.remove(&key);
+            }
             return false;
         }
-        *durable = content;
+        if !flush() {
+            return false;
+        }
+        if dirty {
+            durable.clone_from(&live_content);
+        }
+        let mut retained = self.retained.lock();
+        if retained
+            .admitted
+            .get(&key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.content, &live.content))
+        {
+            retained.admitted.remove(&key);
+        }
         true
     }
 
@@ -328,7 +388,6 @@ impl crate::Storage for Storage {
 
         let mut generations = self.generations.lock();
         let mut partitions = self.partitions.lock();
-        self.retained.lock().forget(partition, name);
         match name {
             Some(name) => {
                 partitions
@@ -346,6 +405,7 @@ impl crate::Storage for Storage {
                 generations.remove_partition(partition);
             }
         }
+        self.retained.lock().forget(partition, name);
         Ok(())
     }
 
@@ -368,6 +428,7 @@ impl crate::Storage for Storage {
 pub struct Blob {
     partitions: Arc<Mutex<BTreeMap<String, Partition>>>,
     generations: Arc<Mutex<Generations>>,
+    retained: Arc<Mutex<Retained>>,
     partition: String,
     name: Vec<u8>,
     /// Live contents, shared with the storage so that the next open can flush them.
@@ -378,10 +439,46 @@ pub struct Blob {
     generation: u64,
 }
 
+impl Drop for Blob {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.content) <= 1 {
+            return;
+        }
+        let live = self.content.read();
+        let generations = self.generations.lock();
+        let partitions = self.partitions.lock();
+        let mut retained = self.retained.lock();
+        if retained
+            .last_opened
+            .as_ref()
+            .is_some_and(|(_, entry)| Arc::ptr_eq(&entry.content, &self.content))
+        {
+            retained.last_opened = None;
+        }
+        let key = (self.partition.clone(), self.name.clone());
+        let is_admitted = retained
+            .admitted
+            .get(&key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.content, &self.content));
+        if !is_admitted {
+            return;
+        }
+        let clean_or_stale = generations.current.get(&key) != Some(&self.generation)
+            || partitions
+                .get(&self.partition)
+                .and_then(|blobs| blobs.get(&self.name))
+                .is_none_or(|durable| *durable == *live);
+        if clean_or_stale {
+            retained.admitted.remove(&key);
+        }
+    }
+}
+
 impl Blob {
     fn new(
         partitions: Arc<Mutex<BTreeMap<String, Partition>>>,
         generations: Arc<Mutex<Generations>>,
+        retained: Arc<Mutex<Retained>>,
         (partition, name): BlobKey,
         content: Arc<RwLock<Vec<u8>>>,
         data_offset: u64,
@@ -390,6 +487,7 @@ impl Blob {
         Self {
             partitions,
             generations,
+            retained,
             partition,
             name,
             content,
@@ -559,26 +657,6 @@ impl Blob {
         })
     }
 
-    /// Read a validated range as [crate::Blob::read_at_buf] does, from a copy of the live
-    /// contents that `stage` first rewrites. `stage` receives the physical contents and the
-    /// offset of logical byte zero, and models mutations a concurrent read may see partway.
-    pub(crate) fn read_staged(
-        &self,
-        offset: u64,
-        len: usize,
-        bufs: IoBufsMut,
-        stage: impl FnOnce(&mut Vec<u8>, u64),
-    ) -> Result<IoBufsMut, crate::Error> {
-        let mut content = self.content.read().clone();
-        stage(&mut content, self.data_offset);
-        self.read_into(&content, offset, len, bufs)
-    }
-
-    /// Resize the physical contents `content` for a staged view, as a resize to `len` would.
-    pub(crate) fn stage_resize(content: &mut Vec<u8>, len: usize) {
-        resize_vec(content, len);
-    }
-
     /// Merge selected bytes into durable storage without changing this handle's live contents.
     pub(crate) fn retain_crash_write(
         &self,
@@ -676,7 +754,8 @@ impl crate::Blob for Blob {
         bufs: impl Into<IoBufsMut> + Send,
         _options: ReadOptions,
     ) -> Result<IoBufsMut, crate::Error> {
-        self.read_into(&self.content.read(), offset, len, bufs.into())
+        let bufs = bufs.into();
+        self.read_into(&self.content.read(), offset, len, bufs)
     }
 
     async fn write_at(

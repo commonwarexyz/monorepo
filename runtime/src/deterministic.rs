@@ -14,12 +14,11 @@
 //! it rather than any one outcome. By default, mutations pending at the same time take effect in
 //! an order chosen from the seed, and a mutation whose future was dropped can still take effect
 //! after later operations complete (see [FaultConfig::reorder_rate]). A read that overlaps a
-//! pending mutation is not an atomic snapshot: it can see a pending write not at all, partway,
-//! or whole, and a pending resize before or after. When a blob opens again
-//! after every handle of its previous open was dropped, that open's unsynced mutations either
-//! become durable, as the io_uring and Tokio backends make them, or are discarded, as the contract
-//! allows (see [FaultConfig::reopen_flush_rate]). Tests that must pin a single outcome can opt
-//! out with [FaultConfig::in_call_order].
+//! pending mutation sees it monotonically, either before or after it takes effect. When a blob
+//! opens again after every handle of its previous open was dropped, that open's unsynced
+//! mutations either become durable, as the io_uring and Tokio backends make them, or are
+//! discarded, as the contract allows (see [FaultConfig::reopen_flush_rate]). Tests that must pin
+//! a single outcome can opt out with [FaultConfig::in_call_order].
 //!
 //! # External Processes
 //!
@@ -257,8 +256,8 @@ pub struct Config {
     /// Whether spawned tasks should catch panics instead of propagating them.
     catch_panics: bool,
 
-    /// Configuration for deterministic storage fault injection.
-    /// Defaults to no faults being injected.
+    /// Configuration for deterministic storage fault injection and mutation ordering.
+    /// Defaults to [FaultConfig::default] (no injected faults, reordering and reopen flushing on).
     storage_fault_cfg: FaultConfig,
 }
 
@@ -2597,11 +2596,11 @@ mod tests {
     #[test]
     fn test_reopen_flush_retires_crash_evidence_when_live_matches_durable() {
         // Script the resize fault draw not to fail (u64::MAX) while still retaining it for crash
-        // replay (0), then let reopen_flush succeed (0).
+        // replay (0), then let reopen_flush succeed (0 < 0.5).
         let cfg = Config::default()
             .with_rng(ScriptedRng::new([u64::MAX, 0, 0]))
             .with_storage_fault_config(
-                FaultConfig::in_call_order().reopen_flush(probability!(1.0)),
+                FaultConfig::in_call_order().reopen_flush(probability!(0.5)),
             );
         let ((), checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
             let (blob, _) = context.open("flush", b"same").await.unwrap();
@@ -2640,21 +2639,28 @@ mod tests {
     #[case::open_duplicate("open_duplicate")]
     #[case::remove("remove")]
     #[case::remove_failed("remove_failed")]
+    #[case::crash("crash")]
     fn test_deferred_write_owner_releases_other_blob_on_namespace_ops(#[case] op: &'static str) {
-        struct Owner<B> {
+        struct Owner<B: crate::Blob> {
             data: Vec<u8>,
-            _blob: B,
+            blob: B,
             released: Arc<std::sync::atomic::AtomicBool>,
         }
 
-        impl<B> AsRef<[u8]> for Owner<B> {
+        impl<B: crate::Blob> AsRef<[u8]> for Owner<B> {
             fn as_ref(&self) -> &[u8] {
                 &self.data
             }
         }
 
-        impl<B> Drop for Owner<B> {
+        impl<B: crate::Blob> Drop for Owner<B> {
             fn drop(&mut self) {
+                // Re-entering storage here deadlocks if any caller drops deferred owners while
+                // still holding the accepted-mutations mutex.
+                let _ = self
+                    .blob
+                    .read_at(0, 1, ReadOptions::default())
+                    .now_or_never();
                 self.released.store(true, Ordering::SeqCst);
             }
         }
@@ -2674,7 +2680,7 @@ mod tests {
             let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let payload = Bytes::from_owner(Owner {
                 data: b"saved".to_vec(),
-                _blob: b,
+                blob: b,
                 released: released.clone(),
             });
 
@@ -2718,6 +2724,11 @@ mod tests {
                 "remove_failed" => {
                     context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
                     assert!(context.remove("partition", Some(b"a")).await.is_err());
+                }
+                "crash" => {
+                    // Simulate crash settlement directly while a deferred write is still queued,
+                    // ensuring Owner(b) drops after releasing the accepted queue mutex.
+                    context.storage.inner().inner().crash().unwrap();
                 }
                 _ => unreachable!(),
             }

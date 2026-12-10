@@ -7498,6 +7498,9 @@ mod tests {
     fn test_variable_recovery_prune_crash_offsets_end_behind() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
+            // Discard unsynced offsets on reopen so recovery must handle offsets ending behind the
+            // pruned data boundary.
+            context.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
             let cfg = Config {
                 partition: "recovery-prune-offsets-end-behind".into(),
                 items_per_section: NZU64!(10),

@@ -2319,8 +2319,10 @@ mod tests {
                 &replay_context,
                 marshal_ancestry::from_iter([digested(child.clone())]),
             ));
-            assert!(futures::poll!(&mut first).is_pending());
-            started.await.unwrap();
+            select! {
+                _ = &mut first => panic!("replay must wait at the process gate"),
+                result = started => result.unwrap(),
+            }
             let mut second = Box::pin(process_shared(
                 &execution,
                 &app,

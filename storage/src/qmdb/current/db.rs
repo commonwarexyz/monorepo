@@ -2007,6 +2007,8 @@ mod tests {
     /// The floor advances past the durable commit's floor through proportional rewrites of every
     /// key, or with `fixed`, through a fixed policy that replaces or evicts every update.
     async fn prune_dropped_before_log_prune(ctx: deterministic::Context, fixed: bool) {
+        // Discard unsynced data on reopen so recovery relies only on what prune durably synced.
+        ctx.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
         let partition = if fixed {
             "prune-park-fixed"
         } else {
