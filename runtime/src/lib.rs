@@ -7,9 +7,10 @@
 //! pool drives its tasks and I/O together on its own ring, and the first runs
 //! on the calling thread. The `mimalloc` feature exports mimalloc's allocator
 //! statistics as runtime metrics when the process's global allocator is
-//! `commonware_allocator::mimalloc::MiMalloc`. For testing and simulation, the
-//! `deterministic` module provides a runtime that allows for deterministic
-//! execution of tasks (given a fixed seed).
+//! `commonware_allocator::mimalloc::MiMalloc`, and the `bcmalloc` feature does
+//! the same for `commonware_allocator::bcmalloc::Bcmalloc`. For testing and
+//! simulation, the `deterministic` module provides a runtime that allows for
+//! deterministic execution of tasks (given a fixed seed).
 //!
 //! # Terminology
 //!

@@ -1,8 +1,12 @@
+#[commonware_macros::stability(ALPHA)]
+use crate::IoBufsMut;
 use crate::{
     Blob, Buf, Error, Handle, IoBufs, ReadOptions, WriteOptions,
     buffer::{SyncState, tip::Buffer},
 };
 use std::num::NonZeroUsize;
+#[commonware_macros::stability(ALPHA)]
+use std::sync::Arc;
 
 /// A writer that buffers the raw content of a [Blob] to optimize the performance of appending or
 /// updating data.
@@ -68,6 +72,72 @@ pub struct Write<B: Blob> {
 
     /// Durability state for plain writes and range-sync writes.
     sync_state: SyncState,
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<B: Blob> Write<Arc<B>> {
+    /// Captures a [Snapshot] of the logical bytes without writing to the blob.
+    ///
+    /// Returns `None` while bytes are buffered, since the blob does not hold them yet. A started
+    /// sync does not prevent capture.
+    pub fn try_snapshot(&self) -> Option<Snapshot<B>> {
+        self.buffer.is_empty().then(|| Snapshot {
+            blob: Arc::clone(&self.blob),
+            size: self.buffer.size(),
+        })
+    }
+}
+
+/// A read-only view of a fixed prefix of a [Blob].
+///
+/// Reads past the prefix fail, whatever the blob holds beyond it. The view keeps the blob open
+/// until every clone drops.
+#[commonware_macros::stability(ALPHA)]
+pub struct Snapshot<B: Blob> {
+    blob: Arc<B>,
+    size: u64,
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<B: Blob> Clone for Snapshot<B> {
+    fn clone(&self) -> Self {
+        Self {
+            blob: Arc::clone(&self.blob),
+            size: self.size,
+        }
+    }
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<B: Blob> Snapshot<B> {
+    /// Creates a view of the first `size` bytes of `blob`.
+    ///
+    /// The caller keeps those bytes unchanged while the view reads them.
+    pub const fn new(blob: Arc<B>, size: u64) -> Self {
+        Self { blob, size }
+    }
+
+    /// Returns the number of bytes in the view.
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Reads exactly `len` bytes at `offset`, failing with [Error::BlobInsufficientLength] if
+    /// any of them lies past the view.
+    pub async fn read_at(
+        &self,
+        offset: u64,
+        len: usize,
+        options: ReadOptions,
+    ) -> Result<IoBufsMut, Error> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(Error::OffsetOverflow)?;
+        if end > self.size {
+            return Err(Error::BlobInsufficientLength);
+        }
+        self.blob.read_at(offset, len, options).await
+    }
 }
 
 impl<B: Blob> Write<B> {

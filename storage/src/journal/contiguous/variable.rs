@@ -3,6 +3,13 @@
 //! The data blobs are the source of truth. The offsets journal provides indexed access and records
 //! the preferred recovery point for replaying data to rebuild offset entries.
 //!
+//! # Prefetching
+//!
+//! Each call to [`Contiguous::prefetch`] has a page budget of half the page cache's Main capacity
+//! (rounded down, with a minimum of one page). Frame and offset pages share that budget. Frames
+//! whose offsets are already available go first. The journal skips ranges that exceed the budget
+//! and logs a warning if it skips pages.
+//!
 //! # Durability
 //!
 //! Data blobs follow the same rollover pipeline as the fixed journal: filling the tail seals it
@@ -28,17 +35,23 @@ use crate::{
     },
 };
 use bytes::{Bytes, BytesMut};
-use commonware_codec::{Buf, Codec, CodecShared, Copying, Viewing, varint::MAX_U32_VARINT_SIZE};
+use commonware_codec::{
+    Buf, Codec, CodecShared, Copying, DecodeExt, Viewing, varint::MAX_U32_VARINT_SIZE,
+};
 use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as RBlob, Buf as _, Handle, IoBuf, ReadOptions,
-    buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay},
+    buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay, Sealed},
 };
 use commonware_utils::{MAX_ALLOCATION_BYTES, futures::try_join_all};
-use futures::{FutureExt as _, Stream, future::try_join};
+use futures::{
+    FutureExt as _, Stream,
+    future::{join_all, try_join},
+};
 #[cfg(test)]
 use std::future::pending;
 use std::{
+    borrow::Borrow,
     collections::BTreeMap,
     iter::once,
     marker::PhantomData,
@@ -246,6 +259,10 @@ struct ReplayState<'a, B: RBlob, V: Codec> {
     pos: u64,
     /// Exclusive end position within this blob.
     end_pos: u64,
+    /// Items in the last batch this state yielded, used to size the next batch.
+    last_items: usize,
+    /// Encoded size in bytes of the last batch this state yielded, or zero before the first.
+    last_bytes: u64,
     /// Byte offset of the next frame in this blob.
     offset: u64,
     /// Codec configuration for decoded items.
@@ -265,7 +282,19 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
         }
 
         let start = self.pos;
-        let mut items = Vec::new();
+
+        // A blob's items are of similar sizes, so a batch starts with room for as many as the
+        // previous batch's items would number in a full budget, and a sixteenth more for batches
+        // that vary a little, rather than growing as it fills. The count rounds up because a
+        // batch ends with the frame that reaches the budget.
+        let left = usize::try_from(self.end_pos - self.pos).unwrap_or(usize::MAX);
+        let expected = if self.last_bytes == 0 {
+            0
+        } else {
+            let scaled = self.last_items as u128 * u128::from(self.budget);
+            usize::try_from(scaled.div_ceil(u128::from(self.last_bytes))).unwrap_or(usize::MAX)
+        };
+        let mut items = Vec::with_capacity(expected.saturating_add(expected / 16).min(left));
         let start_offset = self.offset;
         loop {
             if self.pos == self.end_pos {
@@ -274,8 +303,8 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
 
             // Awaiting a refill costs about as much as decoding an item, so refill only when the
             // header is not already buffered. A short read before a frame header is corruption
-            // for replay, since bounds and offsets say this item exists, so EOF here means the
-            // data blob is shorter than expected.
+            // for replay, since bounds and offsets say this item exists, so running out of bytes
+            // here means the data blob is shorter than the offsets say.
             let buffered = if self.replay.remaining() < MAX_U32_VARINT_SIZE {
                 self.replay.ensure(MAX_U32_VARINT_SIZE).await
             } else {
@@ -372,6 +401,8 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
             }
         }
 
+        self.last_items = items.len();
+        self.last_bytes = self.offset - start_offset;
         Some((
             Decoded {
                 batch: Batch { start, items },
@@ -503,7 +534,187 @@ pub struct Reader<'a, E: Context, V: Codec> {
     metrics: Arc<Metrics<E>>,
 }
 
+/// The share of a prefetch's remaining page budget its offset pages may use together, as a
+/// divisor, so the frames they resolve keep the rest.
+const OFFSETS_SHARE: usize = 2;
+
+/// The frames a prefetch warms: every frame position interleaved with its same-blob successor,
+/// and the immutable views of the data blobs holding them.
+struct PrefetchFrames<B: RBlob> {
+    /// Frame positions and their same-blob successors, strictly increasing.
+    lookups: Vec<u64>,
+    /// Each frame's index in `lookups`.
+    frames: Vec<usize>,
+    /// The data blobs holding frames, ascending, with their immutable views.
+    blobs: Vec<(u64, Sealed<B>)>,
+    items_per_blob: u64,
+    /// The journal's size. The frame before it ends at the end of its blob.
+    size: u64,
+    /// Where the frame reads are recorded.
+    metrics: super::metrics::PrefetchMetrics,
+}
+
+impl<B: RBlob> PrefetchFrames<B> {
+    /// The byte range of the frame at `idx` in `lookups`, in a blob of `blob_size` bytes, once
+    /// `offsets` resolves both of its ends.
+    fn range(&self, offsets: &[Option<u64>], idx: usize, blob_size: u64) -> Option<(u64, u64)> {
+        let start = offsets[idx]?;
+        let next = self.lookups[idx] + 1;
+        // Unless the frame ends its blob or the journal, its successor follows it in `lookups`.
+        let end = if next.is_multiple_of(self.items_per_blob) || next == self.size {
+            blob_size
+        } else {
+            assert_eq!(self.lookups[idx + 1], next);
+            offsets[idx + 1]?
+        };
+        Some((start, end.checked_sub(start)?))
+    }
+
+    /// Collect the frames not yet `warmed` whose ranges `offsets` resolves, as far as `budget`
+    /// allows, marking them warmed.
+    fn warm(
+        &self,
+        offsets: &[Option<u64>],
+        warmed: &mut [bool],
+        budget: &mut super::blobs::Budget,
+    ) -> super::blobs::Warm<B> {
+        let mut warm = super::blobs::Warm::new(self.metrics.clone());
+        let (mut frames, mut warmed) = (self.frames.as_slice(), warmed);
+        for (blob, view) in &self.blobs {
+            let count = frames.partition_point(|&idx| {
+                position_to_blob(self.lookups[idx], self.items_per_blob) == *blob
+            });
+            let (group, rest) = frames.split_at(count);
+            let (flags, rest_flags) = std::mem::take(&mut warmed).split_at_mut(count);
+            (frames, warmed) = (rest, rest_flags);
+            let blob_size = view.size();
+            let ranges = group.iter().zip(flags).filter_map(|(&idx, warmed)| {
+                if *warmed {
+                    return None;
+                }
+                let range = self.range(offsets, idx, blob_size)?;
+                *warmed = true;
+                Some(range)
+            });
+            warm.push(view.clone(), ranges, budget);
+        }
+        warm
+    }
+}
+
 impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
+    /// See [Contiguous::prefetch].
+    ///
+    /// Reads each frame's offset and its same-blob successor's offset from the offsets journal
+    /// (through the page cache), then the pages covering the frames. Frames whose offsets are
+    /// cached are warmed while the other offsets are read. Offset pages are warmed like frame
+    /// pages, so both get the same best-effort residency (see [Sealed::warm]). A blob's last frame
+    /// ends at the end of its blob. Bytes still in the tail's write buffer are skipped.
+    ///
+    /// The page budget goes first to frames whose offsets are cached, ahead of lower positions
+    /// that still need an offset read. The offset pages may then use half of what remains, and
+    /// the frames they resolve the rest. An offset whose page the budget skips is not read, so its
+    /// frame is skipped too.
+    pub(super) fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<E, V> {
+        let items_per_blob = self.items_per_blob.get();
+        let Range { start, end } = super::within(positions, &self.bounds);
+        let mut plan = PrefetchFrames {
+            lookups: Vec::with_capacity(2 * (end - start)),
+            frames: Vec::with_capacity(end - start),
+            blobs: Vec::new(),
+            items_per_blob,
+            size: self.bounds.end,
+            metrics: self.metrics.prefetch.clone(),
+        };
+        for &position in &positions[start..end] {
+            let blob = position_to_blob(position, items_per_blob);
+            if plan.blobs.last().map(|&(last, _)| last) != Some(blob) {
+                let Some(view) = self.data.immutable(blob) else {
+                    continue;
+                };
+                plan.blobs.push((blob, view));
+            }
+            if plan.lookups.last() != Some(&position) {
+                plan.lookups.push(position);
+            }
+            plan.frames.push(plan.lookups.len() - 1);
+            let next = position + 1;
+            if !next.is_multiple_of(items_per_blob) && next < self.bounds.end {
+                plan.lookups.push(next);
+            }
+        }
+
+        // Resolve the offsets the cache or write buffer holds now. The offsets journal's
+        // immutable views supply the rest below.
+        let (mut offsets, _) = self.offsets.probe_uncounted(&plan.lookups);
+        let offset_runs = self.offsets.immutable_runs(&plan.lookups);
+        let offset_metrics = self.offsets.prefetch_metrics();
+
+        async move {
+            let mut budget = super::blobs::Budget::default();
+
+            // Warm the frames whose offsets are resolved while reading the others.
+            let mut warmed = vec![false; plan.frames.len()];
+            let early = plan.warm(&offsets, &mut warmed, &mut budget).run();
+
+            // Warm the pages of every offset in an immutable view, resolved or not, within a share
+            // of the budget that leaves the rest to the frames they resolve, then resolve the
+            // missing offsets from the cache and warm those frames. An offset whose page the
+            // budget skipped stays unresolved, so its frame is skipped too.
+            let late = async {
+                let offset_size = fixed::Inner::<E, u64>::CHUNK_SIZE;
+                let item_size = offset_size.get() as u64;
+                let lookups = &plan.lookups;
+                let mut share = None;
+                let mut runs = Vec::with_capacity(offset_runs.len());
+                for (run, blob, first) in offset_runs {
+                    let share = share.get_or_insert_with(|| budget.reserve(&blob, OFFSETS_SHARE));
+                    let ranges = lookups[run.clone()]
+                        .iter()
+                        .map(|&pos| ((pos - first).saturating_mul(item_size), item_size));
+                    let ranges = budget.admit_within(&blob, ranges, share);
+                    runs.push((run, blob, first, ranges));
+                }
+                let warms = runs.iter().map(|(_, blob, _, ranges)| blob.warm(ranges));
+                for result in join_all(warms).await {
+                    offset_metrics.record(result);
+                }
+                for (run, blob, first, _) in &runs {
+                    // Only offsets the view holds entirely can be read from it.
+                    let written = first.saturating_add(blob.size() / item_size);
+                    let missing: Vec<usize> = run
+                        .clone()
+                        .filter(|&idx| offsets[idx].is_none() && lookups[idx] < written)
+                        .collect();
+                    let items: Vec<u64> = missing
+                        .iter()
+                        .map(|&idx| (lookups[idx] - first) * item_size)
+                        .collect();
+                    let mut buf = vec![0u8; items.len() * offset_size.get()];
+                    let mut uncached = blob
+                        .try_read_many_sync_into(&mut buf, &items, offset_size)
+                        .into_iter()
+                        .peekable();
+                    for (at, (idx, item)) in missing
+                        .into_iter()
+                        .zip(buf.chunks(offset_size.get()))
+                        .enumerate()
+                    {
+                        if uncached.next_if_eq(&at).is_none() {
+                            offsets[idx] = <u64 as DecodeExt<()>>::decode(Copying(item)).ok();
+                        }
+                    }
+                }
+                plan.warm(&offsets, &mut warmed, &mut budget).run().await;
+                budget.finish();
+            };
+            futures::join!(early, late);
+        }
+    }
+
     /// Validate a position to be read: must lie within `bounds`.
     const fn validate_readable(&self, position: u64) -> Result<(), Error> {
         if position >= self.bounds.end {
@@ -554,7 +765,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         })
     }
 
-    /// Build one replay state for each data blob touched by `range`.
+    /// Build one replay state for each data blob touched by `range`. Each state reads no page of
+    /// its blob past the one that holds the end of `range`'s last frame there.
     async fn replay_states(
         &self,
         range: Range<u64>,
@@ -583,12 +795,42 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
             let end_blob = position_to_blob(range.end - 1, items_per_blob);
             let start_offset = self.offsets.read(start_pos).await?;
 
+            // The range's last frame ends where the next frame in its blob starts. A range that
+            // ends with its blob, or with the journal, has no such frame, and its last blob is
+            // replayed to the end.
+            let end_offset = match self.next_in_blob(range.end - 1) {
+                Some(next) => {
+                    // Within a blob, a consistent journal's offsets strictly increase with
+                    // position, so the range's frames in its last blob end past where they start.
+                    // Reject any other offset as corruption rather than replay an empty range and
+                    // report the data blob short.
+                    let end_offset = self.offsets.read(next).await?;
+                    let first = if start_blob == end_blob {
+                        start_offset
+                    } else {
+                        0
+                    };
+                    if end_offset <= first {
+                        return Err(Error::Corruption(format!(
+                            "inconsistent offsets in blob {end_blob} at position {next}"
+                        )));
+                    }
+                    end_offset
+                }
+                None => u64::MAX,
+            };
+
             for blob in start_blob..=end_blob {
                 let blob_handle = self
                     .data
                     .get(blob)
                     .expect("positions in bounds map to a retained blob");
                 let offset = if blob == start_blob { start_offset } else { 0 };
+                let end = if blob == end_blob {
+                    end_offset
+                } else {
+                    u64::MAX
+                };
 
                 let first_pos = if blob == start_blob {
                     start_pos
@@ -601,10 +843,12 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                 // points and cannot borrow `self`.
                 states.push(ReplayState::<E::Blob, V> {
                     blob,
-                    replay: blob_handle.replay_from(offset, buffer, read_options)?,
+                    replay: blob_handle.replay_range(offset..end, buffer, read_options)?,
                     budget: buffer.get() as u64,
                     pos: first_pos,
                     end_pos,
+                    last_items: 0,
+                    last_bytes: 0,
                     offset,
                     codec_config: self.codec_config.clone(),
                     compressed: self.compressed,
@@ -618,16 +862,17 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
     /// Validate a batched-read request: non-empty `positions` must be strictly increasing and
     /// fall within `bounds`.
-    fn validate_read_many(&self, positions: &[u64]) -> Result<(), Error> {
-        if positions[0] < self.bounds.start {
-            return Err(Error::ItemPruned(positions[0]));
+    fn validate_read_many(&self, positions: &[impl Borrow<u64>]) -> Result<(), Error> {
+        let first_position = *positions[0].borrow();
+        if first_position < self.bounds.start {
+            return Err(Error::ItemPruned(first_position));
         }
-        let last_position = *positions.last().expect("positions is not empty");
+        let last_position = *positions.last().expect("positions is not empty").borrow();
         if last_position >= self.bounds.end {
             return Err(Error::ItemOutOfRange(last_position));
         }
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
         Ok(())
@@ -644,7 +889,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     /// Unknown ranges are skipped. Inconsistent ranges leave the batch for completion.
     fn cached_frame_extents(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64>],
         lookups: &[u64],
         offsets: &[Option<u64>],
     ) -> Vec<(usize, u64, usize)> {
@@ -654,7 +899,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         let mut blob = None;
         let items_per_blob = self.items_per_blob.get();
         let mut previous_end = 0;
-        for (idx, &position) in positions.iter().enumerate() {
+        for (idx, position) in positions.iter().enumerate() {
+            let position = *position.borrow();
             while lookups[lookup_idx] != position {
                 lookup_idx += 1;
             }
@@ -707,7 +953,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     /// by its same-blob successor if it has one.
     fn read_many_sync_pass(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64>],
         out: &mut [Option<V>],
     ) -> (Vec<u64>, Vec<Option<u64>>) {
         if positions.is_empty() {
@@ -720,7 +966,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // looks up every offset these extents need.
         let items_per_blob = self.items_per_blob.get();
         let mut lookups: Vec<u64> = Vec::with_capacity(positions.len() * 2);
-        for &position in positions {
+        for position in positions {
+            let position = *position.borrow();
             if lookups.last() != Some(&position) {
                 lookups.push(position);
             }
@@ -736,10 +983,12 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // Serve the resolved extents with one batched cache read per data blob.
         let mut group_start = 0;
         while group_start < extents.len() {
-            let blob_num = position_to_blob(positions[extents[group_start].0], items_per_blob);
+            let blob_num =
+                position_to_blob(*positions[extents[group_start].0].borrow(), items_per_blob);
             let mut group_end = group_start + 1;
             while group_end < extents.len()
-                && position_to_blob(positions[extents[group_end].0], items_per_blob) == blob_num
+                && position_to_blob(*positions[extents[group_end].0].borrow(), items_per_blob)
+                    == blob_num
             {
                 group_end += 1;
             }
@@ -749,13 +998,29 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
             let Some(blob) = self.data.get(blob_num) else {
                 continue;
             };
-            ranges.clear();
-            ranges.extend(group.iter().map(|&(_, offset, len)| (offset, len)));
-            let Some(total) = read_buffer_len(ranges.iter().map(|&(_, len)| len)) else {
+
+            // Frames of consecutive positions are byte-adjacent, so each run of them is read as
+            // one range, which leaves the buffer laid out as reading them one by one would. If any
+            // range misses, read the group frame by frame instead, so a partly cached run still
+            // serves its cached frames. Either way, misses are reported per frame. Bounding the
+            // total first also bounds every merged length.
+            let Some(total) = read_buffer_len(group.iter().map(|&(_, _, len)| len)) else {
                 continue;
             };
+            ranges.clear();
+            for &(_, offset, len) in group {
+                match ranges.last_mut() {
+                    Some((start, merged)) if *start + *merged as u64 == offset => *merged += len,
+                    _ => ranges.push((offset, len)),
+                }
+            }
             buf.resize(total, 0);
-            let missed = blob.try_read_ranges_sync_into(&mut buf, &ranges);
+            let mut missed = blob.try_read_ranges_sync_into(&mut buf, &ranges);
+            if !missed.is_empty() && ranges.len() < group.len() {
+                ranges.clear();
+                ranges.extend(group.iter().map(|&(_, offset, len)| (offset, len)));
+                missed = blob.try_read_ranges_sync_into(&mut buf, &ranges);
+            }
             with_bytes(&mut buf, |bytes| {
                 let mut missed = missed.into_iter().peekable();
                 let mut frames = Viewing::new(bytes);
@@ -788,7 +1053,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
     /// Run the sync pass over strictly increasing `positions`, returning one item slot per
     /// position and the misses.
-    fn probe_parts(&self, positions: &[u64]) -> (Vec<Option<V>>, Vec<Miss>) {
+    fn probe_parts(&self, positions: &[impl Borrow<u64>]) -> (Vec<Option<V>>, Vec<Miss>) {
         let mut items: Vec<Option<V>> = (0..positions.len()).map(|_| None).collect();
         let (lookups, offsets) = self.read_many_sync_pass(positions, &mut items);
 
@@ -796,7 +1061,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // only looks up the rest.
         let mut lookup_idx = 0;
         let mut misses = Vec::new();
-        for (idx, &position) in positions.iter().enumerate() {
+        for (idx, position) in positions.iter().enumerate() {
+            let position = *position.borrow();
             if items[idx].is_some() {
                 continue;
             }
@@ -999,8 +1265,15 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
     }
 }
 
-impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
+impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
     type Item = V;
+
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, V> {
+        Reader::prefetch(self, positions)
+    }
 
     fn bounds(&self) -> Range<u64> {
         self.bounds.clone()
@@ -1037,7 +1310,7 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         Ok(item)
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<V>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -1057,9 +1330,9 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         Some(item)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<V>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<V>> {
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
         let mut items: Vec<Option<V>> = (0..positions.len()).map(|_| None).collect();
@@ -2547,7 +2820,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         self.0.reader().read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<V>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
         self.0.reader().read_many(positions).await
     }
 
@@ -2555,8 +2828,12 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         self.0.reader().try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<V>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<V>> {
         self.0.reader().try_read_many_sync(positions)
+    }
+
+    fn prefetch(&self, positions: &[u64]) -> impl Future<Output = ()> + Send + 'static + use<E, V> {
+        self.0.reader().prefetch(positions)
     }
 
     async fn replay(
@@ -2884,6 +3161,247 @@ mod tests {
             write_buffer: NZUsize!(1),
             replay_buffer: NZUsize!(256),
         }
+    }
+
+    #[test_traced]
+    fn test_variable_prefetch_counts_each_failed_offsets_blob_once() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+            let cfg = Config {
+                partition: "prefetch-failures".into(),
+                items_per_section: NZU64!(100),
+                compression: None,
+                codec_config: ((..=4096).into(), ()),
+                page_cache: cache.clone(),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let mut journal = Journal::<_, Vec<u8>>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..250u32 {
+                (journal, _) = journal.append(&vec![i as u8; 20]).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // With every blob read failing, a prefetch of frames in two sealed blobs fails once
+            // for each offsets blob it reads, and warms no frame.
+            cache.clear();
+            *context.storage_fault_config().write() = deterministic::FaultConfig {
+                read_rate: Some(probability!(1.0)),
+                ..Default::default()
+            };
+            journal.prefetch(&[1, 150]).await;
+            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            let failures: u64 = context
+                .encode()
+                .lines()
+                .filter(|l| l.contains("prefetch_failures") && !l.starts_with('#'))
+                .map(|l| l.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+                .sum();
+            assert_eq!(failures, 2);
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_prefetch_warms_sealed_frames() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+            let cfg = Config {
+                partition: "prefetch".into(),
+                items_per_section: NZU64!(10),
+                compression: None,
+                codec_config: ((..=4096).into(), ()),
+                page_cache: cache.clone(),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+
+            // Frames of varying length span page boundaries in two sealed blobs and the tail.
+            let items: Vec<Vec<u8>> = (0..25u8).map(|i| vec![i; 40 + 37 * i as usize]).collect();
+            let mut journal = Journal::<_, Vec<u8>>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for item in &items {
+                (journal, _) = journal.append(item).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // Prefetching serves later reads from the cache, in sealed blobs (including each
+            // blob's last frame) and in the tail's written pages. Bytes still buffered are served
+            // from memory.
+            let positions = [0, 3, 9, 10, 19, 21, 24];
+            cache.clear();
+            let cold = journal.try_read_many_sync(&positions);
+            assert!(cold[..6].iter().all(Option::is_none));
+            journal.prefetch(&positions).await;
+            let served = journal.try_read_many_sync(&positions);
+            for (&pos, item) in positions.iter().zip(&served) {
+                assert_eq!(item.as_ref(), Some(&items[pos as usize]), "pos={pos}");
+            }
+
+            // Prefetch reads are counted, by the data journal and its offsets journal, and a
+            // prefetch of cached frames reads nothing.
+            let prefetched = || {
+                context
+                    .encode()
+                    .lines()
+                    .filter(|l| l.contains("prefetched_pages") && !l.starts_with('#'))
+                    .map(|l| l.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+                    .sum::<u64>()
+            };
+            let read = prefetched();
+            assert!(read > 0);
+            journal.prefetch(&positions).await;
+            assert_eq!(prefetched(), read);
+
+            // A prefetch outlives a prune that removes the blob it reads.
+            cache.clear();
+            let pending = journal.prefetch(&[1, 2]);
+            let (journal, pruned) = journal.prune(10).await.unwrap();
+            assert!(pruned);
+            pending.await;
+            assert_eq!(journal.read(12).await.unwrap(), items[12]);
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_prefetch_caps_offsets_across_offsets_blobs() {
+        deterministic::Runner::default().start(|context| async move {
+            // A 50-page cache gives each prefetch a budget of half of Main's 45 pages, of which
+            // the offsets may use half (11 pages).
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(50));
+            let cfg = Config {
+                partition: "prefetch-offsets-share".into(),
+                items_per_section: NZU64!(50),
+                compression: None,
+                codec_config: ((..=64).into(), ()),
+                page_cache: cache.clone(),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let mut journal = Journal::<_, Vec<u8>>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..2000u64 {
+                (journal, _) = journal.append(&vec![i as u8; 10]).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // A cold, truncated prefetch of frames spread over many offsets blobs reads at most
+            // the offsets' share of offset pages, and still warms its lowest frames.
+            cache.clear();
+            let positions: Vec<u64> = (0..150).map(|i| 13 * i).collect();
+            journal.prefetch(&positions).await;
+            let pages = |prefix: &str| -> u64 {
+                context
+                    .encode()
+                    .lines()
+                    .filter(|l| l.starts_with(prefix))
+                    .map(|l| l.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+                    .sum()
+            };
+            let offsets = pages("journal_offsets_prefetched_pages");
+            let frames = pages("journal_prefetched_pages");
+            assert!(offsets <= 11, "offsets={offsets} frames={frames}");
+            assert!(offsets + frames <= 22, "offsets={offsets} frames={frames}");
+            assert!(journal.try_read_many_sync(&positions)[0].is_some());
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_prefetch_shares_its_budget_across_offsets_and_frames() {
+        deterministic::Runner::default().start(|context| async move {
+            // A 50-page cache gives each prefetch a budget of half of Main's 45 pages.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(50));
+            let cfg = Config {
+                partition: "prefetch-budget".into(),
+                items_per_section: NZU64!(1000),
+                compression: None,
+                codec_config: ((..=64).into(), ()),
+                page_cache: cache.clone(),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let mut journal = Journal::<_, Vec<u8>>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..2000u64 {
+                (journal, _) = journal.append(&vec![i as u8; 10]).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // A cold prefetch of frames needing far more offset and frame pages than its budget
+            // reads at most the budget across both journals, and skips the rest.
+            cache.clear();
+            let positions: Vec<u64> = (0..60).map(|i| 13 * i).collect();
+            journal.prefetch(&positions).await;
+            let read: u64 = context
+                .encode()
+                .lines()
+                .filter(|l| l.contains("prefetched_pages") && !l.starts_with('#'))
+                .map(|l| l.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+                .sum();
+            assert!(read > 0 && read <= 22, "read={read}");
+            let served = journal.try_read_many_sync(&positions);
+            assert!(served[0].is_some());
+            assert!(served[40..].iter().all(Option::is_none));
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_prefetch_survives_full_cache() {
+        deterministic::Runner::default().start(|context| async move {
+            // A 50-page cache admits demand-read pages through a 5-page probation queue.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(50));
+            let cfg = Config {
+                partition: "prefetch-full".into(),
+                items_per_section: NZU64!(1000),
+                compression: None,
+                codec_config: ((..=64).into(), ()),
+                page_cache: cache.clone(),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let items: Vec<Vec<u8>> = (0..800u64).map(|i| vec![i as u8; 10]).collect();
+            let mut journal = Journal::<_, Vec<u8>>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for item in &items {
+                (journal, _) = journal.append(item).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // Fill the cache with other pages.
+            let filler: Vec<u64> = (0..400).collect();
+            journal.read_many(&filler).await.unwrap();
+
+            // Prefetched frames whose offsets span 8 offset pages, more than the probation queue
+            // holds, and whose offset and frame pages together fit in the prefetch budget (half of
+            // Main's 45 pages), are all served from the cache.
+            let positions: Vec<u64> = (0..8).map(|i| 500 + 13 * i).collect();
+            assert!(
+                journal
+                    .try_read_many_sync(&positions)
+                    .iter()
+                    .all(Option::is_none)
+            );
+            journal.prefetch(&positions).await;
+            let served = journal.try_read_many_sync(&positions);
+            for (&pos, item) in positions.iter().zip(&served) {
+                assert_eq!(item.as_ref(), Some(&items[pos as usize]), "pos={pos}");
+            }
+
+            journal.destroy().await.unwrap();
+        });
     }
 
     #[test]
@@ -4975,6 +5493,49 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_variable_probe_serves_cached_part_of_a_run() {
+        // Only the data page holding item 0 is cached, so a run of consecutive frames is partly
+        // cached. Probing the run serves exactly the frames probing each alone serves.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cache = CacheRef::new(LARGE_PAGE_SIZE, NZUsize!(64));
+            let cfg = Config {
+                partition: "probe-run".into(),
+                items_per_section: NZU64!(64),
+                compression: None,
+                codec_config: (),
+                page_cache: cache.clone(),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let items = (0..40)
+                .map(|i| FixedBytes::new([i as u8; 300]))
+                .collect::<Vec<_>>();
+            let mut journal = Journal::<_, FixedBytes<300>>::init(context.child("j"), cfg)
+                .await
+                .unwrap();
+            (journal, _) = journal.append_many(Many::Flat(&items)).await.unwrap();
+            journal = journal.sync().await.unwrap();
+
+            let (journal, reader) = journal.snapshot().await.unwrap();
+            cache.clear();
+            assert_eq!(reader.read(0).await.unwrap(), items[0]);
+            let positions: Vec<u64> = (0..30).collect();
+            let batched = reader.try_read_many_sync(&positions);
+            let alone: Vec<_> = positions
+                .iter()
+                .map(|&position| reader.try_read_many_sync(&[position]).remove(0))
+                .collect();
+            assert_eq!(batched, alone);
+            assert_eq!(batched[0].as_ref(), Some(&items[0]));
+            assert!(batched.iter().any(Option::is_none));
+            drop(reader);
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
     #[should_panic(expected = "positions must be strictly increasing")]
     fn test_variable_read_many_rejects_unsorted_positions() {
         let executor = deterministic::Runner::default();
@@ -5988,6 +6549,249 @@ mod tests {
         });
     }
 
+    /// A replay of part of a journal reads the pages that hold that part and none after them,
+    /// however large its buffer.
+    #[test_traced]
+    fn test_variable_replay_reads_only_its_range() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Two blobs of 1,000 frames each, written and reopened so that the replay reads
+            // every page from storage.
+            let cfg = Config {
+                partition: "replay-reads".into(),
+                items_per_section: NZU64!(1000),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(PAGE_SIZE, NZUsize!(4)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let mut journal = Journal::<_, u64>::init(context.child("writer"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..2000u64 {
+                (journal, _) = journal.append(&(i * 100)).await.unwrap();
+            }
+            drop(journal.sync().await.unwrap());
+            let journal = Journal::<_, u64>::init(context.child("reader"), cfg)
+                .await
+                .unwrap();
+
+            // The stored data pages that hold frames `[start, end)` of one blob. A frame is a
+            // length byte and the eight bytes of its item. A blob's frames end inside a page,
+            // which is held in memory and never read.
+            const FRAME: u64 = 9;
+            let page = PAGE_SIZE.get() as u64;
+            let physical_page = page + commonware_runtime::buffer::paged::CHECKSUM_SIZE;
+            let stored = 1000 * FRAME / page;
+            let pages = |start: u64, end: u64| {
+                (end * FRAME).div_ceil(page).min(stored) - start * FRAME / page
+            };
+
+            // The offsets pages that hold the eight-byte entry of position `pos`.
+            let entry = |pos: u64| {
+                let at = pos % 1000 * 8;
+                (at + 8).div_ceil(page) - at / page
+            };
+
+            // Ranges inside a blob, up to the end of a blob, and across two blobs. A replay
+            // also looks up where its first frame starts and, unless its range ends with a
+            // blob, where its last one ends.
+            for (range, data_pages, lookup_pages) in [
+                (100..110u64, pages(100, 110), entry(100) + entry(110)),
+                (990..1000, pages(990, 1000), entry(990)),
+                (
+                    995..1010,
+                    pages(995, 1000) + pages(0, 10),
+                    entry(995) + entry(1010),
+                ),
+            ] {
+                let before = context.encode();
+                {
+                    let stream = replay_items(
+                        &journal,
+                        range.clone(),
+                        NZUsize!(1 << 16),
+                        ReadOptions::DONT_CACHE,
+                    )
+                    .await
+                    .unwrap();
+                    futures::pin_mut!(stream);
+                    for i in range.clone() {
+                        let (pos, item) = stream.next().await.unwrap().unwrap();
+                        assert_eq!(pos, i);
+                        assert_eq!(item, i * 100);
+                    }
+                    assert!(stream.next().await.is_none());
+                }
+                let after = context.encode();
+                let read =
+                    counter(&after, "storage_read_bytes") - counter(&before, "storage_read_bytes");
+
+                // Every data page is read. An offsets page may already be cached.
+                assert!(
+                    read >= data_pages * physical_page
+                        && read <= (data_pages + lookup_pages) * physical_page,
+                    "range {range:?} read {read} bytes"
+                );
+            }
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Replay every range of `journal`, whose item at position `i` is `i`, and check that each
+    /// yields exactly its items.
+    async fn check_every_range(journal: &Journal<deterministic::Context, u8>) {
+        let end = journal.bounds().end;
+        for start in 0..=end {
+            for stop in start..=end {
+                let stream =
+                    replay_items(journal, start..stop, NZUsize!(64), ReadOptions::DONT_CACHE)
+                        .await
+                        .unwrap();
+                futures::pin_mut!(stream);
+                for i in start..stop {
+                    let (pos, item) = stream.next().await.unwrap().unwrap();
+                    assert_eq!((pos, item), (i, i as u8), "range {start}..{stop}");
+                }
+                assert!(stream.next().await.is_none(), "range {start}..{stop}");
+            }
+        }
+    }
+
+    /// A replay yields exactly the items of its range wherever the range ends: in the middle of
+    /// a blob before a frame shorter than the widest length prefix, at the end of a blob, and at
+    /// the journal's end inside a partly filled blob. This holds while the last blob holds items
+    /// not yet synced, after a reopen, and with compression.
+    #[test_traced]
+    fn test_variable_replay_of_every_range() {
+        for compression in [None, Some(3)] {
+            let executor = deterministic::Runner::default();
+            executor.start(move |context| async move {
+                // Pages of 16 bytes, so that uncompressed blobs of 20 two-byte frames end inside
+                // their third page.
+                let cfg = Config {
+                    partition: "every-range".into(),
+                    items_per_section: NZU64!(20),
+                    compression,
+                    codec_config: (),
+                    page_cache: CacheRef::new(NZU16!(16), NZUsize!(4)),
+                    write_buffer: NZUsize!(64),
+                    replay_buffer: NZUsize!(64),
+                };
+
+                // Two full blobs and seven items synced, then four more not yet synced.
+                let mut journal = Journal::<_, u8>::init(context.child("first"), cfg.clone())
+                    .await
+                    .unwrap();
+                for i in 0..47u8 {
+                    (journal, _) = journal.append(&i).await.unwrap();
+                }
+                journal = journal.sync().await.unwrap();
+                for i in 47..51u8 {
+                    (journal, _) = journal.append(&i).await.unwrap();
+                }
+                check_every_range(&journal).await;
+
+                // After a reopen, every page but each blob's last partial one is read from
+                // storage.
+                drop(journal.sync().await.unwrap());
+                let journal = Journal::<_, u8>::init(context.child("second"), cfg)
+                    .await
+                    .unwrap();
+                check_every_range(&journal).await;
+                journal.destroy().await.unwrap();
+            });
+        }
+    }
+
+    /// A replay rejects as corruption an offset for the frame after its range that does not lie
+    /// past the range's first frame in that frame's blob, rather than replay nothing and report
+    /// the data blob short.
+    #[test_traced]
+    fn test_variable_replay_rejects_inconsistent_end_offset() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "replay-inconsistent-end".into(),
+                items_per_section: NZU64!(3),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(SMALL_PAGE_SIZE, NZUsize!(16)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let appended = (0..6)
+                .map(|i| FixedBytes::new([i as u8; 300]))
+                .collect::<Vec<_>>();
+            let mut journal = Journal::<_, FixedBytes<300>>::init(context.child("j"), cfg)
+                .await
+                .unwrap();
+            (journal, _) = journal.append_many(Many::Flat(&appended)).await.unwrap();
+            journal = journal.sync().await.unwrap();
+
+            // Pair the real data with an offsets journal of the test's choosing. Frames are 302
+            // bytes and three fill a blob, so the consistent offsets are 0, 302 and 604 in each
+            // blob. A replay of position 0 starts with its blob and ends where position 1 starts.
+            // A replay of position 1 starts 302 bytes into its blob and ends where position 2
+            // starts. A replay of positions 2 and 3 ends in the second blob, where position 4
+            // starts.
+            for (label, offsets, at_start, mid_blob, across_blobs) in [
+                ("consistent", [0, 302, 604, 0, 302, 604], true, true, true),
+                ("at_start", [0, 0, 604, 0, 302, 604], false, true, true),
+                // Position 2's offset lies past its blob's start, so only the comparison with
+                // position 1's offset rejects it.
+                ("mid_blob", [0, 302, 100, 0, 302, 604], true, false, true),
+                ("across_blobs", [0, 302, 604, 0, 0, 604], true, true, false),
+            ] {
+                let offsets_cfg = fixed::Config {
+                    partition: format!("replay-inconsistent-end-{label}"),
+                    items_per_blob: NZU64!(3),
+                    page_cache: CacheRef::new(SMALL_PAGE_SIZE, NZUsize!(16)),
+                    write_buffer: NZUsize!(1024),
+                    replay_buffer: NZUsize!(1024),
+                };
+                let mut offsets_journal =
+                    fixed::Journal::<_, u64>::init(context.child(label), offsets_cfg)
+                        .await
+                        .unwrap();
+                (offsets_journal, _) = offsets_journal
+                    .append_many(Many::Flat(&offsets))
+                    .await
+                    .unwrap();
+                let (_, offsets) = offsets_journal.snapshot().await.unwrap();
+                let reader = Reader::<_, FixedBytes<300>> {
+                    data: journal.0.blobs.reader(),
+                    bounds: 0..6,
+                    offsets,
+                    items_per_blob: NZU64!(3),
+                    codec_config: (),
+                    compressed: false,
+                    metrics: journal.0.metrics.clone(),
+                };
+
+                for (range, consistent) in
+                    [(0..1, at_start), (1..2, mid_blob), (2..4, across_blobs)]
+                {
+                    let states = reader
+                        .replay_states(range.clone(), NZUsize!(1024), ReadOptions::default())
+                        .await;
+                    match states {
+                        Ok(_) => assert!(consistent, "{label} {range:?} was accepted"),
+                        Err(Error::Corruption(message)) => {
+                            assert!(!consistent, "{label} {range:?}: {message}");
+                            assert!(message.contains("inconsistent offsets"), "{message}");
+                        }
+                        Err(err) => panic!("{label} {range:?}: {err}"),
+                    }
+                }
+            }
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
     /// Test replay behavior for variable-length items.
     #[test_traced]
     fn test_variable_replay() {
@@ -6212,11 +7016,13 @@ mod tests {
                     states.push(ReplayState::<_, u64> {
                         blob,
                         replay: Blob::Writer(writer)
-                            .replay_from(0, NZUsize!(1024), ReadOptions::default())
+                            .replay_range(0..u64::MAX, NZUsize!(1024), ReadOptions::default())
                             .unwrap(),
                         budget: 1024,
                         pos: blob * 10,
                         end_pos: (blob + 1) * 10,
+                        last_items: 0,
+                        last_bytes: 0,
                         offset: 0,
                         codec_config: (),
                         compressed: false,
@@ -6245,6 +7051,91 @@ mod tests {
                     Err(Error::Corruption(_))
                 ));
                 assert!(stream.next().await.is_none());
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_replay_batches_start_sized() {
+        // Every frame is a one-byte length and an eight-byte item. A batch ends with the frame
+        // that reaches the budget, so a budget of 33 frames yields batches of 33 and a budget of
+        // 80 bytes yields batches of 9. The first batch of a blob grows as it fills. Each later
+        // batch starts with room for a full batch and a sixteenth more, capped at the items the
+        // blob has left.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "replay-batches-start-sized".into(),
+                items_per_section: NZU64!(100),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(LARGE_PAGE_SIZE, NZUsize!(10)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(4096),
+            };
+            let mut journal = Journal::<_, u64>::init(context.child("journal"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..250u64 {
+                (journal, _) = journal.append(&i).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+            drop(journal);
+
+            let cache = CacheRef::new(LARGE_PAGE_SIZE, NZUsize!(10));
+            let mut writers = Vec::new();
+            for blob_index in 0..3u64 {
+                let (blob, size) = context
+                    .open(&cfg.data_partition(), &blob_index.to_be_bytes())
+                    .await
+                    .unwrap();
+                writers.push(
+                    Writer::new(blob, size, cfg.write_buffer.get(), cache.clone())
+                        .await
+                        .unwrap(),
+                );
+            }
+            for (budget, full) in [(33 * 9, 33usize), (80, 9)] {
+                let mut states = Vec::new();
+                for (blob_index, writer) in writers.iter().enumerate() {
+                    let blob = blob_index as u64;
+                    states.push(ReplayState::<_, u64> {
+                        blob,
+                        replay: Blob::Writer(writer)
+                            .replay_range(0..u64::MAX, NZUsize!(4096), ReadOptions::default())
+                            .unwrap(),
+                        budget,
+                        pos: blob * 100,
+                        end_pos: ((blob + 1) * 100).min(250),
+                        last_items: 0,
+                        last_bytes: 0,
+                        offset: 0,
+                        codec_config: (),
+                        compressed: false,
+                        _marker: PhantomData,
+                    });
+                }
+
+                let stream = crate::journal::contiguous::replay_stream_from_states(states);
+                futures::pin_mut!(stream);
+                let mut next = 0u64;
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.unwrap();
+                    assert_eq!(batch.start, next);
+                    let left = (((batch.start / 100 + 1) * 100).min(250) - batch.start) as usize;
+                    let (len, capacity) = (batch.items.len(), batch.items.capacity());
+                    assert_eq!(len, full.min(left));
+                    if batch.start % 100 == 0 {
+                        assert!(capacity > len);
+                    } else {
+                        assert_eq!(capacity, (full + full / 16).min(left));
+                    }
+                    for (position, item) in batch {
+                        assert_eq!(item, position);
+                        next = position + 1;
+                    }
+                }
+                assert_eq!(next, 250);
             }
         });
     }

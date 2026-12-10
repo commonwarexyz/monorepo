@@ -127,13 +127,13 @@ runs:
         done <<< "$toolchains"
     - name: Install additional Rust toolchain
       if: inputs.additional-toolchain != ''
-      uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
       with:
         toolchain: ${{ steps.toolchains.outputs.additional-toolchain }}
         components: ${{ inputs.additional-components }}
         targets: ${{ inputs.additional-targets }}
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
       with:
         toolchain: ${{ steps.toolchains.outputs.toolchain }}
         components: ${{ inputs.components }}
@@ -190,11 +190,11 @@ runs:
     - name: Setup kache
       id: kache
       if: inputs.rust-cache-enabled == 'true' && inputs.kache-r2-bucket != ''
-      uses: kunobi-ninja/kache-action@1a33fb2ff51be23eb9e87abeae6edb65be78f71c
+      uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
       # A failed setup leaves the job uncached instead of failing it.
       continue-on-error: true
       with:
-        version: v2.0.0
+        version: v2.4.0
         s3-region: auto
         s3-prefix: kache
         s3-bucket: ${{ inputs.kache-r2-bucket }}

@@ -9,6 +9,8 @@ mod tip;
 mod write;
 
 pub use read::Read;
+#[commonware_macros::stability(ALPHA)]
+pub use write::Snapshot;
 pub use write::Write;
 
 /// A shared sync result.
@@ -940,6 +942,44 @@ mod tests {
             let mut reader = Read::new(blob, size, NZUsize!(8));
             let read = reader.read(5).await.unwrap().coalesce();
             assert_eq!(read.as_ref(), b"hello");
+        });
+    }
+
+    #[test_traced]
+    fn test_write_snapshot_waits_for_flush_and_stays_bounded() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (blob, size) = context.open("partition", b"write_snapshot").await.unwrap();
+            let mut writer = Write::new(std::sync::Arc::new(blob), size, NZUsize!(8));
+            writer = writer.write_at(0, b"hello").await.unwrap();
+            assert!(
+                writer.try_snapshot().is_none(),
+                "buffered bytes block a snapshot"
+            );
+            writer = writer.sync().await.unwrap();
+            let snapshot = writer
+                .try_snapshot()
+                .expect("flushed bytes allow a snapshot");
+            assert_eq!(snapshot.size(), 5);
+
+            writer = writer.write_at(5, b"xy").await.unwrap();
+            assert!(writer.try_snapshot().is_none());
+            writer = writer.sync().await.unwrap();
+            let read = snapshot
+                .read_at(0, 5, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            assert_eq!(read.as_ref(), b"hello");
+            assert!(matches!(
+                snapshot.read_at(4, 2, ReadOptions::default()).await,
+                Err(Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                snapshot.read_at(u64::MAX, 1, ReadOptions::default()).await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert_eq!(writer.try_snapshot().unwrap().size(), 7);
         });
     }
 
