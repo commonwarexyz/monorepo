@@ -1243,8 +1243,10 @@ impl<S: Scheme, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
 )))] // ALPHA
 pub mod individual;
 
-#[cfg(test)]
-pub(crate) mod aggregator_tests;
+#[cfg(any(test, feature = "mocks"))]
+#[doc(hidden)]
+#[commonware_macros::stability(ALPHA)]
+pub mod aggregator_tests;
 #[cfg(feature = "mocks")]
 pub mod mocks;
 
