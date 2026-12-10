@@ -1699,9 +1699,9 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         Ok(Self(Box::new(recovery.publish(max_size).await?)))
     }
 
-    /// Initialize a `Journal` in a fully-pruned state at `size`: existing data is cleared and the
-    /// journal behaves as if `size` items were appended then pruned. It is empty (`bounds` is
-    /// `size..size`) and the next `append` writes at position `size`. Used for state sync.
+    /// Initialize an empty `Journal` at `size`: existing data is cleared, `bounds` is
+    /// `size..size`, and the next `append` writes at position `size`. The start is durable, so a
+    /// reopened journal also starts at `size`. Used for state sync.
     ///
     /// # Crash Safety
     /// In the event of a crash during this call, upon restart recovery will ensure the journal is

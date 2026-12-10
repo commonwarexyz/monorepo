@@ -65,7 +65,8 @@
 //! `u64` is almost always out of range. `Read` and `Replay` run twice (`Read` skips the clamped
 //! pass on an empty journal): once with the value clamped into the live range, which must take the
 //! success path, and once with the raw value, which exercises the validation path (`ItemPruned`
-//! below the start, `ItemOutOfRange` past the end). `ReopenAtMost` runs once, usually clamped,
+//! below the start, `ItemOutOfRange` past the end). `ReopenAtMost` runs once, usually clamped into
+//! the retained range, which starts below the live range after a prune inside a section, and
 //! occasionally raw.
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -934,57 +935,58 @@ async fn run_ops<J: FuzzJournal>(
 
             JournalOperation::ReopenAtMost { size } => {
                 let bounds = journal.bounds();
-                if bounds.is_empty() {
-                    journal
-                } else {
-                    // Usually clamp to a valid retained target. Occasionally pass the raw value to
-                    // exercise the validation paths.
-                    let use_raw_target = *size % 8 == 0;
-                    let target = if use_raw_target {
-                        *size
-                    } else {
-                        bounds.start + (*size % (bounds.end - bounds.start + 1))
-                    };
 
-                    // Establish the pre-cap durable image and release its owner before recovery.
-                    let synced = match journal.sync().await {
-                        Ok(journal) => journal,
-                        Err(_) => return,
-                    };
-                    expected.committed(bounds.end);
-                    drop(synced);
-                    match J::init_at_most(ctx.child("capped"), cfg.clone(), target).await {
-                        Ok(journal) => {
-                            assert_eq!(
-                                journal.bounds().end,
-                                target.min(bounds.end),
-                                "bounded initialization landed off its cap"
-                            );
-                            expected.reopened(journal.bounds().end);
-                            journal
-                        }
-                        // Any error ends the cycle. Validation errors reject before
-                        // mutating and are only possible for a raw target, so seeing one for
-                        // a clamped target is a bug. Any other error
-                        // may have interrupted the truncation and lost data above `target`,
-                        // so lower durable_len conservatively.
-                        Err(e @ Error::ItemPruned(_)) => {
-                            assert!(
-                                use_raw_target,
-                                "initialize at clamped retained target {target} (bounds [{}, {})) \
-                                 returned {e:?}",
-                                bounds.start, bounds.end
-                            );
-                            return;
-                        }
-                        Err(err) => {
-                            assert!(
-                                !matches!(err, Error::Corruption(_)),
-                                "initialization reported corruption mid-cycle: {err:?}"
-                            );
-                            expected.initialization_failed(target.min(bounds.end), bounds.end);
-                            return;
-                        }
+                // A reopen starts at the oldest retained position, which a prune inside a section
+                // leaves below the live boundary. Within a cycle the model's pruning floor is
+                // exactly that position.
+                let retained_start = expected.durable_prune;
+
+                // Usually clamp to a valid retained target, which may sit below the live
+                // boundary. Occasionally pass the raw value to exercise the validation paths.
+                let use_raw_target = *size % 8 == 0;
+                let target = if use_raw_target {
+                    *size
+                } else {
+                    retained_start + (*size % (bounds.end - retained_start + 1))
+                };
+
+                // Establish the pre-cap durable image and release its owner before recovery.
+                let synced = match journal.sync().await {
+                    Ok(journal) => journal,
+                    Err(_) => return,
+                };
+                expected.committed(bounds.end);
+                drop(synced);
+                match J::init_at_most(ctx.child("capped"), cfg.clone(), target).await {
+                    Ok(journal) => {
+                        assert_eq!(
+                            journal.bounds(),
+                            retained_start..target.min(bounds.end),
+                            "bounded initialization landed off its retained start or cap"
+                        );
+                        expected.reopened(journal.bounds().end);
+                        journal
+                    }
+                    // Any error ends the cycle. Validation errors reject before mutating, and
+                    // only a target below the retained start is invalid, so seeing one for any
+                    // other target is a bug. Any other error may have interrupted the truncation
+                    // and lost data above `target`, so lower durable_len conservatively.
+                    Err(e @ Error::ItemPruned(_)) => {
+                        assert!(
+                            target < retained_start,
+                            "initialize at retained target {target} (retained [{retained_start}, \
+                             {})) returned {e:?}",
+                            bounds.end
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        assert!(
+                            !matches!(err, Error::Corruption(_)),
+                            "initialization reported corruption mid-cycle: {err:?}"
+                        );
+                        expected.initialization_failed(target.min(bounds.end), bounds.end);
+                        return;
                     }
                 }
             }
@@ -1508,6 +1510,81 @@ mod tests {
                 retention_rate: probability!(0.5),
                 mode: deterministic::PartialWriteMode::Prefix,
             },
+        );
+    }
+
+    /// A bounded reopen accepts every cap from the oldest retained position, including caps below
+    /// the live boundary and caps chosen while no position is readable, and rejects a cap below
+    /// the oldest retained position without changing the journal.
+    fn regression_bounded_reopen_below_boundary<J: FuzzJournal + Send + 'static>(
+        partition: &'static str,
+    ) where
+        J::Config: Send,
+    {
+        let params = Params {
+            items_per_section: 4,
+            ..regression_params(deterministic::WriteConfig {
+                failure_rate: probability!(0.0),
+                retention_rate: probability!(0.0),
+                mode: deterministic::PartialWriteMode::Prefix,
+            })
+        };
+        let appends: Vec<_> = (0u8..6)
+            .map(|value| JournalOperation::Append {
+                value: [value; ITEM_SIZE],
+            })
+            .collect();
+
+        // Pruning to 3 removes no section, so positions 0 through 2 are retained but unreadable.
+        // The clamped cap is 2, below the live boundary.
+        let mut ops = appends.clone();
+        ops.extend([
+            JournalOperation::Prune { min_pos: 3 },
+            JournalOperation::ReopenAtMost { size: 2 },
+            JournalOperation::Read { pos: 1 },
+        ]);
+        let expected = assert_recovery::<J>(partition, params, ops);
+        assert_eq!((expected.durable_prune, expected.max_prune), (0, 0));
+        assert_eq!((expected.durable_len, expected.max_size), (2, 2));
+
+        // Pruning to 6 removes the first section and leaves no position readable, while positions
+        // 4 and 5 are retained. The clamped cap is 5.
+        let mut ops = appends.clone();
+        ops.extend([
+            JournalOperation::Prune { min_pos: 6 },
+            JournalOperation::ReopenAtMost { size: 1 },
+            JournalOperation::Read { pos: 4 },
+        ]);
+        let expected = assert_recovery::<J>(partition, params, ops);
+        assert_eq!((expected.durable_prune, expected.max_prune), (4, 4));
+        assert_eq!((expected.durable_len, expected.max_size), (5, 5));
+
+        // The raw cap 0 is below the oldest retained position 4. The rejection ends the cycle
+        // before the append and leaves both retained positions in place.
+        let mut ops = appends;
+        ops.extend([
+            JournalOperation::Prune { min_pos: 6 },
+            JournalOperation::ReopenAtMost { size: 0 },
+            JournalOperation::Append {
+                value: [6; ITEM_SIZE],
+            },
+        ]);
+        let expected = assert_recovery::<J>(partition, params, ops);
+        assert_eq!((expected.durable_prune, expected.max_prune), (4, 4));
+        assert_eq!((expected.durable_len, expected.max_size), (6, 6));
+    }
+
+    #[test]
+    fn fixed_bounded_reopen_below_boundary() {
+        regression_bounded_reopen_below_boundary::<FixedJournal<deterministic::Context, Item>>(
+            "fixed_bounded_reopen_below_boundary",
+        );
+    }
+
+    #[test]
+    fn variable_bounded_reopen_below_boundary() {
+        regression_bounded_reopen_below_boundary::<VariableJournal<deterministic::Context, Item>>(
+            "variable_bounded_reopen_below_boundary",
         );
     }
 

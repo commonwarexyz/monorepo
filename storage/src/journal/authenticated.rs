@@ -8,7 +8,7 @@
 //! # Persistence
 //!
 //! Only the operations and the frontier are durable. The frontier is one metadata record holding
-//! the pruning boundary and the digests pinned there. Startup replays the retained operations to
+//! the durable boundary and the digests pinned there. Startup replays the retained operations to
 //! rebuild the Merkle digests kept in memory.
 //!
 //! ```text
@@ -17,8 +17,8 @@
 //!                     / \     / \     / \     / \     / \     / \
 //!                     lower nodes, rebuilt from their region when needed
 //! disk:       pruned | o o o o o o o o o o o o o o o o o o o o o o o o |
-//!                    ^ boundary                                       ^ end
-//! frontier:   the boundary and the pins P
+//!                    ^ durable boundary                               ^ end
+//! frontier:   the durable boundary and the pins P
 //! ```
 //!
 //! Items before the Merkle structure's start are not readable, even when a backing blob still
