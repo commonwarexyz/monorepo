@@ -216,7 +216,7 @@ common `u16` instructions: wrapping `u16_add`, `u16_sub`, and `u16_mul`, the hig
 half of the unsigned product with `u16_mul_high`, `u16_min`, the bitwise
 `u16_and` and `u16_xor`, and the shifts `u16_shl` and `u16_shr`.
 `u16_mul_add_pairs` multiplies lanes as signed integers and adds adjacent
-products into `u32` lanes. The NEON profile, and with it Armv9, adds
+products into `u32` lanes, wrapping. The NEON profile, and with it Armv9, adds
 `u16_doubling_mul_high` (SQDMULH).
 
 ### Operations

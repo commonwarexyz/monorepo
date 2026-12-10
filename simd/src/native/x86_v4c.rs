@@ -7,9 +7,10 @@ use core::arch::x86_64::*;
 /// Native x86v4c execution token with 64 byte, 32 u16, 16 u32, and eight u64 lanes.
 ///
 /// Construction checks AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and SHA. AVX-512BW
-/// supplies byte-masked memory operations, byte shuffles, and the 16-bit lane
-/// instructions, including the word shifts that implement independent byte shifts.
-/// Copies preserve the feature guarantee. No CPU vendor or model is required.
+/// supplies byte-masked memory operations, byte shuffles, and the arithmetic,
+/// minimum, and shifts of 16-bit lanes. The shifts also implement independent
+/// byte shifts. Copies preserve the feature guarantee. No CPU vendor or model is
+/// required.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeX86V4C(());
 
