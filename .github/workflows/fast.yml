@@ -31,6 +31,7 @@ env:
   COOLDOWN_VERSION: 0.4.2
   UDEPS_VERSION: 0.1.61
   PANDOC_VERSION: 3.8.2.1
+  HEAVY_MACOS_SLOW_TEST: "package(=commonware-clearing) & test(=model::test_model_recovers_funds_after_a_halt_slow_)"
 
 jobs:
   Fmt:
@@ -298,6 +299,8 @@ jobs:
           - { suite: slow, profile: slow, partition: 18, partitions: 20 }
           - { suite: slow, profile: slow, partition: 19, partitions: 20 }
           - { suite: slow, profile: slow, partition: 20, partitions: 20 }
+          # Isolate the slowest multi-threaded model test so it does not contend with other slow tests.
+          - { suite: slow, profile: slow, partition: 1, partitions: 1, heavy: true }
         # GitHub runs every shard on every OS in the list. This drops the shards whose suite is slow
         # on Linux, so they run only on macOS, and pull requests run just the fast shards.
         exclude:
@@ -317,10 +320,17 @@ jobs:
         name: tests-${{ matrix.os }}
         path: ${{ runner.temp }}
     - name: Run tests
-      run: >-
-        cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst"
-        --workspace-remap "$GITHUB_WORKSPACE" --profile ${{ matrix.shard.profile }}
-        --partition slice:${{ matrix.shard.partition }}/${{ matrix.shard.partitions }} --verbose
+      run: |
+        extra_args=()
+        if [ "${{ matrix.shard.heavy }}" = "true" ]; then
+          extra_args=(-E "$HEAVY_MACOS_SLOW_TEST")
+        elif [ "${{ matrix.shard.suite }}" = "slow" ]; then
+          extra_args=(-E "not ($HEAVY_MACOS_SLOW_TEST)")
+        fi
+        cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst" \
+          --workspace-remap "$GITHUB_WORKSPACE" --profile ${{ matrix.shard.profile }} \
+          --partition slice:${{ matrix.shard.partition }}/${{ matrix.shard.partitions }} \
+          "${extra_args[@]}" --verbose
 
   Tests-Subset:
     name: "Tests-Subset (os: ${{ matrix.os }}, package: ${{ matrix.package }}, flags: \"${{ matrix.flags }}\"${{ matrix.rustflags && format(', rustflags: \"{0}\"', matrix.rustflags) || '' }}, cpu: \"${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || matrix.qemu && format('native, else qemu -cpu {0}', matrix.qemu) || 'native' }}${{ matrix.cpu-features && format(' [{0}]', matrix.cpu-features) || '' }}\")${{ matrix.partition && format(' (partition: {0})', matrix.partition) || '' }}"
