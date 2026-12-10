@@ -1,6 +1,9 @@
 #![no_main]
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Signer,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
     SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
@@ -18,13 +21,11 @@ const MAX_MESSAGE_SIZE: u32 = 1023 * 1024; // ~1MB buffer
 
 /// Sending half of an [Upgrader] connection over mock channels.
 type Sender =
-    <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
 
 /// Receiving half of an [Upgrader] connection over mock channels.
-type Receiver = <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<
-    mocks::Stream,
-    mocks::Sink,
->;
+type Receiver =
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<mocks::Stream, mocks::Sink>;
 
 struct TransportPair {
     dialer_sender: Sender,
@@ -43,27 +44,23 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: dialer_signer.public_key(),
-                signer: dialer_signer.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(3),
-                max_handshake_age: Duration::from_secs(5),
-                version: sake,
-            },
+            Sake::new(
+                dialer_signer.public_key(),
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            )
+            .with(dialer_signer.clone(), X25519, sake),
             cups,
         );
         let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(2));
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: listener_signer.public_key(),
-                signer: listener_signer.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(3),
-                max_handshake_age: Duration::from_secs(5),
-                version: sake,
-            },
+            Sake::new(
+                listener_signer.public_key(),
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            )
+            .with(listener_signer.clone(), X25519, sake),
             cups,
         );
         let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(2));
@@ -74,7 +71,9 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
+                    |_| async move {
+                        Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(X25519)])
+                    },
                     listener_stream,
                     listener_sink,
                 )
@@ -87,7 +86,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 listener_signer.public_key(),
-                SakeCupsSuite::keyed(),
+                SakeCupsSuite::keyed::<PublicKey, _>(X25519),
                 dialer_stream,
                 dialer_sink,
             )

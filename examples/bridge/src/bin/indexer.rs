@@ -244,14 +244,12 @@ fn main() {
         let mut listener = context.bind(socket).await.expect("failed to bind listener");
         let upgrader = Timeout::new(
             Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    name: signer.public_key(),
-                    signer,
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(60),
-                    version: sake::Version::V1,
-                },
+                Sake::new(
+                    signer.public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(60),
+                )
+                .with(signer, sake::X25519, sake::Version::V1),
                 cups::Version::V1,
             ),
             Duration::from_secs(5),
@@ -270,9 +268,11 @@ fn main() {
                     INDEXER_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     |peer| {
-                        let out = validators
-                            .position(&peer)
-                            .map(|_| NonEmptyVec::new(SakeCupsSuite::keyed()));
+                        let out = validators.position(&peer).map(|_| {
+                            NonEmptyVec::new(SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                                sake::X25519,
+                            ))
+                        });
                         async move { out }
                     },
                     stream,

@@ -3,11 +3,14 @@
 use crate::{
     SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Sake, Signature},
 };
+use commonware_codec::conformance::CodecConformance;
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{
-    ChaCha20Poly1305, Signer as _, ed25519::PrivateKey, handshake::sake::X25519,
+    ChaCha20Poly1305, Signer as _,
+    ed25519::{PrivateKey, PublicKey},
+    handshake::sake::X25519,
 };
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
@@ -84,14 +87,12 @@ fn exchange(
 
         // Complete the handshake.
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: listener.public_key(),
-                signer: listener.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake,
-            },
+            Sake::new(
+                listener.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(listener.clone(), X25519, sake),
             cups,
         );
         let handle = context.child("listener").spawn(move |context| async move {
@@ -100,21 +101,21 @@ fn exchange(
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
+                    |_| async move {
+                        Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(X25519)])
+                    },
                     listener_stream,
                     listener_sink,
                 )
                 .await
         });
         let (mut dialer_tx, mut dialer_rx) = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: dialer.public_key(),
-                signer: dialer,
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake,
-            },
+            Sake::new(
+                dialer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(dialer, X25519, sake),
             cups,
         )
         .dial(
@@ -122,7 +123,7 @@ fn exchange(
             NAMESPACE,
             MAX_MESSAGE_SIZE,
             listener.public_key(),
-            SakeCupsSuite::keyed(),
+            SakeCupsSuite::keyed::<PublicKey, _>(X25519),
             dialer_stream,
             dialer_sink,
         )
@@ -211,4 +212,5 @@ conformance_tests! {
     SakeV0CupsV1 => 256,
     SakeV1CupsV0 => 256,
     SakeV2CupsV1 => 256,
+    CodecConformance<Signature>,
 }

@@ -1,6 +1,9 @@
 #![no_main]
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Signer,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
     SakeCupsSuite, Upgrader as _,
@@ -110,27 +113,23 @@ fn fuzz(input: FuzzInput) {
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: dialer_signer.public_key(),
-                signer: dialer_signer.clone(),
-                kem: X25519,
+            Sake::new(
+                dialer_signer.public_key(),
                 synchrony_bound,
                 max_handshake_age,
-                version: input.sake,
-            },
+            )
+            .with(dialer_signer.clone(), X25519, input.sake),
             input.cups,
         );
         let dialer_handshake = Timeout::new(dialer_handshake, handshake_timeout);
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: listener_signer.public_key(),
-                signer: listener_signer.clone(),
-                kem: X25519,
+            Sake::new(
+                listener_signer.public_key(),
                 synchrony_bound,
                 max_handshake_age,
-                version: input.sake,
-            },
+            )
+            .with(listener_signer.clone(), X25519, input.sake),
             input.cups,
         );
         let listener_handshake = Timeout::new(listener_handshake, handshake_timeout);
@@ -143,7 +142,9 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
+                        |_| async move {
+                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(X25519)])
+                        },
                         listener_stream,
                         listener_sink,
                     )
@@ -157,7 +158,7 @@ fn fuzz(input: FuzzInput) {
                 &input.namespace,
                 max_message_size,
                 listener_signer.public_key(),
-                SakeCupsSuite::keyed(),
+                SakeCupsSuite::keyed::<PublicKey, _>(X25519),
                 dialer_stream,
                 dialer_sink,
             )

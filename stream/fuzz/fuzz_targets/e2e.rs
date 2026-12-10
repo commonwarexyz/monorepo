@@ -1,7 +1,10 @@
 #![no_main]
 
 use commonware_codec::FixedSize;
-use commonware_cryptography::{ChaCha20Poly1305, Cipher, Signer, ed25519::PrivateKey};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Cipher, Signer,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_runtime::{
     Handle, Runner as _, Sink as _, Spawner, Stream as _, Supervisor as _, deterministic, mocks,
 };
@@ -63,13 +66,11 @@ impl<'a> arbitrary::Arbitrary<'a> for Message {
 
 /// Sending half of an [Upgrader] connection over mock channels.
 type Sender =
-    <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
 
 /// Receiving half of an [Upgrader] connection over mock channels.
-type Receiver = <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<
-    mocks::Stream,
-    mocks::Sink,
->;
+type Receiver =
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<mocks::Stream, mocks::Sink>;
 
 #[derive(Debug)]
 pub struct FuzzInput {
@@ -124,27 +125,23 @@ fn fuzz(input: FuzzInput) {
         let (mut adversary_l_sink, dialer_stream) = mocks::Channel::init();
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: dialer_signer.public_key(),
-                signer: dialer_signer.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(1),
-                max_handshake_age: Duration::from_secs(1),
-                version: sake,
-            },
+            Sake::new(
+                dialer_signer.public_key(),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .with(dialer_signer.clone(), X25519, sake),
             cups,
         );
         let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(1));
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: listener_signer.public_key(),
-                signer: listener_signer.clone(),
-                kem: X25519,
-                synchrony_bound: Duration::from_secs(1),
-                max_handshake_age: Duration::from_secs(1),
-                version: sake,
-            },
+            Sake::new(
+                listener_signer.public_key(),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .with(listener_signer.clone(), X25519, sake),
             cups,
         );
         let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(1));
@@ -156,7 +153,7 @@ fn fuzz(input: FuzzInput) {
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     listener_signer.public_key(),
-                    SakeCupsSuite::keyed(),
+                    SakeCupsSuite::keyed::<PublicKey, _>(X25519),
                     dialer_stream,
                     dialer_sink,
                 )
@@ -168,7 +165,9 @@ fn fuzz(input: FuzzInput) {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
+                    |_| async move {
+                        Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(X25519)])
+                    },
                     listener_stream,
                     listener_sink,
                 )

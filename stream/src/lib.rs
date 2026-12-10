@@ -10,7 +10,7 @@
 )]
 
 commonware_macros::stability_scope!(BETA {
-    use commonware_cryptography::{Signer, transcript::Transcript};
+    use commonware_cryptography::{Kem, PublicKey, transcript::Transcript};
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
     use commonware_utils::vec::NonEmptyVec;
     use rand_core::CryptoRng;
@@ -20,25 +20,25 @@ commonware_macros::stability_scope!(BETA {
     pub mod sake;
     pub mod utils;
 
-    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake with KEM `K`
-    /// between peers named by `N`.
-    pub type SakeCups<S, C, K = sake::X25519, N = <S as Signer>::PublicKey> =
-        cups::Cups<sake::Sake<S, K, N>, C>;
+    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake between peers
+    /// named by `N`.
+    pub type SakeCups<N, C> = cups::Cups<sake::Sake<N>, C>;
 
-    /// [Suite](Upgrader::Suite) of [SakeCups] for a peer that holds a key of type `P`: how the
-    /// peer is named, and the SAKE and CUPS versions to run with it.
-    pub type SakeCupsSuite<P> = cups::Suite<sake::Suite<P>>;
+    /// [Suite](Upgrader::Suite) of [SakeCups]: how the peer is named, which configuration it runs,
+    /// and the SAKE and CUPS versions to run with it.
+    pub type SakeCupsSuite = cups::Suite<sake::Suite>;
 
-    impl<P> SakeCupsSuite<P> {
-        /// Returns the suite of a peer named by the key it holds. It names no versions.
-        pub const fn keyed() -> Self {
-            Self::new(sake::Suite::Keyed { version: None })
+    impl SakeCupsSuite {
+        /// Returns the suite of a peer named by its key of type `P` that runs the KEM `K`. It
+        /// names no versions.
+        pub fn keyed<P: PublicKey, K: Kem>(kem: K) -> Self {
+            Self::new(sake::Suite::keyed::<P, K>(kem, None))
         }
 
-        /// Returns the suite of a peer whose name differs from `key`, authenticated under `key`, run at SAKE V2 with
-        /// `scheme`. It names no CUPS version.
-        pub const fn named(key: P, scheme: u8) -> Self {
-            Self::new(sake::Suite::Named { key, scheme })
+        /// Returns the suite of a peer whose name is a label for `key` and that runs the KEM `K`
+        /// at SAKE V2 with `scheme`. It names no CUPS version.
+        pub fn labeled<P: PublicKey, K: Kem>(key: P, kem: K, scheme: u8) -> Self {
+            Self::new(sake::Suite::labeled(key, kem, scheme))
         }
     }
 

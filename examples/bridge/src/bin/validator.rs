@@ -168,14 +168,12 @@ fn main() {
     // Configure indexer
     let indexer_upgrader = Timeout::new(
         Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: signer.public_key(),
-                signer: signer.clone(),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(1),
-                max_handshake_age: Duration::from_secs(60),
-                version: sake::Version::V1,
-            },
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+            )
+            .with(signer.clone(), sake::X25519, sake::Version::V1),
             cups::Version::V1,
         ),
         Duration::from_secs(5),
@@ -188,14 +186,12 @@ fn main() {
     );
     let p2p_cfg = authenticated::discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: signer.public_key(),
-                signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519, sake::Version::V1),
             cups::Version::V1,
         ),
         &union(APPLICATION_NAMESPACE, P2P_SUFFIX),
@@ -220,7 +216,7 @@ fn main() {
                 INDEXER_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 indexer.clone(),
-                SakeCupsSuite::keyed(),
+                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
                 stream,
                 sink,
             )

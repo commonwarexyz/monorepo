@@ -212,14 +212,12 @@
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let p2p_cfg = discovery::Config::local(
 //!     Cups::<_, ChaCha20Poly1305>::new(
-//!         Sake {
-//!             name: signer.public_key(),
-//!             signer: signer.clone(),
-//!             kem: sake::X25519,
-//!             synchrony_bound: Duration::from_secs(5),
-//!             max_handshake_age: Duration::from_secs(10),
-//!             version: sake::Version::V1,
-//!         },
+//!         Sake::new(
+//!             signer.public_key(),
+//!             Duration::from_secs(5),
+//!             Duration::from_secs(10),
+//!         )
+//!         .with(signer.clone(), sake::X25519, sake::Version::V1),
 //!         cups::Version::V1,
 //!     ),
 //!     application_namespace,
@@ -259,8 +257,9 @@
 //! });
 //! ```
 
-use commonware_cryptography::{Cipher, Kem, PublicKey, Signer, Verifier};
-use commonware_stream::{cups::Cups, sake::Sake};
+use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_cryptography::{Cipher, PublicKey, Verifier};
+use commonware_stream::{Handshake as _, cups::Cups, sake::Sake};
 
 mod actors;
 mod config;
@@ -285,9 +284,16 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
 }
 
 /// Gossip is verified under a peer's name, so the name must be the signer's public key.
-impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> S::Signature {
-        self.signer.sign(namespace, message)
+impl<P: PublicKey> Handshake for Sake<P> {
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> P::Signature {
+        let suite = self
+            .default_suite(&self.name())
+            .expect("discovery handshake must have a single configuration for its public key");
+        let signature = self
+            .sign(&suite, namespace, message)
+            .expect("default suite must have a configuration");
+        P::Signature::decode(signature.encode())
+            .expect("configuration signature must decode as public key signature")
     }
 }
 
@@ -321,7 +327,7 @@ mod tests {
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::FixedSize as _;
-    use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
         Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Spawner,
@@ -781,7 +787,7 @@ mod tests {
 
     #[test]
     fn test_max_message_size_stream_boundary() {
-        let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+        let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
         let make_config = |size| {
             Config::test(
                 ed25519::PrivateKey::from_seed(0),
@@ -887,7 +893,7 @@ mod tests {
     #[should_panic(expected = "maximum message size exceeds stream limit")]
     fn test_max_message_size_above_stream_boundary() {
         deterministic::Runner::default().start(|context| async move {
-            let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+            let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
             let config = Config::test(
                 ed25519::PrivateKey::from_seed(0),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

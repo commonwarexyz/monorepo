@@ -98,7 +98,10 @@ impl<U: Upgrader> Config<U> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{ChaCha20Poly1305, ed25519::PrivateKey};
+    use commonware_cryptography::{
+        ChaCha20Poly1305,
+        ed25519::{PrivateKey, PublicKey},
+    };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
     use commonware_utils::non_empty_vec;
@@ -107,23 +110,21 @@ mod tests {
     const NAMESPACE: &[u8] = b"test_namespace";
     const LIMIT: u32 = 1024;
 
-    fn upgrader(seed: u64) -> SakeCups<PrivateKey, ChaCha20Poly1305> {
+    fn upgrader(seed: u64) -> SakeCups<PublicKey, ChaCha20Poly1305> {
         Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: PrivateKey::from_seed(seed).public_key(),
-                signer: PrivateKey::from_seed(seed),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
+            Sake::new(
+                PrivateKey::from_seed(seed).public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(PrivateKey::from_seed(seed), sake::X25519, sake::Version::V1),
             cups::Version::V1,
         )
     }
 
     #[test]
     fn test_max_message_size_within_limit() {
-        for max_message_size in [0, SakeCups::<PrivateKey, ChaCha20Poly1305>::MAX_SIZE] {
+        for max_message_size in [0, SakeCups::<PublicKey, ChaCha20Poly1305>::MAX_SIZE] {
             Config::new(upgrader(0), NAMESPACE, max_message_size);
         }
     }
@@ -134,7 +135,7 @@ mod tests {
         Config::new(
             upgrader(0),
             NAMESPACE,
-            SakeCups::<PrivateKey, ChaCha20Poly1305>::MAX_SIZE + 1,
+            SakeCups::<PublicKey, ChaCha20Poly1305>::MAX_SIZE + 1,
         );
     }
 
@@ -156,7 +157,11 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
+                        |_| async move {
+                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519
+                            )])
+                        },
                         listener_stream,
                         listener_sink,
                     )
@@ -165,7 +170,7 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key.clone(),
-                        SakeCupsSuite::keyed(),
+                        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
                         dialer_stream,
                         dialer_sink,
                     )

@@ -171,14 +171,12 @@ fn main() {
     let max_peers_per_set = authenticated::peer_set_limit(&recipients, &signer.public_key());
     let p2p_cfg = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                name: signer.public_key(),
-                signer: signer.clone(),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer.clone(), sake::X25519, sake::Version::V1),
             cups::Version::V1,
         ),
         APPLICATION_NAMESPACE,

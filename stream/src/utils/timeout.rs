@@ -32,16 +32,15 @@ pub enum TimeoutError<E> {
 /// };
 /// use std::time::Duration;
 ///
+/// let signer = PrivateKey::from_seed(0);
 /// let upgrader = Timeout::new(
 ///     Cups::<_, ChaCha20Poly1305>::new(
-///         Sake {
-///             name: PrivateKey::from_seed(0).public_key(),
-///             signer: PrivateKey::from_seed(0),
-///             kem: sake::X25519,
-///             synchrony_bound: Duration::from_secs(5),
-///             max_handshake_age: Duration::from_secs(10),
-///             version: sake::Version::V1,
-///         },
+///         Sake::new(
+///             signer.public_key(),
+///             Duration::from_secs(5),
+///             Duration::from_secs(10),
+///         )
+///         .with(signer, sake::X25519, sake::Version::V1),
 ///         cups::Version::V1,
 ///     ),
 ///     Duration::from_secs(5),

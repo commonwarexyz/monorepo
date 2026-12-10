@@ -301,14 +301,12 @@ mod tests {
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    name: PrivateKey::from_seed(1).public_key(),
-                    signer: PrivateKey::from_seed(1),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
+                Sake::new(
+                    PrivateKey::from_seed(1).public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                )
+                .with(PrivateKey::from_seed(1), sake::X25519, sake::Version::V1),
                 cups::Version::V1,
             );
 
@@ -454,14 +452,12 @@ mod tests {
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    name: PrivateKey::from_seed(1).public_key(),
-                    signer: PrivateKey::from_seed(1),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(1),
-                    max_handshake_age: Duration::from_secs(1),
-                    version: sake::Version::V1,
-                },
+                Sake::new(
+                    PrivateKey::from_seed(1).public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                )
+                .with(PrivateKey::from_seed(1), sake::X25519, sake::Version::V1),
                 cups::Version::V1,
             );
 

@@ -497,14 +497,16 @@ mod tests {
                 context.child("dealer"),
                 lookup::Config::local(
                     Cups::<_, ChaCha20Poly1305>::new(
-                        Sake {
-                            name: dealer_signer.public_key(),
-                            signer: dealer_signer,
-                            kem: sake::X25519,
-                            synchrony_bound: Duration::from_secs(5),
-                            max_handshake_age: Duration::from_secs(10),
-                            version: sake::Version::V1,
-                        },
+                        Sake::new(
+                            dealer_signer.public_key(),
+                            Duration::from_secs(5),
+                            Duration::from_secs(10),
+                        )
+                        .with(
+                            dealer_signer,
+                            sake::X25519,
+                            sake::Version::V1,
+                        ),
                         cups::Version::V1,
                     ),
                     b"_COMMONWARE_GLUE_DKG_LOOKUP_TEST",
@@ -518,14 +520,16 @@ mod tests {
                 context.child("participant"),
                 lookup::Config::local(
                     Cups::<_, ChaCha20Poly1305>::new(
-                        Sake {
-                            name: participant_signer.public_key(),
-                            signer: participant_signer,
-                            kem: sake::X25519,
-                            synchrony_bound: Duration::from_secs(5),
-                            max_handshake_age: Duration::from_secs(10),
-                            version: sake::Version::V1,
-                        },
+                        Sake::new(
+                            participant_signer.public_key(),
+                            Duration::from_secs(5),
+                            Duration::from_secs(10),
+                        )
+                        .with(
+                            participant_signer,
+                            sake::X25519,
+                            sake::Version::V1,
+                        ),
                         cups::Version::V1,
                     ),
                     b"_COMMONWARE_GLUE_DKG_LOOKUP_TEST",
