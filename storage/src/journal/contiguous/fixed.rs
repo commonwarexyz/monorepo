@@ -2474,13 +2474,13 @@ mod tests {
         buffer::paged::{Writer, corrupt_page},
         deterministic::{self, Context},
         mocks::{
-            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
-            RecordingContext, WriteFaultContext, WriteFaults, drive_pending_syncs,
+            DelayedReadContext, DelayedSyncContext, Gates, MutationFaultContext, MutationFaults,
+            PendingSyncs, RecordingContext, WriteFaultContext, WriteFaults, drive_pending_syncs,
             fail_pending_syncs, next_pending_sync, release_pending_syncs,
         },
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, probability};
-    use futures::{StreamExt, pin_mut};
+    use futures::{StreamExt, pin_mut, poll};
     use std::num::NonZeroU16;
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(44);
@@ -2576,14 +2576,63 @@ mod tests {
             journal.prefetch(&positions).await;
             assert_eq!(prefetched(), read);
 
-            // A prefetch outlives a prune that removes the blob it reads.
+            // A prefetch outlives a prune that removes the blob it reads, and still reads it.
             cache.clear();
+            let failures = || counter(&context.encode(), "prefetch_failures");
             let pending = journal.prefetch(&[1, 2]);
             let (journal, pruned) = journal.prune(10).await.unwrap();
             assert!(pruned);
+            let (read, failed) = (prefetched(), failures());
             pending.await;
+            assert!(prefetched() > read);
+            assert_eq!(failures(), failed);
             assert_eq!(journal.read(12).await.unwrap(), test_digest(12));
 
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// A prefetch dropped while one blob's read is pending keeps the record of the blob reads that
+    /// finished.
+    #[test_traced]
+    fn test_fixed_prefetch_records_finished_reads_when_dropped() {
+        deterministic::Runner::default().start(|context| async move {
+            let gates = Gates::default();
+            let delayed = DelayedReadContext {
+                inner: context.child("delayed"),
+                pending: gates.clone(),
+            };
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+            let cfg = Config {
+                page_cache: cache.clone(),
+                ..test_cfg(NZU64!(10))
+            };
+            let mut journal = Journal::<_, Digest>::init(delayed.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..25u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // Prefetch from two sealed blobs, parking the first read until the other finishes.
+            cache.clear();
+            let _gate = gates.arm();
+            let mut pending = Box::pin(journal.prefetch(&[1, 12]));
+            let mut polls = 0;
+            while journal
+                .try_read_many_sync(&[1, 12])
+                .iter()
+                .all(Option::is_none)
+            {
+                assert!(polls < 10, "the read that is not parked must finish");
+                assert!(poll!(pending.as_mut()).is_pending());
+                polls += 1;
+            }
+
+            // Dropping the prefetch keeps the finished read's pages counted.
+            drop(pending);
+            assert!(counter(&context.encode(), "prefetched_pages") > 0);
             journal.destroy().await.unwrap();
         });
     }

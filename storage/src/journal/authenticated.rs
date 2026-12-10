@@ -1548,6 +1548,15 @@ where
         items
     }
 
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, R, H, S> {
+        let start = self.bounds().start;
+        let first = positions.partition_point(|&position| position < start);
+        self.journal.prefetch(&positions[first..])
+    }
+
     async fn replay(
         &self,
         range: Range<u64>,
@@ -3503,6 +3512,80 @@ mod tests {
             assert!(journal.journal.try_read_sync(14).is_none());
             journal.prefetch(&[21]).await;
             assert!(journal.try_read_sync(21).is_some());
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6105.
+    ///
+    /// Prefetching through a snapshot warms the positions it holds and skips those below its
+    /// start, as prefetching through its journal does.
+    #[test]
+    fn issue_6105_regression() {
+        deterministic::Runner::default().start(|context| async move {
+            // Import operations from 20 onward, so the journal's first blob starts at 14.
+            let suffix = "prefetch-snapshot";
+            let cfg = journal_config(suffix);
+            let cache = cfg.page_cache.clone();
+            let merkle = merkle_config(suffix);
+            let mut source = TestJournal::<mmr::Family>::new(
+                context.child("source"),
+                merkle.clone(),
+                cfg,
+                |op: &TestOp<mmr::Family>| op.is_commit(),
+                ForwardFold,
+            )
+            .await
+            .unwrap();
+            for i in 0..50 {
+                (source, _) = source.append(&create_operation(i)).await.unwrap();
+            }
+            let source = source.sync().await.unwrap();
+            let start = Location::new(20);
+            let pins = source.pinned_nodes_at(start).await.unwrap();
+            let Journal {
+                journal: ops,
+                frontier,
+                hasher,
+                ..
+            } = source;
+            drop(frontier);
+            let journal = TestJournal::<mmr::Family>::from_components(
+                context.child("import"),
+                &merkle,
+                ops,
+                hasher,
+                start,
+                pins,
+                NZU64!(7),
+            )
+            .await
+            .unwrap()
+            .persist_boundary()
+            .await
+            .unwrap();
+
+            // Prefetch through a snapshot, from a cold cache.
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+            assert_eq!(snapshot.journal.bounds().start, 14);
+            assert_eq!(snapshot.bounds().start, 20);
+            cache.clear();
+            let positions = [14, 21, 28, 35];
+            assert!(
+                snapshot
+                    .journal
+                    .try_read_many_sync(&positions)
+                    .iter()
+                    .all(Option::is_none)
+            );
+            snapshot.prefetch(&positions).await;
+
+            // Positions the snapshot holds are served from the cache. The one below its start is
+            // not read.
+            let served = snapshot.journal.try_read_many_sync(&positions);
+            assert!(served[0].is_none());
+            assert!(served[1..].iter().all(Option::is_some));
+            drop(snapshot);
             journal.destroy().await.unwrap();
         });
     }
