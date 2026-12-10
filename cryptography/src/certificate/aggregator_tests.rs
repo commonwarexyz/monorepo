@@ -22,20 +22,20 @@ fn with_known<'a, S: Scheme>(
 }
 
 /// Returns an attestation signature that fails to decode.
-pub(crate) fn malformed<S: Scheme>() -> Lazy<S::Signature> {
+pub fn malformed<S: Scheme>() -> Lazy<S::Signature> {
     Lazy::deferred(&mut Bytes::from_static(&[0u8]), ())
 }
 
 /// Signing schemes, a verifier, and distinct subjects for one [`Aggregator`].
-pub(crate) struct Suite<'s, S, T> {
+pub struct Suite<'s, S, T> {
     /// Signing schemes of at least three participants.
-    pub(crate) schemes: &'s [S],
+    pub schemes: &'s [S],
     /// A verifier over the same participants.
-    pub(crate) verifier: &'s S,
+    pub verifier: &'s S,
     /// Returns subject `i`. Distinct indices give distinct subjects, all signable together.
-    pub(crate) subject: fn(usize) -> T,
+    pub subject: fn(usize) -> T,
     /// Whether signatures are unique and aggregates subtract known attestations.
-    pub(crate) unique: bool,
+    pub unique: bool,
 }
 
 impl<S, T> Suite<'_, S, T>
@@ -44,7 +44,7 @@ where
     T: Subject,
 {
     /// Runs every shared test.
-    pub(crate) fn run(&self) {
+    pub fn run(&self) {
         assert!(self.schemes.len() >= 3);
         self.valid();
         self.mixed();
