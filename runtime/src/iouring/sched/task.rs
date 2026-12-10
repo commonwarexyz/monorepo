@@ -2907,6 +2907,130 @@ mod loom_tests {
         });
     }
 
+    /// A thief that offers a runnable it took alone before user code that
+    /// waits for it reaches a peer that is searching, parking, or parked.
+    ///
+    /// Worker zero searches an empty pool, which takes a count unless its peer
+    /// holds the only one, queues one runnable alone and records it as stolen,
+    /// as a steal of one leaves it, and leaves the search. A lone runnable is
+    /// no stealable work, so that return wakes no one. Worker zero then offers
+    /// it through `Pool::offer` and blocks, as a catch-up callback that waits
+    /// for the stolen task, until that task has run. Only its peer can run it,
+    /// so a lost offer leaves worker zero blocked and its peer parked, which
+    /// loom reports as a deadlock.
+    #[test]
+    fn test_offered_stolen_runnable_reaches_a_parked_peer() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let (pool, parkers) = pool(2);
+            let [_, p1] = parker_array(parkers);
+            let set = Arc::new(Tasks::new(2));
+            let stop = Arc::new(AtomicBool::new(false));
+            let ran: Ran = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let peer = thread::spawn({
+                let pool = pool.clone();
+                let set = set.clone();
+                let stop = stop.clone();
+                move || {
+                    let mut ready = pool.queue(1).owner();
+                    work_until(&pool, &set, &mut ready, &p1, 1, &stop);
+                }
+            });
+
+            let mut ready = pool.queue(0).owner();
+            let mut searcher = Searcher::new(&pool, 0);
+            assert!(!searcher.search(&mut ready));
+            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, 1);
+            ready.treat_queued_as_stolen();
+            searcher.leave_search();
+            pool.offer(&mut ready);
+            wait_ran(&ran);
+
+            stop_peer(&pool, 1, &stop);
+            peer.join().unwrap();
+            for task in handles {
+                assert_eq!(refs(&task.state), 1);
+            }
+        });
+    }
+
+    /// Offered runnables reach two peers even when the first blocks in its
+    /// poll until the second has run, since a take returns each alone.
+    ///
+    /// Worker zero queues three runnables, records them as stolen, as a steal
+    /// would, and offers them, then blocks until all three have run, as a
+    /// callback that waits for them. The first blocks until the second has
+    /// run. A take of two would queue the second behind the first, alone,
+    /// where the other peer could not steal it, which loom reports as a
+    /// deadlock.
+    #[test]
+    fn test_offered_runnables_waiting_on_each_other_reach_two_peers() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(1);
+        builder.check(|| {
+            let (pool, parkers) = pool(3);
+            let [_, p1, p2] = parker_array(parkers);
+            let set = Arc::new(Tasks::new(3));
+            let stop = Arc::new(AtomicBool::new(false));
+            let second: Ran = Arc::new((Mutex::new(false), Condvar::new()));
+            let ran: RanCount = Arc::new((Mutex::new(0), Condvar::new()));
+
+            // The first waits for the second, and each counts its run.
+            let mut ready = pool.queue(0).owner();
+            let handles: Vec<Task> = (0..3)
+                .map(|index| {
+                    let (second, ran) = (second.clone(), ran.clone());
+                    let future = poll_fn(move |_| {
+                        match index {
+                            0 => wait_ran(&second),
+                            1 => {
+                                *second.0.lock().unwrap() = true;
+                                second.1.notify_all();
+                            }
+                            _ => {}
+                        }
+                        *ran.0.lock().unwrap() += 1;
+                        ran.1.notify_all();
+                        Poll::Ready(())
+                    });
+                    let (task, runnable) =
+                        Task::new(future, &set, std::sync::Arc::downgrade(&pool));
+                    assert!(set.insert(task.clone()).is_ok());
+                    queue(&mut ready, runnable);
+                    task
+                })
+                .collect();
+            ready.treat_queued_as_stolen();
+
+            let peers: Vec<_> = [(1, p1), (2, p2)]
+                .into_iter()
+                .map(|(index, parker)| {
+                    let pool = pool.clone();
+                    let set = set.clone();
+                    let stop = stop.clone();
+                    thread::spawn(move || {
+                        let mut ready = pool.queue(index).owner();
+                        work_until(&pool, &set, &mut ready, &parker, index, &stop);
+                    })
+                })
+                .collect();
+
+            pool.offer(&mut ready);
+            wait_ran_count(&ran, 3);
+
+            stop_peer(&pool, 1, &stop);
+            stop_peer(&pool, 2, &stop);
+            for peer in peers {
+                peer.join().unwrap();
+            }
+            for task in handles {
+                assert_eq!(refs(&task.state), 1);
+            }
+        });
+    }
+
     /// Returning the last search count hands a suppressed kick to a parked
     /// peer, even when the former searcher blocks in a long poll. A lost
     /// handoff leaves worker zero blocked and its peer parked, which loom

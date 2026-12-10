@@ -6,8 +6,10 @@
 //! [pool](super::pool) calls
 //! [`Idle::notify_global`](super::idle::Idle::notify_global), which fences
 //! before looking for a published worker to wake. The pool discards what a
-//! closed queue refuses or a close takes. See the pool's Global queue section
-//! for the protocol.
+//! closed queue refuses or a close takes. A take moves a share, except in the
+//! range of runnables a thief offered ([`Global::push_offered`]), from which
+//! it moves one at a time. See the pool's Global queue section for the
+//! protocol.
 //!
 //! [`Queues`] holds the global queue with the shared end of every worker's run
 //! queue, a [`LocalQueue`]. Each worker takes the owner's end of its own, its
@@ -69,6 +71,24 @@ struct State {
     open: bool,
     /// Runnables waiting for any worker, oldest first.
     runnables: VecDeque<Runnable>,
+    /// How many of the oldest runnables were queued before the offered range
+    /// (see [`Global::push_offered`]). A take shares out at most these.
+    plain: usize,
+    /// How many runnables follow those in the offered range, which takes
+    /// return one at a time. Every runnable after the range is ordinary.
+    offered: usize,
+}
+
+impl State {
+    /// Account for the removal of the `count` oldest runnables, which a share
+    /// never takes across the start of the offered range.
+    const fn consume(&mut self, count: usize) {
+        if self.plain > 0 {
+            self.plain -= count;
+        } else {
+            self.offered = self.offered.saturating_sub(count);
+        }
+    }
 }
 
 /// The pool's global queue and the mirror of its length, each padded to a cache
@@ -99,6 +119,8 @@ impl Global {
             state: CachePadded::new(Mutex::new(State {
                 open: true,
                 runnables: VecDeque::new(),
+                plain: 0,
+                offered: 0,
             })),
         }
     }
@@ -138,12 +160,44 @@ impl Global {
         Ok(())
     }
 
+    /// Append `runnables` as [`Self::push`] does, into the offered range, which
+    /// takes return one at a time. A worker that offers what it stole uses
+    /// this, since a share would queue all but one of them in the taker's run
+    /// queue, behind a poll that may wait for them, where no other
+    /// worker could take a lone one.
+    ///
+    /// The range starts at the first runnable offered since it was last empty,
+    /// so the runnables queued before it keep their ordinary share, and it
+    /// ends at the last runnable offered, so ordinary pushes queued between
+    /// two offers join it.
+    pub fn push_offered<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
+        let mut queue = self.lock();
+        if !queue.open {
+            return Err(runnables);
+        }
+        let before = queue.runnables.len();
+        queue.runnables.extend(runnables);
+        if queue.runnables.len() > before {
+            if queue.offered == 0 {
+                queue.plain = before;
+            }
+            queue.offered = queue.runnables.len() - queue.plain;
+        }
+
+        // Under the lock, so the mirror's stores follow the queue's own
+        // order.
+        self.len.store(queue.runnables.len(), Ordering::Release);
+        Ok(())
+    }
+
     /// Take a share of the queue: one runnable more than an even split between
     /// the pool's workers, whose number `workers` returns. Returns the oldest
     /// and queues the rest in `ready`, no more than it has room for and no more
     /// than would fill it to half, so a take into a run queue already half full
-    /// returns only the oldest. `workers` is called only once the queue is
-    /// locked, so the empty path reads nothing but the mirror.
+    /// returns only the oldest. A share ends before the offered range, and a
+    /// take in the range returns only the oldest (see [`Self::push_offered`]).
+    /// `workers` is called only once the queue is locked, so the empty path
+    /// reads nothing but the mirror.
     ///
     /// The caller owns `ready` for a worker in this pool and must poll or
     /// discard the returned runnable. Returns `None` if the mirrored length
@@ -165,12 +219,23 @@ impl Global {
         let len = queue.runnables.len();
         let share = (len / workers() + 1).min(len);
 
+        // A share ends before the offered range, and an offered runnable goes
+        // alone, so none waits in a taker's run queue behind another.
+        let share = if queue.plain > 0 {
+            share.min(queue.plain)
+        } else if queue.offered > 0 {
+            1
+        } else {
+            share
+        };
+
         // The caller polls the first runnable next, and the run queue takes the
         // rest. Filling at most its oldest half keeps every taken runnable out
         // of the half an overflow exports and bounds the work under the lock.
         // The room read here only grows before the pushes below.
         let admitted = ready.room().min(HALF.saturating_sub(ready.len()));
         let count = share.min(admitted + 1);
+        queue.consume(count);
 
         // The rest join the tail of the run queue, behind the work already
         // there, published with one tail store before the length below, so a
@@ -192,6 +257,8 @@ impl Global {
     pub fn close(&self) -> VecDeque<Runnable> {
         let mut queue = self.lock();
         queue.open = false;
+        queue.plain = 0;
+        queue.offered = 0;
         self.len.store(0, Ordering::Release);
         mem::take(&mut queue.runnables)
     }
@@ -278,6 +345,9 @@ pub mod tests {
             }
             let mut queue = self.lock();
             let runnable = queue.runnables.pop_front();
+            if runnable.is_some() {
+                queue.consume(1);
+            }
             self.len.store(queue.runnables.len(), Ordering::Release);
             runnable
         }

@@ -6,11 +6,12 @@
 //! named `iou-pool-{index}`, which [`Threads`] starts and joins.
 //!
 //! This module holds the runtime layer of pool workers: their OS threads, the
-//! polling of ordinary tasks and the steal before parking on [`Worker`], and a
-//! pool worker's shutdown cleanup ([`Worker::cleanup_pool`]). The scheduling
-//! structure that every task and thread reaches ([`Pool`], run queues, global
-//! queue, idle state, timers, and the shutdown barrier state) lives in
-//! [`sched::pool`].
+//! polling of ordinary tasks and the steal before parking on [`Worker`], the
+//! guard that offers what a steal left when a drive loop fails or unwinds
+//! ([`OfferStolen`]), and a pool worker's shutdown cleanup
+//! ([`Worker::cleanup_pool`]). The scheduling structure that every task and
+//! thread reaches ([`Pool`], run queues, global queue, idle state, timers, and
+//! the shutdown barrier state) lives in [`sched::pool`].
 //!
 //! [`sched::pool`]: crate::iouring::sched::pool
 
@@ -124,6 +125,48 @@ impl Drop for Threads {
         // Joins the workers when an unwind skips the runner's own join. Worker
         // zero's cleanup, which runs first, has stopped them.
         self.join();
+    }
+}
+
+/// Guard of a pool worker's drive loop ([`Worker::drive`]) that offers the
+/// runnables a steal moved into the worker's run queue and that it has not
+/// popped yet (see [`Local::offer_stolen`]) when the loop ends on a failure or
+/// an unwind. Only the worker can reach a runnable a steal took alone, so a
+/// root destructor that waits for it would otherwise wait on this worker.
+/// Dropped before the caller destroys the root.
+///
+/// It does not cover state that the root drops while its own poll unwinds,
+/// from a panic of its own or from a failure that interrupts it there. Such a
+/// destructor runs inside the poll, before this guard, and like any poll it can
+/// wait for a runnable that only this worker can reach.
+pub(super) struct OfferStolen<'a>(
+    /// The worker's local state, until disarmed.
+    Option<&'a RefCell<Local>>,
+);
+
+impl<'a> OfferStolen<'a> {
+    /// Guard the drive loop of the pool worker that owns `local`.
+    pub(super) const fn new(local: &'a RefCell<Local>) -> Self {
+        Self(Some(local))
+    }
+
+    /// Leave what is left of the stolen runnables to cleanup, once the root
+    /// has finished.
+    pub(super) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OfferStolen<'_> {
+    fn drop(&mut self) {
+        // An unwind can start under a borrow of the local state only in a
+        // frame it has already left, so the borrow is free here. Should one
+        // remain, cleanup discards the run queue instead.
+        if let Some(local) = self.0
+            && let Ok(mut local) = local.try_borrow_mut()
+        {
+            local.offer_stolen();
+        }
     }
 }
 

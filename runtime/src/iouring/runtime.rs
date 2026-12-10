@@ -15,7 +15,8 @@
 //! child modules hold the state and lifecycle specific to each worker kind:
 //!
 //! - [`pool`]: pool workers' OS threads ([`pool::Threads`]), ordinary-task
-//!   polling, stealing, and pool shutdown cleanup.
+//!   polling, stealing, offering what a steal left when a drive loop fails or
+//!   unwinds ([`pool::OfferStolen`]), and pool shutdown cleanup.
 //! - [`dedicated`]: dedicated tasks' launch gate ([`dedicated::Gate`]) and
 //!   thread launch.
 //! - [`blocking`]: the blocking pool ([`blocking::Pool`]), blocking threads and
@@ -1522,8 +1523,14 @@ impl Worker {
             searcher.leave_search();
         }
 
-        // Reuse the emptied batch while callbacks collect more work in Local.
-        self.local.borrow_mut().swap_deferred(&mut self.deferred);
+        // A callback can also wait for a runnable that a steal moved here and
+        // that this worker has not polled yet, which only it could reach, so
+        // offer those to the other workers first. Reuse the emptied batch
+        // while callbacks collect more work in Local.
+        let mut local = self.local.borrow_mut();
+        local.offer_stolen();
+        local.swap_deferred(&mut self.deferred);
+        drop(local);
         self.deferred.run(&mut self.panics);
     }
 
@@ -1783,6 +1790,16 @@ impl Worker {
         };
         let owner = shared.tasks.id();
 
+        // A pool worker offers what a steal left in its run queue if this loop
+        // ends on a failure or an unwind, before the caller destroys the root
+        // and after the searcher below has dropped. A root whose own poll
+        // unwinds, as when it takes a worker's failure, can drop its state
+        // inside that poll, before the guard runs. A second handle to the
+        // worker's local state lets the guard borrow it while this loop holds
+        // the worker.
+        let local = self.local.clone();
+        let stolen = index.map(|_| pool::OfferStolen::new(&local));
+
         // A pool worker's part in searching and waking. Dropped on every
         // return and unwind of this loop, it withdraws a live idle publication
         // and returns a held search count before the caller destroys the root.
@@ -1839,6 +1856,11 @@ impl Worker {
                 // foreign wake queues a message that sets it when applied.
                 // Pending must not clear a wake caused by the root itself.
                 if let Poll::Ready(output) = root.as_mut().poll(&mut cx) {
+                    // The root finished, so its destruction waits for nothing,
+                    // and cleanup disposes of what is left in the run queue.
+                    if let Some(stolen) = stolen {
+                        stolen.disarm();
+                    }
                     return Some(output);
                 }
             }
@@ -1951,6 +1973,11 @@ impl Worker {
                 // Running again ends a search, and the catch-up's callbacks run
                 // user code.
                 searcher.leave_search();
+
+                #[cfg(test)]
+                if !self.local.borrow().ready().is_empty() {
+                    tests::at_park(tests::ParkPoint::Took);
+                }
 
                 if owed {
                     self.catch_up(None);
