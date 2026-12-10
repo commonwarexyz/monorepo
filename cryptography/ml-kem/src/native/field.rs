@@ -142,11 +142,75 @@ pub fn reduce<S: Simd>(simd: S, a: S::U16) -> S::U16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::backends;
 
     #[test]
     fn constants() {
         assert_eq!(Q, 13 * (1 << 8) + 1);
         assert_eq!(Q.wrapping_mul(Q_INV), 1);
         assert_eq!(R, 2285);
+    }
+
+    /// Runs [reduce] on every number that a lane holds, in order.
+    struct Reduce;
+
+    impl<S: Simd> Operation<S> for &Reduce {
+        type Output = Vec<u16>;
+
+        fn portable(self, simd: S) -> Vec<u16> {
+            let mut lanes: Vec<u16> = (0..=u16::MAX).collect();
+            for lanes in lanes.chunks_exact_mut(S::U16_LANES) {
+                simd.u16_store(reduce(simd, simd.u16_load(lanes)), lanes);
+            }
+            lanes
+        }
+    }
+
+    /// Multiplies every number below `2^15`, in order, by the constant with [mul_shoup].
+    struct MulShoup(u16);
+
+    impl<S: Simd> Operation<S> for &MulShoup {
+        type Output = Vec<u16>;
+
+        fn portable(self, simd: S) -> Vec<u16> {
+            let w = simd.u16_splat(self.0);
+            let w_shoup = simd.u16_splat(shoup(self.0));
+            let mut lanes: Vec<u16> = (0..1 << 15).collect();
+            for lanes in lanes.chunks_exact_mut(S::U16_LANES) {
+                simd.u16_store(mul_shoup(simd, simd.u16_load(lanes), w, w_shoup), lanes);
+            }
+            lanes
+        }
+    }
+
+    /// Checks [reduce] on every number that a lane holds.
+    ///
+    /// The kernel divides by multiplying with an approximation of the inverse of `q`, and a
+    /// check of every input confirms that it reduces each. [super::ntt::forward], its one caller,
+    /// passes lanes below `10q` only.
+    #[test]
+    fn every_lane_reduces() {
+        let reduced = backends::run!(&Reduce);
+        for (a, reduced) in (0..=u16::MAX).zip(reduced) {
+            assert_eq!(reduced, a % Q, "lane {a}");
+        }
+    }
+
+    /// Checks [mul_shoup] on every pair of inputs that it accepts: every number below `2^15`
+    /// times every constant below `q`, with one constant in all the lanes of a vector.
+    ///
+    /// The transforms multiply lanes of up to `9q`, which is close to `2^15`, and their own
+    /// checks cannot tell how large the lanes of a drawn polynomial get.
+    #[test]
+    fn every_product() {
+        for w in 0..Q {
+            let products = backends::run!(&MulShoup(w));
+            for (a, product) in (0..1 << 15).zip(products) {
+                assert!(
+                    product < 2 * Q && product % Q == mul(a % Q, w),
+                    "{a} * {w} gave {product}"
+                );
+            }
+        }
     }
 }
