@@ -9,6 +9,9 @@ pub struct Reservation<N: Array> {
     /// Metadata about the reservation.
     metadata: Metadata<N>,
 
+    /// Identifies the reservation among all those the tracker has granted.
+    id: u64,
+
     /// Used to automatically notify the completion of the reservation when it is dropped.
     ///
     /// Stored as an `Option` to avoid unnecessary cloning by `take`ing the value.
@@ -17,9 +20,10 @@ pub struct Reservation<N: Array> {
 
 impl<N: Array> Reservation<N> {
     /// Create a new reservation for a peer.
-    pub const fn new(metadata: Metadata<N>, releaser: Releaser<N>) -> Self {
+    pub const fn new(metadata: Metadata<N>, id: u64, releaser: Releaser<N>) -> Self {
         Self {
             metadata,
+            id,
             releaser: Some(releaser),
         }
     }
@@ -27,6 +31,11 @@ impl<N: Array> Reservation<N> {
     /// Returns the metadata associated with this reservation.
     pub const fn metadata(&self) -> &Metadata<N> {
         &self.metadata
+    }
+
+    /// Returns the identifier of this reservation.
+    pub const fn id(&self) -> u64 {
+        self.id
     }
 }
 

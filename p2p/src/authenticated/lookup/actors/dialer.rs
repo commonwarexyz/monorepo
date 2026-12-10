@@ -295,7 +295,7 @@ mod tests {
             );
             let ingress = Ingress::from(address);
             let reservation =
-                Reservation::new(Metadata::Dialer(peer.clone()), Releaser::new(releaser));
+                Reservation::new(Metadata::Dialer(peer.clone()), 0, Releaser::new(releaser));
             let (mut supervisor, _supervisor_rx) =
                 Mailbox::<spawner::Message<_, _, PublicKey>>::new(
                     context.child("supervisor_mailbox"),
@@ -416,7 +416,7 @@ mod tests {
                                 cups::Version::V1,
                             );
                             let metadata = Metadata::Dialer(public_key);
-                            let res = tracker::Reservation::new(metadata, releaser.clone());
+                            let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
                             let _ = reservation.send(Some((res, ingress, suite)));
@@ -590,7 +590,7 @@ mod tests {
                                 cups::Version::V1,
                             );
                             let metadata = Metadata::Dialer(public_key);
-                            let res = tracker::Reservation::new(metadata, releaser.clone());
+                            let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
                             let _ = reservation.send(Some((res, ingress, suite)));
