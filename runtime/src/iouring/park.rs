@@ -1108,7 +1108,10 @@ pub mod tests {
             }
 
             impl TestRing {
-                /// Use the driver's flags so task work runs on enter.
+                /// Build the ring with the driver's flags. With deferred task
+                /// work, a ring wait's completion waits until the owner next
+                /// runs the ring's task work instead of interrupting the
+                /// owner's thread futex wait, as in production.
                 pub(super) fn new() -> Self {
                     Self {
                         ring: IoUring::new(8).unwrap(),
@@ -1137,7 +1140,8 @@ pub mod tests {
                     self.ring.submit().unwrap();
                 }
 
-                /// Run deferred task work without waiting.
+                /// Run deferred task work without waiting, which posts the
+                /// completion of a ring wait that a wake released.
                 pub(super) fn run_task_work(&mut self) {
                     self.ring.submit_and_get_events().unwrap();
                 }
