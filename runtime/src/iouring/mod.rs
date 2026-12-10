@@ -61,6 +61,10 @@
 //! overdue. No peer expires a dedicated worker's sleeps, and while every other
 //! pool worker is parked, none expires a pool worker's either.
 //!
+//! Each worker registers its ring in its thread's table of 16 registered
+//! rings, which other io_uring users on that thread share, so the thread that
+//! starts the runner needs a free slot.
+//!
 //! # I/O in Flight
 //!
 //! Open workers never refuse I/O or limit how much network I/O is in flight. A

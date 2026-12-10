@@ -1264,6 +1264,7 @@ pub mod tests {
             // The kernel's compare failed, so the wait completed with EAGAIN.
             let cqe = ring.wait();
             assert_eq!(cqe.result(), -libc::EAGAIN);
+            assert!(!cqe.more());
 
             drop(arm);
             assert!(parker.moved(seen));

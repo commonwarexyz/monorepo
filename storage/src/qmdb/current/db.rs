@@ -1298,7 +1298,6 @@ mod tests {
                 unordered::{fixed, variable},
             },
             floor::Hold,
-            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
         },
         translator::{OneCap, TwoCap},
     };
@@ -1688,45 +1687,6 @@ mod tests {
         });
     }
 
-    /// A snapshot serves what the operations log served at capture while the database updates
-    /// the captured keys, flipping their activity bits and raising the floor past a bitmap chunk,
-    /// and prunes past them.
-    #[test_traced]
-    fn test_snapshot_serves_like_live_log() {
-        let executor = deterministic::Runner::default();
-        executor.start(|ctx| async move {
-            let db = MmrDb::init(
-                ctx.child("storage"),
-                fixed_config::<OneCap>("snapshot-churn"),
-                None,
-            )
-            .await
-            .unwrap();
-            let db = populate_fixed_db::<mmr::Family, _>(db, 0, 10).await;
-            let earlier = db.bounds().end;
-            let db = populate_fixed_db::<mmr::Family, _>(db, 10, 10).await;
-            let latest = db.bounds().end;
-            let requests = snapshot_requests(earlier, latest);
-            let expected = serve_encoded(&db.any, &requests).await;
-            let (mut db, snapshot) = db.snapshot().await.unwrap();
-
-            let mut rounds = 0;
-            while db.sync_boundary() <= latest {
-                rounds += 1;
-                assert!(
-                    rounds <= 64,
-                    "floor never rose past the captured operations"
-                );
-                db = populate_fixed_db::<mmr::Family, _>(db, 0, 20).await;
-            }
-            let boundary = db.sync_boundary();
-            db = db.prune(boundary).await.unwrap();
-            assert!(db.bounds().start >= latest);
-            assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
-
-            db.destroy().await.unwrap();
-        });
-    }
     /// Reading a retained graft root never consults the fallback tree, even after a prefix release.
     #[test]
     fn test_retained_graft_reads() {

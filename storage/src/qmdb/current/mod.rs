@@ -576,15 +576,17 @@ pub mod tests {
 
     pub use super::BitmapPrunedBits;
     use super::{
-        Codec, Config, MerkleConfig, Operation, Strategy, Update, batch, db, grafting, ordered,
-        unordered,
+        Codec, Config, IndexFactory, MerkleConfig, Operation, Strategy, Update, authenticated,
+        batch, db, grafting, init_db, ordered, unordered,
     };
     use crate::{
         index::{Ordered as OrderedIndex, Unordered as UnorderedIndex},
-        journal::contiguous::{Mutable, fixed::Config as FConfig, variable::Config as VConfig},
+        journal::contiguous::{
+            Mutable, Snapshottable, fixed::Config as FConfig, variable::Config as VConfig,
+        },
         merkle::{self, mmb, mmr, storage::Storage as _},
         qmdb::{
-            ProofExt as _,
+            IndexBuild, ProofExt as _,
             any::{
                 batch::Slot,
                 operation::update,
@@ -608,6 +610,10 @@ pub mod tests {
             current::batch::BitmapView,
             floor::{Bounded, Hold},
             store::tests::{TestKey, TestValue},
+            sync::{
+                Request,
+                source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
+            },
             value::{FixedEncoding, ValueEncoding, VariableEncoding},
         },
         translator::Translator,
@@ -619,9 +625,10 @@ pub mod tests {
         deterministic::{self, Context},
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, TestRng, bitmap::Readable};
-    use core::future::Future;
+    use core::{future::Future, marker::PhantomData};
     use ordered::tests::test_build_small_close_reopen as test_ordered_build_small_close_reopen;
     use rand::Rng;
+    use rstest::rstest;
     use std::{
         collections::BTreeMap,
         num::{NonZeroU16, NonZeroUsize},
@@ -4803,7 +4810,7 @@ pub mod tests {
             let db = db.apply_batch(Arc::clone(&p_m)).await.unwrap();
             let db = db.commit().await.unwrap();
 
-            // Build c off p_m. c is held and shares the DB's bitmap via its chain.
+            // Build c off p_m and hold it across the prune.
             let c = p_m
                 .new_batch::<Sha256>()
                 .write(key(250), Some(val(99_999)))
@@ -4957,6 +4964,79 @@ pub mod tests {
             assert_eq!(reopened.get(&key(300)).await.unwrap(), Some(val(300)));
 
             reopened.destroy().await.unwrap();
+        });
+    }
+
+    /// Builds a variant's config for a partition.
+    type ConfigFor<T, J> = fn(&str) -> Config<T, J, Sequential>;
+
+    /// A snapshot serves what the operations log served at capture, including a batch applied
+    /// and not committed, while the database updates the captured keys, flipping their activity
+    /// bits and raising the floor past a bitmap chunk, and prunes past them.
+    #[rstest]
+    #[case::unordered_fixed(PhantomData::<UnorderedFixedDb>, fixed_config)]
+    #[case::unordered_variable(PhantomData::<UnorderedVariableDb>, variable_config)]
+    #[case::ordered_fixed(PhantomData::<OrderedFixedDb>, fixed_config)]
+    #[case::ordered_variable(PhantomData::<OrderedVariableDb>, variable_config)]
+    #[case::unordered_fixed_mmb(PhantomData::<UnorderedFixedMmbDb>, fixed_config)]
+    #[case::unordered_variable_mmb(PhantomData::<UnorderedVariableMmbDb>, variable_config)]
+    #[case::ordered_fixed_mmb(PhantomData::<OrderedFixedMmbDb>, fixed_config)]
+    #[case::ordered_variable_mmb(PhantomData::<OrderedVariableMmbDb>, variable_config)]
+    #[test_traced]
+    fn test_snapshot_serves_like_live_log<F, C, I, U>(
+        #[case] _db: PhantomData<db::Db<F, Context, C, I, Sha256, U, 32, Sequential>>,
+        #[case] config: ConfigFor<I::Translator, C::Config>,
+    ) where
+        F: merkle::Graftable,
+        C: authenticated::Backing<Context, Item = Operation<F, U>> + Snapshottable + 'static,
+        I: IndexFactory<Value = Location<F>> + IndexBuild<F>,
+        U: Update<Key = Digest, Value = Digest>,
+        Operation<F, U>: Codec,
+        db::Db<F, Context, C, I, Sha256, U, 32, Sequential>:
+            DbAny<Family = F, Key = Digest, Value = Digest>,
+    {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Commit one batch, then apply a second without committing it.
+            let writes = |keys: Range<u64>| keys.map(|i| (key(i), Some(val(i))));
+            let db: db::Db<F, Context, C, I, Sha256, U, 32, Sequential> =
+                init_db(context.child("storage"), config("snapshot-churn"), None)
+                    .await
+                    .unwrap();
+            let db = commit_writes(db, writes(0..10)).await.unwrap();
+            let earlier = db.bounds().end;
+            let db = apply_writes(db, writes(10..20)).await.unwrap();
+            let latest = db.bounds().end;
+
+            // Capture the snapshot beside what the log serves. The last request reads operations
+            // that only the uncommitted batch appended.
+            let mut requests = snapshot_requests(earlier, latest);
+            requests.push(Request::Operations {
+                size: latest,
+                start: earlier,
+                max_ops: NZU64!(4),
+            });
+            let expected = serve_encoded(&db.any, &requests).await;
+            let (mut db, snapshot) = db.snapshot().await.unwrap();
+
+            // Update the captured keys until the floor passes them, then prune past them.
+            let mut rounds = 0;
+            while db.sync_boundary() <= latest {
+                rounds += 1;
+                assert!(
+                    rounds <= 64,
+                    "floor never rose past the captured operations"
+                );
+                db = commit_writes(db, writes(0..20)).await.unwrap();
+            }
+            let boundary = db.sync_boundary();
+            db = db.prune(boundary).await.unwrap();
+            assert!(db.bounds().start >= latest);
+
+            // The snapshot serves what the log served at capture.
+            assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
+            db.destroy().await.unwrap();
         });
     }
 

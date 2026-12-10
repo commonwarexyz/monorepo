@@ -1538,6 +1538,15 @@ pub mod tests {
         }
     }
 
+    #[cfg(not(feature = "loom"))]
+    impl CqueueEntry {
+        /// Whether the kernel will post another CQE for the same SQE
+        /// (`IORING_CQE_F_MORE`).
+        pub const fn more(&self) -> bool {
+            self.flags & (1 << 1) != 0
+        }
+    }
+
     impl CompletionQueue<'_> {
         /// Whether the view has no CQEs left.
         pub const fn is_empty(&self) -> bool {
@@ -2243,9 +2252,11 @@ pub mod tests {
     fn test_send_vectored_to_a_closed_peer_raises_no_sigpipe() {
         // Block SIGPIPE on this thread, which submits the send, so the kernel
         // queues a raised SIGPIPE here instead of discarding it as ignored.
-        let mut set = mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let mut set = mem::MaybeUninit::<libc::sigset_t>::zeroed();
         let mut old = mem::MaybeUninit::<libc::sigset_t>::uninit();
-        // SAFETY: Both pointers refer to signal sets owned by this frame.
+        // SAFETY: Both pointers refer to signal sets owned by this frame, and
+        // `set` starts zeroed because `sigemptyset` may write only its
+        // leading words.
         let set = unsafe {
             assert_eq!(libc::sigemptyset(set.as_mut_ptr()), 0);
             assert_eq!(libc::sigaddset(set.as_mut_ptr(), libc::SIGPIPE), 0);

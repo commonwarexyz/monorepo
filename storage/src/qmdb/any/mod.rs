@@ -380,13 +380,15 @@ pub(crate) mod test {
     use crate::{
         index::Unordered as UnorderedIndex,
         journal::contiguous::{
-            Contiguous as _, Mutable, fixed::Config as FConfig, variable::Config as VConfig,
+            Contiguous as _, Mutable, Snapshottable, fixed::Config as FConfig,
+            variable::Config as VConfig,
         },
         merkle::Location as GenericLocation,
         qmdb::{
             ProofExt as _,
             any::{Config, MerkleConfig, db::Db},
             chain::Bounds,
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
         },
         translator::{OneCap, TwoCap},
     };
@@ -394,7 +396,13 @@ pub(crate) mod test {
     use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
     use commonware_runtime::{Supervisor as _, buffer::paged::CacheRef, deterministic::Context};
     use commonware_utils::{NZU16, NZU64, NZUsize, Widen, bitmap::Prunable};
-    use core::{fmt::Debug, future::Future, ops::RangeInclusive, pin::Pin};
+    use core::{
+        fmt::Debug,
+        future::Future,
+        marker::PhantomData,
+        ops::{Range, RangeInclusive},
+        pin::Pin,
+    };
     use std::{
         collections::{BTreeMap, BTreeSet, HashMap},
         num::{NonZeroU16, NonZeroUsize},
@@ -7783,6 +7791,82 @@ pub(crate) mod test {
 
             assert_eq!(db.get(&key(0)).await.unwrap(), Some(val(0)));
             assert_eq!(db.get(&key(1)).await.unwrap(), Some(val(1)));
+
+            db.destroy().await.unwrap();
+        });
+    }
+
+    /// Builds a variant's config for a partition.
+    type ConfigFor<T, J> = fn(&str) -> Config<T, J, Sequential>;
+
+    /// A snapshot serves what the database served at capture, including batches applied and not
+    /// committed, while the database rewrites every captured key and prunes past the requested
+    /// operations.
+    #[rstest::rstest]
+    #[case::unordered_fixed(PhantomData::<UnorderedFixed>, fixed_db_config)]
+    #[case::unordered_variable(PhantomData::<UnorderedVariable>, variable_db_config)]
+    #[case::ordered_fixed(PhantomData::<OrderedFixed>, fixed_db_config)]
+    #[case::ordered_variable(PhantomData::<OrderedVariable>, variable_db_config)]
+    #[case::unordered_fixed_mmb(PhantomData::<MmbUnorderedFixed>, fixed_db_config)]
+    #[case::unordered_variable_mmb(PhantomData::<MmbUnorderedVariable>, variable_db_config)]
+    #[case::ordered_fixed_mmb(PhantomData::<MmbOrderedFixed>, fixed_db_config)]
+    #[case::ordered_variable_mmb(PhantomData::<MmbOrderedVariable>, variable_db_config)]
+    fn test_any_snapshot<F, C, I, U>(
+        #[case] _db: PhantomData<Db<F, Context, C, I, Sha256, U, Sequential>>,
+        #[case] config: ConfigFor<I::Translator, C::Config>,
+    ) where
+        F: Family,
+        C: authenticated::Backing<Context, Item = Operation<F, U>> + Snapshottable + 'static,
+        I: IndexFactory<Value = GenericLocation<F>> + crate::qmdb::IndexBuild<F>,
+        U: Update<Key = Digest, Value = Digest>,
+        Operation<F, U>: Codec,
+        Db<F, Context, C, I, Sha256, U, Sequential>: DbAny<
+                Family = F,
+                Key = Digest,
+                Value = Digest,
+                Merkleized = Arc<batch::MerkleizedBatch<F, Digest, U, Sequential>>,
+                Batch = batch::UnmerkleizedBatch<F, Sha256, U, Sequential>,
+            >,
+    {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Apply writes to `keys` as one batch without committing it.
+            let apply = async |db: Db<F, Context, C, I, Sha256, U, Sequential>,
+                               keys: Range<u64>| {
+                let writes: Vec<_> = keys.map(|i| (key(i), Some(val(i)))).collect();
+                let batch = build(&db, db.new_batch(), &writes).await;
+                db.apply_batch(batch).await.unwrap()
+            };
+
+            // Apply two batches and commit neither.
+            let db = init_with_bitmap(
+                context.child("storage"),
+                config("snapshot"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let db = apply(db, 0..10).await;
+            let earlier = db.bounds().end;
+            let db = apply(db, 10..20).await;
+            let latest = db.bounds().end;
+
+            // Capture the snapshot beside what the database serves.
+            let requests = snapshot_requests(earlier, latest);
+            let expected = serve_encoded(&db, &requests).await;
+            let (db, snapshot) = db.snapshot().await.unwrap();
+
+            // Rewrite every captured key and prune past the requested operations.
+            let db = apply(db, 0..10).await;
+            let db = apply(db, 10..20).await;
+            let boundary = db.sync_boundary();
+            let db = db.prune(boundary).await.unwrap();
+            assert!(db.bounds().start > GenericLocation::new(4));
+
+            // The snapshot serves what the database served at capture.
+            assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
 
             db.destroy().await.unwrap();
         });

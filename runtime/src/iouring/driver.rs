@@ -1163,8 +1163,7 @@ pub mod tests {
         /// One failure scoped to the calling thread and the selected ring.
         static FAULT: Cell<Option<(RawFd, Fault)>> = const { Cell::new(None) };
 
-        /// Driver teardown steps and panicking warnings on this thread, in
-        /// order.
+        /// Driver teardown steps on this thread, in order.
         static TEARDOWN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 
         /// Callback run once at the end of this thread's next service turn
@@ -4782,7 +4781,7 @@ pub mod tests {
         assert_eq!(teardown_steps(), ["cancel", "cancel"]);
         drop(fault);
 
-        // The retry removed the wait, so the drop kept no handle on the word.
+        // The wait was removed, so the drop kept no handle on the word.
         assert_eq!(handles(&parker), handles_without_driver);
     }
 }
