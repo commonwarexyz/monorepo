@@ -71,7 +71,8 @@ jobs:
       run: just clippy
     - name: Dylint
       if: matrix.os == 'ubuntu-latest'
-      run: just dylint
+      # Unset target linker overrides so .github/dylints/*/.cargo/config.toml keeps dylint-link.
+      run: env -u CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER -u CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS just dylint
     - name: Check docs
       run: just check-docs
     - name: Test docs
