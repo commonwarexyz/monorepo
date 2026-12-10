@@ -70,7 +70,14 @@ pub trait Variant: Clone + Send + Sync + Hash + Eq + Debug + 'static {
 
     /// Verifies `signature` against pairings of corresponding public keys and message hashes.
     ///
-    /// Empty inputs, inputs with different lengths, and identity signatures are invalid.
+    /// Empty inputs, inputs with different lengths, and identity signatures are invalid. Identity
+    /// entries in `publics` or `hms` are not rejected and contribute nothing to the pairing
+    /// product.
+    ///
+    /// # Warning
+    ///
+    /// Callers must ensure every element of `publics`, `hms`, and `signature` has been
+    /// subgroup-checked.
     #[stability(ALPHA)]
     fn verify_pairing_product(
         publics: &[Self::Public],
