@@ -1839,8 +1839,7 @@ impl Worker {
 
             // A retained write may still be queued without an SQE in flight.
             // Service must stage that work before we consider waiting for a CQE.
-            self.service(false);
-            self.callbacks(None);
+            self.catch_up(None);
 
             let mut local = self.local.borrow_mut();
 
@@ -2039,6 +2038,15 @@ impl Worker {
         shift.take_global(local.borrow_mut().ready_mut())
     }
 
+    /// Run a kernel service pass without deferring it, then detach and run one
+    /// callback batch. Return the searcher's held count first if a searcher is
+    /// supplied and the batch is nonempty.
+    #[inline]
+    fn catch_up(&mut self, searcher: Option<&mut Searcher<'_>>) {
+        self.service(false);
+        self.callbacks(searcher);
+    }
+
     /// Try to steal from the other run queues, then publish this worker idle
     /// and look once more. Returns whether to run again instead of waiting,
     /// because the search stole or observed work or a claim answered the last
@@ -2235,6 +2243,13 @@ impl Worker {
                 )
             };
 
+            // Whether a turn that goes round again owes a catch-up: an idle
+            // turn must stage work introduced by its callbacks, and a wake
+            // alone needs one only if GETEVENTS was deferred. Every exit that
+            // goes round again tests this one value. Those after the first are
+            // reached only with `pending_submissions` false.
+            let owed = (kernel_deferred && needs_kernel) || (defer && pending_submissions);
+
             // Queued submissions need another service turn even when no task
             // has a notification that would cause it to be polled. A turn that
             // began with messages left in its scratch took no batch, and a
@@ -2253,11 +2268,8 @@ impl Worker {
                     searcher.leave_search();
                 }
 
-                if (kernel_deferred && needs_kernel) || (defer && pending_submissions) {
-                    // An idle turn must stage work introduced by its callbacks.
-                    // A wake alone needs catch-up only if GETEVENTS was deferred.
-                    self.service(false);
-                    self.callbacks(None);
+                if owed {
+                    self.catch_up(None);
                 }
 
                 continue;
@@ -2274,9 +2286,8 @@ impl Worker {
                     searcher.leave_search();
                 }
 
-                if kernel_deferred && needs_kernel {
-                    self.service(false);
-                    self.callbacks(None);
+                if owed {
+                    self.catch_up(None);
                 }
 
                 continue;
@@ -2292,9 +2303,8 @@ impl Worker {
                 // user code.
                 searcher.leave_search();
 
-                if kernel_deferred && needs_kernel {
-                    self.service(false);
-                    self.callbacks(None);
+                if owed {
+                    self.catch_up(None);
                 }
 
                 continue;
@@ -2323,8 +2333,7 @@ impl Worker {
                 if !result.expect("io_uring kernel wait failed") {
                     // A rejected wait may not have entered the kernel. Complete
                     // its deferred service obligation before another polling turn.
-                    self.service(false);
-                    self.callbacks(searcher.as_mut());
+                    self.catch_up(searcher.as_mut());
                 }
             } else {
                 // A future timer by itself uses a timed futex wait. Spinning

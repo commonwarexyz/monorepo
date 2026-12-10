@@ -405,12 +405,26 @@ thread_local! {
     /// Whether this thread's worker offered, in its current turn, to defer
     /// kernel service to its wait, and whether its service deferred it.
     static KERNEL_SERVICE: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+
+    /// Turns of this thread's worker that have run their own service, the
+    /// current one included once it has.
+    static TURN: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Record whether the calling worker's current turn offered to defer kernel
-/// service to its wait, and whether its service deferred it.
+/// Record that the calling worker's current turn ran its own service, whether
+/// the turn offered to defer kernel service to its wait, and whether that
+/// service deferred it. A catch-up service is not recorded, so it belongs to
+/// the turn that owed it.
 pub fn record_kernel_service(offered: bool, deferred: bool) {
     KERNEL_SERVICE.set((offered, deferred));
+    TURN.set(TURN.get() + 1);
+}
+
+/// The calling worker's current turn, counted from one at each turn's own
+/// service. The turn's polls come before that service, so they still read the
+/// turn before.
+fn turn() -> usize {
+    TURN.get()
 }
 
 /// Whether the calling worker's current turn offered to defer kernel service
@@ -810,6 +824,24 @@ impl ArcWake for WakeAndWait {
     }
 }
 
+/// A callback that records the thread it starts on and that thread's turn, then
+/// runs `then`.
+struct InTurn {
+    /// Where the callback started, once it has.
+    started: Mutex<Option<(ThreadId, usize)>>,
+    /// The callback proper.
+    then: Arc<WakeAndWait>,
+}
+
+impl ArcWake for InTurn {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.started
+            .lock()
+            .get_or_insert((thread::current().id(), turn()));
+        ArcWake::wake_by_ref(&this.then);
+    }
+}
+
 /// Wakes the recorded tasks it holds when dropped, then waits a bounded time
 /// for one of them to run, recording whether it did. It never panics, since
 /// it runs while its worker unwinds.
@@ -888,15 +920,24 @@ enum CatchUp {
     AfterSearch,
 }
 
-/// A worker returns its search count before the catch-up service at `catch_up`,
-/// because its callbacks run user code.
+/// A worker that goes round again at `catch_up` runs the kernel service its
+/// turn deferred before its next polls, and returns its search count before
+/// that catch-up service, because its callbacks run user code.
 ///
 /// Worker one, holding a count and with a receive pending in its io_uring ring,
 /// reaches the service with a timer, already due, that a hook registers after
-/// the turn's own service, so only the catch-up service collects it. The
-/// timer's callback wakes two idle tasks into worker one's run queue and blocks
-/// until worker two, parked, has run one of them, while the root holds worker
-/// zero. A count held across the callback would keep worker two asleep.
+/// the turn's own service, so on worker one only the catch-up service can
+/// collect it in this turn, although a peer can rescue it first. The timer's
+/// callback wakes two idle tasks into worker one's run queue and blocks until
+/// worker two, parked, has run one of them, while the root holds worker zero. A
+/// count held across the callback would keep worker two asleep.
+///
+/// The hook also checks that the turn deferred its kernel service, and the
+/// callback must start in that same turn. A worker that went round without the
+/// catch-up would poll first and collect the timer in its next turn's own
+/// service. Returning the count wakes worker two, which can rescue the timer
+/// before worker one's catch-up reaches it. The callback then starts on worker
+/// two, and that run says nothing about the catch-up.
 fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
     Runner::new(config().with_worker_threads(3)).start(|context| async move {
         let pool = context.shared.pool.clone();
@@ -906,6 +947,11 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         let backlog = Recorded::spawn(&context, 2);
         let woken = Recorded::spawn(&context, 2);
         let trigger = WakeAndWait::new(&woken);
+        let callback = Arc::new(InTurn {
+            started: Mutex::new(None),
+            then: trigger.clone(),
+        });
+        let owed = Arc::new(Mutex::new(None));
         every_worker_waits(&pool).await;
 
         // Worker one holds a receive in its io_uring ring, so its idle turns
@@ -932,11 +978,20 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         );
 
         // Register a timer on worker one after the turn's own service, already
-        // due when it is inserted, so only the catch-up service collects it.
+        // due when it is inserted, so on worker one only the catch-up service
+        // can collect it in this turn, although a peer can rescue it first. The
+        // turn deferred its kernel service to the wait it will not reach, so it
+        // owes the catch-up.
         let register = {
-            let trigger = trigger.clone();
+            let (callback, owed) = (callback.clone(), owed.clone());
             move || {
-                let waker = waker(trigger);
+                assert_eq!(
+                    kernel_service(),
+                    (true, true),
+                    "the turn must defer its kernel service"
+                );
+                *owed.lock() = Some((thread::current().id(), turn()));
+                let waker = waker(callback);
                 let local = Local::current().unwrap();
                 {
                     let mut local = local.borrow_mut();
@@ -999,6 +1054,18 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
 
         // The root stays in its poll until the callback has finished.
         spin_until(|| trigger.is_done(), "the callback must finish");
+
+        // The catch-up service collected the timer in the turn that owed it, so
+        // before worker one polled again, unless a peer rescued the timer first
+        // and ran the callback on its own thread.
+        let (owner_thread, owed_turn) = owed.lock().expect("worker one must register the timer");
+        let (ran_thread, started_turn) = callback.started.lock().expect("the callback must start");
+        if ran_thread == owner_thread {
+            assert_eq!(
+                started_turn, owed_turn,
+                "the catch-up service must run in the turn that owes it"
+            );
+        }
         for task in backlog.tasks.into_iter().chain(woken.tasks) {
             task.await.unwrap();
         }
