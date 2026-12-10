@@ -189,8 +189,9 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
 }
 
 /// Whether a run must make progress: a valid configuration and no withheld
-/// block. A connected run must finalize `required_containers`; a cut run must
-/// make progress after its GST (see [`reach_gst`]).
+/// block. A connected run without degraded links must finalize
+/// `required_containers`; a cut or degraded run must make progress after its
+/// GST (see [`gst_of`] and [`reach_gst`]).
 fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
     input.configuration.is_valid() && matches!(input.block_filter, BlockFilterChoice::None)
 }
@@ -200,30 +201,41 @@ fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
 const GST_TAG: u8 = 0x5a;
 
 /// When the network faults of a run end, counted from its network setup: the
-/// GST at which a cut run heals, and the time at which a connected run with
-/// slow links gets its underlying links back. 1 to [`FAULT_PHASE`] in whole
-/// seconds, drawn from `raw_bytes` (each byte XOR a tag) through a [`FuzzRng`]
-/// of its own, so the input decodes as before.
+/// GST at which a run of [`gst_of`] heals, and the time at which another
+/// connected run with slow links gets its underlying links back. 1 to
+/// [`FAULT_PHASE`] in whole seconds, drawn from `raw_bytes` (each byte XOR a
+/// tag) through a [`FuzzRng`] of its own, so the input decodes as before.
 fn gst_after(raw_bytes: &[u8]) -> Duration {
     let mut stream = FuzzRng::new(raw_bytes.iter().map(|byte| byte ^ GST_TAG).collect());
     Duration::from_secs(stream.random_range(1..=FAULT_PHASE.as_secs()))
 }
 
 /// When the network of a run heals, counted from its network setup (see
-/// [`gst_after`]): only a run whose network is cut (a static or adaptive
-/// partition) and that is not a trusted continuation has a GST.
+/// [`gst_after`]). Only a run that is not a trusted continuation has a GST, and
+/// only when its network is cut (a static or adaptive partition) or it has
+/// degraded links and must make progress (see
+/// [`should_bound_standard_liveness`]). A connected run has degraded links when
+/// `degraded_network` is set and its configuration is `N4F1C3`, as the network
+/// setup builds them. Progress after GST is promised only when no honest
+/// message is dropped, so the degraded links of a run that must make progress
+/// end at GST. A degraded run that checks only safety has no GST and keeps its
+/// lossy links.
 fn gst_of(input: &FuzzInput, trusted: bool) -> Option<Duration> {
-    (!trusted && !input.partition.is_connected()).then(|| gst_after(&input.raw_bytes))
+    let cut = !input.partition.is_connected();
+    let degraded = input.degraded_network
+        && input.configuration == N4F1C3
+        && should_bound_standard_liveness(input);
+    (!trusted && (cut || degraded)).then(|| gst_after(&input.raw_bytes))
 }
 
 /// The shortest post-GST window (see [`post_gst_window`]).
 const POST_GST_WINDOW_FLOOR: Duration = Duration::from_secs(300);
 
-/// How much later than the end of its post-GST window the runtime of a cut run
-/// times out, so that the named failure of [`join_finalizers`] comes first.
+/// How much later than the end of its post-GST window the runtime of a run with
+/// a GST times out, so that the named failure of [`join_finalizers`] comes first.
 const POST_GST_DEADLINE_MARGIN: Duration = Duration::from_secs(60);
 
-/// How long after its GST a cut run has to reach its progress target:
+/// How long after its GST a run has to reach its progress target:
 /// `max(300 s, 14 s x required_containers)`.
 fn post_gst_window(required_containers: u64) -> Duration {
     FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER
@@ -245,7 +257,7 @@ fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> dete
     }
 }
 
-/// A cut run at its GST, as [`reach_gst`] found it.
+/// A run at its GST, as [`reach_gst`] found it.
 struct Heal {
     /// The GST.
     at: SystemTime,
@@ -256,13 +268,20 @@ struct Heal {
     views: Vec<u64>,
 }
 
-/// Waits until `at`, then ends the network faults of a cut run: stops the
-/// `scheduler`, sets `healed` (the block relay filter's partition part), ends
-/// the slow links, restores the full mesh and releases every clog. Returns each
-/// reporter's finalized view at `at` and the progress target. The caller
-/// requires the target only when [`should_bound_standard_liveness`] holds,
-/// within [`post_gst_window`] (see [`join_finalizers`]); a run that withholds a
-/// block heals but checks only safety.
+/// Waits until `at`, then ends the network faults of a run with a GST (see
+/// [`gst_of`]): stops the `scheduler`, sets `healed` (the block relay filter's
+/// partition part), ends the slow links, restores the full mesh and releases
+/// every clog. Returns each reporter's finalized view at `at` and the progress
+/// target. The caller requires the target only when `liveness`
+/// ([`should_bound_standard_liveness`]) holds, within [`post_gst_window`] (see
+/// [`join_finalizers`]); a run that withholds a block heals but checks only
+/// safety.
+///
+/// The heal installs the loss-free [`default_link`] on every pair, a degraded
+/// edge included, when `liveness` holds: progress after GST is promised only
+/// when no honest message is dropped. Without `liveness` a pair with slow links
+/// gets its underlying link back (see [`slow::gst`]).
+#[allow(clippy::too_many_arguments)]
 async fn reach_gst<K, R>(
     context: &deterministic::Context,
     at: SystemTime,
@@ -270,6 +289,7 @@ async fn reach_gst<K, R>(
     participants: &[K],
     scheduler: Option<Handle<()>>,
     healed: Option<&AtomicBool>,
+    liveness: bool,
     reporters: &mut [(K, R)],
 ) -> Heal
 where
@@ -289,7 +309,11 @@ where
     if let Some(healed) = healed {
         healed.store(true, Ordering::Relaxed);
     }
-    slow::gst().await;
+    if liveness {
+        slow::gst_to_heal().await;
+    } else {
+        slow::gst().await;
+    }
     apply_partition(oracle, participants, None, &default_link()).await;
     clog::release_all().await;
     let target = views.iter().max().map_or(1, |baseline| baseline + 1);
@@ -765,7 +789,9 @@ fn run_standard_once_with<P: simplex::Simplex>(
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &input).await;
         let gst = gst.map(|after| context.current() + after);
-        // A run with slow links but no cut ends them at the time a cut would heal.
+        // A run with slow links but no GST ends them at the time a GST would
+        // be, and each pair gets its underlying link back: a degraded run that
+        // checks only safety keeps its lossy links after that time.
         let slow_gst = (gst.is_none() && slow::slowed_run())
             .then(|| context.current() + gst_after(&input.raw_bytes));
         let healed = Arc::new(AtomicBool::new(false));
@@ -1018,6 +1044,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                     &participants,
                     scheduler,
                     Some(&healed),
+                    should_bound_standard_liveness(&input),
                     &mut reporters,
                 )
                 .await;
@@ -1473,6 +1500,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                     &participants,
                     scheduler,
                     Some(&healed),
+                    should_bound_standard_liveness(&input),
                     &mut reporters,
                 )
                 .await;
@@ -3699,6 +3727,33 @@ mod tests {
         }
     }
 
+    /// A connected degraded run that checks progress and makes none after its
+    /// GST fails with the named failure of a cut run, before its runtime
+    /// deadline.
+    #[test]
+    fn degraded_run_without_progress_after_gst_names_its_failure() {
+        // The most containers: its window (420 s) is as long as the deadline of
+        // a connected run without a GST, so the named failure comes first only
+        // because a run with a GST has the deadline GST + window + margin.
+        let input = FuzzInput {
+            degraded_network: true,
+            ..test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE)
+        };
+        let message = panic_without_progress_after_gst(|| standard(input));
+        assert!(
+            message.starts_with(
+                "simplex: no progress after GST within 420s: target=18446744073709551615;"
+            ),
+            "{message}"
+        );
+        for node in 1..=3 {
+            assert!(
+                message.contains(&format!(" node{node}={{at_gst=")),
+                "{message}"
+            );
+        }
+    }
+
     /// Runs `run` with the fault summary armed and returns it.
     fn fault_summary_of(run: impl FnOnce()) -> fault_log::Summary {
         let _armed = fault_log::arm();
@@ -3931,6 +3986,7 @@ mod tests {
                 &participants,
                 Some(scheduler),
                 Some(&healed),
+                true,
                 &mut reporters,
             )
             .await;
@@ -3983,18 +4039,134 @@ mod tests {
         );
     }
 
+    /// A degraded input with a withheld block: the run checks only safety.
+    fn degraded_safety_only_input() -> FuzzInput {
+        FuzzInput {
+            degraded_network: true,
+            block_filter: BlockFilterChoice::DropRecipient {
+                view: View::new(1),
+                target_idx: 1,
+            },
+            ..test_input(SEED, 5, TermLength::ONE)
+        }
+    }
+
+    /// A connected degraded run that checks progress has the GST of a cut run:
+    /// it heals once, at the drawn GST, and ends at its post-GST progress
+    /// check, well before the sleep a run without the check takes after GST.
     #[test]
-    fn connected_degraded_run_keeps_its_links_past_the_fault_phase() {
+    fn connected_degraded_run_that_checks_progress_heals_at_its_gst() {
         let input = FuzzInput {
             degraded_network: true,
             ..test_input(SEED, 400, TermLength::ONE)
         };
+        let gst = gst_after(&input.raw_bytes);
+        assert_eq!(gst_of(&input, false), Some(gst));
+        assert_eq!(gst_of(&input, true), None, "a trusted continuation");
         HEALS.take();
         let run =
             run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
-        assert!(run.end > FAULT_PHASE, "the run ends at {:?}", run.end);
-        // The heal is the only step that replaces links after setup.
+        assert_eq!(HEALS.take().len(), 1);
+        assert!(
+            run.end > gst && run.end < gst + MAX_SLEEP_DURATION,
+            "GST at {gst:?}, the run ends at {:?}",
+            run.end
+        );
+    }
+
+    /// A connected degraded run that checks only safety has no GST: it keeps
+    /// its lossy links and sleeps instead of checking progress.
+    #[test]
+    fn connected_degraded_run_that_checks_only_safety_has_no_gst() {
+        let input = degraded_safety_only_input();
+        assert_eq!(gst_of(&input, false), None);
+        HEALS.take();
+        let run =
+            run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
         assert!(HEALS.take().is_empty());
+        assert!(
+            run.end >= MAX_SLEEP_DURATION,
+            "the run ends at {:?}",
+            run.end
+        );
+    }
+
+    /// A connected run without degraded links has no GST and the absolute
+    /// `required_containers` check. The network builds degraded links only for
+    /// `N4F1C3`, so a set `degraded_network` on another configuration gives no
+    /// GST either.
+    #[test]
+    fn connected_run_without_degraded_links_has_no_gst() {
+        let flag_only = FuzzInput {
+            degraded_network: true,
+            ..audit_input()
+        };
+        assert_eq!(flag_only.configuration, N4F0C4);
+        assert!(should_bound_standard_liveness(&flag_only));
+        assert_eq!(gst_of(&flag_only, false), None);
+        let input = test_input(SEED, 5, TermLength::ONE);
+        assert!(should_bound_standard_liveness(&input));
+        assert_eq!(gst_of(&input, false), None);
+        HEALS.take();
+        let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+            input, false, false, false, None, None,
+        );
+        assert!(HEALS.take().is_empty());
+    }
+
+    /// The auditor states of runs that get no new GST: a connected run without
+    /// degraded links (plain, audited and with slow links), a degraded run that
+    /// checks only safety (plain and with slow links), and a cut run with slow
+    /// links, whose heal gives every pair the default link either way.
+    #[test]
+    fn runs_without_a_degraded_gst_are_unchanged() {
+        type P = simplex::SimplexCertificateMock;
+        let standard = |input: FuzzInput| {
+            run_standard_once::<P>(input, false, true, false, None, None)
+                .expect("a valid run is audited")
+                .auditor_state
+        };
+        let slowed = |input: FuzzInput| {
+            slow::Slowed {
+                inner: input,
+                plan: every_class(),
+            }
+            .run(standard)
+        };
+        let connected = test_input(SEED, 5, TermLength::ONE);
+        let cut = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..connected.clone()
+        };
+        let states = [
+            ("connected", standard(connected.clone())),
+            (
+                "connected audited",
+                run_audited_standard_once_with::<P>(connected.clone(), None, None).auditor,
+            ),
+            ("connected slowed", slowed(connected)),
+            (
+                "degraded safety-only",
+                standard(degraded_safety_only_input()),
+            ),
+            (
+                "degraded safety-only slowed",
+                slowed(degraded_safety_only_input()),
+            ),
+            ("cut slowed", slowed(cut)),
+        ];
+        let expected = [
+            ("connected", "3ddbb11f"),
+            ("connected audited", "a334726c"),
+            ("connected slowed", "2db86411"),
+            ("degraded safety-only", "3642220d"),
+            ("degraded safety-only slowed", "94ba3fdb"),
+            ("cut slowed", "9af3f3b2"),
+        ];
+        assert_eq!(
+            states,
+            expected.map(|(case, state)| (case, state.to_string()))
+        );
     }
 
     /// A plan with every class: `(sender + receiver) % 4` on each pair. On the
@@ -4011,10 +4183,11 @@ mod tests {
         }))
     }
 
-    /// A connected degraded run with slow links: until GST each pair runs its
-    /// class over its own link, the degraded link with its success rate on the
-    /// last node's six edges; at the drawn GST every pair gets its link back, the
-    /// degraded ones included, and the run then passes its liveness check.
+    /// A connected degraded run with slow links that checks progress: until GST
+    /// each pair runs its class over its own link, the degraded link with its
+    /// success rate on the last node's six edges; at the drawn GST it heals once
+    /// and every pair gets the loss-free default link, the degraded ones
+    /// included, and the run then passes its post-GST progress check.
     #[test]
     fn slow_classes_compose_with_degraded_links_and_end_at_gst() {
         let input = FuzzInput {
@@ -4022,6 +4195,7 @@ mod tests {
             ..test_input(SEED, 5, TermLength::ONE)
         };
         let plan = every_class();
+        HEALS.take();
         let log = slow::Slowed {
             inner: input,
             plan: plan.clone(),
@@ -4032,6 +4206,53 @@ mod tests {
             );
             slow::log()
         });
+        assert_eq!(HEALS.take().len(), 1);
+        let degraded = commonware_consensus_fuzz_core::degraded_link();
+        let last = slow::NODES - 1;
+        slow::check_log_healed(
+            &log,
+            &plan,
+            &slow::SIMPLEX_CLASSES,
+            |sender, receiver| {
+                if sender == last || receiver == last {
+                    degraded.clone()
+                } else {
+                    default_link()
+                }
+            },
+            |_, _| default_link(),
+        );
+        let lossy = log
+            .iter()
+            .filter(|call| call.success_rate == degraded.success_rate)
+            .count();
+        // Six edges slowed before GST (after their default link), none after it.
+        assert_eq!(lossy, 6, "{log:?}");
+        assert!(
+            log.iter()
+                .filter(|call| call.after_gst)
+                .all(|call| { call.success_rate == default_link().success_rate })
+        );
+    }
+
+    /// A connected degraded run with slow links that checks only safety: at the
+    /// drawn GST every pair gets its underlying link back, so the last node's
+    /// six edges stay lossy after GST.
+    #[test]
+    fn slow_degraded_run_that_checks_only_safety_keeps_its_lossy_links() {
+        let plan = every_class();
+        HEALS.take();
+        let log = slow::Slowed {
+            inner: degraded_safety_only_input(),
+            plan: plan.clone(),
+        }
+        .run(|input| {
+            let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+                input, false, false, false, None, None,
+            );
+            slow::log()
+        });
+        assert!(HEALS.take().is_empty());
         let degraded = commonware_consensus_fuzz_core::degraded_link();
         let last = slow::NODES - 1;
         slow::check_log(&log, &plan, &slow::SIMPLEX_CLASSES, |sender, receiver| {
@@ -4041,12 +4262,11 @@ mod tests {
                 default_link()
             }
         });
-        let lossy = log
+        let lossy_after_gst = log
             .iter()
-            .filter(|call| call.success_rate == degraded.success_rate)
+            .filter(|call| call.after_gst && call.success_rate == degraded.success_rate)
             .count();
-        // Six edges slowed before GST (after their default link) and six restored.
-        assert_eq!(lossy, 12, "{log:?}");
+        assert_eq!(lossy_after_gst, 6, "{log:?}");
     }
 
     /// A cut run with slow links keeps the classes on the links that stay and

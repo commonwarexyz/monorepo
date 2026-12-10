@@ -60,7 +60,7 @@ use std::{
 };
 
 /// Fewest containers every honest engine of cluster 1 must finalize in a
-/// connected run.
+/// connected run without degraded links.
 pub const GHOST_MIN_CONTAINERS: u64 = 8;
 /// Start leads of cluster 2, in milliseconds, selected by plan bits 5..4.
 pub const LEAD_MS: [u64; 4] = [0, 10, 20, 40];
@@ -600,9 +600,17 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
 
         let (target, heal) = match gst {
             Some(at) => {
-                let heal =
-                    reach_gst(&context, at, &oracle, &participants, None, None, &mut reporters)
-                        .await;
+                let heal = reach_gst(
+                    &context,
+                    at,
+                    &oracle,
+                    &participants,
+                    None,
+                    None,
+                    should_bound_standard_liveness(&input),
+                    &mut reporters,
+                )
+                .await;
                 (
                     should_bound_standard_liveness(&input).then_some(heal.target),
                     Some(heal),
@@ -827,11 +835,13 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// queued copy whose view is at most `plan.ahead` views past the view after the
 /// highest certificate an honest reporter of cluster 1 holds.
 ///
-/// When the coerced input is connected, the run waits until every honest
-/// engine of cluster 1 finalized `required_containers`. With a static partition
-/// the network of cluster 1 heals at the run's GST, 1 to 30 s after it starts,
-/// and every honest engine of cluster 1 must then finalize a view above the
-/// highest one any of them had finalized at GST.
+/// When the coerced input is connected and has no degraded links, the run
+/// waits until every honest engine of cluster 1 finalized
+/// `required_containers`. With a static partition or degraded links the network
+/// of cluster 1 heals at the run's GST, 1 to 30 s after it starts: every pair
+/// gets the loss-free link, a degraded one included, and every honest engine of
+/// cluster 1 must then finalize a view above the highest one any of them had
+/// finalized at GST.
 ///
 /// # Panics
 ///
@@ -843,7 +853,10 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// cluster 1:
 /// no invalid certificate, the recorded vote invariants with the ghost as the
 /// only Byzantine identity, the `N4F1C3` safety and agreement checks, and the
-/// state bounds. A run that does not finalize ends in the runtime timeout.
+/// state bounds. A connected run without degraded links that does not finalize
+/// ends in the runtime timeout; a run with a static partition or degraded links
+/// that makes no progress after its GST fails with `simplex: no progress after
+/// GST` before it.
 pub fn run_observed<P: simplex::Simplex>(input: GhostInput) -> GhostEvidence {
     run_inner::<P>(input).0
 }
@@ -1024,6 +1037,33 @@ mod tests {
         // engine of cluster 1 finalized view 1.
         assert_eq!(crate::tests::HEALS.take(), vec![1]);
         assert!(evidence.finalized_cluster1 >= 1);
+    }
+
+    /// A connected run with degraded links heals at its GST, as a cut run does.
+    #[test]
+    fn degraded_links_heal_at_gst() {
+        let mut input = explicit(0, &[]);
+        input.base.degraded_network = true;
+        assert_eq!(effective(&input).partition, Partition::Connected);
+        crate::tests::HEALS.take();
+        let evidence = run_observed::<P>(input);
+        let heals = crate::tests::HEALS.take();
+        assert_eq!(heals.len(), 1);
+        assert!(
+            evidence.finalized_cluster1 >= heals[0],
+            "{heals:?} {evidence:?}"
+        );
+    }
+
+    /// A connected run without degraded links has no GST and runs as before.
+    #[test]
+    fn connected_run_without_degraded_links_is_unchanged() {
+        let input = explicit(0, &[]);
+        assert!(!input.base.degraded_network);
+        crate::tests::HEALS.take();
+        let (_, auditor) = run_inner::<P>(input);
+        assert!(crate::tests::HEALS.take().is_empty());
+        assert_eq!(auditor, "787d6fd2");
     }
 
     #[test]
