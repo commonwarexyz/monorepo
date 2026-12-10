@@ -303,18 +303,20 @@ impl<B: Blob> View<'_, B> {
     /// page cache ahead of their first request, returning how many pages were read from the
     /// blob. Ranges are clipped to `tail_offset`, since later bytes are already in memory. Ranges
     /// may overlap, and a page covered by several is read once. A range out of offset order is
-    /// warmed only past the last page an earlier range covers. The warm stops after selecting
-    /// half of Main (at least one page). See [super::CacheRef::warm].
+    /// warmed only past the last page an earlier range covers. Pages below the blob's pruning
+    /// bound are skipped before selecting half of Main (at least one page). See
+    /// [super::CacheRef::warm].
     pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         let page_size: u64 = self.lease.cache_ref().page_size().widen();
         let limit = (self.lease.cache_ref().main_capacity() / 2).max(1);
+        let bound = self.lease.pruning_bound();
         let mut pages: Vec<u64> = Vec::with_capacity(ranges.len().min(limit));
         for &(offset, len) in ranges {
             let end = offset.saturating_add(len).min(self.tail_offset);
             if offset >= end {
                 continue;
             }
-            let next = pages.last().map_or(0, |&last| last + 1);
+            let next = pages.last().map_or(bound, |&last| last + 1);
             let range = (offset / page_size).max(next)..=(end - 1) / page_size;
             pages.extend(range.take(limit - pages.len()));
             if pages.len() == limit {
