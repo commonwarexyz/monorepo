@@ -1,7 +1,6 @@
 use crate::{Ingress, authenticated::discovery::types};
-use commonware_cryptography::PublicKey;
 #[cfg(test)]
-use commonware_cryptography::{ChaCha20Poly1305, Signer};
+use commonware_cryptography::{ChaCha20Poly1305, PublicKey, Signer};
 use commonware_runtime::Quota;
 use commonware_stream::Upgrader;
 #[cfg(test)]
@@ -10,15 +9,16 @@ use commonware_stream::{
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::{NZU32, NZUsize, Widen};
+use commonware_utils::{Array, NZU32, NZUsize, Widen};
 use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     time::Duration,
 };
 
-/// Known peer and its accompanying ingress address that will be dialed on startup.
-pub type Bootstrapper<P> = (P, Ingress);
+/// Known peer and its accompanying ingress address. It is dialed once it has a suite: on startup
+/// if the handshake gives its name one, and otherwise once a tracked peer set names it.
+pub type Bootstrapper<N> = (N, Ingress);
 
 /// Configuration for the peer-to-peer instance.
 ///
@@ -31,7 +31,7 @@ pub type Bootstrapper<P> = (P, Ingress);
 #[derive(Clone)]
 pub struct Config<U: Upgrader>
 where
-    U::Name: PublicKey,
+    U::Name: Array,
 {
     /// Authenticates peers, establishes their message streams, and signs discovery gossip.
     pub handshake: U,
@@ -45,7 +45,7 @@ where
     /// Dialable ingress address of the peer.
     pub dialable: Ingress,
 
-    /// Peers dialed on startup.
+    /// Peers dialed without being discovered first, each once it has a suite ([Bootstrapper]).
     pub bootstrappers: Vec<Bootstrapper<U::Name>>,
 
     /// Whether or not to allow DNS-based ingress addresses.
@@ -62,8 +62,9 @@ where
     /// The largest supported value is [`crate::authenticated::max_size::<U>()`]. Peer discovery
     /// messages share each connection with application payloads, so the network sizes its frames
     /// for the larger of this value and the peer discovery message bound. That bound depends on
-    /// [`Config::max_peers_per_set`] and [`Config::peer_gossip_max_count`]. This value alone
-    /// bounds application payloads.
+    /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the maximum signature
+    /// size of the upgrader ([`super::Records::max_signature_size`]). This value alone bounds
+    /// application payloads.
     ///
     /// [`crate::max_message_size`] computes this value from the largest payload of each component
     /// that sends on the network. Output from wrappers such as codecs and multiplexers is part of
@@ -152,8 +153,8 @@ where
     /// If there is no other network activity, this message is used as a ping
     /// and should be sent more often than the read_timeout.
     ///
-    /// This also determines the rate limit for incoming BitVec and Peers messages
-    /// (one per half this frequency to account for jitter).
+    /// This also determines the rate limit for incoming BitVec messages and for incoming Peers
+    /// and NamedPeers messages (one per half this frequency to account for jitter).
     pub gossip_bit_vec_frequency: Duration,
 
     /// Maximum number of peers we will send or consider valid when receiving in a single message.
@@ -166,17 +167,24 @@ where
     pub block_duration: Duration,
 }
 
-impl<U: Upgrader> Config<U>
-where
-    U::Name: PublicKey,
-{
+impl<U: super::Upgrader> Config<U> {
     /// Returns an upper bound on the encoded size of a peer discovery message under this
-    /// configuration's [`Config::max_peers_per_set`] and [`Config::peer_gossip_max_count`].
+    /// configuration's [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the
+    /// maximum signature size of the upgrader.
     pub(crate) fn max_gossip_size(&self) -> usize {
         let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
-        types::max_gossip_size::<U::Name>(max_peers_per_set, self.peer_gossip_max_count)
+        types::max_gossip_size::<U::Name>(
+            max_peers_per_set,
+            self.peer_gossip_max_count,
+            self.handshake.max_signature_size(),
+        )
     }
+}
 
+impl<U: Upgrader> Config<U>
+where
+    U::Name: Array,
+{
     /// Generates a configuration with reasonable defaults for usage in production.
     #[allow(clippy::too_many_arguments)]
     pub fn recommended(

@@ -1,34 +1,34 @@
 use crate::authenticated::discovery::metrics;
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     Metrics as RuntimeMetrics,
     telemetry::metrics::{CounterFamily, Gauge, GaugeFamily, MetricsExt as _},
 };
+use commonware_utils::Array;
 
 /// Metrics for the [super::Actor]
-pub struct Metrics<P: PublicKey> {
+pub struct Metrics<N: Array> {
     /// The total number of unique peers in all peer sets being tracked.
     /// Includes bootstrappers, even if they are not in any peer set.
     /// Does not include self, despite having a record for it.
     pub tracked: Gauge,
 
     /// Blocked peers (value = expiry time as epoch millis).
-    pub blocked: GaugeFamily<metrics::Peer<P>>,
+    pub blocked: GaugeFamily<metrics::Peer<N>>,
 
     /// The total number of outstanding reservations.
     pub reserved: Gauge,
 
     /// Unix timestamp in milliseconds when each connected peer became active.
-    pub connected: GaugeFamily<metrics::Peer<P>>,
+    pub connected: GaugeFamily<metrics::Peer<N>>,
 
     /// A count of the number of rate-limited reservation events for each peer.
-    pub limits: CounterFamily<metrics::Peer<P>>,
+    pub limits: CounterFamily<metrics::Peer<N>>,
 
     /// A count of the number of updates for each peer.
-    pub updates: CounterFamily<metrics::Peer<P>>,
+    pub updates: CounterFamily<metrics::Peer<N>>,
 }
 
-impl<P: PublicKey> Metrics<P> {
+impl<N: Array> Metrics<N> {
     /// Create and return a new set of metrics, registered with the given context.
     pub fn init<E: RuntimeMetrics>(context: &E) -> Self {
         Self {

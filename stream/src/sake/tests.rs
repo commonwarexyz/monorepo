@@ -1318,3 +1318,59 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
     let secp256r1_suite = named_suite(0, TestKind::Secp256r1);
     assert_eq!(handshake.signature_cfg(&secp256r1_suite), None);
 }
+
+/// Checks [Sake::local_is_keyed] and [Sake::scheme] across keyed, named, V0/V1/V2, and
+/// unconfigured suites.
+#[test]
+fn test_local_is_keyed_and_scheme() {
+    let ed_local = ed25519::PrivateKey::from_seed(0);
+    let ed_other = ed25519::PrivateKey::from_seed(1);
+    let secp = secp256r1::PrivateKey::from_seed(0);
+
+    // Local peer identified by its Ed25519 key.
+    let keyed_local = Sake::new(ed_local.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
+        .with(ed_local.clone(), X25519, Version::V1)
+        .with(secp.clone(), X25519, Version::V2(7));
+    assert!(keyed_local.local_is_keyed(&Suite::keyed::<ed25519::PublicKey, _>(X25519, None)));
+    assert!(keyed_local.local_is_keyed(&Suite::named(ed_other.public_key(), X25519, 3)));
+    assert!(!keyed_local.local_is_keyed(&Suite::named(secp.public_key(), X25519, 7)));
+    assert!(!keyed_local.local_is_keyed(&Suite::keyed::<ed25519::PublicKey, _>(MlKem768, None)));
+
+    // Local peer identified by a name that does not match its Ed25519 signer.
+    let named_local = Sake::new(label(0), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE).with(
+        ed_local,
+        X25519,
+        Version::V2(5),
+    );
+    assert!(!named_local.local_is_keyed(&Suite::keyed::<ed25519::PublicKey, _>(X25519, None)));
+    assert!(!named_local.local_is_keyed(&Suite::named(ed_other.public_key(), X25519, 5)));
+
+    // Scheme byte follows Suite::named, explicit V2 on Suite::keyed, or mode default version.
+    assert_eq!(
+        keyed_local.scheme(&Suite::keyed::<ed25519::PublicKey, _>(X25519, None)),
+        None
+    );
+    assert_eq!(
+        keyed_local.scheme(&Suite::keyed::<ed25519::PublicKey, _>(
+            X25519,
+            Some(Version::V2(4))
+        )),
+        Some(4)
+    );
+    assert_eq!(
+        keyed_local.scheme(&Suite::named(ed_other.public_key(), X25519, 3)),
+        Some(3)
+    );
+    assert_eq!(
+        keyed_local.scheme(&Suite::named(secp.public_key(), X25519, 7)),
+        Some(7)
+    );
+    assert_eq!(
+        keyed_local.scheme(&Suite::keyed::<secp256r1::PublicKey, _>(X25519, None)),
+        Some(7)
+    );
+    assert_eq!(
+        keyed_local.scheme(&Suite::named(ed_other.public_key(), MlKem768, 9)),
+        None
+    );
+}

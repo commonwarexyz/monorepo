@@ -1,14 +1,29 @@
+use super::{Records, Upgrader};
 use crate::{Ingress, authenticated::data::Data};
+#[cfg(test)]
+use commonware_codec::Copying;
 use commonware_codec::{
-    Buf, Encode, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read, ReadExt, Write,
+    Buf, Decode, Encode, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read, ReadExt,
+    Write,
     config::RangeCfg,
     varint::{MAX_U32_VARINT_SIZE, MAX_U64_VARINT_SIZE, UInt},
 };
-use commonware_cryptography::PublicKey;
-use commonware_runtime::{BufMut, Clock};
-use commonware_utils::SystemTimeExt;
-use std::time::Duration;
+#[cfg(test)]
+use commonware_cryptography::Signer;
+#[cfg(test)]
+use commonware_cryptography::Verifier;
+use commonware_runtime::{BufMut, Clock, IoBuf};
+use commonware_utils::{Array, SystemTimeExt, sync::RwLock, union};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 use thiserror::Error;
+
+/// Suffix appended to the discovery IP namespace for named address records.
+const NAMED_SUFFIX: &[u8] = b"_NAMED";
+
+/// Returns the signing namespace for named address records derived from `ip_namespace`.
+pub fn named_namespace(ip_namespace: &[u8]) -> Vec<u8> {
+    union(ip_namespace, NAMED_SUFFIX)
+}
 
 /// Errors that can occur when interacting with [crate::authenticated::discovery::types].
 #[derive(Error, Debug)]
@@ -31,71 +46,122 @@ const GREETING_PREFIX: u8 = 1;
 const BIT_VEC_PREFIX: u8 = 2;
 /// Prefix byte used to identify a [Payload] with variant Peers.
 const PEERS_PREFIX: u8 = 3;
+/// Prefix byte used to identify a [Payload] with variant NamedPeers.
+const NAMED_PEERS_PREFIX: u8 = 4;
+/// Prefix byte used to identify a [Payload] with variant NamedGreeting.
+const NAMED_GREETING_PREFIX: u8 = 5;
 
 // Use chunk size of 1 to minimize encoded size.
 type BitMap = commonware_utils::bitmap::BitMap<1>;
 
+/// Named suites currently tracked per peer across all held peer sets, newest set first.
+///
+/// Updated by the tracker directory whenever tracked peer sets change and read by peer actors
+/// when verifying incoming [NamedInfo] records.
+pub type KnownSuites<N, S> = Arc<RwLock<HashMap<N, Vec<(u8, S)>>>>;
+
 /// Configuration for deserializing [Payload].
 ///
-/// This is used to limit the size of the messages received from peers.
+/// Legacy `Greeting` (tag 1) and `Peers` (tag 3) records carry fixed-width signatures read with
+/// `keyed`. Named records in `NamedPeers` (tag 4) and `NamedGreeting` (tag 5) carry a scheme byte
+/// and a length-prefixed signature bounded by `max_signature_size`, so decoding needs no peer-set
+/// lookup.
 #[derive(Clone)]
-pub struct PayloadConfig {
+pub struct PayloadConfig<R> {
     /// The maximum number of bits that can be sent in a `BitVec` message.
     pub max_bit_vec: u64,
 
-    /// The maximum number of peers that can be sent in a `Peers` message.
+    /// The maximum number of peers that can be sent in a `Peers` or `NamedPeers` message.
     pub max_peers: usize,
 
     /// The maximum length of the data that can be sent in a `Data` message.
     pub max_data_length: usize,
+
+    /// Maximum encoded signature width accepted in a `NamedPeers` or `NamedGreeting` record.
+    pub max_signature_size: usize,
+
+    /// Configuration to read the signature of a legacy `Greeting` or `Peers` entry (signed by the
+    /// key its name is), or `None` when peer names are not signing keys.
+    pub keyed: Option<R>,
 }
 
 /// Payload is the only allowed message format that can be sent between peers.
+///
+/// `G` is the signature of a legacy [Info].
 #[derive(Clone, Debug)]
-pub enum Payload<C: PublicKey> {
+pub enum Payload<N: Array, G> {
     /// Arbitrary data sent between peers.
     Data(Data),
 
-    /// A greeting message containing the peer's own information.
+    /// A legacy greeting message containing the peer's own information, signed by the key its
+    /// name is.
     ///
-    /// This must be the first message sent after connection establishment.
-    /// The connection will be terminated if this message is not received first
-    /// or if it is received more than once.
-    Greeting(Info<C>),
+    /// Either `Greeting` or `NamedGreeting` must be the first message sent after connection
+    /// establishment. The connection is terminated if neither is received first or if a second
+    /// greeting arrives.
+    Greeting(Info<N, G>),
 
     /// Bit vector that represents the peers a peer knows about.
     ///
     /// Also used as a ping message to keep the connection alive.
     BitVec(BitVec),
 
-    /// A vector of verifiable peer information.
-    Peers(Vec<Info<C>>),
+    /// A vector of verifiable peer information, each [Info] signed by the key its name is.
+    Peers(Vec<Info<N, G>>),
+
+    /// A batch of peer records carrying legacy keyed entries and self-delimited named entries.
+    NamedPeers(NamedPeers<N, G>),
+
+    /// A named greeting message containing the peer's own self-delimited [NamedInfo].
+    NamedGreeting(NamedInfo<N>),
 }
 
-/// Returns an upper bound on the encoded size of any [Payload::Greeting], [Payload::BitVec], or
-/// [Payload::Peers] that [Payload::read_cfg] admits under `max_bit_vec` and `max_peers`.
+/// Returns an upper bound on the encoded size of any [Payload::Greeting], [Payload::BitVec],
+/// [Payload::Peers], [Payload::NamedPeers], or [Payload::NamedGreeting] that [Payload::read_cfg]
+/// admits under `max_bit_vec` and `max_peers`, with signatures of the upgrader of at most
+/// `max_signature_size` encoded bytes.
 ///
 /// Gossip shares its stream with application data, so the stream's frame limit must admit this
 /// size.
-pub fn max_gossip_size<C: PublicKey>(max_bit_vec: u64, max_peers: usize) -> usize {
-    let info = Info::<C>::max_encode_size();
-    let bit_vec = MAX_U64_VARINT_SIZE + BitMap::max_encode_size(max_bit_vec);
-    let peers = max_peers * info + MAX_U32_VARINT_SIZE;
-    u8::SIZE + info.max(bit_vec).max(peers)
+///
+/// # Panics
+///
+/// Panics if the bound overflows a `usize`.
+pub fn max_gossip_size<N: Array>(
+    max_bit_vec: u64,
+    max_peers: usize,
+    max_signature_size: usize,
+) -> usize {
+    let named_info = NamedInfo::<N>::max_encode_size(max_signature_size);
+    let bit_vec = BitMap::max_encode_size(max_bit_vec)
+        .checked_add(MAX_U64_VARINT_SIZE)
+        .expect("bit vector size overflow");
+    let named_peers = max_peers
+        .checked_mul(named_info)
+        .and_then(|size| size.checked_add(MAX_U32_VARINT_SIZE))
+        .and_then(|size| size.checked_add(MAX_U32_VARINT_SIZE))
+        .expect("peers size overflow");
+    named_info
+        .max(bit_vec)
+        .max(named_peers)
+        .checked_add(u8::SIZE)
+        .expect("gossip size overflow")
 }
 
-impl<C: PublicKey> EncodeSize for Payload<C> {
+impl<N: Array, G: EncodeSize> EncodeSize for Payload<N, G> {
     fn encode_size(&self) -> usize {
         (match self {
             Self::Data(data) => data.encode_size(),
             Self::Greeting(info) => info.encode_size(),
             Self::BitVec(bit_vec) => bit_vec.encode_size(),
             Self::Peers(peers) => peers.encode_size(),
+            Self::NamedPeers(peers) => peers.encode_size(),
+            Self::NamedGreeting(info) => info.encode_size(),
         }) + 1
     }
 }
 
-impl<C: PublicKey> Write for Payload<C> {
+impl<N: Array, G: Write> Write for Payload<N, G> {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
             Self::Data(data) => {
@@ -114,18 +180,31 @@ impl<C: PublicKey> Write for Payload<C> {
                 PEERS_PREFIX.write(buf);
                 peers.write(buf);
             }
+            Self::NamedPeers(peers) => {
+                NAMED_PEERS_PREFIX.write(buf);
+                peers.write(buf);
+            }
+            Self::NamedGreeting(info) => {
+                NAMED_GREETING_PREFIX.write(buf);
+                info.write(buf);
+            }
         }
     }
 }
 
-impl<C: PublicKey> Read for Payload<C> {
-    type Cfg = PayloadConfig;
+impl<N: Array, G: Read> Read for Payload<N, G>
+where
+    G::Cfg: Clone,
+{
+    type Cfg = PayloadConfig<G::Cfg>;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         let PayloadConfig {
             max_bit_vec,
             max_peers,
             max_data_length,
+            max_signature_size,
+            keyed,
         } = cfg;
 
         let payload_type = <u8>::read(buf)?;
@@ -135,7 +214,11 @@ impl<C: PublicKey> Read for Payload<C> {
                 Ok(Self::Data(data))
             }
             GREETING_PREFIX => {
-                let info = Info::<C>::read(buf)?;
+                let signature = keyed.as_ref().ok_or(CodecError::Invalid(
+                    "Greeting",
+                    "peer names are not signing keys",
+                ))?;
+                let info = Info::<N, G>::read_cfg(buf, signature)?;
                 Ok(Self::Greeting(info))
             }
             BIT_VEC_PREFIX => {
@@ -143,19 +226,54 @@ impl<C: PublicKey> Read for Payload<C> {
                 Ok(Self::BitVec(bit_vec))
             }
             PEERS_PREFIX => {
-                let peers = Vec::<Info<C>>::read_cfg(buf, &(RangeCfg::new(..=*max_peers), ()))?;
+                let signature = keyed.as_ref().ok_or(CodecError::Invalid(
+                    "Peers",
+                    "peer names are not signing keys",
+                ))?;
+                let peers = Vec::<Info<N, G>>::read_cfg(
+                    buf,
+                    &(RangeCfg::new(..=*max_peers), signature.clone()),
+                )?;
                 Ok(Self::Peers(peers))
+            }
+            NAMED_PEERS_PREFIX => {
+                let keyed_count = usize::read_cfg(buf, &RangeCfg::new(..=*max_peers))?;
+                let mut keyed_peers = Vec::with_capacity(keyed_count.min(buf.remaining()));
+                if keyed_count > 0 {
+                    let signature = keyed.as_ref().ok_or(CodecError::Invalid(
+                        "NamedPeers",
+                        "peer names are not signing keys",
+                    ))?;
+                    for _ in 0..keyed_count {
+                        keyed_peers.push(Info::read_cfg(buf, signature)?);
+                    }
+                }
+                let named_limit = max_peers - keyed_count;
+                let named_peers = Vec::<NamedInfo<N>>::read_cfg(
+                    buf,
+                    &(RangeCfg::new(..=named_limit), *max_signature_size),
+                )?;
+                Ok(Self::NamedPeers(NamedPeers {
+                    keyed: keyed_peers,
+                    named: named_peers,
+                }))
+            }
+            NAMED_GREETING_PREFIX => {
+                let info = NamedInfo::<N>::read_cfg(buf, max_signature_size)?;
+                Ok(Self::NamedGreeting(info))
             }
             other => Err(CodecError::InvalidEnum(other)),
         }
     }
 }
 
+// [Payload::NamedPeers] and [Payload::NamedGreeting] are not generated here: they have their own
+// conformance tests, and the conformance fixture of [Payload] pins the legacy cases 0..=3.
 #[cfg(feature = "arbitrary")]
-impl<C: PublicKey> arbitrary::Arbitrary<'_> for Payload<C>
+impl<N: Array, G> arbitrary::Arbitrary<'_> for Payload<N, G>
 where
-    C: for<'a> arbitrary::Arbitrary<'a>,
-    C::Signature: for<'a> arbitrary::Arbitrary<'a>,
+    N: for<'a> arbitrary::Arbitrary<'a>,
+    G: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let choice = u.int_in_range(0..=3)?;
@@ -171,7 +289,8 @@ where
 
 /// BitVec is a bit vector that represents the peers a peer knows about at a given index.
 ///
-/// A peer should respond with a `Peers` message if they know of any peers that the sender does not.
+/// A peer should respond with a `Peers` or `NamedPeers` message if they know of any peers that the
+/// sender does not.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BitVec {
@@ -205,59 +324,282 @@ impl Read for BitVec {
     }
 }
 
-/// A signed message from a peer attesting to its own ingress address and public key at a given time.
+/// A self-delimited signed message from a peer attesting to its own ingress address under a
+/// keyed suite.
 ///
-/// This is used to share the peer's ingress address and public key with other peers in a verified
-/// manner.
-#[derive(Clone, Debug)]
-pub struct Info<C: PublicKey> {
+/// Unlike legacy [Info], the wire record carries the suite's scheme byte and a length-prefixed
+/// signature, and the signature covers `(public_key, ingress, timestamp, scheme)` in the keyed
+/// discovery namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedInfo<N: Array> {
     /// The ingress address of the peer (how to dial them).
     pub ingress: Ingress,
 
     /// The timestamp (epoch milliseconds) at which the ingress was signed over.
     pub timestamp: u64,
 
-    /// The public key of the peer.
-    pub public_key: C,
+    /// The name of the peer.
+    pub public_key: N,
 
-    /// The peer's signature over the ingress and timestamp.
-    pub signature: C::Signature,
+    /// Application-chosen scheme byte identifying the key configuration that signed this record.
+    pub scheme: u8,
+
+    /// Length-prefixed encoded signature over `(public_key, ingress, timestamp, scheme)`.
+    pub signature: IoBuf,
 }
 
-impl<C: PublicKey> Info<C> {
-    /// Returns an upper bound on the encoded size of any [Info].
-    pub const fn max_encode_size() -> usize {
-        Ingress::MAX_ENCODE_SIZE + MAX_U64_VARINT_SIZE + C::SIZE + C::Signature::SIZE
+impl<N: Array> NamedInfo<N> {
+    /// Returns an upper bound on the encoded size of any [NamedInfo] whose signature encodes to
+    /// at most `max_signature_size` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bound overflows a `usize`.
+    pub const fn max_encode_size(max_signature_size: usize) -> usize {
+        let Some(fields) = (Ingress::MAX_ENCODE_SIZE + MAX_U64_VARINT_SIZE).checked_add(N::SIZE)
+        else {
+            panic!("record size overflow");
+        };
+        let Some(fields) = fields.checked_add(u8::SIZE + MAX_U32_VARINT_SIZE) else {
+            panic!("record size overflow");
+        };
+        fields
+            .checked_add(max_signature_size)
+            .expect("record size overflow")
     }
 
-    /// Verify the signature of [Info].
-    pub fn verify(&self, namespace: &[u8]) -> bool {
-        self.public_key.verify(
+    /// Returns the encoded payload signed by a [NamedInfo].
+    pub fn payload(public_key: &N, ingress: &Ingress, timestamp: u64, scheme: u8) -> IoBuf {
+        (public_key.clone(), ingress.clone(), timestamp, scheme)
+            .encode()
+            .into()
+    }
+
+    /// Sign a [NamedInfo] with the supplied signing function under the named namespace derived
+    /// from `ip_namespace`.
+    #[cfg(test)]
+    pub fn sign<G: Encode>(
+        public_key: N,
+        ip_namespace: &[u8],
+        ingress: impl Into<Ingress>,
+        timestamp: u64,
+        scheme: u8,
+        sign: impl FnOnce(&[u8], &[u8]) -> G,
+    ) -> Self {
+        let ingress = ingress.into();
+        let message = Self::payload(&public_key, &ingress, timestamp, scheme);
+        let signature = sign(&named_namespace(ip_namespace), message.as_ref())
+            .encode()
+            .into();
+        Self {
+            ingress,
+            timestamp,
+            public_key,
+            scheme,
+            signature,
+        }
+    }
+}
+
+impl<N: Array> EncodeSize for NamedInfo<N> {
+    fn encode_size(&self) -> usize {
+        self.ingress.encode_size()
+            + UInt(self.timestamp).encode_size()
+            + self.public_key.encode_size()
+            + u8::SIZE
+            + self.signature.encode_size()
+    }
+}
+
+impl<N: Array> Write for NamedInfo<N> {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.ingress.write(buf);
+        UInt(self.timestamp).write(buf);
+        self.public_key.write(buf);
+        self.scheme.write(buf);
+        self.signature.write(buf);
+    }
+}
+
+impl<N: Array> Read for NamedInfo<N> {
+    /// Maximum encoded signature length in bytes.
+    type Cfg = usize;
+
+    fn read_cfg(buf: &mut impl Buf, max_signature_size: &usize) -> Result<Self, CodecError> {
+        let ingress = Ingress::read(buf)?;
+        let timestamp = UInt::read(buf)?.into();
+        let public_key = N::read(buf)?;
+        let scheme = u8::read(buf)?;
+        let signature = IoBuf::read_cfg(buf, &(..=*max_signature_size).into())?;
+        Ok(Self {
+            ingress,
+            timestamp,
+            public_key,
+            scheme,
+            signature,
+        })
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<N: Array> arbitrary::Arbitrary<'_> for NamedInfo<N>
+where
+    N: for<'a> arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let ingress = u.arbitrary()?;
+        let timestamp = u.arbitrary()?;
+        let public_key = u.arbitrary()?;
+        let scheme = u.arbitrary()?;
+        let signature = u.arbitrary()?;
+        Ok(Self {
+            ingress,
+            timestamp,
+            public_key,
+            scheme,
+            signature,
+        })
+    }
+}
+
+/// A batch of peer records carrying legacy keyed entries alongside self-delimited named entries.
+///
+/// Sent when a [BitVec] reply contains at least one named record, so mixed peer sets still answer
+/// in one message without coupling decoding to a peer-set index.
+#[derive(Clone, Debug)]
+pub struct NamedPeers<N: Array, G> {
+    /// Legacy records verified under the key each peer is identified by.
+    pub keyed: Vec<Info<N, G>>,
+
+    /// Self-delimited named records carrying their scheme byte and length-prefixed signature.
+    pub named: Vec<NamedInfo<N>>,
+}
+
+impl<N: Array, G: EncodeSize> EncodeSize for NamedPeers<N, G> {
+    fn encode_size(&self) -> usize {
+        self.keyed.encode_size() + self.named.encode_size()
+    }
+}
+
+impl<N: Array, G: Write> Write for NamedPeers<N, G> {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.keyed.write(buf);
+        self.named.write(buf);
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<N: Array, G> arbitrary::Arbitrary<'_> for NamedPeers<N, G>
+where
+    N: for<'a> arbitrary::Arbitrary<'a>,
+    G: for<'a> arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let keyed = u.arbitrary()?;
+        let named = u.arbitrary()?;
+        Ok(Self { keyed, named })
+    }
+}
+
+/// A signed peer address record: either legacy keyed [Info] or self-delimited [NamedInfo].
+#[derive(Clone, Debug)]
+pub enum Signed<N: Array, G> {
+    /// Legacy record signed by the key that identifies the peer.
+    Keyed(Info<N, G>),
+
+    /// Named record carrying its scheme byte and length-prefixed signature.
+    Named(NamedInfo<N>),
+}
+
+impl<N: Array, G> Signed<N, G> {
+    /// Returns the peer's ingress address.
+    pub const fn ingress(&self) -> &Ingress {
+        match self {
+            Self::Keyed(info) => &info.ingress,
+            Self::Named(info) => &info.ingress,
+        }
+    }
+
+    /// Returns the record's timestamp in epoch milliseconds.
+    pub const fn timestamp(&self) -> u64 {
+        match self {
+            Self::Keyed(info) => info.timestamp,
+            Self::Named(info) => info.timestamp,
+        }
+    }
+
+    /// Returns the peer's name.
+    pub const fn public_key(&self) -> &N {
+        match self {
+            Self::Keyed(info) => &info.public_key,
+            Self::Named(info) => &info.public_key,
+        }
+    }
+}
+
+/// A signed message from a peer attesting to its own ingress address at a given time.
+///
+/// This is used to share the peer's ingress address with other peers in a verified manner. The
+/// signature covers the address and the time. The name travels beside them. A record is valid
+/// relative to a suite: its signature must verify under the key that suite gives the peer named
+/// `public_key` ([Self::verify]). `G` is the signature.
+#[derive(Clone, Debug)]
+pub struct Info<N: Array, G> {
+    /// The ingress address of the peer (how to dial them).
+    pub ingress: Ingress,
+
+    /// The timestamp (epoch milliseconds) at which the ingress was signed over.
+    pub timestamp: u64,
+
+    /// The name of the peer.
+    pub public_key: N,
+
+    /// The peer's signature over the ingress and timestamp.
+    pub signature: G,
+}
+
+impl<N: Array, G> Info<N, G> {
+    /// Returns an upper bound on the encoded size of any [Info] whose signature encodes to at
+    /// most `max_signature_size` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bound overflows a `usize`.
+    #[cfg(test)]
+    pub const fn max_encode_size(max_signature_size: usize) -> usize {
+        let fields = (Ingress::MAX_ENCODE_SIZE + MAX_U64_VARINT_SIZE)
+            .checked_add(N::SIZE)
+            .expect("record size overflow");
+        fields
+            .checked_add(max_signature_size)
+            .expect("record size overflow")
+    }
+
+    /// Returns whether the signature verifies under the key `suite` gives the peer named
+    /// `public_key`.
+    pub fn verify<S, K: Keys<N, S, G> + ?Sized>(
+        &self,
+        keys: &K,
+        suite: &S,
+        namespace: &[u8],
+    ) -> bool {
+        keys.verify(
+            &self.public_key,
+            suite,
             namespace,
             &(self.ingress.clone(), self.timestamp).encode(),
             &self.signature,
         )
     }
 
-    /// Create a new [InfoVerifier] with the provided configuration.
-    pub const fn verifier(
-        me: C,
-        peer_gossip_max_count: usize,
-        synchrony_bound: Duration,
-        ip_namespace: Vec<u8>,
-    ) -> InfoVerifier<C> {
-        InfoVerifier::new(me, peer_gossip_max_count, synchrony_bound, ip_namespace)
-    }
-
     /// Sign the [Info] message with the supplied identity and signing function.
-    ///
-    /// The signing function must produce signatures verifiable by `public_key`.
+    #[cfg(test)]
     pub fn sign(
-        public_key: C,
+        public_key: N,
         namespace: &[u8],
         ingress: impl Into<Ingress>,
         timestamp: u64,
-        sign: impl FnOnce(&[u8], &[u8]) -> C::Signature,
+        sign: impl FnOnce(&[u8], &[u8]) -> G,
     ) -> Self {
         let ingress = ingress.into();
         let signature = sign(namespace, &(ingress.clone(), timestamp).encode());
@@ -270,7 +612,7 @@ impl<C: PublicKey> Info<C> {
     }
 }
 
-impl<C: PublicKey> EncodeSize for Info<C> {
+impl<N: Array, G: EncodeSize> EncodeSize for Info<N, G> {
     fn encode_size(&self) -> usize {
         self.ingress.encode_size()
             + UInt(self.timestamp).encode_size()
@@ -279,7 +621,7 @@ impl<C: PublicKey> EncodeSize for Info<C> {
     }
 }
 
-impl<C: PublicKey> Write for Info<C> {
+impl<N: Array, G: Write> Write for Info<N, G> {
     fn write(&self, buf: &mut impl BufMut) {
         self.ingress.write(buf);
         UInt(self.timestamp).write(buf);
@@ -288,14 +630,14 @@ impl<C: PublicKey> Write for Info<C> {
     }
 }
 
-impl<C: PublicKey> Read for Info<C> {
-    type Cfg = ();
+impl<N: Array, G: Read> Read for Info<N, G> {
+    type Cfg = G::Cfg;
 
-    fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, CodecError> {
+    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         let ingress = Ingress::read(buf)?;
         let timestamp = UInt::read(buf)?.into();
-        let public_key = C::read(buf)?;
-        let signature = C::Signature::read(buf)?;
+        let public_key = N::read(buf)?;
+        let signature = G::read_cfg(buf, cfg)?;
         Ok(Self {
             ingress,
             timestamp,
@@ -306,10 +648,10 @@ impl<C: PublicKey> Read for Info<C> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<C: PublicKey> arbitrary::Arbitrary<'_> for Info<C>
+impl<N: Array, G> arbitrary::Arbitrary<'_> for Info<N, G>
 where
-    C: for<'a> arbitrary::Arbitrary<'a>,
-    C::Signature: for<'a> arbitrary::Arbitrary<'a>,
+    N: for<'a> arbitrary::Arbitrary<'a>,
+    G: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let ingress = u.arbitrary()?;
@@ -326,43 +668,333 @@ where
     }
 }
 
+/// Signs and verifies address records under the key a suite gives a peer.
+///
+/// Every discovery [Upgrader] does, for its names `N`, suites `S` and signatures `G`.
+pub trait Keys<N, S, G>: Send + Sync + 'static {
+    /// Signs `message` in `namespace` with the local key of the configuration `suite` selects,
+    /// or returns `None` if there is none.
+    fn sign(&self, suite: &S, namespace: &[u8], message: &[u8]) -> Option<G>;
+
+    /// Returns whether `signature` verifies `message` in `namespace` under the key `suite`
+    /// gives the peer named `name`.
+    fn verify(&self, name: &N, suite: &S, namespace: &[u8], message: &[u8], signature: &G) -> bool;
+
+    /// Returns whether a signature made under `suite` can be read ([Records::signature_cfg]).
+    fn supports(&self, suite: &S) -> bool;
+
+    /// Returns whether the key `suite` gives the peer named `name` is `name` itself
+    /// ([Records::is_keyed]).
+    fn is_keyed(&self, name: &N, suite: &S) -> bool;
+
+    /// Returns whether the local peer is named by its key under the configuration `suite`
+    /// selects ([Records::local_is_keyed]).
+    fn local_is_keyed(&self, suite: &S) -> bool;
+
+    /// Returns the scheme byte of `suite` ([Records::scheme]).
+    fn scheme(&self, suite: &S) -> Option<u8>;
+}
+
+impl<U: Upgrader> Keys<U::Name, U::Suite, U::Signature> for U {
+    fn sign(&self, suite: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<U::Signature> {
+        Records::sign(self, suite, namespace, message)
+    }
+
+    fn verify(
+        &self,
+        name: &U::Name,
+        suite: &U::Suite,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &U::Signature,
+    ) -> bool {
+        Records::verify(self, name, suite, namespace, message, signature)
+    }
+
+    fn supports(&self, suite: &U::Suite) -> bool {
+        Records::signature_cfg(self, suite).is_some()
+    }
+
+    fn is_keyed(&self, name: &U::Name, suite: &U::Suite) -> bool {
+        Records::is_keyed(self, name, suite)
+    }
+
+    fn local_is_keyed(&self, suite: &U::Suite) -> bool {
+        Records::local_is_keyed(self, suite)
+    }
+
+    fn scheme(&self, suite: &U::Suite) -> Option<u8> {
+        Records::scheme(self, suite)
+    }
+}
+
+/// The local node's address, attested once and signed for a suite on demand.
+pub struct Myself<N: Array, S, G> {
+    /// The local name.
+    pub public_key: N,
+
+    /// The address other peers dial the local node at.
+    pub ingress: Ingress,
+
+    /// When the address was attested, in milliseconds since the Unix epoch.
+    pub timestamp: u64,
+
+    /// Namespace of address records.
+    pub namespace: Vec<u8>,
+
+    /// Signs and verifies the record.
+    pub keys: Arc<dyn Keys<N, S, G>>,
+}
+
+impl<N: Array, S: 'static, G: Encode + 'static> Myself<N, S, G> {
+    /// Signs a legacy named [Info] with the local key of the configuration `suite` selects.
+    fn sign_keyed(&self, suite: &S) -> Option<Info<N, G>> {
+        let message = (self.ingress.clone(), self.timestamp).encode();
+        let signature = self.keys.sign(suite, &self.namespace, &message)?;
+        Some(Info {
+            ingress: self.ingress.clone(),
+            timestamp: self.timestamp,
+            public_key: self.public_key.clone(),
+            signature,
+        })
+    }
+
+    /// Signs a named [NamedInfo] with the local key of the configuration `suite` selects,
+    /// returning both the raw typed signature and the encoded [NamedInfo].
+    fn sign_named(&self, suite: &S) -> Option<(NamedInfo<N>, G, Vec<u8>, IoBuf)> {
+        let scheme = self.keys.scheme(suite)?;
+        let namespace = named_namespace(&self.namespace);
+        let message = NamedInfo::payload(&self.public_key, &self.ingress, self.timestamp, scheme);
+        let signature = self.keys.sign(suite, &namespace, message.as_ref())?;
+        let info = NamedInfo {
+            ingress: self.ingress.clone(),
+            timestamp: self.timestamp,
+            public_key: self.public_key.clone(),
+            scheme,
+            signature: signature.encode().into(),
+        };
+        Some((info, signature, namespace, message))
+    }
+
+    /// Returns the local greeting record signed for a connection under `suite`, or `None` if no
+    /// local signing key or scheme byte is available for the suite.
+    pub fn greeting(&self, suite: &S) -> Option<Signed<N, G>> {
+        if self.keys.local_is_keyed(suite) {
+            self.sign_keyed(suite).map(Signed::Keyed)
+        } else {
+            self.sign_named(suite).map(|(info, ..)| Signed::Named(info))
+        }
+    }
+
+    /// Returns the local record signed for `suite` if it verifies under the key `suite` gives the
+    /// local name, as every peer that registers `suite` for the local node checks.
+    pub fn attest(&self, suite: &S) -> Option<Signed<N, G>> {
+        if self.keys.is_keyed(&self.public_key, suite) {
+            self.sign_keyed(suite)
+                .filter(|info| info.verify(self.keys.as_ref(), suite, &self.namespace))
+                .map(Signed::Keyed)
+        } else {
+            let (info, signature, namespace, message) = self.sign_named(suite)?;
+            self.keys
+                .verify(
+                    &self.public_key,
+                    suite,
+                    &namespace,
+                    message.as_ref(),
+                    &signature,
+                )
+                .then_some(Signed::Named(info))
+        }
+    }
+
+    /// Returns the address of the holder of `signer`, named by its key, attested at `timestamp`.
+    #[cfg(test)]
+    pub(crate) fn keyed<P: Signer<PublicKey = N, Signature = G>>(
+        signer: P,
+        namespace: &[u8],
+        ingress: impl Into<Ingress>,
+        timestamp: u64,
+    ) -> Self {
+        Self {
+            public_key: signer.public_key(),
+            ingress: ingress.into(),
+            timestamp,
+            namespace: namespace.to_vec(),
+            keys: Arc::new(Keyed(signer)),
+        }
+    }
+}
+
+impl<N: Array, S, G> Clone for Myself<N, S, G> {
+    fn clone(&self) -> Self {
+        Self {
+            public_key: self.public_key.clone(),
+            ingress: self.ingress.clone(),
+            timestamp: self.timestamp,
+            namespace: self.namespace.clone(),
+            keys: self.keys.clone(),
+        }
+    }
+}
+
+impl<N: Array, S, G> fmt::Debug for Myself<N, S, G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Myself")
+            .field("public_key", &self.public_key)
+            .field("ingress", &self.ingress)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Signs with one signer whatever the suite, and verifies under the key a peer is named by.
+#[cfg(test)]
+pub(crate) struct Keyed<P>(pub P);
+
+#[cfg(test)]
+impl<P: Signer, S> Keys<P::PublicKey, S, P::Signature> for Keyed<P> {
+    fn sign(&self, _: &S, namespace: &[u8], message: &[u8]) -> Option<P::Signature> {
+        Some(self.0.sign(namespace, message))
+    }
+
+    fn verify(
+        &self,
+        name: &P::PublicKey,
+        _: &S,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &P::Signature,
+    ) -> bool {
+        name.verify(namespace, message, signature)
+    }
+
+    fn supports(&self, _: &S) -> bool {
+        true
+    }
+
+    fn is_keyed(&self, _: &P::PublicKey, _: &S) -> bool {
+        true
+    }
+
+    fn local_is_keyed(&self, _: &S) -> bool {
+        true
+    }
+
+    fn scheme(&self, _: &S) -> Option<u8> {
+        None
+    }
+}
+
+/// Signs and verifies as [Keyed] does, with `u8` suites of which the even ones alone name a peer
+/// by its key.
+#[cfg(test)]
+pub(crate) struct Parity<P>(pub Keyed<P>);
+
+#[cfg(test)]
+impl<P: Signer> Keys<P::PublicKey, u8, P::Signature> for Parity<P> {
+    fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<P::Signature> {
+        self.0.sign(suite, namespace, message)
+    }
+
+    fn verify(
+        &self,
+        name: &P::PublicKey,
+        suite: &u8,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &P::Signature,
+    ) -> bool {
+        self.0.verify(name, suite, namespace, message, signature)
+    }
+
+    fn supports(&self, _: &u8) -> bool {
+        true
+    }
+
+    fn is_keyed(&self, _: &P::PublicKey, suite: &u8) -> bool {
+        suite.is_multiple_of(2)
+    }
+
+    fn local_is_keyed(&self, suite: &u8) -> bool {
+        suite.is_multiple_of(2)
+    }
+
+    fn scheme(&self, suite: &u8) -> Option<u8> {
+        (!suite.is_multiple_of(2)).then_some(*suite)
+    }
+}
+
 /// Validate peer gossip payloads against configurability and basic safety checks.
 #[derive(Clone)]
-pub struct InfoVerifier<C: PublicKey> {
+pub struct InfoVerifier<U: Upgrader> {
     /// The [PublicKey] of the verifier.
-    me: C,
+    me: U::Name,
 
-    /// The maximum number of [Info] allowable in a single message.
+    /// Reads and verifies signatures under the key a suite gives a peer.
+    handshake: Arc<U>,
+
+    /// Named suites held across tracked peer sets, updated by the tracker directory.
+    known: KnownSuites<U::Name, U::Suite>,
+
+    /// The maximum number of records allowable in a single gossip message.
     peer_gossip_max_count: usize,
 
     /// The time bound for synchrony. Messages with timestamps greater than this far into the
     /// future will be considered malformed.
     synchrony_bound: Duration,
 
-    /// The namespace used to sign and verify [Info] messages.
+    /// The namespace used to sign and verify legacy [Info] messages.
     ip_namespace: Vec<u8>,
+
+    /// The namespace used to sign and verify [NamedInfo] messages.
+    named_namespace: Vec<u8>,
 }
 
-impl<C: PublicKey> InfoVerifier<C> {
-    /// Create a new [InfoVerifier] with the provided configuration.
-    const fn new(
-        me: C,
+impl<U: Upgrader> InfoVerifier<U> {
+    /// Create a new [InfoVerifier] that verifies records with `handshake`.
+    pub fn new(
+        handshake: U,
         peer_gossip_max_count: usize,
         synchrony_bound: Duration,
         ip_namespace: Vec<u8>,
     ) -> Self {
+        let named_namespace = named_namespace(&ip_namespace);
         Self {
-            me,
+            me: handshake.name(),
+            handshake: Arc::new(handshake),
+            known: KnownSuites::default(),
             peer_gossip_max_count,
             synchrony_bound,
             ip_namespace,
+            named_namespace,
         }
     }
 
-    /// Validate a list of peer information from a gossip message.
+    /// Returns the shared map of tracked named suites updated by the tracker directory.
+    pub fn known(&self) -> KnownSuites<U::Name, U::Suite> {
+        self.known.clone()
+    }
+
+    /// Returns an upper bound on the encoded width of any signature of the upgrader.
+    pub fn max_signature_size(&self) -> usize {
+        self.handshake.max_signature_size()
+    }
+
+    /// Returns the configuration to read a legacy `Greeting` or `Peers` signature, or `None` when
+    /// peer names are not signing keys.
+    pub fn keyed_signature_cfg(&self) -> Option<<U::Signature as Read>::Cfg> {
+        self.handshake.keyed_signature_cfg()
+    }
+
+    /// Validate the peer information of a `Peers` message: each entry must verify under the key
+    /// its name is.
     ///
-    /// Returns an error if the list itself or any entries can be considered malformed.
-    pub fn validate(&self, clock: &impl Clock, infos: &[Info<C>]) -> Result<(), Error> {
+    /// Returns an error if the list itself or any entry can be considered malformed.
+    pub fn validate_peers(
+        &self,
+        clock: &impl Clock,
+        infos: &[Info<U::Name, U::Signature>],
+    ) -> Result<(), Error> {
         // Ensure there aren't too many peers sent
         if infos.len() > self.peer_gossip_max_count {
             return Err(Error::TooManyPeers(infos.len()));
@@ -371,33 +1003,193 @@ impl<C: PublicKey> InfoVerifier<C> {
         // We allow peers to be sent in any order when responding to a bit vector (allows
         // for selecting a random subset of peers when there are too many) and allow
         // for duplicates (no need to create an additional set to check this)
-        infos
-            .iter()
-            .try_for_each(|info| self.validate_info(clock, info))
+        for info in infos {
+            self.check(clock, &info.public_key, info.timestamp)?;
+            let message = (info.ingress.clone(), info.timestamp).encode();
+            if !self.handshake.verify_keyed(
+                &info.public_key,
+                &self.ip_namespace,
+                &message,
+                &info.signature,
+            ) {
+                return Err(Error::InvalidSignature);
+            }
+        }
+        Ok(())
     }
 
-    /// Validate one peer's self-signed information, such as a connection greeting.
+    /// Validate a `NamedPeers` message.
     ///
-    /// Returns an error if the information can be considered malformed.
-    pub fn validate_info(&self, clock: &impl Clock, info: &Info<C>) -> Result<(), Error> {
+    /// Legacy `named` entries must verify under the key each peer's name is. Each `keyed` entry
+    /// is checked against all currently tracked named suites for `(public_key, scheme)`: entries
+    /// matching no tracked suite are skipped, while entries matching at least one suite must
+    /// verify under at least one of them or the whole message is rejected.
+    #[allow(clippy::type_complexity)]
+    pub fn validate_named_peers(
+        &self,
+        clock: &impl Clock,
+        peers: NamedPeers<U::Name, U::Signature>,
+    ) -> Result<
+        (
+            Vec<Info<U::Name, U::Signature>>,
+            Vec<(Signed<U::Name, U::Signature>, U::Suite)>,
+        ),
+        Error,
+    >
+    where
+        U::Suite: Clone,
+    {
+        let total = peers.keyed.len().saturating_add(peers.named.len());
+        if total > self.peer_gossip_max_count {
+            return Err(Error::TooManyPeers(total));
+        }
+
+        for info in &peers.keyed {
+            self.check(clock, &info.public_key, info.timestamp)?;
+            let message = (info.ingress.clone(), info.timestamp).encode();
+            if !self.handshake.verify_keyed(
+                &info.public_key,
+                &self.ip_namespace,
+                &message,
+                &info.signature,
+            ) {
+                return Err(Error::InvalidSignature);
+            }
+        }
+
+        let mut verified = Vec::new();
+        for info in peers.named {
+            self.check(clock, &info.public_key, info.timestamp)?;
+            let candidates = self.matching_suites(&info.public_key, info.scheme);
+            if candidates.is_empty() {
+                continue;
+            }
+            let message =
+                NamedInfo::payload(&info.public_key, &info.ingress, info.timestamp, info.scheme);
+            let mut matched = false;
+            for suite in candidates {
+                if self.verify_named_with_suite(&info, &suite, message.as_ref()) {
+                    verified.push((Signed::Named(info.clone()), suite));
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Err(Error::InvalidSignature);
+            }
+        }
+        Ok((peers.keyed, verified))
+    }
+
+    /// Validate a legacy `Greeting` under the connection's `suite`.
+    ///
+    /// Rejects the greeting unless `suite` names the peer by its key and the signature verifies
+    /// under `suite`.
+    pub fn validate_keyed_greeting(
+        &self,
+        clock: &impl Clock,
+        info: &Info<U::Name, U::Signature>,
+        suite: &U::Suite,
+    ) -> Result<(), Error> {
+        self.check(clock, &info.public_key, info.timestamp)?;
+        if !self.handshake.is_keyed(&info.public_key, suite) {
+            return Err(Error::InvalidSignature);
+        }
+        if !info.verify(self.handshake.as_ref(), suite, &self.ip_namespace) {
+            return Err(Error::InvalidSignature);
+        }
+        Ok(())
+    }
+
+    /// Validate a `NamedGreeting` under the connection's `suite`.
+    ///
+    /// Rejects the greeting unless `suite` is named with matching scheme byte and verifies the
+    /// signature. Returns `suite` along with any other tracked named suites for the same
+    /// `(public_key, scheme)` that also verify the record.
+    pub fn validate_named_greeting(
+        &self,
+        clock: &impl Clock,
+        info: &NamedInfo<U::Name>,
+        suite: &U::Suite,
+    ) -> Result<Vec<U::Suite>, Error>
+    where
+        U::Suite: Clone + PartialEq,
+    {
+        self.check(clock, &info.public_key, info.timestamp)?;
+        if self.handshake.is_keyed(&info.public_key, suite)
+            || self.handshake.scheme(suite) != Some(info.scheme)
+        {
+            return Err(Error::InvalidSignature);
+        }
+        let message =
+            NamedInfo::payload(&info.public_key, &info.ingress, info.timestamp, info.scheme);
+        if !self.verify_named_with_suite(info, suite, message.as_ref()) {
+            return Err(Error::InvalidSignature);
+        }
+        let mut suites = vec![suite.clone()];
+        for candidate in self.matching_suites(&info.public_key, info.scheme) {
+            if candidate != *suite
+                && self.verify_named_with_suite(info, &candidate, message.as_ref())
+            {
+                suites.push(candidate);
+            }
+        }
+        Ok(suites)
+    }
+
+    /// Returns currently tracked named suites for `(peer, scheme)`, newest set first.
+    fn matching_suites(&self, peer: &U::Name, scheme: u8) -> Vec<U::Suite>
+    where
+        U::Suite: Clone,
+    {
+        let known = self.known.read();
+        known
+            .get(peer)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(s, _)| *s == scheme)
+                    .map(|(_, suite)| suite.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Checks that the information is not about the verifier and is not from the future.
+    fn check(&self, clock: &impl Clock, public_key: &U::Name, timestamp: u64) -> Result<(), Error> {
         // Check if peer is us
-        if info.public_key == self.me {
+        if *public_key == self.me {
             return Err(Error::ReceivedSelf);
         }
 
         // Check if timestamp is too far into the future
-        if Duration::from_millis(info.timestamp)
+        if Duration::from_millis(timestamp)
             > clock.current().epoch().saturating_add(self.synchrony_bound)
         {
             return Err(Error::SynchronyBound);
         }
-
-        // Check if signature is valid
-        if !info.verify(self.ip_namespace.as_ref()) {
-            return Err(Error::InvalidSignature);
-        }
-
         Ok(())
+    }
+
+    /// Verifies a [NamedInfo] against `suite` using the pre-encoded `message`.
+    fn verify_named_with_suite(
+        &self,
+        info: &NamedInfo<U::Name>,
+        suite: &U::Suite,
+        message: &[u8],
+    ) -> bool {
+        let Some(cfg) = self.handshake.signature_cfg(suite) else {
+            return false;
+        };
+        let Ok(signature) = U::Signature::decode_cfg(info.signature.clone(), &cfg) else {
+            return false;
+        };
+        self.handshake.verify(
+            &info.public_key,
+            suite,
+            &self.named_namespace,
+            message,
+            &signature,
+        )
     }
 }
 
@@ -408,19 +1200,60 @@ mod tests {
         MAX_PAYLOAD_OVERHEAD,
         data::allocations::{allocation_calls_during, frame},
     };
-    use commonware_codec::{Decode, DecodeExt};
+    use commonware_codec::Decode;
     use commonware_cryptography::{
-        Signer,
-        secp256r1::standard::{PrivateKey, PublicKey},
+        ChaCha20Poly1305, Signer, ed25519,
+        secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
+    use commonware_cryptography_ml_dsa as ml_dsa;
     use commonware_math::algebra::Random;
     use commonware_runtime::{Clock, IoBuf, Runner, deterministic};
+    use commonware_stream::{
+        SakeCups, SakeCupsSuite, Upgrader as _,
+        cups::{self, Cups},
+        sake::{self, Sake, X25519},
+    };
     use commonware_utils::{hostname, test_rng};
     use std::{net::SocketAddr, time::Duration};
 
     const NAMESPACE: &[u8] = b"test";
 
-    fn signed_peer_info(rng: &mut impl rand_core::CryptoRng) -> Info<PublicKey> {
+    /// Handshake of a peer named by its key.
+    type TestUpgrader = SakeCups<PublicKey, ChaCha20Poly1305>;
+
+    /// Returns the handshake of the holder of `signer`, named by its key.
+    fn upgrader(signer: PrivateKey) -> TestUpgrader {
+        Cups::new(
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519, sake::Version::V1),
+            cups::Version::V1,
+        )
+    }
+
+    /// Wraps a secp256r1 signature as a [sake::Signature].
+    fn sake_sig(sig: Signature) -> sake::Signature {
+        sake::Signature::decode_cfg(sig.encode(), &Signature::SIZE).unwrap()
+    }
+
+    /// Returns the keyed secp256r1 suite for [TestUpgrader].
+    fn keyed_suite() -> SakeCupsSuite {
+        SakeCupsSuite::keyed::<PublicKey, _>(X25519)
+    }
+
+    /// Validates `infos` as the records of a `Peers` message.
+    fn validate(
+        validator: &InfoVerifier<TestUpgrader>,
+        clock: &impl Clock,
+        infos: Vec<Info<PublicKey, sake::Signature>>,
+    ) -> Result<(), Error> {
+        validator.validate_peers(clock, &infos)
+    }
+
+    fn signed_peer_info(rng: &mut impl rand_core::CryptoRng) -> Info<PublicKey, Signature> {
         let signer = PrivateKey::random(rng);
         Info {
             ingress: Ingress::Socket(SocketAddr::from(([127, 0, 0, 1], 8080))),
@@ -428,6 +1261,21 @@ mod tests {
             public_key: signer.public_key(),
             signature: signer.sign(NAMESPACE, &[1, 2, 3, 4, 5]),
         }
+    }
+
+    fn signed_named_peer_info(
+        rng: &mut impl rand_core::CryptoRng,
+        scheme: u8,
+    ) -> NamedInfo<PublicKey> {
+        let signer = PrivateKey::random(rng);
+        NamedInfo::sign(
+            signer.public_key(),
+            NAMESPACE,
+            Ingress::Socket(SocketAddr::from(([127, 0, 0, 1], 8080))),
+            1234567890,
+            scheme,
+            |namespace, message| signer.sign(namespace, message),
+        )
     }
 
     #[test]
@@ -455,7 +1303,8 @@ mod tests {
         ];
         let encoded = original.encode();
         let decoded =
-            Vec::<Info<PublicKey>>::decode_cfg(encoded, &(RangeCfg::new(3..=3), ())).unwrap();
+            Vec::<Info<PublicKey, Signature>>::decode_cfg(encoded, &(RangeCfg::new(3..=3), ()))
+                .unwrap();
         for (original, decoded) in original.iter().zip(decoded.iter()) {
             assert_eq!(original.ingress, decoded.ingress);
             assert_eq!(original.timestamp, decoded.timestamp);
@@ -463,12 +1312,16 @@ mod tests {
             assert_eq!(original.signature, decoded.signature);
         }
 
-        let too_short =
-            Vec::<Info<PublicKey>>::decode_cfg(original.encode(), &(RangeCfg::new(..3), ()));
+        let too_short = Vec::<Info<PublicKey, Signature>>::decode_cfg(
+            original.encode(),
+            &(RangeCfg::new(..3), ()),
+        );
         assert!(matches!(too_short, Err(CodecError::InvalidLength(3))));
 
-        let too_long =
-            Vec::<Info<PublicKey>>::decode_cfg(original.encode(), &(RangeCfg::new(4..), ()));
+        let too_long = Vec::<Info<PublicKey, Signature>>::decode_cfg(
+            original.encode(),
+            &(RangeCfg::new(4..), ()),
+        );
         assert!(matches!(too_long, Err(CodecError::InvalidLength(3))));
     }
 
@@ -481,13 +1334,15 @@ mod tests {
             max_bit_vec: 1024,
             max_peers: 10,
             max_data_length: 100,
+            max_signature_size: Signature::SIZE,
+            keyed: Some(()),
         };
 
         // Test Greeting
         let original = signed_peer_info(&mut rng);
         let encoded = Payload::Greeting(original.clone()).encode();
-        let decoded = match Payload::<PublicKey>::decode_cfg(encoded, &cfg) {
-            Ok(Payload::<PublicKey>::Greeting(info)) => info,
+        let decoded = match Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg) {
+            Ok(Payload::<PublicKey, Signature>::Greeting(info)) => info,
             _ => panic!("Expected Greeting payload"),
         };
         assert_eq!(original.ingress, decoded.ingress);
@@ -495,25 +1350,36 @@ mod tests {
         assert_eq!(original.public_key, decoded.public_key);
         assert_eq!(original.signature, decoded.signature);
 
+        // Test NamedGreeting
+        let named_greeting = signed_named_peer_info(&mut rng, 3);
+        let encoded =
+            Payload::<PublicKey, Signature>::NamedGreeting(named_greeting.clone()).encode();
+        let decoded = match Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg) {
+            Ok(Payload::<PublicKey, Signature>::NamedGreeting(info)) => info,
+            _ => panic!("Expected NamedGreeting payload"),
+        };
+        assert_eq!(named_greeting, decoded);
+
         // Test BitVec
         let original = BitVec {
             index: 1234,
             bits: BitMap::ones(100),
         };
-        let encoded = Payload::<PublicKey>::BitVec(original.clone()).encode();
-        let decoded = match Payload::<PublicKey>::decode_cfg(encoded, &cfg) {
-            Ok(Payload::<PublicKey>::BitVec(b)) => b,
+        let encoded = Payload::<PublicKey, Signature>::BitVec(original.clone()).encode();
+        let decoded = match Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg) {
+            Ok(Payload::<PublicKey, Signature>::BitVec(b)) => b,
             _ => panic!(),
         };
         assert_eq!(original, decoded);
 
         // Test Peers
         let original = vec![signed_peer_info(&mut rng), signed_peer_info(&mut rng)];
-        let encoded = Payload::Peers(original.clone()).encode();
-        let decoded = match Payload::<PublicKey>::decode_cfg(encoded, &cfg) {
-            Ok(Payload::<PublicKey>::Peers(p)) => p,
+        let encoded = Payload::<PublicKey, Signature>::Peers(original.clone()).encode();
+        let decoded = match Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg) {
+            Ok(Payload::<PublicKey, Signature>::Peers(p)) => p,
             _ => panic!(),
         };
+        assert_eq!(original.len(), decoded.len());
         for (a, b) in original.iter().zip(decoded.iter()) {
             assert_eq!(a.ingress, b.ingress);
             assert_eq!(a.timestamp, b.timestamp);
@@ -521,14 +1387,37 @@ mod tests {
             assert_eq!(a.signature, b.signature);
         }
 
+        // Test NamedPeers
+        let keyed = vec![
+            signed_named_peer_info(&mut rng, 1),
+            signed_named_peer_info(&mut rng, 2),
+        ];
+        let encoded = Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
+            keyed: original.clone(),
+            named: keyed.clone(),
+        })
+        .encode();
+        let decoded = match Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg) {
+            Ok(Payload::<PublicKey, Signature>::NamedPeers(p)) => p,
+            _ => panic!(),
+        };
+        assert_eq!(original.len(), decoded.keyed.len());
+        for (a, b) in original.iter().zip(decoded.keyed.iter()) {
+            assert_eq!(a.ingress, b.ingress);
+            assert_eq!(a.timestamp, b.timestamp);
+            assert_eq!(a.public_key, b.public_key);
+            assert_eq!(a.signature, b.signature);
+        }
+        assert_eq!(keyed, decoded.named);
+
         // Test Data
         let original = Data {
             channel: 12345,
             message: IoBuf::from(b"Hello, world!"),
         };
-        let encoded = Payload::<PublicKey>::Data(original.clone()).encode();
-        let decoded = match Payload::<PublicKey>::decode_cfg(encoded, &cfg) {
-            Ok(Payload::<PublicKey>::Data(d)) => d,
+        let encoded = Payload::<PublicKey, Signature>::Data(original.clone()).encode();
+        let decoded = match Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg) {
+            Ok(Payload::<PublicKey, Signature>::Data(d)) => d,
             _ => panic!(),
         };
         assert_eq!(original, decoded);
@@ -540,11 +1429,12 @@ mod tests {
             max_bit_vec: 1024,
             max_peers: 10,
             max_data_length: 100,
+            max_signature_size: Signature::SIZE,
+            keyed: Some(()),
         };
-        // Type byte 4 is invalid (Data=0, Greeting=1, BitVec=2, Peers=3)
-        let invalid_payload = [4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        let result =
-            Payload::<PublicKey>::decode_cfg(commonware_codec::Copying(&invalid_payload), &cfg);
+        // Type byte 6 is invalid (Data=0, Greeting=1, BitVec=2, Peers=3, NamedPeers=4, NamedGreeting=5)
+        let invalid_payload = [6, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let result = Payload::<PublicKey, Signature>::decode_cfg(Copying(&invalid_payload), &cfg);
         assert!(result.is_err());
     }
 
@@ -554,13 +1444,15 @@ mod tests {
             max_bit_vec: 8,
             max_peers: 10,
             max_data_length: 32,
+            max_signature_size: Signature::SIZE,
+            keyed: Some(()),
         };
-        let encoded = Payload::<PublicKey>::BitVec(BitVec {
+        let encoded = Payload::<PublicKey, Signature>::BitVec(BitVec {
             index: 5,
             bits: BitMap::ones(9),
         })
         .encode();
-        let err = Payload::<PublicKey>::decode_cfg(encoded, &cfg).unwrap_err();
+        let err = Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg).unwrap_err();
         assert!(matches!(err, CodecError::InvalidLength(9)));
     }
 
@@ -571,11 +1463,72 @@ mod tests {
             max_bit_vec: 1024,
             max_peers: 1,
             max_data_length: 32,
+            max_signature_size: Signature::SIZE,
+            keyed: Some(()),
         };
         let peers = vec![signed_peer_info(&mut rng), signed_peer_info(&mut rng)];
-        let encoded = Payload::Peers(peers).encode();
-        let err = Payload::<PublicKey>::decode_cfg(encoded, &cfg).unwrap_err();
+        let encoded = Payload::<PublicKey, Signature>::Peers(peers).encode();
+        let err = Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg).unwrap_err();
         assert!(matches!(err, CodecError::InvalidLength(2)));
+
+        // Combined keyed + named count in NamedPeers is bounded by max_peers.
+        let encoded = Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
+            keyed: vec![signed_peer_info(&mut rng)],
+            named: vec![signed_named_peer_info(&mut rng, 1)],
+        })
+        .encode();
+        let err = Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg).unwrap_err();
+        assert!(matches!(err, CodecError::InvalidLength(1)));
+    }
+
+    /// Checks the bytes of `NamedPeers` and `NamedGreeting` messages and signature bounds.
+    #[test]
+    fn test_named_payload_layout_and_bounds() {
+        let mut rng = test_rng();
+        let empty = Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
+            keyed: Vec::new(),
+            named: Vec::new(),
+        });
+        assert_eq!(empty.encode().as_ref(), [NAMED_PEERS_PREFIX, 0, 0]);
+
+        // Signature longer than max_signature_size is rejected on decode.
+        let info = signed_named_peer_info(&mut rng, 5);
+        let greeting = Payload::<PublicKey, Signature>::NamedGreeting(info.clone()).encode();
+        assert_eq!(greeting[0], NAMED_GREETING_PREFIX);
+        let tight = PayloadConfig {
+            max_bit_vec: 8,
+            max_peers: 4,
+            max_data_length: 0,
+            max_signature_size: Signature::SIZE - 1,
+            keyed: None,
+        };
+        assert!(matches!(
+            Payload::<PublicKey, Signature>::decode_cfg(greeting, &tight),
+            Err(CodecError::InvalidLength(len)) if len == Signature::SIZE
+        ));
+
+        // Pure named messages decode without a keyed signature configuration.
+        let no_named = PayloadConfig {
+            max_bit_vec: 8,
+            max_peers: 4,
+            max_data_length: 0,
+            max_signature_size: Signature::SIZE,
+            keyed: None,
+        };
+        let named_only = Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
+            keyed: Vec::new(),
+            named: vec![info],
+        })
+        .encode();
+        assert!(Payload::<PublicKey, Signature>::decode_cfg(named_only, &no_named).is_ok());
+
+        // Keyed entries inside NamedPeers require a keyed signature configuration.
+        let with_named = Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
+            keyed: vec![signed_peer_info(&mut rng)],
+            named: Vec::new(),
+        })
+        .encode();
+        assert!(Payload::<PublicKey, Signature>::decode_cfg(with_named, &no_named).is_err());
     }
 
     #[test]
@@ -584,13 +1537,15 @@ mod tests {
             max_bit_vec: 1024,
             max_peers: 10,
             max_data_length: 4,
+            max_signature_size: Signature::SIZE,
+            keyed: Some(()),
         };
-        let encoded = Payload::<PublicKey>::Data(Data {
+        let encoded = Payload::<PublicKey, Signature>::Data(Data {
             channel: 1,
             message: IoBuf::from(b"hello"),
         })
         .encode();
-        let err = Payload::<PublicKey>::decode_cfg(encoded, &cfg).unwrap_err();
+        let err = Payload::<PublicKey, Signature>::decode_cfg(encoded, &cfg).unwrap_err();
         assert!(matches!(err, CodecError::InvalidLength(5)));
     }
 
@@ -598,7 +1553,7 @@ mod tests {
     fn test_max_payload_data_overhead() {
         let message = IoBuf::from(vec![0; 1 << 29]);
         let message_len = message.len();
-        let payload = Payload::<PublicKey>::Data(Data {
+        let payload = Payload::<PublicKey, Signature>::Data(Data {
             channel: u64::MAX,
             message,
         });
@@ -626,7 +1581,7 @@ mod tests {
             signer.public_key(),
             NAMESPACE,
             Ingress::Dns {
-                host: hostname!(host),
+                host: hostname!(&host),
                 port: u16::MAX,
             },
             u64::MAX,
@@ -635,36 +1590,64 @@ mod tests {
         let ingress_slack = Ingress::MAX_ENCODE_SIZE - info.ingress.encode_size();
         assert_eq!(
             info.encode_size() + ingress_slack,
-            Info::<PublicKey>::max_encode_size()
+            Info::<PublicKey, Signature>::max_encode_size(Signature::SIZE)
         );
 
         let (max_bit_vec, max_peers) = (1_000, 32);
-        let bound = max_gossip_size::<PublicKey>(max_bit_vec, max_peers);
+        let bound = max_gossip_size::<PublicKey>(max_bit_vec, max_peers, Signature::SIZE);
         let greeting = Payload::Greeting(info.clone());
-        let bit_vec = Payload::<PublicKey>::BitVec(BitVec {
+        let bit_vec = Payload::<PublicKey, Signature>::BitVec(BitVec {
             index: u64::MAX,
             bits: BitMap::ones(max_bit_vec),
         });
-        let peers = Payload::Peers(vec![info; max_peers]);
+        let named_info = NamedInfo::sign(
+            signer.public_key(),
+            NAMESPACE,
+            Ingress::Dns {
+                host: hostname!(host),
+                port: u16::MAX,
+            },
+            u64::MAX,
+            u8::MAX,
+            |namespace, message| signer.sign(namespace, message),
+        );
+        let sig_len_slack = MAX_U32_VARINT_SIZE - named_info.signature.len().encode_size();
+        assert_eq!(
+            named_info.encode_size() + ingress_slack + sig_len_slack,
+            NamedInfo::<PublicKey>::max_encode_size(Signature::SIZE)
+        );
+        let named_greeting = Payload::<PublicKey, Signature>::NamedGreeting(named_info.clone());
+        let peers = Payload::<PublicKey, Signature>::Peers(vec![info; max_peers]);
+        let named_peers = Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
+            keyed: Vec::new(),
+            named: vec![named_info; max_peers],
+        });
         assert!(greeting.encode_size() <= bound);
+        assert!(named_greeting.encode_size() <= bound);
         assert!(bit_vec.encode_size() <= bound);
         assert!(peers.encode_size() <= bound);
+        assert!(named_peers.encode_size() <= bound);
 
-        // The peer-list bound reserves each length prefix at its type's maximum width.
-        let count_slack = MAX_U32_VARINT_SIZE - max_peers.encode_size();
+        // The peer-list bound reserves both count prefixes and each record's length prefixes at
+        // their types' maximum widths.
+        let keyed_count_slack = MAX_U32_VARINT_SIZE - 0usize.encode_size();
+        let named_count_slack = MAX_U32_VARINT_SIZE - max_peers.encode_size();
         assert_eq!(
             bound,
-            peers.encode_size() + count_slack + max_peers * ingress_slack
+            named_peers.encode_size()
+                + named_count_slack
+                + keyed_count_slack
+                + max_peers * (ingress_slack + sig_len_slack)
         );
 
         // Without peer gossip, the largest bit vector determines the bound exactly.
         let max_bit_vec = 100_000;
-        let bit_vec = Payload::<PublicKey>::BitVec(BitVec {
+        let bit_vec = Payload::<PublicKey, Signature>::BitVec(BitVec {
             index: u64::MAX,
             bits: BitMap::ones(max_bit_vec),
         });
         assert_eq!(
-            max_gossip_size::<PublicKey>(max_bit_vec, 0),
+            max_gossip_size::<PublicKey>(max_bit_vec, 0, Signature::SIZE),
             bit_vec.encode_size()
         );
     }
@@ -675,8 +1658,8 @@ mod tests {
         executor.start(|mut context| async move {
             let validator_signer = PrivateKey::random(&mut context);
             let signer = PrivateKey::random(&mut context);
-            let validator = Info::verifier(
-                validator_signer.public_key(),
+            let validator = InfoVerifier::new(
+                upgrader(validator_signer),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
@@ -687,9 +1670,9 @@ mod tests {
                 NAMESPACE,
                 SocketAddr::from(([8, 8, 8, 8], 8080)),
                 timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
-            assert!(validator.validate(&context, &[peer]).is_ok());
+            assert!(validate(&validator, &context, vec![peer]).is_ok());
         });
     }
 
@@ -709,7 +1692,7 @@ mod tests {
                     NAMESPACE,
                     addr_a,
                     timestamp,
-                    |namespace, message| signer_a.sign(namespace, message),
+                    |namespace, message| sake_sig(signer_a.sign(namespace, message)),
                 );
                 let signer_b = PrivateKey::random(&mut context);
                 let peer_b = Info::sign(
@@ -717,13 +1700,13 @@ mod tests {
                     NAMESPACE,
                     addr_b,
                     timestamp,
-                    |namespace, message| signer_b.sign(namespace, message),
+                    |namespace, message| sake_sig(signer_b.sign(namespace, message)),
                 );
                 vec![peer_a, peer_b]
             };
             let validator =
-                Info::verifier(signer.public_key(), 1, synchrony_bound, NAMESPACE.to_vec());
-            let err = validator.validate(&context, &peers).unwrap_err();
+                InfoVerifier::new(upgrader(signer), 1, synchrony_bound, NAMESPACE.to_vec());
+            let err = validate(&validator, &context, peers).unwrap_err();
             assert!(matches!(err, Error::TooManyPeers(count) if count == 2));
         });
     }
@@ -733,8 +1716,8 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
             let signer = PrivateKey::random(&mut context);
-            let validator = Info::verifier(
-                signer.public_key(),
+            let validator = InfoVerifier::new(
+                upgrader(signer.clone()),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
@@ -745,9 +1728,9 @@ mod tests {
                 NAMESPACE,
                 SocketAddr::from(([203, 0, 113, 1], 8080)),
                 timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
-            let err = validator.validate(&context, &[peer]).unwrap_err();
+            let err = validate(&validator, &context, vec![peer]).unwrap_err();
             assert!(matches!(err, Error::ReceivedSelf));
         });
     }
@@ -759,8 +1742,8 @@ mod tests {
             let validator_signer = PrivateKey::random(&mut context);
             let signer = PrivateKey::random(&mut context);
             let synchrony_bound = Duration::from_secs(30);
-            let validator = Info::verifier(
-                validator_signer.public_key(),
+            let validator = InfoVerifier::new(
+                upgrader(validator_signer),
                 4,
                 synchrony_bound,
                 NAMESPACE.to_vec(),
@@ -773,9 +1756,9 @@ mod tests {
                 NAMESPACE,
                 SocketAddr::from(([198, 51, 100, 1], 8080)),
                 future_timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
-            let err = validator.validate(&context, &[peer]).unwrap_err();
+            let err = validate(&validator, &context, vec![peer]).unwrap_err();
             assert!(matches!(err, Error::SynchronyBound));
         });
     }
@@ -787,8 +1770,8 @@ mod tests {
             let validator_signer = PrivateKey::random(&mut context);
             let signer = PrivateKey::random(&mut context);
             let synchrony_bound = Duration::from_secs(30);
-            let validator = Info::verifier(
-                validator_signer.public_key(),
+            let validator = InfoVerifier::new(
+                upgrader(validator_signer.clone()),
                 4,
                 synchrony_bound,
                 NAMESPACE.to_vec(),
@@ -806,9 +1789,9 @@ mod tests {
                 NAMESPACE,
                 SocketAddr::from(([198, 51, 100, 1], 8080)),
                 past_timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
-            assert!(validator.validate(&context, &[peer]).is_ok());
+            assert!(validate(&validator, &context, vec![peer]).is_ok());
         });
     }
 
@@ -818,8 +1801,8 @@ mod tests {
         executor.start(|mut context| async move {
             let validator_signer = PrivateKey::random(&mut context);
             let signer = PrivateKey::random(&mut context);
-            let validator = Info::verifier(
-                validator_signer.public_key(),
+            let validator = InfoVerifier::new(
+                upgrader(validator_signer),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
@@ -830,9 +1813,9 @@ mod tests {
                 b"wrong-namespace",
                 SocketAddr::from(([8, 8, 4, 4], 8080)),
                 timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
-            let err = validator.validate(&context, &[peer]).unwrap_err();
+            let err = validate(&validator, &context, vec![peer]).unwrap_err();
             assert!(matches!(err, Error::InvalidSignature));
         });
     }
@@ -852,13 +1835,13 @@ mod tests {
                 NAMESPACE,
                 dns_ingress.clone(),
                 timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
 
             assert_eq!(peer.ingress, dns_ingress);
             assert_eq!(peer.timestamp, timestamp);
             assert_eq!(peer.public_key, signer.public_key());
-            assert!(peer.verify(NAMESPACE));
+            assert!(peer.verify(&upgrader(signer), &keyed_suite(), NAMESPACE));
         });
     }
 
@@ -877,16 +1860,17 @@ mod tests {
                 NAMESPACE,
                 dns_ingress.clone(),
                 timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
             let encoded = original.encode();
-            let decoded = Info::<PublicKey>::decode(encoded).unwrap();
+            let decoded =
+                Info::<PublicKey, sake::Signature>::decode_cfg(encoded, &Signature::SIZE).unwrap();
 
             assert_eq!(decoded.ingress, dns_ingress);
             assert_eq!(decoded.timestamp, timestamp);
             assert_eq!(decoded.public_key, original.public_key);
             assert_eq!(decoded.signature, original.signature);
-            assert!(decoded.verify(NAMESPACE));
+            assert!(decoded.verify(&upgrader(signer), &keyed_suite(), NAMESPACE));
         });
     }
 
@@ -896,8 +1880,8 @@ mod tests {
         executor.start(|mut context| async move {
             let validator_signer = PrivateKey::random(&mut context);
             let signer = PrivateKey::random(&mut context);
-            let validator = Info::verifier(
-                validator_signer.public_key(),
+            let validator = InfoVerifier::new(
+                upgrader(validator_signer),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
@@ -912,9 +1896,9 @@ mod tests {
                 NAMESPACE,
                 dns_ingress,
                 timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
-            assert!(validator.validate(&context, &[peer]).is_ok());
+            assert!(validate(&validator, &context, vec![peer]).is_ok());
         });
     }
 
@@ -924,8 +1908,8 @@ mod tests {
         executor.start(|mut context| async move {
             let validator_signer = PrivateKey::random(&mut context);
             let signer = PrivateKey::random(&mut context);
-            let validator = Info::verifier(
-                validator_signer.public_key(),
+            let validator = InfoVerifier::new(
+                upgrader(validator_signer),
                 4,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
@@ -940,10 +1924,10 @@ mod tests {
                 NAMESPACE,
                 dns_ingress,
                 timestamp,
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
             assert!(
-                validator.validate(&context, &[peer]).is_ok(),
+                validate(&validator, &context, vec![peer]).is_ok(),
                 "DNS ingress should be accepted"
             );
         });
@@ -958,8 +1942,8 @@ mod tests {
 
             // A gossip limit of zero disables peer gossip, but every connection still starts
             // with one self-signed greeting.
-            let validator = Info::verifier(
-                validator_signer.public_key(),
+            let validator = InfoVerifier::new(
+                upgrader(validator_signer),
                 0,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
@@ -969,13 +1953,211 @@ mod tests {
                 NAMESPACE,
                 SocketAddr::from(([8, 8, 8, 8], 8080)),
                 context.current().epoch_millis(),
-                |namespace, message| signer.sign(namespace, message),
+                |namespace, message| sake_sig(signer.sign(namespace, message)),
             );
-            assert!(validator.validate_info(&context, &greeting).is_ok());
+            assert!(
+                validator
+                    .validate_keyed_greeting(&context, &greeting, &keyed_suite())
+                    .is_ok()
+            );
             assert!(matches!(
-                validator.validate(&context, &[greeting]),
+                validate(&validator, &context, vec![greeting]),
                 Err(Error::TooManyPeers(1))
             ));
+        });
+    }
+
+    /// Checks that a `Peers`, `NamedPeers`, or `NamedGreeting` message whose count is in range
+    /// but whose records are cut short fails to decode.
+    #[test]
+    fn test_truncated_peers_fail_to_decode() {
+        let mut rng = test_rng();
+        let cfg = PayloadConfig {
+            max_bit_vec: 8,
+            max_peers: 10,
+            max_data_length: 0,
+            max_signature_size: Signature::SIZE,
+            keyed: Some(()),
+        };
+        let peers = vec![signed_peer_info(&mut rng)];
+        let keyed = vec![signed_named_peer_info(&mut rng, 1)];
+        for encoded in [
+            Payload::<PublicKey, Signature>::Peers(peers.clone()).encode(),
+            Payload::<PublicKey, Signature>::NamedPeers(NamedPeers {
+                keyed: peers,
+                named: keyed.clone(),
+            })
+            .encode(),
+            Payload::<PublicKey, Signature>::NamedGreeting(keyed[0].clone()).encode(),
+        ] {
+            let truncated = &encoded.as_ref()[..encoded.len() - 1];
+            assert!(Payload::<PublicKey, Signature>::decode_cfg(Copying(truncated), &cfg).is_err());
+        }
+
+        // A frame that claims the most records and holds none fails before it reserves room for
+        // any of them.
+        for empty in [
+            &[PEERS_PREFIX, 10][..],
+            &[NAMED_PEERS_PREFIX, 10],
+            &[NAMED_PEERS_PREFIX, 0, 10],
+        ] {
+            let (result, calls) = allocation_calls_during(|| {
+                Payload::<PublicKey, Signature>::decode_cfg(Copying(empty), &cfg)
+            });
+            assert!(matches!(result, Err(CodecError::EndOfBuffer)));
+            assert_eq!(calls, 0);
+        }
+    }
+
+    /// Checks that a signature bound too large for a `usize` panics instead of wrapping.
+    #[test]
+    #[should_panic(expected = "record size overflow")]
+    fn test_record_bound_overflow_panics() {
+        NamedInfo::<PublicKey>::max_encode_size(usize::MAX);
+    }
+
+    /// Checks that a gossip bound too large for a `usize` panics instead of wrapping.
+    #[test]
+    #[should_panic(expected = "peers size overflow")]
+    fn test_gossip_bound_overflow_panics() {
+        max_gossip_size::<PublicKey>(0, usize::MAX, Signature::SIZE);
+    }
+
+    /// Checks that a `NamedPeers` message mixing a legacy Ed25519 record and a named ML-DSA-65
+    /// record decodes statelessly, verifies both against tracked named suites, skips records
+    /// whose `(name, scheme)` is not tracked, and rejects tampered name or scheme bytes.
+    #[test]
+    fn test_named_peers_stateless_decode_and_verification() {
+        type MlDsa = ml_dsa::PrivateKey<ml_dsa::MlDsa65>;
+        type MultiUpgrader = SakeCups<ed25519::PublicKey, ChaCha20Poly1305>;
+
+        deterministic::Runner::default().start(|context| async move {
+            let upgrader = |ed25519: ed25519::PrivateKey, ml_dsa: MlDsa| -> MultiUpgrader {
+                let handshake = Sake::new(
+                    ed25519.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(ed25519, X25519, sake::Version::V1)
+                .with(ml_dsa, X25519, sake::Version::V2(1));
+                Cups::new(handshake, cups::Version::V1)
+            };
+            let suite = |handshake| cups::Suite {
+                handshake,
+                version: None,
+            };
+            let keyed_suite = suite(sake::Suite::keyed::<ed25519::PublicKey, _>(X25519, None));
+            let named_suite = |key: &MlDsa, scheme: u8| {
+                suite(sake::Suite::named(key.public_key(), X25519, scheme))
+            };
+
+            let (ed25519_1, ml_dsa_1) = (ed25519::PrivateKey::from_seed(1), MlDsa::from_seed(1));
+            let (ed25519_2, ml_dsa_2) = (ed25519::PrivateKey::from_seed(2), MlDsa::from_seed(2));
+            let (name_1, name_2) = (ed25519_1.public_key(), ed25519_2.public_key());
+            let timestamp = context.current().epoch_millis();
+            let make = |keys: MultiUpgrader, suite| {
+                Myself {
+                    public_key: keys.name(),
+                    ingress: SocketAddr::from(([8, 8, 8, 8], 8080)).into(),
+                    timestamp,
+                    namespace: NAMESPACE.to_vec(),
+                    keys: Arc::new(keys),
+                }
+                .attest(suite)
+                .unwrap()
+            };
+            let Signed::Keyed(first) = make(upgrader(ed25519_1, ml_dsa_1), &keyed_suite) else {
+                panic!("expected legacy keyed record");
+            };
+            let Signed::Named(second) = make(
+                upgrader(ed25519_2, ml_dsa_2.clone()),
+                &named_suite(&ml_dsa_2, 1),
+            ) else {
+                panic!("expected named record");
+            };
+            assert_ne!(first.signature.encode_size(), second.signature.len());
+
+            let message = Payload::<_, sake::Signature>::NamedPeers(NamedPeers {
+                keyed: vec![first],
+                named: vec![second.clone()],
+            })
+            .encode();
+
+            let verifier = InfoVerifier::new(
+                upgrader(ed25519::PrivateKey::from_seed(9), MlDsa::from_seed(9)),
+                4,
+                Duration::from_secs(30),
+                NAMESPACE.to_vec(),
+            );
+            let cfg = PayloadConfig {
+                max_bit_vec: 8,
+                max_peers: 4,
+                max_data_length: 0,
+                max_signature_size: verifier.max_signature_size(),
+                keyed: verifier.keyed_signature_cfg(),
+            };
+
+            // Before tracking any named suites, the message still decodes; keyed verifies and the
+            // untracked named record is skipped.
+            let Payload::NamedPeers(decoded) =
+                Payload::<_, sake::Signature>::decode_cfg(message.clone(), &cfg).unwrap()
+            else {
+                panic!("expected NamedPeers");
+            };
+            let (named, keyed) = verifier.validate_named_peers(&context, decoded).unwrap();
+            assert_eq!(named.len(), 1);
+            assert!(keyed.is_empty());
+
+            // Tracking name_2 under scheme 1 verifies both records.
+            verifier
+                .known()
+                .write()
+                .insert(name_2.clone(), vec![(1, named_suite(&ml_dsa_2, 1))]);
+            let Payload::NamedPeers(decoded) =
+                Payload::<_, sake::Signature>::decode_cfg(message, &cfg).unwrap()
+            else {
+                panic!("expected NamedPeers");
+            };
+            let (named, keyed) = verifier.validate_named_peers(&context, decoded).unwrap();
+            assert_eq!(named.len(), 1);
+            assert_eq!(keyed.len(), 1);
+
+            // Transplanting second's signature onto name_1 (even with the same key registered!)
+            // fails because the signature binds public_key.
+            verifier
+                .known()
+                .write()
+                .insert(name_1.clone(), vec![(1, named_suite(&ml_dsa_2, 1))]);
+            let mut transplanted = second.clone();
+            transplanted.public_key = name_1;
+            let err = verifier
+                .validate_named_peers(
+                    &context,
+                    NamedPeers {
+                        keyed: Vec::new(),
+                        named: vec![transplanted],
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidSignature));
+
+            // Changing the scheme byte fails because the signature binds scheme.
+            verifier
+                .known()
+                .write()
+                .insert(name_2, vec![(2, named_suite(&ml_dsa_2, 2))]);
+            let mut wrong_scheme = second;
+            wrong_scheme.scheme = 2;
+            let err = verifier
+                .validate_named_peers(
+                    &context,
+                    NamedPeers {
+                        keyed: Vec::new(),
+                        named: vec![wrong_scheme],
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidSignature));
         });
     }
 
@@ -984,10 +2166,16 @@ mod tests {
         use super::*;
         use commonware_codec::conformance::CodecConformance;
 
+        type Payload<C> = super::Payload<C, <C as Verifier>::Signature>;
+        type Info<C> = super::Info<C, <C as Verifier>::Signature>;
+        type NamedPeers<C> = super::NamedPeers<C, <C as Verifier>::Signature>;
+
         commonware_conformance::conformance_tests! {
             CodecConformance<Payload<PublicKey>> => 1024,
             CodecConformance<BitVec>,
             CodecConformance<Info<PublicKey>> => 1024,
+            CodecConformance<NamedInfo<PublicKey>> => 1024,
+            CodecConformance<NamedPeers<PublicKey>> => 1024,
         }
     }
 
@@ -1000,14 +2188,18 @@ mod tests {
             channel: 12345,
             message: IoBuf::from(b"Hello, world!"),
         };
-        let (frame, bytes) = frame(&Payload::<PublicKey>::Data(original.clone()).encode());
+        let (frame, bytes) =
+            frame(&Payload::<PublicKey, Signature>::Data(original.clone()).encode());
         let cfg = PayloadConfig {
             max_bit_vec: 8,
             max_peers: 8,
             max_data_length: 1024,
+            max_signature_size: Signature::SIZE,
+            keyed: Some(()),
         };
-        let (decoded, calls) =
-            allocation_calls_during(|| Payload::<PublicKey>::decode_cfg(frame, &cfg).unwrap());
+        let (decoded, calls) = allocation_calls_during(|| {
+            Payload::<PublicKey, Signature>::decode_cfg(frame, &cfg).unwrap()
+        });
         assert_eq!(calls, 0);
         let Payload::Data(decoded) = decoded else {
             panic!("expected a data frame");

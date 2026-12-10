@@ -17,7 +17,8 @@
 //!
 //! [`Config`] and [`Network`] are generic over [`commonware_stream::Upgrader`], which
 //! authenticates peers and supplies their message streams. [`Network`] also requires this
-//! module's [`Upgrader`], which signs discovery gossip under the same identity.
+//! module's [`Upgrader`], which adds [`Records`] to sign and verify discovery address records
+//! under the keys the handshake authenticates peers with.
 //!
 //! An upgrader with more than one way to connect names a
 //! [`Suite`](commonware_stream::Upgrader::Suite) for each peer. [`Oracle::track_suites`]
@@ -27,9 +28,19 @@
 //! set, so two peers that register a new suite at different times stay connected.
 //!
 //! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
-//! follows from each peer's name ([`Keyed`]), and so does a bootstrapper that no tracked set
-//! names. With [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key
-//! it is named by.
+//! follows from each peer's name ([`Keyed`]). A bootstrapper that no tracked set names is reached
+//! under the suite the handshake gives its name ([`Records::default_suite`]). On a
+//! [`SakeCups`](commonware_stream::SakeCups) network whose peers are named by their keys (the name
+//! type is the key type), both give the suite that says the peer holds the key it is named by. A
+//! handshake whose names select no suite, such as `sake::Multi`, reaches a bootstrapper only while
+//! a tracked set names it.
+//!
+//! The suite a handshake gives a name takes the name for a key. A set that registers another
+//! suite for a bootstrapper refutes it for good, unless both suites give the bootstrapper the key
+//! its name is. That bootstrapper is then reached only while a tracked set names it. Before a set
+//! names it, a label of the type of a key cannot be told from a key. On a network with such
+//! labels, track a set that names each bootstrapper before each start of the [Network]. A set
+//! tracked before the start applies before any connection.
 //!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic. When a
@@ -43,8 +54,22 @@
 //! replacement stays registered until the old connection is released. Suites overlap and change
 //! as the [lookup](crate::authenticated::lookup) documentation describes.
 //!
-//! A node verifies the address records of a peer under the peer's name, so every suite registered
-//! for a peer must give it the key its name is.
+//! A peer's name is a label, and an address record is valid relative to a suite: its signature
+//! must verify under the key that suite gives the peer, as the handshake would authenticate it.
+//! A node signs its own record with its key of the configuration a suite selects. A record made
+//! under a suite that gives the peer the key its name is ([`Records::is_keyed`]) is a legacy
+//! `Info` that verifies under the name alone, as every record does on a network of peers named by
+//! their keys. Such a network must keep the type of its names while nodes on older software
+//! remain, as that type is what reads and verifies their records.
+//!
+//! A record made under any other suite is a named record (`NamedInfo`) carrying the suite's
+//! scheme byte ([`Records::scheme`]) and a length-prefixed signature over the peer name, address,
+//! timestamp, and scheme byte in a domain-separated namespace. Because the wire encoding is
+//! self-delimited, a receiver decodes named greetings and gossip without consulting peer sets and
+//! verifies each record against the tracked suites it holds for that `(name, scheme)` pair. A
+//! record whose `(name, scheme)` matches no tracked suite is skipped so peer-set skew does not
+//! drop other records in the same message. Assigning a fresh scheme byte when rotating a peer's
+//! key keeps stale records from an evicted set from failing verification against the new key.
 //!
 //! ## Discovery
 //!
@@ -52,14 +77,22 @@
 //! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps to a
 //! list of authorized `PublicKey`s (`(u64, Vec<PublicKey>)`). Based on this shared knowledge, each
 //! peer can construct a sorted bit vector message (`BitVec`) representing its knowledge of the
-//! dialable addresses [std::net::SocketAddr] for the peers in that set.
+//! dialable addresses ([`Ingress`](crate::Ingress)) for the peers in that set.
 //! Registration happens via [`Manager::track`](crate::Manager::track), which accepts either a list of
 //! primary peers or a [`TrackedPeers`](crate::TrackedPeers) value containing both primary and
 //! secondary peers.
 //! The `BitVec` message contains:
 //! - `index`: The `u64` index the bit vector applies to.
-//! - `bits`: The bit vector itself, where a '1' signifies knowledge of the corresponding
-//!   peer's address in the sorted list for that index.
+//! - `bits`: The bit vector itself, where a '1' says the sender holds an `Info` of the
+//!   corresponding peer in the sorted list for that index verified under the suite that set
+//!   registers for the peer (or needs none, for itself). A peer whose `Info` is held only under
+//!   another suite is marked '0', so each tracked set gathers `Info` under its own suite. So is a
+//!   peer whose `Info` under that suite is older than another held for it: a node signs all its
+//!   `Info` with the one timestamp it takes when it starts, so the peer attested again since.
+//!   One node at a time holds a name, with every key of that name. If the peer no longer signs
+//!   under that suite, the bit stays '0' while the newer `Info` is held, and peers answer it with
+//!   the `Info` already held. A peer under a suite the sender's handshake cannot read is marked
+//!   '1', as no `Info` under it would be of use.
 //!
 //! Even if a peer has some knowledge of the address of a peer in the set, if they fail to dial that
 //! peer a (configurable) number of times, they will assume that information is stale and mark it as
@@ -68,8 +101,10 @@
 //!
 //! _Warning: If peers are not synchronized on the peer set composition at a given index,
 //! discovery messages can be misinterpreted. A peer might associate a bit vector index with the
-//! wrong peer or fail to parse the vector if its length doesn't match the expected set size. The
-//! application layer is responsible for ensuring peer set synchronization._
+//! wrong peer or fail to parse the vector if its length doesn't match the expected set size.
+//! Peers that share a set index must also agree on the key the set gives each primary peer so
+//! bit-vector replies carry records the requester tracks. The application layer is
+//! responsible for ensuring peer set synchronization._
 //!
 //! Due to their small size, these `BitVec` messages are exchanged periodically (configured by
 //! `gossip_bit_vec_frequency` in the [Config]) between connected peers. This serves as both a
@@ -84,38 +119,74 @@
 //!
 //! Upon receiving a `BitVec` message, a peer compares it against its own knowledge for the same
 //! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it
-//! selects a random subset of these known `Info` structures (up to `peer_gossip_max_count`)
-//! and sends them back in a `Payload::Peers` message. To save bandwidth, peers will only gossip
-//! `Info` for peers that they currently have a connection with. This prevents them from
-//! repeatedly sending `Info` that they cannot verify is still valid. Each `Info` contains:
-//! - `socket`: The [std::net::SocketAddr] of the peer.
+//! selects a random subset of these known records (up to `peer_gossip_max_count`) and sends them
+//! back in a `Payload::Peers` or `Payload::NamedPeers` message. To save bandwidth, peers will only
+//! gossip records for peers that they currently have a connection with. This prevents them from
+//! repeatedly sending records that they cannot verify are still valid. A peer shares its own
+//! record without that condition, signed for the suite the set registers for it.
+//!
+//! Each legacy `Info` contains:
+//! - `ingress`: The [`Ingress`](crate::Ingress) of the peer, a socket address or a DNS name.
 //! - `timestamp`: A `u64` timestamp indicating when the address was attested.
-//! - `public_key`: The peer's public key.
-//! - `signature`: The peer's cryptographic signature over the `socket` and `timestamp`.
+//! - `public_key`: The peer's name.
+//! - `signature`: Fixed-width signature over `(ingress, timestamp)` read from the name's key type.
 //!
-//! If the receiver doesn't know any addresses the sender is unaware of, it sends no
-//! `Payload::Peers` response; the received `BitVec` implicitly acts as a "pong".
+//! Each keyed `NamedInfo` adds a 1-byte `scheme` tag and a length-prefixed `signature` over
+//! `(public_key, ingress, timestamp, scheme)` in a domain-separated namespace.
 //!
-//! If a peer receives a `Info` message (either directly or through gossip) containing a more
-//! recent timestamp for a known peer's address, it updates its local `Record`. This updated
-//! `Info` is also used in future gossip messages. Each peer generates its own signed
-//! `Info` upon startup and sends it immediately after establishing a connection (following
-//! the cryptographic handshake). This ensures that if a peer connects using an outdated address
-//! record, it will be corrected promptly by the peer being dialed.
+//! If the receiver doesn't know any addresses the sender is unaware of, it sends no response. The
+//! received `BitVec` implicitly acts as a "pong".
+//!
+//! A peer shares a record for set `i` only if it holds it under the suite set `i` registers for
+//! its peer. The reply comes in one of two messages:
+//!
+//! ```text
+//!   node                                      peer
+//!     |-- BitVec { index: i } ------------------->|
+//!     |<---------------------------------- Peers --|   every record verifies under its name alone
+//!     |<----------------------------- NamedPeers --|   at least one record is named
+//! ```
+//!
+//! - `Payload::Peers` holds only legacy `Info` made under suites that give each peer the key its
+//!   name is. It is the message a network of peers named by their keys exchanges. Each `Info` is
+//!   verified under its name, and one that fails closes the connection, whichever peer it names.
+//!   A valid `Info` is kept under every suite its peer is accepted under that gives the peer that
+//!   key, and dropped if there is none.
+//! - `Payload::NamedPeers` holds legacy `keyed` entries alongside self-delimited `named` entries.
+//!   Keyed entries are verified like `Payload::Peers`. Each named entry is checked against the
+//!   receiver's currently tracked named suites for `(public_key, scheme)`: an entry whose
+//!   `(public_key, scheme)` matches no tracked suite is skipped, while one that matches at least
+//!   one tracked suite must verify under at least one of them or the connection is closed.
+//!
+//! A node answers with `Payload::Peers` whenever every record of the reply allows it, so a network
+//! that registers no named suites exchanges the bytes it always has.
+//!
+//! If a peer receives a `Info` message (either directly or through gossip) whose timestamp is
+//! strictly newer than that of the `Info` it holds for the peer under the same suite, it updates
+//! its local `Record`. This updated `Info` is also used in future gossip messages. A peer is
+//! dialed at the `Info` held under the suite it is dialed under, or else at the newest one held.
+//! Each peer attests its own address upon startup, and immediately after establishing a
+//! connection (following the cryptographic handshake) sends it signed for the suite of that
+//! connection. The peer checks it under that suite. If a peer connects using an outdated address
+//! record, the greeting of the peer being dialed corrects it promptly, provided its timestamp is
+//! strictly newer than that of the record held under the suite of the connection.
 //!
 //! To initiate the discovery process, a peer needs a list of `bootstrappers` (defined in
-//! [Config]): known peer public keys and their corresponding socket addresses. The peer attempts
+//! [Config]): known peer names and their corresponding socket addresses. The peer attempts
 //! to dial these bootstrappers, performs the handshake, sends its own `Info`, and then sends a
 //! `BitVec` for the relevant peer set(s) (initially only knowing its own address, marked as '1').
-//! It then waits for responses, learning about other peers through the `Payload::Peers` messages
-//! received. Bootstrapper information is persisted, and connections to them are maintained even if
-//! they aren't part of any tracked peer sets. Different peers can have different bootstrapper
-//! lists.
+//! It then waits for responses, learning about other peers through the `Payload::Peers` and
+//! `Payload::NamedPeers` messages received. Bootstrapper information is persisted, and connections
+//! to them are maintained even if they aren't part of any tracked peer sets, as long as the
+//! handshake gives their names a suite ([`Records::default_suite`]) that no peer set has refuted. A
+//! bootstrapper without such a suite is dialed and accepted only while a tracked set names it,
+//! under that set's suite, at its configured address until a record of it is held. Different peers
+//! can have different bootstrapper lists.
 //!
 //! _Note: If a peer (listener) receives a connection request from another peer (dialer) that
 //! belongs to a tracked peer set, the listener will accept the connection, even if the
 //! listener itself hasn't yet learned about that specific peer set (or has an older version). The
-//! core requirement is that the listener recognizes the *dialer's public key* as belonging to
+//! core requirement is that the listener recognizes the *dialer's name* as belonging to
 //! *some* authorized set it tracks (see `actors::tracker::Actor`). This mechanism allows peers
 //! with more up-to-date peer set information to connect and propagate that information, enabling
 //! the listener to potentially learn about newer sets it is part of._
@@ -188,8 +259,8 @@
 //! `max_peers_per_set * tracked_peer_sets + remote_bootstrappers`, where remote bootstrappers are
 //! deduplicated and exclude the local identity. This leaves room for one configured quota burst
 //! from every remote peer. When it is full, the arriving message is dropped and queued messages
-//! remain. This allows protocol messages (BitVec, Peers) to continue flowing, but provides no
-//! per-peer reservation or fairness. See [`Network::register`] for details.
+//! remain. This allows discovery gossip to continue flowing, but provides no per-peer reservation
+//! or fairness. See [`Network::register`] for details.
 //!
 //! # Example
 //!
@@ -284,9 +355,15 @@
 //! });
 //! ```
 
-use commonware_codec::{DecodeExt as _, Encode as _};
-use commonware_cryptography::{Cipher, PublicKey, Verifier};
-use commonware_stream::{Handshake as _, cups::Cups, sake::Sake};
+use commonware_codec::{EncodeSize, Read, Write};
+use commonware_cryptography::Cipher;
+use commonware_stream::{
+    Handshake as StreamHandshake, Upgrader as StreamUpgrader,
+    cups::{self, Cups},
+    sake::{self, Sake},
+};
+use commonware_utils::Array;
+use std::fmt::Debug;
 
 mod actors;
 mod config;
@@ -303,44 +380,221 @@ pub use actors::tracker::Oracle;
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
-/// A handshake whose local name is a public key it can sign under.
-///
-/// A connection is authenticated under the key the peer's suite gives it. Discovery gossip is
-/// signed and verified under the name.
-pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
-    /// Signs a namespaced message under the key returned by
-    /// [`name`](commonware_stream::Handshake::name).
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
-}
+/// Signs and verifies discovery address records under the key a suite `S` gives a peer `N`.
+pub trait Records<N: Array, S>: Clone + Send + Sync + 'static {
+    /// Signature over an address record.
+    type Signature: Clone + Debug + PartialEq + Send + Sync + 'static + Write + EncodeSize + Read;
 
-/// Gossip is verified under a peer's name, so the name must be the signer's public key.
-/// [Network::new] panics otherwise.
-impl<P: PublicKey> Handshake for Sake<P> {
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> P::Signature {
-        let suite = self
-            .default_suite(&self.name())
-            .expect("discovery handshake must have a single configuration for its public key");
-        let signature = self
-            .sign(&suite, namespace, message)
-            .expect("default suite must have a configuration");
-        P::Signature::decode(signature.encode())
-            .expect("configuration signature must decode as public key signature")
+    /// Returns the configuration to read a [Self::Signature] made under `suite`, or `None` if
+    /// there is no configuration for the suite.
+    fn signature_cfg(&self, suite: &S) -> Option<<Self::Signature as Read>::Cfg>;
+
+    /// Returns an upper bound on the encoded size of a [Self::Signature] under any suite.
+    fn max_signature_size(&self) -> usize;
+
+    /// Signs `message` in `namespace` with the local key of the configuration `suite` selects.
+    ///
+    /// Returns `None` if no key is held for it.
+    fn sign(&self, suite: &S, namespace: &[u8], message: &[u8]) -> Option<Self::Signature>;
+
+    /// Returns whether `signature` verifies `message` in `namespace` under the key `suite`
+    /// gives the peer named `name`.
+    ///
+    /// Returns `false` if the suite gives no key for that name.
+    fn verify(
+        &self,
+        name: &N,
+        suite: &S,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &Self::Signature,
+    ) -> bool;
+
+    /// Returns the suite that follows from the name of a peer, if one does.
+    ///
+    /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
+    /// not at all while there is none. It stops for good once a peer set registers another suite
+    /// for the bootstrapper, unless both suites give it the key its name is.
+    fn default_suite(&self, name: &N) -> Option<S>;
+
+    /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of
+    /// the name's own type.
+    ///
+    /// What the peer signs under such a suite must be a signature of the name's own type: it
+    /// encodes as one and verifies under the name alone. An address record made under the suite
+    /// is then the record a network of peers named by their keys exchanges.
+    ///
+    /// Returns `false` if there is no configuration for the suite.
+    fn is_keyed(&self, name: &N, suite: &S) -> bool;
+
+    /// Returns whether the local peer is named by its key under the configuration `suite`
+    /// selects, so its greeting on a connection under `suite` uses the legacy keyed format.
+    ///
+    /// Returns `false` if there is no configuration for the suite.
+    fn local_is_keyed(&self, suite: &S) -> bool;
+
+    /// Returns the scheme byte carried in keyed address records signed under `suite`, or `None`
+    /// if the suite has no scheme byte or no configuration was added for it.
+    fn scheme(&self, _suite: &S) -> Option<u8> {
+        None
+    }
+
+    /// Returns the configuration to read a [Self::Signature] made by a key of the name's own type
+    /// (for legacy `Peers` gossip), or `None` when peer names are not signing keys.
+    fn keyed_signature_cfg(&self) -> Option<<Self::Signature as Read>::Cfg> {
+        None
+    }
+
+    /// Returns whether `signature` verifies `message` in `namespace` under the key `name`
+    /// itself is.
+    ///
+    /// Returns `false` when peer names are not signing keys or `name` does not decode as one.
+    fn verify_keyed(
+        &self,
+        _name: &N,
+        _namespace: &[u8],
+        _message: &[u8],
+        _signature: &Self::Signature,
+    ) -> bool {
+        false
     }
 }
 
-/// An upgrader whose local name is a public key it can sign discovery gossip under.
-pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
-    /// Signs a namespaced message under the key returned by
-    /// [`name`](commonware_stream::Upgrader::name).
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
+/// An upgrader that authenticates connections and signs and verifies discovery address records
+/// under the same suites.
+pub trait Upgrader: StreamUpgrader<Name: Array> + Records<Self::Name, Self::Suite> {}
+
+impl<U> Upgrader for U where U: StreamUpgrader<Name: Array> + Records<U::Name, U::Suite> {}
+
+/// Signs with the signer of the configuration a suite selects, and verifies under that
+/// configuration alone. A signature reads at the width of that configuration.
+impl<N: Array> Records<N, sake::Suite> for Sake<N> {
+    type Signature = sake::Signature;
+    fn signature_cfg(&self, suite: &sake::Suite) -> Option<usize> {
+        Self::signature_cfg(self, suite)
+    }
+
+    fn max_signature_size(&self) -> usize {
+        Self::max_signature_size(self)
+    }
+
+    fn sign(
+        &self,
+        suite: &sake::Suite,
+        namespace: &[u8],
+        message: &[u8],
+    ) -> Option<sake::Signature> {
+        Self::sign(self, suite, namespace, message)
+    }
+
+    fn verify(
+        &self,
+        name: &N,
+        suite: &sake::Suite,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &sake::Signature,
+    ) -> bool {
+        Self::verify(self, name, suite, namespace, message, signature)
+    }
+
+    fn default_suite(&self, name: &N) -> Option<sake::Suite> {
+        Self::default_suite(self, name)
+    }
+
+    fn is_keyed(&self, name: &N, suite: &sake::Suite) -> bool {
+        Self::is_keyed(self, name, suite)
+    }
+
+    fn local_is_keyed(&self, suite: &sake::Suite) -> bool {
+        Self::local_is_keyed(self, suite)
+    }
+
+    fn scheme(&self, suite: &sake::Suite) -> Option<u8> {
+        Self::scheme(self, suite)
+    }
+
+    fn keyed_signature_cfg(&self) -> Option<usize> {
+        Self::keyed_signature_cfg(self)
+    }
+
+    fn verify_keyed(
+        &self,
+        name: &N,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &sake::Signature,
+    ) -> bool {
+        Self::verify_keyed(self, name, namespace, message, signature)
+    }
 }
 
-impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
+/// Signs and verifies with the handshake, under the handshake's part of each suite.
+impl<H, C: Cipher> Records<H::Name, cups::Suite<H::Suite>> for Cups<H, C>
 where
-    H::Suite: Send,
+    H: StreamHandshake<Name: Array> + Records<H::Name, H::Suite>,
 {
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::Name as Verifier>::Signature {
-        self.handshake.sign(namespace, message)
+    type Signature = H::Signature;
+
+    fn signature_cfg(&self, suite: &cups::Suite<H::Suite>) -> Option<<H::Signature as Read>::Cfg> {
+        self.handshake.signature_cfg(&suite.handshake)
+    }
+
+    fn max_signature_size(&self) -> usize {
+        self.handshake.max_signature_size()
+    }
+
+    fn sign(
+        &self,
+        suite: &cups::Suite<H::Suite>,
+        namespace: &[u8],
+        message: &[u8],
+    ) -> Option<H::Signature> {
+        self.handshake.sign(&suite.handshake, namespace, message)
+    }
+
+    fn verify(
+        &self,
+        name: &H::Name,
+        suite: &cups::Suite<H::Suite>,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &H::Signature,
+    ) -> bool {
+        self.handshake
+            .verify(name, &suite.handshake, namespace, message, signature)
+    }
+
+    /// Returns the suite of the handshake that follows from the name, with no record version.
+    fn default_suite(&self, name: &H::Name) -> Option<cups::Suite<H::Suite>> {
+        self.handshake.default_suite(name).map(cups::Suite::new)
+    }
+
+    fn is_keyed(&self, name: &H::Name, suite: &cups::Suite<H::Suite>) -> bool {
+        self.handshake.is_keyed(name, &suite.handshake)
+    }
+
+    fn local_is_keyed(&self, suite: &cups::Suite<H::Suite>) -> bool {
+        self.handshake.local_is_keyed(&suite.handshake)
+    }
+
+    fn scheme(&self, suite: &cups::Suite<H::Suite>) -> Option<u8> {
+        self.handshake.scheme(&suite.handshake)
+    }
+
+    fn keyed_signature_cfg(&self) -> Option<<H::Signature as Read>::Cfg> {
+        self.handshake.keyed_signature_cfg()
+    }
+
+    fn verify_keyed(
+        &self,
+        name: &H::Name,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &H::Signature,
+    ) -> bool {
+        self.handshake
+            .verify_keyed(name, namespace, message, signature)
     }
 }
 
@@ -357,8 +611,11 @@ mod tests {
         },
     };
     use commonware_actor::{Feedback, Unreliable};
-    use commonware_codec::FixedSize as _;
-    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
+    use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
+    use commonware_cryptography::{
+        ChaCha20Poly1305, Signer, ed25519,
+        secp256r1::{recoverable, standard},
+    };
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
         Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Spawner,
@@ -366,15 +623,23 @@ mod tests {
         telemetry::metrics::{count_running_tasks, metric_samples},
         tokio,
     };
-    use commonware_stream::SakeCups;
+    use commonware_stream::{SakeCups, SakeCupsSuite};
     use commonware_utils::{
-        NZU32, NZUsize, TryCollect, Widen, channel::mpsc, hostname, ordered::Set,
+        NZU32, NZUsize, TryCollect, Widen,
+        channel::mpsc,
+        hostname,
+        ordered::{Map, Set},
+        sequence::FixedBytes,
     };
     use rand_core::{CryptoRng, Rng};
     use std::{
         collections::HashSet,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         num::NonZeroUsize,
+        sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        },
         time::Duration,
     };
 
@@ -2744,6 +3009,786 @@ mod tests {
                 );
 
                 assert!(fast_receivers.low.recv().await.is_some());
+            }
+        });
+    }
+
+    const GOSSIP_NAMESPACE: &[u8] = b"gossip";
+    const GOSSIP_MESSAGE: &[u8] = b"message";
+
+    /// Checks that [Sake] signs with the signer of the configuration a suite selects and verifies
+    /// under the key a suite gives a name: the name itself under a keyed suite, the suite's key
+    /// under a named one, and nothing under a keyed suite whose name is not a key.
+    #[test]
+    fn test_sake_verifies_under_the_suite_key() {
+        let signer = ed25519::PrivateKey::from_seed(0);
+        let key = signer.public_key();
+        let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, None);
+        let labeled = sake::Suite::named(key.clone(), sake::X25519, 0);
+        let other = sake::Suite::named(
+            ed25519::PrivateKey::from_seed(1).public_key(),
+            sake::X25519,
+            0,
+        );
+        fn sake<N>(name: N, signer: ed25519::PrivateKey) -> Sake<N> {
+            Sake::new(name, Duration::from_secs(5), Duration::from_secs(10)).with(
+                signer,
+                sake::X25519,
+                sake::Version::V1,
+            )
+        }
+
+        // A peer named by its key verifies under a keyed suite.
+        let handshake = sake(key.clone(), signer.clone());
+        let signature = handshake
+            .sign(&keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
+            .unwrap();
+        let verify = |name, suite| {
+            handshake.verify(name, suite, GOSSIP_NAMESPACE, GOSSIP_MESSAGE, &signature)
+        };
+        assert!(verify(&key, &keyed));
+
+        // A label verifies under the key its suite carries and under no other, and never under
+        // the key the label encodes.
+        let label = ed25519::PrivateKey::from_seed(2).public_key();
+        assert!(!verify(&label, &keyed));
+        assert!(verify(&label, &labeled));
+        assert!(!verify(&label, &other));
+
+        // A secp256r1 name is not the encoding of an Ed25519 key.
+        let name = standard::PrivateKey::from_seed(0).public_key();
+        let handshake = sake(name.clone(), signer);
+        let signature = handshake
+            .sign(&labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
+            .unwrap();
+        let verify =
+            |suite| handshake.verify(&name, suite, GOSSIP_NAMESPACE, GOSSIP_MESSAGE, &signature);
+        assert!(!verify(&keyed));
+        assert!(verify(&labeled));
+    }
+
+    /// Checks the suite each handshake gives a peer from its name alone. A single-configuration
+    /// [Sake] gives the keyed suite that names no version to a name that is a key of its signer's
+    /// type and nothing to another name, [Cups] adds no record version, and a multi-configuration
+    /// [Sake] gives nothing. For single-configuration [SakeCups] the suite is the one [Keyed]
+    /// gives.
+    #[test]
+    fn test_suite_follows_from_the_name() {
+        let signer = ed25519::PrivateKey::from_seed(0);
+
+        // A stock upgrader gives every Ed25519 name the suite Named gives it.
+        let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
+        for seed in 0..4 {
+            let name = ed25519::PrivateKey::from_seed(seed).public_key();
+            assert_eq!(
+                Records::default_suite(&stock, &name),
+                Some(<SakeCupsSuite as Keyed<_>>::keyed(&name))
+            );
+            assert_eq!(
+                Records::default_suite(&stock.handshake, &name),
+                Some(sake::Suite::keyed::<ed25519::PublicKey, _>(
+                    sake::X25519,
+                    None
+                ))
+            );
+        }
+
+        // A secp256r1 name is not the encoding of an Ed25519 key, so it gives no suite.
+        let name = standard::PrivateKey::from_seed(0).public_key();
+        let labeled = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                name.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer.clone(), sake::X25519, sake::Version::V1),
+            cups::Version::V1,
+        );
+        assert_eq!(Records::default_suite(&labeled.handshake, &name), None);
+        assert_eq!(Records::default_suite(&labeled, &name), None);
+
+        // A name alone selects no configuration when multiple configurations are added.
+        let multi = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer.clone(), sake::X25519, sake::Version::V1)
+            .with(Secp256r1::from_seed(0), sake::X25519, sake::Version::V1),
+            cups::Version::V1,
+        );
+        assert_eq!(Records::default_suite(&multi, &signer.public_key()), None);
+        assert_eq!(
+            Records::default_suite(&multi.handshake, &signer.public_key()),
+            None
+        );
+    }
+
+    /// Checks which suites give a peer the key its name is. Under [Sake] a keyed suite does at
+    /// any version, and so does a label for the name's own key. A label for another key does not,
+    /// and no suite does when names are not of the type of the signer's keys, although the two
+    /// types encode alike. [Cups] answers as its handshake does, including with multiple
+    /// configurations.
+    #[test]
+    fn test_keyed_suites_give_the_name_as_the_key() {
+        let signer = ed25519::PrivateKey::from_seed(0);
+        let name = ed25519::PrivateKey::from_seed(1).public_key();
+        let other = ed25519::PrivateKey::from_seed(2).public_key();
+        let labeled = |key: &ed25519::PublicKey| sake::Suite::named(key.clone(), sake::X25519, 0);
+
+        // Names are keys of the signer's type.
+        let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
+        for version in [None, Some(sake::Version::V0), Some(sake::Version::V1)] {
+            let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, version);
+            assert!(Records::is_keyed(&stock.handshake, &name, &keyed));
+        }
+        assert!(Records::is_keyed(&stock.handshake, &name, &labeled(&name)));
+        assert!(!Records::is_keyed(
+            &stock.handshake,
+            &name,
+            &labeled(&other)
+        ));
+        let suite = |handshake| cups::Suite {
+            handshake,
+            version: Some(cups::Version::V0),
+        };
+        let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, None);
+        assert!(Records::is_keyed(&stock, &name, &suite(keyed)));
+        assert!(!Records::is_keyed(&stock, &name, &suite(labeled(&other))));
+
+        // Names are of another type than the signer's keys. The name gives a suite, but the key
+        // that suite gives is not the name.
+        let key = recoverable::PrivateKey::from_seed(0);
+        let wide = standard::PublicKey::decode(key.public_key().encode()).unwrap();
+        let typed = Sake::new(
+            wide.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(key, sake::X25519, sake::Version::V1);
+        let keyed = sake::Suite::keyed::<recoverable::PublicKey, _>(sake::X25519, None);
+        assert_eq!(Records::default_suite(&typed, &wide), Some(keyed.clone()));
+        assert!(!Records::is_keyed(&typed, &wide, &keyed));
+
+        // A handshake of several configurations, under Cups.
+        let multi = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519, sake::Version::V1)
+            .with(Secp256r1::from_seed(0), sake::X25519, sake::Version::V1),
+            cups::Version::V1,
+        );
+        let suite = |handshake| cups::Suite {
+            handshake,
+            version: None,
+        };
+        let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, None);
+        let label = sake::Suite::named(other, sake::X25519, 0);
+        assert!(Records::is_keyed(&multi, &name, &suite(keyed)));
+        assert!(!Records::is_keyed(&multi, &name, &suite(label)));
+    }
+
+    /// Applies the timing of [Config::test] to `config`.
+    fn tune<U: Upgrader>(config: &mut Config<U>) {
+        config.peer_connection_cooldown = Duration::from_millis(250);
+        config.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(128));
+        config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(256));
+        config.dial_frequency = Duration::from_millis(200);
+        config.gossip_bit_vec_frequency = Duration::from_secs(1);
+        config.block_duration = Duration::from_mins(1);
+    }
+
+    /// Returns the local address at `port`.
+    fn local_address(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    }
+
+    /// Starts `network` with a channel on which it sends `stage` to every peer once a second,
+    /// and returns that channel's receiver.
+    fn broadcast<E, U>(
+        context: &deterministic::Context,
+        mut network: Network<E, U>,
+        stage: Arc<AtomicU8>,
+    ) -> channels::Receiver<U::Name>
+    where
+        E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics,
+        U: Upgrader,
+        U::Suite: Suite,
+    {
+        let (mut sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
+        network.start();
+        context
+            .child("broadcaster")
+            .spawn(move |context| async move {
+                loop {
+                    let message = IoBuf::from(vec![stage.load(Ordering::Relaxed)]);
+                    let _ = sender.send(Recipients::All, message, true);
+                    context.sleep(Duration::from_secs(1)).await;
+                }
+            });
+        receiver
+    }
+
+    /// Waits until `receiver` has heard `stage` from every one of `peers`.
+    async fn hear_from<P: Array>(receiver: &mut channels::Receiver<P>, peers: &[P], stage: u8) {
+        let mut heard = HashSet::new();
+        while !peers.iter().all(|peer| heard.contains(peer)) {
+            let (from, message) = receiver.recv().await.unwrap();
+            if message.as_ref() == [stage] {
+                heard.insert(from);
+            }
+        }
+    }
+
+    /// Returns every name of `names` but the one at `index`.
+    fn others<P: Clone>(names: &[P], index: usize) -> Vec<P> {
+        names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, name)| name.clone())
+            .collect()
+    }
+
+    /// Checks that peers whose names are labels for their keys, registered with labeled suites,
+    /// discover each other through a bootstrapper and exchange messages.
+    #[test_traced]
+    fn test_labeled_peers_discover_each_other() {
+        const PEERS: u16 = 4;
+        const BASE_PORT: u16 = 3700;
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            // Name each peer by a key it does not hold.
+            let keys: Vec<_> = (0..PEERS)
+                .map(|i| ed25519::PrivateKey::from_seed(u64::from(i)))
+                .collect();
+            let names: Vec<_> = (0..PEERS)
+                .map(|i| ed25519::PrivateKey::from_seed(100 + u64::from(i)).public_key())
+                .collect();
+            let suites = Map::from_iter_dedup(names.iter().zip(&keys).map(|(name, key)| {
+                (
+                    name.clone(),
+                    SakeCupsSuite::named(key.public_key(), sake::X25519, 0),
+                )
+            }));
+
+            // Every peer bootstraps from the first.
+            let mut receivers = Vec::new();
+            for (i, key) in keys.iter().enumerate() {
+                let context = context.child("peer").with_attribute("index", i);
+                let bootstrappers = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![(names[0].clone(), local_address(BASE_PORT).into())]
+                };
+                let port = BASE_PORT + u16::try_from(i).unwrap();
+                let handshake = Sake::new(
+                    names[i].clone(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(key.clone(), sake::X25519, sake::Version::V1);
+                let mut config = Config::local(
+                    Cups::<_, ChaCha20Poly1305>::new(handshake, cups::Version::V1),
+                    b"test_namespace",
+                    local_address(port),
+                    local_address(port),
+                    bootstrappers,
+                    NZUsize!(32),
+                    MAX_MESSAGE_SIZE,
+                    NZUsize!(1_000),
+                );
+                tune(&mut config);
+                let (network, mut oracle) = Network::new(context.child("network"), config);
+                oracle.track_suites(0, suites.clone());
+                receivers.push(broadcast(&context, network, Arc::default()));
+            }
+
+            // Every peer hears from every other.
+            for (i, receiver) in receivers.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names, i), 0).await;
+            }
+        });
+    }
+
+    type Secp256r1 = standard::PrivateKey;
+
+    /// Peers on [Sake] with an Ed25519 and a secp256r1 configuration, named by their
+    /// Ed25519 keys. Peer `i` listens on `base_port + i`, and every peer but the first
+    /// bootstraps from the first.
+    struct MultiPeers {
+        base_port: u16,
+        ed25519: Vec<ed25519::PrivateKey>,
+        secp256r1: Vec<Secp256r1>,
+    }
+
+    impl MultiPeers {
+        fn new(count: u16, base_port: u16) -> Self {
+            Self {
+                base_port,
+                ed25519: (0..count)
+                    .map(|i| ed25519::PrivateKey::from_seed(u64::from(i)))
+                    .collect(),
+                secp256r1: (0..count)
+                    .map(|i| Secp256r1::from_seed(u64::from(i)))
+                    .collect(),
+            }
+        }
+
+        fn names(&self) -> Vec<ed25519::PublicKey> {
+            self.ed25519.iter().map(|key| key.public_key()).collect()
+        }
+
+        /// Returns the address peer `i` listens on.
+        fn address(&self, i: usize) -> SocketAddr {
+            local_address(self.base_port + u16::try_from(i).unwrap())
+        }
+
+        /// Returns a set that registers every peer as named by its Ed25519 key.
+        fn ed25519_set(&self) -> Map<ed25519::PublicKey, SakeCupsSuite> {
+            Map::from_iter_dedup(self.names().into_iter().map(|name| {
+                (
+                    name,
+                    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519),
+                )
+            }))
+        }
+
+        /// Returns a set that registers every name as a label for the peer's secp256r1 key.
+        fn secp256r1_set(&self) -> Map<ed25519::PublicKey, SakeCupsSuite> {
+            Map::from_iter_dedup(self.names().into_iter().zip(&self.secp256r1).map(
+                |(name, key)| {
+                    (
+                        name,
+                        SakeCupsSuite::named(key.public_key(), sake::X25519, 1),
+                    )
+                },
+            ))
+        }
+
+        /// Returns the handshake of peer `i` with its Ed25519 configuration, and its secp256r1
+        /// configuration if `secp256r1` is set.
+        fn handshake(&self, i: usize, secp256r1: bool) -> Sake<ed25519::PublicKey> {
+            let handshake = Sake::new(
+                self.ed25519[i].public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(self.ed25519[i].clone(), sake::X25519, sake::Version::V1);
+            if !secp256r1 {
+                return handshake;
+            }
+            handshake.with(self.secp256r1[i].clone(), sake::X25519, sake::Version::V1)
+        }
+
+        /// Starts peer `i` with both configurations, as [Self::start_with] does.
+        fn start(
+            &self,
+            context: &deterministic::Context,
+            i: usize,
+            dialable: SocketAddr,
+            tracked: NonZeroUsize,
+            stage: Arc<AtomicU8>,
+        ) -> (
+            Oracle<ed25519::PublicKey>,
+            channels::Receiver<ed25519::PublicKey>,
+        ) {
+            self.start_with(
+                context,
+                i,
+                self.handshake(i, true),
+                dialable,
+                tracked,
+                stage,
+            )
+        }
+
+        /// Starts peer `i` on `handshake`, advertising `dialable`, tracking `tracked` sets, and
+        /// broadcasting `stage`. Returns its oracle and the receiver of its broadcasts.
+        fn start_with(
+            &self,
+            context: &deterministic::Context,
+            i: usize,
+            handshake: Sake<ed25519::PublicKey>,
+            dialable: SocketAddr,
+            tracked: NonZeroUsize,
+            stage: Arc<AtomicU8>,
+        ) -> (
+            Oracle<ed25519::PublicKey>,
+            channels::Receiver<ed25519::PublicKey>,
+        ) {
+            let names = self.names();
+            let bootstrappers = if i == 0 {
+                Vec::new()
+            } else {
+                vec![(names[0].clone(), self.address(0).into())]
+            };
+            let mut config = Config::local(
+                Cups::<_, ChaCha20Poly1305>::new(handshake, cups::Version::V1),
+                b"test_namespace",
+                self.address(i),
+                dialable,
+                bootstrappers,
+                NZUsize!(self.ed25519.len()),
+                MAX_MESSAGE_SIZE,
+                NZUsize!(1_000),
+            );
+            tune(&mut config);
+            config.tracked_peer_sets = tracked;
+            let context = context.child("peer").with_attribute("index", i);
+            let (network, oracle) = Network::new(context.child("network"), config);
+            (oracle, broadcast(&context, network, stage))
+        }
+    }
+
+    /// Checks gossip on [sake::Multi] with an Ed25519 and a secp256r1 configuration. Peers named
+    /// by their Ed25519 keys connect under a set of Ed25519 suites, then register a later set
+    /// of secp256r1 suites for the same names. A peer that tracks only the later set, at an
+    /// address the others cannot dial, learns their addresses through its bootstrapper and
+    /// connects to each of them.
+    #[test_traced]
+    fn test_multi_peer_learns_addresses_under_a_later_scheme() {
+        deterministic::Runner::timed(Duration::from_secs(300)).start(|context| async move {
+            let peers = MultiPeers::new(4, 3800);
+            let names = peers.names();
+            let early = names.len() - 1;
+
+            // The early peers connect under the Ed25519 set.
+            let mut nodes = Vec::new();
+            for i in 0..early {
+                let (mut oracle, receiver) =
+                    peers.start(&context, i, peers.address(i), NZUsize!(4), Arc::default());
+                oracle.track_suites(0, peers.ed25519_set());
+                nodes.push((oracle, receiver));
+            }
+            for (i, (_, receiver)) in nodes.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names[..early], i), 0).await;
+            }
+
+            // They register the secp256r1 set, which also names the late peer.
+            for (oracle, _) in &mut nodes {
+                oracle.track_suites(1, peers.secp256r1_set());
+            }
+
+            // The late peer tracks only the secp256r1 set and advertises an address nobody
+            // listens on, so it reaches the others only by dialing them at addresses it learns.
+            let unreachable = local_address(3899);
+            let (mut oracle, mut receiver) =
+                peers.start(&context, early, unreachable, NZUsize!(4), Arc::default());
+            oracle.track_suites(1, peers.secp256r1_set());
+            hear_from(&mut receiver, &names[..early], 0).await;
+        });
+    }
+
+    /// Checks the reverse of [test_multi_peer_learns_addresses_under_a_later_scheme]. Two peers
+    /// connect under a set of secp256r1 suites, then register a set of Ed25519 suites under a
+    /// later set of secp256r1 suites, so they stay connected under secp256r1. A newcomer that
+    /// tracks only the Ed25519 set, at an address nobody can dial, learns through its bootstrapper
+    /// the address of the other peer and exchanges messages with it. Its bootstrapper holds that
+    /// address under the Ed25519 suite only because it asked the other peer for its record under
+    /// every set it tracks.
+    #[test_traced]
+    fn test_newcomer_learns_addresses_under_an_earlier_scheme() {
+        deterministic::Runner::timed(Duration::from_secs(300)).start(|context| async move {
+            let peers = MultiPeers::new(3, 4000);
+            let names = peers.names();
+
+            // Two peers connect under the secp256r1 set.
+            let mut nodes = Vec::new();
+            for i in 0..2 {
+                let (mut oracle, receiver) =
+                    peers.start(&context, i, peers.address(i), NZUsize!(4), Arc::default());
+                oracle.track_suites(1, peers.secp256r1_set());
+                nodes.push((oracle, receiver));
+            }
+            for (i, (_, receiver)) in nodes.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names[..2], i), 0).await;
+            }
+
+            // They register the Ed25519 set under another secp256r1 set and stay connected under
+            // secp256r1 while gossip runs.
+            for (oracle, _) in &mut nodes {
+                oracle.track_suites(2, peers.ed25519_set());
+                oracle.track_suites(3, peers.secp256r1_set());
+            }
+            context.sleep(Duration::from_secs(10)).await;
+
+            // The newcomer tracks only the Ed25519 set and cannot be dialed.
+            let unreachable = local_address(4099);
+            let (mut oracle, mut receiver) =
+                peers.start(&context, 2, unreachable, NZUsize!(4), Arc::default());
+            oracle.track_suites(2, peers.ed25519_set());
+            hear_from(&mut receiver, &names[..2], 0).await;
+        });
+    }
+
+    /// Checks the overlap that moves peers to a next suite, as the lookup documentation describes.
+    /// Peers connect under the current suite, then register a set of the next suite under a set
+    /// of the current one, so they stay connected under the current suite. While they do, they
+    /// obtain each other's records under the next suite by gossip. Two of them then drop the
+    /// bootstrapper that introduced them and evict the current suite, which closes their
+    /// connection, and they find each other again under the next suite.
+    #[test_traced]
+    fn test_peers_find_each_other_under_the_next_suite() {
+        deterministic::Runner::timed(Duration::from_secs(300)).start(|context| async move {
+            let peers = MultiPeers::new(3, 4100);
+            let names = peers.names();
+            let (current, next) = (peers.ed25519_set(), peers.secp256r1_set());
+
+            // The peers connect under the current suite.
+            let stage = Arc::new(AtomicU8::new(0));
+            let mut nodes = Vec::new();
+            for i in 0..names.len() {
+                let (mut oracle, receiver) =
+                    peers.start(&context, i, peers.address(i), NZUsize!(2), stage.clone());
+                oracle.track_suites(0, current.clone());
+                nodes.push((oracle, receiver));
+            }
+            for (i, (_, receiver)) in nodes.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names, i), 0).await;
+            }
+
+            // Each registers the next suite under the current one, and gossip runs for a while.
+            for (oracle, _) in &mut nodes {
+                oracle.track_suites(1, next.clone());
+                oracle.track_suites(2, current.clone());
+            }
+            context.sleep(Duration::from_secs(10)).await;
+
+            // Two peers block their bootstrapper and evict the current suite.
+            for (oracle, _) in &mut nodes[1..] {
+                crate::block_peer(oracle, names[0].clone());
+                oracle.track_suites(3, next.clone());
+                oracle.track_suites(4, next.clone());
+            }
+            context.sleep(Duration::from_secs(5)).await;
+
+            // They hear each other again, which needs a new connection.
+            stage.store(1, Ordering::Relaxed);
+            hear_from(&mut nodes[1].1, &names[2..], 1).await;
+            hear_from(&mut nodes[2].1, &names[1..2], 1).await;
+        });
+    }
+
+    /// Checks that a record a multi-configuration [Sake] signs under an Ed25519 configuration is
+    /// the record a single-configuration [Sake] with that signer signs, byte for byte, and that
+    /// each reads and verifies the other's (including raw [ed25519::Signature] decoding).
+    #[test]
+    fn test_sake_and_multi_records_match() {
+        let signer = ed25519::PrivateKey::from_seed(0);
+        let name = signer.public_key();
+        let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
+        let multi = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                name.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519, sake::Version::V1)
+            .with(Secp256r1::from_seed(0), sake::X25519, sake::Version::V1),
+            cups::Version::V1,
+        );
+        let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519);
+        let types::Signed::Keyed(stock_record) = types::Myself {
+            public_key: name.clone(),
+            ingress: local_address(3000).into(),
+            timestamp: 1_234,
+            namespace: GOSSIP_NAMESPACE.to_vec(),
+            keys: Arc::new(stock.clone()),
+        }
+        .greeting(&suite)
+        .unwrap() else {
+            panic!("expected legacy keyed record");
+        };
+        let types::Signed::Keyed(multi_record) = types::Myself {
+            public_key: name,
+            ingress: local_address(3000).into(),
+            timestamp: 1_234,
+            namespace: GOSSIP_NAMESPACE.to_vec(),
+            keys: Arc::new(multi.clone()),
+        }
+        .greeting(&suite)
+        .unwrap() else {
+            panic!("expected legacy keyed record");
+        };
+        assert_eq!(stock_record.encode(), multi_record.encode());
+
+        // Each reads and verifies the record of the other, and the wire bytes match a typed
+        // Ed25519 record.
+        let width = multi.signature_cfg(&suite).unwrap();
+        let read_by_multi =
+            types::Info::<_, sake::Signature>::decode_cfg(stock_record.encode(), &width).unwrap();
+        assert!(read_by_multi.verify(&multi, &suite, GOSSIP_NAMESPACE));
+        let read_by_stock =
+            types::Info::<_, sake::Signature>::decode_cfg(multi_record.encode(), &width).unwrap();
+        assert!(read_by_stock.verify(&stock, &suite, GOSSIP_NAMESPACE));
+        let raw =
+            types::Info::<ed25519::PublicKey, ed25519::Signature>::decode(multi_record.encode())
+                .unwrap();
+        assert_eq!(raw.encode(), stock_record.encode());
+    }
+
+    /// Checks that stock [SakeCups] peers and [sake::Multi] peers on keyed Ed25519 suites read
+    /// each other's records and discover each other.
+    #[test_traced]
+    fn test_sake_and_multi_discovery() {
+        deterministic::Runner::timed(Duration::from_secs(300)).start(|context| async move {
+            let peers = MultiPeers::new(4, 4200);
+            let names = peers.names();
+            let mut receivers = Vec::new();
+            let (mut stock_oracles, mut multi_oracles) = (Vec::new(), Vec::new());
+            for i in 0..names.len() {
+                // Even peers run stock SAKE and odd peers run Multi.
+                if i % 2 == 1 {
+                    let (mut oracle, receiver) =
+                        peers.start(&context, i, peers.address(i), NZUsize!(4), Arc::default());
+                    oracle.track_suites(0, peers.ed25519_set());
+                    multi_oracles.push(oracle);
+                    receivers.push(receiver);
+                    continue;
+                }
+                let bootstrappers = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![(names[0].clone(), peers.address(0).into())]
+                };
+                let config = Config::test(
+                    peers.ed25519[i].clone(),
+                    peers.address(i),
+                    bootstrappers,
+                    MAX_MESSAGE_SIZE,
+                );
+                let context = context.child("peer").with_attribute("index", i);
+                let (network, mut oracle) = Network::new(context.child("network"), config);
+                oracle.track(0, Set::try_from(names.clone()).unwrap());
+                stock_oracles.push(oracle);
+                receivers.push(broadcast(&context, network, Arc::default()));
+            }
+            for (i, receiver) in receivers.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names, i), 0).await;
+            }
+        });
+    }
+
+    /// Returns the value of the gauge that records when the peer of test index `index` last
+    /// connected to `peer`, from `metrics`.
+    fn connected_at(metrics: &str, index: usize, peer: &ed25519::PublicKey) -> Option<String> {
+        let (index, peer) = (format!("index=\"{index}\""), format!("peer=\"{peer}\""));
+        metrics
+            .lines()
+            .find(|line| {
+                line.contains("directory_connected")
+                    && line.contains(&index)
+                    && line.contains(&peer)
+            })
+            .and_then(|line| line.split_whitespace().last())
+            .map(str::to_string)
+    }
+
+    /// Checks that a peer never asks for a record under a suite its handshake has no
+    /// configuration for. Three peers register the same sets: one where all are named by their
+    /// Ed25519 keys, and a later one where the third is a label for its secp256r1 key, a
+    /// configuration the second peer lacks. The second stays connected to the first over many
+    /// gossip rounds that ask about the later set, so it never gets a record it cannot read.
+    #[test_traced]
+    fn test_unconfigured_suite_is_never_asked_for() {
+        deterministic::Runner::timed(Duration::from_secs(300)).start(|context| async move {
+            let peers = MultiPeers::new(3, 4300);
+            let names = peers.names();
+            let mut later = peers.ed25519_set();
+            let labeled = peers.secp256r1_set().get_value(&names[2]).unwrap().clone();
+            *later.get_value_mut(&names[2]).unwrap() = labeled;
+
+            // The first peer bootstraps the others, and the second lacks secp256r1.
+            let mut nodes = Vec::new();
+            for i in 0..names.len() {
+                let handshake = peers.handshake(i, i != 1);
+                let (mut oracle, receiver) = peers.start_with(
+                    &context,
+                    i,
+                    handshake,
+                    peers.address(i),
+                    NZUsize!(4),
+                    Arc::default(),
+                );
+                oracle.track_suites(0, peers.ed25519_set());
+                oracle.track_suites(1, later.clone());
+                nodes.push((oracle, receiver));
+            }
+            for (i, (_, receiver)) in nodes.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names, i), 0).await;
+            }
+
+            // The connection of the second peer to the first lasts through many gossip rounds.
+            let before = connected_at(&context.encode(), 1, &names[0]);
+            assert!(before.is_some());
+            context.sleep(Duration::from_secs(30)).await;
+            assert_eq!(connected_at(&context.encode(), 1, &names[0]), before);
+        });
+    }
+
+    /// Checks that peers named by a plain non-key [Array] type discover each other through a
+    /// bootstrapper and exchange messages over [Sake].
+    #[test_traced]
+    fn test_opaque_name_discovery() {
+        const PEERS: u16 = 3;
+        const BASE_PORT: u16 = 4400;
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            let keys: Vec<_> = (0..PEERS)
+                .map(|i| ed25519::PrivateKey::from_seed(u64::from(i)))
+                .collect();
+            let names: Vec<FixedBytes<32>> = (0..PEERS)
+                .map(|i| {
+                    let mut bytes = [0u8; 32];
+                    bytes[0..2].copy_from_slice(&i.to_be_bytes());
+                    FixedBytes::new(bytes)
+                })
+                .collect();
+            let suites = Map::from_iter_dedup(names.iter().zip(&keys).map(|(name, key)| {
+                (
+                    name.clone(),
+                    SakeCupsSuite::named(key.public_key(), sake::X25519, 0),
+                )
+            }));
+
+            // Every peer bootstraps from the first.
+            let mut receivers = Vec::new();
+            for (i, key) in keys.iter().enumerate() {
+                let context = context.child("peer").with_attribute("index", i);
+                let bootstrappers = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![(names[0].clone(), local_address(BASE_PORT).into())]
+                };
+                let port = BASE_PORT + u16::try_from(i).unwrap();
+                let handshake = Sake::new(
+                    names[i].clone(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(key.clone(), sake::X25519, sake::Version::V1);
+                let mut config = Config::local(
+                    Cups::<_, ChaCha20Poly1305>::new(handshake, cups::Version::V1),
+                    b"test_non_key_array_namespace",
+                    local_address(port),
+                    local_address(port),
+                    bootstrappers,
+                    NZUsize!(usize::from(PEERS)),
+                    MAX_MESSAGE_SIZE,
+                    NZUsize!(1_000),
+                );
+                tune(&mut config);
+                let (network, mut oracle) = Network::new(context.child("network"), config);
+                oracle.track_suites(0, suites.clone());
+                receivers.push(broadcast(&context, network, Arc::default()));
+            }
+
+            // Every peer discovers and hears from every other.
+            for (i, receiver) in receivers.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names, i), 0).await;
             }
         });
     }

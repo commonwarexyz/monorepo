@@ -697,6 +697,28 @@ impl<N: Array> Sake<N> {
             .is_some_and(|mode| mode.key_type() == TypeId::of::<N>() && suite.key(&name) == name)
     }
 
+    /// Returns whether the local peer is identified by its key under the configuration `suite`
+    /// selects: a configuration was added for the suite, its public keys have the type of the
+    /// local name, and its signer holds the key the local name encodes.
+    pub fn local_is_keyed(&self, suite: &Suite) -> bool {
+        self.mode(&suite.id).is_some_and(|mode| {
+            mode.key_type() == TypeId::of::<N>() && mode.keyed(&self.name.encode())
+        })
+    }
+
+    /// Returns the SAKE V2 scheme byte of `suite`, or `None` if no configuration was added for
+    /// the suite or the suite runs V0 or V1.
+    pub fn scheme(&self, suite: &Suite) -> Option<u8> {
+        let mode = self.mode(&suite.id)?;
+        match &suite.kind {
+            Kind::Named { scheme, .. } => Some(*scheme),
+            Kind::Keyed { version } => match version.unwrap_or_else(|| mode.version()) {
+                Version::V2(scheme) => Some(scheme),
+                Version::V0 | Version::V1 => None,
+            },
+        }
+    }
+
     /// Returns the keyed suite naming no version when this handshake holds a single configuration
     /// and `name` decodes as a public key of that configuration.
     ///

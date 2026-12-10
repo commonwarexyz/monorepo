@@ -5,7 +5,6 @@ use crate::authenticated::{
     discovery::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, KeyedRateLimiter, Listener, Metrics, Network, Quota, SinkOf,
@@ -13,7 +12,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::{IpAddrExt, concurrency::Limiter, net::SubnetMask, vec::NonEmptyVec};
+use commonware_utils::{Array, IpAddrExt, concurrency::Limiter, net::SubnetMask, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
 use tracing::debug;
@@ -51,7 +50,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::Name: PublicKey,
+    U::Name: Array,
     U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
@@ -90,18 +89,19 @@ where
     }
 
     #[allow(clippy::type_complexity)]
-    async fn handshake(
+    async fn handshake<G: Send + 'static>(
         context: E,
         address: SocketAddr,
         stream: Arc<StreamConfig<U>>,
         sink: SinkOf<E>,
         raw_stream: StreamOf<E>,
-        tracker: tracker::Mailbox<U::Name, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
         mut supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) {
@@ -140,25 +140,27 @@ where
 
         // Attempt to claim the connection. The tracker refuses a suite the peer is no longer
         // accepted under.
-        let Some(reservation) = tracker.listen(peer.clone(), suite).await else {
+        let Some(reservation) = tracker.listen(peer.clone(), suite.clone()).await else {
             debug!(?peer, ?address, "unable to reserve connection to peer");
             return;
         };
         debug!(?peer, ?address, "reserved connection");
 
         // Start peer to handle messages
-        let _ = supervisor.spawn((send, recv), reservation);
+        let _ = supervisor.spawn((send, recv), reservation, suite);
     }
 
+    /// Start the listener actor. `G` is the signature of an address record.
     #[allow(clippy::type_complexity)]
-    pub fn start(
+    pub fn start<G: Send + 'static>(
         mut self,
-        tracker: tracker::Mailbox<U::Name, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) -> Handle<()> {
@@ -166,14 +168,15 @@ where
     }
 
     #[allow(clippy::type_complexity)]
-    async fn run(
+    async fn run<G: Send + 'static>(
         self,
-        tracker: tracker::Mailbox<U::Name, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite, G>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
                 U::Name,
+                U::Suite,
             >,
         >,
     ) {
@@ -288,7 +291,7 @@ mod tests {
     use commonware_actor::mailbox;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer as _,
-        ed25519::{PrivateKey, PublicKey},
+        ed25519::{PrivateKey, PublicKey, Signature},
     };
     use commonware_macros::test_traced;
     use commonware_runtime::{
@@ -342,15 +345,17 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(1024),
-            );
+            let (tracker_mailbox, mut tracker_rx) =
+                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
+                    context.child("tracker_mailbox"),
+                    NZUsize!(1024),
+                );
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
+                            let _ = responder
+                                .send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -493,15 +498,17 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
-                context.child("tracker_mailbox"),
-                NZUsize!(1024),
-            );
+            let (tracker_mailbox, mut tracker_rx) =
+                mailbox::new::<tracker::Message<PublicKey, _, Signature>>(
+                    context.child("tracker_mailbox"),
+                    NZUsize!(1024),
+                );
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
+                            let _ = responder
+                                .send(vec![SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
