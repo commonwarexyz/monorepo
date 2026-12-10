@@ -1,0 +1,345 @@
+//! Polynomials as bytes, and the lossy compression of their coefficients (FIPS 203, Section 4.2.1).
+//!
+//! An encoding packs the coefficients of a polynomial `bits` bits each, least significant bit
+//! first. A key packs the 12 bits of every coefficient. A ciphertext first compresses each
+//! coefficient to fewer bits: [compress] maps a coefficient `x` to the nearest integer to
+//! `x * 2^bits / q`, and [decompress] maps a compressed `y` back to the nearest integer to
+//! `y * q / 2^bits`. A coefficient that goes through both comes back within about `q / 2^(bits+1)`
+//! of where it started.
+use super::{
+    field::Q,
+    poly::{N, Poly},
+};
+use commonware_simd::Simd;
+
+/// Number of coefficients that [pack] and [unpack] move at a time. Any eight coefficients fill a
+/// whole number of bytes.
+const GROUP: usize = 8;
+
+/// Returns the length in bytes of a polynomial packed with `bits` bits per coefficient.
+pub const fn bytes(bits: u32) -> usize {
+    N * bits as usize / 8
+}
+
+/// Packs the coefficients of `poly` into `bytes`, `bits` bits each (`ByteEncode` of FIPS 203,
+/// Algorithm 5).
+///
+/// Every coefficient must be below `2^bits`, and `bits` is at most 12. The time taken does not
+/// depend on the coefficients.
+///
+/// # Panics
+///
+/// Panics if `bytes` does not hold exactly [bytes] of `bits`.
+pub fn pack(poly: &Poly, bits: u32, bytes: &mut [u8]) {
+    assert_eq!(bytes.len(), self::bytes(bits));
+    let groups = poly
+        .0
+        .as_chunks::<GROUP>()
+        .0
+        .iter()
+        .zip(bytes.chunks_exact_mut(bits as usize));
+    for (coefficients, bytes) in groups {
+        let mut packed = 0u128;
+        for (coefficient, position) in coefficients.iter().zip(0..) {
+            packed |= u128::from(*coefficient) << (bits * position);
+        }
+        bytes.copy_from_slice(&packed.to_le_bytes()[..bits as usize]);
+    }
+}
+
+/// Unpacks the coefficients of `poly` from `bytes`, `bits` bits each (`ByteDecode` of FIPS 203,
+/// Algorithm 6, without its reduction modulo `q` of 12-bit coefficients).
+///
+/// Every coefficient comes out below `2^bits`, and `bits` is at most 12. The time taken does not
+/// depend on the bytes.
+///
+/// # Panics
+///
+/// Panics if `bytes` does not hold exactly [bytes] of `bits`.
+pub fn unpack(bytes: &[u8], bits: u32, poly: &mut Poly) {
+    assert_eq!(bytes.len(), self::bytes(bits));
+    let mask = (1u128 << bits) - 1;
+    let groups = poly
+        .0
+        .as_chunks_mut::<GROUP>()
+        .0
+        .iter_mut()
+        .zip(bytes.chunks_exact(bits as usize));
+    for (coefficients, bytes) in groups {
+        let mut packed = [0; 16];
+        packed[..bits as usize].copy_from_slice(bytes);
+        let packed = u128::from_le_bytes(packed);
+        for (coefficient, position) in coefficients.iter_mut().zip(0..) {
+            *coefficient = ((packed >> (bits * position)) & mask) as u16;
+        }
+    }
+}
+
+/// Returns whether every coefficient of `polys` is below `q`.
+///
+/// An encapsulation key passes the modulus check of FIPS 203 (Section 7.2) when its 12-bit
+/// coefficients do.
+pub fn is_canonical(polys: &[Poly]) -> bool {
+    polys
+        .iter()
+        .flat_map(|poly| &poly.0)
+        .fold(true, |canonical, &coefficient| {
+            canonical & (coefficient < Q)
+        })
+}
+
+/// Replaces each coefficient `x` of `polys` with the nearest integer to `x * 2^bits / q`, modulo
+/// `2^bits` (`Compress` of FIPS 203, Section 4.2.1). A half rounds up.
+///
+/// Coefficients must be below `q`, and `bits` is at most 11. The time taken does not depend on
+/// the coefficients.
+///
+/// # Method
+///
+/// The kernel first estimates the quotient of `x * 2^bits` by `q` as
+/// `t = floor(x * m / 2^16)` with `m = floor(2^(16 + bits) / q)`. Rounding `m` down takes less than
+/// `x / 2^16 < 1` from the quotient, and rounding `t` down takes less than one more, so `t` is the
+/// quotient or one less. The remainder `r = x * 2^bits - t * q` is therefore in `[0, 2q)`, which
+/// fits a lane, so the kernel computes only the low half of each of the two products.
+///
+/// `x * 2^bits / q` is `t + r / q`. The nearest integer is `t`, plus one if `r` is at least
+/// `q / 2`, plus one more if `r` is at least `3q / 2`.
+pub fn compress<S: Simd>(simd: S, polys: &mut [Poly], bits: u32) {
+    assert!(bits <= 11);
+    let multiplier = ((1u32 << (16 + bits)) / Q as u32) as u16;
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            for lanes in polys
+                .iter_mut()
+                .flat_map(|poly| poly.0.chunks_exact_mut(S::U16_LANES))
+            {
+                let x = simd.u16_load(lanes);
+                let quotient = simd.u16_mul_high(x, simd.u16_splat(multiplier));
+                let remainder = simd.u16_sub(
+                    simd.u16_mul(x, simd.u16_splat(1 << bits)),
+                    simd.u16_mul(quotient, simd.u16_splat(Q)),
+                );
+
+                // Adding `2^15 - c` to a remainder sets bit 15 of the sum when the remainder is
+                // at least `c`. The remainder is below `2q`, so the sum does not wrap.
+                let half = simd.u16_add(remainder, simd.u16_splat((1 << 15) - Q.div_ceil(2)));
+                let three_halves =
+                    simd.u16_add(remainder, simd.u16_splat((1 << 15) - (3 * Q).div_ceil(2)));
+                let rounded = simd.u16_add(
+                    simd.u16_add(quotient, simd.u16_shr::<15>(half)),
+                    simd.u16_shr::<15>(three_halves),
+                );
+                simd.u16_store(
+                    simd.u16_and(rounded, simd.u16_splat((1 << bits) - 1)),
+                    lanes,
+                );
+            }
+        },
+    )
+}
+
+/// Replaces each coefficient `y` of `polys` with the nearest integer to `y * q / 2^bits`
+/// (`Decompress` of FIPS 203, Section 4.2.1). A half rounds up.
+///
+/// Coefficients must be below `2^bits`, and `bits` is between 1 and 11. The coefficients come out
+/// below `q`. The time taken does not depend on the coefficients.
+///
+/// # Method
+///
+/// The kernel shifts `y` to the top of a lane, as `z = y * 2^(16 - bits)`, so that
+/// `y * q / 2^bits` is `z * q / 2^16`. The integer part of that is the high half of the product
+/// `z * q`. The fraction is at least a half when the top bit of the low half is set.
+pub fn decompress<S: Simd>(simd: S, polys: &mut [Poly], bits: u32) {
+    assert!((1..=11).contains(&bits));
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            for lanes in polys
+                .iter_mut()
+                .flat_map(|poly| poly.0.chunks_exact_mut(S::U16_LANES))
+            {
+                let y = simd.u16_load(lanes);
+                let z = simd.u16_mul(y, simd.u16_splat(1 << (16 - bits)));
+                let q = simd.u16_splat(Q);
+                let rounded = simd.u16_add(
+                    simd.u16_mul_high(z, q),
+                    simd.u16_shr::<15>(simd.u16_mul(z, q)),
+                );
+                simd.u16_store(rounded, lanes);
+            }
+        },
+    )
+}
+
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz {
+    //! Checks of the encodings against the algorithms of FIPS 203 written one bit and one
+    //! coefficient at a time.
+
+    use super::*;
+    use crate::native::backends;
+    use arbitrary::{Arbitrary, Unstructured};
+    use commonware_simd::Operation;
+
+    /// The numbers of bits that ML-KEM packs a coefficient into.
+    const BITS: [u32; 6] = [1, 4, 5, 10, 11, 12];
+
+    /// FIPS 203, Algorithm 5, one bit at a time.
+    fn reference_pack(poly: &Poly, bits: u32) -> Vec<u8> {
+        let mut bytes = vec![0; super::bytes(bits)];
+        for (i, coefficient) in poly.0.iter().enumerate() {
+            for j in 0..bits as usize {
+                let position = i * bits as usize + j;
+                bytes[position / 8] |= ((coefficient >> j) as u8 & 1) << (position % 8);
+            }
+        }
+        bytes
+    }
+
+    /// `Compress` of FIPS 203, Section 4.2.1, with exact integers.
+    pub fn reference_compress(x: u16, bits: u32) -> u16 {
+        // The nearest integer to `n / d`, with a half rounding up, is `floor((2n + d) / 2d)`.
+        let (n, d) = (u32::from(x) << bits, u32::from(Q));
+        (((2 * n + d) / (2 * d)) % (1 << bits)) as u16
+    }
+
+    /// `Decompress` of FIPS 203, Section 4.2.1, with exact integers.
+    pub fn reference_decompress(y: u16, bits: u32) -> u16 {
+        let (n, d) = (u32::from(y) * u32::from(Q), 1u32 << bits);
+        ((2 * n + d) / (2 * d)) as u16
+    }
+
+    /// Runs [compress] on one polynomial.
+    struct Compress(Poly, u32);
+
+    impl<S: Simd> Operation<S> for &Compress {
+        type Output = Poly;
+
+        fn portable(self, simd: S) -> Poly {
+            let mut poly = self.0.clone();
+            compress(simd, core::slice::from_mut(&mut poly), self.1);
+            poly
+        }
+    }
+
+    /// Runs [decompress] on one polynomial.
+    struct Decompress(Poly, u32);
+
+    impl<S: Simd> Operation<S> for &Decompress {
+        type Output = Poly;
+
+        fn portable(self, simd: S) -> Poly {
+            let mut poly = self.0.clone();
+            decompress(simd, core::slice::from_mut(&mut poly), self.1);
+            poly
+        }
+    }
+
+    /// Checks [compress] with `bits` bits on the coefficients from `first` on, reduced modulo `q`.
+    fn check_compress(first: u16, bits: u32) {
+        let input = Poly(core::array::from_fn(|i| {
+            ((first as usize + i) % Q as usize) as u16
+        }));
+        let output = backends::run!(&Compress(input.clone(), bits));
+        assert_eq!(output.0, input.0.map(|x| reference_compress(x, bits)));
+    }
+
+    /// Checks [decompress] with `bits` bits on the coefficients from `first` on, reduced modulo
+    /// `2^bits`.
+    fn check_decompress(first: u16, bits: u32) {
+        let input = Poly(core::array::from_fn(|i| {
+            ((first as usize + i) % (1 << bits)) as u16
+        }));
+        let output = backends::run!(&Decompress(input.clone(), bits));
+        assert_eq!(output.0, input.0.map(|y| reference_decompress(y, bits)));
+        assert!(output.0.iter().all(|&coefficient| coefficient < Q));
+    }
+
+    /// A check of the encodings.
+    #[derive(Debug, Arbitrary)]
+    pub enum Plan {
+        /// Check [pack] against Algorithm 5, and that [unpack] returns what [pack] took.
+        Pack,
+        /// Check [compress] on every backend against exact integers.
+        Compress,
+        /// Check [decompress] on every backend against exact integers.
+        Decompress,
+    }
+
+    impl Plan {
+        /// Runs the check on inputs drawn from `u`.
+        pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+            match self {
+                Self::Pack => {
+                    let bits = *u.choose(&BITS)?;
+                    let mut poly = Poly::ZERO;
+                    for coefficient in &mut poly.0 {
+                        *coefficient = u.int_in_range(0..=(1 << bits) - 1)?;
+                    }
+                    let mut bytes = vec![0; super::bytes(bits)];
+                    pack(&poly, bits, &mut bytes);
+                    assert_eq!(bytes, reference_pack(&poly, bits));
+                    let mut unpacked = Poly::ZERO;
+                    unpack(&bytes, bits, &mut unpacked);
+                    assert_eq!(unpacked, poly);
+                    assert_eq!(
+                        is_canonical(core::slice::from_ref(&poly)),
+                        poly.0.iter().all(|&coefficient| coefficient < Q)
+                    );
+                }
+                Self::Compress => {
+                    check_compress(u.int_in_range(0..=Q - 1)?, *u.choose(&BITS[..5])?);
+                }
+                Self::Decompress => {
+                    check_decompress(u.arbitrary()?, *u.choose(&BITS[..5])?);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use commonware_invariants::minifuzz;
+
+        /// Checks [compress] on every coefficient below `q` and [decompress] on every compressed
+        /// coefficient, for each number of bits that ML-KEM compresses to.
+        #[test]
+        fn every_coefficient() {
+            for bits in &BITS[..5] {
+                for first in (0..Q).step_by(N) {
+                    check_compress(first, *bits);
+                }
+                for first in (0..1 << bits).step_by(N) {
+                    check_decompress(first, *bits);
+                }
+            }
+        }
+
+        #[test]
+        fn minifuzz_pack() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(1024)
+                .test(|u| Plan::Pack.run(u));
+        }
+
+        #[test]
+        fn minifuzz_compress() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(256)
+                .test(|u| Plan::Compress.run(u));
+        }
+
+        #[test]
+        fn minifuzz_decompress() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(256)
+                .test(|u| Plan::Decompress.run(u));
+        }
+    }
+}
