@@ -657,6 +657,17 @@ fn chain_foreign_spawns(
 /// Start a task on worker one that holds a receive in its io_uring ring when
 /// `in_ring`, so worker one waits in its io_uring ring rather than on its
 /// futex. Returns worker one's thread and the receive's peer.
+/// Hold worker one of a pool of two inside a poll until the returned sender
+/// sends or drops, so a spawn on worker zero meanwhile finds no worker idle and
+/// stays there.
+fn hold_worker_one(context: &Context) -> (mpsc::Sender<()>, Handle<()>) {
+    let (release, held) = mpsc::channel::<()>();
+    let (holder, _) = spawn_elsewhere(context, async move {
+        let _ = held.recv_timeout(TEST_TIMEOUT);
+    });
+    (release, holder)
+}
+
 fn occupy_worker_one(context: &Context, in_ring: bool) -> (ThreadId, Option<UnixStream>) {
     if !in_ring {
         return (spawn_elsewhere(context, async {}).1, None);
@@ -2640,7 +2651,11 @@ fn test_unpolled_task_disposal_is_contained() {
         let polled = Arc::new(AtomicBool::new(false));
         let task_polled = polled.clone();
 
-        Runner::new(Config::default().with_catch_panics(catch)).start(|context| async move {
+        // One worker, so no idle worker takes the spawn from the root's worker.
+        let cfg = Config::default()
+            .with_worker_threads(1)
+            .with_catch_panics(catch);
+        Runner::new(cfg).start(|context| async move {
             // The root returns without yielding, leaving the guard captured
             // in an accepted task that shutdown must destroy without polling.
             context.child("unpolled").spawn(|_| async move {
@@ -3841,8 +3856,9 @@ fn test_foreign_tls_destructor_can_wake_after_current_key_destruction() {
 }
 
 /// Tasks spread across the workers and complete. With one worker every task
-/// runs on the root's thread. With more, the first spawn stays on worker zero
-/// and the others start elsewhere while the root holds it.
+/// runs on the root's thread. With more, worker zero keeps at most one spawn,
+/// one that finds its run queue empty while no other worker is idle, and the
+/// others start elsewhere while the root holds it.
 #[test]
 fn test_tasks_spread_across_workers_and_complete() {
     for count in [1, 2, 4] {
@@ -3862,7 +3878,7 @@ fn test_tasks_spread_across_workers_and_complete() {
                 }));
             }
 
-            // Worker zero keeps the first spawn and queues the rest globally,
+            // Worker zero keeps at most one spawn and queues the rest globally,
             // so when there are other workers they start those while the root
             // holds worker zero.
             if count > 1 {
@@ -3885,8 +3901,8 @@ fn test_tasks_spread_across_workers_and_complete() {
             if count == 1 {
                 assert!(ids.iter().all(|id| *id == root));
             } else {
-                assert_eq!(ids[0], root, "a quiet worker must keep its spawn");
-                assert!(ids[1..].iter().all(|id| *id != root));
+                let kept = ids.iter().filter(|id| **id == root).count();
+                assert!(kept <= 1, "worker zero kept {kept} spawns");
             }
             state.set(1);
         });
@@ -3897,7 +3913,9 @@ fn test_tasks_spread_across_workers_and_complete() {
 
 /// A wake of an idle task queues it on the waker's worker, so a pair started on
 /// two workers converges onto the first waker's worker and stays there. A lone
-/// queued runnable is not stolen, so the idle worker takes neither end.
+/// queued runnable is not stolen, so the idle worker takes neither end. The
+/// requester's spawn finds the responder's worker idle, so it starts there, and
+/// the pair converges onto that worker instead.
 #[test]
 fn test_chatty_pair_converges_onto_one_worker() {
     Runner::new(config().with_worker_threads(2)).start(|context| async move {
@@ -3929,9 +3947,10 @@ fn test_chatty_pair_converges_onto_one_worker() {
             std::hint::spin_loop();
         }
 
-        // The requester starts here. Its first request moves the responder
-        // here, after which each task is woken only by the other on this
-        // worker while idle.
+        // The requester's spawn goes to the global queue, since worker one is
+        // idle, and starts wherever it is taken. Its first request moves the
+        // responder there, after which each task is woken only by the other on
+        // that worker while idle.
         let requester = context.child("requester").spawn(move |_| async move {
             let mut seen = Vec::new();
             for _ in 0..200 {
@@ -3945,8 +3964,8 @@ fn test_chatty_pair_converges_onto_one_worker() {
 
         let requester_seen = requester.await.unwrap();
         let responder_seen = responder.await.unwrap();
-        let home = thread::current().id();
-        assert_ne!(responder_first, home);
+        let home = requester_seen[0].0;
+        assert_ne!(responder_first, thread::current().id());
         assert!(
             requester_seen
                 .iter()
@@ -4283,7 +4302,9 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
         let (move_task, moved) = oneshot::channel::<()>();
         let (report_polls, polls_done) = oneshot::channel::<()>();
 
-        // The task registers here, on worker zero, then waits for a wake.
+        // The task registers here, on worker zero, then waits for a wake. It
+        // stays here only while worker one is busy.
+        let (release, _) = hold_worker_one(&context);
         let mover = context.child("mover").spawn(move |context| async move {
             let registered = thread::current().id();
             let fd: Arc<OwnedFd> = Arc::new(socket.into());
@@ -4314,6 +4335,7 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
             (registered, polled, received)
         });
         reschedule().await;
+        drop(release);
 
         let (waker, other) = spawn_elsewhere(&context, async move {
             move_task.send(()).unwrap();
@@ -4996,13 +5018,23 @@ fn test_task_completing_away_from_its_spawner_retires() {
         let tasks = || context.shared.tasks.live();
         let baseline = tasks();
         let (finish, finished) = oneshot::channel::<()>();
+
+        // The task stays on worker zero only while worker one is busy. Once the
+        // holder has left the set, only the task remains beyond the baseline.
+        let (release, holder) = hold_worker_one(&context);
         let task = context.child("traveller").spawn(|_| async move {
             let spawned_on = thread::current().id();
             finished.await.unwrap();
             (spawned_on, thread::current().id())
         });
         reschedule().await;
-        assert_eq!(tasks(), baseline + 1);
+        drop(release);
+        holder.await.unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while tasks() != baseline + 1 {
+            assert!(Instant::now() < deadline, "the holder must retire");
+            reschedule().await;
+        }
 
         let (waker, other) = spawn_elsewhere(&context, async move {
             finish.send(()).unwrap();

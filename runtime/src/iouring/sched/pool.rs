@@ -23,13 +23,17 @@
 //!
 //! Delivery on a nonclosing worker of the task's pool calls [`Pool::place`]. A
 //! woken runnable ([`Origin::Wake`]) is always admitted. A new task's first
-//! ([`Origin::Spawn`]) is admitted when the run queue is empty or the pool has
-//! one worker. [`Pool::enqueue`] handles admitted runnables and those handed
-//! back by a pending poll. It can offer a stealable backlog to a parked worker
-//! or export runnables from a full queue. Delivery from anywhere else, and a
-//! first runnable refused by placement, use [`Pool::inject`]. Queue exports use
-//! the same path, with a batch when moving the newest half. Other workers can
-//! steal from the run queue.
+//! ([`Origin::Spawn`]) is admitted when the run queue is empty and no worker is
+//! published idle, or when the pool has one worker. A run queue holding it
+//! alone keeps it from thieves and wakes no one, so with an idle worker the
+//! spawn goes to the global queue instead, whose push wakes that worker, and
+//! the child starts there while its spawner goes on running. [`Pool::enqueue`]
+//! handles admitted runnables and those handed back by a pending poll. It can
+//! offer a stealable backlog to a parked worker or export runnables from a full
+//! queue. Delivery from anywhere else, and a first runnable refused by
+//! placement, use [`Pool::inject`]. Queue exports use the same path, with a
+//! batch when moving the newest half. Other workers can steal from the run
+//! queue.
 //!
 //! [`Shift`] checks the global queue first on forced picks, at most [global
 //! queue interval] picks apart. A worker whose polls are long gets them sooner:
@@ -390,9 +394,11 @@ impl Pool {
 
     /// Offer `runnable`, delivered for `origin`, to a pool worker's run queue
     /// `ready`. A woken runnable is always admitted. A new task's first
-    /// runnable is admitted only when `ready` is empty or the pool has one
-    /// worker, and is handed back otherwise, for the caller to push into the
-    /// global queue once it holds no worker borrow. An admitted runnable is
+    /// runnable is admitted only when `ready` is empty and no worker is
+    /// published idle, or the pool has one worker, and is handed back
+    /// otherwise, for the caller to push into the global queue once it holds no
+    /// worker borrow. That push wakes an idle worker, which a runnable alone in
+    /// `ready` would not. An admitted runnable is
     /// handed to [`Self::enqueue`], whose documentation says where it ends up.
     /// The caller owns `ready` for a worker in this pool, and the runnable
     /// belongs to this pool's task set.
@@ -403,7 +409,14 @@ impl Pool {
         origin: Origin,
         runnable: Runnable,
     ) -> Result<(), Runnable> {
-        if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
+        // The idle set is read relaxed, as a hint. A worker that publishes
+        // itself just after finds the spawn alone here, as with no worker idle,
+        // and one that withdraws just after leaves the push to the spawner,
+        // which takes from the global queue once its run queue is empty.
+        if matches!(origin, Origin::Spawn)
+            && self.workers() > 1
+            && !(ready.is_empty() && !self.idle.has_idle())
+        {
             return Err(runnable);
         }
         self.enqueue(ready, runnable);
@@ -678,7 +691,7 @@ pub mod tests {
     use crate::iouring::{
         engine::park::tests::notifications,
         sched::{
-            idle::Searcher,
+            idle::{Park, Searcher},
             queue::CAPACITY,
             queues::HALF,
             task::{
@@ -890,6 +903,49 @@ pub mod tests {
         let (ptr, runnable) = pick(&mut ready).expect("the push is taken");
         assert_eq!(ptr, tasks[6].as_ptr());
         taken.push(runnable);
+
+        for runnable in taken {
+            runnable.discard();
+        }
+        pool.close();
+        for task in tasks {
+            task.clear();
+        }
+    }
+
+    /// A spawn into an empty run queue stays there while no worker is idle,
+    /// and goes to the global queue, waking the idle worker, while one is. A
+    /// spawn into a nonempty run queue always goes to the global queue.
+    #[test]
+    fn test_spawn_goes_global_while_a_worker_is_idle() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let (mut zero, one) = (ready(&pool, 0), ready(&pool, 1));
+        let mut tasks = Vec::new();
+        let mut taken = Vec::new();
+
+        // No worker is idle, so the spawn stays, and a second goes global.
+        let (spawned, runnable) = task(&set);
+        tasks.push(spawned);
+        assert!(pool.place(&mut zero, Origin::Spawn, runnable).is_ok());
+        let (spawned, runnable) = task(&set);
+        tasks.push(spawned);
+        taken.push(pool.place(&mut zero, Origin::Spawn, runnable).unwrap_err());
+        taken.push(zero.pop().unwrap());
+
+        // Worker one parks, so a spawn into the empty run queue goes global
+        // and its push wakes worker one.
+        let mut searcher = Searcher::new(&pool, 1);
+        assert_eq!(searcher.prepare_park(&one), Park::Wait);
+        let (spawned, runnable) = task(&set);
+        tasks.push(spawned);
+        let refused = pool.place(&mut zero, Origin::Spawn, runnable).unwrap_err();
+        assert!(zero.is_empty());
+        assert!(pool.push(refused).is_ok());
+        assert_eq!(notifications(&pool.mailbox(1).unparker), 1);
+        searcher.finish_park();
+        searcher.leave_search();
+        taken.push(pool.pop().unwrap());
 
         for runnable in taken {
             runnable.discard();

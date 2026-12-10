@@ -219,6 +219,13 @@ impl Idle {
         self.unparkers.len()
     }
 
+    /// Whether any worker is published idle, read relaxed, as a hint that a
+    /// push into the global queue would wake one.
+    #[inline]
+    pub fn has_idle(&self) -> bool {
+        self.set.load(Ordering::Relaxed) != 0
+    }
+
     /// Wake a parked worker for a run queue's backlog, unless a worker holding
     /// or reserving a search count will find it or hand the duty on. The caller
     /// has published work or returned the last search count.
