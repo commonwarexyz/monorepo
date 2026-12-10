@@ -171,6 +171,12 @@ impl Policy {
         for relay in relays {
             let _ = relay.await;
         }
+        self.tally()
+    }
+
+    /// What the engine made of every answer so far, as [`Self::verdicts`]
+    /// counts it, without waiting for any relay.
+    fn tally(&self) -> (usize, usize, bool) {
         let answers = self.answers.lock();
         let mut rejected_divergent = 0;
         let mut rejected_honest = false;
@@ -237,6 +243,10 @@ impl<S: Source> Databases<S> {
         context: &Runtime,
         request: Request<S::Family>,
     ) -> (Behaviour, ResponseOf<S>) {
+        #[cfg(test)]
+        if tests::SILENT.get() {
+            std::future::pending::<()>().await;
+        }
         loop {
             let behaviour = self
                 .policy
@@ -770,7 +780,17 @@ async fn run<S: Shape>(
                 .unwrap_or_else(|err| panic!("state sync failed against honest-eventually peers: {err:?}"))
         },
         _ = context.sleep(SYNC_RUN_TIMEOUT) => {
-            panic!("state sync did not converge within {SYNC_RUN_TIMEOUT:?} of simulated time");
+            let (answers, rejected_divergent, rejected_honest) = policy.tally();
+            panic!(
+                "state sync did not converge within {SYNC_RUN_TIMEOUT:?} of simulated time: \
+                 shape={} start_height={} served={served} extra={} tip_updates={tip_updates} \
+                 peer_failures={} answers={answers} rejected_divergent={rejected_divergent} \
+                 rejected_honest={rejected_honest}",
+                S::NAME,
+                start_anchor.height.get(),
+                input.extra_heights,
+                policy.failures.load(Ordering::Relaxed),
+            );
         },
     };
 
@@ -897,6 +917,15 @@ mod tests {
     use super::*;
     use crate::stateful::input::{PeerControls, SyncControls};
     use commonware_utils::NZU64;
+    use std::{
+        cell::Cell,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    thread_local! {
+        /// Whether every peer of the runs on this thread never answers.
+        pub(super) static SILENT: Cell<bool> = const { Cell::new(false) };
+    }
 
     fn tape(seed: u8) -> Vec<u8> {
         (0..96u8)
@@ -1001,6 +1030,29 @@ mod tests {
             raw_bytes: vec![0x27],
         });
         assert_eq!(report.converged, 11, "{report}");
+    }
+
+    /// Peers that never answer leave the coordinator waiting: the run fails at
+    /// its timeout, naming the shape, the history it chased and the answers
+    /// so far.
+    #[test]
+    fn a_stalled_sync_names_its_state() {
+        SILENT.set(true);
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            run_stateful_db_sync(input(SetShape::Pair, 4, 2, 1, 0, 0, 1))
+        }))
+        .expect_err("a sync without answers must time out");
+        SILENT.set(false);
+        let message = payload.downcast_ref::<String>().expect("a formatted panic");
+        assert_eq!(
+            message,
+            &format!(
+                "state sync did not converge within {SYNC_RUN_TIMEOUT:?} of simulated time: \
+                 shape={} start_height=4 served=4 extra=2 tip_updates=2 peer_failures=0 \
+                 answers=0 rejected_divergent=0 rejected_honest=false",
+                Pair::NAME,
+            )
+        );
     }
 
     /// I6: a replayed input fails, or passes, identically.

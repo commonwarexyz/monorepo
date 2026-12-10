@@ -42,6 +42,7 @@ pub mod coding_stack;
 mod crash;
 #[cfg(test)]
 mod golden;
+pub mod gray;
 mod input;
 pub(crate) mod invariants;
 pub mod poison_tape;
@@ -53,6 +54,7 @@ pub mod twins;
 
 pub use block_disrupter::HeightOffset;
 pub use crash::{Crash, Crashed, MAX_ACK_DELAY, MAX_DOWN, MAX_ISOLATE, MAX_START};
+pub use gray::{fuzz_marshal_coding_gray_failure, fuzz_marshal_standard_gray_failure};
 pub use input::{
     FloorStart, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
     NotarizationBlockSplitScenarioInput,

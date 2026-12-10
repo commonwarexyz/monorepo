@@ -106,6 +106,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "exp_marshal_e2e_standard_deferred_cert_mock_gray_failure"
+path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_gray_failure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring"
 path = "fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring.rs"
 test = false
@@ -234,6 +241,13 @@ bench = false
 [[bin]]
 name = "exp_marshal_e2e_coding_cert_mock_disrupter_crash"
 path = "fuzz_targets/exp_marshal_e2e_coding_cert_mock_disrupter_crash.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exp_marshal_e2e_coding_cert_mock_gray_failure"
+path = "fuzz_targets/exp_marshal_e2e_coding_cert_mock_gray_failure.rs"
 test = false
 doc = false
 bench = false

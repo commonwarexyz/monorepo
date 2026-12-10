@@ -6,7 +6,9 @@ pub mod byzantine;
 pub mod clog;
 pub mod disrupter;
 pub mod fault_log;
+pub mod gray_failure;
 pub mod network;
+pub mod progress;
 pub mod reach;
 pub mod simplex;
 pub mod simplex_audit;
@@ -682,6 +684,7 @@ pub async fn setup_network<P: simplex::Simplex>(
     .await;
     network.start();
     clog::attach(context, &participants);
+    gray_failure::attach::<PublicKeyOf<P>>();
     slow::attach(&slow::SIMPLEX_CLASSES);
 
     let registrations = register(&mut oracle, &participants).await;

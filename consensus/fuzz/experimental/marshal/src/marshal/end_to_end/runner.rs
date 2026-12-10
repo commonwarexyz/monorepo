@@ -79,7 +79,7 @@ use super::{
         coding_genesis, coding_marshaled, sample_shards_mailbox_size,
         setup_validator_coding_recorded, start_engine_coding_with_networks,
     },
-    crash,
+    crash, gray,
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
     invariants::{
         self, CertificationAgreementInvariant, HeaderMismatchInvariant, Liveness, Restart,
@@ -122,11 +122,13 @@ use commonware_consensus_fuzz_core::{
         Channel, Hook, ReplicaTap, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized,
         tap_reporter,
     },
+    gray_failure::GrayController,
     journaled_votes,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
+    progress::{self, HealMode, Phase, TargetPolicy},
     release_voter_journal,
     simplex::Simplex,
-    slow, start_disrupter_with_epoch,
+    slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
     utils::{Partition, SetPartition, apply_partition},
 };
@@ -150,7 +152,7 @@ use commonware_utils::{
 };
 use rand::RngExt as _;
 use std::{
-    fmt::{self, Write as _},
+    fmt,
     num::NonZeroUsize,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -161,14 +163,18 @@ use std::{
 /// Pending-ack invariant coverage uses the Twins target's reachable windows.
 const MAX_PENDING_ACKS: NonZeroUsize = NZUsize!(64);
 /// Marshal's post-GST recovery budget on its ordinary simulated links.
-const MARSHAL_LIVENESS_WINDOW: Duration = Duration::from_secs(360);
+pub(super) const MARSHAL_LIVENESS_WINDOW: Duration = Duration::from_secs(360);
 
 /// Poll interval for observing marshal delivery progress.
-const POLL: Duration = Duration::from_millis(50);
+pub(super) const POLL: Duration = Duration::from_millis(50);
 
 /// Reports a post-GST stall: the honest nodes that missed their target, and the
 /// per-node progress diagnostic.
 type StallReport<'a> = &'a dyn Fn(&[usize], &str);
+
+/// The start of the failure message of a run that makes no progress after its
+/// GST.
+const NO_POST_GST_PROGRESS: &str = "marshal: no post-GST progress";
 
 /// Honest validator whose certificate backfill the poison target attacks. The
 /// degraded-network path degrades the last participant's links, so this is the
@@ -284,7 +290,7 @@ fn targets_reached<B: Block>(apps: &[(usize, Application<B>)], targets: &[(usize
     })
 }
 
-async fn wait_for_targets<B: Block>(
+pub(super) async fn wait_for_targets<B: Block>(
     context: &deterministic::Context,
     apps: &[(usize, Application<B>)],
     targets: &[(usize, u64)],
@@ -323,6 +329,7 @@ async fn run_liveness_phases<BL, KEY>(
     liveness: Liveness,
     gst: Option<SystemTime>,
     on_stall: Option<StallReport<'_>>,
+    stack: &str,
 ) where
     BL: Block,
     KEY: commonware_cryptography::PublicKey,
@@ -349,25 +356,25 @@ async fn run_liveness_phases<BL, KEY>(
     if !phase1_early_complete {
         // Highest height deliverable in this single-epoch harness (the
         // epoch-0 boundary). A fast honest node can reach it during the
-        // fault phase, so the post-GST target must not exceed it.
-        let max_live_height = MAX_REQUIRED;
-        // Record post-GST targets before healing (stable diagnostics): a
-        // node below `required` must reach it; one already at/above must
-        // advance by one, unless it is already at the epoch boundary.
-        let mut watch_targets: Vec<(usize, u64, u64)> = Vec::with_capacity(honest_apps.len());
-        for (idx, app) in honest_apps.iter().cloned() {
-            let baseline = highest_delivered(&app);
-            let target = if baseline < required {
-                required
-            } else if baseline < max_live_height {
-                baseline + 1
-            } else {
-                baseline
-            };
-            watch_targets.push((idx, baseline, target));
-        }
+        // fault phase, so the post-GST target must not exceed it. Record
+        // post-GST targets before healing (stable diagnostics): a node below
+        // `required` must reach it; one already at/above must advance by one,
+        // unless it is already at the epoch boundary.
+        let (nodes, baselines): (Vec<usize>, Vec<u64>) = honest_apps
+            .iter()
+            .map(|(idx, app)| (*idx, highest_delivered(app)))
+            .unzip();
+        #[allow(unused_mut, reason = "a test seam raises targets")]
+        let mut watches = progress::watch(
+            &nodes,
+            &baselines,
+            TargetPolicy::AdvanceAtLeast {
+                required,
+                cap: Some(MAX_REQUIRED),
+            },
+        );
         #[cfg(test)]
-        seams::raise_phase2_targets(&mut watch_targets);
+        seams::raise_phase2_targets(&mut watches);
 
         // GST heals the network topology and ends the slow links. A run that
         // checks progress gives every pair the loss-free `LINK`, a degraded edge
@@ -375,19 +382,25 @@ async fn run_liveness_phases<BL, KEY>(
         // dropped. A safety-only run gives each pair its underlying link back, so
         // its safety is still checked over a lossy link after GST. The byzantine
         // `Disrupter` stays active (its process faults are not gated by GST).
-        if liveness == Liveness::SafetyOnly {
-            slow::gst().await;
+        let mode = if liveness == Liveness::SafetyOnly {
+            HealMode::SafetyOnly
         } else {
-            slow::gst_to_heal().await;
-        }
-        apply_partition(oracle, participants, None, &LINK).await;
-        clog::release_all().await;
+            HealMode::Progress
+        };
+        progress::heal(oracle, participants, &LINK, mode).await;
 
         // Phase 2: each honest marshal must reach its target within the
         // post-GST window.
-        let phase2_targets: Vec<(usize, u64)> = watch_targets
+        let phase = Phase {
+            failure: NO_POST_GST_PROGRESS,
+            name: "post-gst",
+            since: context.current(),
+            window: MARSHAL_LIVENESS_WINDOW,
+            mode,
+        };
+        let phase2_targets: Vec<(usize, u64)> = watches
             .iter()
-            .map(|(idx, _, target)| (*idx, *target))
+            .map(|watch| (watch.node, watch.target))
             .collect();
         let phase2_complete = wait_for_targets(
             context,
@@ -396,34 +409,34 @@ async fn run_liveness_phases<BL, KEY>(
             MARSHAL_LIVENESS_WINDOW,
         )
         .await;
-
-        if !phase2_complete {
-            if liveness == Liveness::SafetyOnly {
-                return;
-            }
-            let mut diag = String::new();
-            let mut missed = Vec::new();
-            for &(idx, baseline, target) in &watch_targets {
-                let current = honest_apps
-                    .iter()
-                    .find(|(i, _)| *i == idx)
-                    .map_or(0, |(_, app)| highest_delivered(app));
-                if current < target {
-                    missed.push(idx);
+        progress::conclude(
+            &phase,
+            &watches,
+            phase2_complete,
+            |node| delivered(honest_apps, node),
+            |stall| {
+                if let Some(on_stall) = on_stall {
+                    on_stall(&stall.missed, &stall.nodes);
                 }
-                let _ = write!(
-                    diag,
-                    " node{idx}={{baseline={baseline} target={target} current={current}}}"
-                );
-            }
-            if let Some(on_stall) = on_stall {
-                on_stall(&missed, &diag);
-            }
-            #[cfg(test)]
-            seams::push(seams::Event::StallPanic);
-            panic!("marshal: no post-GST progress within {MARSHAL_LIVENESS_WINDOW:?};{diag}");
-        }
+                #[cfg(test)]
+                seams::push(seams::Event::StallPanic);
+                Some(super::twins::stack::stall_state(
+                    context,
+                    honest_apps,
+                    |node| state_bounds::Node::public_key(&participants[node]),
+                    stack,
+                ))
+            },
+        );
     }
+}
+
+/// The highest height delivered to node `node` among `apps`; 0 for a node
+/// without an application there.
+pub(super) fn delivered<B: Block>(apps: &[(usize, Application<B>)], node: usize) -> u64 {
+    apps.iter()
+        .find(|(idx, _)| *idx == node)
+        .map_or(0, |(_, app)| highest_delivered(app))
 }
 
 /// Spawns the task of one incarnation of a node and returns it with a context
@@ -664,6 +677,16 @@ where
                 input.degraded_network,
             )
         });
+        // A gray-failure run: four honest nodes, one degraded from here unless its
+        // plan waits for progress (see [`gray`]).
+        let mut gray = if runner.is_none() {
+            GrayController::arm(&context, &oracle, &participants, &LINK).await
+        } else {
+            None
+        };
+        let knobs = gray::knobs();
+        let max_pending_acks = knobs.map_or(MAX_PENDING_ACKS, |knobs| knobs.max_pending_acks);
+        let ack_delay = knobs.map_or(Duration::ZERO, |knobs| knobs.ack_delay);
 
         let required = input.required_containers;
 
@@ -715,9 +738,10 @@ where
         };
         let rejects =
             <SelectedBlockBuilderApp<Ctx<P>, SchemeOf<P>> as TwinsBlockBuilder<P>>::rejects;
-        let stack_label: Arc<str> =
-            format!("application={application_choice} marshal={marshal} max_pending_acks=64")
-                .into();
+        let stack_label: Arc<str> = format!(
+            "application={application_choice} marshal={marshal} max_pending_acks={max_pending_acks}"
+        )
+        .into();
         #[cfg(test)]
         super::twins::stack::labels::record(&stack_label);
         let probe_input: Arc<str> = format!("{:?}", MarshalDisrupterInputDebug(&input)).into();
@@ -802,7 +826,7 @@ where
                 provider,
                 Start::Genesis(ready(genesis_marshal_block.clone())),
                 None,
-                MAX_PENDING_ACKS,
+                max_pending_acks,
                 None,
                 tap,
                 application,
@@ -886,7 +910,7 @@ where
             let (vote, certificate, resolver) =
                 register_engine_networks::<P>(&oracle, validator.clone()).await;
 
-            if idx == BYZANTINE_IDX {
+            if idx == BYZANTINE_IDX && gray.is_none() {
                 if let Some(runner) = runner.as_mut() {
                     // The prefix acts as the byzantine node; its actor starts at the
                     // release.
@@ -973,7 +997,7 @@ where
                         tap.as_ref(),
                         None,
                         header_mismatch(),
-                        Duration::ZERO,
+                        ack_delay,
                     )
                     .await
                     .0
@@ -1059,6 +1083,17 @@ where
                 attacked.as_deref(),
             )
             .await;
+        } else if let Some(controller) = gray.as_mut() {
+            gray::phases(
+                &context,
+                &oracle,
+                controller,
+                &participants,
+                &honest_apps,
+                required,
+                &stack_label,
+            )
+            .await;
         } else {
             let on_stall = |missed: &[usize], diag: &str| {
                 if let Some(ledger) = ledger.as_ref() {
@@ -1081,6 +1116,7 @@ where
                 liveness,
                 gst,
                 Some(&on_stall),
+                &stack_label,
             )
             .await;
             if let Some(ledger) = ledger.as_ref() {
@@ -1452,12 +1488,14 @@ pub(crate) mod seams {
         TRACE.with(|trace| trace.borrow_mut().push(event));
     }
 
-    pub(super) fn raise_phase2_targets(targets: &mut [(usize, u64, u64)]) {
+    pub(super) fn raise_phase2_targets(
+        watches: &mut [commonware_consensus_fuzz_core::progress::Watch],
+    ) {
         RAISED.with(|raised| {
             let raised = raised.borrow();
-            for (idx, _, target) in targets.iter_mut() {
-                if raised.contains(idx) {
-                    *target = u64::MAX;
+            for watch in watches.iter_mut() {
+                if raised.contains(&watch.node) {
+                    watch.target = u64::MAX;
                 }
             }
         });
@@ -1759,6 +1797,16 @@ where
                 input.degraded_network,
             )
         });
+        // A gray-failure run: four honest nodes, one degraded from here unless its
+        // plan waits for progress (see [`gray`]).
+        let mut gray = if runner.is_none() && !poison {
+            GrayController::arm(&context, &oracle, &participants, &LINK).await
+        } else {
+            None
+        };
+        let knobs = gray::knobs();
+        let max_pending_acks = knobs.map_or(MAX_PENDING_ACKS, |knobs| knobs.max_pending_acks);
+        let ack_delay = knobs.map_or(Duration::ZERO, |knobs| knobs.ack_delay);
 
         let required = input.required_containers;
         let liveness = Liveness::sampled(input.handoff, input.optimistic_views, input.term_length);
@@ -1797,7 +1845,8 @@ where
         let digest_lookups = fault_rng.random_range(0..2u8) == 1;
         let mut disrupter_rng = Some(fault_rng);
         let stack_label: Arc<str> =
-            "application=always-accept marshal=coding max_pending_acks=64".into();
+            format!("application=always-accept marshal=coding max_pending_acks={max_pending_acks}")
+                .into();
         let probe_input: Arc<str> = format!(
             "{:?} poison={poison} shards_mailbox_size={shards_mailbox_size} \
              ancestry_depth={ancestry_depth} digest_lookups={digest_lookups}",
@@ -1852,7 +1901,7 @@ where
                     validator.clone(),
                     provider.clone(),
                     genesis.clone(),
-                    MAX_PENDING_ACKS,
+                    max_pending_acks,
                     None,
                     idx,
                     stack_label.clone(),
@@ -1953,7 +2002,7 @@ where
                 trusted::adopt_byzantine(runner, &oracle, validator, channels).await;
                 continue;
             }
-            if idx == BYZANTINE_IDX {
+            if idx == BYZANTINE_IDX && gray.is_none() {
                 // The honest stacks register backfill=1 and shards=2. The
                 // poisoner holds only the backfill channel: honest resolvers
                 // never ask a blocked peer, and equivocation gets a peer blocked
@@ -2038,7 +2087,7 @@ where
                         tap.as_ref(),
                         None,
                         header_mismatch(),
-                        Duration::ZERO,
+                        ack_delay,
                     )
                     .await
                 }
@@ -2186,6 +2235,17 @@ where
             )
             .await;
             trusted::fixed_window(runner, &context, &oracle, &participants, None).await;
+        } else if let Some(controller) = gray.as_mut() {
+            gray::phases(
+                &context,
+                &oracle,
+                controller,
+                &participants,
+                &honest_apps,
+                required,
+                &stack_label,
+            )
+            .await;
         } else {
             run_liveness_phases(
                 &context,
@@ -2196,6 +2256,7 @@ where
                 liveness,
                 gst,
                 None,
+                &stack_label,
             )
             .await;
         }
@@ -2566,6 +2627,61 @@ mod tests {
             crash: Some(crash),
         }
         .run(|input| run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None));
+    }
+
+    /// A post-GST miss names the phase and its window, each honest node's
+    /// baseline, target and height, their pending acknowledgements and views,
+    /// and the stack.
+    #[test]
+    fn a_post_gst_miss_names_each_node_and_the_stack() {
+        let input = smoke_input(vec![0], 3);
+        let crash = crash(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        let victim = crash.plan(&input.partition).victim;
+        seams::force_phase2_miss(vec![victim]);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Crashed {
+                inner: input,
+                crash: Some(crash),
+            }
+            .run(|input| {
+                run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+            })
+        }))
+        .expect_err("the victim cannot reach its target");
+        seams::reset();
+        let message = payload.downcast_ref::<String>().expect("a formatted panic");
+        assert!(
+            message.starts_with("marshal: no post-GST progress within 360s: phase=post-gst;"),
+            "{message}"
+        );
+        for node in 1..=3 {
+            assert!(
+                message.contains(&format!(" node{node}={{baseline=")),
+                "{message}"
+            );
+        }
+        assert!(!message.contains(" node0={baseline="), "{message}");
+        assert!(
+            message.contains(&format!(" node{victim}={{baseline=")),
+            "{message}"
+        );
+        assert!(
+            message.contains(" target=18446744073709551615 current="),
+            "{message}"
+        );
+        assert!(message.contains(" pending_acks={node1=["), "{message}");
+        assert!(message.contains(" current_view={node1="), "{message}");
+        assert!(!message.contains("=?"), "{message}");
+        assert!(
+            message.ends_with(
+                " stack={application=always-accept marshal=deferred max_pending_acks=64}"
+            ),
+            "{message}"
+        );
     }
 
     /// The shard checks of a run: when each ran and the cache gauges it read.
