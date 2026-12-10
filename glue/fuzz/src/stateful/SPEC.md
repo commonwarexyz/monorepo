@@ -480,7 +480,8 @@ reportable defect. I1-I3 apply to correct nodes in the Twins, restart, database-
 state-sync targets, with both compromised halves excluded from the Twins comparisons. I4 applies
 to every target. I7-I8 apply to the probe target. I9 applies to every cluster target that prunes,
 I10 to the state-sync target, and I11 to the database-set target. I12 applies to the probe target
-and to every cluster target.
+and to every cluster target. I13 applies to the restart, database-adapter, and state-sync
+targets.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -575,13 +576,14 @@ and to every cluster target.
   height MUST be at least `min_durable`, and the marshal processed height MUST be at least
   `marshal_durable`. The sync anchor is this start's sync height when the previous start chose
   peer state sync (a sync acknowledges the blocks its anchor covers without applying them). If
-  the node was never delivered a block, the previous start carried no sync height and this start
-  has no sync anchor, the marshal processed height MUST be absent and the sync height at most 0,
-  and there is no `max_inflight`. Otherwise `max_inflight` is the highest of the previous start's
-  sync height, the sync anchor, every height applied before the start, and 0; the marshal
-  processed height and the sync height MUST be at most `max_inflight`. The first delivery after
-  the start MUST be at least `marshal_durable + 1`, or 0 when `marshal_durable` is absent, and at
-  most `max_inflight + 1`, or 0 when there is no `max_inflight`.
+  the node was never delivered a block, the previous start carried no sync height or the genesis
+  sync height 0, and this start has no sync anchor, the marshal processed height MUST be absent
+  and the sync height at most 0, and there is no `max_inflight`. Otherwise `max_inflight` is the
+  highest of the previous start's sync height, the sync anchor, every height applied before the
+  start, and 0; the marshal processed height and the sync height MUST be at most `max_inflight`.
+  The first delivery after the start MUST be at least `marshal_durable + 1`, or 0 when
+  `marshal_durable` is absent, and at most `max_inflight + 1`, or 0 when there is no
+  `max_inflight`.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;
@@ -635,7 +637,7 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
 
 5. **The regression suite passes.**
    `cargo nextest run -p commonware-glue-fuzz stateful::` runs every fixed-input scenario and
-   reports all tests passing, exercising I1-I4, I6, and I9-I11 (R15; acceptance criterion 2).
+   reports all tests passing, exercising I1-I4, I6, I9-I11, and I13 (R15; acceptance criterion 2).
    The state-sync scenarios include one that interrupts the joiner's sync and one that restarts
    the joiner after its sync completed; the database-set scenarios run every set shape against
    a static history, a moving tip, and peers that answer almost only from the divergent set, and

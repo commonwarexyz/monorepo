@@ -877,8 +877,9 @@ pub(super) fn check_state_sync(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
 /// delivered. After a start that chose peer sync, the sync height this start
 /// recovered counts too: the sync acknowledges the blocks its anchor covers
 /// without applying them, and records completion at or above that anchor. An
-/// engine that was handed nothing and holds neither a sync height nor such an
-/// anchor has processed nothing, and holds at most the genesis sync height.
+/// engine that was handed nothing, whose previous start held at most the
+/// genesis sync height and that holds no such anchor, has processed nothing,
+/// and holds at most the genesis sync height.
 /// Both bounds also hold the first delivery after the start: one above
 /// marshal's durable height at least, one above the in-flight height at most.
 pub(super) fn check_durability_bracket(nodes: &[CorrectNode<'_>], window: usize) {
@@ -920,36 +921,38 @@ fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
                         shown(marshal_durable),
                     );
                     let sync_anchor = startup.sync_height.filter(|_| previous.should_sync);
-                    let in_flight =
-                        if !delivered && previous.sync_height.is_none() && sync_anchor.is_none() {
-                            assert!(
-                                startup.marshal_processed.is_none()
-                                    && startup.sync_height <= Some(Height::zero()),
-                                "I13 violated: engine{engine} started at event {index} from sync \
+                    let in_flight = if !delivered
+                        && previous.sync_height <= Some(Height::zero())
+                        && sync_anchor.is_none()
+                    {
+                        assert!(
+                            startup.marshal_processed.is_none()
+                                && startup.sync_height <= Some(Height::zero()),
+                            "I13 violated: engine{engine} started at event {index} from sync \
                              height {:?} and marshal processed height {:?} but was never \
                              handed a block",
-                                shown(startup.sync_height),
-                                shown(startup.marshal_processed),
-                            );
-                            None
-                        } else {
-                            let ceiling = previous
-                                .sync_height
-                                .max(sync_anchor)
-                                .unwrap_or_else(Height::zero)
-                                .max(max_applied.unwrap_or_else(Height::zero));
-                            assert!(
-                                startup.marshal_processed <= Some(ceiling)
-                                    && startup.sync_height <= Some(ceiling),
-                                "I13 violated: engine{engine} started at event {index} from sync \
+                            shown(startup.sync_height),
+                            shown(startup.marshal_processed),
+                        );
+                        None
+                    } else {
+                        let ceiling = previous
+                            .sync_height
+                            .max(sync_anchor)
+                            .unwrap_or_else(Height::zero)
+                            .max(max_applied.unwrap_or_else(Height::zero));
+                        assert!(
+                            startup.marshal_processed <= Some(ceiling)
+                                && startup.sync_height <= Some(ceiling),
+                            "I13 violated: engine{engine} started at event {index} from sync \
                              height {:?} and marshal processed height {:?}, above its in-flight \
                              height {}",
-                                shown(startup.sync_height),
-                                shown(startup.marshal_processed),
-                                ceiling.get(),
-                            );
-                            Some(ceiling)
-                        };
+                            shown(startup.sync_height),
+                            shown(startup.marshal_processed),
+                            ceiling.get(),
+                        );
+                        Some(ceiling)
+                    };
                     first = Some((
                         marshal_durable.map_or_else(Height::zero, Height::next),
                         in_flight.map_or_else(Height::zero, Height::next),
@@ -1142,6 +1145,21 @@ mod tests {
     #[should_panic(expected = "marshal processed height Some(0) but was never handed a block")]
     fn durability_bracket_rejects_processing_without_a_delivery() {
         check_restart_bracket(0, &[start(None, None), start(None, Some(0))], 2);
+    }
+
+    /// The genesis sync height the first start records does not stand for a
+    /// delivery: a second restart with nothing delivered still has nothing
+    /// processed.
+    #[test]
+    #[should_panic(expected = "marshal processed height Some(0) but was never handed a block")]
+    fn durability_bracket_rejects_processing_without_a_delivery_after_two_restarts() {
+        let timeline = [
+            start(None, None),
+            start(Some(0), None),
+            start(Some(0), Some(0)),
+            handed(1),
+        ];
+        check_restart_bracket(0, &timeline, 2);
     }
 
     #[test]
