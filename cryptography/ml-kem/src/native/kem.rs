@@ -49,6 +49,9 @@ pub const KEY_SEED: usize = 2 * SEED;
 /// Largest number of rows of the matrix, that of ML-KEM-1024.
 const MAX_K: usize = 4;
 
+/// Length in bytes of the longest ciphertext, that of ML-KEM-1024.
+const MAX_CIPHERTEXT: usize = encode::bytes(11) * MAX_K + encode::bytes(5);
+
 /// Bits of a coefficient of a key.
 const KEY_BITS: u32 = 12;
 
@@ -370,26 +373,28 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     stream::run(simd, [Stream::sha3_512(m.as_slice(), &key.h, &mut hashes)]);
     let (secret, r) = halves(&hashes);
     let mut rejection = Zeroizing::new([0; SEED]);
-    let mut expected = [0; encode::bytes(11) * MAX_K + encode::bytes(5)];
-    let expected = &mut expected[..ct.len()];
+    let mut expected = [0; MAX_CIPHERTEXT];
     encrypt::<S, P, K>(
         simd,
         &key.a,
         &key.t,
         &m,
         r,
-        expected,
+        &mut expected[..ct.len()],
         Some(Stream::shake256(&key.z, ct, &mut rejection)),
     );
 
     // Return the secret of the sender if the two ciphertexts agree, and the secret of a rejected
     // ciphertext if not. Neither the comparison nor the choice branches on a secret.
-    let accept = equal(ct, expected);
+    let accept = equal(ct, &expected[..ct.len()]);
     let mut output = Zeroizing::new([0; SEED]);
     for ((output, secret), rejection) in output.iter_mut().zip(secret).zip(&*rejection) {
         *output = u8::conditional_select(rejection, secret, accept);
     }
-    expected.zeroize();
+
+    // The barrier makes the compiler keep the store, which fills whole vectors.
+    expected = [0; MAX_CIPHERTEXT];
+    zeroize::optimization_barrier(&expected);
     output
 }
 
