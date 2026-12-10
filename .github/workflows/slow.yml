@@ -90,7 +90,8 @@ jobs:
         # concurrent macOS jobs, so pull requests leave Apple Silicon out. Each include row names
         # another fuzz_dir, so it is its own job. A simd/fuzz include row would merge into these.
         fuzz_dir: [simd/fuzz]
-        platform: ${{ fromJSON(github.event_name == 'pull_request' && '[{}]' || '[{}, {"os":"macos-latest","simd-backend":"neon","cpu-features":"neon sha2 sha3"}]') }}
+        platform: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '[{}]' || '[{}, {"os":"macos-latest","simd-backend":"neon","cpu-features":"neon sha2 sha3"}]') }}
         include:
           - fuzz_dir: allocator/fuzz
           - fuzz_dir: broadcast/fuzz

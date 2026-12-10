@@ -7,6 +7,8 @@ on:
   merge_group:
   # Pull requests skip the macOS jobs, which every other event runs. To run them on a branch before
   # it enters the merge queue, dispatch this workflow with `gh workflow run Fast --ref <branch>`.
+  # Dispatched runs test the branch head, report under Actions rather than the pull request Checks
+  # tab, and are not cancelled by later pushes to the pull request.
   workflow_dispatch:
   # Nightly toolchains are published around 01:05 to 01:15 UTC. A run on main after that saves
   # the nightly build jobs' caches. 03:30 UTC is a quiet hour in both California and Europe, and
@@ -17,8 +19,8 @@ on:
 permissions:
   contents: read
 
-# Dispatched runs use their own groups, so they never replace a pending push or nightly run, and a
-# newer dispatch on a ref cancels the older one.
+# Dispatched runs use their own groups, so they never cancel or replace a push or nightly run, and
+# a newer dispatch on a ref cancels the older one.
 concurrency:
   group: tests-fast-${{ github.event_name == 'workflow_dispatch' && 'dispatch-' || '' }}${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
@@ -201,9 +203,12 @@ jobs:
     strategy:
       matrix:
         # GitHub makes one job for each os and flags pair. Each include row then adds its keys to
-        # every pair whose values it matches, where a missing os matches any, or becomes its own job
-        # when it matches none. So the two rows without an os add their package on every OS in the
-        # list, and every other row, whose flags differ, is one job. New rows must use other flags.
+        # every pair whose values it matches, where a missing os or flags matches any, or becomes its
+        # own job when it matches none. So the two rows without an os add their package on every OS
+        # in the list, and every other row, whose flags differ, is one standalone job that runs on
+        # every event. New standalone rows must set flags to a value outside the list above (omitting
+        # flags merges into and overwrites the base jobs), and naming macos-latest bypasses the PR
+        # filter.
         os: *os
         flags:
           - &runtime-external "--features commonware-runtime/external"
@@ -581,8 +586,9 @@ jobs:
           fi
           echo "All tests passed!"
 
-  # The macOS slow tests run in the Tests job from the same build as the fast tests, and Coverage
-  # runs the Linux slow tests. Branch protection requires this check alongside Fast-Tests.
+  # Outside pull requests, the macOS slow tests run in the Tests job from the same build as the
+  # fast tests, while Coverage runs the Linux slow tests on every event. Branch protection requires
+  # this check alongside Fast-Tests, so it still runs on pull requests.
   Slow-Tests-Gate:
     name: "Slow-Tests"
     runs-on: ubuntu-latest
