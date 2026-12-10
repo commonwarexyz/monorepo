@@ -944,7 +944,7 @@ mod tests {
         },
         certificate::{
             Aggregator as _, Attestation, Membership, Roster as _, UnboundedCodec, Scheme as _, Term, Scoped,
-            aggregator_tests::Suite,
+            mocks::Suite,
         },
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
