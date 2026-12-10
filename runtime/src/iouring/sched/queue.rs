@@ -673,6 +673,31 @@ impl<T> Owner<T> {
         }
     }
 
+    /// Take the only value available to the owner if a marked push queued it,
+    /// or return nothing.
+    ///
+    /// The mark names the newest value, so a lone value under a marked tail is
+    /// the one the last push queued. A claim an earlier steal still holds does
+    /// not stop the pop, which moves `real` past it with an exchange, as
+    /// [`Self::pop`] does. A thief may claim the value between this check and
+    /// the pop, and then either the exchange or the claim moves `real` first,
+    /// and the loser finds the queue empty. Only the owner pushes, so the pop
+    /// cannot return any other value.
+    #[must_use]
+    pub fn pop_lone_marked(&mut self) -> Option<T> {
+        // Only the owner writes the tail, so the mark is checked first, with a
+        // relaxed load.
+        let word = self.0.tail.load(Ordering::Relaxed);
+        if word & MARKED == 0 {
+            return None;
+        }
+        let (real, _) = unpack(self.0.head.load(Ordering::Acquire));
+        if (word as u32).wrapping_sub(real as u32) != 1 {
+            return None;
+        }
+        self.pop()
+    }
+
     /// Take the oldest value available to the owner.
     ///
     /// A lone unmarked value pops with a store when no claim is held, as no
@@ -1224,6 +1249,42 @@ pub mod tests {
             assert!(!destination.is_stealable());
             assert_eq!(drain(&mut into), [10]);
         }
+    }
+
+    /// A lone marked value pops through [`Owner::pop_lone_marked`], while an
+    /// unmarked one, two values, or a lone value a steal took first leave it
+    /// nothing.
+    #[test]
+    fn test_pop_lone_marked_takes_only_a_lone_spawn() {
+        let queue = Queue::shared();
+        let destination = Queue::shared();
+        let mut owner = queue.owner();
+        let mut into = destination.owner();
+
+        assert!(matches!(owner.push_marked(1), Push::Pushed(1)));
+        assert_eq!(owner.pop_lone_marked(), Some(1));
+        assert!(owner.is_empty());
+
+        push(&mut owner, 2);
+        assert_eq!(owner.pop_lone_marked(), None);
+        assert!(matches!(owner.push_marked(3), Push::Pushed(2)));
+        assert_eq!(owner.pop_lone_marked(), None);
+        assert_eq!(drain(&mut owner), [2, 3]);
+
+        assert!(matches!(owner.push_marked(4), Push::Pushed(1)));
+        assert_eq!(queue.steal_into(&mut into), 1);
+        assert_eq!(owner.pop_lone_marked(), None);
+        assert_eq!(drain(&mut into), [4]);
+
+        // A claim an earlier steal still holds does not stop the pop of a
+        // marked value pushed behind it, and the claim keeps its own value.
+        push(&mut owner, 5);
+        let claim = queue.hold_claim(1);
+        assert!(matches!(owner.push_marked(6), Push::Pushed(_)));
+        assert_eq!(owner.pop_lone_marked(), Some(6));
+        assert!(owner.is_empty());
+        assert_eq!(queue.finish_claim(claim), [5]);
+        assert!(!queue.is_stealable());
     }
 
     /// A held claim of a lone value leaves the owner nothing to pop and blocks
@@ -2270,6 +2331,65 @@ mod loom_tests {
             assert_eq!(seen, [7]);
             assert!(owner.is_empty());
         });
+    }
+
+    /// The owner's pop of a lone marked value races a thief's claim of it,
+    /// and exactly one of them takes it, at each position wrap. A claim that
+    /// lost cannot take the unmarked value the owner pushes next.
+    #[test]
+    fn test_pop_lone_marked_against_a_thief() {
+        for start in [0, u64::from(u32::MAX), REAL_MASK] {
+            loom::model(move || {
+                let queue = Queue::at(start, false);
+                let mut owner = queue.owner();
+                assert!(matches!(owner.push_marked(0), Push::Pushed(1)));
+                let thief = thread::spawn(move || steal_once(&queue));
+
+                let mut seen: Vec<_> = owner.pop_lone_marked().into_iter().collect();
+                assert!(matches!(owner.push(1), Push::Pushed(_)));
+                let stolen = thief.join().unwrap();
+                assert!(!stolen.contains(&1));
+                seen.extend(stolen);
+                seen.extend(drain(&mut owner));
+                seen.sort_unstable();
+                assert_eq!(seen, [0, 1]);
+                assert!(owner.is_empty());
+            });
+        }
+    }
+
+    /// The owner's pop of a lone marked value pushed behind a claim that an
+    /// earlier steal still holds races that claim's release and a second
+    /// steal by the same thief, at each position wrap. Exactly one of them
+    /// takes the marked value, the claim keeps its own, and the unmarked
+    /// value the owner pushes next is taken by no claim.
+    #[test]
+    fn test_pop_lone_marked_past_a_held_claim_against_a_thief() {
+        for start in [0, u64::from(u32::MAX), REAL_MASK] {
+            loom::model(move || {
+                let queue = Queue::at(start, false);
+                let mut owner = queue.owner();
+                assert!(matches!(owner.push(0), Push::Pushed(1)));
+                let claim = queue.hold_claim(1);
+                assert!(matches!(owner.push_marked(1), Push::Pushed(_)));
+                let thief = thread::spawn(move || {
+                    let mut seen = queue.finish_claim(claim);
+                    assert_eq!(seen, [0]);
+                    seen.extend(steal_once(&queue));
+                    seen
+                });
+
+                let mut seen: Vec<_> = owner.pop_lone_marked().into_iter().collect();
+                assert!(matches!(owner.push(2), Push::Pushed(_)));
+                let stolen = thief.join().unwrap();
+                assert!(!stolen.contains(&2));
+                seen.extend(stolen);
+                seen.extend(drain(&mut owner));
+                seen.sort_unstable();
+                assert_eq!(seen, [0, 1, 2]);
+                assert!(owner.is_empty());
+            });
+        }
     }
 
     /// An empty batch, as a take of a single runnable from the global queue

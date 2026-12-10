@@ -10,9 +10,9 @@
 //!
 //! [`Idle`] decides whether to wake a pool worker, and which one, on a kick
 //! through [`Idle::kick`] and on a push into the global queue through
-//! [`Idle::notify_global`]. A successful claim clears that worker's idle bit
-//! and transfers a reserved search count, then unparks the worker through the
-//! [`Unparker`] of its word that [`Idle`] holds.
+//! [`Idle::notify_global`] or [`Idle::notify_global_n`]. A successful claim
+//! clears that worker's idle bit and transfers a reserved search count, then
+//! unparks the worker through the [`Unparker`] of its word that [`Idle`] holds.
 //!
 //! The unpark advances the sequence of the worker's futex word, which its next
 //! wait compares against, and wakes an armed worker unless another
@@ -56,13 +56,14 @@
 //!
 //! A push into the global queue fences and claims the lowest published worker,
 //! even while another worker searches, so a burst of spawns wakes a worker per
-//! push while idle bits remain. A kick is a push into a worker's own run queue
-//! that leaves it holding [`KICK`] or more runnables. A kick tries to wake a
-//! worker only while the search count is zero. A lone runnable kicks no one,
-//! though a worker that searches, or looks before it parks, can steal it if a
-//! spawn queued it (see [`super::pool`]). A look treats any other lone
-//! runnable as no work, so it takes no count for it, and the worker parks as
-//! if nothing were queued.
+//! push while idle bits remain. A pair of spawns claims up to two workers
+//! behind one fence ([`Idle::notify_global_n`]). A kick is a push into a
+//! worker's own run queue that leaves it holding [`KICK`] or more runnables. A
+//! kick tries to wake a worker only while the search count is zero. A lone
+//! runnable kicks no one, though a worker that searches, or looks before it
+//! parks, can steal it if a spawn queued it (see [`super::pool`]). A look
+//! treats any other lone runnable as no work, so it takes no count for it, and
+//! the worker parks as if nothing were queued.
 //!
 //! The holder of a count finds the backlog or hands the duty on when it returns
 //! the count, and further kicks are suppressed while that count is held. A wake
@@ -286,6 +287,14 @@ impl Idle {
     /// The claimed worker inherits a count, as with [`Self::kick`]. The caller
     /// has published the push.
     pub fn notify_global(&self) {
+        self.notify_global_n(1);
+    }
+
+    /// Wake up to `count` parked workers for a push into the global queue,
+    /// as [`Self::notify_global`] wakes one, behind a single fence. Stops at
+    /// the first attempt that finds no idle bit to claim. Each claimed worker
+    /// inherits a count. The caller has published the push.
+    pub fn notify_global_n(&self, count: usize) {
         // Pairs with the fence in `Searcher::prepare_park`, which a worker puts
         // between publishing its bit and its last look. Either the loads in
         // `Self::notify_global_fenced` see the bit, or that look sees the
@@ -293,20 +302,24 @@ impl Idle {
         // other's store, so the loads that follow need no ordering of their
         // own.
         fence(Ordering::SeqCst);
-        self.notify_global_fenced(&self.unparkers);
+        for _ in 0..count {
+            if !self.notify_global_fenced(&self.unparkers) {
+                break;
+            }
+        }
     }
 
-    /// The wake of [`Self::notify_global`] after its fence, through `targets`,
-    /// the workers' unparkers in worker order. The caller has published the
-    /// push and fenced.
-    fn notify_global_fenced(&self, targets: &[Unparker]) {
+    /// One wake of [`Self::notify_global_n`] after its fence, through
+    /// `targets`, the workers' unparkers in worker order. The caller has
+    /// published the push and fenced. Returns whether it claimed a worker.
+    fn notify_global_fenced(&self, targets: &[Unparker]) -> bool {
         loop {
             // The caller's fence orders this load, and the reservation reaches
             // the claimed worker through the claim's release, so both are
             // relaxed, as in `kick_fenced`.
             let idle = self.set.load(Ordering::Relaxed);
             if idle == 0 {
-                return;
+                return false;
             }
 
             // Reserve a count for the worker to wake. Unlike a kick, a push
@@ -317,13 +330,13 @@ impl Idle {
 
             // A claimed worker wakes holding the reserved count.
             if self.claim(idle, targets) {
-                return;
+                return true;
             }
 
             // No bit was left to claim. Return the count, as `kick_fenced`
             // does.
             if !self.undo_claim() {
-                return;
+                return false;
             }
         }
     }
@@ -616,7 +629,7 @@ impl<'a> Searcher<'a> {
         let last =
             mem::take(&mut self.searching) && idle.searching.fetch_sub(1, Ordering::Relaxed) == 1;
 
-        // Pairs with the fences in `Idle::notify_global`, `Idle::kick`, and
+        // Pairs with the fences in `Idle::notify_global_n`, `Idle::kick`, and
         // `Idle::undo_claim`. Either the loads after their fence see the bit
         // published above, or the look below sees what they published: the
         // global queue's length, a run queue's tail, or the return of a count.
@@ -921,6 +934,44 @@ pub mod tests {
             })
             .collect();
         (pool, parts)
+    }
+
+    /// A pair pushed into the global queue claims two of three parked
+    /// workers, each inheriting one count, and leaves the third parked.
+    #[test]
+    fn test_global_pair_wakes_two_parked_workers() {
+        let pool = pool(4);
+        let set = Tasks::new(1);
+        let readies: Vec<_> = (1..4).map(|index| ready(&pool, index)).collect();
+        let mut peers: Vec<_> = (1..4).map(|index| Searcher::new(&pool, index)).collect();
+        for (peer, queue) in peers.iter_mut().zip(&readies) {
+            assert_eq!(peer.prepare_park(queue), Park::Wait);
+        }
+
+        let (first_task, first) = task(&set);
+        let (second_task, second) = task(&set);
+        pool.inject_pair(first, second);
+        assert_eq!(pool.idle().search_count(), 2);
+        assert!(notified(&pool, 1));
+        assert!(notified(&pool, 2));
+        assert!(pool.idle().is_idle(3));
+        assert!(!notified(&pool, 3));
+
+        pool.close();
+        for peer in &mut peers[..2] {
+            peer.finish_park();
+            peer.leave_search();
+        }
+
+        // The last of their counts kicks the remaining parked worker, even
+        // with the queue closed.
+        assert!(notified(&pool, 3));
+        assert_eq!(pool.idle().search_count(), 1);
+        peers[2].finish_park();
+        peers[2].leave_search();
+        assert_eq!(pool.idle().search_count(), 0);
+        first_task.clear();
+        second_task.clear();
     }
 
     /// A steal publishes what it takes in the thief's run queue unmarked, so a

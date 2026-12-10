@@ -783,6 +783,252 @@ impl Wake for RootWaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "loom"))]
+    use crate::iouring::sched::{
+        pool::{Origin, Placed},
+        task::{AfterPoll, Runnable, Task, tests::task_of, with_root_poll},
+        tasks::Tasks,
+    };
+
+    /// A poll's second spawn takes back its first and pushes both into the
+    /// global queue, and later spawns of the poll go there alone. A wake
+    /// queued after the first spawn, beside it or after a thief took it,
+    /// keeps the second spawn from taking back anything. Every task or root
+    /// poll starts with a fresh record, so its first spawn stays local again,
+    /// and a root poll that unwinds puts back the record it replaced, so the
+    /// spawns after it are outside any poll.
+    #[test]
+    #[cfg(not(feature = "loom"))]
+    fn test_burst_export_and_poll_reset() {
+        let (pool, parkers) = Pool::new(2);
+        let pool = Arc::new(pool);
+        let tasks = Arc::new(Tasks::new(1));
+        let local = Rc::new(RefCell::new(
+            Local::new(&parkers[0], 64, 1, Some((0, pool.clone(), tasks.id()))).unwrap(),
+        ));
+        let _scope = Scope::install(local.clone());
+        let spawn = {
+            let (pool, tasks) = (pool.clone(), tasks.clone());
+            move || {
+                let (task, runnable) =
+                    Task::new(std::future::pending::<()>(), &tasks, Arc::downgrade(&pool));
+                runnable.spawn();
+                task
+            }
+        };
+        let local_len = || Local::with_current(|local| local.unwrap().ready().len());
+        let take_global = || pool.take(local.borrow_mut().ready_mut()).unwrap();
+        let take_local = || local.borrow_mut().ready_mut().pop().unwrap();
+
+        // The root's first spawn stays local, and its second takes it back.
+        let (first, second, third) = with_root_poll(|| {
+            let first = spawn();
+            assert_eq!(local_len(), 1);
+            assert!(!pool.has_global());
+            let second = spawn();
+            let third = spawn();
+            assert_eq!(local_len(), 0);
+            (first, second, third)
+        });
+        for task in [first, second, third] {
+            let runnable = take_global();
+            assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+            assert_eq!(local_len(), 0);
+            runnable.discard();
+            task.clear();
+        }
+
+        // A wake queued after a thief took the first spawn leaves a lone
+        // runnable, which the second spawn must not take back, so that spawn
+        // goes to the global queue alone.
+        let mut thief = pool.queue(1).owner();
+        with_root_poll(|| {
+            let first = spawn();
+            assert_eq!(pool.queue(0).steal_into(&mut thief), 1);
+            let (woken, wake) =
+                Task::new(std::future::pending::<()>(), &tasks, Arc::downgrade(&pool));
+            {
+                let mut local = local.borrow_mut();
+                let (ready, pool) = local.seat_for(tasks.id()).unwrap();
+                assert!(matches!(
+                    pool.place(ready, Origin::Wake, wake),
+                    Placed::Local
+                ));
+            }
+            let second = spawn();
+            assert_eq!(local_len(), 1);
+            let local_wake = take_local();
+            assert_eq!(task_of(&local_wake).as_ptr(), woken.as_ptr());
+            let global_spawn = take_global();
+            assert_eq!(task_of(&global_spawn).as_ptr(), second.as_ptr());
+            thief.pop().unwrap().discard();
+            local_wake.discard();
+            global_spawn.discard();
+            for task in [first, woken, second] {
+                task.clear();
+            }
+        });
+
+        // A wake queued beside the first spawn leaves it no longer alone, so
+        // the second spawn goes to the global queue alone and the first stays.
+        with_root_poll(|| {
+            let first = spawn();
+            let (woken, wake) =
+                Task::new(std::future::pending::<()>(), &tasks, Arc::downgrade(&pool));
+            {
+                let mut local = local.borrow_mut();
+                let (ready, pool) = local.seat_for(tasks.id()).unwrap();
+                assert!(matches!(
+                    pool.place(ready, Origin::Wake, wake),
+                    Placed::Local
+                ));
+            }
+            let second = spawn();
+            assert_eq!(local_len(), 2);
+            let global_spawn = take_global();
+            assert_eq!(task_of(&global_spawn).as_ptr(), second.as_ptr());
+            let local_spawn = take_local();
+            assert_eq!(task_of(&local_spawn).as_ptr(), first.as_ptr());
+            let local_wake = take_local();
+            assert_eq!(task_of(&local_wake).as_ptr(), woken.as_ptr());
+            for runnable in [global_spawn, local_spawn, local_wake] {
+                runnable.discard();
+            }
+            for task in [first, woken, second] {
+                task.clear();
+            }
+        });
+
+        // A root poll that unwinds after exporting a pair leaves no record
+        // behind. The next spawn is outside any poll and stays local in the
+        // empty run queue, and the one after it goes to the global queue
+        // alone, taking nothing back.
+        let exported = RefCell::new(Vec::new());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_root_poll(|| {
+                exported.borrow_mut().push(spawn());
+                exported.borrow_mut().push(spawn());
+                panic!("the root poll unwinds");
+            })
+        }));
+        assert!(unwound.is_err());
+        let outside = spawn();
+        assert_eq!(local_len(), 1);
+        let later = spawn();
+        assert_eq!(local_len(), 1);
+        for task in exported.into_inner().into_iter().chain([later]) {
+            let runnable = take_global();
+            assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+            runnable.discard();
+            task.clear();
+        }
+        let runnable = take_local();
+        assert_eq!(task_of(&runnable).as_ptr(), outside.as_ptr());
+        runnable.discard();
+        outside.clear();
+
+        // A runnable with a global pick starts one burst. Its final child is
+        // another runnable whose global pick must start a fresh poll. The
+        // next local pick must start fresh even after that poll has spawned
+        // its own lone candidate.
+        let (final_task, final_runnable) = Task::new(
+            {
+                let spawn = spawn.clone();
+                async move {
+                    let task = spawn();
+                    assert_eq!(local_len(), 1);
+                    task.clear();
+                }
+            },
+            &tasks,
+            Arc::downgrade(&pool),
+        );
+        let (local_task, local_runnable) = Task::new(
+            async move {
+                assert_eq!(local_len(), 0);
+                final_runnable.spawn();
+                assert_eq!(local_len(), 1);
+            },
+            &tasks,
+            Arc::downgrade(&pool),
+        );
+        let (middle_task, middle_runnable) = Task::new(
+            async move {
+                local_runnable.spawn();
+                assert_eq!(local_len(), 1);
+            },
+            &tasks,
+            Arc::downgrade(&pool),
+        );
+        let (burst_task, burst_runnable) = Task::new(
+            {
+                let pool = pool.clone();
+                async move {
+                    let first = spawn();
+                    let second = spawn();
+                    middle_runnable.spawn();
+                    assert_eq!(local_len(), 0);
+                    for task in [first, second] {
+                        let runnable = Local::with_current(|local| {
+                            pool.take(local.unwrap().ready_mut()).unwrap()
+                        });
+                        assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+                        runnable.discard();
+                        task.clear();
+                    }
+                }
+            },
+            &tasks,
+            Arc::downgrade(&pool),
+        );
+
+        pool.inject(burst_runnable);
+        let poll = |runnable: Runnable, task: Task| {
+            assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+            assert!(matches!(runnable.poll(tasks.id()), AfterPoll::Retire(_)));
+        };
+        poll(take_global(), burst_task);
+        poll(take_global(), middle_task);
+        poll(take_local(), local_task);
+        poll(take_local(), final_task);
+        take_local().discard();
+        assert_eq!(local_len(), 0);
+        assert!(!pool.has_global());
+    }
+
+    /// In a pool of one worker, every spawn of a poll stays in the worker's
+    /// run queue, since no other worker could take it from the global queue
+    /// sooner.
+    #[test]
+    #[cfg(not(feature = "loom"))]
+    fn test_one_worker_pool_keeps_every_spawn_of_a_poll_local() {
+        let (pool, parkers) = Pool::new(1);
+        let pool = Arc::new(pool);
+        let tasks = Arc::new(Tasks::new(1));
+        let local = Rc::new(RefCell::new(
+            Local::new(&parkers[0], 64, 1, Some((0, pool.clone(), tasks.id()))).unwrap(),
+        ));
+        let _scope = Scope::install(local.clone());
+
+        let spawned: Vec<Task> = with_root_poll(|| {
+            (0..3)
+                .map(|_| {
+                    let (task, runnable) =
+                        Task::new(std::future::pending::<()>(), &tasks, Arc::downgrade(&pool));
+                    runnable.spawn();
+                    task
+                })
+                .collect()
+        });
+        assert_eq!(local.borrow().ready().len(), 3);
+        assert!(!pool.has_global());
+        for task in spawned {
+            let runnable = local.borrow_mut().ready_mut().pop().unwrap();
+            assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+            runnable.discard();
+            task.clear();
+        }
+    }
 
     impl Local {
         /// The io_uring ring's owner. Panics once it was taken.

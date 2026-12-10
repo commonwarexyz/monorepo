@@ -74,13 +74,16 @@
 //! the pool's global queue, where any worker can take it. A wake during a poll
 //! leaves the requeue to the poller, on the poller's worker. A new task's first
 //! runnable stays on a spawning worker that meets the same condition and either
-//! has nothing else queued or is its pool's only worker. A runnable queued on a
-//! worker can still move before it runs. An overflow of that worker's run queue
-//! can send it to the global queue, and another worker can steal it.
+//! is its pool's only worker or has nothing else queued, for the first spawn of
+//! a poll or one outside any poll. A poll's second spawn takes the first back
+//! if it is still queued alone and pushes both into the global queue, and the
+//! poll's later spawns go there too (see [`Pool::place`]). A runnable queued on
+//! a worker can still move before it runs. An overflow of that worker's run
+//! queue can send it to the global queue, and another worker can steal it.
 
 use super::{
     local::Local,
-    pool::{Origin, Pool},
+    pool::{Origin, Placed, Pool},
     sync::UnsafeCell,
     tasks::{Links, Tasks},
 };
@@ -114,14 +117,14 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
         loom::thread_local! {
-            /// The task this thread is polling, and whether that poll has woken
-            /// its own task by reference.
+            /// The task this thread is polling, whether that poll has woken its
+            /// own task by reference, and what it has spawned.
             static POLLING: Polling = Polling::new();
         }
     } else {
         thread_local! {
-            /// The task this thread is polling, and whether that poll has woken
-            /// its own task by reference.
+            /// The task this thread is polling, whether that poll has woken its
+            /// own task by reference, and what it has spawned.
             static POLLING: Polling = const { Polling::new() };
         }
     }
@@ -132,7 +135,7 @@ cfg_if::cfg_if! {
 ///
 /// [`Runnable::poll`] installs this record for the innermost poll attempt on
 /// the thread. Only that thread reads and writes it. A wake by reference that
-/// finds its own task here sets [`Self::woken`]. The lifecycle stays `RUNNING`
+/// finds its own task here sets [`SELF_WAKE`]. The lifecycle stays `RUNNING`
 /// or `NOTIFIED`, depending on whether a wake through the state came first. If
 /// the poll returns pending and teardown has not cleared the task,
 /// [`State::finish_pending`] hands back the runnable as it does for a wake
@@ -142,6 +145,11 @@ cfg_if::cfg_if! {
 /// Wakes by value, wakes from another thread, and wakes of tasks other than the
 /// one in the record go through the state. This includes a wake of the outer
 /// task while a nested poll holds the record.
+///
+/// The record also tracks the spawns of the poll that placement can keep on a
+/// pool worker (see [`Pool::place`]). The pinned root's poll installs a record
+/// of its own through [`with_root_poll`], with no task, so its spawns are
+/// tracked as well. Starting a record clears both, with no run queue access.
 ///
 /// The record covers the future's poll, destructors that run inside it, and
 /// destruction of a panic payload caught at the poll boundary. [`Restore`]
@@ -159,11 +167,51 @@ cfg_if::cfg_if! {
 /// reference release. For example, a poll can still miss a racing abort after
 /// waking itself. If the task runs again, the next poll acquires the abort's
 /// publication through the state.
-struct Polling {
-    /// Header of the task whose poll is running on this thread.
+pub(super) struct Polling {
+    /// Header of the task whose poll is running on this thread, null for the
+    /// pinned root's poll or no poll.
     task: cell::Cell<*const Header>,
-    /// Whether that poll woke its own task by reference on this thread.
-    woken: cell::Cell<bool>,
+    /// The poll's [`SELF_WAKE`], [`ROOT_POLL`], [`LONE_SPAWN`] and
+    /// [`BURST_SPAWN`] flags.
+    flags: cell::Cell<u8>,
+}
+
+/// The poll woke its own task by reference.
+const SELF_WAKE: u8 = 1 << 0;
+/// The record belongs to the pinned root's poll, which has no task.
+const ROOT_POLL: u8 = 1 << 1;
+/// The poll's first spawn was queued alone and marked in the worker's run
+/// queue, so the poll's next spawn tries to take it back. A thief may have
+/// taken it, or a wake may have queued another runnable beside it, since.
+/// [`Owner::pop_lone_marked`] finds either, since only the worker pushes into
+/// its run queue, no push of the poll but the first is marked, and every
+/// later tail store clears the mark.
+///
+/// [`Owner::pop_lone_marked`]: super::queue::Owner::pop_lone_marked
+const LONE_SPAWN: u8 = 1 << 2;
+/// The poll has spawned, and its next spawn goes to the global queue alone.
+const BURST_SPAWN: u8 = 1 << 3;
+/// Both spawn flags. At most one of them is set.
+const SPAWN_MASK: u8 = LONE_SPAWN | BURST_SPAWN;
+
+/// What the poll that delivers a spawn on a pool worker spawned before it.
+pub(super) enum SpawnPlacement {
+    /// No task or root poll runs on this thread.
+    OutsidePoll,
+    /// This is the poll's first spawn.
+    First,
+    /// The poll's first spawn was queued alone and marked in the run queue
+    /// and may still be there.
+    Lone,
+    /// Anything else: the poll's next spawns go to the global queue alone.
+    Burst,
+}
+
+/// Poll the pinned root through `poll` under a fresh record, which tracks
+/// the root's spawns as a task poll's record tracks its task's.
+pub fn with_root_poll<T>(poll: impl FnOnce() -> T) -> T {
+    let _polling = Polling::replace(ptr::null(), ROOT_POLL);
+    poll()
 }
 
 impl Polling {
@@ -171,7 +219,7 @@ impl Polling {
     const fn new() -> Self {
         Self {
             task: cell::Cell::new(ptr::null()),
-            woken: cell::Cell::new(false),
+            flags: cell::Cell::new(0),
         }
     }
 
@@ -180,10 +228,53 @@ impl Polling {
     /// poll's record. [`Restore::leave`] ends it for a poll that returned.
     #[inline]
     fn enter(task: NonNull<Header>) -> Restore {
+        Self::replace(task.as_ptr(), 0)
+    }
+
+    /// Start a record for a poll of `task`, null for the pinned root, with
+    /// `flags`, as [`Self::enter`] does.
+    #[inline]
+    fn replace(task: *const Header, flags: u8) -> Restore {
         POLLING.with(|polling| Restore {
-            task: polling.task.replace(task.as_ptr()),
-            woken: polling.woken.replace(false),
+            task: polling.task.replace(task),
+            flags: polling.flags.replace(flags),
         })
+    }
+
+    /// Return what the current poll spawned before this spawn, and record that
+    /// it has spawned, so that its next spawn goes to the global queue unless
+    /// [`Self::remember_spawn_candidate`] follows.
+    pub(super) fn take_spawn_placement() -> SpawnPlacement {
+        POLLING
+            .try_with(|polling| {
+                let flags = polling.flags.get();
+                if flags & ROOT_POLL == 0 && polling.task.get().is_null() {
+                    return SpawnPlacement::OutsidePoll;
+                }
+                if flags & BURST_SPAWN != 0 {
+                    return SpawnPlacement::Burst;
+                }
+
+                polling.flags.set((flags & !SPAWN_MASK) | BURST_SPAWN);
+                if flags & LONE_SPAWN != 0 {
+                    SpawnPlacement::Lone
+                } else {
+                    SpawnPlacement::First
+                }
+            })
+            .unwrap_or(SpawnPlacement::OutsidePoll)
+    }
+
+    /// Record that the current poll's first spawn, as
+    /// [`Self::take_spawn_placement`] found it, is queued alone and marked in
+    /// the run queue, for the poll's next spawn to take back.
+    pub(super) fn remember_spawn_candidate() {
+        let _ = POLLING.try_with(|polling| {
+            let flags = polling.flags.get();
+            if flags & BURST_SPAWN != 0 {
+                polling.flags.set((flags & !SPAWN_MASK) | LONE_SPAWN);
+            }
+        });
     }
 
     /// Record a wake of `task` if this thread is polling it. Returns whether it
@@ -198,7 +289,7 @@ impl Polling {
             .try_with(|polling| {
                 let polled = ptr::eq(polling.task.get(), task.as_ptr());
                 if polled {
-                    polling.woken.set(true);
+                    polling.flags.set(polling.flags.get() | SELF_WAKE);
                 }
                 polled
             })
@@ -218,8 +309,8 @@ impl Polling {
 struct Restore {
     /// Header in the replaced record, null if the thread polled no task.
     task: *const Header,
-    /// Flag in the replaced record.
-    woken: bool,
+    /// Flags in the replaced record.
+    flags: u8,
 }
 
 impl Restore {
@@ -229,7 +320,7 @@ impl Restore {
     #[inline]
     fn leave(self) -> bool {
         // Dropping `self` afterwards restores the replaced record.
-        POLLING.with(|polling| polling.woken.get())
+        POLLING.with(|polling| polling.flags.get() & SELF_WAKE != 0)
     }
 }
 
@@ -241,7 +332,7 @@ impl Drop for Restore {
         // passed over.
         let _ = POLLING.try_with(|polling| {
             polling.task.set(self.task);
-            polling.woken.set(self.woken);
+            polling.flags.set(self.flags);
         });
     }
 }
@@ -1008,15 +1099,12 @@ pub struct Runnable(
 impl Runnable {
     /// Deliver the runnable for `origin`, a new task's first or a woken task's.
     /// When the current worker belongs to the task's pool and is not closing,
-    /// [`Pool::place`] offers the runnable to its run queue: a woken runnable
-    /// is always admitted, a new task's first only when nothing else is queued
-    /// there or the pool has one worker. An admitted woken runnable is handed
-    /// to [`Pool::enqueue`], and an admitted first runnable to
-    /// [`Pool::enqueue_spawned`], where another worker may steal it at once.
-    /// Their documentation says where it ends up. Otherwise, or when refused,
-    /// it goes to the pool's global queue after the borrow, and the push wakes
-    /// a parked worker. The caller must hold no `Local` borrow, since delivery
-    /// can borrow the current worker.
+    /// [`Pool::place`] places the runnable in its run queue or hands it back,
+    /// with the poll's first spawn when a second spawn takes it back, as its
+    /// documentation describes. Otherwise, or when handed back, it goes to the
+    /// pool's global queue after the borrow, and the push wakes a parked
+    /// worker, or up to two for a pair. The caller must hold no `Local` borrow,
+    /// since delivery can borrow the current worker.
     #[inline]
     fn deliver(self, origin: Origin) {
         // Polls and destructors run without the local borrow, so a wake from
@@ -1024,17 +1112,26 @@ impl Runnable {
         // its wakes go to the global queue. Another worker runs them from
         // there, and once the queue has closed they are discarded.
         let owner = self.0.owner;
-        let refused =
+        let placed =
             Local::with_current(
                 |local| match local.and_then(|local| local.seat_for(owner)) {
-                    Some((ready, pool)) => pool.place(ready, origin, self).err(),
-                    None => Some(self),
+                    Some((ready, pool)) => pool.place(ready, origin, self),
+                    None => Placed::Global(self),
                 },
             );
 
         // Outside the borrow.
-        if let Some(runnable) = refused {
-            runnable.push_global();
+        match placed {
+            Placed::Local => {}
+            Placed::Global(runnable) => runnable.push_global(),
+            Placed::GlobalPair(first, second) => {
+                if let Some(pool) = second.0.pool.upgrade() {
+                    pool.inject_pair(first, second);
+                } else {
+                    first.discard();
+                    second.discard();
+                }
+            }
         }
     }
 
@@ -3274,6 +3371,50 @@ mod loom_tests {
     #[case::spinning(true)]
     fn test_foreign_push_racing_two_parks_is_never_lost(#[case] spin: bool) {
         foreign_pushes(2, 1, spin, Some(3));
+    }
+
+    /// A pair pushed from outside the pool racing two workers' parks is never
+    /// lost, and each runnable runs once. The pusher runs neither, so a lost
+    /// wake leaves both workers parked with work queued, which loom reports
+    /// as a deadlock.
+    #[test]
+    fn test_pair_racing_two_parks_is_never_lost() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let (pool, mut parkers) = pool(3);
+            parkers.remove(0);
+            let set = Arc::new(Tasks::new(3));
+            let completed = Arc::new(AtomicUsize::new(0));
+            let peers: Vec<_> = parkers
+                .into_iter()
+                .zip(1..)
+                .map(|(parker, index)| {
+                    let (pool, set, completed) = (pool.clone(), set.clone(), completed.clone());
+                    thread::spawn(move || {
+                        let mut ready = pool.queue(index).owner();
+                        work(
+                            &pool, &set, &mut ready, &parker, index, &completed, 2, false,
+                        );
+                    })
+                })
+                .collect();
+
+            let (first_task, first) = Task::new(async {}, &set, std::sync::Arc::downgrade(&pool));
+            let (second_task, second) = Task::new(async {}, &set, std::sync::Arc::downgrade(&pool));
+            assert!(set.insert(first_task.clone()).is_ok());
+            assert!(set.insert(second_task.clone()).is_ok());
+            pool.inject_pair(first, second);
+
+            for peer in peers {
+                peer.join().unwrap();
+            }
+            assert_eq!(completed.load(Ordering::Relaxed), 2);
+            assert_eq!(refs(&first_task.state), 1);
+            assert_eq!(refs(&second_task.state), 1);
+            assert_eq!(pool.idle().search_count(), 0);
+            assert!(!pool.has_global());
+        });
     }
 
     /// Successive pushes from outside the pool racing a worker's takes and park

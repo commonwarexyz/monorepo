@@ -1720,6 +1720,188 @@ fn test_blocking_parents_can_wait_for_ordinary_descendants() {
     });
 }
 
+/// Takes return the two runnables of a pair one at a time, so the second runs
+/// while the first, polled elsewhere, waits for it.
+///
+/// The root spawns two children with worker one parked, which pushes them into
+/// the global queue as a pair (see `test_burst_export_and_poll_reset` for
+/// the take-back itself). Whichever worker takes a child polls it alone, with
+/// nothing more of the pair in its run queue. The first child spins until the
+/// second has run, and the root's worker is free to run the second meanwhile.
+/// A take that moved both into one worker's run queue would leave the second
+/// behind the first, unmarked, where no other worker could take it.
+#[test]
+fn test_second_of_exported_pair_runs_while_first_waits() {
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let first_started = Arc::new(AtomicBool::new(false));
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let first = context.child("first").spawn({
+            let first_started = first_started.clone();
+            let second_ran = second_ran.clone();
+            move |_| async move {
+                first_started.store(true, Ordering::SeqCst);
+                let end = Instant::now() + Duration::from_secs(1);
+                while !second_ran.load(Ordering::SeqCst) && Instant::now() < end {
+                    std::hint::spin_loop();
+                }
+                second_ran.load(Ordering::SeqCst)
+            }
+        });
+        let second = context.child("second").spawn({
+            let second_ran = second_ran.clone();
+            move |_| async move {
+                second_ran.store(true, Ordering::SeqCst);
+            }
+        });
+        spin_until(
+            || first_started.load(Ordering::SeqCst) || second_ran.load(Ordering::SeqCst),
+            "a worker must start a child",
+        );
+
+        second.await.unwrap();
+        assert!(
+            first.await.unwrap(),
+            "the second child waited behind the first while a worker was free"
+        );
+    });
+}
+
+/// A poll's lone spawn moves to a worker that looks for work while the poll
+/// runs.
+///
+/// A spawn from outside the pool wakes worker one, which runs that task,
+/// searches, and stops before it publishes itself idle until the root has
+/// spawned. The root spawns one child and stays in its poll, so the child
+/// stays queued alone, marked, on worker zero, and worker one's look before
+/// it parks steals it.
+#[test]
+fn test_searching_peer_steals_lone_spawn_while_its_parent_polls() {
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let searching = Arc::new(AtomicBool::new(false));
+        let spawned = Arc::new(AtomicBool::new(false));
+        on_next_park(&pool, 1, ParkPoint::BeforeIdle, {
+            let (searching, spawned) = (searching.clone(), spawned.clone());
+            move || {
+                searching.store(true, Ordering::Release);
+                spin_until(|| spawned.load(Ordering::Acquire), "parent never spawned");
+            }
+        });
+
+        let spawner = context.child("trigger");
+        let trigger = thread::spawn(move || spawner.spawn(|_| async {}))
+            .join()
+            .unwrap();
+        spin_until(|| searching.load(Ordering::Acquire), "peer never searched");
+        let parent = thread::current().id();
+        let polled = Arc::new(AtomicBool::new(false));
+        let child = context.child("lone").spawn({
+            let polled = polled.clone();
+            move |_| async move {
+                polled.store(true, Ordering::Release);
+                thread::current().id()
+            }
+        });
+        assert!(!pool.has_global());
+        spawned.store(true, Ordering::Release);
+        spin_until(
+            || polled.load(Ordering::Acquire),
+            "peer left the lone spawn",
+        );
+        assert_ne!(child.await.unwrap(), parent);
+        trigger.await.unwrap();
+    });
+}
+
+/// A poll's lone spawn stays queued alone and marked on its spawner's worker
+/// and wakes no parked worker, so it waits for a search or for its spawner's
+/// poll to return.
+#[test]
+fn test_lone_spawn_waits_for_its_poll_to_return_with_a_parked_peer() {
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let notified = notifications(&pool.mailbox(1).unparker);
+        let child = context.child("lone").spawn(|_| async {});
+
+        // Worker one would find the child stealable if it looked, but nothing
+        // wakes it, so it stays published, and nothing went global.
+        assert!(pool.has_stealable(1));
+        assert!(!pool.has_global());
+        assert!(pool.idle().is_idle(1));
+        assert_eq!(pool.idle().search_count(), 0);
+        assert_eq!(notifications(&pool.mailbox(1).unparker), notified);
+
+        child.await.unwrap();
+    });
+}
+
+/// A pair of spawns wakes two parked workers, so its children start even
+/// while the first worker its push claims cannot run.
+///
+/// A spawn from outside the pool wakes worker one, which runs that task and
+/// is then held, published idle, just before it waits. The root spawns two
+/// children and stays in its poll. The pair's push claims worker one first,
+/// which keeps the count the claim brings until it is released, so no return
+/// of a count can hand the search on. Only the push's own wake of worker two
+/// can start the children.
+#[test]
+fn test_pair_wakes_a_second_worker_for_its_children() {
+    Runner::new(config().with_worker_threads(3)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let held = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        on_next_park(&pool, 1, ParkPoint::BeforeWait, {
+            let (held, released) = (held.clone(), released.clone());
+            move || {
+                held.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + TEST_TIMEOUT;
+                while !released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let spawner = context.child("trigger");
+        let trigger = thread::spawn(move || spawner.spawn(|_| async {}))
+            .join()
+            .unwrap();
+        spin_until(
+            || held.load(Ordering::SeqCst),
+            "worker one must reach its wait",
+        );
+        spin_until(
+            || is_waiting(&pool, 2) && pool.idle().search_count() == 0,
+            "worker two must wait",
+        );
+
+        let root = thread::current().id();
+        let started = Arc::new(AtomicUsize::new(0));
+        let children: Vec<_> = (0..2)
+            .map(|_| {
+                let started = started.clone();
+                context.child("child").spawn(move |_| async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    thread::current().id()
+                })
+            })
+            .collect();
+        spin_until(
+            || started.load(Ordering::SeqCst) == 2,
+            "the pair's second wake must start the children",
+        );
+        released.store(true, Ordering::SeqCst);
+
+        for child in children {
+            assert_ne!(child.await.unwrap(), root);
+        }
+        trigger.await.unwrap();
+    });
+}
+
 #[test]
 fn test_foreign_context_can_spawn_await_and_abort_ordinary_work() {
     let ordinary = thread::current().id();
@@ -3869,8 +4051,10 @@ fn test_foreign_tls_destructor_can_wake_after_current_key_destruction() {
 
 /// Tasks spread across the workers and complete.
 ///
-/// With one worker every task runs on the root's thread. With more, other
-/// workers take the queued work while the root holds worker zero.
+/// With one worker every task runs on the root's thread. With more, the root's
+/// second spawn takes its first back and pushes both into the global queue,
+/// and its later spawns go there too, so other workers take every task while
+/// the root holds worker zero.
 #[test]
 fn test_tasks_spread_across_workers_and_complete() {
     for count in [1, 2, 4] {
@@ -3890,12 +4074,12 @@ fn test_tasks_spread_across_workers_and_complete() {
                 }));
             }
 
-            // Other workers can take the local runnable and the global queue
-            // while the root holds worker zero.
+            // Other workers take every task from the global queue while the
+            // root holds worker zero.
             if count > 1 {
                 let deadline = Instant::now() + TEST_TIMEOUT;
 
-                while started.load(Ordering::SeqCst) < count * 3 - 1 {
+                while started.load(Ordering::SeqCst) < count * 3 {
                     assert!(
                         Instant::now() < deadline,
                         "globally queued tasks must start"
@@ -3915,9 +4099,7 @@ fn test_tasks_spread_across_workers_and_complete() {
             if count == 1 {
                 assert!(ids.iter().all(|id| *id == root));
             } else {
-                // A searching worker can take the first lone spawn too.
-                let elsewhere = ids.iter().filter(|id| **id != root).count();
-                assert!(elsewhere >= count * 3 - 1, "tasks must spread");
+                assert!(ids.iter().all(|id| *id != root), "tasks must spread");
             }
 
             state.set(1);
@@ -6059,13 +6241,9 @@ fn test_lone_runnable_behind_a_short_poll_stays_with_its_owner() {
 
 /// A spawner's burst runs in parallel with it, its first child included.
 ///
-/// With nothing else queued, the spawner's worker keeps the first child alone
-/// in its run queue and sends the others to the global queue. Worker one runs
-/// those and then steals the first child, which a spawn queued, while the
-/// spawner stays in its poll until every child has started. Worker one waits
-/// after its first turn until the burst is queued, since a steal of the first
-/// child before then can leave a later spawn alone in the spawner's run queue,
-/// where it wakes nobody.
+/// Worker one waits for the burst to be queued. It can then start every child
+/// while the spawner stays in its poll, including the first child exported
+/// along with the second.
 #[test]
 fn test_spawn_burst_children_are_stealable_at_once() {
     /// Tasks the spawner spawns in one poll.
