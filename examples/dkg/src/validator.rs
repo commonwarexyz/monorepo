@@ -30,7 +30,8 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Digested, bls12381::primitives::variant::MinSig, ed25519, sha256::Sha256,
+    ChaCha20Poly1305, Digested, Signer as _, bls12381::primitives::variant::MinSig, ed25519,
+    sha256::Sha256,
 };
 use commonware_glue::{
     dkg::{
@@ -54,7 +55,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Handle, Spawner, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_storage::{archive::prunable, translator::TwoCap};
 use commonware_stream::{
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZUsize, sequence::Unit};
@@ -100,16 +101,13 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let max_peers_per_set = authenticated::peer_set_limit(&network.participants, &local);
 
     let p2p_config = discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: node.signer.clone(),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        ),
+        Cups::<_, ChaCha20Poly1305>::new(Sake {
+            name: node.signer.public_key(),
+            signer: node.signer.clone(),
+            kem: sake::X25519,
+            synchrony_bound: Duration::from_secs(5),
+            max_handshake_age: Duration::from_secs(10),
+        }),
         &[NAMESPACE, b"_P2P"].concat(),
         node.listen,
         node.dial,
@@ -481,7 +479,7 @@ mod tests {
         types::{Round, View},
     };
     use commonware_cryptography::{
-        ChaCha20Poly1305, Hasher as _, Signer as _, bls12381::dkg::feldman_desmedt::deal,
+        ChaCha20Poly1305, Hasher as _, bls12381::dkg::feldman_desmedt::deal,
     };
     use commonware_glue::dkg::types::EpochOutcome;
     use commonware_runtime::{Runner as _, deterministic};
@@ -596,16 +594,13 @@ mod tests {
             // The probe carries the persisted floor.
             let address = SocketAddr::from(([127, 0, 0, 1], 3000));
             let p2p_config = discovery::Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(
-                    Sake {
-                        signer: signers[0].clone(),
-                        kem: sake::X25519,
-                        synchrony_bound: Duration::from_secs(5),
-                        max_handshake_age: Duration::from_secs(10),
-                        version: sake::Version::V1,
-                    },
-                    cups::Version::V1,
-                ),
+                Cups::<_, ChaCha20Poly1305>::new(Sake {
+                    name: signers[0].public_key(),
+                    signer: signers[0].clone(),
+                    kem: sake::X25519,
+                    synchrony_bound: Duration::from_secs(5),
+                    max_handshake_age: Duration::from_secs(10),
+                }),
                 NAMESPACE,
                 address,
                 address,

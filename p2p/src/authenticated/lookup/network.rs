@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD,
+        Keyed, MAX_PAYLOAD_OVERHEAD,
         channels::{self, Channels},
         max_size, router,
         stream::Config as StreamConfig,
@@ -43,9 +43,14 @@ where
     listener: listener::Updates,
 }
 
+#[expect(
+    private_bounds,
+    reason = "Keyed is a crate-internal bridge that only SakeCupsSuite and () implement"
+)]
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
     U::Name: PublicKey,
+    U::Suite: Keyed<U::Name>,
 {
     /// Create a new instance of an `authenticated` network.
     ///

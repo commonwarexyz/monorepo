@@ -57,7 +57,7 @@ mod tests {
     };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{
-        SakeCups, Upgrader,
+        SakeCups, SakeCupsSuite, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -76,16 +76,13 @@ mod tests {
     type Connection = (Sender, Receiver);
 
     fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PrivateKey, ChaCha20Poly1305>> {
-        let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(10),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        );
+        let handshake = Cups::<_, ChaCha20Poly1305>::new(Sake {
+            name: signer.public_key(),
+            signer,
+            kem: sake::X25519,
+            synchrony_bound: Duration::from_secs(10),
+            max_handshake_age: Duration::from_secs(10),
+        });
         Timeout::new(handshake, Duration::from_secs(10))
     }
 
@@ -107,12 +104,14 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async move {
+                            vec![SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1)]
+                        },
                         remote_stream,
                         remote_sink,
                     )
                     .await
-                    .map(|(peer, sender, receiver)| {
+                    .map(|(peer, _, sender, receiver)| {
                         assert_eq!(peer, expected);
                         (sender, receiver)
                     })
@@ -125,6 +124,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 remote_pk,
+                SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1),
                 local_stream,
                 local_sink,
             )

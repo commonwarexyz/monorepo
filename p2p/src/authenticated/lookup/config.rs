@@ -5,7 +5,7 @@ use commonware_stream::Upgrader;
 #[cfg(test)]
 use commonware_stream::{
     SakeCups,
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZU32, NZUsize};
@@ -212,16 +212,13 @@ impl<U: Upgrader> Config<U> {
 impl<C: Signer> Config<SakeCups<C, ChaCha20Poly1305>> {
     pub fn test(signer: C, listen: SocketAddr, max_message_size: u32) -> Self {
         let mut config = Self::local(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer,
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
-            ),
+            Cups::<_, ChaCha20Poly1305>::new(Sake {
+                name: signer.public_key(),
+                signer,
+                kem: sake::X25519,
+                synchrony_bound: Duration::from_secs(5),
+                max_handshake_age: Duration::from_secs(10),
+            }),
             b"test_namespace",
             listen,
             NZUsize!(32),

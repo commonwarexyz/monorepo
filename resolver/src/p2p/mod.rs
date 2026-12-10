@@ -273,7 +273,7 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_stream::{
-        cups::{self, Cups},
+        cups::Cups,
         sake::{self, Sake},
     };
     use commonware_utils::{
@@ -5076,16 +5076,13 @@ mod tests {
         let (mut network, mut oracle) = lookup::Network::new(
             context.child("network"),
             lookup::Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(
-                    Sake {
-                        signer,
-                        kem: sake::X25519,
-                        synchrony_bound: Duration::from_secs(5),
-                        max_handshake_age: Duration::from_secs(10),
-                        version: sake::Version::V1,
-                    },
-                    cups::Version::V1,
-                ),
+                Cups::<_, ChaCha20Poly1305>::new(Sake {
+                    name: signer.public_key(),
+                    signer,
+                    kem: sake::X25519,
+                    synchrony_bound: Duration::from_secs(5),
+                    max_handshake_age: Duration::from_secs(10),
+                }),
                 b"_COMMONWARE_RESOLVER_TEST",
                 listen,
                 NZUsize!(2),

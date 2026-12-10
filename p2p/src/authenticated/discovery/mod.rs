@@ -211,16 +211,13 @@
 //! const MAX_MESSAGE_SIZE: u32 = 16 * 1_024; // 16KB
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let p2p_cfg = discovery::Config::local(
-//!     Cups::<_, ChaCha20Poly1305>::new(
-//!         Sake {
-//!             signer: signer.clone(),
-//!             kem: sake::X25519,
-//!             synchrony_bound: Duration::from_secs(5),
-//!             max_handshake_age: Duration::from_secs(10),
-//!             version: sake::Version::V1,
-//!         },
-//!         cups::Version::V1,
-//!     ),
+//!     Cups::<_, ChaCha20Poly1305>::new(Sake {
+//!         name: signer.public_key(),
+//!         signer: signer.clone(),
+//!         kem: sake::X25519,
+//!         synchrony_bound: Duration::from_secs(5),
+//!         max_handshake_age: Duration::from_secs(10),
+//!     }),
 //!     application_namespace,
 //!     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3000),
 //!     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000), // Use a specific dialable addr
@@ -268,6 +265,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
+    Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -282,6 +280,7 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
 }
 
+/// Gossip is verified under a peer's name, so the name must be the signer's public key.
 impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> S::Signature {
         self.signer.sign(namespace, message)
@@ -295,7 +294,10 @@ pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
 }
 
-impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
+impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
+where
+    H::Suite: Send,
+{
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::Name as Verifier>::Signature {
         self.handshake.sign(namespace, message)
     }

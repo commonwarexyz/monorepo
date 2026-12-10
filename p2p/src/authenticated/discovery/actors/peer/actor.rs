@@ -295,7 +295,7 @@ mod tests {
         telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
-        SakeCups, Upgrader as _,
+        SakeCups, SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -335,16 +335,13 @@ mod tests {
     }
 
     fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S, ChaCha20Poly1305>> {
-        let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(10),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        );
+        let handshake = Cups::<_, ChaCha20Poly1305>::new(Sake {
+            name: signer.public_key(),
+            signer,
+            kem: sake::X25519,
+            synchrony_bound: Duration::from_secs(10),
+            max_handshake_age: Duration::from_secs(10),
+        });
         Timeout::new(handshake, Duration::from_secs(10))
     }
 
@@ -374,7 +371,9 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async move {
+                            vec![SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1)]
+                        },
                         remote_stream,
                         remote_sink,
                     )
@@ -387,12 +386,13 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     public_keys[1].clone(),
+                    SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1),
                     local_stream,
                     local_sink,
                 )
                 .await
                 .unwrap();
-            let (authenticated, remote_sender, remote_receiver) = listener.await.unwrap();
+            let (authenticated, _, remote_sender, remote_receiver) = listener.await.unwrap();
             assert_eq!(authenticated, public_keys[0]);
 
             // Queue application data before startup so greeting ordering is exercised too.
@@ -505,12 +505,14 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1)]
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -523,6 +525,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1),
                     local_stream,
                     local_sink,
                 )
@@ -612,12 +615,14 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1)]
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -630,6 +635,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1),
                     local_stream,
                     local_sink,
                 )
@@ -726,12 +732,14 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1)]
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -744,6 +752,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1),
                     local_stream,
                     local_sink,
                 )
@@ -838,12 +847,14 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1)]
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -856,6 +867,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1),
                     local_stream,
                     local_sink,
                 )
@@ -985,12 +997,14 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1)]
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(_, sender, receiver)| (sender, receiver))
+                        .map(|(_, _, sender, receiver)| (sender, receiver))
                 }
             });
             let (mut local_sender, _local_receiver) = local_handshake
@@ -999,6 +1013,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1),
                     local_stream,
                     local_sink,
                 )

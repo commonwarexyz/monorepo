@@ -2700,6 +2700,7 @@ dependencies = [
  "futures",
  "rand 0.10.2",
  "rand_core 0.10.1",
+ "rstest",
  "thiserror 2.0.18",
 ]
 
@@ -2712,7 +2713,6 @@ dependencies = [
  "commonware-cryptography",
  "commonware-runtime",
  "commonware-stream",
- "commonware-utils",
  "futures",
  "libfuzzer-sys",
 ]

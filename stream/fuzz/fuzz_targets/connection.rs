@@ -1,9 +1,12 @@
 #![no_main]
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Signer,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake, X25519},
     utils::Timeout,
@@ -108,28 +111,22 @@ fn fuzz(input: FuzzInput) {
         let (dialer_sink, listener_stream) = mocks::Channel::init();
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
-        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: dialer_signer.clone(),
-                kem: X25519,
-                synchrony_bound,
-                max_handshake_age,
-                version: input.sake,
-            },
-            input.cups,
-        );
+        let suite = SakeCupsSuite::<PublicKey>::keyed(input.sake, input.cups);
+        let listener_suite = suite.clone();
+        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            dialer_signer.clone(),
+            X25519,
+            synchrony_bound,
+            max_handshake_age,
+        ));
         let dialer_handshake = Timeout::new(dialer_handshake, handshake_timeout);
 
-        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: listener_signer.clone(),
-                kem: X25519,
-                synchrony_bound,
-                max_handshake_age,
-                version: input.sake,
-            },
-            input.cups,
-        );
+        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            listener_signer.clone(),
+            X25519,
+            synchrony_bound,
+            max_handshake_age,
+        ));
         let listener_handshake = Timeout::new(listener_handshake, handshake_timeout);
 
         let listener_namespace = input.namespace.clone();
@@ -140,7 +137,7 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |_| async { true },
+                        |_| async move { vec![listener_suite] },
                         listener_stream,
                         listener_sink,
                     )
@@ -154,13 +151,14 @@ fn fuzz(input: FuzzInput) {
                 &input.namespace,
                 max_message_size,
                 listener_signer.public_key(),
+                suite,
                 dialer_stream,
                 dialer_sink,
             )
             .await
             .unwrap();
 
-        let (listener_peer, mut listener_sender, mut listener_receiver) =
+        let (listener_peer, _, mut listener_sender, mut listener_receiver) =
             listener_handle.await.unwrap().unwrap();
         assert_eq!(listener_peer, dialer_signer.public_key());
 
