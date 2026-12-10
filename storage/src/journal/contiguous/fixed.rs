@@ -1868,8 +1868,8 @@ pub struct Reader<'a, E: Context, A> {
 
 impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
     /// Split `positions` (strictly increasing and within the readable range) into maximal runs
-    /// stored in one blob, yielding each run's index range in `positions`, its blob, and the position
-    /// stored at the blob's first byte.
+    /// stored in one blob, yielding each run's index range in `positions`, its blob, and the
+    /// position stored at the blob's first byte.
     fn blob_runs<'p, P: Borrow<u64>>(
         &self,
         positions: &'p [P],

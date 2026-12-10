@@ -717,7 +717,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         }
     }
 
-    /// Validate a position to be read. It must lie within the readable range.
+    /// Validate a position to be read: must lie within `bounds`.
     const fn validate_readable(&self, position: u64) -> Result<(), Error> {
         if position >= self.bounds.end {
             return Err(Error::ItemOutOfRange(position));
@@ -863,7 +863,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     }
 
     /// Validate a batched-read request: non-empty `positions` must be strictly increasing and
-    /// fall within the readable range.
+    /// fall within `bounds`.
     fn validate_read_many(&self, positions: &[impl Borrow<u64>]) -> Result<(), Error> {
         let first_position = *positions[0].borrow();
         if first_position < self.bounds.start {

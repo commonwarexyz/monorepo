@@ -676,7 +676,7 @@ mod tests {
             reader.ack(3).unwrap();
             assert_eq!(reader.ack_floor(), 0);
 
-            // Ack 0. The floor advances to 5, consuming 1, 2, 3, 4.
+            // Ack 0 - floor should advance to 5 (consuming 1,2,3,4)
             reader.ack(0).unwrap();
             assert_eq!(reader.ack_floor(), 5);
             assert!(reader.is_empty());
@@ -740,7 +740,7 @@ mod tests {
             assert_eq!(reader.ack_floor(), 5);
             assert_eq!(acked_above_count(&reader), 2);
 
-            // Batch ack up to 9, consuming the acked_above entries.
+            // Now batch ack up to 9 - should consume the acked_above entries
             reader.ack_up_to(9).unwrap();
             assert_eq!(reader.ack_floor(), 9);
             assert_eq!(acked_above_count(&reader), 0);
@@ -767,7 +767,7 @@ mod tests {
             reader.ack(7).unwrap();
             assert_eq!(reader.ack_floor(), 0);
 
-            // Batch ack up to 5, coalescing with 5, 6, 7.
+            // Batch ack up to 5 - should coalesce with 5, 6, 7
             reader.ack_up_to(5).unwrap();
             assert_eq!(reader.ack_floor(), 8); // Consumed 5, 6, 7
         });
@@ -1071,7 +1071,7 @@ mod tests {
             reader.try_recv().await.unwrap();
             assert_eq!(reader.read_position(), 3);
 
-            // Resetting without an ack moves the read position back to 0.
+            // Reset without ack - should go back to 0
             reader.reset();
             assert_eq!(reader.read_position(), 0);
 
@@ -1109,7 +1109,7 @@ mod tests {
             reader.try_recv().await.unwrap();
             assert_eq!(reader.read_position(), 7);
 
-            // Resetting moves the read position back to the ack floor.
+            // Reset - should go back to ack floor
             reader.reset();
             assert_eq!(reader.read_position(), 5);
 
@@ -1155,7 +1155,7 @@ mod tests {
                 queue.sync().await.unwrap();
             }
 
-            // Second session: data persists.
+            // Second session - data should persist
             {
                 let (queue, mut reader) =
                     Queue::<_, Vec<u8>>::init(context.child("second"), cfg.clone())
@@ -1227,7 +1227,7 @@ mod tests {
             assert_eq!(reader.ack_floor(), 0);
             assert!(acked_above_count(&reader) > 0);
 
-            // Ack 0. The floor advances to 9, consuming all acked_above.
+            // Now ack 0 - floor should advance to 9, consuming all acked_above
             reader.ack(0).unwrap();
             assert_eq!(reader.ack_floor(), 9);
             assert_eq!(acked_above_count(&reader), 0);
