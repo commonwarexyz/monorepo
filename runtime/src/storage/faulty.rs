@@ -128,8 +128,9 @@ const DEFAULT_REOPEN_FLUSH_RATE: Probability = probability!(0.5);
 /// Configuration for deterministic storage fault injection and for the order in which storage
 /// mutations take effect.
 ///
-/// [Config::default] injects no faults, reorders pending mutations, and makes a dropped open's
-/// unsynced mutations durable on the next open half of the time, as the io_uring and Tokio
+/// Injected failures return [Error::Io] for every operation, including `sync`, `start_sync`, and
+/// `resize`. [Config::default] injects no faults, reorders pending mutations, and makes a dropped
+/// open's unsynced mutations durable on the next open half of the time, as the io_uring and Tokio
 /// backends may. Neither is a fault, so replacing the configuration with [Config::default] to
 /// clear faults keeps them.
 #[derive(Clone, Debug)]
@@ -149,10 +150,11 @@ pub struct Config {
     /// Failure and byte-retention configuration for `write_at` operations.
     pub write_rate: Option<WriteConfig>,
 
-    /// Failure rate for `sync` operations.
+    /// Failure rate for `sync` and `start_sync` operations. Injected failures return [Error::Io].
     pub sync_rate: Option<Probability>,
 
-    /// Failure and partial-failure configuration for `resize` operations.
+    /// Failure and partial-failure configuration for `resize` operations. Injected failures return
+    /// [Error::Io].
     pub resize_rate: Option<ResizeConfig>,
 
     /// Failure rate for `remove` operations.

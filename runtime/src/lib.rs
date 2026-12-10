@@ -814,7 +814,7 @@ stability_scope!(BETA {
         /// [`Error::PartitionCreationFailed`] if creating the partition directory fails,
         /// [`Error::BlobOpenFailed`] / [`Error::BlobResizeFailed`] / [`Error::BlobSyncFailed`]
         /// if opening or initializing the blob fails, or [`Error::Io`] for out-of-range name
-        /// lengths, header/metadata I/O errors, or injected faults.
+        /// lengths or header/metadata I/O errors.
         ///
         /// # Returns
         ///
@@ -1095,8 +1095,7 @@ stability_scope!(BETA {
     /// [`Error::BlobResizeFailed`] with the operating system's error. A [`Blob::sync`] or
     /// [`Blob::start_sync`] that the operating system fails returns [`Error::BlobSyncFailed`],
     /// and a write with [`WriteOptions::SYNC`] whose sync fails returns [`Error::BlobSyncFailed`]
-    /// or [`Error::Io`]. Fault injection in the deterministic runtime returns [`Error::Io`] for
-    /// injected failures, and operations that fail without an operating system error (such as
+    /// or [`Error::Io`]. Operations that fail without an operating system error (such as
     /// cancellation, a zero-progress write, or a closed worker) may return [`Error::ReadFailed`],
     /// [`Error::WriteFailed`], or [`Error::Closed`].
     ///
