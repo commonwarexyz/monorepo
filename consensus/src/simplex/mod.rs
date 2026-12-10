@@ -1046,12 +1046,18 @@ mod tests {
     //   test_for_all_fixtures!(callee, arg, level = "INFO"); // arg with a trace-level override
     //   test_for_all_fixtures!(callee, seeds = N);       // loops callee::<_, _, Elector>(seed, fixture, config)
     //   test_for_all_fixtures!(callee, level = "INFO");  // overrides the trace level
+    //   test_for_all_fixtures!(callee, partitions = [0, 1, ...], total = N, level = "INFO");
     macro_rules! test_for_all_fixtures {
         ($callee:ident) => {
             for_each_fixture!(test_for_all_fixtures!(@emit [test_traced] $callee [] []));
         };
         ($callee:ident, level = $level:literal) => {
             for_each_fixture!(test_for_all_fixtures!(@emit [test_traced($level)] $callee [] []));
+        };
+        ($callee:ident, partitions = [$($p:literal),+], total = $total:literal, level = $level:literal) => {
+            $(
+                for_each_fixture!(test_for_all_fixtures!(@emit_part [test_traced($level)] $callee $p $total));
+            )+
         };
         ($callee:ident, seeds = $n:expr) => {
             for_each_fixture!(test_for_all_fixtures!(@seeded $n, $callee));
@@ -1068,6 +1074,15 @@ mod tests {
                 #[$traced]
                 fn [<test_ $callee _ $suffix>]() {
                     $callee::<_, _, $elector $($generics)*>($fixture, $elector_config $($args)*);
+                }
+            }
+        };
+        (@emit_part [$traced:meta] $callee:ident $p:literal $total:literal, $suffix:ident, $elector:ty, $fixture:expr, $elector_config:expr) => {
+            paste::paste! {
+                #[test_group("slow")]
+                #[$traced]
+                fn [<test_ $callee _ $suffix _p $p>]() {
+                    $callee::<_, _, $elector>($fixture, $elector_config, $p, $total);
                 }
             }
         };
@@ -8615,17 +8630,23 @@ mod tests {
     }
 
     // The hailstorm run must be deterministic: two runs with identical inputs
-    // must produce identical audit state.
+    // must produce identical audit state. Run both executions concurrently so
+    // the determinism check does not double wall-clock time on multi-core runners.
     fn hailstorm<S, F, L>(fixture: F, elector: L)
     where
         S: Scheme<Sha256Digest, PublicKey = PublicKey>,
-        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
+        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy + Send,
         L: elector::Config<S>,
     {
-        assert_eq!(
-            run_hailstorm::<_, _, L>(0, 10, ViewDelta::new(15), elector.clone(), fixture,),
-            run_hailstorm::<_, _, L>(0, 10, ViewDelta::new(15), elector, fixture),
-        );
+        let elector_clone = elector.clone();
+        let (first, second) = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                run_hailstorm::<_, _, L>(0, 10, ViewDelta::new(15), elector_clone, fixture)
+            });
+            let first = run_hailstorm::<_, _, L>(0, 10, ViewDelta::new(15), elector, fixture);
+            (first, handle.join().unwrap())
+        });
+        assert_eq!(first, second);
     }
 
     test_for_all_fixtures!(hailstorm);
@@ -8633,29 +8654,13 @@ mod tests {
     #[test_group("slow")]
     #[test_traced]
     fn test_hailstorm_stable_leader_ed25519() {
-        assert_eq!(
-            run_hailstorm::<_, _, RoundRobin>(
-                0,
-                10,
-                ViewDelta::new(15),
-                RoundRobin::default().with_term(
-                    TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
-                    ViewDelta::new(0)
-                ),
-                ed25519::fixture
+        hailstorm::<_, _, RoundRobin>(
+            ed25519::fixture,
+            RoundRobin::default().with_term(
+                TermLength::new(NZU32!(3)),
+                Duration::from_secs(12),
+                ViewDelta::new(0),
             ),
-            run_hailstorm::<_, _, RoundRobin>(
-                0,
-                10,
-                ViewDelta::new(15),
-                RoundRobin::default().with_term(
-                    TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
-                    ViewDelta::new(0)
-                ),
-                ed25519::fixture
-            )
         );
     }
 
@@ -8738,12 +8743,35 @@ mod tests {
         campaign: TwinsCampaign,
         elector: L,
         link: Link,
-        mut fixture: F,
+        fixture: F,
     ) where
         S: Scheme<Sha256Digest, PublicKey = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
+        twins_campaign_partitioned(rng, campaign, elector, link, fixture, None);
+    }
+
+    fn twins_campaign_partitioned<S, F, L>(
+        rng: &mut impl CryptoRng,
+        campaign: TwinsCampaign,
+        elector: L,
+        link: Link,
+        mut fixture: F,
+        partition: Option<(usize, usize)>,
+    ) where
+        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
+        L: elector::Config<S>,
+    {
+        if let Some((part, total)) = partition {
+            assert!(total > 0, "partitions must be non-zero");
+            assert!(part < total, "partition must be < partitions");
+            assert!(
+                !campaign.handoffs,
+                "handoffs campaign asserts aggregate counts across all cases"
+            );
+        }
         let honest_handoffs = Arc::new(AtomicUsize::new(0));
         let twin_handoffs = Arc::new(AtomicUsize::new(0));
         let early_vote_series = Arc::new(Mutex::new(0u64));
@@ -8763,7 +8791,16 @@ mod tests {
             !cases.is_empty(),
             "twins campaign should generate at least one case"
         );
-        for case in cases {
+        // Derive every per-case RNG in full-campaign order before partitioning so each case runs
+        // with the exact same seed whether partitioned or not.
+        let cases: Vec<_> = cases
+            .into_iter()
+            .map(|case| (case, StdRng::from_rng(&mut *rng)))
+            .enumerate()
+            .filter(|(idx, _)| partition.is_none_or(|(part, total)| idx % total == part))
+            .map(|(_, entry)| entry)
+            .collect();
+        for (case, case_rng) in cases {
             let scenario = case.scenario.clone();
             let twin_indices = case.compromised;
             assert_eq!(
@@ -8783,7 +8820,7 @@ mod tests {
             let early_vote_series = early_vote_series.clone();
             let mut case_fixture =
                 |ctx: &mut deterministic::Context, ns: &[u8], n: u32| fixture(ctx, ns, n);
-            let rng: deterministic::BoxDynRng = Box::new(StdRng::from_rng(&mut *rng));
+            let rng: deterministic::BoxDynRng = Box::new(case_rng);
             let cfg = deterministic::Config::new().with_rng(rng);
             let executor = deterministic::Runner::new(cfg);
             executor.start(|mut context| async move {
@@ -9335,22 +9372,23 @@ mod tests {
         );
     }
 
-    fn twins<S, F, L>(fixture: F, elector: L)
+    fn twins<S, F, L>(fixture: F, elector: L, partition: usize, partitions: usize)
     where
         S: Scheme<Sha256Digest, PublicKey = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
-        twins_campaign::<_, _, L>(
+        twins_campaign_partitioned::<_, _, L>(
             &mut test_rng(),
             TWINS_CAMPAIGN,
             elector,
             TWINS_LINK,
             fixture,
+            Some((partition, partitions)),
         );
     }
 
-    test_for_all_fixtures!(twins, level = "INFO");
+    test_for_all_fixtures!(twins, partitions = [0, 1, 2, 3], total = 4, level = "INFO");
 
     #[test]
     fn test_viewport() {
