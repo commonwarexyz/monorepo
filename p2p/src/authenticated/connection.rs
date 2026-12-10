@@ -8,12 +8,12 @@ use super::{
 };
 use crate::Channel;
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Error as RuntimeError, Handle, IoBufs, RateLimiter, Spawner, Supervisor,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
+use commonware_utils::Array;
 use std::{collections::BTreeMap, future::Future, hash::Hash, vec::Drain};
 use thiserror::Error;
 use tracing::debug;
@@ -30,12 +30,12 @@ pub(crate) enum Error {
 }
 
 /// Counter label for the messages of one connection.
-pub(crate) trait Label<P>: Clone + Hash + Eq {
+pub(crate) trait Label<N>: Clone + Hash + Eq {
     /// Returns the label for data on `channel`.
-    fn data(peer: &P, channel: Channel) -> Self;
+    fn data(peer: &N, channel: Channel) -> Self;
 
     /// Returns the label for messages that fail to decode or name an unregistered channel.
-    fn invalid(peer: &P) -> Self;
+    fn invalid(peer: &N) -> Self;
 }
 
 /// Control channel of one connection.
@@ -54,8 +54,8 @@ pub(crate) trait Control {
 }
 
 /// Outbound queues, data send counters and the pending batch for one connection.
-pub(crate) struct Outbox<P: PublicKey, T: Control> {
-    peer: P,
+pub(crate) struct Outbox<N: Array, T: Control> {
+    peer: N,
 
     control: T,
     high: mailbox::UnreliableReceiver<relay::Message<EncodedData>>,
@@ -66,11 +66,11 @@ pub(crate) struct Outbox<P: PublicKey, T: Control> {
     size: usize,
 }
 
-impl<P: PublicKey, T: Control> Outbox<P, T> {
+impl<N: Array, T: Control> Outbox<N, T> {
     /// Creates an outbox that batches at most `size` payloads, with a send counter for each of
     /// `channels`.
-    pub(crate) fn new<L: Label<P>>(
-        peer: P,
+    pub(crate) fn new<L: Label<N>>(
+        peer: N,
         control: T,
         receivers: Receivers<EncodedData>,
         channels: impl Iterator<Item = Channel>,
@@ -167,18 +167,18 @@ impl<P: PublicKey, T: Control> Outbox<P, T> {
 }
 
 /// Inbound rate limiters, application senders and the invalid counter for one connection.
-pub(crate) struct Inbox<E: Clock, P: PublicKey> {
-    peer: P,
-    channels: BTreeMap<Channel, (Throttle<E>, mailbox::UnreliableSender<channels::Inbound<P>>)>,
+pub(crate) struct Inbox<E: Clock, N: Array> {
+    peer: N,
+    channels: BTreeMap<Channel, (Throttle<E>, mailbox::UnreliableSender<channels::Inbound<N>>)>,
     invalid: Counter,
 }
 
-impl<E: Clock + Supervisor, P: PublicKey> Inbox<E, P> {
+impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
     /// Creates a rate limiter for each registered channel.
-    pub(crate) fn new<L: Label<P>>(
+    pub(crate) fn new<L: Label<N>>(
         context: &E,
-        peer: P,
-        channels: Channels<P>,
+        peer: N,
+        channels: Channels<N>,
         received: &CounterFamily<L>,
         limited: &CounterFamily<L>,
     ) -> Self {

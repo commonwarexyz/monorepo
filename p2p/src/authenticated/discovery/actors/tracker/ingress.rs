@@ -26,14 +26,17 @@ use std::collections::VecDeque;
 #[derive(Debug)]
 pub enum Message<C: PublicKey> {
     /// Register a peer set at a given index.
-    Register { index: u64, peers: TrackedPeers<C> },
+    Register {
+        index: u64,
+        peers: TrackedPeers<Set<C>>,
+    },
 
     /// Fetch primary and secondary peers for a given ID.
     PeerSet {
         /// The index of the peer set to fetch.
         index: u64,
         /// One-shot channel to send the tracked peers.
-        responder: oneshot::Sender<Option<TrackedPeers<C>>>,
+        responder: oneshot::Sender<Option<TrackedPeers<Set<C>>>>,
     },
     /// Subscribe to notifications when new peer sets are added.
     Subscribe {
@@ -287,7 +290,7 @@ impl<C: PublicKey> Oracle<C> {
 
     /// The bounded channel capacities are derived from `max_peers_per_set`, so enforce the bound
     /// before enqueueing an update that would violate that sizing invariant.
-    fn assert_peer_set_size(&self, peers: &TrackedPeers<C>) {
+    fn assert_peer_set_size(&self, peers: &TrackedPeers<Set<C>>) {
         let peer_count = peer_set_size(
             peers.primary.iter(),
             peers.secondary.iter(),
@@ -304,7 +307,7 @@ impl<C: PublicKey> Oracle<C> {
 impl<C: PublicKey> crate::Provider for Oracle<C> {
     type Name = C;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::Name>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         let (responder, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::PeerSet {
             index: id,
@@ -326,7 +329,7 @@ impl<C: PublicKey> crate::Provider for Oracle<C> {
 impl<C: PublicKey> crate::Manager for Oracle<C> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Self::Name>> + Send,
+        R: Into<TrackedPeers<Set<Self::Name>>> + Send,
     {
         let peers = peers.into();
         self.assert_peer_set_size(&peers);

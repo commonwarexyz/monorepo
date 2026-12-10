@@ -13,7 +13,7 @@ use commonware_runtime::{
     deterministic::{self, Context},
 };
 use commonware_stream::{
-    cups::Cups,
+    cups::{self, Cups},
     sake::{self, Sake},
 };
 use commonware_utils::{
@@ -321,6 +321,12 @@ impl NetworkScheme for Lookup {
         mut context: Context,
         peer: &PeerCtx,
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
+        let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            sake::X25519,
+            sake::Version::V1,
+            cups::Version::V1,
+        );
+
         // Create the lookup config without bootstrappers, since addresses are registered directly
         let mut config = lookup::Config::recommended(
             Cups::<_, ChaCha20Poly1305>::new(
@@ -348,13 +354,17 @@ impl NetworkScheme for Lookup {
         let (mut network, mut oracle) =
             LookupNetwork::new(context.child("fuzzed_lookup_network"), config);
 
-        // For lookup, we must provide both public keys AND addresses
-        // (unlike discovery which finds addresses through the protocol)
+        // For lookup, we must provide public keys, addresses, and handshake suites
         let peer_list: Vec<_> = peer
             .topo
             .peers
             .iter()
-            .map(|p| (p.public_key.clone(), p.address.into()))
+            .map(|p| {
+                (
+                    p.public_key.clone(),
+                    (Address::from(p.address), suite.clone()),
+                )
+            })
             .collect();
 
         // Register multiple peer sets to seed the network
@@ -362,7 +372,8 @@ impl NetworkScheme for Lookup {
         for index in 0..peer.topo.tracked_peer_sets.get() {
             oracle.track(
                 index as u64,
-                Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
+                Map::<_, (Address, _)>::try_from(peer_list.clone())
+                    .expect("public keys are unique"),
             );
         }
 
@@ -398,12 +409,20 @@ impl NetworkScheme for Lookup {
         topo: &'a Topology,
         peer_ids: &'a [PeerId],
     ) {
-        // Lookup needs both public keys and addresses
-        let peer_list: Map<_, Address> = peer_ids
+        let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            sake::X25519,
+            sake::Version::V1,
+            cups::Version::V1,
+        );
+        // Lookup needs public keys, addresses, and handshake suites
+        let peer_list: Map<_, (Address, _)> = peer_ids
             .iter()
             .map(|&id| {
                 let p = &topo.peers[id as usize];
-                (p.public_key.clone(), p.address.into())
+                (
+                    p.public_key.clone(),
+                    (Address::from(p.address), suite.clone()),
+                )
             })
             .try_collect()
             .expect("public keys are unique");

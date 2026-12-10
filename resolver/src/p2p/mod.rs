@@ -273,7 +273,8 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_stream::{
-        cups::Cups,
+        SakeCupsSuite,
+        cups::{self, Cups},
         sake::{self, Sake},
     };
     use commonware_utils::{
@@ -5063,7 +5064,7 @@ mod tests {
         label: &'static str,
         signer: PrivateKey,
         listen: SocketAddr,
-        peers: Map<PublicKey, Address>,
+        peers: Map<PublicKey, (Address, SakeCupsSuite)>,
         consumer: C,
         producer: Pro,
     ) -> LookupPeer
@@ -5128,10 +5129,21 @@ mod tests {
             let requester_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 3000));
             let restarted_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 3002));
             let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 3001));
+            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                sake::X25519,
+                sake::Version::V1,
+                cups::Version::V1,
+            );
             let peers = |requester_addr| {
                 Map::try_from([
-                    (requester.public_key(), Address::Symmetric(requester_addr)),
-                    (server.public_key(), Address::Symmetric(server_addr)),
+                    (
+                        requester.public_key(),
+                        (Address::Symmetric(requester_addr), suite.clone()),
+                    ),
+                    (
+                        server.public_key(),
+                        (Address::Symmetric(server_addr), suite.clone()),
+                    ),
                 ])
                 .unwrap()
             };
