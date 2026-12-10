@@ -148,9 +148,10 @@
 //! Each turn polls a bounded batch of tasks and checks the root's wake flag,
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
 //! Deferred callbacks run between these phases. A turn observes its worker's
-//! word after the polls and before it checks any source of work. While the
+//! word after the polls and before it checks any source of work. A pool worker
+//! sizes its batches so that a turn lasts about [`BATCH_TIME`]. While the
 //! latest service pass left due sleeps, request deadlines, cancellations, or
-//! kernel task work behind, a pool worker ends its batch once it has polled for
+//! kernel task work behind, it also ends its batch once it has polled for
 //! [`BACKLOG_SLICE`] and its run queue has room. A pool worker's service also
 //! expires the due timers of a peer stalled in a long poll (see
 //! [`super::sched::timers`]).
@@ -255,7 +256,7 @@ use super::{
         timers::Sleep,
     },
     spinner::{Config as SpinnerConfig, Spinner},
-    wheel::MAX_TIMEOUT,
+    wheel::{InstantExt as _, MAX_TIMEOUT},
 };
 #[cfg(feature = "external")]
 use crate::Pacer;
@@ -309,6 +310,27 @@ use std::{
 /// Maximum task polls or mailbox messages processed before yielding to other work.
 const BATCH_SIZE: usize = 64;
 
+/// Time a pool worker aims to spend between two service passes, so its timers
+/// and I/O completions, served by those passes, wait about as long behind long
+/// polls as behind short ones.
+///
+/// A batch that polls its full size is timed from the service pass before it
+/// to the pass after it, by the time samples those passes take anyway, so it
+/// reads no clock of its own. Its time therefore includes the turn's service
+/// pass, root poll, messages and callbacks. The next batch's size is scaled so
+/// that a turn lasts about this long: it shrinks at once, grows at most
+/// twofold, and stays between one poll and [`BATCH_SIZE`]. Polls short enough
+/// to fill a batch within this time keep [`BATCH_SIZE`]. The size cannot tell
+/// the turn's other work from its polls, so while a turn's service pass or
+/// callbacks alone take about this long or more, the batch shrinks to a few
+/// polls, and to one once they take twice as long, which keeps the passes as
+/// close as that work allows. A batch that ends before its full size because
+/// the run queue emptied or the backlog slice ran out is not timed and leaves
+/// the size, while one whose last poll also used up the slice is timed. Nor is
+/// the first batch after an idle wait, which follows no pass: the wait leaves
+/// the time unread until the next pass, as it does for sleeps.
+const BATCH_TIME: Duration = Duration::from_micros(500);
+
 /// Polling time after which a pool worker whose latest service pass left work
 /// behind ends its batch of task polls.
 ///
@@ -327,16 +349,16 @@ const BATCH_SIZE: usize = 64;
 /// their registrations fire. Request deadlines and rescue of a peer's sleeps
 /// use their full expiry budgets without a separate fire cap.
 ///
-/// Between two passes the worker polls a batch of up to [`BATCH_SIZE`] tasks,
-/// so with long polls a full batch would hold each further budget back by that
-/// many polls. While the latest pass left work behind (see
+/// Between two passes the worker polls a batch paced to about [`BATCH_TIME`],
+/// so with long polls a batch would hold each further budget back by several
+/// of them. While the latest pass left work behind (see
 /// [`Worker::backlog`]), the worker also checks the time after each poll and
 /// ends the batch once this slice has passed and its run queue has room, so the
 /// next pass follows after about one slice and one poll, plus the root poll and
 /// callbacks of the turn. A pass into a full run queue could fire only one
 /// sleep, whose wake would overflow the queue. A budget's pass is short next to
 /// the slice, so tasks keep most of the worker while a backlog drains. A batch
-/// still ends earlier at [`BATCH_SIZE`] polls or an empty queue.
+/// still ends earlier at its paced size or at an empty queue.
 ///
 /// [`BUDGET`]: super::wheel::BUDGET
 const BACKLOG_SLICE: Duration = Duration::from_micros(50);
@@ -1180,7 +1202,7 @@ pub struct Worker {
     /// the kernel's task work at its budget. While set, the next polling batch
     /// also ends once it has polled for [`BACKLOG_SLICE`] and the run queue has
     /// room, so the remaining due timers get their next budgeted pass without
-    /// waiting for a full batch of long polls. A pool worker limits its own
+    /// waiting for a paced batch of long polls. A pool worker limits its own
     /// sleep fires to its run queue's room, with a cap of one when the queue is
     /// full. Refiles and request deadlines still draw from the full expiry
     /// budgets. Cleared by a pass that leaves none of these behind. A pass that
@@ -1190,6 +1212,8 @@ pub struct Worker {
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
+    /// The size of this worker's batches of task polls.
+    batches: Batches,
     /// This worker's share of the pending-operations gauge as last reported:
     /// the requests its driver tracked after its latest service pass or its
     /// closure.
@@ -1219,6 +1243,7 @@ impl Worker {
             parker,
             seen_seq: 0,
             backlog: false,
+            batches: Batches::new(),
             reported_pending: 0,
             finished: false,
         };
@@ -1602,16 +1627,19 @@ impl Worker {
     }
 
     /// Run a service pass (see [`Local::service`]), record whether it left a
-    /// backlog, report the requests still pending, and return whether kernel
-    /// service was deferred to an idle wait.
+    /// backlog, report the requests still pending, time the batch before it if
+    /// it polled its full size, and return whether kernel service was deferred
+    /// to an idle wait.
     fn service(&mut self, defer_kernel_service: bool) -> bool {
         let Service {
             kernel_deferred,
             behind,
             pending,
+            now,
         } = self.local.borrow_mut().service(defer_kernel_service);
         self.backlog = behind;
         self.report_pending(pending);
+        self.batches.pass(now);
         kernel_deferred
     }
 
@@ -1763,10 +1791,13 @@ impl Worker {
                 // budgeted passes keep pace however long each poll runs.
                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
-                for _ in 0..BATCH_SIZE {
+                let limit = self.batches.limit();
+                let mut polled = 0;
+                while polled < limit {
                     let Some(runnable) = self.next_runnable(shift) else {
                         break;
                     };
+                    polled += 1;
 
                     // User code can wake a backlog and wait for a peer to run it.
                     // Return the count so those wakes can kick a parked peer.
@@ -1797,6 +1828,10 @@ impl Worker {
                         break;
                     }
                 }
+
+                // The next pass times a batch that its limit ended, including
+                // one whose last poll also used up the backlog slice.
+                self.batches.end(polled, limit);
             }
 
             // The root has no runnable. Its flag also records notifications
@@ -1999,11 +2034,88 @@ impl Worker {
             // sleep created before the wait to be ahead. Marking the service
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them. The pick
-            // cadence forgets the wait as well.
+            // cadence forgets the wait as well, and the wait leaves the next
+            // batch untimed.
             self.local.borrow_mut().mark_clock_stale();
             if let Some(shift) = &mut shift {
                 shift.rest();
             }
+            self.batches.rest();
+        }
+    }
+}
+
+/// The size of a pool worker's batches of task polls, paced so that a turn
+/// lasts about [`BATCH_TIME`].
+struct Batches {
+    /// Task polls in the next batch.
+    size: usize,
+    /// When the latest service pass sampled the time, unless the worker waited
+    /// idle since, which would make the next batch read as long.
+    last_pass: Option<Instant>,
+    /// Whether a batch polled its full size since the latest pass, for the
+    /// next pass to time.
+    ended: bool,
+}
+
+impl Batches {
+    /// Full batches, until the first is timed.
+    const fn new() -> Self {
+        Self {
+            size: BATCH_SIZE,
+            last_pass: None,
+            ended: false,
+        }
+    }
+
+    /// Polls the next batch may make: its paced size.
+    #[inline]
+    const fn limit(&self) -> usize {
+        self.size
+    }
+
+    /// Record a batch that made `polled` polls of its `limit`. Only a batch
+    /// that its limit ended is timed: one that ended sooner because the run
+    /// queue emptied or the backlog slice ran out is not.
+    #[inline]
+    const fn end(&mut self, polled: usize, limit: usize) {
+        if polled == limit {
+            self.ended = true;
+        }
+    }
+
+    /// Record a service pass that sampled `now`, and time the batch before it
+    /// from the pass before that, if it polled its full size.
+    #[inline]
+    fn pass(&mut self, now: Instant) {
+        if mem::take(&mut self.ended)
+            && let Some(start) = self.last_pass
+        {
+            self.pace(now.nanos_since(start).max(1));
+        }
+        self.last_pass = Some(now);
+    }
+
+    /// Forget the latest pass after an idle wait, so the next batch is not
+    /// timed.
+    #[inline]
+    const fn rest(&mut self) {
+        self.last_pass = None;
+    }
+
+    /// Size the next batch from a full batch that took `elapsed` nanoseconds
+    /// from pass to pass, so that a turn lasts about [`BATCH_TIME`].
+    #[inline(never)]
+    fn pace(&mut self, elapsed: u64) {
+        // The size changes if the batch took longer than the target, or if it
+        // may grow. Otherwise it stays, without a division.
+        let target = BATCH_TIME.as_nanos() as u64;
+        if elapsed > target || self.size < BATCH_SIZE {
+            // Shrink at once, grow at most twofold, so a few short polls do
+            // not send a worker of long polls back to a full batch.
+            let polls = self.size as u64;
+            let next = ((polls * target + elapsed / 2) / elapsed).clamp(1, BATCH_SIZE as u64);
+            self.size = next.min(2 * polls) as usize;
         }
     }
 }

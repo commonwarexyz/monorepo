@@ -478,6 +478,7 @@ impl Local {
             kernel_deferred,
             behind,
             pending: self.pending_requests(),
+            now,
         }
     }
 
@@ -615,6 +616,8 @@ pub struct Service {
     /// Requests the driver still tracks after the pass, including queued ones,
     /// for the pending-operations gauge.
     pub pending: usize,
+    /// The time the pass sampled, which the worker also paces its batches by.
+    pub now: Instant,
 }
 
 /// What a turn finds once its messages and callbacks have run, which decides
