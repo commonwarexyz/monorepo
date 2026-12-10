@@ -77,7 +77,10 @@
 //! A take moves a share into the taking worker's run queue under one lock. The
 //! share is one runnable more than an even split between the workers, within
 //! the cap above, and that cap also bounds a take's work under the lock to half
-//! a run queue and one runnable more. The mirror is stored only under the lock,
+//! a run queue and one runnable more. Runnables a thief offered (see
+//! [Stealing](#stealing)) form a range that a share stops before, and a take
+//! in that range moves only the runnable the caller polls next. Ordinary
+//! shares resume after it. The mirror is stored only under the lock,
 //! so its stores follow the queue's own order. A take stores it after its
 //! pushes into the run queue, so a worker that reads the length a take left
 //! also sees the runnables it moved.
@@ -86,7 +89,8 @@
 //! push   lock, refuse if closed, append, store the length, unlock, fence,
 //!        wake
 //! take   load the length (zero: done), lock, move a share into the run queue,
-//!        store the length, unlock
+//!        or only one runnable in the offered range, store the length, unlock
+//! offer  as push, into the offered range
 //! close  lock, refuse later pushes, store zero, take the rest, unlock,
 //!        discard what was taken
 //! ```
@@ -98,7 +102,23 @@
 //! queues from a random starting point and stops at the first successful steal.
 //! It takes half of an unclaimed backlog, rounded down, when the destination
 //! has at least half its slots free. A lone runnable stays on its worker's
-//! queue. [`super::queue`] describes the claim and copy, and [`super::idle`]
+//! queue, a stolen one included, so only the thief can reach a runnable it
+//! took alone.
+//!
+//! The steal records what it moved in the thief's run queue as the stolen
+//! range, which lasts until the thief has popped each of those runnables.
+//! While any is left, the thief moves the runnables the steal left to the
+//! global queue ([`Pool::offer`]) before it runs a nonempty callback batch,
+//! and before it destroys its root
+//! when its drive loop ends on a failure or an unwind. There the other
+//! workers can take them, and the push wakes a parked worker if it claims
+//! one. Takes return offered runnables one at a time, so none waits in a
+//! taker's run queue behind another. A callback or a root destructor that
+//! waits for a task its worker stole therefore does not wait on that worker.
+//! A task's poll that waits for one does: the thief polls its run queue in
+//! order, and a forced global pick can poll an unrelated task first.
+//!
+//! [`super::queue`] describes the claim and copy, and [`super::idle`]
 //! describes the search cap and how a backlog wakes a worker.
 //!
 //! # Lifecycle
@@ -132,8 +152,9 @@
 //! closed queue refuses belongs to a task that teardown clears or already has
 //! cleared, and so does a runnable a worker discards from its own run queue. A
 //! worker still driving may steal from the run queue of one that is cleaning
-//! up. It polls what it took, or discards it in its own cleanup, before it
-//! reaches the barrier.
+//! up. It polls what it took, offers it to the global queue, or discards it in
+//! its own cleanup, before it reaches the barrier. An offer into a closed
+//! global queue discards it, since the task set closed first.
 //!
 //! On the runner's normal path the pool stops after the supervision tree is
 //! aborted, so the other workers destroy only cancelled tasks and the runner's
@@ -317,6 +338,41 @@ impl Pool {
     #[inline]
     pub fn inject(&self, runnable: Runnable) {
         self.inject_batch(iter::once(runnable));
+    }
+
+    /// Move the runnables that the last steal into a pool worker's run queue
+    /// `ready` published and that the worker has not popped yet (see
+    /// [`Ready::stolen`]) into the global queue under one lock, and wake a
+    /// parked worker, as [`Self::inject`] does, so any worker can take them.
+    /// Takes return them one at a time (see [`Global::push_offered`]), so each
+    /// stays reachable by any worker until its poll. Only the owner's pops
+    /// take from `ready`, so a runnable a thief's claim holds stays with that
+    /// thief. With none left, this takes no lock and wakes no worker. The
+    /// caller owns `ready` for a worker in this pool.
+    ///
+    /// May run with the worker's `Local` mutably borrowed, as
+    /// [`Self::enqueue`] may.
+    ///
+    /// [`Ready::stolen`]: super::queue::Owner::stolen
+    /// [`Global::push_offered`]: super::queues::Global::push_offered
+    #[cold]
+    pub fn offer(&self, ready: &mut Ready) {
+        if ready.stolen() == 0 {
+            return;
+        }
+        match self
+            .queues
+            .global()
+            .push_offered(iter::from_fn(|| ready.pop_stolen()))
+        {
+            Ok(()) => self.idle.notify_global(),
+            // Discarded after the lock is released.
+            Err(refused) => {
+                for runnable in refused {
+                    runnable.discard();
+                }
+            }
+        }
     }
 
     /// Queue `runnables` for any worker under one lock and wake a parked
@@ -753,7 +809,161 @@ pub mod tests {
         }
     }
 
-    /// A shift picks the global queue first every interval, its run queue
+    /// Queue `count` new tasks' runnables in worker `from`'s run queue
+    /// `source`, and steal half of them into `into`, worker `index`'s empty
+    /// run queue, which records them as its stolen range. Returns the tasks,
+    /// oldest first.
+    fn stage_stolen(
+        pool: &Pool,
+        set: &Tasks,
+        source: &mut Ready,
+        index: u32,
+        into: &mut Ready,
+        count: usize,
+    ) -> Vec<Task> {
+        let tasks: Vec<Task> = (0..count)
+            .map(|_| {
+                let (task, runnable) = task(set);
+                queue(source, runnable);
+                task
+            })
+            .collect();
+        assert!(pool.queues.steal(index, 0, into));
+        assert_eq!(into.stolen(), count / 2);
+        tasks
+    }
+
+    /// Take from the global queue into `ready` and check that the take
+    /// returns `first` and queues `queued` behind what `ready` held.
+    fn take_expecting(pool: &Pool, ready: &mut Ready, first: &Task, queued: usize) {
+        let before = ready.len();
+        let runnable = pool.take(ready).unwrap();
+        assert_eq!(task_of(&runnable).as_ptr(), first.as_ptr());
+        assert_eq!(ready.len(), before + queued);
+        runnable.discard();
+    }
+
+    /// An offer moves only the runnables a steal left, and takes share out
+    /// the runnables queued before them, stop at them, return each alone, and
+    /// share out the pushes after them again.
+    #[test]
+    fn test_take_returns_offered_runnables_one_at_a_time() {
+        let pool = pool(3);
+        let set = Tasks::new(1);
+        let (mut zero, mut one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
+        let earlier: Vec<Task> = (0..2).map(|_| push(&pool, &set)).collect();
+        let source = stage_stolen(&pool, &set, &mut one, 0, &mut zero, 6);
+        let (pushed, runnable) = task(&set);
+        queue(&mut zero, runnable);
+        pool.offer(&mut zero);
+        assert_eq!(zero.len(), 1);
+        let later: Vec<Task> = (0..4).map(|_| push(&pool, &set)).collect();
+
+        // Nine over three workers make a share of four, which stops at the two
+        // earlier runnables.
+        take_expecting(&pool, &mut two, &earlier[0], 1);
+        for task in &source[..3] {
+            take_expecting(&pool, &mut two, task, 0);
+        }
+
+        // Four later runnables over three workers share two.
+        take_expecting(&pool, &mut two, &later[0], 1);
+
+        for ready in [&mut zero, &mut one, &mut two] {
+            ready.discard();
+        }
+        pool.close();
+        for task in earlier.into_iter().chain(source).chain(later) {
+            task.clear();
+        }
+        pushed.clear();
+    }
+
+    /// A second offer while offered runnables remain extends their range over
+    /// the pushes between the two, so a take returns each of those alone too.
+    #[test]
+    fn test_offer_extends_the_range_over_pushes_between_offers() {
+        let pool = pool(3);
+        let set = Tasks::new(1);
+        let (mut zero, mut one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
+        let first = stage_stolen(&pool, &set, &mut one, 0, &mut zero, 2);
+        pool.offer(&mut zero);
+        let between = push(&pool, &set);
+        let mut more = stage_stolen(&pool, &set, &mut two, 0, &mut zero, 2);
+        pool.offer(&mut zero);
+        let after: Vec<Task> = (0..4).map(|_| push(&pool, &set)).collect();
+
+        // Each offered runnable and the push between them come alone, then
+        // four over three workers share two.
+        for task in [&first[0], &between, &more[0]] {
+            take_expecting(&pool, &mut zero, task, 0);
+        }
+        take_expecting(&pool, &mut zero, &after[0], 1);
+
+        for ready in [&mut zero, &mut one, &mut two] {
+            ready.discard();
+        }
+        pool.close();
+        more.extend(first);
+        for task in more.into_iter().chain(after).chain([between]) {
+            task.clear();
+        }
+    }
+
+    /// An offer into a closed global queue discards the runnables it moves
+    /// and wakes no worker.
+    #[test]
+    fn test_offer_into_a_closed_global_queue_discards_its_runnables() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let (mut zero, mut one) = (ready(&pool, 0), ready(&pool, 1));
+        let tasks = stage_stolen(&pool, &set, &mut one, 0, &mut zero, 4);
+        assert_eq!(refs(&tasks[0]), 2);
+        pool.close();
+        pool.offer(&mut zero);
+        assert!(zero.is_empty());
+        assert!(!pool.has_global());
+        for task in &tasks[..2] {
+            assert_eq!(refs(task), 1);
+        }
+        one.discard();
+        for task in tasks {
+            task.clear();
+        }
+    }
+
+    /// An offer leaves the stolen runnables a thief's claim holds to that thief
+    /// and moves only the rest.
+    #[test]
+    fn test_offer_leaves_a_held_claim_to_its_thief() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let (mut zero, mut one) = (ready(&pool, 0), ready(&pool, 1));
+        let tasks = stage_stolen(&pool, &set, &mut one, 0, &mut zero, 8);
+        let claim = pool.queue(0).hold_claim(2);
+        pool.offer(&mut zero);
+        assert!(zero.is_empty());
+
+        // The claim keeps the two oldest, and the global queue gets the other
+        // two, in order.
+        let claimed = pool.queue(0).finish_claim(claim);
+        for (runnable, task) in claimed.iter().zip(&tasks[..2]) {
+            assert_eq!(task_of(runnable).as_ptr(), task.as_ptr());
+        }
+        for task in &tasks[2..4] {
+            take_expecting(&pool, &mut one, task, 0);
+        }
+        assert!(!pool.has_global());
+
+        for runnable in claimed {
+            runnable.discard();
+        }
+        one.discard();
+        pool.close();
+        for task in tasks {
+            task.clear();
+        }
+    }
     /// otherwise, and the global queue when the run queue is empty and the
     /// mirror is not. A forced pick of an empty global queue falls back to the
     /// run queue.

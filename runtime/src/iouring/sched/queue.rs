@@ -273,6 +273,11 @@ pub struct Owner<T>(
     Arc<CachePadded<Inner<T>>>,
     /// Prevent sharing the owner while permitting it to move between threads.
     PhantomData<Cell<()>>,
+    /// One past the newest value the last steal into this queue published, as
+    /// a 55-bit count like `real`, until the owner's pops and other thieves'
+    /// claims pass it. The values before it are the stolen range (see
+    /// [`Owner::stolen`]).
+    Option<u64>,
 );
 
 /// Result of publishing a value into a queue.
@@ -362,7 +367,7 @@ impl<T> Queue<T> {
             !self.0.owned.swap(true, Ordering::AcqRel),
             "queue owner must be taken at most once"
         );
-        Owner(self.0.clone(), PhantomData)
+        Owner(self.0.clone(), PhantomData, None)
     }
 
     /// Whether a snapshot shows no claim and at least [`STEALABLE`] values.
@@ -413,9 +418,13 @@ impl<T> Queue<T> {
         }
 
         self.release_claim(first, count);
-        into.0
-            .tail
-            .store(tail.wrapping_add(count), Ordering::Release);
+        let end = tail.wrapping_add(count);
+        into.0.tail.store(end, Ordering::Release);
+
+        // Record every value now queued in `into` as the stolen range, ending
+        // at a count the destination's own pops and claims advance past,
+        // whatever they did since its head was loaded above.
+        into.2 = Some(real.wrapping_add(u64::from(end.wrapping_sub(real as u32))) & REAL_MASK);
         Widen::widen(count)
     }
 
@@ -507,6 +516,41 @@ impl<T> Owner<T> {
     /// Whether the owner has no available values.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// How many values of the last steal into this queue are still available
+    /// to the owner. A steal records every value queued once it publishes,
+    /// its own and any queued before it, as the stolen range. The owner's pops
+    /// and other thieves' claims take values in the range first, since they
+    /// are the oldest, and an overflow keeps them in the oldest half it
+    /// republishes. Forgets the range once they are all gone.
+    #[inline]
+    pub fn stolen(&mut self) -> usize {
+        let Some(end) = self.2 else {
+            return 0;
+        };
+        let (real, _) = unpack(self.0.head.load(Ordering::Acquire));
+        let tail = self.0.tail.load(Ordering::Relaxed);
+
+        // Counted over 55 bits, the distance cannot wrap back into range
+        // once `real` passes the end of the range.
+        let left = end.wrapping_sub(real) & REAL_MASK;
+        if left == 0 || left > u64::from(tail.wrapping_sub(real as u32)) {
+            self.2 = None;
+            return 0;
+        }
+        Widen::widen(left as u32)
+    }
+
+    /// Pop the oldest value while any value a steal left remains (see
+    /// [`Self::stolen`]). A thief's claim can take the last such value between
+    /// the check and the pop, which then takes the value after it.
+    #[must_use]
+    pub fn pop_stolen(&mut self) -> Option<T> {
+        if self.stolen() == 0 {
+            return None;
+        }
+        self.pop()
     }
 
     /// Publish a value, or hand back what a full queue cannot hold, as
@@ -733,6 +777,18 @@ impl<T> ExactSizeIterator for Overflow<'_, T> {}
 
 impl<T> Drop for Overflow<'_, T> {
     fn drop(&mut self) {
+        // The overflow moved `real` from `end - CAPACITY` to `end` and
+        // republished the oldest half after it, so values of the stolen range
+        // it kept moved by the capacity, and those in the newest half left
+        // with this batch.
+        if let Some(stolen) = self.owner.2 {
+            let left = (stolen as u32).wrapping_sub(self.end.wrapping_sub(CAPACITY as u32));
+            self.owner.2 = (left != 0 && left <= CAPACITY as u32).then(|| {
+                let start = stolen.wrapping_sub(u64::from(left));
+                start.wrapping_add((CAPACITY as u32 + left.min(HALF)).into()) & REAL_MASK
+            });
+        }
+
         // An unread value would leak, so an unexhausted overflow panics on
         // drop. During an unwind the values leak silently, since a second
         // panic would abort.
@@ -822,6 +878,18 @@ pub mod tests {
 
             self.release_claim(first, count);
             values
+        }
+    }
+
+    /// Stolen ranges set by a test in place of a steal.
+    impl<T> Owner<T> {
+        /// Record every value queued as the stolen range, as a steal into this
+        /// queue does once it publishes.
+        #[cfg(feature = "loom")]
+        pub(crate) fn treat_queued_as_stolen(&mut self) {
+            let (real, _) = unpack(self.0.head.load(Ordering::Acquire));
+            let tail = self.0.tail.load(Ordering::Relaxed);
+            self.2 = Some(real.wrapping_add(u64::from(tail.wrapping_sub(real as u32))) & REAL_MASK);
         }
     }
 
@@ -1036,6 +1104,90 @@ pub mod tests {
             let mut values = drain(&mut into);
             values.extend(drain(&mut owner));
             assert_eq!(values, (0..CAPACITY).collect::<Vec<_>>());
+        }
+    }
+
+    /// A steal records what it moves until the destination's pops and another
+    /// thief's claim have taken it, across a position wrap and a 55-bit wrap.
+    /// Values pushed after the steal are outside the stolen range.
+    #[test]
+    fn test_steal_records_what_it_moves_until_it_is_taken() {
+        let half = CAPACITY / 2;
+        for end in WRAPS {
+            let source = Queue::at(end - 7, false);
+            let destination = Queue::at(end - 3, false);
+            let mut owner = source.owner();
+            let mut into = destination.owner();
+            owner.push_batch(0..CAPACITY);
+            assert_eq!(into.stolen(), 0);
+            assert_eq!(source.steal_into(&mut into), half);
+            assert_eq!(into.stolen(), half);
+            push(&mut into, 1000);
+            assert_eq!(into.stolen(), half);
+
+            // A pop takes the oldest stolen value, and a claim the next one.
+            assert_eq!(into.pop_stolen(), Some(0));
+            assert_eq!(into.stolen(), half - 1);
+            let claim = destination.hold_claim(1);
+            assert_eq!(into.stolen(), half - 2);
+            assert_eq!(destination.finish_claim(claim), vec![1]);
+
+            // Once the last stolen value is gone, the range is forgotten and
+            // the value pushed after the steal stays.
+            let rest: Vec<_> = std::iter::from_fn(|| into.pop_stolen()).collect();
+            assert_eq!(rest, (2..half).collect::<Vec<_>>());
+            assert_eq!(into.2, None);
+            assert_eq!(drain(&mut into), vec![1000]);
+            assert_eq!(drain(&mut owner), (half..CAPACITY).collect::<Vec<_>>());
+        }
+    }
+
+    /// An overflow keeps the stolen values it republishes in the oldest half
+    /// in the stolen range, across both wraps. Stolen values in the newest
+    /// half leave with the overflow.
+    #[test]
+    fn test_overflow_keeps_the_stolen_range_on_the_oldest_half() {
+        let quarter = CAPACITY / 4;
+        for end in WRAPS {
+            // A quarter stolen, then pushes up to an overflow.
+            let source = Queue::at(end - 7, false);
+            let destination = Queue::at(end - 3, false);
+            let mut owner = source.owner();
+            let mut into = destination.owner();
+            owner.push_batch(0..2 * quarter);
+            assert_eq!(source.steal_into(&mut into), quarter);
+            for value in quarter..CAPACITY {
+                push(&mut into, 1000 + value);
+            }
+            let Push::Overflow(batch, value) = into.push(0) else {
+                panic!("a full queue must overflow");
+            };
+            assert_eq!(batch.count(), CAPACITY / 2);
+            assert_eq!(value, 0);
+            assert_eq!(into.stolen(), quarter);
+            let stolen: Vec<_> = std::iter::from_fn(|| into.pop_stolen()).collect();
+            assert_eq!(stolen, (0..quarter).collect::<Vec<_>>());
+            assert_eq!(into.len(), CAPACITY / 2 - quarter);
+            drain(&mut into);
+            drain(&mut owner);
+
+            // A steal into a half-full queue records it whole, and the
+            // overflow keeps only the oldest half in the range.
+            let source = Queue::at(end - 7, false);
+            let destination = Queue::at(end - 3, false);
+            let mut owner = source.owner();
+            let mut into = destination.owner();
+            owner.push_batch(0..CAPACITY);
+            into.push_batch(CAPACITY..CAPACITY + CAPACITY / 2);
+            assert_eq!(source.steal_into(&mut into), CAPACITY / 2);
+            assert_eq!(into.stolen(), CAPACITY);
+            let Push::Overflow(batch, _) = into.push(0) else {
+                panic!("a full queue must overflow");
+            };
+            assert_eq!(batch.count(), CAPACITY / 2);
+            assert_eq!(into.stolen(), CAPACITY / 2);
+            drain(&mut into);
+            drain(&mut owner);
         }
     }
 

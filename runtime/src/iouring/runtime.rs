@@ -1356,8 +1356,14 @@ impl Worker {
             searcher.leave_search();
         }
 
-        // Reuse the emptied batch while callbacks collect more work in Local.
-        self.local.borrow_mut().swap_deferred(&mut self.deferred);
+        // A callback can also wait for a runnable that a steal moved here and
+        // that this worker has not polled yet, which only it could reach, so
+        // offer those to the other workers first. Reuse the emptied batch
+        // while callbacks collect more work in Local.
+        let mut local = self.local.borrow_mut();
+        local.offer_stolen();
+        local.swap_deferred(&mut self.deferred);
+        drop(local);
         self.deferred.run(&mut self.panics);
     }
 
@@ -1684,6 +1690,14 @@ impl Worker {
         };
         let owner = shared.tasks.id();
 
+        // A pool worker offers what a steal left in its run queue if this loop
+        // ends on a failure or an unwind, before the caller destroys the root
+        // and after the searcher below has dropped. A second handle to the
+        // worker's local state lets the guard borrow it while this loop holds
+        // the worker.
+        let local = self.local.clone();
+        let stolen = index.map(|_| OfferStolen(Some(&local)));
+
         // A pool worker's part in searching and waking. Dropped on every
         // return and unwind of this loop, it withdraws a live idle publication
         // and returns a held search count before the caller destroys the root.
@@ -1773,6 +1787,11 @@ impl Worker {
                 // foreign wake queues a message that sets it when applied.
                 // Pending must not clear a wake caused by the root itself.
                 if let Poll::Ready(output) = root.as_mut().poll(&mut cx) {
+                    // The root finished, so its destruction waits for nothing,
+                    // and cleanup disposes of what is left in the run queue.
+                    if let Some(stolen) = stolen {
+                        stolen.disarm();
+                    }
                     return Some(output);
                 }
             }
@@ -1886,6 +1905,11 @@ impl Worker {
                 // user code.
                 searcher.leave_search();
 
+                #[cfg(test)]
+                if !self.local.borrow().ready().is_empty() {
+                    tests::at_park(tests::ParkPoint::Took);
+                }
+
                 if owed {
                     self.catch_up(None);
                 }
@@ -1946,6 +1970,38 @@ impl Worker {
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them.
             self.local.borrow_mut().mark_clock_stale();
+        }
+    }
+}
+
+/// Guard of a pool worker's drive loop that offers the runnables a steal moved
+/// into the worker's run queue and that it has not popped yet (see
+/// [`Local::offer_stolen`]) when the loop ends on a failure or an unwind.
+/// Only the worker can reach a runnable a steal took alone, so a root
+/// destructor that waits for it would otherwise wait on this worker. Dropped
+/// before the caller destroys the root.
+struct OfferStolen<'a>(
+    /// The worker's local state, until disarmed.
+    Option<&'a RefCell<Local>>,
+);
+
+impl OfferStolen<'_> {
+    /// Leave what is left of the stolen runnables to cleanup, once the root
+    /// has finished.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OfferStolen<'_> {
+    fn drop(&mut self) {
+        // An unwind can start under a borrow of the local state only in a
+        // frame it has already left, so the borrow is free here. Should one
+        // remain, cleanup discards the run queue instead.
+        if let Some(local) = self.0
+            && let Ok(mut local) = local.try_borrow_mut()
+        {
+            local.offer_stolen();
         }
     }
 }
