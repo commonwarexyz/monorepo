@@ -606,6 +606,13 @@ pub struct PublicKey<V: Variant> {
 }
 
 impl<V: Variant> PublicKey<V> {
+    /// Returns an all-zero placeholder key used internally when initializing fixed-size buffers.
+    #[inline]
+    pub(crate) fn zero() -> Self {
+        Self::decode(Copying(&[0u8; MAX_N][..V::N]))
+            .expect("zero bytes must match variant public key size")
+    }
+
     /// Verifies a one-time WOTS+C signature for `(label, counter, namespace, msg)`.
     pub fn verify(
         &self,
