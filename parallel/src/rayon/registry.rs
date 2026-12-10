@@ -334,18 +334,6 @@ impl Registry {
         }
     }
 
-    /// Whether at least one worker in a group without queued incoming work is idle, sleepy, or
-    /// asleep while the shared Wide queue is also empty.
-    #[inline]
-    pub(super) fn has_idle_workers(&self) -> bool {
-        self.injector.is_empty(self.injector.wide())
-            && self
-                .groups
-                .iter()
-                .enumerate()
-                .any(|(i, group)| self.injector.is_empty(i) && group.sleep.has_idle_workers())
-    }
-
     /// Queues a job under `placement`. An eligible worker of this registry pushes it onto its
     /// own deque for that placement. Other callers use the placement's injector.
     pub(super) fn place(&self, placement: Placement, job_ref: JobRef) {

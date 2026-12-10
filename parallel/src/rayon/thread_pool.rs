@@ -177,13 +177,6 @@ impl ThreadPool {
         }
     }
 
-    /// Whether at least one worker in this pool is idle, sleepy, or asleep with no queued
-    /// incoming work ahead of it.
-    #[inline]
-    pub(crate) fn has_idle_workers(&self) -> bool {
-        self.registry.has_idle_workers()
-    }
-
     /// Spawns an asynchronous task in this thread pool. This task may
     /// outlast the current stack frame, so it cannot capture any references
     /// onto the stack (you will likely need a `move` closure).

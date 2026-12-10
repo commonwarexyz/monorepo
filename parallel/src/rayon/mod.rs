@@ -73,8 +73,8 @@
 //!   Local injector and the Wide injector.
 //! - Wide publication and idle exits propagate wakeups between groups. Native worker waits wake
 //!   the owning worker through its group and offset.
-//! - Internal placement methods run and spawn work within groups and query idle workers. Public
-//!   pool operations remain available.
+//! - Internal placement methods run and spawn work within groups. Public pool operations remain
+//!   available.
 //! - Added group eligibility, wake propagation, and placement-restoration tests, plus Loom
 //!   models of the wake protocol.
 //! - Added a busy-time meter for measured runs. Stack jobs run in their creator's context, and

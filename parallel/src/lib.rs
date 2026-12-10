@@ -1884,8 +1884,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         }
     }
 
-    /// Ready future returned by an inline `Rayon::spawn`. Holds any outside site token until first
-    /// poll or drop so unpolled synchronous burst submissions detect overlap on the second call.
+    /// Ready future returned by an inline `Rayon::spawn`. Holds any per-thread overlap token until
+    /// first poll or drop so unpolled synchronous burst submissions engage the caller's inline
+    /// budget on the second call.
     struct SpawnReady<T> {
         output: Option<T>,
         in_flight: Option<policy::InFlightGuard>,
@@ -1964,9 +1965,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             (plan, seeding, Some(policy), None, None)
                         } else {
                             let (plan, seeding, entered, guard) =
-                                policy.choose_outside_spawn(caller, len, threads, || {
-                                    self.groups.pool().has_idle_workers()
-                                });
+                                policy.choose_outside_spawn(caller, len, threads);
                             (
                                 plan,
                                 seeding,
@@ -1987,7 +1986,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         let result = f(self.clone());
                         let (elapsed, in_flight) = guard.finish();
                         if plan.measure {
-                            policy.record_spawn_inline(caller, len, threads, plan, elapsed);
+                            policy.record_spawn_inline(caller, len, threads, elapsed);
                         }
                         return Either::Left(SpawnReady {
                             output: Some(result),
@@ -1997,7 +1996,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     let start = plan.measure.then(Instant::now);
                     let result = f(self.clone());
                     if let (Some(start), Some(policy)) = (start, policy) {
-                        policy.record_spawn_inline(caller, len, threads, plan, start.elapsed());
+                        policy.record_spawn_inline(caller, len, threads, start.elapsed());
                     }
                     Either::Left(SpawnReady {
                         output: Some(result),
@@ -2107,7 +2106,8 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         let ok = result.is_ok();
 
                         // A panic can skip work and bias the estimate down, so record only
-                        // successful jobs before releasing the site token and waking the caller.
+                        // successful jobs before releasing the caller's overlap token and waking
+                        // the awaiter.
                         if ok
                             && let (Some((policy, caller, len, threads)), Some(job)) =
                                 (worker_recorder, job)
@@ -3809,7 +3809,7 @@ mod test {
         }));
         assert!(result.is_err());
 
-        // The worker sends the result before it records the job, so wait for the job to finish.
+        // Wait for the worker to go idle and verify the panicking job recorded nothing.
         wait_until_asleep(strategy.groups.pool());
         assert!(!spawn_recorded(&strategy, loc));
 
@@ -3819,9 +3819,7 @@ mod test {
     }
 
     /// A job that a pool worker keeps in its own pool records its round trip as the overhead kept
-    /// for workers, not as a hand-off. The awaiting side records the round trip before the future
-    /// resolves, and the worker's job sample may land later, so the assertion holds on the round
-    /// trip alone.
+    /// for workers, not as a hand-off.
     #[test]
     fn spawn_worker_records_separate_overhead() {
         let strategy = parallel_strategy();
@@ -3848,8 +3846,8 @@ mod test {
         );
     }
 
-    /// A pool worker records the wall time of the job it ran after sending the result, so the
-    /// sample may land after the awaiting side has observed the result.
+    /// A pool worker records the wall time of the job it ran before sending the result, so the
+    /// sample is visible as soon as the awaiting side observes completion.
     #[test]
     fn spawn_worker_records_job_wall() {
         let strategy = parallel_strategy();
@@ -3857,14 +3855,10 @@ mod test {
         let parallelism = strategy.parallelism;
         let (loc, job) = spawn_flagged(&strategy, false);
         assert_eq!(futures::executor::block_on(job), 7);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while policy.spawn_job_estimate(loc, 64, parallelism).is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "the worker must record the job wall after sending the result"
-            );
-            std::thread::yield_now();
-        }
+        assert!(
+            policy.spawn_job_estimate(loc, 64, parallelism).is_some(),
+            "the worker must record the job wall before sending the result"
+        );
     }
 
     /// A root that finds its group's admissions full runs Wide without consulting or training the
@@ -4074,7 +4068,7 @@ mod test {
             .unwrap();
         assert!(
             overhead_ns.unwrap() < 15_000_000,
-            "cold burst followers or placement seeds must not record 25ms harvest delay: {overhead_ns:?}"
+            "cold burst followers must not record 25ms harvest delay: {overhead_ns:?}"
         );
         assert!(
             grouped_policy.spawn_placement_used(loc, 64, grouped.parallelism),
@@ -4082,10 +4076,10 @@ mod test {
         );
     }
 
-    /// Recording worker job timing and dropping the site token before `tx.send` ensures a
-    /// busy-spinning sequential awaiter never races its own prior offload, while `SpawnReady`
-    /// holds inline site tokens until first poll so an unpolled burst after a quiet high-overhead
-    /// seed trips overlap on item 2 and offloads past the 1ms budget.
+    /// Recording worker job timing and dropping the caller's overlap token before `tx.send`
+    /// ensures a busy-spinning sequential awaiter never races its own prior offload, while
+    /// `SpawnReady` holds inline tokens until first poll so an unpolled burst engages the
+    /// per-thread budget on item 2 without throttling another thread at the same call site.
     #[test]
     fn spawn_offload_guard_drops_before_wakeup_and_unpolled_burst_offloads() {
         fn submit_seq(
@@ -4116,27 +4110,23 @@ mod test {
 
             let fut1 = submit_seq(&strategy);
             assert!(spin_await(core::pin::pin!(fut1)));
-            let (job_seeded, in_flight, streak) = policy.single_outside_spawn_state();
-            assert!(job_seeded, "worker must record job_ns before waking caller");
             assert!(
-                !in_flight,
-                "worker must drop site token before waking caller"
+                policy.single_spawn_job_seeded(),
+                "worker must record job_ns before waking caller"
             );
-            assert_eq!(streak, 7);
+            assert!(
+                !crate::policy::outside_has_in_flight(),
+                "worker must drop caller overlap token before waking awaiter"
+            );
 
             let fut2 = submit_seq(&strategy);
             let _ = spin_await(core::pin::pin!(fut2));
-            let (_, in_flight_after, streak_after) = policy.single_outside_spawn_state();
-            assert!(!in_flight_after);
-            assert_eq!(
-                streak_after, 8,
-                "immediate sequential awaiter must reach SEQUENTIAL_STREAK"
-            );
+            assert!(!crate::policy::outside_has_in_flight());
         }
 
         // Seed and confirm a site with high hand-off overhead (> 3ms) and sub-budget job time
-        // (~60us) so inline is preferred and sequential_streak == 8, then collect a 32-item burst
-        // on a saturated pool without polling between submissions.
+        // (~60us) so inline is preferred, then collect a 32-item burst without polling between
+        // submissions.
         let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap());
         let strategy = Rayon::with_pool(pool.clone());
         let submit_burst_item = |s: &Rayon, spin_dur: Duration| {
@@ -4166,34 +4156,26 @@ mod test {
         for _ in 0..2 {
             let release = hold_workers(&pool);
             let fut = submit_burst_item(&strategy, Duration::from_micros(60));
-            assert!(
-                !pool.has_idle_workers(),
-                "queued injector work behind busy workers must not report idle capacity"
-            );
             std::thread::sleep(Duration::from_millis(3));
             release.store(true, Ordering::Release);
             assert!(futures::executor::block_on(fut));
         }
 
-        // Refill the thread's inline budget completely, occupy all workers, and verify item 0 runs
-        // inline (holding its token in SpawnReady) while item 1 trips overlap and items past ~1ms
+        // Refill the thread's inline budget, occupy all workers, and verify item 0 runs inline
+        // (holding its token in SpawnReady) while item 1 trips self-overlap and items past ~1ms
         // offload onto the pool.
         std::thread::sleep(Duration::from_millis(5));
         let stop = hold_workers(&pool);
         let burst: Vec<_> = (0..32)
             .map(|_| submit_burst_item(&strategy, Duration::from_micros(300)))
             .collect();
-        let (_, _, streak_during_burst) = strategy
-            .policy
-            .as_ref()
-            .unwrap()
-            .single_outside_spawn_state();
-        assert_eq!(
-            streak_during_burst, 0,
-            "unpolled SpawnReady token on item 0 must trip overlap on item 1"
+        assert!(
+            crate::policy::outside_has_in_flight(),
+            "unpolled burst futures must hold the calling thread's overlap token"
         );
         stop.store(true, Ordering::Release);
         let outcomes = futures::executor::block_on(futures::future::join_all(burst));
+        assert!(!crate::policy::outside_has_in_flight());
         assert!(
             !outcomes[0],
             "lead burst item must run inline under high seeded overhead"
@@ -4204,20 +4186,44 @@ mod test {
             "burst after quiet high-overhead seed must offload past 1ms budget: pooled {pooled}/32"
         );
 
-        // An unwinding inline outside closure must restore budget depth and release its site token.
-        // Seed a ~60us job, above the clock-free micro-job floor, so the panicking call runs on the
-        // timed path that holds both the budget guard and the site token. The panicking call
-        // records the depth and token it sees, since a failed check inside it would also unwind.
+        // Hold an unpolled token on this thread at the same call site while a second thread loops
+        // sequential awaits (> 1.5ms total inline work), confirming per-thread isolation.
+        let held_here = submit_burst_item(&strategy, Duration::from_micros(60));
+        assert!(crate::policy::outside_has_in_flight());
+        let strategy_peer = strategy.clone();
+        let peer_offloaded = std::thread::spawn(move || {
+            (0..25)
+                .filter(|_| {
+                    futures::executor::block_on(submit_burst_item(
+                        &strategy_peer,
+                        Duration::from_micros(60),
+                    ))
+                })
+                .count()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            peer_offloaded, 0,
+            "another thread token at the same site must not throttle sequential peer"
+        );
+        assert!(!futures::executor::block_on(held_here));
+
+        // An unwinding inline outside closure must restore budget depth and release its overlap
+        // token so a non-overlapping follow-up call retains the 1ms cap even if panic formatting
+        // under RUST_BACKTRACE=1 drained remaining_ns to the floor before drop.
         let unwind_strategy = Rayon::with_pool(Arc::new(
             ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap(),
         ));
         let observed = Arc::new(Mutex::new(None));
         let submit_panic_or_ok = |s: &Rayon, should_panic: bool| {
             let observed = Arc::clone(&observed);
-            s.spawn(16, move |s| {
+            s.spawn(16, move |_| {
                 if should_panic {
-                    let (_, in_flight, _) = s.policy.as_ref().unwrap().single_outside_spawn_state();
-                    *observed.lock() = Some((crate::policy::outside_inline_depth(), in_flight));
+                    *observed.lock() = Some((
+                        crate::policy::outside_inline_depth(),
+                        crate::policy::outside_has_in_flight(),
+                    ));
                     panic!("expected inline panic");
                 }
                 rayon::spin(Duration::from_micros(60));
@@ -4260,15 +4266,10 @@ mod test {
         assert_eq!(
             *observed.lock(),
             Some((1, true)),
-            "panicking call must run inline under the budget guard and hold the site token"
+            "panicking call must run inline under the budget guard and hold the overlap token"
         );
         assert_eq!(crate::policy::outside_inline_depth(), 0);
-        let (_, panic_in_flight, _) = unwind_strategy
-            .policy
-            .as_ref()
-            .unwrap()
-            .single_outside_spawn_state();
-        assert!(!panic_in_flight);
+        assert!(!crate::policy::outside_has_in_flight());
         assert!(!futures::executor::block_on(submit_panic_or_ok(
             &unwind_strategy,
             false
