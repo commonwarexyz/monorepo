@@ -35,10 +35,10 @@ commonware_macros::stability_scope!(BETA {
             Self::new(sake::Suite::keyed::<P, K>(kem, None))
         }
 
-        /// Returns the suite of a peer whose name is a label for `key` and that runs the KEM `K`
+        /// Returns the suite of a peer whose name differs from `key`, authenticated under `key` with KEM `K`
         /// at SAKE V2 with `scheme`. It names no CUPS version.
-        pub fn labeled<P: PublicKey, K: Kem>(key: P, kem: K, scheme: u8) -> Self {
-            Self::new(sake::Suite::labeled(key, kem, scheme))
+        pub fn named<P: PublicKey, K: Kem>(key: P, kem: K, scheme: u8) -> Self {
+            Self::new(sake::Suite::named(key, kem, scheme))
         }
     }
 
