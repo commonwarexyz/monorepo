@@ -144,13 +144,13 @@ pub fn is_canonical(polys: &[Poly]) -> bool {
 /// # Method
 ///
 /// The kernel first estimates the quotient of `x * 2^bits` by `q` as
-/// `t = floor(x * m / 2^16)` with `m = floor(2^(16 + bits) / q)`. Rounding `m` down takes less than
-/// `x / 2^16 < 1` from the quotient, and rounding `t` down takes less than one more, so `t` is the
-/// quotient or one less. The remainder `r = x * 2^bits - t * q` is therefore in `[0, 2q)`. That
-/// fits a lane, so the kernel computes only the low half of each of the two products.
+/// `t = floor(x * m / 2^16)` with `m = floor(2^(16 + bits) / q)`. Rounding `m` down takes at most
+/// `x / 2^16 < 1/16` from the quotient, and rounding `t` down takes less than one more. The
+/// remainder `r = x * 2^bits - t * q` is therefore in `[0, 17q / 16)`. That fits a lane, so the
+/// kernel computes only the low half of each of the two products.
 ///
-/// `x * 2^bits / q` is `t + r / q`. The nearest integer is `t`, plus one if `r` is at least
-/// `q / 2`, plus one more if `r` is at least `3q / 2`.
+/// `x * 2^bits / q` is `t + r / q`, and `r / q` is below `3 / 2`. So the nearest integer is `t`,
+/// plus one if `r` is at least `q / 2`.
 pub fn compress<S: Simd>(simd: S, polys: &mut [Poly], bits: u32) {
     assert!(bits <= 11);
     let multiplier = ((1u32 << (16 + bits)) / Q as u32) as u16;
@@ -168,15 +168,11 @@ pub fn compress<S: Simd>(simd: S, polys: &mut [Poly], bits: u32) {
                     simd.u16_mul(quotient, simd.u16_splat(Q)),
                 );
 
-                // Adding `2^15 - c` to a remainder sets bit 15 of the sum when the remainder is
-                // at least `c`. The remainder is below `2q`, so the sum does not wrap.
+                // The remainder is an integer, so it is at least `q / 2` exactly when it is at
+                // least `c = ceil(q / 2)`, and only then does adding `2^15 - c` set bit 15 of the
+                // sum. The remainder is below `17q / 16`, so the sum does not wrap.
                 let half = simd.u16_add(remainder, simd.u16_splat((1 << 15) - Q.div_ceil(2)));
-                let three_halves =
-                    simd.u16_add(remainder, simd.u16_splat((1 << 15) - (3 * Q).div_ceil(2)));
-                let rounded = simd.u16_add(
-                    simd.u16_add(quotient, simd.u16_shr::<15>(half)),
-                    simd.u16_shr::<15>(three_halves),
-                );
+                let rounded = simd.u16_add(quotient, simd.u16_shr::<15>(half));
                 simd.u16_store(
                     simd.u16_and(rounded, simd.u16_splat((1 << bits) - 1)),
                     lanes,
