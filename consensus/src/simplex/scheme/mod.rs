@@ -301,6 +301,7 @@ mod tests {
         simplex::{
             mocks::{scheme as mock_scheme, transfer, wrapped},
             types::{Proposal, Subject},
+            unsigned,
         },
         types::{Epoch, Round, View},
     };
@@ -529,5 +530,32 @@ mod tests {
             Transfer::Nothing
         );
         assert_transfer_matches_verify_certificate(&wrapped_nothing, &verifier_nothing);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_wrapped_unsigned() {
+        let mut rng = test_rng();
+        let fx_unsigned = unsigned::scheme::fixture(&mut rng, 4);
+        let wrapped_unsigned: Vec<_> = fx_unsigned
+            .schemes
+            .into_iter()
+            .map(|s| wrapped::Scheme::new(s, wrapped::Behavior::Honest))
+            .collect();
+        let verifier_unsigned =
+            wrapped::Scheme::new(fx_unsigned.verifier, wrapped::Behavior::Honest);
+        assert_transfer_matches_verify_certificate(&wrapped_unsigned, &verifier_unsigned);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_unsigned() {
+        let mut rng = test_rng();
+        let fx = unsigned::scheme::fixture(&mut rng, 4);
+        assert_eq!(
+            <unsigned::Scheme<commonware_cryptography::ed25519::PublicKey> as Scheme<
+                Sha256Digest,
+            >>::TRANSFER,
+            Transfer::Nothing
+        );
+        assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
     }
 }

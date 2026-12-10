@@ -265,6 +265,11 @@
 //! | `get_finalization` | Returns a verifiable finalization when stored for that height | Returns a verifiable finalization when stored for that height (`None` on uncertified walked ancestors) | Returns the stored finalization, which no peer can verify (`None` on walked ancestors) |
 //! | Stored block above every finalization | Released by `hint_finalized` or a later finalization | Released by `hint_finalized` or a later finalization | Released only by a later finalization or a floor |
 //!
+//! Signature-free Simplex (`crate::simplex::unsigned`) sets `Transfer::Nothing` in its pure
+//! variant. Its reports carry local signer bitmaps, with at least `Q` signers for quorum receipts
+//! and at least `f + 1` for statement-finality receipts. Its module docs state how a lagging node
+//! crosses an epoch boundary.
+//!
 //! ### Epoch Boundaries
 //!
 //! When `TRANSFER.finalizations()` is `false`, marshal cannot learn the finality of a height
@@ -311,6 +316,9 @@ pub mod mocks;
 
 #[cfg(test)]
 mod transfer_tests;
+
+#[cfg(test)]
+mod unsigned_tests;
 
 /// An identifier for a block request.
 pub enum Identifier<D: Digest> {
