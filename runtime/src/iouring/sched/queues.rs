@@ -193,6 +193,22 @@ impl Global {
         first
     }
 
+    /// Take only the oldest runnable, for a caller that polls it next and
+    /// queues nothing. Returns `None` if the mirrored length is zero or
+    /// another take or the close has emptied the queue before it is locked.
+    #[must_use]
+    pub fn pop(&self) -> Option<Runnable> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut queue = self.lock();
+        let runnable = queue.runnables.pop_front();
+
+        // Under the lock, as a take stores it.
+        self.len.store(queue.runnables.len(), Ordering::Release);
+        runnable
+    }
+
     /// Refuse later pushes, store a zero length, and return what is queued, all
     /// under one lock, so every runnable is either returned here or handed back
     /// to its pusher.
@@ -294,17 +310,6 @@ pub mod tests {
     use super::*;
 
     impl Global {
-        /// Take the oldest runnable.
-        pub fn pop(&self) -> Option<Runnable> {
-            if self.is_empty() {
-                return None;
-            }
-            let mut queue = self.lock();
-            let runnable = queue.runnables.pop_front();
-            self.len.store(queue.runnables.len(), Ordering::Release);
-            runnable
-        }
-
         /// Whether the queue has closed.
         pub fn is_closed(&self) -> bool {
             !self.lock().open
