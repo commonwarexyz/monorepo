@@ -1,6 +1,4 @@
-use crate::simd::{
-    self, ChainJob, MAX_N, extract_digits,
-};
+use crate::simd::{self, ChainJob, MAX_N, extract_digits};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use bytes::BufMut;
@@ -53,7 +51,7 @@ pub enum Error {
 ///
 /// Sealed to [Blake3], [Sha256], and [Sha3].
 pub trait HashFamily:
-    Clone + Copy + Debug + Default + Eq + Hash + Ord + Send + Sync + 'static + private::SealedHash
+    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedHash
 {
 }
 
@@ -61,7 +59,7 @@ pub trait HashFamily:
 ///
 /// Sealed to [W256], [W256Balanced], [W16], [W256_192], and [W256_256].
 pub trait Parameters:
-    Clone + Copy + Debug + Default + Eq + Hash + Ord + Send + Sync + 'static + private::SealedParams
+    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedParams
 {
     /// Node and hash output width in bytes (`16`, `24`, or `32`).
     const N: usize;
@@ -89,7 +87,7 @@ pub trait Parameters:
 ///
 /// Sealed to [WotsC].
 pub trait Variant:
-    Clone + Copy + Debug + Default + Eq + Hash + Ord + Send + Sync + 'static + private::SealedVariant
+    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedVariant
 {
     /// Underlying hash family ([Blake3], [Sha256], or [Sha3]).
     type Hash: HashFamily;
@@ -123,7 +121,7 @@ pub(crate) mod private {
     use super::ChainJob;
     use crate::simd::MAX_N;
 
-    pub trait HashSuite: Clone + Copy + Send + Sync + 'static {
+    pub trait HashSuite: Copy + Send + Sync + 'static {
         /// Hashes concatenated parts into a 32-byte digest.
         fn hash_32(parts: &[&[u8]]) -> [u8; 32];
 
@@ -174,7 +172,7 @@ pub(crate) mod private {
     }
 }
 
-/// BLAKE3 hash family (keyed zero-prefix single-block chains and hoisted-round-0 salt grinding).
+/// BLAKE3 hash family (keyed zero-prefix single-block chains and hoisted-round-0 wide-XOF salt grinding).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Blake3;
 
@@ -307,7 +305,7 @@ impl private::SealedHash for Sha256 {
 }
 impl HashFamily for Sha256 {}
 
-/// SHA3-256 hash family (multi-lane Keccak-f[1600] via `commonware-simd`).
+/// SHA3-256 hash family (multi-lane `Keccak-f[1600]` via `commonware-simd`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Sha3;
 
@@ -1018,8 +1016,7 @@ impl<V: Variant> PreparedKey<V> {
         let w = V::W;
 
         let base_key = compute_base_key::<V::Suite>(&self.label, self.counter, msg_digest);
-        let salt_prefix =
-            compute_salt_prefix::<V::Suite>(&self.label, self.counter, msg_digest, n);
+        let salt_prefix = compute_salt_prefix::<V::Suite>(&self.label, self.counter, msg_digest, n);
         let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(
             &base_key,
             &salt_prefix,
@@ -1032,7 +1029,8 @@ impl<V: Variant> PreparedKey<V> {
         let sum = extract_digits(&digest, n, w, &mut digits[..l]);
         debug_assert_eq!(sum, V::TARGET_SUM);
 
-        let mut sig_bytes = vec![0u8; V::Signature::SIZE];
+        let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
+        let sig_len = V::Signature::SIZE;
         sig_bytes[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
         sig_bytes[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
 
@@ -1047,7 +1045,7 @@ impl<V: Variant> PreparedKey<V> {
             }
         }
 
-        Signature::decode(Copying(sig_bytes.as_slice()))
+        Signature::decode(Copying(&sig_bytes[..sig_len]))
             .expect("constructed signature must match variant size")
     }
 
@@ -1114,14 +1112,15 @@ impl<V: Variant> PreparedKey<V> {
         }
         <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
 
-        let mut sig_bytes = vec![0u8; V::Signature::SIZE];
+        let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
+        let sig_len = V::Signature::SIZE;
         sig_bytes[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
         sig_bytes[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
         for i in 0..l {
             sig_bytes[(i + 1) * n..(i + 2) * n].copy_from_slice(&jobs[i].val[..n]);
         }
 
-        Signature::decode(Copying(sig_bytes.as_slice()))
+        Signature::decode(Copying(&sig_bytes[..sig_len]))
             .expect("constructed signature must match variant size")
     }
 }
@@ -1225,11 +1224,7 @@ pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
 // ============================================================================
 
 #[inline]
-fn chained_digest<V: Variant>(
-    next_pk: &PublicKey<V>,
-    namespace: &[u8],
-    msg: &[u8],
-) -> [u8; 32] {
+fn chained_digest<V: Variant>(next_pk: &PublicKey<V>, namespace: &[u8], msg: &[u8]) -> [u8; 32] {
     // Hash msg on its own so large stream payloads stay 1024-byte chunk-aligned for BLAKE3 SIMD.
     let msg_hash = <V::Suite as private::HashSuite>::hash_32(&[msg]);
     let mut prefix = [0u8; 10];
@@ -1626,12 +1621,12 @@ mod tests {
         assert_eq!(hex(&b3_pk), "8e252a5b26724ae6990c49049cc5994d");
         assert_eq!(
             hex(&b3_sig.as_ref()[..32]),
-            "9aefb2123404b94eaf947f659b090000e5027b78c73cc26f8d41adc3425c4b7d"
+            "9aefb2123404b94eaf947f65e2130000c2ae390e2fa65b5cab532ab6ed2dd167"
         );
         assert_eq!(hex(&b3_w16_pk), "ca1e849e81a9200489dcb46ee454b670");
         assert_eq!(
             hex(&b3_w16_sig.as_ref()[..32]),
-            "9aefb2123404b94eaf947f6581000000fecc120cb60ffd032ee11462eb73eb7b"
+            "9aefb2123404b94eaf947f65d9000000b4070f923bda815a68424197e2350598"
         );
         assert_eq!(hex(&s2_pk), "cae34250faa25d275d6472e18e9000c4");
         assert_eq!(

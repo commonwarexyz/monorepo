@@ -252,19 +252,30 @@ pub(crate) fn blake3_chain_step_scalar(
     out[..n].copy_from_slice(&h.as_bytes()[..n]);
 }
 
-/// Scalar BLAKE3 keyed zero-prefix salt hash:
-/// `blake3::keyed_hash(base_key, [0u8; 64 - n] || salt[..n])[..n]` (exact 64-byte block).
+/// Scalar BLAKE3 keyed zero-prefix wide-XOF salt hash.
+///
+/// One 64-byte root XOF compression of `[0u8; 64 - n] || salt[..n - 4] || block_ctr_le`
+/// produces 4 disjoint 16-byte candidates when `n == 16` (`block_ctr = ctr >> 2`,
+/// `offset = (ctr & 3) * 16`) or 2 disjoint `n`-byte candidates when `n > 16`
+/// (`block_ctr = ctr >> 1`, `offset = (ctr & 1) * 32`). The mapping is bijective on `u32`
+/// and verification still performs a single BLAKE3 root compression.
 #[inline]
-pub(crate) fn blake3_salt_hash_scalar(
-    base_key: &[u8; 32],
-    salt: &[u8],
-    n: usize,
-    out: &mut [u8],
-) {
+pub(crate) fn blake3_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize, out: &mut [u8]) {
+    let ctr = u32::from_le_bytes(salt[n - 4..n].try_into().unwrap());
+    let (block_ctr, offset) = if n == 16 {
+        (ctr >> 2, ((ctr & 3) as usize) * 16)
+    } else {
+        (ctr >> 1, ((ctr & 1) as usize) * 32)
+    };
     let mut block = [0u8; 64];
-    block[64 - n..64].copy_from_slice(&salt[..n]);
-    let h = blake3::keyed_hash(base_key, &block);
-    out[..n].copy_from_slice(&h.as_bytes()[..n]);
+    block[64 - n..60].copy_from_slice(&salt[..n - 4]);
+    block[60..64].copy_from_slice(&block_ctr.to_le_bytes());
+    let mut xof = [0u8; 64];
+    blake3::Hasher::new_keyed(base_key)
+        .update(&block)
+        .finalize_xof()
+        .fill(&mut xof);
+    out[..n].copy_from_slice(&xof[offset..offset + n]);
 }
 
 /// Precomputes the BLAKE3 Round 0 column-mix state (first 4 G calls) when `m[0..8] == 0`.
@@ -335,27 +346,203 @@ fn b3_hoisted_r0_columns_arm_v9<S: ArmV9>(
 }
 
 #[inline(always)]
-fn b3_compress_from_r0_portable<S: Simd>(
+#[allow(clippy::too_many_arguments)]
+fn b3_g_opt_portable<S: Simd>(
+    simd: S,
+    v: &mut [S::U32; 16],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    mx: Option<S::U32>,
+    my: Option<S::U32>,
+) {
+    let ab = simd.u32_add(v[a], v[b]);
+    v[a] = mx.map_or(ab, |x| simd.u32_add(ab, x));
+    v[d] = simd.u32_rotate_right::<16>(simd.u32_xor(v[d], v[a]));
+    v[c] = simd.u32_add(v[c], v[d]);
+    v[b] = simd.u32_rotate_right::<12>(simd.u32_xor(v[b], v[c]));
+    let ab = simd.u32_add(v[a], v[b]);
+    v[a] = my.map_or(ab, |y| simd.u32_add(ab, y));
+    v[d] = simd.u32_rotate_right::<8>(simd.u32_xor(v[d], v[a]));
+    v[c] = simd.u32_add(v[c], v[d]);
+    v[b] = simd.u32_rotate_right::<7>(simd.u32_xor(v[b], v[c]));
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn b3_g_opt_arm_v9<S: ArmV9>(
+    simd: S,
+    v: &mut [S::U32; 16],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    mx: Option<S::U32>,
+    my: Option<S::U32>,
+) {
+    let ab = simd.u32_add(v[a], v[b]);
+    v[a] = mx.map_or(ab, |x| simd.u32_add(ab, x));
+    v[d] = simd.u32_xor_rotate_right::<16>(v[d], v[a]);
+    v[c] = simd.u32_add(v[c], v[d]);
+    v[b] = simd.u32_xor_rotate_right::<12>(v[b], v[c]);
+    let ab = simd.u32_add(v[a], v[b]);
+    v[a] = my.map_or(ab, |y| simd.u32_add(ab, y));
+    v[d] = simd.u32_xor_rotate_right::<8>(v[d], v[a]);
+    v[c] = simd.u32_add(v[c], v[d]);
+    v[b] = simd.u32_xor_rotate_right::<7>(v[b], v[c]);
+}
+
+/// Unrolls Rounds 0-diag..6 starting from hoisted Round-0 column state, omitting every
+/// message addition for zero-prefix words `0..NZ` at compile time.
+macro_rules! b3_sparse_rounds {
+    ($g:ident, $simd:ident, $v:ident, $m:ident, $nz:expr) => {{
+        #[inline(always)]
+        const fn pick<T: Copy, const NZ: usize>(m: &[T; 16], idx: usize) -> Option<T> {
+            if idx >= NZ { Some(m[idx]) } else { None }
+        }
+        $g(
+            $simd,
+            &mut $v,
+            0,
+            5,
+            10,
+            15,
+            pick::<_, $nz>($m, 8),
+            pick::<_, $nz>($m, 9),
+        );
+        $g(
+            $simd,
+            &mut $v,
+            1,
+            6,
+            11,
+            12,
+            pick::<_, $nz>($m, 10),
+            pick::<_, $nz>($m, 11),
+        );
+        $g(
+            $simd,
+            &mut $v,
+            2,
+            7,
+            8,
+            13,
+            pick::<_, $nz>($m, 12),
+            pick::<_, $nz>($m, 13),
+        );
+        $g(
+            $simd,
+            &mut $v,
+            3,
+            4,
+            9,
+            14,
+            pick::<_, $nz>($m, 14),
+            pick::<_, $nz>($m, 15),
+        );
+        macro_rules! one_round {
+            ($r:expr) => {
+                $g(
+                    $simd,
+                    &mut $v,
+                    0,
+                    4,
+                    8,
+                    12,
+                    pick::<_, $nz>($m, B3_SCHED[$r][0]),
+                    pick::<_, $nz>($m, B3_SCHED[$r][1]),
+                );
+                $g(
+                    $simd,
+                    &mut $v,
+                    1,
+                    5,
+                    9,
+                    13,
+                    pick::<_, $nz>($m, B3_SCHED[$r][2]),
+                    pick::<_, $nz>($m, B3_SCHED[$r][3]),
+                );
+                $g(
+                    $simd,
+                    &mut $v,
+                    2,
+                    6,
+                    10,
+                    14,
+                    pick::<_, $nz>($m, B3_SCHED[$r][4]),
+                    pick::<_, $nz>($m, B3_SCHED[$r][5]),
+                );
+                $g(
+                    $simd,
+                    &mut $v,
+                    3,
+                    7,
+                    11,
+                    15,
+                    pick::<_, $nz>($m, B3_SCHED[$r][6]),
+                    pick::<_, $nz>($m, B3_SCHED[$r][7]),
+                );
+                $g(
+                    $simd,
+                    &mut $v,
+                    0,
+                    5,
+                    10,
+                    15,
+                    pick::<_, $nz>($m, B3_SCHED[$r][8]),
+                    pick::<_, $nz>($m, B3_SCHED[$r][9]),
+                );
+                $g(
+                    $simd,
+                    &mut $v,
+                    1,
+                    6,
+                    11,
+                    12,
+                    pick::<_, $nz>($m, B3_SCHED[$r][10]),
+                    pick::<_, $nz>($m, B3_SCHED[$r][11]),
+                );
+                $g(
+                    $simd,
+                    &mut $v,
+                    2,
+                    7,
+                    8,
+                    13,
+                    pick::<_, $nz>($m, B3_SCHED[$r][12]),
+                    pick::<_, $nz>($m, B3_SCHED[$r][13]),
+                );
+                $g(
+                    $simd,
+                    &mut $v,
+                    3,
+                    4,
+                    9,
+                    14,
+                    pick::<_, $nz>($m, B3_SCHED[$r][14]),
+                    pick::<_, $nz>($m, B3_SCHED[$r][15]),
+                );
+            };
+        }
+        one_round!(1);
+        one_round!(2);
+        one_round!(3);
+        one_round!(4);
+        one_round!(5);
+        one_round!(6);
+    }};
+}
+
+#[inline(always)]
+fn b3_compress_from_r0_portable<S: Simd, const NZ: usize>(
     simd: S,
     r0_cols: &[S::U32; 16],
     m: &[S::U32; 16],
     out_words: usize,
 ) -> [S::U32; 8] {
     let mut v = *r0_cols;
-    b3_g_portable(simd, &mut v, 0, 5, 10, 15, m[8], m[9]);
-    b3_g_portable(simd, &mut v, 1, 6, 11, 12, m[10], m[11]);
-    b3_g_portable(simd, &mut v, 2, 7, 8, 13, m[12], m[13]);
-    b3_g_portable(simd, &mut v, 3, 4, 9, 14, m[14], m[15]);
-    for s in &B3_SCHED[1..] {
-        b3_g_portable(simd, &mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-        b3_g_portable(simd, &mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-        b3_g_portable(simd, &mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-        b3_g_portable(simd, &mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-        b3_g_portable(simd, &mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-        b3_g_portable(simd, &mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-        b3_g_portable(simd, &mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-        b3_g_portable(simd, &mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-    }
+    b3_sparse_rounds!(b3_g_opt_portable, simd, v, m, NZ);
     let zero = simd.u32_splat(0);
     let mut cv = [zero; 8];
     for i in 0..out_words {
@@ -365,45 +552,66 @@ fn b3_compress_from_r0_portable<S: Simd>(
 }
 
 #[inline(always)]
-fn b3_compress_from_r0_arm_v9<S: ArmV9>(
+fn b3_compress_from_r0_arm_v9<S: ArmV9, const NZ: usize>(
     simd: S,
     r0_cols: &[S::U32; 16],
     m: &[S::U32; 16],
     out_words: usize,
 ) -> [S::U32; 8] {
     let mut v = *r0_cols;
-    b3_g_arm_v9(simd, &mut v, 0, 5, 10, 15, m[8], m[9]);
-    b3_g_arm_v9(simd, &mut v, 1, 6, 11, 12, m[10], m[11]);
-    b3_g_arm_v9(simd, &mut v, 2, 7, 8, 13, m[12], m[13]);
-    b3_g_arm_v9(simd, &mut v, 3, 4, 9, 14, m[14], m[15]);
-    for s in &B3_SCHED[1..] {
-        b3_g_arm_v9(simd, &mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-        b3_g_arm_v9(simd, &mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-        b3_g_arm_v9(simd, &mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-        b3_g_arm_v9(simd, &mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-        b3_g_arm_v9(simd, &mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-        b3_g_arm_v9(simd, &mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-        b3_g_arm_v9(simd, &mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-        b3_g_arm_v9(simd, &mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-    }
+    b3_sparse_rounds!(b3_g_opt_arm_v9, simd, v, m, NZ);
     let zero = simd.u32_splat(0);
     let mut cv = [zero; 8];
     for i in 0..out_words {
         cv[i] = simd.u32_xor(v[i], v[i + 8]);
     }
     cv
+}
+
+#[inline(always)]
+fn b3_compress_xof64_from_r0_portable<S: Simd, const NZ: usize>(
+    simd: S,
+    r0_cols: &[S::U32; 16],
+    key: &[S::U32; 8],
+    m: &[S::U32; 16],
+) -> [S::U32; 16] {
+    let mut v = *r0_cols;
+    b3_sparse_rounds!(b3_g_opt_portable, simd, v, m, NZ);
+    let mut out = [v[0]; 16];
+    for i in 0..8 {
+        out[i] = simd.u32_xor(v[i], v[i + 8]);
+        out[i + 8] = simd.u32_xor(v[i + 8], key[i]);
+    }
+    out
+}
+
+#[inline(always)]
+fn b3_compress_xof64_from_r0_arm_v9<S: ArmV9, const NZ: usize>(
+    simd: S,
+    r0_cols: &[S::U32; 16],
+    key: &[S::U32; 8],
+    m: &[S::U32; 16],
+) -> [S::U32; 16] {
+    let mut v = *r0_cols;
+    b3_sparse_rounds!(b3_g_opt_arm_v9, simd, v, m, NZ);
+    let mut out = [v[0]; 16];
+    for i in 0..8 {
+        out[i] = simd.u32_xor(v[i], v[i + 8]);
+        out[i + 8] = simd.u32_xor(v[i + 8], key[i]);
+    }
+    out
 }
 
 /// Computes the per-lane WOTS+C digit sum directly in SIMD registers (no memory spill on miss).
 #[inline(always)]
-fn simd_digit_sums<S: Simd>(simd: S, words: &[S::U32; 8], out_words_n: usize, w: usize) -> S::U32 {
+fn simd_digit_sums<S: Simd>(simd: S, words: &[S::U32], w: usize) -> S::U32 {
     let mask_ff = simd.u32_splat(0x00FF_00FF);
     let mask_ffff = simd.u32_splat(0x0000_FFFF);
     let mut s_lo = simd.u32_splat(0);
     let mut s_hi = simd.u32_splat(0);
     if w == 16 {
         let mask_0f = simd.u32_splat(0x0F0F_0F0F);
-        for &word in words.iter().take(out_words_n) {
+        for &word in words {
             let b = simd.u32_add(
                 simd.u32_and(word, mask_0f),
                 simd.u32_and(simd.u32_shr::<4>(word), mask_0f),
@@ -412,13 +620,28 @@ fn simd_digit_sums<S: Simd>(simd: S, words: &[S::U32; 8], out_words_n: usize, w:
             s_hi = simd.u32_add(s_hi, simd.u32_and(simd.u32_shr::<8>(b), mask_ff));
         }
     } else {
-        for &word in words.iter().take(out_words_n) {
+        for &word in words {
             s_lo = simd.u32_add(s_lo, simd.u32_and(word, mask_ff));
             s_hi = simd.u32_add(s_hi, simd.u32_and(simd.u32_shr::<8>(word), mask_ff));
         }
     }
     let s = simd.u32_add(s_lo, s_hi);
     simd.u32_add(simd.u32_and(s, mask_ffff), simd.u32_shr::<16>(s))
+}
+
+/// Produces a byte mask that is nonzero iff any lane of `sum` equals `target_v`
+/// (both values are strictly below `65_536`).
+#[inline(always)]
+fn simd_u16_eq_mask<S: Simd>(
+    simd: S,
+    sum: S::U32,
+    target_v: S::U32,
+    hi_ff: S::U32,
+    zero_u8: S::U8,
+) -> S::U8 {
+    let diff = simd.u32_xor(sum, target_v);
+    let folded = simd.u32_or(simd.u32_or(diff, simd.u32_shr::<8>(diff)), hi_ff);
+    simd.u8_eq(simd.u32_as_u8(folded), zero_u8)
 }
 
 struct Blake3GrindOp<'a> {
@@ -429,55 +652,127 @@ struct Blake3GrindOp<'a> {
     target_sum: u32,
 }
 
-impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
-    type Output = (u32, [u8; MAX_N]);
-
-    #[inline(always)]
-    fn portable(self, simd: S) -> Self::Output {
-        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
+macro_rules! impl_blake3_grind_body {
+    ($self:ident, $simd:ident, $r0_fn:ident, $xof_fn:ident) => {{
+        let iv = core::array::from_fn(|i| $simd.u32_splat(BLAKE3_IV[i]));
         let key: [S::U32; 8] = core::array::from_fn(|w| {
-            simd.u32_splat(u32::from_le_bytes(
-                self.base_key[w * 4..w * 4 + 4].try_into().unwrap(),
+            $simd.u32_splat(u32::from_le_bytes(
+                $self.base_key[w * 4..w * 4 + 4].try_into().unwrap(),
             ))
         });
-        let r0_cols = b3_hoisted_r0_columns(simd, &key, &iv);
-        let zero = simd.u32_splat(0);
+        let r0_cols = $r0_fn($simd, &key, &iv);
+        let zero = $simd.u32_splat(0);
+        let target_v = $simd.u32_splat($self.target_sum);
+        let hi_ff = $simd.u32_splat(0xFFFF_FF00);
+        let zero_u8 = $simd.u8_splat(0);
 
         let mut m = [zero; 16];
-        let salt_words = self.n / 4;
+        let salt_words = $self.n / 4;
         let salt_start_word = 16 - salt_words;
         for w in 0..salt_words - 1 {
             let off = w * 4;
-            m[salt_start_word + w] = simd.u32_splat(u32::from_le_bytes(
-                self.salt_prefix[off..off + 4].try_into().unwrap(),
+            m[salt_start_word + w] = $simd.u32_splat(u32::from_le_bytes(
+                $self.salt_prefix[off..off + 4].try_into().unwrap(),
             ));
         }
 
         let lanes = S::U32_LANES;
         let lane_offsets_arr: [u32; MAX_U32_LANES] = core::array::from_fn(|i| i as u32);
-        let lane_offsets = simd.u32_load(&lane_offsets_arr);
-        let out_words_n = self.n / 4;
+        let lane_offsets = $simd.u32_load(&lane_offsets_arr);
+        let mut block_ctr_base = 0u32;
 
-        let mut ctr_base = 0u32;
-        loop {
-            m[15] = simd.u32_add(simd.u32_splat(ctr_base), lane_offsets);
-            let cv = b3_compress_from_r0_portable(simd, &r0_cols, &m, out_words_n);
-            let sum_v = simd_digit_sums(simd, &cv, out_words_n, self.w);
-            let mut sums = [0u32; MAX_U32_LANES];
-            simd.u32_store(sum_v, &mut sums);
-            for (lane, &sum) in sums.iter().enumerate().take(lanes) {
-                if sum == self.target_sum {
-                    let mut digest = [0u8; MAX_N];
-                    let mut row = [0u32; MAX_U32_LANES];
-                    for (w, &cw) in cv.iter().enumerate().take(out_words_n) {
-                        simd.u32_store(cw, &mut row);
-                        digest[w * 4..w * 4 + 4].copy_from_slice(&row[lane].to_le_bytes());
+        if $self.n == 16 {
+            loop {
+                m[15] = $simd.u32_add($simd.u32_splat(block_ctr_base), lane_offsets);
+                let out = $xof_fn::<S, 12>($simd, &r0_cols, &key, &m);
+                let s0 = simd_digit_sums($simd, &out[0..4], $self.w);
+                let s1 = simd_digit_sums($simd, &out[4..8], $self.w);
+                let s2 = simd_digit_sums($simd, &out[8..12], $self.w);
+                let s3 = simd_digit_sums($simd, &out[12..16], $self.w);
+                let any = $simd.u8_or(
+                    $simd.u8_or(
+                        simd_u16_eq_mask($simd, s0, target_v, hi_ff, zero_u8),
+                        simd_u16_eq_mask($simd, s1, target_v, hi_ff, zero_u8),
+                    ),
+                    $simd.u8_or(
+                        simd_u16_eq_mask($simd, s2, target_v, hi_ff, zero_u8),
+                        simd_u16_eq_mask($simd, s3, target_v, hi_ff, zero_u8),
+                    ),
+                );
+                if $simd.u8_any(any) {
+                    let mut sums = [[0u32; MAX_U32_LANES]; 4];
+                    $simd.u32_store(s0, &mut sums[0]);
+                    $simd.u32_store(s1, &mut sums[1]);
+                    $simd.u32_store(s2, &mut sums[2]);
+                    $simd.u32_store(s3, &mut sums[3]);
+                    for lane in 0..lanes {
+                        for (j, chunk_sums) in sums.iter().enumerate() {
+                            if chunk_sums[lane] == $self.target_sum {
+                                let mut digest = [0u8; MAX_N];
+                                let mut row = [0u32; MAX_U32_LANES];
+                                let base_w = j * 4;
+                                for w in 0..4 {
+                                    $simd.u32_store(out[base_w + w], &mut row);
+                                    digest[w * 4..w * 4 + 4]
+                                        .copy_from_slice(&row[lane].to_le_bytes());
+                                }
+                                let ctr = ((block_ctr_base + lane as u32) << 2) | (j as u32);
+                                return (ctr, digest);
+                            }
+                        }
                     }
-                    return (ctr_base + lane as u32, digest);
                 }
+                block_ctr_base = block_ctr_base.wrapping_add(lanes as u32);
             }
-            ctr_base = ctr_base.wrapping_add(lanes as u32);
+        } else {
+            let out_words_n = $self.n / 4;
+            loop {
+                m[15] = $simd.u32_add($simd.u32_splat(block_ctr_base), lane_offsets);
+                let out = $xof_fn::<S, 8>($simd, &r0_cols, &key, &m);
+                let s0 = simd_digit_sums($simd, &out[0..out_words_n], $self.w);
+                let s1 = simd_digit_sums($simd, &out[8..8 + out_words_n], $self.w);
+                let any = $simd.u8_or(
+                    simd_u16_eq_mask($simd, s0, target_v, hi_ff, zero_u8),
+                    simd_u16_eq_mask($simd, s1, target_v, hi_ff, zero_u8),
+                );
+                if $simd.u8_any(any) {
+                    let mut sums = [[0u32; MAX_U32_LANES]; 2];
+                    $simd.u32_store(s0, &mut sums[0]);
+                    $simd.u32_store(s1, &mut sums[1]);
+                    for lane in 0..lanes {
+                        for (j, chunk_sums) in sums.iter().enumerate() {
+                            if chunk_sums[lane] == $self.target_sum {
+                                let mut digest = [0u8; MAX_N];
+                                let mut row = [0u32; MAX_U32_LANES];
+                                let base_w = j * 8;
+                                for w in 0..out_words_n {
+                                    $simd.u32_store(out[base_w + w], &mut row);
+                                    digest[w * 4..w * 4 + 4]
+                                        .copy_from_slice(&row[lane].to_le_bytes());
+                                }
+                                let ctr = ((block_ctr_base + lane as u32) << 1) | (j as u32);
+                                return (ctr, digest);
+                            }
+                        }
+                    }
+                }
+                block_ctr_base = block_ctr_base.wrapping_add(lanes as u32);
+            }
         }
+    }};
+}
+
+impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
+    type Output = (u32, [u8; MAX_N]);
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Self::Output {
+        impl_blake3_grind_body!(
+            self,
+            simd,
+            b3_hoisted_r0_columns,
+            b3_compress_xof64_from_r0_portable
+        )
     }
 
     #[inline(always)]
@@ -485,50 +780,12 @@ impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
     where
         S: ArmV9,
     {
-        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
-        let key: [S::U32; 8] = core::array::from_fn(|w| {
-            simd.u32_splat(u32::from_le_bytes(
-                self.base_key[w * 4..w * 4 + 4].try_into().unwrap(),
-            ))
-        });
-        let r0_cols = b3_hoisted_r0_columns_arm_v9(simd, &key, &iv);
-        let zero = simd.u32_splat(0);
-
-        let mut m = [zero; 16];
-        let salt_words = self.n / 4;
-        let salt_start_word = 16 - salt_words;
-        for w in 0..salt_words - 1 {
-            let off = w * 4;
-            m[salt_start_word + w] = simd.u32_splat(u32::from_le_bytes(
-                self.salt_prefix[off..off + 4].try_into().unwrap(),
-            ));
-        }
-
-        let lanes = S::U32_LANES;
-        let lane_offsets_arr: [u32; MAX_U32_LANES] = core::array::from_fn(|i| i as u32);
-        let lane_offsets = simd.u32_load(&lane_offsets_arr);
-        let out_words_n = self.n / 4;
-
-        let mut ctr_base = 0u32;
-        loop {
-            m[15] = simd.u32_add(simd.u32_splat(ctr_base), lane_offsets);
-            let cv = b3_compress_from_r0_arm_v9(simd, &r0_cols, &m, out_words_n);
-            let sum_v = simd_digit_sums(simd, &cv, out_words_n, self.w);
-            let mut sums = [0u32; MAX_U32_LANES];
-            simd.u32_store(sum_v, &mut sums);
-            for (lane, &sum) in sums.iter().enumerate().take(lanes) {
-                if sum == self.target_sum {
-                    let mut digest = [0u8; MAX_N];
-                    let mut row = [0u32; MAX_U32_LANES];
-                    for (w, &cw) in cv.iter().enumerate().take(out_words_n) {
-                        simd.u32_store(cw, &mut row);
-                        digest[w * 4..w * 4 + 4].copy_from_slice(&row[lane].to_le_bytes());
-                    }
-                    return (ctr_base + lane as u32, digest);
-                }
-            }
-            ctr_base = ctr_base.wrapping_add(lanes as u32);
-        }
+        impl_blake3_grind_body!(
+            self,
+            simd,
+            b3_hoisted_r0_columns_arm_v9,
+            b3_compress_xof64_from_r0_arm_v9
+        )
     }
 }
 
@@ -584,11 +841,15 @@ macro_rules! impl_blake3_chains_body {
             let mut max_steps = 0u32;
             let mut min_steps = u32::MAX;
 
+            let first_key = $self.jobs[base].key;
+            let same_key = (1..active).all(|lane| $self.jobs[base + lane].key == first_key);
             for lane in 0..active {
                 let job = &$self.jobs[base + lane];
-                for w in 0..8 {
-                    key_w[w][lane] =
-                        u32::from_le_bytes(job.key[w * 4..w * 4 + 4].try_into().unwrap());
+                if !same_key {
+                    for w in 0..8 {
+                        key_w[w][lane] =
+                            u32::from_le_bytes(job.key[w * 4..w * 4 + 4].try_into().unwrap());
+                    }
                 }
                 for w in 0..val_words {
                     val_w[w][lane] =
@@ -604,7 +865,15 @@ macro_rules! impl_blake3_chains_body {
                 }
             }
 
-            let key_v: [S::U32; 8] = core::array::from_fn(|w| $simd.u32_load(&key_w[w]));
+            let key_v: [S::U32; 8] = if same_key {
+                core::array::from_fn(|w| {
+                    $simd.u32_splat(u32::from_le_bytes(
+                        first_key[w * 4..w * 4 + 4].try_into().unwrap(),
+                    ))
+                })
+            } else {
+                core::array::from_fn(|w| $simd.u32_load(&key_w[w]))
+            };
             let r0_cols = if can_hoist_r0 {
                 $r0_fn($simd, &key_v, &iv)
             } else {
@@ -634,8 +903,10 @@ macro_rules! impl_blake3_chains_body {
                 m[val_start..(val_start + val_words)].copy_from_slice(&cur_val[..val_words]);
                 m[15] = pos_v;
 
-                let cv = if can_hoist_r0 {
-                    $from_r0_fn($simd, &r0_cols, &m, val_words)
+                let cv = if n == 16 {
+                    $from_r0_fn::<S, 11>($simd, &r0_cols, &m, 4)
+                } else if can_hoist_r0 {
+                    $from_r0_fn::<S, 9>($simd, &r0_cols, &m, val_words)
                 } else {
                     let mut cv = key_v;
                     $full_fn($simd, &mut cv, &iv, &m, 64, flags);
@@ -786,24 +1057,74 @@ const SHA256_IV: [u32; 8] = [
 ];
 
 const SHA256_K: [u32; 64] = [
-    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
     0xc671_78f2,
 ];
 
 #[inline(always)]
-fn sha256_compress_lanes<S: Simd>(
-    simd: S,
-    h_in: &[S::U32; 8],
-    w_in: &[S::U32; 16],
-) -> [S::U32; 8] {
+fn sha256_compress_lanes<S: Simd>(simd: S, h_in: &[S::U32; 8], w_in: &[S::U32; 16]) -> [S::U32; 8] {
     let mut w = *w_in;
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *h_in;
 
@@ -906,12 +1227,7 @@ pub(crate) fn sha256_chain_step_scalar(
 
 /// Scalar SHA-256 salt hash: `SHA-256(base_key[32] || 0^{32} || salt[..n])[..n]`.
 #[inline]
-pub(crate) fn sha256_salt_hash_scalar(
-    base_key: &[u8; 32],
-    salt: &[u8],
-    n: usize,
-    out: &mut [u8],
-) {
+pub(crate) fn sha256_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize, out: &mut [u8]) {
     use sha2::{Digest as _, Sha256};
     let mut pad = [0u8; 64];
     pad[..32].copy_from_slice(base_key);
@@ -1037,10 +1353,12 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
             for lane in 0..active {
                 let job = &self.jobs[base + lane];
                 for w in 0..8 {
-                    key_w[w][lane] = u32::from_be_bytes(job.key[w * 4..w * 4 + 4].try_into().unwrap());
+                    key_w[w][lane] =
+                        u32::from_be_bytes(job.key[w * 4..w * 4 + 4].try_into().unwrap());
                 }
                 for w in 0..val_words {
-                    val_w[w][lane] = u32::from_be_bytes(job.val[w * 4..w * 4 + 4].try_into().unwrap());
+                    val_w[w][lane] =
+                        u32::from_be_bytes(job.val[w * 4..w * 4 + 4].try_into().unwrap());
                 }
                 pos_cur[lane] = job.start_pos;
                 rem[lane] = job.steps;
@@ -1285,12 +1603,7 @@ pub(crate) fn sha3_chain_step_scalar(
 
 /// Scalar SHA3-256 salt hash: `SHA3-256(base_key[32] || salt[..n])[..n]`.
 #[inline]
-pub(crate) fn sha3_salt_hash_scalar(
-    base_key: &[u8; 32],
-    salt: &[u8],
-    n: usize,
-    out: &mut [u8],
-) {
+pub(crate) fn sha3_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize, out: &mut [u8]) {
     use sha3::{Digest as _, Sha3_256};
     let mut h = Sha3_256::new();
     h.update(base_key);
@@ -1541,11 +1854,7 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
     }
 }
 
-pub(crate) fn sha3_run_chains(
-    jobs: &mut [ChainJob],
-    n: usize,
-    table: Option<(&mut [u32], usize)>,
-) {
+pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
     if jobs.is_empty() {
         return;
     }
@@ -1594,7 +1903,12 @@ mod tests {
 
     #[test]
     fn blake3_chains_and_grind_match_scalar_and_all_profiles() {
-        for (n, w, s) in [(16, 256, 2040), (16, 16, 240), (24, 256, 3060), (32, 256, 4080)] {
+        for (n, w, s) in [
+            (16, 256, 2040),
+            (16, 16, 240),
+            (24, 256, 3060),
+            (32, 256, 4080),
+        ] {
             let init = make_jobs(20, n);
             let mut simd_jobs = init.clone();
             blake3_run_chains(&mut simd_jobs, n, None);
@@ -1620,7 +1934,7 @@ mod tests {
             assert!(digits_sum_matches(&digest, n, w, s));
         }
 
-        // Cross-profile SIMD consistency check for BLAKE3 chains & grind.
+        // Cross-profile SIMD consistency check for BLAKE3 chains & wide-XOF grind.
         let init = make_jobs(16, 16);
         check_consistent(|| {
             struct Owned(Vec<ChainJob>);
@@ -1650,11 +1964,33 @@ mod tests {
             }
             Owned(init.clone())
         });
+
+        let grind_key = [0xABu8; 32];
+        let grind_prefix = [0xCDu8; MAX_N];
+        for (n, w, target_sum) in [
+            (16, 256, 2040),
+            (16, 16, 240),
+            (24, 256, 3060),
+            (32, 256, 4080),
+        ] {
+            check_consistent(|| Blake3GrindOp {
+                base_key: &grind_key,
+                salt_prefix: &grind_prefix,
+                n,
+                w,
+                target_sum,
+            });
+        }
     }
 
     #[test]
     fn sha256_chains_and_grind_match_scalar_and_all_profiles() {
-        for (n, w, s) in [(16, 256, 2040), (16, 16, 240), (24, 256, 3060), (32, 256, 4080)] {
+        for (n, w, s) in [
+            (16, 256, 2040),
+            (16, 16, 240),
+            (24, 256, 3060),
+            (32, 256, 4080),
+        ] {
             let init = make_jobs(20, n);
             let mut simd_jobs = init.clone();
             sha256_run_chains(&mut simd_jobs, n, None);
@@ -1701,7 +2037,12 @@ mod tests {
 
     #[test]
     fn sha3_chains_and_grind_match_scalar_and_all_profiles() {
-        for (n, w, s) in [(16, 256, 2040), (16, 16, 240), (24, 256, 3060), (32, 256, 4080)] {
+        for (n, w, s) in [
+            (16, 256, 2040),
+            (16, 16, 240),
+            (24, 256, 3060),
+            (32, 256, 4080),
+        ] {
             let init = make_jobs(12, n);
             let mut simd_jobs = init.clone();
             sha3_run_chains(&mut simd_jobs, n, None);

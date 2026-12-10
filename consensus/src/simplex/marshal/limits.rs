@@ -68,14 +68,13 @@ mod tests {
     use commonware_cryptography::{
         Committable, Sha256 as Sha256Hasher,
         bls12381::primitives::variant::{MinPk, MinSig},
-        certificate::{Scoped, Verifier as _, mocks::Fixture},
+        certificate::{Scheme as _, Scoped, Verifier as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256,
     };
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography::certificate::Scheme as _;
     use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p8Root1};
     use commonware_math::algebra::Random as _;
     use commonware_parallel::Sequential;
@@ -226,23 +225,22 @@ mod tests {
         // u64::MAX with trees rooted at their respective view windows.
         for (start_view, view) in [(0u64, 1u64), (0, 127), (0, 128), (u64::MAX - 15, u64::MAX)] {
             let fixture = if start_view == 0 {
-                wots_c::fixture::<
-                    WotsCBlake3W16,
-                    Epoch2p8Root1,
-                    _,
-                >(&mut rng, NAMESPACE, 4)
+                wots_c::fixture::<WotsCBlake3W16, Epoch2p8Root1, _>(&mut rng, NAMESPACE, 4)
             } else {
-                wots_c::fixture_at::<
-                    WotsCBlake3W16,
-                    Epoch2p8Root1,
-                    _,
-                >(&mut rng, NAMESPACE, 4, start_view - (256 - 16))
+                wots_c::fixture_at::<WotsCBlake3W16, Epoch2p8Root1, _>(
+                    &mut rng,
+                    NAMESPACE,
+                    4,
+                    start_view - (256 - 16),
+                )
             };
             let max_cert = <wots_c::Scheme<
                 commonware_cryptography::ed25519::PublicKey,
                 WotsCBlake3W16,
                 Epoch2p8Root1,
-            > as commonware_cryptography::certificate::Verifier>::max_certificate_size(4);
+            > as commonware_cryptography::certificate::Verifier>::max_certificate_size(
+                4
+            );
             let proposal = Proposal::new(
                 Round::new(Epoch::new(view), View::new(view)),
                 View::new(view - 1),

@@ -18,11 +18,13 @@
 //!   entries `(F(v), H(N(v)), K_fin(v), path)` (224 B each), yielding 23.7 KB self-contained
 //!   finalization certificates for 67/100 validators.
 
-use crate::scheme::{
-    Label, PreparedKey, PublicKey, SEED_LEN, Signature, Variant, hash_message_digest,
-    private::HashSuite, recover_public_keys_batch_digests,
+use crate::{
+    scheme::{
+        Label, PreparedKey, PublicKey, SEED_LEN, Signature, Variant, hash_message_digest,
+        private::HashSuite, recover_public_keys_batch_digests,
+    },
+    simd::MAX_N,
 };
-use crate::simd::MAX_N;
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::BufMut;
@@ -64,7 +66,7 @@ const TAG_FINALIZE: u8 = 2;
 ///
 /// Sealed to the workspace's power-of-two epoch profiles.
 pub trait EpochConfig:
-    Clone + Copy + Debug + Default + Eq + Hash + Ord + Send + Sync + 'static + sealed::SealedEpoch
+    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + sealed::SealedEpoch
 {
     /// Number of consensus views covered by one epoch tree (power of two).
     const VIEWS: usize;

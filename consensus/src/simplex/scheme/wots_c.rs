@@ -58,10 +58,10 @@ mod mocks {
     };
     use commonware_math::algebra::Random;
     use commonware_utils::ordered::BiMap;
-    use rand_core::{CryptoRng, Rng};
+    use rand_core::CryptoRng;
 
     /// Builds a test fixture of `n` consensus WOTS+C validators covering views `0..E::VIEWS`.
-    pub fn fixture<V: Variant, E: EpochConfig, R: Rng + CryptoRng>(
+    pub fn fixture<V: Variant, E: EpochConfig, R: CryptoRng>(
         rng: &mut R,
         namespace: &[u8],
         n: u32,
@@ -71,7 +71,7 @@ mod mocks {
 
     /// Builds a test fixture of `n` consensus WOTS+C validators covering
     /// `start_view..start_view + E::VIEWS`.
-    pub fn fixture_at<V: Variant, E: EpochConfig, R: Rng + CryptoRng>(
+    pub fn fixture_at<V: Variant, E: EpochConfig, R: CryptoRng>(
         rng: &mut R,
         namespace: &[u8],
         n: u32,
@@ -104,8 +104,7 @@ mod mocks {
 
         let ordered_participants: Vec<PublicKey> =
             order.iter().map(|&i| identities[i].clone()).collect();
-        let ordered_private_keys: Vec<PrivateKey> =
-            order.iter().map(|&i| sks[i].clone()).collect();
+        let ordered_private_keys: Vec<PrivateKey> = order.iter().map(|&i| sks[i].clone()).collect();
         let participants = BiMap::try_from(pairs).expect("random identity keys are distinct");
 
         let mut tree_opts: Vec<Option<EpochTree<V, E>>> = trees.into_iter().map(Some).collect();
