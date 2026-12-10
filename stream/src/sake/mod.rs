@@ -53,7 +53,7 @@
 //! Callers must enforce a deadline covering the whole attempt, including the bouncer. Discard
 //! the connection after handshake failure or cancellation.
 //!
-//! # Several Configurations
+//! # Multiple Suites
 //!
 //! [Sake] runs one signer and one KEM with every peer. [Multi] holds several configurations and
 //! runs the one each peer's suite selects, so a network can move its peers from one signature
