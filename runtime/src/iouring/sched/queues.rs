@@ -146,18 +146,26 @@ impl Global {
     }
 
     /// Take a share of the queue: one runnable more than an even split between
-    /// the pool's workers, whose number `workers` returns. Returns the oldest
-    /// and queues the rest in `ready`, no more than it has room for and no more
-    /// than would fill it to half, so a take into a run queue already half full
-    /// returns only the oldest. `workers` is called only once the queue is
-    /// locked, so the empty path reads nothing but the mirror.
+    /// the pool's workers, whose number `workers` returns, raised to
+    /// `busy_share` if `ready` holds two or more runnables.
+    ///
+    /// Returns the oldest and queues the rest in `ready`, no more than the
+    /// queue holds, than `ready` has room for, or than would fill it to half,
+    /// so a take into a run queue already half full returns only the oldest.
+    /// `workers` is called only once the queue is locked, so the empty path
+    /// reads nothing but the mirror.
     ///
     /// The caller owns `ready` for a worker in this pool and must poll or
     /// discard the returned runnable. Returns `None` if the mirrored length
     /// is zero or another take or the close has emptied the queue before it
     /// is locked.
     #[must_use]
-    pub fn take(&self, ready: &mut Ready, workers: impl FnOnce() -> usize) -> Option<Runnable> {
+    pub fn take(
+        &self,
+        ready: &mut Ready,
+        workers: impl FnOnce() -> usize,
+        busy_share: usize,
+    ) -> Option<Runnable> {
         // The queue is usually empty, so the mirrored length answers that
         // without the lock.
         if self.is_empty() {
@@ -166,17 +174,25 @@ impl Global {
         let mut queue = self.lock();
 
         // One more than an even split, so a lone runnable still moves and a
-        // burst spreads over the workers that look. Another take may have
-        // emptied the queue since the check above, so the share never exceeds
-        // what is left.
+        // burst spreads over the workers that look. A taker with two or more
+        // runnables queued raises it to at least `busy_share`, since what it
+        // leaves can wait for its next check. With one queued, the extras would
+        // wait for that runnable's whole next poll instead. The caps below can
+        // still lower it. Another take may have emptied the queue since the
+        // check above, so the share never exceeds what is left. The run queue's
+        // length and room come from one snapshot.
+        let (queued, room) = ready.occupancy();
         let len = queue.runnables.len();
-        let share = (len / workers() + 1).min(len);
+        let mut share = len / workers() + 1;
+        if busy_share > 1 && queued >= 2 {
+            share = share.max(busy_share);
+        }
+        let share = share.min(len);
 
         // The caller polls the first runnable next, and the run queue takes the
         // rest. Filling at most its oldest half keeps every taken runnable out
         // of the half an overflow exports and bounds the work under the lock.
         // The room read here only grows before the pushes below.
-        let (queued, room) = ready.occupancy();
         let admitted = room.min(HALF.saturating_sub(queued));
         let count = share.min(admitted + 1);
 
