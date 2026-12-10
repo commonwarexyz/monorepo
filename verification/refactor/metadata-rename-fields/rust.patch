@@ -1,0 +1,181 @@
+# refactor: rename the field State.key_order_changed to rewrite_version (storage/src/metadata/storage.rs)
+# refactor: rename the field Wrapper.modified to dirty
+# refactor: verification/fields.toml keeps the proof-side names key_order_changed and modified of the two fields
+diff --git a/storage/src/metadata/storage.rs b/storage/src/metadata/storage.rs
+index 57eed9622..ad94d2714 100644
+--- a/storage/src/metadata/storage.rs
++++ b/storage/src/metadata/storage.rs
+@@ -32,7 +32,7 @@ struct Wrapper<B: Blob, K: Span> {
+     blob: B,
+     version: u64,
+     lengths: HashMap<K, Info>,
+-    modified: BTreeSet<K>,
++    dirty: BTreeSet<K>,
+     data: IoBufMut,
+ }
+ 
+@@ -43,7 +43,7 @@ impl<B: Blob, K: Span> Wrapper<B, K> {
+             blob,
+             version,
+             lengths,
+-            modified: BTreeSet::new(),
++            dirty: BTreeSet::new(),
+             data,
+         }
+     }
+@@ -54,7 +54,7 @@ impl<B: Blob, K: Span> Wrapper<B, K> {
+             blob,
+             version: 0,
+             lengths: HashMap::new(),
+-            modified: BTreeSet::new(),
++            dirty: BTreeSet::new(),
+             data: IoBufMut::default(),
+         }
+     }
+@@ -64,7 +64,7 @@ impl<B: Blob, K: Span> Wrapper<B, K> {
+ struct State<B: Blob, K: Span> {
+     cursor: usize,
+     next_version: u64,
+-    key_order_changed: u64,
++    rewrite_version: u64,
+     blobs: [Wrapper<B, K>; 2],
+     /// The completion of the last started sync, until observed.
+     ///
+@@ -144,7 +144,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+             state: State {
+                 cursor,
+                 next_version,
+-                key_order_changed: next_version, // rewrite on startup because we don't have a diff record
++                rewrite_version: next_version, // rewrite on startup because we don't have a diff record
+                 blobs: [left_wrapper, right_wrapper],
+                 pending: None,
+             },
+@@ -257,8 +257,8 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         //
+         // We need to mark both blobs as modified because we may need to update both files.
+         let cursor = self.state.cursor;
+-        self.state.blobs[cursor].modified.insert(key.clone());
+-        self.state.blobs[1 - cursor].modified.insert(key.clone());
++        self.state.blobs[cursor].dirty.insert(key.clone());
++        self.state.blobs[1 - cursor].dirty.insert(key.clone());
+ 
+         Some(value)
+     }
+@@ -269,7 +269,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         self.map.clear();
+ 
+         // Mark key order as changed
+-        self.state.key_order_changed = self.state.next_version;
++        self.state.rewrite_version = self.state.next_version;
+         self.keys.set(0);
+     }
+ 
+@@ -283,10 +283,10 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         // We need to mark both blobs as modified because we may need to update both files.
+         if previous.is_some() {
+             let cursor = self.state.cursor;
+-            self.state.blobs[cursor].modified.insert(key.clone());
+-            self.state.blobs[1 - cursor].modified.insert(key);
++            self.state.blobs[cursor].dirty.insert(key.clone());
++            self.state.blobs[1 - cursor].dirty.insert(key);
+         } else {
+-            self.state.key_order_changed = self.state.next_version;
++            self.state.rewrite_version = self.state.next_version;
+         }
+         let _ = self.keys.try_set(self.map.len());
+         previous
+@@ -315,7 +315,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+ 
+         // Mark key as modified.
+         if past.is_some() {
+-            self.state.key_order_changed = self.state.next_version;
++            self.state.rewrite_version = self.state.next_version;
+         }
+         let _ = self.keys.try_set(self.map.len());
+ 
+@@ -336,7 +336,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+ 
+         // If the number of keys has changed, mark the key order as changed
+         if new_len != old_len {
+-            self.state.key_order_changed = self.state.next_version;
++            self.state.rewrite_version = self.state.next_version;
+             let _ = self.keys.try_set(self.map.len());
+         }
+     }
+@@ -372,7 +372,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         // Extract values we need
+         let cursor = self.state.cursor;
+         let next_version = self.state.next_version;
+-        let key_order_changed = self.state.key_order_changed;
++        let rewrite_version = self.state.rewrite_version;
+ 
+         // Compute next version.
+         //
+@@ -389,7 +389,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         // deltas it has not yet received. If the target has none, the current
+         // cursor already points at a durable copy of the latest state and
+         // writing another version would only rotate blobs.
+-        if key_order_changed < past_version && self.state.blobs[target_cursor].modified.is_empty() {
++        if rewrite_version < past_version && self.state.blobs[target_cursor].dirty.is_empty() {
+             return Ok(Handle::ready(Ok(())));
+         }
+ 
+@@ -404,8 +404,8 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         // encoded buffer for equal-size values as we go. If any value changes
+         // encoded length, subsequent offsets shift and the blob must be rebuilt.
+         let mut overwrite = true;
+-        if key_order_changed < past_version {
+-            for key in target.modified.iter() {
++        if rewrite_version < past_version {
++            for key in target.dirty.iter() {
+                 let info = target.lengths.get(key).expect("key must exist");
+                 let new_value = self.map.get(key).expect("key must exist");
+                 if info.length == new_value.encode_size() {
+@@ -455,7 +455,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+             } else {
+                 // Larger metadata stores write only modified values, the version, and the checksum.
+                 let writes = target
+-                    .modified
++                    .dirty
+                     .iter()
+                     .map(|key| {
+                         let info = target.lengths.get(key).expect("key must exist");
+@@ -490,7 +490,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+             };
+ 
+             // Clear modified keys to avoid writing the same data
+-            target.modified.clear();
++            target.dirty.clear();
+ 
+             // Update state
+             target.version = next_version;
+@@ -500,7 +500,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         }
+ 
+         // Clear modified keys to avoid writing the same data
+-        target.modified.clear();
++        target.dirty.clear();
+ 
+         // Since we can't overwrite in place, we rewrite the entire blob.
+         // `IoBufMut` does not grow, so compute the final encoded length before
+diff --git a/verification/fields.toml b/verification/fields.toml
+--- a/verification/fields.toml
++++ b/verification/fields.toml
+@@ -267,7 +267,7 @@
+ [commonware_storage::metadata::storage::State]
+ cursor = "cursor"
+ next_version = "next_version"
+-key_order_changed = "key_order_changed"
++key_order_changed = "rewrite_version"
+ blobs = "blobs"
+ pending = "pending"
+ 
+@@ -275,7 +275,7 @@
+ blob = "blob"
+ version = "version"
+ lengths = "lengths"
+-modified = "modified"
++modified = "dirty"
+ data = "data"
+ 
+ [commonware_utils::futures::try_join_all::Bounded]

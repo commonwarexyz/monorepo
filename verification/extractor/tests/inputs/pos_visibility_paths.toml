@@ -1,0 +1,1 @@
+opaque = ["pos_visibility_paths::Get | test: a generated class"]

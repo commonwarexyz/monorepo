@@ -1,0 +1,2175 @@
+diff --git a/verification/differential/Cargo.lock b/verification/differential/Cargo.lock
+index 42608885f2..ce61a06e4e 100644
+--- a/verification/differential/Cargo.lock
++++ b/verification/differential/Cargo.lock
+@@ -394,9 +394,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+ 
+ [[package]]
+ name = "aws-lc-rs"
+-version = "1.18.2"
++version = "1.19.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13"
++checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+ dependencies = [
+  "aws-lc-sys",
+  "untrusted",
+@@ -405,9 +405,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "aws-lc-sys"
+-version = "0.46.0"
++version = "0.47.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc"
++checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+ dependencies = [
+  "cc",
+  "cmake",
+diff --git a/verification/differential/mutants.py b/verification/differential/mutants.py
+index 9e272cc577..53197eda6c 100644
+--- a/verification/differential/mutants.py
++++ b/verification/differential/mutants.py
+@@ -322,7 +322,7 @@ MUTANTS = [
+      "let t6 : Bool := (U64.lt t7 t8)", "let t6 : Bool := (U64.le t7 t8)", [],
+      "a truncate to the current size shrinks"),
+     ("async", RT, PAGED + "writer.Writer_Recovering.shrink.closure_0",
+-     "let t119 : Bool := (t120 != t121)", "let t119 : Bool := (t120 == t121)", [],
++     "let t123 : Bool := (t124 != t125)", "let t123 : Bool := (t124 == t125)", [],
+      "a shrink resizes where the physical size stays"),
+     ("async", RT, PAGED + "writer.Writer.partial_page_dirty",
+      "let t4 : Bool := (t5 != (0 : Usize))", "let t4 : Bool := (t5 == (0 : Usize))", [],
+@@ -360,7 +360,7 @@ MUTANTS = [
+     ("async", RT, PAGED + "writer.Writer.read_into.closure_0", "let offset_5_ : U64 := offset_30_",
+      "let offset_5_ : U64 := offset_30_ + 1", [], "read_into reads one byte later"),
+     ("async", RT, PAGED + "writer.Writer.recoverable_prefix_len_at_most.closure_0",
+-     "(core.result.Result.Ok t199)", "(core.result.Result.Ok (t199 + 1))", [],
++     "(core.result.Result.Ok t203)", "(core.result.Result.Ok (t203 + 1))", [],
+      "the scan reports one byte more"),
+     ("async", ST, FIXED + "fixed.Inner.append.closure_0", "let t85 : U64 := position",
+      "let t85 : U64 := position + 1", [], "append reports the next position"),
+@@ -377,8 +377,8 @@ MUTANTS = [
+      "let ret : (Option (commonware_runtime.utils.buffer.paged.sealed.Sealed B)) := none", [],
+      "try_snapshot returns no handle"),
+     ("async", RT, PAGED + "writer.Writer_Append.sealed_handle",
+-     "    if t32 then",
+-     "    if !t32 then",
++     "    if t35 then",
++     "    if !t35 then",
+      [], "a sealed handle keeps no partial page where the tip holds one"),
+     ("async", RT, PAGED + "writer.Writer_Append.seal.closure_0",
+      "(Phase := commonware_runtime.utils.buffer.paged.writer.Append) self_3_ true false",
+@@ -443,14 +443,14 @@ MUTANTS = [
+      "let t188 : U64 := new_blob_size", "let t188 : U64 := new_blob_size + 131072", [],
+      "a recovery that trims grows the blob by 128 KiB"),
+     ("async", RT, PAGED + "writer.Writer.flush_internal.closure_0",
+-     "let t159 : U64 := write_at_offset", "let t159 : U64 := write_at_offset + 131072", [],
++     "let t168 : U64 := write_at_offset", "let t168 : U64 := write_at_offset + 131072", [],
+      "a flush writes its pages 128 KiB further"),
+     ("async", RT, PAGED + "writer.Writer_Append.try_snapshot",
+      "let ret : (Option (commonware_runtime.utils.buffer.paged.sealed.Sealed B)) := (some t6)",
+      "let ret : (Option (commonware_runtime.utils.buffer.paged.sealed.Sealed B)) ← M.panic", [],
+      "try_snapshot panics where it takes a handle"),
+     ("async", RT, PAGED + "writer.Writer_Append.snapshot.closure_0",
+-     ":= (core.result.Result.Ok t33)", "← M.panic", [],
++     ":= (core.result.Result.Ok t32)", "← M.panic", [],
+      "snapshot panics where it takes a handle"),
+     ("async", ST, FIXED + "fixed.Inner.recover_pruning_boundary",
+      "let blob_boundary : U64 := (0 : U64)", "let blob_boundary : U64 := (1 : U64)", [],
+@@ -475,7 +475,7 @@ MUTANTS = [
+     ("async", ST, PUB + "upsert_sync.closure_0", "(core.result.Result.Ok t36)", META_ERR, [],
+      "a commit that completed reported as an error"),
+     ("async", RT, PAGED + "writer.Writer.append.closure_0",
+-     "Writer B Phase) := { self_3_ with buffer := t75 }", "Writer B Phase) := self_3_", [],
++     "Writer B Phase) := { self_3_ with buffer := t79 }", "Writer B Phase) := self_3_", [],
+      "append keeps none of its bytes"),
+     ("async", RT, PAGED + "writer.Writer.size", "  pure ret", "  pure (ret + 1)", [],
+      "size reports one byte more"),
+@@ -493,8 +493,8 @@ MUTANTS = [
+      "commonware_runtime.utils.handle.Handle.spent", [],
+      "start_sync returns a spent handle"),
+     ("async", RT, PAGED + "writer.Writer_Append.seal.closure_0",
+-     "let t79 : (commonware_runtime.utils.handle.Handle Unit) := handle",
+-     "let t79 : (commonware_runtime.utils.handle.Handle Unit) := "
++     "let t78 : (commonware_runtime.utils.handle.Handle Unit) := handle",
++     "let t78 : (commonware_runtime.utils.handle.Handle Unit) := "
+      "commonware_runtime.utils.handle.Handle.spent", [],
+      "seal returns a spent handle"),
+     ("async", RT, PAGED + "writer.Writer.start_sync.closure_0",
+@@ -504,8 +504,8 @@ MUTANTS = [
+      "(core.result.Result.Err commonware_runtime.Error.Closed)⟩", [],
+      "start_sync returns a handle that fails"),
+     ("async", RT, PAGED + "writer.Writer_Append.seal.closure_0",
+-     "let t79 : (commonware_runtime.utils.handle.Handle Unit) := handle",
+-     "let t79 : (commonware_runtime.utils.handle.Handle Unit) := "
++     "let t78 : (commonware_runtime.utils.handle.Handle Unit) := handle",
++     "let t78 : (commonware_runtime.utils.handle.Handle Unit) := "
+      "⟨commonware_runtime.utils.handle.Handle.readyFut "
+      "(core.result.Result.Err commonware_runtime.Error.Closed)⟩", [],
+      "seal returns a handle that fails"),
+diff --git a/verification/differential/src/pure/errors.rs b/verification/differential/src/pure/errors.rs
+index 4f6fa7c9cf..d732e09ce9 100644
+--- a/verification/differential/src/pure/errors.rs
++++ b/verification/differential/src/pure/errors.rs
+@@ -101,5 +101,6 @@ pub(crate) fn journal(e: &journal::Error) -> String {
+         E::InvalidConfiguration(a) => format!("invalidconfiguration {}", s(a)),
+         E::ChecksumMismatch(a, b) => format!("checksummismatch {a} {b}"),
+         E::EmptyAppend => "emptyappend".into(),
++        E::SectionNotFlushed(n) => format!("sectionnotflushed {n}"),
+     }
+ }
+diff --git a/verification/fields.toml b/verification/fields.toml
+index 8fb44e5d16..d3d70efafa 100644
+--- a/verification/fields.toml
++++ b/verification/fields.toml
+@@ -98,6 +98,19 @@ page_size = "page_size"
+ next_id = "next_id"
+ cache = "cache"
+ 
++[commonware_runtime::utils::buffer::paged::cache::PageLease]
++cache_ref = "cache_ref"
++id = "id"
++
++[commonware_runtime::utils::buffer::paged::cache::Cache]
++cache = "cache"
++hints = "hints"
++page_size = "page_size"
++page_fetches = "page_fetches"
++batches = "batches"
++residency = "residency"
++retired = "retired"
++
+ [commonware_runtime::utils::buffer::paged::read::BufferState]
+ buffer = "buffer"
+ num_pages = "num_pages"
+@@ -139,8 +152,7 @@ exhausted = "exhausted"
+ blob = "blob"
+ size = "size"
+ partial_page = "partial_page"
+-cache_ref = "cache_ref"
+-id = "id"
++lease = "lease"
+ 
+ [commonware_runtime::utils::buffer::paged::sealed::Sealed]
+ inner = "inner"
+@@ -160,8 +172,7 @@ position = "position"
+ 
+ [commonware_runtime::utils::buffer::paged::view::View]
+ blob = "blob"
+-cache_ref = "cache_ref"
+-id = "id"
++lease = "lease"
+ size = "size"
+ tail_offset = "tail_offset"
+ tail = "tail"
+@@ -173,8 +184,7 @@ current_page = "current_page"
+ partial_page_state = "partial_page_state"
+ durable_page_state = "durable_page_state"
+ sync_state = "sync_state"
+-id = "id"
+-cache_ref = "cache_ref"
++lease = "lease"
+ buffer = "buffer"
+ 
+ [commonware_storage::journal::contiguous::blobs::Metrics]
+diff --git a/verification/lean/Commonware/Differential/Pure.lean b/verification/lean/Commonware/Differential/Pure.lean
+index 657223c078..9ec05b02e2 100644
+--- a/verification/lean/Commonware/Differential/Pure.lean
++++ b/verification/lean/Commonware/Differential/Pure.lean
+@@ -204,6 +204,7 @@ def journalErr : commonware_storage.journal.Error → List String
+   | .InvalidConfiguration a => ["invalidconfiguration", str a]
+   | .ChecksumMismatch a b => ["checksummismatch", toString a, toString b]
+   | .EmptyAppend => ["emptyappend"]
++  | .SectionNotFlushed n => ["sectionnotflushed", toString n]
+ 
+ /-- The tokens of a journal result holding a `u64`. -/
+ def journalU64 : core.result.Result U64 commonware_storage.journal.Error → List String
+@@ -476,7 +477,7 @@ def evalCase (name : String) (args : List String) : Except String (List String)
+     pure (renderMem m fun (c, d) => ["ok", hexOf d, toString c.position.val.toNat])
+   | "copy_tail_overlap", [to, tail, off, len] => do
+     let cache : cache.CacheRef := ⟨⟨1, by decide⟩, ⟨0⟩, ⟨0⟩⟩
+-    let v : view.View Unit := ⟨⟨(), ⟨0⟩⟩, cache, 0, 0, (← nat to).toUInt64, .Sealed (← bytes tail)⟩
++    let v : view.View Unit := ⟨⟨(), ⟨0⟩⟩, ⟨cache, 0⟩, 0, (← nat to).toUInt64, .Sealed (← bytes tail)⟩
+     let buf := Array.replicate (← nat len) (0xee : U8)
+     let off := (← nat off).toUInt64
+     let m := do
+diff --git a/verification/lean/Commonware/Proofs/PagedFields.lean b/verification/lean/Commonware/Proofs/PagedFields.lean
+index 741dd1ad70..48180cffff 100644
+--- a/verification/lean/Commonware/Proofs/PagedFields.lean
++++ b/verification/lean/Commonware/Proofs/PagedFields.lean
+@@ -17,7 +17,12 @@ generated structure. This file is the one place where a proof meets those names
+  s.atBoundary q b, s.atPartial q b a  the writer a shrink leaves: at a page boundary, or with a
+                                       durable partial page
+  Writer.make (current_page := q) ...  a writer by named fields, never by position
++ s.leaseArc, s.pageLease              the counted Arc of the page lease of the writer's blob
++                                      (Writer::lease) and the lease
++ cr.cell                              the cell of the page cache (CacheRef::cache)
++ s.cache_ref, s.id                    the page cache and the blob's id in it, through the lease
+  CacheRef.make p a l                  a page cache handle by named fields
++ PageLease.make c i                   a page lease by named fields
+  c.slotList, c.freeList              the slots and the detached slots of the page table of a
+                                       cache (utils Cache)
+  c.slotCount, c.freeCount, c.limit    their numbers, and the resident limit
+@@ -58,14 +63,26 @@ abbrev Writer.atPartial (s : Writer B Phase) (q : U64) (b : tip.Buffer) (a : Act
+   { s with current_page := q, buffer := b, sync_state := .Clean,
+            partial_page_state := some a, durable_page_state := some a }
+ 
++/-- The counted `Arc` of the page lease of the writer's blob. -/
++abbrev Writer.leaseArc (s : Writer B Phase) : Commonware.Std.Arc cache.PageLease := s.lease
++
++/-- The page lease of the writer's blob: the content of its counted `Arc`. -/
++abbrev Writer.pageLease (s : Writer B Phase) : cache.PageLease := s.leaseArc.val
++
++/-- The page cache of the writer, which its lease names. -/
++abbrev Writer.cache_ref (s : Writer B Phase) : cache.CacheRef := s.pageLease.cache_ref
++
++/-- The id of the writer's blob in the page cache, which its lease holds. -/
++abbrev Writer.id (s : Writer B Phase) : U64 := s.pageLease.id
++
+ /-- A writer from its fields, by name. -/
+ abbrev Writer.make (phase : core.marker.PhantomData Phase) (blob : Commonware.Std.Arc B)
+     (current_page : U64) (partial_page_state durable_page_state : Option ActiveChecksum)
+-    (sync_state : SyncState) (id : U64) (cache_ref : cache.CacheRef) (buffer : tip.Buffer) :
++    (sync_state : SyncState) (lease : Commonware.Std.Arc cache.PageLease) (buffer : tip.Buffer) :
+     Writer B Phase :=
+   { phase := phase, blob := blob, current_page := current_page,
+     partial_page_state := partial_page_state, durable_page_state := durable_page_state,
+-    sync_state := sync_state, id := id, cache_ref := cache_ref, buffer := buffer }
++    sync_state := sync_state, lease := lease, buffer := buffer }
+ 
+ end commonware_runtime.utils.buffer.paged.writer
+ 
+@@ -77,6 +94,13 @@ abbrev CacheRef.make (page_size : core.num.nonzero.NonZero U16)
+     (cache : lock_api.rwlock.RwLock (parking_lot.raw_rwlock.RawRwLock false) Cache) : CacheRef :=
+   { page_size := page_size, next_id := next_id, cache := cache }
+ 
++/-- The cell of the page cache that `cr` names: the cell of its lock. -/
++abbrev CacheRef.cell (cr : CacheRef) : Nat := cr.cache.id
++
++/-- A page lease from its fields, by name. -/
++abbrev PageLease.make (cache_ref : CacheRef) (id : U64) : PageLease :=
++  { cache_ref := cache_ref, id := id }
++
+ end commonware_runtime.utils.buffer.paged.cache
+ 
+ namespace commonware_utils.cache
+diff --git a/verification/lean/Commonware/Proofs/PagedRecoverHealthyScan.lean b/verification/lean/Commonware/Proofs/PagedRecoverHealthyScan.lean
+index 80736b1070..f33339b0a6 100644
+--- a/verification/lean/Commonware/Proofs/PagedRecoverHealthyScan.lean
++++ b/verification/lean/Commonware/Proofs/PagedRecoverHealthyScan.lean
+@@ -96,7 +96,8 @@ theorem wph_scan {w : World} {s : Writer Blob Phase} {f : File} (hi : w.pending
+   have hV : f.visible.size < 2 ^ 63 := by unfold fileMax dataOffset at hfit; omega
+   have hTl : tot * lps.toNat ≤ tot * (lps.toNat + 12) := Nat.mul_le_mul_left _ (by omega)
+   unfold Writer.recoverable_prefix_len_at_most.closure_0
+-  simp only [M.onDrops_pure_bind, wph_onDrops, pure_bind, WriterEnv.page_size, widen_u64_eq,
++  simp only [M.onDrops_pure_bind, wph_onDrops, pure_bind,
++    WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_u64_eq,
+     core.option.Option.is_some,
+     core.convert.From.from, u64_min_eq, core.num.U64.checked_add, core.option.Option.ok_or_eq,
+     core.ops.try_trait.Try.branch, core.convert.TryFrom.try_from, core.result.Result.map_err,
+diff --git a/verification/lean/Commonware/Proofs/PagedScanAlways.lean b/verification/lean/Commonware/Proofs/PagedScanAlways.lean
+index 531751020b..9e6bcd2711 100644
+--- a/verification/lean/Commonware/Proofs/PagedScanAlways.lean
++++ b/verification/lean/Commonware/Proofs/PagedScanAlways.lean
+@@ -117,7 +117,8 @@ theorem wpv_scan {w : World} {s : Writer Blob Phase} {f : File} (hi : w.pending
+   have hstl : st ≤ tot := by rw [← hSt0]; exact Nat.min_le_right _ _
+   have hStN := toNat_toUInt64 (Nat.lt_of_le_of_lt hstl htl)
+   unfold Writer.recoverable_prefix_len_at_most.closure_0
+-  simp only [M.onDrops_pure_bind, wpv_onDrops, pure_bind, WriterEnv.page_size, widen_u64_eq,
++  simp only [M.onDrops_pure_bind, wpv_onDrops, pure_bind,
++    WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_u64_eq,
+     core.option.Option.is_some,
+     core.convert.From.from, u64_min_eq, core.num.U64.checked_add, core.option.Option.ok_or_eq,
+     core.ops.try_trait.Try.branch, core.convert.TryFrom.try_from, core.result.Result.map_err,
+diff --git a/verification/lean/Commonware/Proofs/PagedSealed.lean b/verification/lean/Commonware/Proofs/PagedSealed.lean
+index bc11a6a413..1784f90b8e 100644
+--- a/verification/lean/Commonware/Proofs/PagedSealed.lean
++++ b/verification/lean/Commonware/Proofs/PagedSealed.lean
+@@ -1,4 +1,5 @@
+ import Commonware.Proofs.PagedReadNew
++import Commonware.Proofs.PagedSealedFields
+ import Commonware.Std.ArcLaws
+ 
+ /-!
+@@ -33,30 +34,30 @@ open commonware_runtime.utils.buffer.paged.sealed (Sealed SealedInner)
+ variable {B : Type}
+ 
+ /-- The logical page size of the page cache of a sealed handle. -/
+-def pageSize (s : Sealed B) : Nat := (pageSizeOf s.inner.val.cache_ref).val.toNat
++def pageSize (s : Sealed B) : Nat := (pageSizeOf s.pageLease.cache_ref).val.toNat
+ 
+ /-- `Sealed::new`: "Construct a Sealed from already-validated parts." It stores them in a new
+ `Arc`. -/
+-theorem new_eq (blob : Std.Arc B) (size : U64) (partialPage : Option IoBuf) (cr : cache.CacheRef)
+-    (id : U64) :
+-    Sealed.new blob size partialPage cr id =
+-      (do let inner ← Std.Arc.new ⟨blob, size, partialPage, cr, id⟩; pure ⟨inner⟩) := rfl
++theorem new_eq (blob : Std.Arc B) (size : U64) (partialPage : Option IoBuf)
++    (lease : Std.Arc cache.PageLease) :
++    Sealed.new blob size partialPage lease =
++      (do let inner ← Std.Arc.new ⟨blob, size, partialPage, lease⟩; pure ⟨inner⟩) := rfl
+ 
+ /-- `Sealed::new` in a world: the handle of a new `Arc` whose count cell is the next cell of
+ the world and holds 1. No other effect, no panic. -/
+-theorem wp_new (blob : Std.Arc B) (size : U64) (partialPage : Option IoBuf) (cr : cache.CacheRef)
+-    (id : U64) (w : World) (Q : Post (Sealed B)) :
+-    wp (Sealed.new blob size partialPage cr id) Q w =
+-      Q.ok ⟨⟨⟨blob, size, partialPage, cr, id⟩, ⟨w.cells.length⟩⟩⟩
++theorem wp_new (blob : Std.Arc B) (size : U64) (partialPage : Option IoBuf)
++    (lease : Std.Arc cache.PageLease) (w : World) (Q : Post (Sealed B)) :
++    wp (Sealed.new blob size partialPage lease) Q w =
++      Q.ok ⟨⟨⟨blob, size, partialPage, lease⟩, ⟨w.cells.length⟩⟩⟩
+         (w.addCell ⟨Cell.enc (⟨1⟩ : Usize), .free⟩) := by
+   rw [new_eq, wp_bind, Std.Arc.wp_new, Post.bind_ok, wp_pure]
+ 
+ /-- `Sealed::new` is not the pure handle of its parts: it adds the count cell. -/
+ theorem new_ne_pure (blob : Std.Arc B) (size : U64) (partialPage : Option IoBuf)
+-    (cr : cache.CacheRef) (id : U64) (s : Sealed B) :
+-    Sealed.new blob size partialPage cr id ≠ pure s := by
++    (lease : Std.Arc cache.PageLease) (s : Sealed B) :
++    Sealed.new blob size partialPage lease ≠ pure s := by
+   intro h
+-  have h1 := wp_new blob size partialPage cr id World.init
++  have h1 := wp_new blob size partialPage lease World.init
+     { ok := fun _ w' => w'.cells.length = World.init.cells.length }
+   rw [h, wp_pure] at h1
+   have h2 := h1.mp rfl
+diff --git a/verification/lean/Commonware/Proofs/PagedSealedFields.lean b/verification/lean/Commonware/Proofs/PagedSealedFields.lean
+index 8de512b955..38c0cee8f1 100644
+--- a/verification/lean/Commonware/Proofs/PagedSealedFields.lean
++++ b/verification/lean/Commonware/Proofs/PagedSealedFields.lean
+@@ -12,6 +12,9 @@ proofs that use them.
+  x.blobArc        the Arc of the blob the handle reads (SealedInner::blob)
+  x.blobId         the id of that blob on the model storage
+  x.logicalSize    the number of logical bytes the handle stands for (SealedInner::size)
++ x.leaseArc       the counted Arc of the page lease of that blob (SealedInner::lease)
++ x.pageLease      that page lease, shared with the writer of the blob
++ x.cacheRef       the page cache of that lease (PageLease::cache_ref)
+  r.bufferedN      the bytes a replay buffers from its position (ReplayBuf::remaining)
+  r.done           whether a replay read up to its end (Replay::exhausted)
+  r.blobId         the id of the blob a replay reads
+@@ -31,8 +34,25 @@ abbrev Sealed.blobId (x : Sealed Commonware.Runtime.Blob) : Nat := x.blobArc.val
+ /-- The number of logical bytes a sealed handle stands for. -/
+ abbrev Sealed.logicalSize {B : Type} (x : Sealed B) : U64 := x.inner.val.size
+ 
++/-- The counted `Arc` of the page lease of the blob a sealed handle reads. -/
++abbrev Sealed.leaseArc {B : Type} (x : Sealed B) : Commonware.Std.Arc cache.PageLease :=
++  x.inner.val.lease
++
++/-- The page lease of the blob a sealed handle reads: the content of its counted `Arc`. -/
++abbrev Sealed.pageLease {B : Type} (x : Sealed B) : cache.PageLease := x.leaseArc.val
++
++/-- The page cache of the page lease of a sealed handle. -/
++abbrev Sealed.cacheRef {B : Type} (x : Sealed B) : cache.CacheRef := x.pageLease.cache_ref
++
+ end commonware_runtime.utils.buffer.paged.sealed
+ 
++namespace commonware_runtime.utils.buffer.paged.cache
++
++/-- `PageLease::cache_ref` returns the cache the lease names. It is pure and cannot panic. -/
++theorem PageLease.cache_ref'_eq (l : PageLease) : PageLease.cache_ref' l = pure l.cache_ref := rfl
++
++end commonware_runtime.utils.buffer.paged.cache
++
+ namespace commonware_runtime.utils.buffer.paged.read
+ 
+ /-- How many bytes a replay buffers from its position on (`ReplayBuf::remaining`). -/
+diff --git a/verification/lean/Commonware/Proofs/PagedSealedLaws.lean b/verification/lean/Commonware/Proofs/PagedSealedLaws.lean
+index ac1859d25f..9f7cf6ee76 100644
+--- a/verification/lean/Commonware/Proofs/PagedSealedLaws.lean
++++ b/verification/lean/Commonware/Proofs/PagedSealedLaws.lean
+@@ -107,18 +107,20 @@ theorem Wf.tail_le {s : Sealed B} (h : Wf s) : partialLen s ≤ s.inner.val.size
+   exact Nat.mod_le _ _
+ 
+ /-- `Wf` is satisfiable: an empty handle, for a cache with a positive page size. `Wf` reads
+-no count cell, so the two `Arc`s are any. -/
+-theorem wf_empty (blob : Std.Arc B) (cr : cache.CacheRef) (id : U64) (c : Sync.Atomic Usize)
+-    (hp : 0 < (PagedRead.pageSizeOf cr).val.toNat) : Wf ⟨⟨⟨blob, 0, none, cr, id⟩, c⟩⟩ :=
++no count cell, so the three `Arc`s are any. -/
++theorem wf_empty (blob : Std.Arc B) (lease : Std.Arc cache.PageLease) (c : Sync.Atomic Usize)
++    (hp : 0 < (PagedRead.pageSizeOf lease.val.cache_ref).val.toNat) :
++    Wf ⟨⟨⟨blob, 0, none, lease⟩, c⟩⟩ :=
+   ⟨hp, Nat.zero_mod _⟩
+ 
+ /-- `Wf` is satisfiable: a handle that is one partial page, any `IoBuf` shorter than a page. -/
+-theorem wf_partial (blob : Std.Arc B) (cr : cache.CacheRef) (id : U64) (c : Sync.Atomic Usize)
+-    (p : IoBuf) (h0 : 0 < blen p) (hlt : blen p < (PagedRead.pageSizeOf cr).val.toNat) :
+-    Wf ⟨⟨⟨blob, (blen p).toUInt64, some p, cr, id⟩, c⟩⟩ := by
+-  have hps := (PagedRead.pageSizeOf cr).val.toNat_lt
+-  refine ⟨by show 0 < (PagedRead.pageSizeOf cr).val.toNat; omega, h0, ?_⟩
+-  show blen p = (blen p).toUInt64.toNat % (PagedRead.pageSizeOf cr).val.toNat
++theorem wf_partial (blob : Std.Arc B) (lease : Std.Arc cache.PageLease) (c : Sync.Atomic Usize)
++    (p : IoBuf) (h0 : 0 < blen p)
++    (hlt : blen p < (PagedRead.pageSizeOf lease.val.cache_ref).val.toNat) :
++    Wf ⟨⟨⟨blob, (blen p).toUInt64, some p, lease⟩, c⟩⟩ := by
++  have hps := (PagedRead.pageSizeOf lease.val.cache_ref).val.toNat_lt
++  refine ⟨by show 0 < (PagedRead.pageSizeOf lease.val.cache_ref).val.toNat; omega, h0, ?_⟩
++  show blen p = (blen p).toUInt64.toNat % (PagedRead.pageSizeOf lease.val.cache_ref).val.toNat
+   rw [toNat_toUInt64 (by omega), Nat.mod_eq_of_lt hlt]
+ 
+ /-- The length of the partial page as `partial_offset` and `replay` compute it. It reads only
+@@ -167,7 +169,7 @@ theorem partial_offset_panic (s : Sealed B) (hs : partialLen s < 2 ^ 64)
+ /-- The view a sealed handle reads through in `w`: the bytes of the partial page are the
+ tail, and it starts where the full pages end. -/
+ def viewOf (w : World) (s : Sealed B) : View B :=
+-  ⟨s.inner.val.blob, s.inner.val.cache_ref, s.inner.val.id, s.inner.val.size,
++  ⟨s.inner.val.blob, s.pageLease, s.inner.val.size,
+     (s.inner.val.size.toNat - partialLen s).toUInt64, Tail.Sealed (partialBytes w s)⟩
+ 
+ /--
+diff --git a/verification/lean/Commonware/Proofs/PagedSealedReplay.lean b/verification/lean/Commonware/Proofs/PagedSealedReplay.lean
+index bdab564444..22848b701c 100644
+--- a/verification/lean/Commonware/Proofs/PagedSealedReplay.lean
++++ b/verification/lean/Commonware/Proofs/PagedSealedReplay.lean
+@@ -117,8 +117,8 @@ def replayOf (s : Sealed B) (t : Option RBytes)
+     Replay B :=
+   ⟨readerOf s.inner.val.blob ((pageSize s + 12) * storedPages s).toUInt64 s.inner.val.size t
+       (usz (max (bufferSize.val.val.toNat / (pageSize s + 12)) 1))
+-      (pageSizeOf s.inner.val.cache_ref) opts,
+-    ⟨usz (pageSize s + 12), U16.toUsize (pageSizeOf s.inner.val.cache_ref).val, deque [], 0, 0, 0⟩,
++      (pageSizeOf s.cacheRef) opts,
++    ⟨usz (pageSize s + 12), U16.toUsize (pageSizeOf s.cacheRef).val, deque [], 0, 0, 0⟩,
+     false⟩
+ 
+ /-- The replay reads the blob of the handle. -/
+@@ -157,7 +157,7 @@ theorem replay_norm [core.marker.Destruct B] (s : Sealed B)
+             (core.clone.Clone.clone s.inner.val.partial_page)
+           let rd ← PageReader.new b ((pageSize s + 12) * storedPages s).toUInt64
+             s.inner.val.size t (usz (max (bufferSize.val.val.toNat / (pageSize s + 12)) 1))
+-            (pageSizeOf s.inner.val.cache_ref) opts
++            (pageSizeOf s.cacheRef) opts
+           let r ← Replay.new rd
+           pure (.Ok r))
+       else pure (.Err .OffsetOverflow) := by
+@@ -166,19 +166,19 @@ theorem replay_norm [core.marker.Destruct B] (s : Sealed B)
+     intro p
+     simp only [Sealed.replay.closure_0, iobuf_len, pure_bind, usize_toU64]
+   have hP := h.page
+-  have hPlt : pageSize s < 2 ^ 16 := (pageSizeOf s.inner.val.cache_ref).val.toNat_lt
++  have hPlt : pageSize s < 2 ^ 16 := (pageSizeOf s.cacheRef).val.toNat_lt
+   have hsz := s.inner.val.size.toNat_lt
+   have ht := h.tail_lt
+   have hle := h.tail_le
+-  have e16 : (UInt16.toUInt64 (pageSizeOf s.inner.val.cache_ref).val).toNat = pageSize s :=
++  have e16 : (UInt16.toUInt64 (pageSizeOf s.cacheRef).val).toNat = pageSize s :=
+     UInt16.toNat_toUInt64 _
+   have e12 : (12 : U64).toNat = 12 := rfl
+-  have hpps : UInt16.toUInt64 (pageSizeOf s.inner.val.cache_ref).val + 12 =
++  have hpps : UInt16.toUInt64 (pageSizeOf s.cacheRef).val + 12 =
+       (pageSize s + 12).toUInt64 := by
+     rw [u64_add_val (by rw [e16, e12]; omega), e16, e12]
+   have epps : (pageSize s + 12).toUInt64.toNat = pageSize s + 12 := toNat_toUInt64 (by omega)
+   have etail : (partialLen s).toUInt64.toNat = partialLen s := toNat_toUInt64 (by omega)
+-  simp only [cache_page_size, pure_bind, widen_nz16_u64,
++  simp only [cache.PageLease.cache_ref'_eq, cache_page_size, pure_bind, widen_nz16_u64,
+     core.num.U64.checked_add, core.num.nonzero.NonZero.get, e16, e12,
+     show pageSize s + 12 < 2 ^ 64 by omega, ite_true, core.option.Option.ok_or_eq,
+     core.ops.try_trait.Try.branch, hpps, u64_toUsize, usize_beq_eq, epps, usize_zero_n,
+@@ -230,7 +230,7 @@ theorem readerOk_replayOf {img : Img} {w : World} {hs : List Buf.Handle} {s : Se
+     (hsome : ∀ p, s.inner.val.partial_page = some p → ∃ y, t = some y ∧ img y = partialBytes w s) :
+     ReaderOk img (geomOf w s) (replayOf s t bufferSize opts).reader := by
+   have hP := h.page
+-  have hPlt : pageSize s < 2 ^ 16 := (pageSizeOf s.inner.val.cache_ref).val.toNat_lt
++  have hPlt : pageSize s < 2 ^ 16 := (pageSizeOf s.cacheRef).val.toNat_lt
+   have ht := h.tail_lt
+   have hmod := Nat.mod_lt s.inner.val.size.toNat hP
+   have hbs := usize_lt bufferSize.val
+@@ -358,7 +358,7 @@ theorem wp_replay [core.marker.Destruct B] {w : World} {hs : List Buf.Handle} (s
+         crash := fun w' =>
+           Buf.Stays (s.inner.val.blob.strong.id :: Buf.foot w (partialHandles s)) w w' } w := by
+   have hP := h.page
+-  have hPlt : pageSize s < 2 ^ 16 := (pageSizeOf s.inner.val.cache_ref).val.toNat_lt
++  have hPlt : pageSize s < 2 ^ 16 := (pageSizeOf s.cacheRef).val.toNat_lt
+   have hmod := Nat.mod_lt s.inner.val.size.toNat hP
+   rw [replay_norm s bufferSize opts h]
+   by_cases hfit : (pageSize s + 12) * storedPages s < 2 ^ 64
+@@ -369,7 +369,7 @@ theorem wp_replay [core.marker.Destruct B] {w : World} {hs : List Buf.Handle} (s
+     have hok : ∀ t : Option IoBuf, (∀ q, t = some q → ∃ p, s.inner.val.partial_page = some p ∧
+         Buf.blen q = Buf.blen p) → (t = none → s.inner.val.partial_page = none) →
+         NewOk ((pageSize s + 12) * storedPages s).toUInt64 s.inner.val.size t
+-          (pageSizeOf s.inner.val.cache_ref) := by
++          (pageSizeOf s.cacheRef) := by
+       intro t hq hn
+       refine ⟨?_, ?_, ?_⟩
+       · show ((pageSize s + 12) * storedPages s).toUInt64.toNat % (pageSize s + 12) = 0
+@@ -553,12 +553,12 @@ Premises: the partial page `pp` and `hs` valid in `w`, the blob's `Arc` live, an
+ count cell reached by none of them. Outcomes: ok, the handle of the parts, `Ready` in the
+ world of the return. Panic, crash and divergence: never (`wp_new`).
+ -/
+-theorem wp_new_ready (blob : Std.Arc B) (size : U64) (pp : Option IoBuf) (cr : cache.CacheRef)
+-    (id : U64) {w : World} {hs : List Buf.Handle}
++theorem wp_new_ready (blob : Std.Arc B) (size : U64) (pp : Option IoBuf)
++    (lease : Std.Arc cache.PageLease) {w : World} {hs : List Buf.Handle}
+     (hb : Buf.Bufs w (pp.toList.map Buf.Handle.buf ++ hs)) (ha : blob.Alive w)
+     (ho : blob.strong.id ∉ Buf.foot w (pp.toList.map Buf.Handle.buf ++ hs)) :
+-    wp (Sealed.new blob size pp cr id)
+-      { ok := fun s w' => s.inner.val = ⟨blob, size, pp, cr, id⟩ ∧ Ready s hs w' } w := by
++    wp (Sealed.new blob size pp lease)
++      { ok := fun s w' => s.inner.val = ⟨blob, size, pp, lease⟩ ∧ Ready s hs w' } w := by
+   rw [wp_new]
+   have hk := keeps_addCell (Buf.foot_lt hb) ⟨Cell.enc (⟨1⟩ : Usize), .free⟩
+   have hf := Buf.foot_keeps hb hk
+diff --git a/verification/lean/Commonware/Proofs/PagedTipEnv.lean b/verification/lean/Commonware/Proofs/PagedTipEnv.lean
+index bc23c06b91..6998262acc 100644
+--- a/verification/lean/Commonware/Proofs/PagedTipEnv.lean
++++ b/verification/lean/Commonware/Proofs/PagedTipEnv.lean
+@@ -1,4 +1,5 @@
+ import Commonware.Extracted.commonware_runtime.Funs
++import Commonware.Proofs.PagedFields
+ import Commonware.Core.Tactics
+ 
+ /-!
+diff --git a/verification/lean/Commonware/Proofs/PagedViewLaws.lean b/verification/lean/Commonware/Proofs/PagedViewLaws.lean
+index ef968fe2b3..5638b35971 100644
+--- a/verification/lean/Commonware/Proofs/PagedViewLaws.lean
++++ b/verification/lean/Commonware/Proofs/PagedViewLaws.lean
+@@ -735,7 +735,7 @@ the logical offsets `[offset, offset + len)`. -/
+ theorem writer_view_inv {B Phase : Type} {w : World} {hs : List Handle}
+     (wr : writer.Writer B Phase) (h : Inv w hs wr.buffer)
+     (hsz : wr.buffer.offset.toNat + un wr.buffer.len < 2 ^ 64) :
+-    ViewInv w hs (⟨wr.blob, wr.cache_ref, wr.id, wr.buffer.offset + wr.buffer.len.val,
++    ViewInv w hs (⟨wr.blob, wr.pageLease, wr.buffer.offset + wr.buffer.len.val,
+       wr.buffer.offset, .Buffered wr.buffer⟩ : view.View B) :=
+   ⟨h, by
+     show wr.buffer.offset.toNat + (content w wr.buffer).size = _
+diff --git a/verification/lean/Commonware/Proofs/PagedViewTail.lean b/verification/lean/Commonware/Proofs/PagedViewTail.lean
+index a00a7e5e6f..9d6f57a198 100644
+--- a/verification/lean/Commonware/Proofs/PagedViewTail.lean
++++ b/verification/lean/Commonware/Proofs/PagedViewTail.lean
+@@ -99,7 +99,7 @@ the panic of `Buffer::size`. No hypotheses.
+ theorem writer_view_eq {B Phase : Type} (w : writer.Writer B Phase) :
+     writer.Writer.view w =
+       if w.buffer.offset.toNat + un w.buffer.len < 2 ^ 64 then
+-        pure ⟨w.blob, w.cache_ref, w.id, w.buffer.offset + w.buffer.len.val, w.buffer.offset,
++        pure ⟨w.blob, w.pageLease, w.buffer.offset + w.buffer.len.val, w.buffer.offset,
+           .Buffered w.buffer⟩
+       else M.panic := by
+   unfold writer.Writer.view
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterAlways.lean b/verification/lean/Commonware/Proofs/PagedWriterAlways.lean
+index fa630bd681..45e7b616e3 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterAlways.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterAlways.lean
+@@ -302,7 +302,7 @@ theorem to_physical_pages_partial_always
+       simp)
+   have hgt0 : Usize.gt (0 : Usize) 0 = false := by decide
+   unfold Writer.to_physical_pages
+-  simp only [WriterEnv.page_size, widen_usize_eq, pure_bind, hx, hadd]
++  simp only [WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq, pure_bind, hx, hadd]
+   -- The length of the full pages, read in memory, is zero: no page loop.
+   refine M.always_bind_of_wp (hq _ _ (Buf.bufs_len_noIssue fp) hsafe) (Buf.bufs_len hfp) ?_
+   rintro n w₀ ⟨hw, a, ha, hna⟩
+@@ -445,7 +445,8 @@ theorem flush_always_gen
+         rfl
+       simp only [core.ops.try_trait.Try.branch, pure_bind, is_clean_eq, M.unwinding_pure]
+       cases hc : cleanB (waited s.sync_state) <;>
+-        simp only [Bool.false_eq_true, ite_false, ite_true, WriterEnv.page_size, widen_usize_eq,
++        simp only [Bool.false_eq_true, ite_false, ite_true,
++          WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq,
+           pure_bind, PagedTip.len_eq, hpsU, hne, massert, Bool.not_false, hdiv, PathEnv.as_ref,
+           M.unwinding_pure, core.option.Option.as_ref]
+       all_goals (
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterBuild.lean b/verification/lean/Commonware/Proofs/PagedWriterBuild.lean
+index fa14277601..2f4cae612e 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterBuild.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterBuild.lean
+@@ -36,6 +36,10 @@ def WriterEnv.pageSizeOf (cr : cache.CacheRef) : core.num.nonzero.NonZero U16 :=
+ theorem WriterEnv.page_size (cr : cache.CacheRef) :
+     cache.CacheRef.page_size' cr = pure (WriterEnv.pageSizeOf cr) := rfl
+ 
++/-- `PageLease::cache_ref` returns the cache the lease names. It is pure and cannot panic. -/
++theorem WriterEnv.lease_cache_ref (l : cache.PageLease) :
++    cache.PageLease.cache_ref' l = pure l.cache_ref := rfl
++
+ /-- Empty namespace anchor kept only until `FixedJournal*` drops `open ... (WriterEnv)`. -/
+ class WriterEnv : Prop
+ 
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterBuildLaws.lean b/verification/lean/Commonware/Proofs/PagedWriterBuildLaws.lean
+index 309ae0bc17..47b6c65c3a 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterBuildLaws.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterBuildLaws.lean
+@@ -90,7 +90,7 @@ theorem to_physical_pages_partial_wp {B Phase : Type} [commonware_runtime.Blob B
+       simp)
+   have hgt0 : Usize.gt (0 : Usize) 0 = false := by decide
+   unfold Writer.to_physical_pages
+-  simp only [WriterEnv.page_size, widen_usize_eq, pure_bind, hx, hadd]
++  simp only [WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq, pure_bind, hx, hadd]
+   refine wp_seq' (bufs_len hfp) ?_
+   rintro n w₀ ⟨hw, a, ha, hna⟩
+   subst w₀
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterFootOps.lean b/verification/lean/Commonware/Proofs/PagedWriterFootOps.lean
+index 0f9915eb79..ac2cb8ca5f 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterFootOps.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterFootOps.lean
+@@ -1,4 +1,5 @@
+ import Commonware.Core.Until
++import Commonware.LawProof.WithinCalc
+ import Commonware.Proofs.PagedWriterFoot
+ import Commonware.Proofs.PagedWriterPathSync
+ 
+@@ -313,10 +314,28 @@ theorem within_drop_bufs [LawProof.OwnerDropsRun RawBytes.callerOwners]
+ theorem within_drop_cache (x : cache.CacheRef) : (core.mem.drop_glue x).Within A :=
+   M.within_pure ()
+ 
++/-- `CacheRef::retire` performs cell operations only: the locks of the cache cell. -/
++theorem within_retire (cr : cache.CacheRef) (bid : U64) :
++    (cache.CacheRef.retire cr bid).Within LawProof.BufEff := by
++  have hdm : ∀ g : lock_api.rwlock.RwLockWriteGuard (parking_lot.raw_rwlock.RawRwLock false)
++      cache.Cache, core.ops.deref.DerefMut.deref_mut g =
++        pure (g.value, fun v => pure (Sync.WriteGuard.set g v)) := fun _ => rfl
++  unfold cache.CacheRef.retire
++  simp only [hdm, pure_bind]
++  within_walk
++
++/-- Dropping a page lease performs cell operations only (`within_retire`). -/
++theorem within_drop_lease (l : cache.PageLease) :
++    (core.mem.drop_glue l).Within LawProof.BufEff := by
++  rw [PagedInv.drop_lease_eq]
++  exact (within_retire _ _).bind fun _ => M.within_pure ()
++
+ /-- Dropping a writer releases one reference of the counted `Arc` of its blob handle, and
+-the release of the last runs the destructor of the blob handle. Then the tip buffer is dropped,
+-which works on buffer memory only. The cache reference drops nothing. Premise: the destructor of
+-the blob handle stays on that blob (`within_drop_close` for the real one). -/
++the release of the last runs the destructor of the blob handle. Then it releases one reference
++of the counted `Arc` of its page lease, whose last release retires the blob in the page cache
++(cell operations only). Then the tip buffer is dropped, which works on buffer memory only.
++Premise: the destructor of the blob handle stays on that blob (`within_drop_close` for the
++real one). -/
+ theorem within_drop_writer [LawProof.OwnerDropsRun RawBytes.callerOwners]
+     [core.marker.Destruct Blob] {Phase : Type}
+     (hdrop : ∀ b : Blob, (core.mem.drop_glue b).Within (OwnBlob b.id))
+@@ -324,9 +343,12 @@ theorem within_drop_writer [LawProof.OwnerDropsRun RawBytes.callerOwners]
+   rw [PagedInv.drop_writer_eq]
+   refine M.within_dropParts fun c hc => ?_
+   simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+-  rcases hc with rfl | rfl
++  rcases hc with rfl | rfl | rfl
+   · rw [Std.Arc.drop_glue_eq]
+     exact Std.Arc.within_drop x.blob (fun _ => trivial) (hdrop x.blob.val)
++  · rw [Std.Arc.drop_glue_eq]
++    exact Std.Arc.within_drop x.leaseArc (fun _ => trivial)
++      ((within_drop_lease _).mono fun _ h => PagedFoot.ownBlob_of_bufEff h)
+   · exact (PagedTip.Laws.within_drop _).mono fun _ h => PagedFoot.ownBlob_of_bufEff h
+ 
+ /-- A writer drop on an error path, with any claim on the error result. -/
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterFootOpsFlush.lean b/verification/lean/Commonware/Proofs/PagedWriterFootOpsFlush.lean
+index 208218e9b8..9019e271a9 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterFootOpsFlush.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterFootOpsFlush.lean
+@@ -159,7 +159,7 @@ theorem within_to_physical_pages_empty [LawProof.OwnerDropsRun RawBytes.callerOw
+       (fun _ => False) (fun _ => True) from (within_of_until h).mono hA
+   have hgt0 : Usize.gt (0 : Usize) 0 = false := by decide
+   unfold Writer.to_physical_pages
+-  simp only [WriterEnv.page_size, widen_usize_eq, pure_bind, hfp]
++  simp only [WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq, pure_bind, hfp]
+   refine (within_add _ _).until.bind fun _ _ => ?_
+   refine (M.within_massert _).until.bind fun _ _ => ?_
+   refine (until_div_zero _).bind fun n hn => ?_
+@@ -287,7 +287,8 @@ theorem until_flush_internal [LawProof.OwnerDropsRun RawBytes.callerOwners]
+     have hlt' : un s.buffer.len < un s.buffer.page_size := by rw [hs.tip_ps]; exact hlt
+     simp only [core.ops.try_trait.Try.branch, pure_bind, is_clean_eq, M.unwinding_pure]
+     cases cleanB st1 <;> cases sync <;>
+-      simp only [Bool.false_eq_true, ite_false, ite_true, WriterEnv.page_size, widen_usize_eq,
++      simp only [Bool.false_eq_true, ite_false, ite_true,
++        WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq,
+         pure_bind, PagedTip.len_eq, hpsU, hne, massert, Bool.not_false, hdiv, PathEnv.as_ref,
+         hgt0, step_cp, M.unwinding_pure, core.option.Option.as_ref]
+     all_goals (
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterFrames.lean b/verification/lean/Commonware/Proofs/PagedWriterFrames.lean
+index a398530cf6..caf1ac979d 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterFrames.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterFrames.lean
+@@ -226,20 +226,25 @@ theorem frame_of_but {own own' hs : List Handle} {w w' : World} {c : Nat}
+   · exact FootFrom.nil _ _ _
+ 
+ /-- Dropping a writer at `Blob.close`: one update of the count cell of its blob's `Arc`,
+-and at the release of the last reference the close of the blob, then the drop of the tip
+-buffer, which performs buffer cell operations and draws only. -/
++and at the release of the last reference the close of the blob, then one update of the count
++cell of its page lease's `Arc`, and at the last the retirement of the blob in the page cache,
++then the drop of the tip buffer. The last two perform cell operations and draws only. -/
+ theorem within_drop_writer [LawProof.OwnerDropsRun RawBytes.callerOwners] (x : Writer Blob Phase) :
+     (core.mem.drop_glue x).Within
+       (fun e => CountIo x.blob.val.id x.blob.strong.id e ∨ BufEff e) := by
+   rw [PagedInv.drop_writer_eq]
+   refine M.within_dropParts fun c hc => ?_
+   simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+-  rcases hc with rfl | rfl
++  rcases hc with rfl | rfl | rfl
+   · rw [Std.Arc.drop_glue_eq]
+     refine (Std.Arc.within_drop x.blob (fun u => .inr ⟨u, rfl⟩) ?_).mono fun _ h => .inl h
+     show (Blob.close x.blob.val).Within _
+     exact (((M.within_issue (A := BlobIo x.blob.val.id) (r := .close x.blob.val.id) rfl).bind
+       fun _ => M.within_pure ()).mono fun _ h => .inl h)
++  · rw [Std.Arc.drop_glue_eq]
++    exact (Std.Arc.within_drop x.leaseArc (A := LawProof.BufEff) (fun _ => trivial)
++      (PagedFootOps.within_drop_lease _)).mono fun e h => .inr (by
++        revert h; cases e <;> simp [LawProof.BufEff, BufEff])
+   · exact (PagedTip.Laws.within_drop _).mono fun _ h => .inr h
+ 
+ /-- The drop of a writer is no work on its blob alone: its first effect updates the count
+@@ -287,9 +292,9 @@ Outcomes.
+ -/
+ theorem wait_for_sync_frame {s : Writer Blob Phase} {w : World} {g : Ghost}
+     {hs : List Handle} (hinv : Inv s w g) (hb : Bufs w (handles s ++ hs))
+-    (hc : s.blob.strong.id ∉ foot w hs) :
++    (hc : ∀ c ∈ ownCells s, c ∉ foot w hs) :
+     wp (Writer.wait_for_sync.closure_0 s)
+-      (framePost hs w (handles s) [s.blob.strong.id] (okHandles handles)) w := by
++      (framePost hs w (handles s) (ownCells s) (okHandles handles)) w := by
+   rw [wait_for_sync_writer_eq]
+   unfold waitSyncW
+   rw [wp_onDrop, wp_bind,
+@@ -297,14 +302,14 @@ theorem wait_for_sync_frame {s : Writer Blob Phase} {w : World} {g : Ghost}
+   refine PagedFoot.wp_cells (PagedFoot.within_waitPending_io (id := s.blob.val.id)
+     (PagedFoot.tkOk_of_rel hinv.rel)) (wp_waitPending hinv.held hinv.rel _
+     (fun _ _ _ => trivial) (fun e w' hi' hh' _ hcl' => ?_) (fun w1 _ _ _ _ hcl => ?_))
+-  · -- An error drops the writer: the count cell and the tip's cells may change.
++  · -- An error drops the writer: the cells of `ownCells` and the tip's cells may change.
+     rw [Post.bind_ok]
+     show wp (core.mem.drop_glue { s with sync_state := s.sync_state } >>=
+       fun _ => pure (core.result.Result.Err e)) _ w'
+     rw [wp_bind]
+     have hk : Keeps (foot w (handles s ++ hs)) w w' := keeps_of_cells hcl'
+-    have hout : s.blob.strong.id ∉ foot w' (handles s ++ hs) := by
+-      rw [foot_of_cells hcl']; exact fun hm => (foot_append _ hm).elim hinv.out hc
++    have hout : ∀ c ∈ ownCells s, c ∉ foot w' (handles s ++ hs) := fun c hcm => by
++      rw [foot_of_cells hcl']; exact fun hm => (foot_append _ hm).elim (hinv.out c hcm) (hc c hcm)
+     refine wp_drop_writer_with (I := fun _ => True) blobDropSafe_close _ hi' hh'.fresh hh'.wf
+       (fun _ _ => trivial) (CountKept.of_cells hcl' hinv.alive hinv.out).1 (Buf.frame hb hk).1
+       hout _ (fun w'' _ hc'' hb'' hsp'' hu'' => ?_) fun _ _ => trivial
+@@ -323,25 +328,26 @@ theorem wait_for_sync_frame {s : Writer Blob Phase} {w : World} {g : Ghost}
+ 
+ /--
+ The frame of dropping a writer (its drop glue at `Blob.close`): the handles `hs` the caller
+-holds stay valid, are spared and keep their bytes. Of the cells of `w` at most the count
+-cell of the blob's `Arc` and the writer's cells changed.
++holds stay valid, are spared and keep their bytes. Of the cells of `w` at most the cells of
++`ownCells` (the count cells of the blob's and the page lease's `Arc`, the cache cell) and the
++writer's cells changed.
+ 
+ Premises: the world is idle, fresh and well formed (the premises of `blobDropSafe_close`),
+-the count cell holds a reference (`ha`: the caller holds the writer), the handles of `s`
++`Own` (`ha`: the caller holds the writer, no task holds the page cache), the handles of `s`
+ and `hs` are valid together (`hb`), and neither the writer's handles (`ho`, `Inv.out`)
+-nor `hs` (`hc`) reach the count cell.
++nor `hs` (`hc`) reach a cell of `ownCells`.
+ Outcomes.
+ - ok: `Bufs w' hs`, `hs` spared and showing the same bytes.
+ - panic, crash, div: not restricted here. `wp_drop_writer` says the drop never panics and
+   adds no crash state.
+ -/
+ theorem drop_frame (s : Writer Blob Phase) {w : World} {hs : List Handle} (hi : w.pending = [])
+-    (hf : w.Fresh) (hwf : w.disk.WellFormed) (ha : s.blob.Alive w)
+-    (hb : Bufs w (handles s ++ hs)) (ho : s.blob.strong.id ∉ foot w (handles s))
+-    (hc : s.blob.strong.id ∉ foot w hs) :
+-    wp (core.mem.drop_glue s) (framePost hs w (handles s) [s.blob.strong.id] fun _ => []) w :=
++    (hf : w.Fresh) (hwf : w.disk.WellFormed) (ha : Own s w)
++    (hb : Bufs w (handles s ++ hs)) (ho : Out s w)
++    (hc : ∀ c ∈ ownCells s, c ∉ foot w hs) :
++    wp (core.mem.drop_glue s) (framePost hs w (handles s) (ownCells s) fun _ => []) w :=
+   wp_drop_writer_with (I := fun _ => True) blobDropSafe_close s hi hf hwf (fun _ _ => trivial) ha
+-    hb (fun hm => (foot_append _ hm).elim ho hc) _
++    hb (fun c hcm hm => (foot_append _ hm).elim (ho c hcm) (hc c hcm)) _
+     (fun _ _ hc' hb' hsp hu => ⟨hb', hsp, hu, hc', FootFrom.nil _ _ _⟩) fun _ _ => trivial
+ 
+ /--
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterHealthy.lean b/verification/lean/Commonware/Proofs/PagedWriterHealthy.lean
+index 6c88972196..2cefe15187 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterHealthy.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterHealthy.lean
+@@ -908,7 +908,8 @@ theorem flush_partial_wph (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv
+     dsimp only [Post.bindH]
+     simp only [core.ops.try_trait.Try.branch, pure_bind, is_clean_eq, M.unwinding_pure]
+     cases hc : cleanB (waited s.sync_state) <;>
+-      simp only [Bool.false_eq_true, ite_false, ite_true, WriterEnv.page_size, widen_usize_eq,
++      simp only [Bool.false_eq_true, ite_false, ite_true,
++        WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq,
+         pure_bind, PagedTip.len_eq, hpsU, hne, massert, Bool.not_false, hdiv, PathEnv.as_ref,
+         M.unwinding_pure, core.option.Option.as_ref]
+     all_goals (
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterInv.lean b/verification/lean/Commonware/Proofs/PagedWriterInv.lean
+index a835d74cb7..ca7bf55b42 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterInv.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterInv.lean
+@@ -180,6 +180,31 @@ valid prefixes of crash states need it.
+ def AllFull (s : Writer Blob Phase) (v : Bytes) : Prop :=
+   ∀ i, i < cpOf s → FullPage (psOf s) (pageAt (psOf s) v i)
+ 
++/-- The page cache `cr` is idle in `w`: its cell holds a cache and no task holds its lock. -/
++def CacheIdle (cr : cache.CacheRef) (w : World) : Prop :=
++  ∃ c : cache.Cache, w.Holds cr.cell c .free
++
++/-- The cells a writer owns besides those of its tip: the count cells of the counted `Arc` of
++its blob handle and of its page lease, and the cell of the page cache. -/
++abbrev ownCells (s : Writer Blob Phase) : List Nat :=
++  [s.blob.strong.id, s.leaseArc.strong.id, s.cache_ref.cell]
++
++/-- What the count cells of the counted `Arc` of a blob handle `b` and of a page lease `l`, and
++the cell of its page cache, hold in `w`: both counts hold a reference, so a drop or a clone of
++either is defined, no task holds the page cache, and they are three cells. -/
++structure Owns (b : Std.Arc Blob) (l : Std.Arc cache.PageLease) (w : World) : Prop where
++  blob : b.Alive w
++  lease : l.Alive w
++  cache : CacheIdle l.val.cache_ref w
++  nodup : [b.strong.id, l.strong.id, l.val.cache_ref.cell].Nodup
++
++/-- `Owns` of the blob handle and the page lease of a writer: the cells of `ownCells`. -/
++abbrev Own (s : Writer Blob Phase) (w : World) : Prop := Owns s.blob s.leaseArc w
++
++/-- No handle of the tip reaches a cell of `ownCells`. -/
++def Out (s : Writer Blob Phase) (w : World) : Prop :=
++  ∀ c ∈ ownCells s, c ∉ Buf.foot w (handles s)
++
+ /--
+ The invariant of a writer `s` in world `w`, for a ghost `g`.
+ 
+@@ -193,8 +218,9 @@ The invariant of a writer `s` in world `w`, for a ghost `g`.
+ - `ds_dirty`, `ds_clean`: outside `Clean`, `durable_page_state` is the checksum of the durable
+   partial page while the tip page is page `K`, and unset after the tip moved on. In `Clean`
+   the ghost is the visible file.
+-- `alive`, `out`: the count cell of the blob's `Arc` holds a reference (the writer's own), so a
+-  drop or a clone of it is defined, and no handle of the tip reaches that cell.
++- `alive`, `out`: the cells the writer owns besides its tip (`ownCells`): the counts of the
++  `Arc` of its blob handle and of its page lease hold a reference, no task holds the page cache
++  (`Own`), and no handle of the tip reaches them (`Out`).
+ -/
+ structure Inv (s : Writer Blob Phase) (w : World) (g : Ghost) : Prop where
+   held : Held s.blob.val.id g.f g.nm w
+@@ -214,8 +240,8 @@ structure Inv (s : Writer Blob Phase) (w : World) (g : Ghost) : Prop where
+   ds_clean : cleanB s.sync_state = true →
+     g.K = cpOf s ∧ g.snap = g.f.visible ∧
+       g.dpage = s.partial_page_state.map fun a => (pageAt (psOf s) g.f.visible (cpOf s), a)
+-  alive : s.blob.Alive w
+-  out : s.blob.strong.id ∉ Buf.foot w (handles s)
++  alive : Own s w
++  out : Out s w
+ 
+ /-- The invariant of a writer: `Inv` for some ghost. Every public method keeps it. -/
+ def WriterInv (s : Writer Blob Phase) (w : World) : Prop := ∃ g, Inv s w g
+@@ -296,11 +322,10 @@ A step keeps the count of the writer's `Arc` when it changes no cell outside the
+ footprint and the tip's handles then reach only cells of that footprint or new cells. Buffer
+ calls on other handles keep it when those handles reach no cell of it either. -/
+ 
+-/-- What a step from `w` to `w'` leaves of the count cell of the writer's blob: from a live
+-count outside the tip's footprint, a live count outside the tip's footprint. -/
++/-- What a step from `w` to `w'` leaves of the cells the writer owns besides its tip: from
++`Own` and `Out`, `Own` and `Out`. -/
+ def CountKept (s : Writer Blob Phase) (w w' : World) : Prop :=
+-  s.blob.Alive w → s.blob.strong.id ∉ foot w (handles s) →
+-    s.blob.Alive w' ∧ s.blob.strong.id ∉ foot w' (handles s)
++  Own s w → Out s w → Own s w' ∧ Out s w'
+ 
+ theorem CountKept.refl (s : Writer Blob Phase) (w : World) : CountKept s w w :=
+   fun ha ho => ⟨ha, ho⟩
+@@ -318,18 +343,103 @@ theorem lt_of_holds {T : Type} [Cell T] {w : World} {i : Nat} {x : T} {l : LockS
+     rw [List.getElem?_eq_none h1] at h'
+     exact nomatch h'
+ 
+-/-- A live count outside the tip's footprint across a step that changed, of the cells of `w`,
+-only cells of that footprint, after which the handles `hs` reach cells of that footprint or
+-new cells: live, and outside the footprint of `hs`. The tip laws state both premises for the
+-tip they return. -/
++/-- A fact about a cell that a step leaves alone holds after it. -/
++theorem holds_of_cellsOut {T : Type} [Cell T] {fp : List Nat} {w w' : World} {c : Nat} {x : T}
++    {l : LockState} (h : Buf.CellsOut fp w w') (hc : c ∉ fp) (hh : w.Holds c x l) :
++    w'.Holds c x l := by
++  have hlt : c < w.cells.length := (List.getElem?_eq_some_iff.mp hh).1
++  simp only [World.Holds] at hh ⊢
++  rw [h.2 c hlt hc]
++  exact hh
++
++/-- A fact about a cell that a step keeps holds after it. -/
++theorem holds_of_keeps {T : Type} [Cell T] {fp : List Nat} {w w' : World} {c : Nat} {x : T}
++    {l : LockState} (h : Keeps fp w w') (hc : c ∈ fp) (hh : w.Holds c x l) : w'.Holds c x l := by
++  simp only [World.Holds] at hh ⊢
++  rw [h.2 c hc]
++  exact hh
++
++/-- The cells of `ownCells` exist. -/
++theorem Own.lt {s : Writer Blob Phase} {w : World} (h : Own s w) :
++    ∀ c ∈ ownCells s, c < w.cells.length := by
++  intro c hc
++  obtain ⟨⟨n, l, hh, -⟩, ⟨n', l', hh', -⟩, ⟨x, hx⟩, -⟩ := h
++  simp only [ownCells, List.mem_cons, List.not_mem_nil, or_false] at hc
++  rcases hc with rfl | rfl | rfl
++  · exact lt_of_holds hh
++  · exact lt_of_holds hh'
++  · exact lt_of_holds hx
++
++/-- The three cells of `ownCells` are different. -/
++theorem Own.ne {s : Writer Blob Phase} {w : World} (h : Own s w) :
++    s.blob.strong.id ≠ s.leaseArc.strong.id ∧ s.blob.strong.id ≠ s.cache_ref.cell ∧
++      s.leaseArc.strong.id ≠ s.cache_ref.cell := by
++  have hn := h.nodup
++  refine ⟨fun e => ?_, fun e => ?_, fun e => ?_⟩ <;> simp [ownCells, e] at hn
++
++/-- A step that changed, of the cells of `w`, only cells of `fp`, none of `ownCells`, keeps
++`Own`. -/
++theorem Own.of_cellsOut {s : Writer Blob Phase} {w w' : World} {fp : List Nat} (h : Own s w)
++    (hc : Buf.CellsOut fp w w') (hn : ∀ c ∈ ownCells s, c ∉ fp) : Own s w' := by
++  obtain ⟨⟨n, l, hh, h1⟩, ⟨n', l', hh', h1'⟩, ⟨x, hx⟩, hnd⟩ := h
++  exact ⟨⟨n, l, holds_of_cellsOut hc (hn _ (by simp)) hh, h1⟩,
++    ⟨n', l', holds_of_cellsOut hc (hn _ (by simp)) hh', h1'⟩,
++    ⟨x, holds_of_cellsOut hc (hn _ (by simp)) hx⟩, hnd⟩
++
++/-- A step that keeps the cells of `ownCells` keeps `Own`. -/
++theorem Own.of_keeps {s : Writer Blob Phase} {w w' : World} (h : Own s w)
++    (hk : Keeps (ownCells s) w w') : Own s w' := by
++  obtain ⟨⟨n, l, hh, h1⟩, ⟨n', l', hh', h1'⟩, ⟨x, hx⟩, hnd⟩ := h
++  exact ⟨⟨n, l, holds_of_keeps hk (by simp) hh, h1⟩, ⟨n', l', holds_of_keeps hk (by simp) hh', h1'⟩,
++    ⟨x, holds_of_keeps hk (by simp) hx⟩, hnd⟩
++
++/-- A step that changes no cell keeps `Own`. -/
++theorem Own.of_cells {s : Writer Blob Phase} {w w' : World} (h : Own s w)
++    (hc : w'.cells = w.cells) : Own s w' :=
++  h.of_cellsOut (fp := []) (Buf.CellsOut.of_cells hc) fun _ _ hm => nomatch hm
++
++/-- A step that keeps every cell of `w` keeps `Own`. -/
++theorem Own.of_keeps_range {s : Writer Blob Phase} {w w' : World} (h : Own s w)
++    (hk : Keeps (List.range w.cells.length) w w') : Own s w' :=
++  h.of_keeps (Buf.keeps_mono hk fun c hc => List.mem_range.mpr (h.lt c hc))
++
++/-- Handles that reach cells of `fp`, which holds no cell of `ownCells`, or new cells reach no
++cell of `ownCells`. -/
++theorem Own.not_mem {s : Writer Blob Phase} {w w' : World} {fp : List Nat} {hs : List Buf.Handle}
++    (h : Own s w) (hff : Buf.FootFrom fp w w' hs) (hn : ∀ c ∈ ownCells s, c ∉ fp) :
++    ∀ c ∈ ownCells s, c ∉ Buf.foot w' hs :=
++  fun c hc => hff.not_mem (hn c hc) (h.lt c hc)
++
++/-- `Own` reads a writer only through its blob handle and its page lease. -/
++theorem Own.congr {s s' : Writer Blob Phase} {w : World} (h : Own s w) (hb : s'.blob = s.blob)
++    (hl : s'.leaseArc = s.leaseArc) : Own s' w := by
++  show Owns s'.blob s'.leaseArc w
++  rw [hb, hl]
++  exact h
++
++/-- Two writers with the same blob handle and page lease own the same cells. -/
++theorem ownCells_congr {s s' : Writer Blob Phase} (hb : s'.blob = s.blob)
++    (hl : s'.leaseArc = s.leaseArc) : ownCells s' = ownCells s := by
++  show [s'.blob.strong.id, s'.leaseArc.strong.id, s'.leaseArc.val.cache_ref.cell] = _
++  rw [hb, hl]
++
++/-- `Out` reads a writer only through its blob handle, its page lease and its tip buffer. -/
++theorem Out.congr {s s' : Writer Blob Phase} {w : World} (h : Out s w) (hb : s'.blob = s.blob)
++    (hl : s'.leaseArc = s.leaseArc) (hbuf : s'.buffer = s.buffer) : Out s' w := by
++  have e2 : handles s' = handles s := by unfold handles; rw [hbuf]
++  unfold Out
++  rw [ownCells_congr hb hl, e2]
++  exact h
++
++/-- `Own` and `Out` across a step that changed, of the cells of `w`, only cells of the tip's
++footprint, after which the handles `hs` reach cells of that footprint or new cells: `Own`, and
++`hs` reach no cell of `ownCells`. The tip laws state both premises for the tip they return. -/
+ theorem count_out {s : Writer Blob Phase} {w w' : World} {hs : List Buf.Handle}
+-    (ha : s.blob.Alive w) (ho : s.blob.strong.id ∉ foot w (handles s))
++    (ha : Own s w) (ho : Out s w)
+     (hc : Buf.CellsOut (foot w (handles s)) w w')
+     (hf : Buf.FootFrom (foot w (handles s)) w w' hs) :
+-    s.blob.Alive w' ∧ s.blob.strong.id ∉ foot w' hs := by
+-  obtain ⟨n, l, hh, h1⟩ := ha
+-  have hh' : w.cells[s.blob.strong.id]? = some ⟨Cell.enc n, l⟩ := hh
+-  exact ⟨⟨n, l, hc.slot ho hh', h1⟩, hf.not_mem ho (lt_of_holds hh)⟩
++    Own s w' ∧ ∀ c ∈ ownCells s, c ∉ foot w' hs :=
++  ⟨ha.of_cellsOut hc ho, fun c hc' => hf.not_mem (ho c hc') (ha.lt c hc')⟩
+ 
+ /-- A step that keeps the count cell keeps a live count live. -/
+ theorem alive_of_keeps {T : Type} {a : Std.Arc T} {w w' : World} (ha : a.Alive w)
+@@ -408,11 +518,13 @@ theorem footFrom_nil_trans {w w₁ w₂ : World} {hs : List Buf.Handle} (h₁ :
+     (h₂ : Buf.FootFrom [] w₁ w₂ hs) : Buf.FootFrom [] w w₂ hs :=
+   fun c hm => (h₂ c hm).imp id fun h => Nat.le_trans h₁.1 h
+ 
+-/-- A step that keeps the count cell and the cells of the tip's handles. -/
++/-- A step that keeps the cells of `ownCells` and the cells of the tip's handles. -/
+ theorem CountKept.of_cell {s : Writer Blob Phase} {w w' : World}
+     (hb : Buf.Bufs w (handles s)) (hk : Keeps (foot w (handles s)) w w')
+-    (hc : Keeps [s.blob.strong.id] w w') : CountKept s w w' :=
+-  fun ha ho => ⟨alive_of_keeps ha hc, by rw [Buf.foot_keeps hb hk]; exact ho⟩
++    (hc : Keeps (ownCells s) w w') : CountKept s w w' :=
++  fun ha ho => ⟨ha.of_keeps hc, by
++    show ∀ c ∈ ownCells s, c ∉ foot w' (handles s)
++    rw [Buf.foot_keeps hb hk]; exact ho⟩
+ 
+ /-- A step that keeps every cell of `w` keeps the cells the tip's handles reach. -/
+ theorem foot_handles_keeps {s : Writer Blob Phase} {w w' : World} (hb : Buf.Bufs w (handles s))
+@@ -431,11 +543,9 @@ theorem CountKept.of_stays_spared {s : Writer Blob Phase} {w w' : World}
+ which the tip's handles reach cells of that footprint or new cells. -/
+ theorem CountKept.of_cellsOut {s : Writer Blob Phase} {w w' : World} {fp : List Nat}
+     (hc : Buf.CellsOut fp w w') (hfp : ∀ c ∈ fp, c ∈ foot w (handles s))
+-    (hff : Buf.FootFrom (foot w (handles s)) w w' (handles s)) : CountKept s w w' := by
+-  intro ha ho
+-  obtain ⟨n, l, hh, h1⟩ := ha
+-  have hh' : w.cells[s.blob.strong.id]? = some ⟨Cell.enc n, l⟩ := hh
+-  exact ⟨⟨n, l, hc.slot (fun hm => ho (hfp _ hm)) hh', h1⟩, hff.not_mem ho (lt_of_holds hh)⟩
++    (hff : Buf.FootFrom (foot w (handles s)) w w' (handles s)) : CountKept s w w' :=
++  fun ha ho => ⟨ha.of_cellsOut hc fun c hc' hm => ho c hc' (hfp _ hm),
++    fun c hc' => hff.not_mem (ho c hc') (ha.lt c hc')⟩
+ 
+ /-- A step that keeps the cells of `w` outside `fp`, a part of the tip's footprint, and the
+ cells of the tip's handles. -/
+@@ -533,7 +643,7 @@ This is where the ghost catches up after a sync, also one that completed behind
+ theorem Inv.of_clean {s : Writer Blob Phase} {w : World} {f : File} {nm : BlobName}
+     (hh : Held s.blob.val.id f nm w) (hrel : SyncRel s.blob.val.id f w s.sync_state)
+     (hc : cleanB s.sync_state = true) (hs : Shape s w) (hv : Vis s (tipOf w s) f.visible)
+-    (ha : s.blob.Alive w) (ho : s.blob.strong.id ∉ Buf.foot w (handles s)) :
++    (ha : Own s w) (ho : Out s w) :
+     Inv s w (cleanGhost s f nm) := by
+   have hrel' := hrel
+   rw [cleanB_eq hc] at hrel'
+@@ -600,29 +710,154 @@ theorem blobDropSafe_close : @BlobDropSafe ⟨Blob.close⟩ := by
+     (completionWithin_of_wellFormed hwf _ (by cases World.fateOf (w.tape w.pos) <;> rfl))
+     (CrashSafe.cutAt hs hi rfl) d ((World.crashStates_closed w b.id d).mp hd), rfl⟩
+ 
++/-! ## The page lease
++
++A writer and the sealed handles of its blob share one counted `Arc` of a `PageLease`, which
++names the page cache and the blob's id in it. The release of its last reference runs
++`PageLease::drop`, which retires the blob in the page cache (`CacheRef::retire`):
++
++```text
++ read lock of the cache cell, look the blob up, read unlock
++ a resident page: write lock, look it up again, push the id on the retired list, unlock
++```
++
++A lock waits while another task holds the cache cell. In the model no other task runs, so
++there it never returns: the drop of the last reference needs a cache that no task holds.
++-/
++
++/-- `Residency::head` answers without an effect. -/
++theorem head_pure (c : cache.Residency) (id : U64) :
++    ∃ r, cache.Residency.head c id = pure r := by
++  unfold cache.Residency.head
++  simp only [ahash.hash_map.AHashMap.get, std.collections.hash.map.HashMap.get, pure_bind,
++    core.option.Option.map]
++  split <;> exact ⟨_, rfl⟩
++
++/--
++`CacheRef::retire` on an idle cache: the cache cell ends free, holding the cache with or
++without the blob on its retired list. Never a panic or divergence.
++-/
++theorem wp_retire (cr : cache.CacheRef) (id : U64) {w : World} {c : cache.Cache}
++    (h : w.Holds cr.cell c .free) (Q : Post Unit)
++    (hok : ∀ c' : cache.Cache, Q.ok () (w.setCell cr.cell ⟨Cell.enc c', .free⟩)) :
++    wp (cache.CacheRef.retire cr id) Q w := by
++  obtain ⟨r, hr⟩ := head_pure c.residency id
++  have hdr : ∀ g : lock_api.rwlock.RwLockReadGuard (parking_lot.raw_rwlock.RawRwLock false)
++      cache.Cache, core.ops.deref.Deref.deref g = pure g.value := fun _ => rfl
++  have hdw : ∀ g : lock_api.rwlock.RwLockWriteGuard (parking_lot.raw_rwlock.RawRwLock false)
++      cache.Cache, core.ops.deref.Deref.deref g = pure g.value := fun _ => rfl
++  have hdm : ∀ g : lock_api.rwlock.RwLockWriteGuard (parking_lot.raw_rwlock.RawRwLock false)
++      cache.Cache, core.ops.deref.DerefMut.deref_mut g =
++        pure (g.value, fun v => pure (Sync.WriteGuard.set g v)) := fun _ => rfl
++  have hgr : ∀ g : lock_api.rwlock.RwLockReadGuard (parking_lot.raw_rwlock.RawRwLock false)
++      cache.Cache, core.mem.drop_glue g = Sync.RwLock.unlock_read g.lock := fun _ => rfl
++  have hgw : ∀ g : lock_api.rwlock.RwLockWriteGuard (parking_lot.raw_rwlock.RawRwLock false)
++      cache.Cache, core.mem.drop_glue g = Sync.RwLock.unlock_write g.lock g.value := fun _ => rfl
++  have hfree : w.cells[cr.cell]? = some ⟨Cell.enc c, .free⟩ := h
++  have hlt : cr.cell < w.cells.length := (List.getElem?_eq_some_iff.mp hfree).1
++  unfold cache.CacheRef.retire
++  -- The shared hold, the look-up, the release.
++  simp only [lock_api.rwlock.RwLock.read_eq, Sync.RwLock.read, wp_bind, wp_rlockCell_of_free h,
++    Post.bind_ok, wp_pure, pure_bind, hdr, hr, core.option.Option.is_some, hgr,
++    Sync.RwLock.unlock_read]
++  rw [wp_runlockCell_of_last (v := Cell.enc c)
++      (by simp only [World.setCell]; exact List.getElem?_set_self hlt),
++    World.setCell_setCell, World.setCell_self hfree, Post.bind_ok]
++  cases hs : r.isSome
++  · simp only [Bool.false_eq_true, ite_false, wp_pure]
++    have := hok c
++    rwa [World.setCell_self hfree] at this
++  -- A resident page: the exclusive hold, the push on the retired list, the release.
++  · simp only [ite_true, lock_api.rwlock.RwLock.write_eq, Sync.RwLock.write, wp_bind,
++      wp_lockCell_of_free h, Post.bind_ok, wp_pure, pure_bind, hdw, hr, hs, hdm,
++      alloc.collections.vec_deque.VecDeque.push_back_eq, hgw, Sync.WriteGuard.set,
++      Sync.RwLock.unlock_write]
++    rw [wp_unlockCell_of_held (v := Cell.enc c)
++      (by simp only [World.setCell]; exact List.getElem?_set_self hlt), World.setCell_setCell,
++      Post.bind_ok, wp_pure]
++    exact hok _
++
++/-- The destructor of a page lease is `CacheRef::retire` of its blob. -/
++theorem drop_lease_eq (l : cache.PageLease) :
++    core.mem.drop_glue l = (do cache.CacheRef.retire l.cache_ref l.id; pure ()) := by
++  rw [show core.mem.drop_glue l = (do let (_, _) ← cache.PageLease.Drop.drop l; pure ()) from rfl]
++  simp only [cache.PageLease.Drop.drop, bind_assoc, pure_bind]
++
++/--
++The drop of the counted `Arc` of a page lease: one reference less on its count cell, and at
++the last one the retirement of the blob in the page cache (`wp_retire`).
++Premises: the count cell holds a reference, the page cache is idle, and the count cell is not
++the cache cell.
++Outcomes: ok in `w` with the count cell set and the cache cell free, holding a cache. Never a
++panic, a crash or divergence.
++-/
++theorem wp_drop_lease (x : Std.Arc cache.PageLease) {w : World} (ha : x.Alive w)
++    (hc : CacheIdle x.val.cache_ref w) (hne : x.strong.id ≠ x.val.cache_ref.cell) (Q : Post Unit)
++    (hok : ∀ (s : CellSlot) (c : cache.Cache),
++      Q.ok () ((w.setCell x.strong.id s).setCell x.val.cache_ref.cell ⟨Cell.enc c, .free⟩)) :
++    wp (core.mem.drop_glue x) Q w := by
++  obtain ⟨c, hcell⟩ := hc
++  have hcell' : ∀ s : CellSlot, (w.setCell x.strong.id s).Holds x.val.cache_ref.cell c .free :=
++    fun s => by
++      simp only [World.Holds, World.setCell]
++      rw [List.getElem?_set_ne hne]
++      exact hcell
++  rw [Std.Arc.drop_glue_eq]
++  refine Std.Arc.wp_drop_alive x ha Q (fun n l _ _ => ?_) (fun n l _ _ => ?_)
++  · rw [drop_lease_eq, wp_bind]
++    exact wp_retire _ _ (hcell' _) _ fun c' => by simp only [Post.bind_ok, wp_pure]; exact hok _ c'
++  · have := hok ⟨Cell.enc (Std.Count.down n), l⟩ c
++    rwa [World.setCell_self (hcell' _)] at this
++
++/--
++The drop of a page lease needs an idle cache: from a world where its count cell holds the last
++reference and another task holds the cache cell exclusively, the drop never returns.
++-/
++theorem drop_lease_div (x : Std.Arc cache.PageLease) {w : World} {c : cache.Cache}
++    (hn : w.Holds x.strong.id (⟨1⟩ : Usize) .free) (hc : w.Holds x.val.cache_ref.cell c .held)
++    (hne : x.strong.id ≠ x.val.cache_ref.cell) (Q : Post Unit) :
++    wp (core.mem.drop_glue x) Q w = Q.div := by
++  have hc1 : (w.setCell x.strong.id ⟨Cell.enc (Std.Count.down (⟨1⟩ : Usize)), .free⟩).cells[
++      x.val.cache_ref.cell]? = some ⟨Cell.enc c, .held⟩ := by
++    simp only [World.setCell]
++    rw [List.getElem?_set_ne hne]
++    exact hc
++  rw [Std.Arc.drop_glue_eq, Std.Arc.wp_drop_of_holds x hn]
++  simp only [show (⟨1⟩ : Usize).val.toNat = 1 from rfl, ↓reduceIte]
++  rw [drop_lease_eq, wp_bind]
++  unfold cache.CacheRef.retire
++  simp only [lock_api.rwlock.RwLock.read_eq, Sync.RwLock.read, wp_bind]
++  rw [wp_rlockCell_of_held hc1]
++  simp
++
+ /-- The destructor of a writer: the drop of the counted `Arc` of its blob handle, then the drop
+-of its tip buffer (`PagedTip.Laws.within_drop`, `PagedTip.Laws.wp_drop`), one stack entry each:
+-when the first panics, the tip buffer still drops. The cache reference drops nothing
+-(`PathEnv.drop_cache`). -/
++of the counted `Arc` of its page lease (`wp_drop_lease`), then the drop of its tip buffer
++(`PagedTip.Laws.within_drop`, `PagedTip.Laws.wp_drop`), one stack entry each: when one panics,
++the later ones still drop. -/
+ theorem drop_writer_eq {Phase : Type} [core.marker.Destruct Blob] (x : Writer Blob Phase) :
+     core.mem.drop_glue x =
+-      M.dropParts [core.mem.drop_glue x.blob, core.mem.drop_glue x.buffer] := rfl
+-
+-/-- The destructor of a writer as a step, where the drop of the blob handle does not panic: that
+-drop, then the drop of the tip buffer.
+-Premise: the drop of the blob handle ends normally in a world where the drop of the tip buffer
+-meets `Q`, or crashes or diverges as `Q` allows. It never panics. -/
++      M.dropParts [core.mem.drop_glue x.blob, core.mem.drop_glue x.leaseArc,
++        core.mem.drop_glue x.buffer] := rfl
++
++/-- The destructor of a writer as a step, where the drops of the blob handle and of the page
++lease do not panic: those drops, then the drop of the tip buffer.
++Premise: the drop of the blob handle ends normally in a world where the drop of the lease ends
++normally in a world where the drop of the tip buffer meets `Q`, or each crashes or diverges as
++`Q` allows. Neither panics. -/
+ theorem wp_drop_writer_seq {Phase : Type} [core.marker.Destruct Blob] (x : Writer Blob Phase)
+     {Q : Post Unit} {w : World}
+     (h : wp (core.mem.drop_glue x.blob)
+-      { ok := fun _ w' => wp (core.mem.drop_glue x.buffer) Q w', panic := False,
+-        crash := Q.crash, div := Q.div } w) :
++      { ok := fun _ w' => wp (core.mem.drop_glue x.leaseArc)
++          { ok := fun _ w'' => wp (core.mem.drop_glue x.buffer) Q w'', panic := False,
++            crash := Q.crash, div := Q.div } w',
++        panic := False, crash := Q.crash, div := Q.div } w) :
+     wp (core.mem.drop_glue x) Q w := by
+   rw [drop_writer_eq]
+   refine M.wp_dropParts_cons (wp_mono h (fun _ w' h' => ?_) id (fun _ h' => h') id)
+-  show wp (M.dropParts [core.mem.drop_glue x.buffer]) Q w'
++  refine M.wp_dropParts_cons (wp_mono h' (fun _ w'' h'' => ?_) id (fun _ h' => h') id)
++  show wp (M.dropParts [core.mem.drop_glue x.buffer]) Q w''
+   rw [M.dropParts_single, wp_erase]
+-  exact h'
++  exact h''
+ 
+ /-- A step of buffer calls keeps the disk and the requests, so every crash state. -/
+ theorem crashSafe_of_stays {I : Disk → Prop} {fp : List Nat} {w w' : World} (h : CrashSafe I w)
+@@ -657,6 +892,19 @@ theorem cellsOut_drop {fp : List Nat} {c : Nat} {hs : List Buf.Handle} {w w₁ w
+       · exact List.mem_cons_of_mem _ h'
+       · omega
+ 
++/-- A step that changed, of the cells of `w`, only `fp`, then the drop of handles `hs` that
++reach cells of `fp` or new ones, and of cells `cs`: of the cells of `w` only `cs` and `fp`
++changed. -/
++theorem cellsOut_drops {fp cs : List Nat} {hs : List Buf.Handle} {w w₁ w₂ : World}
++    (h₁ : Buf.CellsOut fp w w₁) (hff : Buf.FootFrom fp w w₁ hs)
++    (h₂ : Buf.CellsOut (cs ++ Buf.foot w₁ hs) w₁ w₂) : Buf.CellsOut (cs ++ fp) w w₂ :=
++  (h₁.mono fun _ h => List.mem_append_right _ h).trans h₂ fun x hx hm => by
++    rcases List.mem_append.mp hm with h | h
++    · exact List.mem_append_left _ h
++    · rcases hff x h with h' | h'
++      · exact List.mem_append_right _ h'
++      · omega
++
+ /-- Handles that reach the cells they reached before reach new cells as before. -/
+ theorem footFrom_of_foot {fp : List Nat} {w w₁ w₂ : World} {hs : List Buf.Handle}
+     (h : Buf.FootFrom fp w w₁ hs) (he : Buf.foot w₂ hs = Buf.foot w₁ hs) :
+@@ -668,39 +916,49 @@ theorem idle_of_stays {fp : List Nat} {w w' : World} (h : Buf.Stays fp w w')
+   ⟨by rw [h.2.1]; exact hi,
+     ⟨by rw [h.2.2.1, h.2.2.2.1]; exact hf.done, by rw [h.2.1, h.2.2.2.1]; exact hf.pending⟩, h.1⟩
+ 
++/-- Two cells set: of the cells of `w` only those two changed. -/
++theorem cellsOut_setCell2 (w : World) (a b : Nat) (s t : CellSlot) :
++    Buf.CellsOut [a, b] w ((w.setCell a s).setCell b t) :=
++  ⟨by simp [World.setCell], fun c _ hc => by
++    simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at hc
++    simp only [World.setCell]
++    rw [List.getElem?_set_ne (Ne.symm hc.2), List.getElem?_set_ne (Ne.symm hc.1)]⟩
++
+ /--
+ The drop of a writer next to other handles `hs` the caller holds: one reference less on the
+ counted `Arc` of the blob handle, whose release from 1 runs the destructor of the blob handle,
+-then the drop of the tip buffer. The cache reference drops nothing (`PathEnv.drop_cache`). On
+-an idle, fresh, well formed world it adds no crash state and does not panic. Of the cells of
+-`w` only the count cell and the cells the tip buffer reaches change, and `hs` stay valid,
+-spared and showing their bytes.
+-Hypotheses: `BlobDropSafe` for the destructor instance of the blob, the count cell of the
+-writer's `Arc` holds a reference in `w` (`Std.Arc.Alive`), the handles of the tip and `hs`
+-are valid together and do not reach the count cell (`Inv.out` for the tip).
++then one reference less on the counted `Arc` of the page lease, whose release from 1 retires
++the blob in the page cache (`wp_drop_lease`), then the drop of the tip buffer. On an idle,
++fresh, well formed world with an idle page cache it adds no crash state, does not panic and
++does not diverge. Of the cells of `w` only the cells of `ownCells` and the cells the tip
++buffer reaches change, and `hs` stay valid, spared and showing their bytes.
++Hypotheses: `BlobDropSafe` for the destructor instance of the blob, `Own` (both counts hold a
++reference, no task holds the page cache, three cells), the handles of the tip and `hs` are
++valid together and reach no cell of `ownCells` (`Inv.out` for the tip).
+ -/
+ theorem wp_drop_writer_with {Phase : Type} [core.marker.Destruct Blob] (hdrop : BlobDropSafe)
+     (x : Writer Blob Phase) {w : World} {I : Disk → Prop} {hs : List Buf.Handle}
+     (hi : w.pending = []) (hf : w.Fresh) (hwf : w.disk.WellFormed) (hs₀ : CrashSafe I w)
+-    (ha : x.blob.Alive w) (hb : Buf.Bufs w (handles x ++ hs))
+-    (hout : x.blob.strong.id ∉ Buf.foot w (handles x ++ hs)) (Q : Post Unit)
+-    (hok : ∀ w', CrashSafe I w' →
+-      Buf.CellsOut (x.blob.strong.id :: Buf.foot w (handles x)) w w' → Buf.Bufs w' hs →
+-      Buf.Spared hs w w' → Buf.Unmoved hs w w' → Q.ok () w')
++    (hown : Own x w) (hb : Buf.Bufs w (handles x ++ hs))
++    (hout : ∀ c ∈ ownCells x, c ∉ Buf.foot w (handles x ++ hs)) (Q : Post Unit)
++    (hok : ∀ w', CrashSafe I w' → Buf.CellsOut (ownCells x ++ Buf.foot w (handles x)) w w' →
++      Buf.Bufs w' hs → Buf.Spared hs w w' → Buf.Unmoved hs w w' → Q.ok () w')
+     (hcrash : ∀ w', CrashSafe I w' → Q.crash w') :
+     wp (core.mem.drop_glue x) Q w := by
++  obtain ⟨hbl, hbc, hlc⟩ := hown.ne
++  obtain ⟨ha, hla, hci, -⟩ := hown
+   refine wp_drop_writer_seq x ?_
+   rw [Std.Arc.drop_glue_eq]
+   have hset : ∀ s : CellSlot, Buf.CellsOut [x.blob.strong.id] w (w.setCell x.blob.strong.id s) :=
+     fun s => ⟨by simp [World.setCell], fun _ _ hj =>
+       List.getElem?_set_ne fun h => hj (List.mem_singleton.mpr h.symm)⟩
+-  -- The tip is dropped in a world that differs from `w` in the count cell only.
+-  have htip : ∀ w₁, CrashSafe I w₁ → Buf.CellsOut [x.blob.strong.id] w w₁ →
++  -- The tip is dropped in a world that differs from `w` in the three cells only.
++  have htip : ∀ w₁, CrashSafe I w₁ →
++      Buf.CellsOut [x.blob.strong.id, x.leaseArc.strong.id, x.cache_ref.cell] w w₁ →
+       wp (core.mem.drop_glue x.buffer) Q w₁ := by
+     intro w₁ hs₁ hc₁
+     have hk : Buf.Keeps (Buf.foot w (handles x ++ hs)) w w₁ :=
+-      ⟨hc₁.1, fun c hc => hc₁.2 c (Buf.foot_lt hb c hc) fun hm => by
+-        rw [List.mem_singleton] at hm; exact hout (hm ▸ hc)⟩
++      ⟨hc₁.1, fun c hc => hc₁.2 c (Buf.foot_lt hb c hc) fun hm => hout c hm hc⟩
+     obtain ⟨hb₁, hu₁⟩ := Buf.frame hb hk
+     have hsub : ∀ y ∈ handles x, y ∈ handles x ++ hs := fun y hy => List.mem_append_left _ hy
+     have hfe : Buf.foot w₁ (handles x) = Buf.foot w (handles x) :=
+@@ -712,36 +970,52 @@ theorem wp_drop_writer_with {Phase : Type} [core.marker.Destruct Blob] (hdrop :
+     have hst : Buf.Stays (Buf.foot w (handles x)) w₁ w₂ := by rw [← hfe]; exact hst₂
+     have hrs : ∀ y ∈ hs, y ∈ handles x ++ hs := fun y hy => List.mem_append_right _ hy
+     exact hok w₂ (crashSafe_of_stays hs₁ hst) ((hc₁.mono fun c hc => by
+-      simp at hc; simp [hc]).trans (Buf.CellsOut.of_stays hst) fun c _ hc =>
+-        List.mem_cons_of_mem _ hc) hb₂
++      simp only [ownCells, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hc ⊢
++      rcases hc with h | h | h <;> simp [h]).trans
++        (Buf.CellsOut.of_stays hst) fun c _ hc => by simp [hc]) hb₂
+       ((Buf.spared_of_keeps (Buf.keeps_mono hk (Buf.foot_mono hrs))).trans hsp₂)
+       (fun y hy => (hu₂ y hy).trans (hu₁ y (hrs y hy)))
++  -- The lease is dropped in a world that differs from `w` in the blob's count cell only.
++  have hlease : ∀ w₁, CrashSafe I w₁ → Buf.CellsOut [x.blob.strong.id] w w₁ →
++      wp (core.mem.drop_glue x.leaseArc)
++        { ok := fun _ w₂ => wp (core.mem.drop_glue x.buffer) Q w₂, panic := False,
++          crash := Q.crash, div := Q.div } w₁ := by
++    intro w₁ hs₁ hc₁
++    have hla₁ : x.leaseArc.Alive w₁ := by
++      obtain ⟨n, l, hh, h1⟩ := hla
++      exact ⟨n, l, holds_of_cellsOut hc₁ (by simpa using hbl.symm) hh, h1⟩
++    have hci₁ : CacheIdle x.cache_ref w₁ := by
++      obtain ⟨c, hh⟩ := hci
++      exact ⟨c, holds_of_cellsOut hc₁ (by simpa using hbc.symm) hh⟩
++    exact wp_drop_lease x.leaseArc hla₁ hci₁ hlc _ fun s c =>
++      htip _ (ArcBlob.crashSafe_setCell (ArcBlob.crashSafe_setCell hs₁ _ _) _ _)
++        ((hc₁.mono fun c hc => by simp at hc; simp [hc]).trans (cellsOut_setCell2 w₁ _ _ s _)
++          fun c _ hm => by
++            simp only [List.mem_cons, List.not_mem_nil, or_false] at hm ⊢
++            rcases hm with h | h <;> simp [h])
+   refine Std.Arc.wp_drop_alive x.blob ha _ (fun n l _ _ => ?_) (fun n l _ _ => ?_)
+   · exact wp_mono (hdrop x.blob.val _ I (by simpa using hi) (ArcBlob.fresh_setCell hf _ _)
+       (by simpa using hwf) (ArcBlob.crashSafe_setCell hs₀ _ _))
+-      (fun _ w' h => htip w' h.1 (by rw [Buf.CellsOut, h.2]; exact hset _)) False.elim
++      (fun _ w' h => hlease w' h.1 (by rw [Buf.CellsOut, h.2]; exact hset _)) False.elim
+       (fun w' h => hcrash w' h) False.elim
+-  · exact htip _ (ArcBlob.crashSafe_setCell hs₀ _ _) (hset _)
++  · exact hlease _ (ArcBlob.crashSafe_setCell hs₀ _ _) (hset _)
+ 
+ /--
+ The drop of a writer on an error path, the caller holding no other handle: `wp_drop_writer_with`
+-for no `hs`. Of the cells of `w` only the count cell and the cells the tip buffer reaches
+-change.
+-Hypotheses: `BlobDropSafe` for the destructor instance of the blob, the count cell of the
+-writer's `Arc` holds a reference in `w` (`Std.Arc.Alive`), the handles of the tip are valid
+-and do not reach the count cell (`Inv.out`).
++for no `hs`. Of the cells of `w` only the cells of `ownCells` and the cells the tip buffer
++reaches change.
++Hypotheses: those of `wp_drop_writer_with` without `hs`.
+ -/
+ theorem wp_drop_writer {Phase : Type} [core.marker.Destruct Blob] (hdrop : BlobDropSafe)
+     (x : Writer Blob Phase) {w : World} {I : Disk → Prop} (hi : w.pending = []) (hf : w.Fresh)
+-    (hwf : w.disk.WellFormed) (hs : CrashSafe I w) (ha : x.blob.Alive w)
+-    (hb : Buf.Bufs w (handles x)) (hout : x.blob.strong.id ∉ Buf.foot w (handles x))
+-    (Q : Post Unit)
+-    (hok : ∀ w', CrashSafe I w' →
+-      Buf.CellsOut (x.blob.strong.id :: Buf.foot w (handles x)) w w' → Q.ok () w')
++    (hwf : w.disk.WellFormed) (hs : CrashSafe I w) (ha : Own x w) (hb : Buf.Bufs w (handles x))
++    (hout : Out x w) (Q : Post Unit)
++    (hok : ∀ w', CrashSafe I w' → Buf.CellsOut (ownCells x ++ Buf.foot w (handles x)) w w' →
++      Q.ok () w')
+     (hcrash : ∀ w', CrashSafe I w' → Q.crash w') :
+     wp (core.mem.drop_glue x) Q w :=
+   wp_drop_writer_with (hs := []) hdrop x hi hf hwf hs ha (by simpa using hb)
+-    (by simpa using hout) Q (fun w' h hc _ _ _ => hok w' h hc) hcrash
++    (by simpa [Out] using hout) Q (fun w' h hc _ _ _ => hok w' h hc) hcrash
+ 
+ /-! ## What the writer holds -/
+ 
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterJournal.lean b/verification/lean/Commonware/Proofs/PagedWriterJournal.lean
+index aa576d4f92..902ba0c383 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterJournal.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterJournal.lean
+@@ -885,8 +885,10 @@ theorem Inv.growth {Phase' : Type} {s : Writer Blob Phase} {s' : Writer Blob Pha
+   rwa [hps] at this
+ 
+ /-- Dropping a writer on an idle world adds no crash state: one reference less on the counted
+-`Arc` of the blob handle, whose count `Inv` keeps live, at the last one the destructor of the
+-blob handle under `BlobDropSafe`, then the drop of the tip buffer (`wp_drop_writer_with`). -/
++`Arc` of the blob handle, at the last one the destructor of the blob handle under
++`BlobDropSafe`, then one reference less on the counted `Arc` of the page lease, at the last one
++the retirement of the blob in the page cache, then the drop of the tip buffer
++(`wp_drop_writer_with`). `Inv` keeps both counts live and no task holding the cache (`Own`). -/
+ theorem Inv.drop [core.marker.Destruct Blob] (hdrop : BlobDropSafe) {s : Writer Blob Phase}
+     {w : World} {g : Ghost} (h : Inv s w g) (hi : w.pending = []) :
+     wp (core.mem.drop_glue s) (safePost (FileIn s.blob.val.id g.nm (Dur (psOf s) g))
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterLocal.lean b/verification/lean/Commonware/Proofs/PagedWriterLocal.lean
+index f0a834e439..141ea96617 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterLocal.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterLocal.lean
+@@ -451,7 +451,8 @@ theorem calm_sync [LawProof.OwnerDropsRun RawBytes.callerOwners]
+       Future.await, hwp, M.onDrops_bind, calm_onDrops_iff, core.ops.try_trait.Try.branch,
+       is_clean_eq, M.unwinding_pure]
+     cases hc : cleanB s.sync_state <;>
+-      simp only [Bool.false_eq_true, ite_false, ite_true, WriterEnv.page_size, widen_usize_eq,
++      simp only [Bool.false_eq_true, ite_false, ite_true,
++        WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq,
+         pure_bind, bind_assoc, PagedTip.len_eq, hpsU, hne, massert, Bool.not_false, hdiv,
+         PathEnv.as_ref, hgt0, step_cp, M.unwinding_pure, core.option.Option.as_ref]
+     all_goals (
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterOpenEq.lean b/verification/lean/Commonware/Proofs/PagedWriterOpenEq.lean
+index 26a2c5d07f..5805bbedc5 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterOpenEq.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterOpenEq.lean
+@@ -132,8 +132,8 @@ theorem wp_zeroSlot_cleanup (cs : List (M Unit)) (st : SyncState) (b : Blob) (ps
+   simp only [M.erase_bind, M.erase_withDrops]
+ 
+ /-- The end of `open` (writer.rs:229-250): the bytes of the partial page buffer, or of an empty
+-buffer, seed the tip buffer, that buffer is dropped, and the writer takes its id from the
+-counter of the cache. -/
++buffer, seed the tip buffer, that buffer is dropped, and the writer takes a new page lease of the
++cache (an id from its counter) in a new counted `Arc`. -/
+ def finish (b : Std.Arc Blob) (cr : cache.CacheRef) (ps pages : U64) (cap : Usize) (st : SyncState)
+     (part : Option (IoBuf × ActiveChecksum × Bool)) : M OpenRes := do
+   let cp ← (match part with
+@@ -144,8 +144,9 @@ def finish (b : Std.Arc Blob) (cr : cache.CacheRef) (ps pages : U64) (cap : Usiz
+   let bytes ← core.convert.AsRef.as_ref (T := Array U8) data
+   let buffer ← tip.Buffer.«from» off bytes cap (U64.toUsize ps)
+   core.mem.drop_glue data
+-  let id ← cache.CacheRef.next_id' cr
+-  pure (.Ok ⟨.mk, b, cp, part.map (·.2.1), part.map (·.2.1), st, id, cr, buffer⟩)
++  let lease ← cache.PageLease.new cr
++  let la ← Std.Arc.new lease
++  pure (.Ok (Writer.make .mk b cp (part.map (·.2.1)) (part.map (·.2.1)) st la buffer))
+ 
+ /-- `open` after the trim (writer.rs:200-250), for the scan result `x` and the state `st0`
+ the trim left: the capacity, the zeroing of a slot that is not inert, the writer. -/
+@@ -211,7 +212,7 @@ theorem open_eq (b : Blob) (size : U64) (cap : Usize) (cr : cache.CacheRef) :
+       M.onDrop (core.mem.drop_glue b) (Std.Arc.new b >>= fun a => openM a size cap cr) := by
+   unfold Writer_Recovering.«open».closure_0 openM
+   simp only [M.onDrops_pure_bind, M.onDrops_singleton, M.withDrops_singleton,
+-    WriterEnv.page_size, widen_u64_eq, pure_bind,
++    WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_u64_eq, pure_bind,
+     Writer_Append.read_last_valid_page, openTail, ArcBlob.resize_eq, ArcBlob.sync_eq]
+   refine congrArg (M.onDrop (core.mem.drop_glue b)) ?_
+   refine congrArg (Std.Arc.new b >>= ·) (funext fun a => ?_)
+@@ -258,8 +259,8 @@ end program
+ 
+ /-- The append writer with the fields of a recovery writer (writer.rs:441-458). -/
+ def toAppend {B : Type} (s : Writer B Recovering) : Writer B Append :=
+-  ⟨.mk, s.blob, s.current_page, s.partial_page_state, s.durable_page_state, s.sync_state, s.id,
+-    s.cache_ref, s.buffer⟩
++  Writer.make .mk s.blob s.current_page s.partial_page_state s.durable_page_state s.sync_state
++    s.leaseArc s.buffer
+ 
+ /-- `From<Recovery<B>> for Writer<B>` copies every field. It runs no I/O and cannot fail. No
+ hypotheses. -/
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathAppend.lean b/verification/lean/Commonware/Proofs/PagedWriterPathAppend.lean
+index 5e5882d222..f16b07330b 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathAppend.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathAppend.lean
+@@ -143,7 +143,8 @@ theorem append_buffered_spec (s : Writer Blob Phase) (w : World) (g : Ghost)
+       (by rw [un_psU]; have := psOf_lt s; omega)
+       (by rw [PagedTip.un_raw_len data hdata]; exact hfit) hcap
+   unfold Writer.append.closure_0
+-  simp only [M.onDrops_pure_bind, wp_onDrops, WriterEnv.page_size, widen_usize_eq, pure_bind,
++  simp only [M.onDrops_pure_bind, wp_onDrops,
++    WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq, pure_bind,
+     PagedTip.len_eq, hpsU,
+     core.slice.Slice.len, htb, Bool.false_eq_true, ite_false, PagedTip.size_eq, hsz, ite_true]
+   refine PagedTip.Laws.wp_seq (PagedTip.Laws.append_spec (hs.tip.with hb) data hend) ?_
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathFlush.lean b/verification/lean/Commonware/Proofs/PagedWriterPathFlush.lean
+index 98d3735a10..b5b31b983e 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathFlush.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathFlush.lean
+@@ -74,7 +74,8 @@ theorem has_flush_work_eq (s : Writer Blob Phase) (wpp : Bool) (hps : 0 < psOf s
+   have hrem : Usize.rem s.buffer.len (psU s) = pure (uz (un s.buffer.len % psOf s)) := by
+     rw [PagedTip.urem _ _ (by rw [hun]; omega), hun]
+   unfold Writer.has_flush_work workB
+-  simp only [WriterEnv.page_size, widen_usize_eq, pure_bind, PagedTip.len_eq]
++  simp only [WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq, pure_bind,
++    PagedTip.len_eq]
+   change (do
+     massert (!(psU s == (0 : Usize)))
+     let full_pages ← Usize.div s.buffer.len (psU s)
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathFlushLaws.lean b/verification/lean/Commonware/Proofs/PagedWriterPathFlushLaws.lean
+index 88d24f93a7..e5f14a9902 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathFlushLaws.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathFlushLaws.lean
+@@ -71,22 +71,22 @@ without SYNC and with the visible file as ghost after a SYNC write. The writer h
+ logical bytes, the durable length did not drop, the pages below `current_page` keep their
+ bytes, and every crash content still satisfies `Dur` of the old ghost. On every return the
+ handles `hs` are valid. They keep their cells on Ok and are spared (`Spared`) on Err, where
+-the page is dropped. The count cell of the blob stays live on every return. It never panics.
++the page is dropped. `Own` holds on every return. It never panics.
+ 
+ Premises: `Ready`, `io` is valid with `hs`, shows the page image of the buffered bytes and
+-does not reach the count cell of the blob (`hio_out`), and the tip's handles are among `hs`
++reaches no cell of `ownCells` (`hio_out`), and the tip's handles are among `hs`
+ (`hown`).
+ -/
+ theorem Ready.wp_write (h : Ready s w g) (sync : Bool) {io : IoBufs} {hs : List Buf.Handle}
+     (hio : Bufs w (.bufs io :: hs))
+     (hv : Buf.view w (.bufs io) = some (imgOf s (tipOf w s) s.durable_page_state))
+-    (hio_out : s.blob.strong.id ∉ foot w [.bufs io]) {ks : List Nat}
++    (hio_out : ∀ c ∈ ownCells s, c ∉ foot w [.bufs io]) {ks : List Nat}
+     (hks : ∀ c ∈ ks, c < w.cells.length ∧ c ∉ foot w [.bufs io])
+     (hown : ∀ x ∈ handles s, x ∈ hs) (Q : Post (RRes Unit × SyncState))
+     (hcrash : ∀ w', CrashSafe (FileIn s.blob.val.id g.nm (Dur (psOf s) g)) w' → Q.crash w')
+     (herr : ∀ e st' w', Bufs w' hs → Spared hs w w' → Unmoved hs w w' → w'.pending = [] →
+       w'.Fresh →
+-      CrashSafe (FileIn s.blob.val.id g.nm (Dur (psOf s) g)) w' → s.blob.Alive w' →
++      CrashSafe (FileIn s.blob.val.id g.nm (Dur (psOf s) g)) w' → Own s w' →
+       Keeps ks w w' → Q.ok (.Err e, st') w')
+     (hok : ∀ w2 g2, Bufs w2 hs → Keeps (foot w hs) w w2 → Keeps ks w w2 →
+       Inv (wrote s (tipOf w s) sync) w2 g2 → g2.nm = g.nm →
+@@ -108,11 +108,9 @@ theorem Ready.wp_write (h : Ready s w g) (sync : Bool) {io : IoBufs} {hs : List
+     fun hc => CrashSafe.file_mono (fun c hc' => h.dur_torn (hoff ▸ hc')) hc
+   have hkt : ∀ {w2 : World}, Keeps (foot w hs) w w2 → Keeps (foot w (handles s)) w w2 :=
+     fun hk => keeps_mono hk (foot_mono hown)
+-  have hlt : s.blob.strong.id < w.cells.length := by
+-    obtain ⟨_, _, hh, -⟩ := h.inv.alive
+-    exact lt_of_holds hh
+-  -- The count cell of the blob is among the cells the write keeps.
+-  refine PagedSync.Laws.wp_writeAt (ks := s.blob.strong.id :: ks)
++  have hlt : ∀ c ∈ ownCells s, c < w.cells.length := h.inv.alive.lt
++  -- The cells of `ownCells` are among the cells the write keeps.
++  refine PagedSync.Laws.wp_writeAt (ks := ownCells s ++ ks)
+     (E := fun w' => Spared hs w w' ∧ Unmoved hs w w')
+     h.inv.held h.inv.rel io
+     (fun w₁ h1 => ?_) (fun w₁ h1 => ?_)
+@@ -120,8 +118,8 @@ theorem Ready.wp_write (h : Ready s w g) (sync : Bool) {io : IoBufs} {hs : List
+     (by rw [himg]; omega) (offOf s)
+     (by rw [hoff, himg]; exact hin) (optOf sync) _ (fun w' hc => hcrash w' (hmono hc))
+     (fun e st' w' hb hk hks hi hf hc => herr e st' w' hb hk.1 hk.2 hi hf (hmono hc)
+-      (alive_of_keeps h.inv.alive (keeps_mono hks fun _ hc => by simp_all))
+-      (keeps_mono hks fun _ hc => List.mem_cons_of_mem _ hc))
++      (h.inv.alive.of_keeps (keeps_mono hks fun _ hc => List.mem_append_left _ hc))
++      (keeps_mono hks fun _ hc => List.mem_append_right _ hc))
+     (fun w2 f2 hb2 hk2 hks2 hh2 hrel2 hv2 hcuts => ?_)
+   · -- The conversion into `IoBufs` is the identity.
+     show wp (pure io) _ w₁
+@@ -137,11 +135,11 @@ theorem Ready.wp_write (h : Ready s w g) (sync : Bool) {io : IoBufs} {hs : List
+     obtain ⟨⟨hb₂, hk₂, hu₂⟩, hs₂⟩ := h2
+     have hk₀ : Keeps (foot w hs) w w₁ := keeps_mono (keeps_of_cells h1) (fun _ h => h)
+     have hu₀ := (Buf.frame (Buf.forget hio) hk₀).2
+-    have hks : Keeps (s.blob.strong.id :: ks) w₁ w₂ :=
++    have hks : Keeps (ownCells s ++ ks) w₁ w₂ :=
+       ⟨(Buf.CellsOut.of_stays hs₂).1, fun c hc => by
+-        rcases List.mem_cons.mp hc with rfl | hc
+-        · exact (Buf.CellsOut.of_stays hs₂).2 _ (by rw [h1]; exact hlt)
+-            (by rw [Buf.foot_of_cells h1]; exact hio_out)
++        rcases List.mem_append.mp hc with hc | hc
++        · exact (Buf.CellsOut.of_stays hs₂).2 _ (by rw [h1]; exact hlt c hc)
++            (by rw [Buf.foot_of_cells h1]; exact hio_out c hc)
+         · exact (Buf.CellsOut.of_stays hs₂).2 _ (by rw [h1]; exact (hks c hc).1)
+             (by rw [Buf.foot_of_cells h1]; exact (hks c hc).2)⟩
+     refine ⟨hb₂, ⟨(spared_of_keeps hk₀).trans hk₂, fun x hx => (hu₂ x hx).trans (hu₀ x hx)⟩,
+@@ -152,8 +150,8 @@ theorem Ready.wp_write (h : Ready s w g) (sync : Bool) {io : IoBufs} {hs : List
+   · rw [hoff] at hv2 hcuts
+     have hk2' := hkt hk2
+     have hcnt : CountKept s w w2 := CountKept.of_cell h.inv.shape.tip.bufs hk2'
+-      (keeps_mono hks2 fun _ hc => by simp_all)
+-    have hks2' : Keeps ks w w2 := keeps_mono hks2 fun _ hc => List.mem_cons_of_mem _ hc
++      (keeps_mono hks2 fun _ hc => List.mem_append_left _ hc)
++    have hks2' : Keeps ks w w2 := keeps_mono hks2 fun _ hc => List.mem_append_right _ hc
+     cases sync with
+     | false =>
+       rw [written_unsync] at hrel2 ⊢
+@@ -219,6 +217,7 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+     (hb : Bufs w (handles s ++ hs)) {lent : List (Writer Blob Phase → M Unit)} :
+     wp (Writer.flush_internal.closure_0 s wpp sync lent)
+       { ok := fun x w' => (flushPost w s g wpp).ok x w' ∧ x.2.blob = s.blob ∧
++          x.2.leaseArc = s.leaseArc ∧
+           x.2.buffer = s.buffer ∧ Bufs w' (handles x.2 ++ hs) ∧ Spared hs w w' ∧
+           Unmoved hs w w' ∧ Keeps (List.range w.cells.length) w w'
+         panic := False
+@@ -233,7 +232,7 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+   | false =>
+     simp only [Bool.false_eq_true, ite_false, wp_pure]
+     refine ⟨⟨⟨g, hinv, rfl, rfl, Nat.le_refl _, fun h => h, fun _ _ => rfl⟩, rfl, rfl, rfl,
+-      rfl, fun hwpp => ?_, (fun hb => nomatch hb), hinv.crashOk⟩, trivial, trivial, hb,
++      rfl, fun hwpp => ?_, (fun hb => nomatch hb), hinv.crashOk⟩, trivial, trivial, trivial, hb,
+       spared_refl _ _, fun _ _ => rfl, keeps_of_cells rfl⟩
+     subst hwpp
+     rw [workB_small hsh hsm, Bool.true_and] at hw
+@@ -273,7 +272,8 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+         rfl
+       simp only [core.ops.try_trait.Try.branch, pure_bind, is_clean_eq, M.unwinding_pure]
+       cases hc : cleanB (waited s.sync_state) <;>
+-        simp only [Bool.false_eq_true, ite_false, ite_true, WriterEnv.page_size, widen_usize_eq,
++        simp only [Bool.false_eq_true, ite_false, ite_true,
++          WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq,
+           pure_bind, PagedTip.len_eq, hpsU, hne, massert, Bool.not_false, hdiv, PathEnv.as_ref,
+           M.unwinding_pure]
+       all_goals (
+@@ -334,17 +334,15 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+         have huw : Unmoved (handles s) w1 w₅ := fun x hx =>
+           (hu₄ x (hown' x hx)).trans (hu₂ x (hown x hx))
+         -- The run from the wait to the write changed no cell of `w1` and spared the tip, so
+-        -- the count cell of the blob is live, and the page handle does not reach it.
++        -- the cells of `ownCells` hold as before, and the page handle reaches none of them.
+         have hSt := hS₂.step (Buf.FootFrom.nil _ w1 w₂) hS₄
+         have hcntR : CountKept (waitedW s) w1 w₅ := CountKept.of_stays_spared
+           hSt hsh1.tip.bufs
+           ((spared_of_keeps (keeps_mono hk₂ (foot_mono hown))).trans (hk₄.mono hown'))
+-        have hlt₂ : s.blob.strong.id < w₂.cells.length := by
+-          obtain ⟨_, _, hh, -⟩ := hinv.alive
+-          exact Nat.lt_of_lt_of_le (by rw [hcl1]; exact lt_of_holds hh)
+-            (Buf.CellsOut.of_stays hS₂).1
+-        have hio5 : s.blob.strong.id ∉ foot w₅ [.bufs io] :=
+-          hF₄.not_mem (by rw [Buf.foot_nil]; exact List.not_mem_nil) hlt₂
++        have hlt₂ : ∀ c ∈ ownCells s, c < w₂.cells.length := fun c hc =>
++          Nat.lt_of_lt_of_le (by rw [hcl1]; exact hinv.alive.lt c hc) (Buf.CellsOut.of_stays hS₂).1
++        have hio5 : ∀ c ∈ ownCells s, c ∉ foot w₅ [.bufs io] := fun c hc =>
++          hF₄.not_mem (by rw [Buf.foot_nil]; exact List.not_mem_nil) (hlt₂ c hc)
+         -- The page handle reaches new cells only, so the write keeps every cell of `w`.
+         have hks5 : ∀ c ∈ List.range w.cells.length,
+             c < w₅.cells.length ∧ c ∉ foot w₅ [.bufs io] := fun c hc => by
+@@ -426,12 +424,10 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+                 have h2 := List.mem_range.mp hc
+                 omega⟩
+           exact hQ w'' hs'' hkr' hb'' hk'' hu''
+-        have hcN : s.blob.strong.id < w.cells.length := by
+-          obtain ⟨_, _, hh, -⟩ := hinv.alive
+-          exact lt_of_holds hh
++        have hcN : ∀ c ∈ ownCells s, c < w.cells.length := hinv.alive.lt
+         have hbw : Bufs w (handles s) := PagedTip.Laws.bufs_sub hb (List.sublist_append_left _ _)
+         -- After the flush the tip reaches the cells it reached in `w`, all of them cells of
+-        -- `w`, so the drop of `d` keeps them and the count cell.
++        -- `w`, so the drop of `d` keeps them and the cells of `ownCells`.
+         have hkeep : ∀ {w2 w'' : World}, Keeps (List.range w.cells.length) w w2 →
+             Keeps (List.range w.cells.length) w2 w'' → Keeps (foot w2 (handles s)) w2 w'' :=
+           fun h1 h2 => by
+@@ -439,10 +435,13 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+               (keeps_mono h1 fun c hc => List.mem_range.mpr (Buf.foot_lt hbw c hc))]
+             exact keeps_mono h2 fun c hc => List.mem_range.mpr (Buf.foot_lt hbw c hc)
+         have hcount : ∀ {s' : Writer Blob Phase} {w2 w'' : World}, s'.blob = s.blob →
+-            handles s' = handles s → Keeps (List.range w.cells.length) w w2 →
++            s'.leaseArc = s.leaseArc → handles s' = handles s →
++            Keeps (List.range w.cells.length) w w2 →
+             Keeps (List.range w.cells.length) w2 w'' → CountKept s' w2 w'' := by
+-          intro s' w2 w'' hbl hh h1 h2 ha ho
+-          refine ⟨alive_of_keeps ha (keeps_mono h2 (by rw [hbl]; simp [hcN])), ?_⟩
++          intro s' w2 w'' hbl hll hh h1 h2 ha ho
++          refine ⟨ha.of_keeps (keeps_mono h2 fun c hc => List.mem_range.mpr
++            (hcN c (by rwa [ownCells_congr hbl hll] at hc))), ?_⟩
++          unfold Out at ho ⊢
+           rw [hh] at ho ⊢
+           rw [Buf.foot_keeps (Buf.frame hbw (keeps_mono h1 fun c hc =>
+             List.mem_range.mpr (Buf.foot_lt hbw c hc))).1 (hkeep h1 h2)]
+@@ -506,7 +505,8 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+               (hdrop hb' hk' hkr fun w'' hst hkr' hb'' hk'' hu'' => ?_)
+             rw [Post.withOk_ok]
+             exact ⟨⟨crashSafe_of_stays (hcr hc') hst, by rw [hst.2.1]; exact hi,
+-              alive_of_keeps ha' (keeps_mono hkr' (by simp [hcN]))⟩, hfin hb' hk' hu' hkr hb'' hk''
++              ha'.of_keeps (keeps_mono hkr' fun c hc => List.mem_range.mpr (hcN c hc))⟩,
++              hfin hb' hk' hu' hkr hb'' hk''
+               hu'' hkr'⟩
+           · rw [Post.bind_ok]
+             simp only [core.ops.try_trait.Try.branch, pure_bind, M.unwinding_pure]
+@@ -519,13 +519,13 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+             have hinv3 := hinv2.frame (hkeep hkw2 hkr')
+               (held_rest hinv2.held (PagedTip.Laws.Stays.rest hst))
+               (syncRel_rest hinv2.rel (PagedTip.Laws.Stays.rest hst))
+-              (hcount rfl rfl hkw2 hkr')
++              (hcount rfl rfl rfl hkw2 hkr')
+             refine ⟨⟨⟨g2, hinv3.congr_state _ rfl rfl rfl rfl ?_ rfl ?_ ?_, hnm2.trans hnm,
+               (hdat rfl fun x hx => hu'' x (List.mem_append_left _ hx)).trans (hdata.trans hd1),
+               Nat.le_trans hsl hsl2, fun hfull => hfull2 (hf1 hfull),
+               fun i hi => (hpg2 i hi).trans (hp1 i)⟩, rfl, rfl, rfl, rfl,
+               fun _ _ => ⟨_, rfl, hnl⟩, fun hb => Bool.noConfusion hb,
+-              crashSafe_of_stays (hcr hc2) hst⟩, rfl, rfl,
++              crashSafe_of_stays (hcr hc2) hst⟩, rfl, rfl, rfl,
+                 hfin hb2 hk2' (Buf.frame (Buf.forget hb₄) hk2).2 hkr2 hb'' hk'' hu'' hkr'⟩
+             · simp only [wrote, newOf, waitedW, durOf, hc, tipOf, htc2, ite_true, ite_false,
+                 Bool.false_eq_true]
+@@ -546,7 +546,8 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+               (hdrop hb' hk' hkr fun w'' hst hkr' hb'' hk'' hu'' => ?_)
+             rw [Post.withOk_ok]
+             exact ⟨⟨crashSafe_of_stays (hcr hc') hst, by rw [hst.2.1]; exact hi,
+-              alive_of_keeps ha' (keeps_mono hkr' (by simp [hcN]))⟩, hfin hb' hk' hu' hkr hb'' hk''
++              ha'.of_keeps (keeps_mono hkr' fun c hc => List.mem_range.mpr (hcN c hc))⟩,
++              hfin hb' hk' hu' hkr hb'' hk''
+               hu'' hkr'⟩
+           · rw [Post.bind_ok]
+             simp only [core.ops.try_trait.Try.branch, pure_bind, M.unwinding_pure]
+@@ -559,13 +560,13 @@ theorem flush_partial_wp (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv :
+             have hinv3 := hinv2.frame (hkeep hkw2 hkr')
+               (held_rest hinv2.held (PagedTip.Laws.Stays.rest hst))
+               (syncRel_rest hinv2.rel (PagedTip.Laws.Stays.rest hst))
+-              (hcount rfl rfl hkw2 hkr')
++              (hcount rfl rfl rfl hkw2 hkr')
+             refine ⟨⟨⟨g2, hinv3.congr_state _ rfl rfl rfl rfl ?_ rfl ?_ ?_, hnm2.trans hnm,
+               (hdat rfl fun x hx => hu'' x (List.mem_append_left _ hx)).trans (hdata.trans hd1),
+               Nat.le_trans hsl hsl2, fun hfull => hfull2 (hf1 hfull),
+               fun i hi => (hpg2 i hi).trans (hp1 i)⟩, rfl, rfl, rfl, rfl,
+               fun _ _ => ⟨_, rfl, hnl⟩, fun _ => rfl,
+-              crashSafe_of_stays (hcr hc2) hst⟩, rfl, rfl,
++              crashSafe_of_stays (hcr hc2) hst⟩, rfl, rfl, rfl,
+                 hfin hb2 hk2' (Buf.frame (Buf.forget hb₄) hk2).2 hkr2 hb'' hk'' hu'' hkr'⟩
+             · simp only [wrote, newOf, waitedW, durOf, hc, tipOf, htc2, ite_true, ite_false,
+                 Bool.false_eq_true]
+@@ -608,12 +609,14 @@ theorem flush_partial_keeps (s : Writer Blob Phase) (w : World) (g : Ghost) (hin
+     {lent : List (Writer Blob Phase → M Unit)} :
+     wp (Writer.flush_internal.closure_0 s wpp sync lent)
+       { ok := fun x w' => (flushPost w s g wpp).ok x w' ∧ x.2.blob = s.blob ∧
++          x.2.leaseArc = s.leaseArc ∧
+           x.2.buffer = s.buffer ∧ Bufs w' (handles x.2) ∧ Keeps (List.range w.cells.length) w w'
+         panic := False
+         crash := fun w' => crashOk s g w'
+         div := False } w :=
+   wp_mono (flush_partial_wp s w g hinv hsm hfit wpp sync (hs := []) hinv.shape.tip.bufs)
+-    (fun _ _ h => ⟨h.1, h.2.1, h.2.2.1, by simpa using h.2.2.2.1, h.2.2.2.2.2.2⟩) id
++    (fun _ _ h => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, by simpa using h.2.2.2.2.1,
++      h.2.2.2.2.2.2.2⟩) id
+     (fun _ h => h) id
+ 
+ end flush
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathFlushSpec.lean b/verification/lean/Commonware/Proofs/PagedWriterPathFlushSpec.lean
+index d3897396d8..f0bce4a42c 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathFlushSpec.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathFlushSpec.lean
+@@ -462,14 +462,15 @@ section wait
+ 
+ variable {Phase : Type} {s : Writer Blob Phase} {w : World} {g : Ghost}
+ 
+-/-- The invariant reads a writer only through its blob, cache, tip buffer, page count,
++/-- The invariant reads a writer only through its blob, page lease, tip buffer, page count,
+ flushed checksum and state, and through `durable_page_state` outside `Clean`. -/
+ theorem Inv.congr_state (h : Inv s w g) (s' : Writer Blob Phase) (hb : s'.blob = s.blob)
+-    (hc : s'.cache_ref = s.cache_ref) (hbuf : s'.buffer = s.buffer)
++    (hl : s'.leaseArc = s.leaseArc) (hbuf : s'.buffer = s.buffer)
+     (hcp : s'.current_page = s.current_page)
+     (hp : s'.partial_page_state = s.partial_page_state) (hst : s'.sync_state = s.sync_state)
+     (hd : cleanB s.sync_state = false → s'.durable_page_state = s.durable_page_state)
+     (hdn : s'.partial_page_state = none → s'.durable_page_state = none) : Inv s' w g := by
++  have hc : s'.cache_ref = s.cache_ref := congrArg (fun l => l.val.cache_ref) hl
+   have hps : psOf s' = psOf s := by unfold psOf; rw [hc]
+   have hcpo : cpOf s' = cpOf s := by unfold cpOf; rw [hcp]
+   have hs := h.shape
+@@ -481,7 +482,7 @@ theorem Inv.congr_state (h : Inv s w g) (s' : Writer Blob Phase) (hb : s'.blob =
+     ⟨by rw [hcpo, hps, hp]; exact hv.size, by rw [hp, hps, hcpo, ht]; exact hv.part⟩,
+     by rw [hcpo]; exact h.K_le, by rw [hps]; exact h.snap_eq, by rw [hps]; exact h.dur,
+     by rw [hps, hcpo, ht, hp]; exact h.dur_part, fun hcl => ?_, fun hcl => ?_,
+-    by rw [hb]; exact h.alive, by unfold handles; rw [hb, hbuf]; exact h.out⟩
++    h.alive.congr hb hl, h.out.congr hb hl hbuf⟩
+   · rw [hst] at hcl
+     rw [hd hcl, hcpo]
+     exact h.ds_dirty hcl
+@@ -625,8 +626,8 @@ not drop, the pages below `current_page` keep their bytes (so valid full pages s
+ `AllFull`), blob, cache, tip buffer and page count are unchanged, every buffered byte reached
+ the blob when the partial page was asked for, a `true` result means `Clean`, and every
+ crash content still satisfies `crashOk` of the start. Error: `crashOk`, nothing is
+-pending, and the count of the returned writer's blob is live (its drop is defined). Crash:
+-`crashOk`. No panic.
++pending, and `Own` holds for the returned writer (its drop is defined). Crash: `crashOk`.
++No panic.
+ -/
+ def flushPost (w : World) (s : Writer Blob Phase) (g : Ghost) (wpp : Bool) :
+     Post (RRes Bool × Writer Blob Phase) where
+@@ -640,7 +641,7 @@ def flushPost (w : World) (s : Writer Blob Phase) (g : Ghost) (wpp : Bool) :
+         x.2.blob = s.blob ∧ x.2.cache_ref = s.cache_ref ∧ x.2.buffer = s.buffer ∧
+         x.2.current_page = s.current_page ∧ (wpp = true → Flushed x.2) ∧
+         (b = true → cleanB x.2.sync_state = true) ∧ crashOk s g w'
+-    | .Err _ => crashOk s g w' ∧ w'.pending = [] ∧ x.2.blob.Alive w'
++    | .Err _ => crashOk s g w' ∧ w'.pending = [] ∧ Own x.2 w'
+   panic := False
+   crash w' := crashOk s g w'
+   div := False
+@@ -679,7 +680,7 @@ def flushPostG (w : World) (s : Writer Blob Phase) (g : Ghost) (wpp : Bool) :
+         x.2.blob = s.blob ∧ x.2.cache_ref = s.cache_ref ∧ sizeOf x.2 = sizeOf s ∧
+         (wpp = true → Flushed x.2) ∧ (b = true → cleanB x.2.sync_state = true) ∧
+         crashOk s g w'
+-    | .Err _ => crashOk s g w' ∧ w'.pending = [] ∧ x.2.blob.Alive w'
++    | .Err _ => crashOk s g w' ∧ w'.pending = [] ∧ Own x.2 w'
+   panic := False
+   crash w' := crashOk s g w'
+   div := False
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathShrinkTail.lean b/verification/lean/Commonware/Proofs/PagedWriterPathShrinkTail.lean
+index f308440e6d..93ea36188f 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathShrinkTail.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathShrinkTail.lean
+@@ -321,7 +321,8 @@ The sync is the extracted `Writer::sync`, left as it is. -/
+ theorem shrink_eq (s : Writer B Recovering) (target : U64) :
+     Writer_Recovering.shrink.closure_0 s target = shrinkM s target := by
+   unfold Writer_Recovering.shrink.closure_0 shrinkM
+-  simp only [M.onDrops_pure_bind, M.onDrops_singleton, M.onDrop_pure_bind, WriterEnv.page_size,
++  simp only [M.onDrops_pure_bind, M.onDrops_singleton, M.onDrop_pure_bind,
++    WriterEnv.lease_cache_ref, WriterEnv.page_size,
+     widen_u64_eq, pure_bind, checked_add_eq,
+     checked_mul_eq, core.option.Option.ok_or_eq, core.ops.try_trait.Try.branch]
+   congr 1
+@@ -520,15 +521,16 @@ validity: the function reads and validates it.
+   `Clean`, `current_page` is `q`, the tip buffer holds exactly the first `r` bytes of `d0`
+   at `tail`, both checksum fields hold a checksum `a` of length `r`, and a read sees the file
+   of before with page `q` swapped for a page that validates to `a`, has an inert other slot
+-  and keeps the first `r` bytes of `d0`. The count of the blob's `Arc` is live and outside
+-  the footprint of the new tip.
++  and keeps the first `r` bytes of `d0`. `Own` holds and the new tip reaches no cell of
++  `ownCells`.
+ - Ok and Err: of the cells of the start only those of the old tip buffer changed: the
+   replacement of the tip drops it. Ok: the new tip reaches new cells only.
+ 
+ The page may cover exactly `r` bytes: the Rust check is `page_data.len() < partial_bytes`.
+ It never panics. Hypotheses: `Held`, `SyncRel`, `hns` (no sync in flight: `shrink` synced
+-first), `hfit` (file limit of the model), `hpre`, `hr0`, `hrps`, `htip`, `htps`, `ha` (the
+-count of the blob's `Arc` holds a reference), `hcnt` (the old tip does not reach that count).
++first), `hfit` (file limit of the model), `hpre`, `hr0`, `hrps`, `htip`, `htps`, `ha` (`Own`:
++the counts of the blob's and the lease's `Arc` hold references, the page cache is idle),
++`hcnt` (the old tip reaches none of those cells).
+ For every `lent`: a run that is not dropped runs none of the cleanups of the lender.
+ -/
+ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tail : U64)
+@@ -539,16 +541,15 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+       (q.toNat + 1) * (ps.toNat + 12) ≤ c1.size ∧ pageAt ps.toNat c1 q.toNat = d0)
+     (hr0 : 0 < r.toNat) (hrps : r.toNat < ps.toNat)
+     (htip : PagedTip.Laws.Inv w [] s.buffer) (htps : un s.buffer.page_size = ps.toNat)
+-    (ha : s.blob.Alive w)
+-    (hcnt : s.blob.strong.id ∉ Buf.foot w (handles s))
++    (ha : Own s w) (hcnt : Out s w)
+     (Q : Post (core.result.Result Unit RErr × Writer Blob Recovering))
+     (hcrash : ∀ w', CrashSafe (FileIn s.blob.val.id nm
+       (ShrunkCut f ps.toNat q.toNat (KeepsPrefix d0 r.toNat))) w' → Q.crash w')
+     (herr : ∀ e s' w', w'.pending = [] → w'.Fresh → s'.blob = s.blob →
+-      s'.cache_ref = s.cache_ref → s.blob.Alive w' → CrashSafe (FileIn s.blob.val.id nm
++      s'.leaseArc = s.leaseArc → Own s w' → CrashSafe (FileIn s.blob.val.id nm
+         (ShrunkCut f ps.toNat q.toNat (KeepsPrefix d0 r.toNat))) w' →
+         Buf.CellsOut (Buf.foot w (handles s)) w w' → Buf.Bufs w' (handles s') →
+-        s.blob.strong.id ∉ Buf.foot w' (handles s') →
++        (∀ c ∈ ownCells s, c ∉ Buf.foot w' (handles s')) →
+         Buf.FootFrom (Buf.foot w (handles s)) w w' (handles s') →
+         Q.ok (.Err e, s') w')
+     (hok : ∀ w' f' b' a, Held s.blob.val.id f' nm w' → SyncRel s.blob.val.id f' w' .Clean →
+@@ -556,8 +557,8 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+         m.extract 0 r.toNat = d0.extract 0 r.toNat) f.visible f'.visible →
+       a.len.toNat = r.toNat → PagedTip.Laws.Inv w' [] b' →
+       PagedTip.Laws.content w' b' = d0.extract 0 r.toNat →
+-      b'.offset = tail → b'.page_size = s.buffer.page_size → s.blob.Alive w' →
+-      s.blob.strong.id ∉ Buf.foot w' [.bufs b'.«prefix», .mut b'.tail] →
++      b'.offset = tail → b'.page_size = s.buffer.page_size → Own s w' →
++      (∀ c ∈ ownCells s, c ∉ Buf.foot w' [.bufs b'.«prefix», .mut b'.tail]) →
+       Buf.CellsOut (Buf.foot w (handles s)) w w' →
+       Buf.FootFrom [] w w' [.bufs b'.«prefix», .mut b'.tail] →
+       Q.ok (.Ok (), s.atPartial q b' a) w')
+@@ -582,10 +583,9 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+       PagedTip.Laws.forget_all (own := Commonware.Proofs.Glue.Laws.pageHandles res) hb1
+     have hfo1 : Buf.FootFrom (Buf.foot w (handles s)) w w1 (handles s) :=
+       fun c hc => .inl (hft1 ▸ hc)
+-    have ha1 := alive_of_keeps_range ha hkr1
++    have ha1 := ha.of_keeps_range hkr1
+     have hc1 : Buf.CellsOut [] w w1 := ⟨hkr1.1, fun c hc _ => hkr1.2 c (List.mem_range.mpr hc)⟩
+-    have hltw : s.blob.strong.id < w.cells.length := by
+-      obtain ⟨n, l, hn, -⟩ := ha; exact lt_of_holds hn
++    have hltw : ∀ c ∈ ownCells s, c < w.cells.length := ha.lt
+     have hc1' : Buf.CellsOut (Buf.foot w [.bufs s.buffer.«prefix», .mut s.buffer.tail]) w w1 :=
+       hc1.mono fun _ h => absurd h List.not_mem_nil
+     have hrel1 := syncRel_transfer hrel hi1 hns
+@@ -596,7 +596,7 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+     | Err e =>
+       simp only [wp_pure]
+       exact herr e _ w1 hi1 hh1.fresh rfl rfl ha1 hs1 hc1' hbt1
+-        (show s.blob.strong.id ∉ Buf.foot w1 (handles s) by rw [hft1]; exact hcnt) hfo1
++        (show ∀ c ∈ ownCells s, c ∉ Buf.foot w1 (handles s) by rw [hft1]; exact hcnt) hfo1
+     | Ok p =>
+       obtain ⟨buf, old⟩ := p
+       have hpg : f.visible.extract (q.toNat * (ps.toNat + 12))
+@@ -637,9 +637,9 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+         have hftb : Buf.foot w1b (handles s) = Buf.foot w (handles s) :=
+           (hspb.foot hbt1).trans hft1
+         exact herr _ _ w1b hib hfb rfl rfl
+-          (alive_of_cellsOut ha1 hcb (hff1.not_mem List.not_mem_nil hltw))
++          (ha1.of_cellsOut hcb fun c hc => hff1.not_mem List.not_mem_nil (hltw c hc))
+           (crashSafe_of_stays hs1 hstb) (cellsOut_new hc1' hff1 hcb) hbb1
+-          (show s.blob.strong.id ∉ Buf.foot w1b (handles s) by rw [hftb]; exact hcnt)
++          (show ∀ c ∈ ownCells s, c ∉ Buf.foot w1b (handles s) by rw [hftb]; exact hcnt)
+           fun c hc => .inl (by rw [← hftb]; exact hc)
+       · have hle : r.toNat ≤ old.len.toNat := Nat.le_of_not_lt hshort
+         have hn16 : (U64.toU16 r).toNat = r.toNat := toU16_toNat r (by omega)
+@@ -670,12 +670,10 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+         -- tip's footprint. The page buffer reached new cells, which the old tip does not reach.
+         have hft : Buf.foot w1' [.bufs s.buffer.«prefix», .mut s.buffer.tail] =
+             Buf.foot w [.bufs s.buffer.«prefix», .mut s.buffer.tail] := Buf.foot_keeps htip.bufs hk1
+-        have hnil : s.blob.strong.id ∉ Buf.foot w1' [] := by
++        have hnil : ∀ c ∈ ownCells s, c ∉ Buf.foot w1' [] := fun _ _ => by
+           rw [Buf.foot_nil]; exact List.not_mem_nil
+-        have ha2 := alive_of_cellsOut ha1 (Buf.CellsOut.of_stays hst2) (by rw [hft]; exact hcnt)
+-        have hlt1 : s.blob.strong.id < w1'.cells.length := by
+-          obtain ⟨n, l, hn, -⟩ := ha1; exact lt_of_holds hn
+-        have ho2 := hff2.not_mem hnil hlt1
++        have ha2 := ha1.of_cellsOut (Buf.CellsOut.of_stays hst2) (by rw [hft]; exact hcnt)
++        have ho2 := ha1.not_mem hff2 hnil
+         have hc2 : Buf.CellsOut (Buf.foot w [.bufs s.buffer.«prefix», .mut s.buffer.tail]) w w2 :=
+           hc1'.trans (by rw [← hft]; exact Buf.CellsOut.of_stays hst2) fun _ _ h => h
+         have hfb2 : Buf.foot w2 [.buf buf] = Buf.foot w1' [.buf buf] :=
+@@ -688,8 +686,8 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+                 · cases h
+                 · omega⟩
+         have hkc : ∀ {v : World}, Buf.Keeps (List.range w.cells.length) w2 v →
+-            Buf.Keeps [s.blob.strong.id] w2 v := fun h => Buf.keeps_mono h fun x hx => by
+-          rw [List.mem_singleton] at hx; subst hx; exact List.mem_range.mpr hltw
++            Buf.Keeps (ownCells s) w2 v := fun h => Buf.keeps_mono h fun x hx =>
++          List.mem_range.mpr (hltw x hx)
+         -- After the publication the page buffer is dropped: it reached new cells only.
+         have hsub : ∀ {v : World}, Buf.Bufs v [.bufs b'.«prefix», .mut b'.tail, .buf buf] →
+             Buf.Keeps (Buf.foot w2 [.bufs b'.«prefix», .mut b'.tail, .buf buf]) w2 v →
+@@ -729,11 +727,11 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+                 simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+                 rcases hx with rfl | rfl <;> simp)))
+           exact herr e _ w'' hid hfd rfl rfl
+-            (alive_of_cellsOut (alive_of_keeps ha2 (hkc hkk)) hcd
+-              (hffw.not_mem List.not_mem_nil hltw))
++            ((ha2.of_keeps (hkc hkk)).of_cellsOut hcd
++              fun c hc => hffw.not_mem List.not_mem_nil (hltw c hc))
+             (crashSafe_of_stays (CrashSafe.file_mono hconv h) hstd)
+             (cellsOut_new (cellsOut_nil_keeps hc2 hkk) hffw hcd) hbd
+-            (show s.blob.strong.id ∉ Buf.foot w'' [.bufs b'.«prefix», .mut b'.tail] by
++            (show ∀ c ∈ ownCells s, c ∉ Buf.foot w'' [.bufs b'.«prefix», .mut b'.tail] by
+               rw [hfed]; exact ho2)
+             fun c hc => by
+               change c ∈ Buf.foot w'' [.bufs b'.«prefix», .mut b'.tail] at hc
+@@ -764,13 +762,13 @@ theorem wp_shrinkToPartial {s : Writer Blob Recovering} {d0 : Bytes} (q r ps tai
+             hsp4.foot (PagedTip.Laws.bufs_sub hb3' (List.sublist_cons_self _ _))
+           have hcd := Buf.CellsOut.of_stays hst4
+           have hr4 := PagedTip.Laws.Stays.rest hst4
+-          have ho4 : s.blob.strong.id ∉ Buf.foot w4 [.bufs b'.«prefix», .mut b'.tail] := by
++          have ho4 : ∀ c ∈ ownCells s, c ∉ Buf.foot w4 [.bufs b'.«prefix», .mut b'.tail] := by
+             rw [hfe4, hfe]; exact ho2
+           exact hok w4 f3 b' _ (held_rest hh3 hr4) (syncRel_rest hrel3 hr4)
+             ⟨hsw.1, hsw.2.1, h1, h3, by rw [← hn16]; exact h4⟩
+             hn16 hinv4 (hcont4.trans (hmv.2.1.trans hcont2)) hoff hpsz
+-            (alive_of_cellsOut (alive_of_keeps ha2 (hkc hkk3)) hcd
+-              (hffw.not_mem List.not_mem_nil hltw)) ho4
++            ((ha2.of_keeps (hkc hkk3)).of_cellsOut hcd
++              fun c hc => hffw.not_mem List.not_mem_nil (hltw c hc)) ho4
+             (cellsOut_new (cellsOut_nil_keeps hc2 hkk3) hffw hcd) fun c hc => by
+               rw [hfe4, hfe] at hc
+               rcases hff2 c hc with h | h
+@@ -818,7 +816,7 @@ section invs
+ variable {w : World} {nm : BlobName} {v : Bytes}
+ 
+ /-- The invariant after a shrink to a page boundary: no partial page, an empty tip, a file
+-that keeps the full pages, and a live count of the blob's `Arc` outside the tip's footprint.
++that keeps the full pages, and the cells the writer owns (`Own`) outside the tip's footprint.
+ In a `Dirty` state (the resize is not synced) the ghost is the full pages, which every crash
+ content keeps. Every crash content the ghost allows keeps the pages of `v` below
+ `current_page`. -/
+@@ -828,8 +826,7 @@ theorem inv_boundary {s2 : Writer Blob Recovering} {f2 : File} (hps : 0 < psOf s
+     (hns : ∀ c, s2.sync_state ≠ .Pending c) (hb : PagedTip.Laws.Inv w [] s2.buffer)
+     (hoff : s2.buffer.offset.toNat = cpOf s2 * psOf s2)
+     (hbps : un s2.buffer.page_size = psOf s2) (hpp : s2.partial_page_state = none)
+-    (hdp : s2.durable_page_state = none) (ha : s2.blob.Alive w)
+-    (ho : s2.blob.strong.id ∉ Buf.foot w (handles s2)) :
++    (hdp : s2.durable_page_state = none) (ha : Own s2 w) (ho : Out s2 w) :
+     ∃ g', Inv s2 w g' ∧ g'.nm = nm ∧ g'.f = f2 ∧
+       ∀ c, Dur (psOf s2) g' c ∨ Dur (psOf s2) (cleanGhost s2 g'.f g'.nm) c →
+         ∀ i, i < cpOf s2 → pageAt (psOf s2) c i = pageAt (psOf s2) v i := by
+@@ -860,7 +857,7 @@ theorem inv_boundary {s2 : Writer Blob Recovering} {f2 : File} (hps : 0 < psOf s
+ 
+ /-- The invariant after a shrink to a partial page: the state is `Clean`, the file ends with
+ page `current_page`, which validates to `partial_page_state` with an inert other slot, the
+-tip holds the bytes that checksum covers, and the count of the blob's `Arc` is live outside
++tip holds the bytes that checksum covers, and the cells the writer owns (`Own`) are outside
+ the tip's footprint. Every crash content the ghost allows is `Trunc`: it keeps the earlier
+ pages of `v` and a page `current_page` that validates and keeps the first `r` bytes. -/
+ theorem inv_partial {s3 : Writer Blob Recovering} {f3 : File} {a : ActiveChecksum} {r : Nat}
+@@ -878,8 +875,7 @@ theorem inv_partial {s3 : Writer Blob Recovering} {f3 : File} {a : ActiveChecksu
+     (hb : PagedTip.Laws.Inv w [] s3.buffer)
+     (hcont : PagedTip.Laws.content w s3.buffer = (pageAt (psOf s3) v (cpOf s3)).extract 0 r)
+     (hoff : s3.buffer.offset.toNat = cpOf s3 * psOf s3)
+-    (hbps : un s3.buffer.page_size = psOf s3) (ha : s3.blob.Alive w)
+-    (ho : s3.blob.strong.id ∉ Buf.foot w (handles s3)) :
++    (hbps : un s3.buffer.page_size = psOf s3) (ha : Own s3 w) (ho : Out s3 w) :
+     ∃ g', Inv s3 w g' ∧ g'.nm = nm ∧ g'.f = f3 ∧
+       ∀ c, Dur (psOf s3) g' c ∨ Dur (psOf s3) (cleanGhost s3 g'.f g'.nm) c →
+         Trunc (psOf s3) v (cpOf s3) r c := by
+@@ -930,16 +926,17 @@ the target is `q * ps + r`. No page of `v` is assumed valid.
+ - Crash or error (the writer is dropped): every crash state is `Trunc`: it keeps the first
+   `q` pages of `v` and, for `r > 0`, a page `q` that keeps its first `r` bytes and validates
+   far enough if page `q` of `v` did. An invalid or too short page `q` is such an error. Of
+-  the cells of the start only the count cell of the blob's `Arc` and the cells of the tip
+-  buffer changed.
++  the cells of the start only the cells of `ownCells` and the cells of the tip buffer
++  changed.
+ - Ok: the invariant holds for the returned writer on the same blob and cache, with `q` full
+   page slots and a tip that holds the first `r` bytes of page `q` of `v`. Every crash
+   content its ghost allows is `Trunc`. Of the cells of the start only those of the old tip
+   buffer changed (the replacement drops it), and the new tip reaches new cells only.
+ 
+ It never panics. Hypotheses: `BlobDropSafe`, `TailFacts`, `Keeps`, `Held`, `SyncRel`, no
+-sync in flight, the tip buffer of the synced writer, `ha`: the count of the blob's `Arc`
+-holds a reference, the writer's own, and `hcnt`: the tip does not reach that count.
++sync in flight, the tip buffer of the synced writer, `ha`: `Own` (the counts of the `Arc` of
++the blob handle and of the page lease hold the writer's references, the page cache is idle),
++and `hcnt`: the tip reaches none of those cells.
+ -/
+ theorem wp_shrinkFinish (hdrop : BlobDropSafe) {s : Writer Blob Recovering} {f2 : File}
+     (q r psU tail : U64) (hps : psU.toNat = psOf s) (htail : tail.toNat = q.toNat * psU.toNat)
+@@ -947,13 +944,12 @@ theorem wp_shrinkFinish (hdrop : BlobDropSafe) {s : Writer Blob Recovering} {f2
+     (hk : Keeps psU.toNat v (q.toNat + if r.toNat = 0 then 0 else 1) f2)
+     (hh2 : Held s.blob.val.id f2 nm w) (hrel2 : SyncRel s.blob.val.id f2 w s.sync_state)
+     (hns : ∀ c, s.sync_state ≠ .Pending c) (htip : PagedTip.Laws.Inv w [] s.buffer)
+-    (htps : un s.buffer.page_size = psU.toNat) (ha : s.blob.Alive w)
+-    (hcnt : s.blob.strong.id ∉ Buf.foot w (handles s))
++    (htps : un s.buffer.page_size = psU.toNat) (ha : Own s w) (hcnt : Out s w)
+     (Q : Post (core.result.Result (Writer Blob Recovering) RErr))
+     (hcrash : ∀ w', CrashSafe (FileIn s.blob.val.id nm (Trunc psU.toNat v q.toNat r.toNat)) w' →
+       Q.crash w')
+     (herr : ∀ e w', CrashSafe (FileIn s.blob.val.id nm (Trunc psU.toNat v q.toNat r.toNat)) w' →
+-      Buf.CellsOut (s.blob.strong.id :: Buf.foot w (handles s)) w w' → Q.ok (.Err e) w')
++      Buf.CellsOut (ownCells s ++ Buf.foot w (handles s)) w w' → Q.ok (.Err e) w')
+     (hok : ∀ s' w' g', Inv s' w' g' → g'.nm = nm → s'.blob = s.blob →
+       s'.cache_ref = s.cache_ref → cpOf s' = q.toNat →
+       tipOf w' s' = (pageAt psU.toNat v q.toNat).extract 0 r.toNat →
+@@ -977,9 +973,10 @@ theorem wp_shrinkFinish (hdrop : BlobDropSafe) {s : Writer Blob Recovering} {f2
+     rw [wp_pure]
+     -- The replacement changed, of the cells that existed, those of the old tip only, and the
+     -- new tip reaches new cells only.
+-    have hnil : s.blob.strong.id ∉ Buf.foot w [] := by rw [Buf.foot_nil]; exact List.not_mem_nil
+-    have ha' := alive_of_cellsOut ha (Buf.CellsOut.of_stays hst') hcnt
+-    have ho' := hff'.not_mem hnil (by obtain ⟨n, l, hn, -⟩ := ha; exact lt_of_holds hn)
++    have hnil : ∀ c ∈ ownCells s, c ∉ Buf.foot w [] := fun _ _ => by
++      rw [Buf.foot_nil]; exact List.not_mem_nil
++    have ha' := ha.of_cellsOut (Buf.CellsOut.of_stays hst') hcnt
++    have ho' := ha.not_mem hff' hnil
+     have hps0 := hT.ps_pos
+     rw [hps] at hk htail htps hps0
+     obtain ⟨g', hI, hnm, hf, hcr⟩ := inv_boundary (v := v)
+@@ -1016,17 +1013,18 @@ theorem wp_shrinkFinish (hdrop : BlobDropSafe) {s : Writer Blob Recovering} {f2
+       hrel2 hns (by rw [page_end] at hfit; exact hfit)
+       (fun c1 h1 => ⟨(hk.cuts c1 h1).1, (hk.cuts c1 h1).2 _ (by omega)⟩) (by omega) hrl htip
+       htps ha hcnt _ (fun w' h _ => ?_)
+-      (fun e s' w' hi' hf' hbl _ ha' h hc' hbs hos hfs hwf' => ?_)
++      (fun e s' w' hi' hf' hbl hll ha' h hc' hbs hos hfs hwf' => ?_)
+       (fun w3 f3 b' a hh3 hrel3 hsw hlen hinv' hcont hoff hpsz ha3 ho3 hc3 hf3 _ => ?_)
+     · simp only [Post.bind_crash]
+       exact hcrash w' (CrashSafe.file_mono hconv h)
+     · simp only [Post.bind_ok]
+       rw [wp_bind]
+       refine wp_drop_writer hdrop s' hi' hf' hwf' (CrashSafe.file_mono hconv h)
+-        (by rw [hbl]; exact ha') hbs (by rw [hbl]; exact hos) _
++        (ha'.congr hbl hll) hbs (by unfold Out; rw [ownCells_congr hbl hll]; exact hos) _
+         (fun w'' h'' hc'' => ?_) (fun w'' h'' => ?_)
+       · rw [Post.bind_ok, wp_pure]
+-        exact herr e w'' h'' (cellsOut_drop hc' hfs (by rw [hbl] at hc''; exact hc''))
++        exact herr e w'' h''
++          (cellsOut_drops hc' hfs (by rw [ownCells_congr hbl hll] at hc''; exact hc''))
+       · simp only [Post.bind_crash]
+         exact hcrash w'' h''
+     · simp only [Post.bind_ok, wp_pure]
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathSync.lean b/verification/lean/Commonware/Proofs/PagedWriterPathSync.lean
+index e6af57dbdb..dad18d242c 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathSync.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathSync.lean
+@@ -118,13 +118,12 @@ variable {Phase : Type} [core.marker.Destruct Blob]
+ 
+ /-- What `Writer::sync` leaves of the cells of the world `w` it starts in. Ok: no cell of
+ `w` changed and the writer keeps its tip buffer. Err: the writer was dropped, and of the
+-cells of `w` only the count cell of the blob's `Arc` and the cells of the tip buffer
+-changed. -/
++cells of `w` only the cells of `ownCells` and the cells of the tip buffer changed. -/
+ def syncCells (w : World) (s : Writer Blob Phase) (r : RRes (Writer Blob Phase))
+     (w' : World) : Prop :=
+   match r with
+   | .Ok s' => Buf.CellsOut [] w w' ∧ s'.buffer = s.buffer
+-  | .Err _ => Buf.CellsOut (s.blob.strong.id :: Buf.foot w (handles s)) w w'
++  | .Err _ => Buf.CellsOut (ownCells s ++ Buf.foot w (handles s)) w w'
+ 
+ /--
+ `Writer::sync` with less than one page buffered meets its contract `syncPost`
+@@ -138,7 +137,7 @@ Outcomes.
+   the logical bytes are the same, the durable length did not drop and `AllFull` is kept. No
+   cell of the start changed and the tip buffer is the same.
+   Err (the writer is dropped): `crashOk` of the starting ghost, and of the cells of the
+-  start only the count cell and the cells of the tip buffer changed.
++  start only the cells of `ownCells` and the cells of the tip buffer changed.
+ - Panic: never.
+ - Crash at any await: `crashOk` of the starting ghost.
+ - Divergence: never.
+@@ -157,7 +156,7 @@ theorem sync_cells_spec (hdrop : BlobDropSafe) (s : Writer Blob Phase) (w : Worl
+   refine wp_mono (flush_partial_keeps s w g hinv hsm hfit true true)
+     (fun x w' hx hf' hwf' => ?_) id (fun _ h => h) id
+   obtain ⟨r, s1⟩ := x
+-  obtain ⟨hx, hblob0, hbuf0, hbw0, hkr⟩ := hx
++  obtain ⟨hx, hblob0, hlease0, hbuf0, hbw0, hkr⟩ := hx
+   have hc0 : Buf.CellsOut [] w w' := ⟨hkr.1, fun c hc _ => hkr.2 c (List.mem_range.mpr hc)⟩
+   -- The writer after the flush holds the tip of `s`, which reaches the cells it reached in `w`.
+   have hh1 : handles s1 = handles s := by unfold handles; rw [hbuf0]
+@@ -165,10 +164,10 @@ theorem sync_cells_spec (hdrop : BlobDropSafe) (s : Writer Blob Phase) (w : Worl
+       Buf.foot w₁ (handles s1) = Buf.foot w (handles s) := fun h => by
+     rw [hh1, Buf.foot_of_cells h]; exact foot_handles_keeps hinv.shape.tip.bufs hkr
+   have hcnt : ∀ {w₁ w₂ : World}, Buf.CellsOut [] w w₁ → w₁.cells = w'.cells →
+-      Buf.CellsOut (s1.blob.strong.id :: Buf.foot w₁ (handles s1)) w₁ w₂ →
+-      Buf.CellsOut (s.blob.strong.id :: Buf.foot w (handles s)) w w₂ :=
++      Buf.CellsOut (ownCells s1 ++ Buf.foot w₁ (handles s1)) w₁ w₂ →
++      Buf.CellsOut (ownCells s ++ Buf.foot w (handles s)) w w₂ :=
+     fun h₁ he h₂ => (h₁.mono fun _ h => absurd h List.not_mem_nil).trans
+-      (by rw [hfe he, hblob0] at h₂; exact h₂) fun _ _ h => h
++      (by rw [hfe he, ownCells_congr hblob0 hlease0] at h₂; exact h₂) fun _ _ h => h
+   rw [Post.bind_ok]
+   cases r with
+   | Err e =>
+@@ -176,7 +175,7 @@ theorem sync_cells_spec (hdrop : BlobDropSafe) (s : Writer Blob Phase) (w : Worl
+     show wp (core.mem.drop_glue s1 >>= fun _ => pure (core.result.Result.Err e)) _ w'
+     rw [wp_bind]
+     exact wp_drop_writer hdrop s1 hi hf' hwf' hc ha hbw0
+-      (by rw [hfe rfl, hblob0]; exact hinv.out) _
++      (by unfold Out; rw [hfe rfl, ownCells_congr hblob0 hlease0]; exact hinv.out) _
+       (fun w'' h hc'' => by rw [Post.bind_ok, wp_pure]; exact ⟨h, hcnt hc0 rfl hc''⟩)
+       (fun _ h => h)
+   | Ok b =>
+@@ -467,7 +466,7 @@ theorem start_sync_spec (hdrop : BlobDropSafe) (s : Writer Blob Phase) (w : Worl
+     (flush_partial_keeps s w g hinv hsm hfit true false))
+     (fun x w' hx hf' hwf' => ?_) (fun h => h.1) (fun _ h => h.1) (fun h => h.1)
+   obtain ⟨r, s1⟩ := x
+-  obtain ⟨hx, -, hblob0, hbuf0, hbw0, hkr⟩ := hx
++  obtain ⟨hx, -, hblob0, hlease0, hbuf0, hbw0, hkr⟩ := hx
+   rw [Post.bind_ok]
+   cases r with
+   | Err e =>
+@@ -476,7 +475,8 @@ theorem start_sync_spec (hdrop : BlobDropSafe) (s : Writer Blob Phase) (w : Worl
+     show wp (core.mem.drop_glue s1 >>= fun _ => pure (core.result.Result.Err e)) _ w'
+     rw [wp_bind]
+     exact wp_drop_writer hdrop s1 hi hf' hwf' hc ha hbw0
+-      (by rw [hh1, foot_handles_keeps hinv.shape.tip.bufs hkr, hblob0]; exact hinv.out) _
++      (by unfold Out; rw [hh1, foot_handles_keeps hinv.shape.tip.bufs hkr,
++        ownCells_congr hblob0 hlease0]; exact hinv.out) _
+       (fun w'' h _ => by rw [Post.bind_ok, wp_pure]; exact h) (fun _ h => h)
+   | Ok b =>
+     obtain ⟨⟨g', hinv', hnm, hdata, hsl, hfull', hpg'⟩, hblob, hcache, hsize, hfl, _,
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterScanLoop.lean b/verification/lean/Commonware/Proofs/PagedWriterScanLoop.lean
+index a9c42dcf85..10854a7b9e 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterScanLoop.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterScanLoop.lean
+@@ -262,7 +262,8 @@ theorem wp_scan {w : World} {s : Writer Blob Phase} {f : File} (hi : w.pending =
+   have hstl : st ≤ tot := by rw [← hSt0]; exact Nat.min_le_right _ _
+   have hStN := toNat_toUInt64 (Nat.lt_of_le_of_lt hstl htl)
+   unfold Writer.recoverable_prefix_len_at_most.closure_0
+-  simp only [M.onDrops_pure_bind, wp_onDrops, pure_bind, WriterEnv.page_size, widen_u64_eq,
++  simp only [M.onDrops_pure_bind, wp_onDrops, pure_bind,
++    WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_u64_eq,
+     core.option.Option.is_some,
+     core.convert.From.from, u64_min_eq, core.num.U64.checked_add, core.option.Option.ok_or_eq,
+     core.ops.try_trait.Try.branch, core.convert.TryFrom.try_from, core.result.Result.map_err,
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterSessionAppend.lean b/verification/lean/Commonware/Proofs/PagedWriterSessionAppend.lean
+index 768c404601..3c1c92053c 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterSessionAppend.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterSessionAppend.lean
+@@ -142,7 +142,8 @@ theorem append_small
+       (by rw [un_psU]; omega) (by omega)
+       (by rw [PagedTip.un_raw_len data hdata, un_psU]; omega)
+   unfold Writer.append.closure_0
+-  simp only [M.onDrops_pure_bind, wpv_onDrops, WriterEnv.page_size, widen_usize_eq, pure_bind,
++  simp only [M.onDrops_pure_bind, wpv_onDrops,
++    WriterEnv.lease_cache_ref, WriterEnv.page_size, widen_usize_eq, pure_bind,
+     PagedTip.len_eq, hpsU,
+     core.slice.Slice.len, htb, Bool.false_eq_true, ite_false, PagedTip.size_eq, hsz, ite_true]
+   refine Buf.wpv_bind_always (PagedTip.Laws.append_spec (hs0.tip.with hb) data hend)
+diff --git a/verification/targets-survey.toml b/verification/targets-survey.toml
+index 6da176daa4..2015d3d1be 100644
+--- a/verification/targets-survey.toml
++++ b/verification/targets-survey.toml
+@@ -121,6 +121,10 @@ opaque = [
+     "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::unregister_retired | blocked: unsupported type *const utils::buffer::paged::cache::Batch",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::cache_pages | generated by the run of targets.toml. This run imports no extracted crate, so the page cache has no Cell instance here",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_miss | blocked: conflicting mutable borrow: predecessors disagree on the borrowed place",
++    "commonware_runtime::utils::buffer::paged::cache::PageLease::read_after_misses | blocked: forwards to CacheRef::read_after_misses, blocked: mutable reference inside a value: &mut [u8]",
++    "commonware_runtime::utils::buffer::paged::cache::PageLease::read_after_miss | blocked: forwards to CacheRef::read_after_miss, blocked: conflicting mutable borrow: predecessors disagree on the borrowed place",
++    "commonware_runtime::utils::buffer::paged::cache::PageLease::read_cached_many | blocked: forwards to CacheRef::read_cached_many, blocked: a call result that keeps mutable borrows alive must hold one reference into one argument",
++    "commonware_runtime::utils::buffer::paged::cache::PageLease::warm | blocked: forwards to CacheRef::warm, blocked: gives Option::unwrap_or_else a closure that captures an Arc<Batch> and a shared future, values whose destructor can run code",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_misses | blocked: mutable reference inside a value: &mut [u8]",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_cached | generated by the run of targets.toml. This run imports no extracted crate, so the page cache has no Cell instance here",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_cached_many | blocked: a call result that keeps mutable borrows alive must hold one reference into one argument",
+@@ -128,6 +132,7 @@ opaque = [
+     "commonware_runtime::utils::buffer::paged::cache::PageSource::wait | blocked: an awaited value keeps a mutable borrow inside its type: its effect on the borrowed place is not modelled",
+     "commonware_runtime::utils::buffer::paged::cache::Subscription::Stream::poll_next | blocked: a mutable reference is taken to a local that stands for a borrow",
+     "commonware_runtime::utils::buffer::paged::cache::Subscription::select | blocked: reads Vec::capacity of the joiners through a mutable reference, and the next call reads the same vector again",
++    "commonware_runtime::utils::buffer::paged::cache::CacheRef::warm | blocked: gives Option::unwrap_or_else a closure that captures an Arc<Batch> and a shared future, values whose destructor can run code, and the model cannot run that destructor when it drops the closure",
+     "commonware_runtime::utils::buffer::paged::cache::copy_page | blocked: a reference to a value that keeps a mutable borrow is passed to a callee that could replace the value",
+     "commonware_runtime::utils::handle::AbortOnDrop::abort | blocked: unsupported definition of a mutable reference",
+     "commonware_runtime::utils::handle::AbortOnDrop::join | blocked: unsupported definition of a mutable reference",
+diff --git a/verification/targets.toml b/verification/targets.toml
+index 2d5eb34a3e..281ca381e4 100644
+--- a/verification/targets.toml
++++ b/verification/targets.toml
+@@ -85,6 +85,10 @@ roots = [
+     "commonware_utils::cache::Cache::get",
+     "commonware_utils::cache::Cache::get_at",
+     "commonware_utils::cache::Cache::get_or_insert_mut",
++    "commonware_utils::cache::Cache::get_or_insert_mut_with_prior_key",
++    "commonware_utils::cache::Cache::get_or_insert_mut_expected_with_prior_key",
++    # The page cache reclaims a retired blob's slot by its index (Cache::reclaim).
++    "commonware_utils::cache::Cache::remove_at",
+     # The page cache of the runtime (CacheRef::new) fills its table with prefill, which calls its
+     # callable where a panic drops the key it made and the callable (Std/FnState.lean).
+     "commonware_utils::cache::Cache::prefill",
+@@ -404,6 +408,8 @@ roots = [
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::new",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::next_id",
++    # A handle's lease of its blob id: its drop retires the blob in the page cache.
++    "commonware_runtime::utils::buffer::paged::cache::PageLease::Drop",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::offset_to_page",
+     "commonware_runtime::utils::buffer::paged::cache::CacheRef::Clone",
+     "commonware_runtime::utils::buffer::paged::cache::Cache::offset_to_page",
+@@ -488,6 +494,8 @@ opaque = [
+     "commonware_runtime::utils::buffer::paged::view::View::read_into_slots* | blocked: a vector of mutable slices",
+     "commonware_runtime::utils::buffer::paged::view::View::try_read_many_sync_into | blocked: a vector of mutable slices",
+     "commonware_runtime::utils::buffer::paged::view::View::try_read_ranges_sync_into | blocked: a vector of mutable slices",
++    "commonware_runtime::utils::buffer::paged::cache::PageLease::read_after_misses | blocked: forwards to CacheRef::read_after_misses, blocked: mutable reference inside a value: &mut [u8]",
++    "commonware_runtime::utils::buffer::paged::view::View::warm | blocked: CacheRef::warm gives Option::unwrap_or_else a closure that captures an Arc<Batch> and a shared future, values whose destructor can run code, and the model cannot run that destructor when it drops the closure",
+ ]
+ # Types that a hand model needs. They go to Base.lean, which the model imports.
+ imports = ["Commonware.Std.IterPinned", "Commonware.Std.IterMut", "Commonware.Std.FnState", "Commonware.Extracted.commonware_codec.Funs", "Commonware.Extracted.commonware_utils.Funs", "Commonware.Extracted.commonware_cryptography.Funs", "Commonware.Std.IterPinned"]

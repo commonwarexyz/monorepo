@@ -1,0 +1,4 @@
+shared_heads = [
+    "<std::sync::Arc<[T]> as std::convert::From<&[T]>> | alloc's impl copies the elements into a new Arc: both are Array T in Lean, where the copy is the identity, the instance of impl<T> From<T> for T",
+    "<std::sync::Arc<[T], A> as std::convert::From<std::vec::Vec<T, A>>> | alloc's impl moves the elements into a new Arc: both are Array T in Lean, where the move is the identity, the instance of impl<T> From<T> for T",
+]

@@ -1,0 +1,1 @@
+opaque = ["neg_key_alias::ext::* | test: another crate", "neg_key_alias::Assoc | test trait"]

@@ -1,0 +1,31 @@
+# refactor: move the fields bounds and items_per_blob of Inner to the front (storage/src/journal/contiguous/fixed.rs);
+# refactor: blobs, checkpoint, metrics and barrier, whose drop runs code, keep their order
+diff --git a/storage/src/journal/contiguous/fixed.rs b/storage/src/journal/contiguous/fixed.rs
+index 100544c55..dde5b24b6 100644
+--- a/storage/src/journal/contiguous/fixed.rs
++++ b/storage/src/journal/contiguous/fixed.rs
+@@ -374,18 +374,18 @@ pub struct Config {
+ 
+ /// The journal's state, boxed so the public [Journal] handle stays pointer-sized.
+ pub(super) struct Inner<E: Context, A> {
+-    /// The blobs that comprise the journal.
+-    blobs: Writable<E>,
+-
+-    /// The durable recovery checkpoint.
+-    checkpoint: Checkpoint<E>,
+-
+     /// The readable positions; `bounds.end` is the next append position.
+     bounds: Range<u64>,
+ 
+     /// The maximum number of items per blob.
+     items_per_blob: NonZeroU64,
+ 
++    /// The blobs that comprise the journal.
++    blobs: Writable<E>,
++
++    /// The durable recovery checkpoint.
++    checkpoint: Checkpoint<E>,
++
+     /// Shared with [Reader]s.
+     metrics: Arc<Metrics<E>>,
+ 

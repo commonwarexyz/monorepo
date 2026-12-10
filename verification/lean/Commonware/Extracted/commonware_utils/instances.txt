@@ -1,0 +1,39 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+core.ops.drop.Drop (commonware_utils.thread_local.TakeCleanup _)
+core.default.Default commonware_utils.cache.SlotState
+core.default.Default commonware_utils.cache.ResidentSlot
+core.cmp.PartialEq commonware_utils.cache.Location commonware_utils.cache.Location
+core.clone.Clone commonware_utils.cache.ResidentSlot
+core.ops.drop.Drop (commonware_utils.thread_local.Cached _)
+core.ops.deref.Deref (commonware_utils.thread_local.Cached _)
+core.ops.deref.DerefMut (commonware_utils.thread_local.Cached _)
+core.future.future.Future (commonware_utils.futures.try_join_all.Indexed (Future (core.result.Result _ _)))
+core.future.future.Future (commonware_utils.futures.try_join_all.Unordered (Future (core.result.Result _ _)) _)
+core.iter.traits.iterator.Iterator (commonware_utils.futures.try_join_all.Bounded _)
+commonware_codec.codec.Read commonware_utils.sequence.vec_u64.VecU64
+commonware_codec.codec.EncodeSize commonware_utils.sequence.vec_u64.VecU64
+commonware_codec.codec.Write commonware_utils.sequence.vec_u64.VecU64
+core.convert.From U64 commonware_utils.sequence.vec_u64.VecU64
+core.convert.From commonware_utils.sequence.vec_u64.VecU64 U64
+core.default.Default commonware_utils.sequence.vec_u64.VecU64
+commonware_utils.Widen Usize U64
+commonware_utils.Widen U32 Usize
+commonware_utils.Widen (core.num.nonzero.NonZero U16) Usize
+commonware_utils.Widen (core.num.nonzero.NonZero U16) U64
+Commonware.Cell commonware_utils.sequence.vec_u64.VecU64
+Commonware.Cell (commonware_utils.futures.try_join_all.Bounded _)
+Commonware.Cell (commonware_utils.futures.try_join_all.Indexed _)
+Commonware.Cell commonware_utils.cache.MainRing
+Commonware.Cell commonware_utils.cache.Location
+Commonware.Cell commonware_utils.cache.SmallQueue
+Commonware.Cell (commonware_utils.cache.GhostQueue _)
+Commonware.Cell (commonware_utils.cache.GhostSlot _)
+Commonware.Cell commonware_utils.cache.InsertionPlan
+Commonware.Cell commonware_utils.cache.Admission
+Commonware.Cell commonware_utils.cache.ResidentSlot
+Commonware.Cell commonware_utils.cache.SlotState
+Commonware.Cell (commonware_utils.cache.Entry _ _)
+Commonware.Cell (commonware_utils.cache.Cache _ _)
+Commonware.Cell (commonware_utils.futures.shared.WeakShared _)
+Commonware.Cell (commonware_utils.futures.shared.Inner _)
+Commonware.Cell (commonware_utils.futures.shared.Shared _)

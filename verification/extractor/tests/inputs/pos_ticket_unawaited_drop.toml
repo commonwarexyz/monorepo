@@ -1,0 +1,1 @@
+drop_models = ["pos_ticket_unawaited_drop::ext::Ticket | test: a ticket whose drop has a model"]

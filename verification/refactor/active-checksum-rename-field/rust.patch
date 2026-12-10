@@ -1,0 +1,64 @@
+# refactor: rename the field ActiveChecksum.crc to checksum (runtime/src/utils/buffer/paged/mod.rs)
+# refactor: verification/fields.toml keeps the proof-side name crc of the field
+diff --git a/runtime/src/utils/buffer/paged/mod.rs b/runtime/src/utils/buffer/paged/mod.rs
+index 67813db46..4825758b0 100644
+--- a/runtime/src/utils/buffer/paged/mod.rs
++++ b/runtime/src/utils/buffer/paged/mod.rs
+@@ -288,12 +288,12 @@ impl Slot {
+ struct ActiveChecksum {
+     slot: Slot,
+     len: u16,
+-    crc: u32,
++    checksum: u32,
+ }
+ 
+ impl ActiveChecksum {
+     const fn new(slot: Slot, len: u16, crc: u32) -> Self {
+-        Self { slot, len, crc }
++        Self { slot, len, checksum: crc }
+     }
+ }
+ 
+diff --git a/runtime/src/utils/buffer/paged/writer.rs b/runtime/src/utils/buffer/paged/writer.rs
+index c95c82054..aea87c8db 100644
+--- a/runtime/src/utils/buffer/paged/writer.rs
++++ b/runtime/src/utils/buffer/paged/writer.rs
+@@ -1240,7 +1240,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+         let record = match old_checksum.slot {
+             Slot::First => Checksum {
+                 len1: old_checksum.len,
+-                crc1: old_checksum.crc,
++                crc1: old_checksum.checksum,
+                 len2: new_len,
+                 crc2: new_crc,
+             },
+@@ -1248,7 +1248,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
+                 len1: new_len,
+                 crc1: new_crc,
+                 len2: old_checksum.len,
+-                crc2: old_checksum.crc,
++                crc2: old_checksum.checksum,
+             },
+         };
+         (record, ActiveChecksum::new(new_slot, new_len, new_crc))
+@@ -4508,7 +4508,7 @@ mod tests {
+                 );
+                 let record = read_crc_record_from_page(page);
+                 if idx == 0 {
+-                    assert_eq!(record.get_slot(Slot::Second), (durable.len, durable.crc));
++                    assert_eq!(record.get_slot(Slot::Second), (durable.len, durable.checksum));
+                 } else {
+                     assert_eq!(record.get_slot(Slot::Second), (0, 0));
+                 }
+diff --git a/verification/fields.toml b/verification/fields.toml
+--- a/verification/fields.toml
++++ b/verification/fields.toml
+@@ -85,7 +85,7 @@
+ [commonware_runtime::utils::buffer::paged::ActiveChecksum]
+ slot = "slot"
+ len = "len"
+-crc = "crc"
++crc = "checksum"
+ 
+ [commonware_runtime::utils::buffer::paged::Checksum]
+ len1 = "len1"

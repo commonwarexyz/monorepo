@@ -1,0 +1,7 @@
+# fixtures/paged-no-slot-zeroing.patch: Recovery::open of the paged writer keeps the checksum slot
+# a torn page write left on a partial last page instead of zeroing it. The next rewrite of the
+# page targets the same slot, and a second tear that lands the complement of the first completes
+# the old checksum: the recovery returns bytes that an earlier recovery dropped (issue 5667).
+# Each line is one bounded search and one class it must show (selftest.sh, README "The crash
+# search").
+paged 2 1 100 | garbage: complementary torn writes

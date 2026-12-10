@@ -1,0 +1,13 @@
+[package]
+name = "commonware-extractor"
+version = "0.0.1"
+description = "Extract Lean 4 definitions from the MIR of Commonware crates."
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "commonware-extractor"
+path = "src/main.rs"
+
+[package.metadata.rust-analyzer]
+rustc_private = true

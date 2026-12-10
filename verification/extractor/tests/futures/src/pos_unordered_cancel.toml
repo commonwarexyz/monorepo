@@ -1,0 +1,2 @@
+value_cells = ["futures_util::stream::futures_unordered::FuturesUnordered | test: the model holds the futures of the set by value"]
+unwind_edges = ["futures_cases::pos_unordered_cancel::*"]

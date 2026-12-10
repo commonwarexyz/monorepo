@@ -1,0 +1,153 @@
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalCheckpointScope.lean b/verification/lean/Commonware/Proofs/FixedJournalCheckpointScope.lean
+index 810cedb37..400562e7c 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalCheckpointScope.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalCheckpointScope.lean
+@@ -566,7 +566,7 @@ theorem sync_copiesLe_inner [PagedInv.PathEnv] (j : Inner Storage A) (k : U64) {
+     (Inner.sync.closure_0 j).Always (SafeAt (CopiesLe home.partition 29)) w := by
+   unfold Inner.sync.closure_0
+   simp only [M.onDrops_singleton, M.always_withDrops_bind, M.onDrop_pure_bind, M.always_onDrop,
+-    start_sync_call, pure_bind]
++    start_sync_call, Inner.end_pos, pure_bind]
+   refine always_then ((start_sync_always hr.part j.blobs j.bounds.«end» hr.rest
+       hr.holds).mono fun _ h => h.mono fun d hd => ?_)
+     (start_sync_spec hr.part j.blobs j.bounds.«end» k hr.rest hr.holds j.checkpoint.metadata
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3Live.lean b/verification/lean/Commonware/Proofs/FixedJournalR3Live.lean
+index 1051ad231..5afcb5bbf 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3Live.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3Live.lean
+@@ -171,7 +171,7 @@ theorem commit_model (j : Inner Storage A) (k : U64) {w : World} (hr : Rest home
+     fun _ _ h h' => h.step h'
+   unfold Inner.commit.closure_0
+   simp only [M.onDrops_singleton, M.withDrops_singleton, wp_withDrops, M.onDrop_pure_bind,
+-    wp_onDrop, wp_withDrop, start_sync_call, pure_bind, wp_bind,
++    wp_onDrop, wp_withDrop, start_sync_call, Inner.end_pos, pure_bind, wp_bind,
+     wp_await]
+   refine wp_mono (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh j.checkpoint.metadata hap)
+     ?_ False.elim ?_ False.elim
+@@ -373,7 +373,7 @@ theorem commit_keeps (j : Inner Storage A) (k : U64) {w : World} (hr : Rest home
+     fun _ _ h h' => h.step h'
+   unfold Inner.commit.closure_0
+   simp only [M.onDrops_singleton, M.withDrops_singleton, wp_withDrops, M.onDrop_pure_bind,
+-    wp_onDrop, wp_withDrop, start_sync_call, pure_bind, wp_bind, wp_await]
++    wp_onDrop, wp_withDrop, start_sync_call, Inner.end_pos, pure_bind, wp_bind, wp_await]
+   refine wp_mono (Journal.wp_and
+       (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh j.checkpoint.metadata hap)
+       (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh st haps)) ?_ (fun _ => trivial)
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3LiveAlways.lean b/verification/lean/Commonware/Proofs/FixedJournalR3LiveAlways.lean
+index 57df16791..c54060f12 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3LiveAlways.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3LiveAlways.lean
+@@ -338,7 +338,7 @@ theorem commit_always (j : Inner Storage A) (k : U64) {w : World} (hr : Rest hom
+   unfold Inner.commit.closure_0
+   simp only [M.onDrops_singleton, M.withDrops_singleton, M.onDrops_pure_bind, M.always_onDrops,
+     M.always_withDrops_bind, M.onDrop_pure_bind, M.always_onDrop, M.always_withDrop_bind,
+-    start_sync_call,
++    start_sync_call, Inner.end_pos,
+     pure_bind]
+   refine always_then (start_sync_always hpart j.blobs j.bounds.«end» hr hh)
+     (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh j.checkpoint.metadata hap) ?_
+@@ -457,7 +457,7 @@ theorem sync_always (j : Inner Storage A) (k : U64) {w : World}
+   unfold Inner.sync.closure_0
+   simp only [M.onDrops_singleton, M.withDrops_singleton, M.onDrops_pure_bind, M.always_onDrops,
+     M.always_withDrops_bind, M.onDrop_pure_bind, M.always_onDrop, M.always_withDrop_bind,
+-    start_sync_call,
++    start_sync_call, Inner.end_pos,
+     pure_bind]
+   refine always_then ((start_sync_always hr.part j.blobs j.bounds.«end» hr.rest
+       hr.holds).mono fun _ h => h.mono fun _ => syncD_of_stopD hop)
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3Main.lean b/verification/lean/Commonware/Proofs/FixedJournalR3Main.lean
+index 53067e81f..0c68f7593 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3Main.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3Main.lean
+@@ -241,7 +241,8 @@ theorem sync_model_wp (j : Inner Storage A) (k : U64) {w : World}
+   have h2 : j.checkpoint.metadata._0.state.blobs.size = 2 := hr.live.1.valid.two
+   unfold Inner.sync.closure_0
+   simp only [M.onDrops_singleton, M.withDrops_singleton, wp_withDrops, M.onDrop_pure_bind,
+-    wp_onDrop, wp_withDrop, Journal.Model.start_sync_call, pure_bind, wp_bind, wp_await]
++    wp_onDrop, wp_withDrop, Journal.Model.start_sync_call, Inner.end_pos, pure_bind, wp_bind,
++    wp_await]
+   refine wp_mono (Journal.Model.start_sync_spec hr.part j.blobs j.bounds.«end» k hr.rest
+     hr.holds j.checkpoint.metadata hr.apart) ?_ False.elim ?_ False.elim
+   · rintro r w₁ ⟨hk₁, hres⟩
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalTailOk.lean b/verification/lean/Commonware/Proofs/FixedJournalTailOk.lean
+index 291e8a37c..6b254c2b9 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalTailOk.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalTailOk.lean
+@@ -135,7 +135,7 @@ theorem commit_tailOk (j : Inner Storage A) (k : U64) {w : World} (hr : Rest hom
+     fun _ _ _ _ => trivial
+   unfold Inner.commit.closure_0
+   simp only [M.onDrops_singleton, wp_withDrops, M.onDrop_pure_bind, wp_onDrop, start_sync_call,
+-    pure_bind, wp_bind, wp_await]
++    Inner.end_pos, pure_bind, wp_bind, wp_await]
+   refine wp_mono (start_sync_spec hpart j.blobs j.bounds.«end» k hr hh j.checkpoint.metadata hap)
+     ?_ (fun _ => trivial) (fun _ _ => trivial) (fun _ => trivial)
+   rintro r w₁ ⟨-, hres⟩
+@@ -200,7 +200,7 @@ theorem sync_tailOk (j : Inner Storage A) (k : U64) {w : World}
+   have h2 : j.checkpoint.metadata._0.state.blobs.size = 2 := hr.live.1.valid.two
+   unfold Inner.sync.closure_0
+   simp only [M.onDrops_singleton, wp_withDrops, M.onDrop_pure_bind, wp_onDrop,
+-    Journal.Model.start_sync_call, pure_bind, wp_bind, wp_await]
++    Journal.Model.start_sync_call, Inner.end_pos, pure_bind, wp_bind, wp_await]
+   refine wp_mono (Journal.Model.start_sync_spec hr.part j.blobs j.bounds.«end» k hr.rest
+     hr.holds j.checkpoint.metadata hr.apart) ?_ (fun _ => trivial) (fun _ _ => trivial)
+     (fun _ => trivial)
+diff --git a/verification/lean/Commonware/Proofs/Glue/JournalModelSync.lean b/verification/lean/Commonware/Proofs/Glue/JournalModelSync.lean
+index 34a24b31d..8292a0024 100644
+--- a/verification/lean/Commonware/Proofs/Glue/JournalModelSync.lean
++++ b/verification/lean/Commonware/Proofs/Glue/JournalModelSync.lean
+@@ -342,7 +342,7 @@ theorem sync_order (j : Inner Storage A) (k : U64) {w : World}
+   have h2 : j.checkpoint.metadata._0.state.blobs.size = 2 := hr.live.1.valid.two
+   unfold Inner.sync.closure_0
+   simp only [M.onDrops_singleton, M.withDrops_singleton, wp_withDrops, M.onDrop_pure_bind,
+-    wp_onDrop, wp_withDrop, start_sync_call, pure_bind, wp_bind,
++    wp_onDrop, wp_withDrop, start_sync_call, Inner.end_pos, pure_bind, wp_bind,
+     wp_await]
+   refine wp_mono (start_sync_spec hr.part j.blobs j.bounds.«end» k hr.rest hr.holds
+     j.checkpoint.metadata hr.apart) ?_ False.elim ?_ False.elim
+diff --git a/verification/lean/Commonware/Proofs/JournalRealClauses.lean b/verification/lean/Commonware/Proofs/JournalRealClauses.lean
+index 298f88ead..887e777ca 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealClauses.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealClauses.lean
+@@ -516,7 +516,7 @@ def rewrap (s : Journal Storage A) :
+ 
+ /-- `Journal::size` reads the end of the bounds of the boxed state. -/
+ theorem size_eq (s : Journal Storage A) : Journal.size s = pure s._0.bounds.«end» := by
+-  simp [Journal.size, Inner.size]
++  simp [Journal.size, Inner.size, Inner.end_pos]
+ 
+ /-- `Journal::pruning_boundary` reads the start of the bounds of the boxed state. -/
+ theorem pruning_eq (s : Journal Storage A) :
+@@ -963,8 +963,8 @@ theorem append_inner (a : View U64 JCfg) (j : Inner Storage U64) (w : World) (x
+   have h1 : UInt64.toNat j.bounds.«end» + UInt64.toNat 1 < 2 ^ 64 := hn1
+   have hdrop : (letI : core.marker.Destruct JError := commonware_storage.journal.Error.instDestruct
+       core.mem.drop_glue commonware_storage.journal.Error.SizeOverflow) = pure () := rfl
+-  simp only [core.num.U64.checked_add_eq, h1, ite_true, pure_bind, core.option.Option.ok_or,
+-    core.ops.try_trait.Try.branch, hdrop]
++  simp only [Inner.end_pos, core.num.U64.checked_add_eq, h1, ite_true, pure_bind,
++    core.option.Option.ok_or, core.ops.try_trait.Try.branch, hdrop]
+   -- The write into the tip of the tail: buffer effects only, the writer lemma.
+   have h64 : PagedInv.sizeOf j.blobs.tail < 2 ^ 64 := by
+     have hF := hfitW
+diff --git a/verification/lean/Commonware/Proofs/JournalRealHealthy.lean b/verification/lean/Commonware/Proofs/JournalRealHealthy.lean
+index 393242d..5b5bac5 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealHealthy.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealHealthy.lean
+@@ -119,7 +119,7 @@ theorem commit_wph {A : Type} (j : Inner Storage A) (k : U64) {w : World} (hr :
+     (hnf : NoFailSt j.blobs.tail.sync_state w) :
+     wph (Inner.commit.closure_0 j) { ok := fun r _ => ∃ j', r = .Ok j' } w := by
+   unfold Inner.commit.closure_0
+-  simp only [M.onDrops_singleton, M.onDrop_pure_bind, start_sync_call, pure_bind,
++  simp only [M.onDrops_singleton, M.onDrop_pure_bind, start_sync_call, Inner.end_pos, pure_bind,
+     Future.await]
+   rw [wph_onDrop, wph_withDrops_bind]
+   refine wph_bind (wph_mono (wph_and_wp
+@@ -195,7 +195,8 @@ theorem sync_wph {A : Type} (j : Inner Storage A) (k : U64) {w : World}
+       wph ((storeContract 0).syncF s) { ok := fun r _ => ∃ s', r = .Ok s' } w) :
+     wph (Inner.sync.closure_0 j) { ok := fun r _ => ∃ j', r = .Ok j' } w := by
+   unfold Inner.sync.closure_0
+-  simp only [M.onDrops_singleton, M.onDrop_pure_bind, start_sync_call, pure_bind, Future.await]
++  simp only [M.onDrops_singleton, M.onDrop_pure_bind, start_sync_call, Inner.end_pos, pure_bind,
++    Future.await]
+   rw [wph_onDrop, wph_withDrops_bind]
+   -- The start of the blob sync: Ok, with the facts of `start_sync_spec`.
+   refine wph_bind (wph_mono (wph_and_wp

@@ -1,0 +1,1 @@
+opaque = ["neg_key_impl_binder::ext::* | test: another crate", "neg_key_impl_binder::Put | test trait"]

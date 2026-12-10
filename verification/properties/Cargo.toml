@@ -1,0 +1,19 @@
+[package]
+name = "commonware-properties"
+version = "0.0.1"
+description = "Properties of the public storage API, written as Rust functions that panic when they fail."
+edition = "2024"
+publish = false
+
+# A workspace of its own keeps this crate out of the monorepo workspace without editing the root
+# manifest. Cargo.lock starts as a copy of the root lock so versions match the monorepo.
+[workspace]
+
+[dependencies]
+commonware-macros = { path = "../../macros" }
+commonware-runtime = { path = "../../runtime" }
+
+[dev-dependencies]
+commonware-runtime = { path = "../../runtime", features = ["test-utils"] }
+commonware-utils = { path = "../../utils" }
+rand = { version = "0.10.2", default-features = false }

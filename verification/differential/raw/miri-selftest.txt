@@ -1,0 +1,16 @@
+# Lines that raw/miri.py judges before the cases: the verdict the judge must give, a tab, then a
+# case with an expected result. The wrong expectations must each be a disagreement.
+# A program with undefined behaviour given a value, a defined one given ub, a wrong value.
+disagree	ub_double_free 4 = 0
+disagree	write_read x0102 = ub
+disagree	zeroed 3 = 5
+# Undefined only through the bytes behind a slice: Miri's defaults run it to its end.
+disagree	ub_slice_mut_unwritten 3 = 0
+# An aliasing program given ub: without a borrow model it is defined.
+disagree	alias_read_write x0102 9 = ub
+# An unaligned reference given a value.
+disagree	ub_misaligned_read 7 = 7
+# The right expectations.
+agree	write_read x0102 = 65
+agree	ub_double_free 4 = ub
+outside the model: aliasing	alias_read_write x0102 9 = 378

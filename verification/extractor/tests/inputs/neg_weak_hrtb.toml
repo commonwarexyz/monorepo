@@ -1,0 +1,2 @@
+memory = ["weak"]
+opaque = ["neg_weak_hrtb::Make | test: a trait of another crate"]

@@ -1,0 +1,38 @@
+# seed 23055 mode Edges
+# faults Config { open_rate: Some(0.05), read_rate: None, write_rate: None, sync_rate: Some(0.3333333333333333), resize_rate: Some(ResizeConfig { failure_rate: 0.3333333333333333, partial_rate: 0.0 }), remove_rate: Some(0.05), scan_rate: None }
+run 0
+disk p0 x61 none
+disk p0 x62 none
+disk p0 x63 none
+disk p1 x61 none
+disk p1 x62 none
+disk p1 x63 none
+part p0 missing
+part p1 missing
+open 0 p1 x62 ok 0
+vis 0 x
+dur p0 x61 none
+dur p0 x62 none
+dur p0 x63 none
+dur p1 x61 none
+dur p1 x62 x
+dur p1 x63 none
+write 0 18446744073709551601 xdbbf409789dc6ebe15750a 0 err overflow
+vis 0 x
+dur p0 x61 none
+dur p0 x62 none
+dur p0 x63 none
+dur p1 x61 none
+dur p1 x62 x
+dur p1 x63 none
+crash
+run 1
+disk p0 x61 none
+disk p0 x62 none
+disk p0 x63 none
+disk p1 x61 none
+disk p1 x62 x
+disk p1 x63 none
+part p0 missing
+part p1 present
+end

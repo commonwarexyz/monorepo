@@ -1,0 +1,567 @@
+# What the extractor reads from each crate. See DESIGN.md section 3.
+#
+# roots   def-path globs to extract. Local callees and data types follow transitively.
+# opaque  def-path globs that stay hand-modelled.
+# erase   def-path globs for observability. Their calls and types vanish from the output.
+#
+# imports Lean modules that the generated Stubs.lean imports besides Core and Std.
+# type_imports Hand-model modules that the generated Types.lean imports after Stubs.lean (or
+#         Base.lean). A model of an item that takes a generated external type lives there.
+#
+# A path is crate, modules, then the item. A method is named through its self type
+# (Barrier::observe). A trait impl is named SelfType::Trait (Checksum::Write). Selecting it
+# extracts all its methods and emits an instance. A pattern without a wildcard that names a
+# data type extracts its definition.
+
+[commonware_codec]
+unwind_edges = ["commonware_codec::*"]
+memory = ["raw", "bytes"]
+roots = [
+    "commonware_codec::types::primitives::U16::Read",
+    "commonware_codec::types::primitives::U16::Write",
+    "commonware_codec::types::primitives::U16::FixedSize",
+    "commonware_codec::types::primitives::U32::Read",
+    "commonware_codec::types::primitives::U32::Write",
+    "commonware_codec::types::primitives::U32::FixedSize",
+    "commonware_codec::types::primitives::U64::Read",
+    "commonware_codec::types::primitives::U64::Write",
+    "commonware_codec::types::primitives::U64::FixedSize",
+    "commonware_codec::types::primitives::Usize::Read",
+    "commonware_codec::types::primitives::Usize::Write",
+    "commonware_codec::types::primitives::Usize::EncodeSize",
+    "commonware_codec::codec::T::EncodeSize",
+    "commonware_codec::codec::T::EncodeFixed",
+    "commonware_codec::codec::EncodeFixed::encode_fixed",
+    "commonware_codec::extensions::T::ReadExt",
+    "commonware_codec::extensions::ReadExt::read",
+    "commonware_codec::buf::Copying::Buf",
+    "commonware_codec::buf::Bytes::OwnedBytes",
+    "commonware_codec::types::bytes::Bytes::Read",
+    "commonware_codec::config::RangeCfg::From_core_ops_range_RangeInclusive",
+    "commonware_codec::error::Error::Display",
+    "commonware_codec::error::Error::Debug",
+]
+opaque = [
+    "commonware_codec::codec::FixedSize | trait, a generated class",
+    "commonware_codec::codec::EncodeSize | trait, a generated class",
+    "commonware_codec::codec::Write | trait, a generated class",
+    "commonware_codec::codec::Read | trait, a generated class",
+    "commonware_codec::codec::EncodeFixed | trait, a generated class",
+    "commonware_codec::codec::BufsMut | trait, a generated class",
+    "commonware_codec::buf::Buf | trait, a generated class",
+    "commonware_codec::buf::OwnedBytes | trait, a generated class",
+    "commonware_codec::extensions::ReadExt | trait, a generated class",
+    "commonware_codec::varint::sealed::UPrim | trait, a generated class",
+]
+quiet_drop = [
+]
+cells = [
+]
+
+[commonware_formatting]
+roots = ["commonware_formatting::hex"]
+unwind_edges = ["commonware_formatting::*"]
+
+[commonware_cryptography]
+roots = ["commonware_cryptography::crc32::Crc32::checksum"]
+unwind_edges = ["commonware_cryptography::*"]
+type_imports = ["Commonware.Std.CrcFast"]
+
+[commonware_utils]
+unwind_edges = ["commonware_utils::*"]
+roots = [
+    "commonware_utils::sequence::vec_u64::VecU64::Write",
+    "commonware_utils::sequence::vec_u64::VecU64::Read",
+    "commonware_utils::sequence::vec_u64::VecU64::EncodeSize",
+    "commonware_utils::sequence::vec_u64::VecU64::From_U64",
+    "commonware_utils::sequence::vec_u64::VecU64::Default",
+    "commonware_utils::sequence::vec_u64::U64::From_commonware_utils_sequence_vec_u64_VecU64",
+    "commonware_utils::Usize::Widen_U64",
+    "commonware_utils::U32::Widen_Usize",
+    "commonware_utils::NonZero_U16::Widen_U64",
+    "commonware_utils::NonZero_U16::Widen_Usize",
+    # The page table of the page cache of the runtime (CacheRef::new).
+    "commonware_utils::cache::Cache::new",
+    "commonware_utils::cache::Cache::get",
+    "commonware_utils::cache::Cache::get_at",
+    "commonware_utils::cache::Cache::get_or_insert_mut",
+    # The page cache of the runtime (CacheRef::new) fills its table with prefill, which calls its
+    # callable where a panic drops the key it made and the callable (Std/FnState.lean).
+    "commonware_utils::cache::Cache::prefill",
+    "commonware_utils::futures::try_join_all::try_join_all",
+    # The data types of a Shared and its weak handle, which the page cache of the runtime keeps
+    # under its lock. No function of theirs is selected.
+    "commonware_utils::futures::shared::Shared",
+    "commonware_utils::futures::shared::WeakShared",
+    # The thread-local cache (thread_local.rs): its guard takes the value out of a key of
+    # thread_local! and puts it back at its drop (Std/ThreadLocal.lean).
+    "commonware_utils::thread_local::Cached::take",
+    "commonware_utils::thread_local::Cached::Drop",
+    "commonware_utils::thread_local::Cached::Deref",
+    "commonware_utils::thread_local::Cached::DerefMut",
+    "commonware_utils::thread_local::TakeCleanup::Drop",
+]
+opaque = [
+    "commonware_utils::Widen | trait, a generated class",
+    "commonware_utils::futures::shared::State | the state every clone of a Shared refers to: the inner future, its output and the wakers of the waiting clones. Wakers are not modelled (DESIGN.md 6.2), so this type and every function that reads it stay opaque",
+]
+# Data types whose destructor stays uninterpreted.
+unknown_drops = [
+    "commonware_utils::futures::shared::Inner | its mutex drops the State inside, which holds the inner future or its output and the wakers of the clones. Wakers are not modelled (DESIGN.md 6.2)",
+    "commonware_utils::futures::shared::Shared | Shared::drop (shared.rs) deregisters the waker of the clone and lets the last clone drop the inner future or its output. Wakers are not modelled (DESIGN.md 6.2)",
+]
+value_cells = [
+    "futures_util::stream::futures_unordered::FuturesUnordered | its tasks are behind cells in Rust, and the model (Std/Futures.lean) holds the futures by value",
+]
+shared_reads = [
+    "futures_util::stream::futures_unordered::FuturesUnordered::len | reads the number of futures",
+]
+imports = ["Commonware.Extracted.commonware_codec.Funs", "Commonware.Std.TryJoinAll"]
+# The atomics of the functions listed under weak are locations of the weak memory
+# (extractor/src/weak.rs). An atomic access in any other function is refused. An Arc<T> whose
+# content's drop runs code, or a generic one, counts its references (Std/Arc.lean).
+memory = ["weak", "arc"]
+weak = [
+    "commonware_utils::cache::* | the hit counters of a cache slot are read and bumped by tasks without a lock: each access takes the ordering the code gives it",
+]
+quiet_drop = [
+]
+cells = [
+    "core::sync::atomic::* | an atomic is a handle to a cell in the world (Core/Sync.lean)",
+    "lock_api::* | a lock is a handle to a cell in the world (Core/Sync.lean)",
+    "parking_lot::* | as lock_api",
+    "core::cell::RefCell | a RefCell is a handle to a cell in the world (Std/ThreadLocal.lean)",
+    "core::cell::RefMut | a guard holds the exclusive hold of the cell and the value behind it, which only the guard changes (Std/ThreadLocal.lean)",
+]
+drop_models = [
+    "core::cell::RefMut | the guard model of Std/ThreadLocal.lean: its drop (BorrowRefMut::drop, core/src/cell.rs 2055-2061) frees the cell, and Rust wrote through the guard at once. The model (RefMut.drop) stores the value of the guard in the cell and frees it. Its field BorrowRefMut resets the borrow flag of the cell (BorrowRefMut::drop), which is that release | destructors: core::cell::BorrowRefMut",
+]
+# Functions that borrow by &mut a place their caller drops on the unwind edge of the call: each
+# takes those drops as lent and runs them on the place as it left it, at each of its panics.
+# Cached::take hands its reset callable the drops of the edge of its call (fnstate.rs arg_lent).
+sync_lent = [
+    "commonware_utils::thread_local::TakeCleanup::disarm",
+    "commonware_utils::thread_local::TakeCleanup::Drop::drop",
+    "commonware_utils::thread_local::Cached::Drop::drop",
+    "commonware_utils::thread_local::Cached::take",
+]
+
+[commonware_storage]
+# An Arc<T> whose content's drop runs code, or a generic one, counts its references (Std/Arc.lean).
+memory = ["arc"]
+# The bodies whose panics unwind through rustc's cleanup drops (drops_gen.rs unwinds), each named.
+# Every other body of the crate ends at a panic without them.
+unwind_edges = [
+    "commonware_storage::metadata::storage::Inner::put",
+    "commonware_storage::metadata::storage::Inner::remove",
+    "commonware_storage::metadata::storage::Wrapper::empty",
+]
+roots = [
+    "commonware_storage::journal::durability::Barrier::*",
+    "commonware_storage::journal::contiguous::position_to_blob",
+    "commonware_storage::journal::contiguous::blob_first_position",
+    "commonware_storage::journal::contiguous::fixed::first_in_blob",
+    "commonware_storage::journal::contiguous::fixed::Inner::items_to_bytes",
+    "commonware_storage::journal::contiguous::fixed::Inner::recover_pruning_boundary",
+    "commonware_storage::journal::contiguous::fixed::Inner::classify_fill",
+    "commonware_storage::journal::contiguous::checkpoint::Checkpoint::*",
+    "commonware_storage::journal::contiguous::fixed::Recovery::open",
+    "commonware_storage::journal::contiguous::fixed::Recovery::complete_clear",
+    "commonware_storage::journal::contiguous::fixed::Recovery::open_cleared",
+    "commonware_storage::journal::contiguous::fixed::Recovery::init_cleared",
+    "commonware_storage::journal::contiguous::fixed::Recovery::repair_to",
+    "commonware_storage::journal::contiguous::fixed::Recovery::sync_pending",
+    "commonware_storage::journal::contiguous::fixed::Recovery::sync",
+    "commonware_storage::journal::contiguous::fixed::Recovery::publish",
+    "commonware_storage::journal::contiguous::fixed::Recovery::truncate",
+    "commonware_storage::journal::contiguous::fixed::Recovery::clear_to_size_cleared",
+    "commonware_storage::journal::contiguous::fixed::Inner::init",
+    "commonware_storage::journal::contiguous::fixed::Inner::recover_bounds",
+    "commonware_storage::journal::contiguous::fixed::Inner::recover_by_walking_lengths",
+    "commonware_storage::journal::contiguous::fixed::Inner::from_blobs",
+    "commonware_storage::journal::contiguous::fixed::Inner::sync",
+    "commonware_storage::journal::contiguous::fixed::Inner::commit",
+    "commonware_storage::journal::contiguous::fixed::Inner::start_sync",
+    "commonware_storage::journal::contiguous::fixed::Inner::clear_to_size",
+    "commonware_storage::journal::contiguous::fixed::Inner::stage_clear_intent",
+    "commonware_storage::journal::contiguous::fixed::Journal::init",
+    "commonware_storage::journal::contiguous::fixed::Journal::init_at_most",
+    "commonware_storage::journal::contiguous::fixed::Journal::init_at_size",
+    "commonware_storage::journal::contiguous::fixed::Journal::commit",
+    "commonware_storage::journal::contiguous::fixed::Journal::start_sync",
+    "commonware_storage::journal::contiguous::fixed::Journal::sync",
+    "commonware_storage::journal::contiguous::fixed::Journal::size",
+    "commonware_storage::journal::contiguous::fixed::Journal::append",
+    "commonware_storage::journal::contiguous::fixed::Journal::append_many",
+    "commonware_storage::journal::contiguous::fixed::Journal::prepare_append",
+    "commonware_storage::journal::contiguous::fixed::Journal::append_prepared",
+    "commonware_storage::journal::contiguous::fixed::Journal::pruning_boundary",
+    "commonware_storage::journal::contiguous::fixed::Journal::destroy",
+    "commonware_storage::journal::contiguous::fixed::Journal::prune",
+    "commonware_storage::journal::contiguous::fixed::Journal::snapshot",
+    "commonware_storage::metadata::storage::Metadata::init",
+    "commonware_storage::metadata::storage::Metadata::get",
+    "commonware_storage::metadata::storage::Metadata::clear",
+    "commonware_storage::metadata::storage::Metadata::put",
+    "commonware_storage::metadata::storage::Metadata::put_sync",
+    "commonware_storage::metadata::storage::Metadata::remove",
+    "commonware_storage::metadata::storage::Metadata::keys",
+    "commonware_storage::metadata::storage::Metadata::sync",
+    "commonware_storage::metadata::storage::Metadata::start_sync",
+    "commonware_storage::metadata::storage::Metadata::wait_for_sync",
+    "commonware_storage::metadata::storage::Metadata::destroy",
+    "commonware_storage::metadata::storage::Metadata::upsert",
+    "commonware_storage::metadata::storage::Metadata::upsert_sync",
+    "commonware_storage::metadata::storage::Metadata::retain",
+    "commonware_storage::metadata::storage::Metadata::get_mut",
+]
+opaque = [
+]
+# Types whose destructor is assumed to only release memory and drop its contents. This is a
+# stated assumption: a destructor that panics or has an effect would not be seen.
+quiet_drop = [
+    "commonware_codec::* | codec types hold values and buffers. A type with a Drop impl of its own or a field whose drop runs code is refused unless named on a line of its own",
+    "commonware_codec::error::Error | its Wrapped variant frees a Box<dyn Error + Send + Sync>. A payload that generated code boxes is checked to run no code at its drop (drops.rs error_payloads). Assumed: a payload made outside the extraction releases memory only | destructors: dyn core::error::Error",
+]
+# Futures whose await reads one reply that the world stores. A copy of such a future is as
+# good as the original, and a future of one of these types may only be made from another.
+tickets = [
+    "commonware_runtime::utils::handle::Handle | the reply of a task or of a started sync",
+    "futures_util::future::future::shared::Shared | shares the reply of the ticket it was made from",
+]
+# Types whose drop is a model of its own (Type.drop).
+drop_models = [
+    "commonware_runtime::utils::handle::Handle | Handle has no Drop impl: its drop is the drop glue of its state. tokio Receiver::drop closes the channel and drops a sent unread result (tokio-1.52.3 oneshot.rs:1245-1266), Inner::drop releases the wakers of the channel (:1444-1470), a boxed completion future runs its own drop where it stands, and the abort handle and the metric only release Arcs: nothing aborts the task or finishes its metric. The model (Std/HandleDrop.lean) drops the completion future where it stands: a ready handle drops its result, the future of from_future runs what it owes, the ticket of a started request runs nothing (Rust frees its reply at the drop or at the send). A spawned task has no handle in Lean: init has no model | destructors: tokio::sync::oneshot::Receiver, tokio::sync::oneshot::Inner, dyn core::future::future::Future",
+]
+# Types whose drop runs no code the model could observe, whatever they contain.
+no_drop = [
+    "futures_util::future::future::shared::Shared | releases one reference to a ticket and its stored reply. Shared::drop removes the waker slot of the reference from the notifier under its mutex (futures-util-0.3.34 shared.rs:383-403). The last reference drops the ticket future or its output, which drops.rs follows through the output type | destructors: futures_util::future::future::shared::Shared",
+]
+# Types that hold state which can change behind a shared reference, each with the reason a
+# copy of its Lean value is still right. Any other such type is a hard error.
+cells = [
+    "futures_util::future::future::shared::Shared | the model holds the future. Core stores its one reply in the world, and every copy reads that reply",
+    "commonware_runtime::utils::handle::* | the model is the future of the reply. Core stores the reply in the world, and every copy reads it",
+    "core::sync::atomic::* | an atomic is a handle to a cell in the world (Core/Sync.lean)",
+    "lock_api::* | a lock is a handle to a cell in the world (Core/Sync.lean)",
+]
+erase = [
+    "tracing::* | observability: events and spans go to a subscriber, assumed to change no modelled state",
+    "tracing_core::* | observability, the core of tracing: assumed to change no modelled state",
+    "log::* | observability: tracing hands events to the log crate when no subscriber is set, assumed to change no modelled state",
+    "prometheus_client::* | metrics: counter and gauge updates, assumed to change no modelled state",
+    "commonware_runtime::telemetry::* | metrics and traces of the runtime, assumed to change no modelled state",
+    "commonware_storage::journal::contiguous::metrics::* | metrics of the journal, assumed to change no modelled state",
+]
+# Functions whose code that runs only when an erased event is enabled is skipped (erase.rs).
+# Erased callees that may take a value that is not inert: a type parameter, a trait object, state
+# that changes behind a shared reference, or a value whose drop runs code (erase.rs erased_args).
+erase_params = [
+    "commonware_runtime::telemetry::metrics::MetricsExt::* | registers a metric through the Metrics impl of the runtime context it is called on: observability, assumed to change no modelled state",
+    "commonware_storage::journal::contiguous::metrics::Metrics::new | registers the metrics of the journal through the Metrics impl of the context it takes and keeps that context in erased state, whose drop drops it: observability and the release of a context, assumed to change no modelled state",
+]
+quiet_events = [
+    "commonware_storage::journal::contiguous::fixed::Recovery::open* | the warn! at fixed.rs:563 reads writer.size(), which line 545 computed without a panic on the same writer, unchanged since: the call cannot panic and changes nothing | panics: tip.rs: buffer size overflow",
+    "commonware_storage::metadata::storage::Inner::load* | the warn! at metadata/storage.rs:182 reads buf.len(), a field of the buffer: no panic, no effect",
+]
+imports = ["Commonware.Std.IterPinned", "Commonware.Extracted.commonware_codec.Funs", "Commonware.Extracted.commonware_utils.Funs", "Commonware.Extracted.commonware_runtime.Funs", "Commonware.Extracted.commonware_formatting.Funs", "Commonware.Extracted.commonware_cryptography.Funs", "Commonware.Std.HandleDrop"]
+# Erased traits whose trait objects erased calls may take (extractor/src/gate.rs).
+erased_objects = [
+    "tracing_core::field::Value | a field value of an event or span: an impl records the value into the visitor of a subscriber, through the Debug or Display impl of the value at most (tracing::field::debug, display), assumed to change no modelled state",
+    "log::Log | the logger that tracing hands events to when no subscriber is set: it is asked whether a level is enabled and handed records, assumed to change no modelled state",
+]
+
+[commonware_runtime]
+# The bodies of iobuf and of the paged buffer whose panics unwind through rustc's cleanup drops
+# (drops_gen.rs unwinds), each named. A body that is not named has a site that no rule hands its
+# drops (a callable, a trait method of a dependency at a type parameter, a capacity overflow or an
+# element drop of a dependency, the future of a trait method, a region of UninitSlice::new), or a
+# proof over its generated code that does not follow those drops.
+unwind_edges = [
+    "commonware_runtime::iobuf::owner::OwnerCell::get",
+    "commonware_runtime::iobuf::owner::OwnerCell::retain_mut",
+    "commonware_runtime::iobuf::owner::OwnerCell::set",
+    "commonware_runtime::iobuf::owner::Owner::with_refs",
+    "commonware_runtime::iobuf::buf::IoBuf::try_into_mut",
+    "commonware_runtime::iobuf::buf::IoBuf::split_to",
+    "commonware_runtime::iobuf::buf::IoBuf::From_bytes_bytes_Bytes::from",
+    "commonware_runtime::iobuf::buf::IoBuf::Buf::copy_to_bytes",
+    "commonware_runtime::iobuf::buf::Bytes::From_commonware_runtime_iobuf_buf_IoBuf::from",
+    "commonware_runtime::iobuf::buf::Vec_U8_Global::From_commonware_runtime_iobuf_buf_IoBuf::from",
+    "commonware_runtime::iobuf::buf::resolve_range",
+    "commonware_runtime::iobuf::buf::IoBufMut::freeze",
+    "commonware_runtime::iobuf::buf::IoBufMut::Buf::copy_to_bytes",
+    "commonware_runtime::iobuf::buf::IoBufMut::From_commonware_runtime_iobuf_buf_IoBuf::from",
+    "commonware_runtime::iobuf::bufs::IoBufs::append",
+    "commonware_runtime::iobuf::bufs::IoBufs::prepend",
+    "commonware_runtime::iobuf::bufs::IoBufs::canonicalize",
+    "commonware_runtime::iobuf::bufs::IoBufs::from_chunk_deque",
+    "commonware_runtime::iobuf::bufs::IoBufs::Buf::copy_to_bytes",
+    "commonware_runtime::iobuf::bufs::IoBufsInner::Clone::clone",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::freeze",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::Buf::copy_to_bytes",
+    "commonware_runtime::iobuf::bufs::Builder::new",
+    "commonware_runtime::iobuf::bufs::Builder::finish",
+    "commonware_runtime::iobuf::bufs::fill_vectored_from_chunks",
+    "commonware_runtime::iobuf::buf::IoBufMut::truncate",
+    "commonware_runtime::iobuf::buf::IoBufMut::clear",
+    "commonware_runtime::iobuf::buf::IoBufMut::BufMut::put_slice",
+    "commonware_runtime::iobuf::buf::IoBufMut::BufMut::put_bytes",
+    "commonware_runtime::iobuf::buf::IoBufMut::From_RefSlice::from",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::read",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRead::starting",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::find_unpublished",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::unregister_retired",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_cached",
+    "commonware_runtime::utils::buffer::paged::cache::RetireGuard::Drop::drop",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::Drop::drop",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::joining",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::starting",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::take",
+    "commonware_runtime::utils::buffer::paged::cache::cacheable_page",
+    "commonware_runtime::utils::buffer::paged::cache::fetch_cacheable_page",
+    "commonware_runtime::utils::buffer::paged::validate_read_ranges",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Append::read_page",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Append::read_range",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Append::read_tail",
+    "commonware_runtime::utils::buffer::paged::read::Inflight::wait",
+    "commonware_runtime::utils::buffer::paged::read::Replay::new",
+    "commonware_runtime::utils::buffer::paged::read::ReplayBuf::push",
+    "commonware_runtime::utils::buffer::paged::read::PageReader::new",
+    "commonware_runtime::utils::buffer::paged::validate_physical_page",
+    "commonware_runtime::utils::buffer::paged::get_page_with_checksum_from_blob",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::replace",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::from",
+    "commonware_runtime::utils::buffer::paged::read::PageReader::top_up",
+    "commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to",
+    "commonware_runtime::utils::buffer::paged::sealed::Sealed::replay",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::append",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::retire_tail",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::drain_full_pages",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::append_full_pages",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::to_physical_pages",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len_at_most",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Append::read_last_valid_page",
+    "commonware_runtime::utils::buffer::SyncState::resize",
+    "commonware_runtime::utils::buffer::SyncState::start_sync",
+    "commonware_runtime::utils::buffer::SyncState::sync",
+    "commonware_runtime::utils::buffer::SyncState::wait_for_pending",
+    "commonware_runtime::utils::buffer::SyncState::write_at",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::wait_for_sync",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::append_owned",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::flush_internal",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::replay",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::start_sync",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::sync",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::sync_shrunk_page",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Append::seal",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Append::sealed_handle",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Append::snapshot",
+]
+# Functions that borrow by &mut a place their caller drops on the unwind edge of the call: each
+# takes those drops as lent and runs them on the place as it left it, at each of its panics.
+sync_lent = [
+    "commonware_runtime::iobuf::owner::OwnerCell::get",
+    "commonware_runtime::iobuf::owner::OwnerCell::retain_mut",
+    "commonware_runtime::iobuf::owner::OwnerCell::set",
+    "commonware_runtime::iobuf::buf::IoBuf::split_to",
+    "commonware_runtime::iobuf::bufs::IoBufs::append",
+    "commonware_runtime::iobuf::buf::IoBufMut::truncate",
+    "commonware_runtime::iobuf::buf::IoBufMut::clear",
+    "commonware_runtime::iobuf::buf::IoBufMut::BufMut::put_slice",
+    "commonware_runtime::iobuf::buf::IoBufMut::BufMut::put_bytes",
+    "commonware_runtime::utils::buffer::paged::read::ReplayBuf::push",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::replace",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::append",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::retire_tail",
+    "commonware_runtime::utils::buffer::paged::tip::Buffer::drain_full_pages",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::append_full_pages",
+]
+atomic_cells = [
+    "commonware_runtime::iobuf::* | the counting layer (Core/RawConcRep.lean) reads the counts and the owner pointer of the buffer types as plain cells",
+]
+roots = [
+    "commonware_runtime::utils::buffer::paged::page_size",
+    "commonware_runtime::utils::buffer::paged::physical_page",
+    "commonware_runtime::utils::buffer::paged::Slot::offset",
+    "commonware_runtime::utils::buffer::paged::Slot::other",
+    "commonware_runtime::utils::buffer::paged::ActiveChecksum::new",
+    "commonware_runtime::utils::buffer::paged::Checksum::new",
+    "commonware_runtime::utils::buffer::paged::Checksum::authoritative",
+    "commonware_runtime::utils::buffer::paged::Checksum::validate_page",
+    "commonware_runtime::utils::buffer::paged::Checksum::validate_slot",
+    "commonware_runtime::utils::buffer::paged::Checksum::other_slot_is_inert",
+    "commonware_runtime::utils::buffer::paged::Checksum::get_slot",
+    "commonware_runtime::utils::buffer::paged::Checksum::to_bytes",
+    "commonware_runtime::utils::buffer::paged::Checksum::slot_bytes",
+    "commonware_runtime::utils::buffer::paged::Checksum::slot_len_bytes",
+    "commonware_runtime::utils::buffer::paged::Checksum::Write",
+    "commonware_runtime::utils::buffer::paged::Checksum::Read",
+    "commonware_runtime::utils::buffer::paged::Checksum::FixedSize",
+    "commonware_runtime::utils::buffer::paged::validate_physical_page",
+    "commonware_runtime::utils::buffer::paged::get_page_with_checksum_from_blob",
+    "commonware_runtime::utils::buffer::paged::tip::*",
+    "commonware_runtime::utils::buffer::paged::sealed::*",
+    "commonware_runtime::utils::buffer::paged::view::*",
+    "commonware_runtime::utils::buffer::paged::writer::*",
+    "commonware_runtime::utils::buffer::paged::read::*",
+    # The page cache: its id counter, and a lock over the page table, which prefill fills with a
+    # closure without state (Std/FnState.lean ofFn1).
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::new",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::next_id",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::offset_to_page",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::Clone",
+    "commonware_runtime::utils::buffer::paged::cache::Cache::offset_to_page",
+    "commonware_runtime::utils::buffer::paged::cache::Cache::locate",
+    "commonware_runtime::utils::buffer::paged::cache::Cache::read_at",
+    "commonware_runtime::utils::buffer::paged::cache::Cache::cache",
+    "commonware_runtime::utils::buffer::paged::cache::Cache::get_page",
+    "commonware_runtime::utils::buffer::paged::cache::Cache::hint_index",
+    "commonware_runtime::utils::buffer::paged::cache::cacheable_page",
+    "commonware_runtime::utils::buffer::paged::cache::fetch_cacheable_page",
+    "commonware_runtime::utils::buffer::paged::cache::RetireGuard::Drop",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::Default",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::retire_on_drop",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::starting",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::joining",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::take",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::Drop",
+    "commonware_runtime::WriteOptions::SYNC",
+    "commonware_runtime::WriteOptions::DONT_CACHE",
+    "commonware_runtime::WriteOptions::BitOr*",
+    "commonware_runtime::ReadOptions::DONT_CACHE",
+    "commonware_runtime::ReadOptions::Default",
+    "commonware_runtime::Error::Clone",
+    # The Blob impl of Arc<B> (lib.rs): the paged writer, its sealed handles and its readers
+    # call their blob through an Arc that counts its references.
+    "commonware_runtime::*Arc*::Blob",
+    # Destructors of the buffer types. Every drop of a buffer, also inside the drop glue of a
+    # type that holds one and inside the OwnerDrops instance, runs the generated Drop::drop.
+    "commonware_runtime::iobuf::buf::IoBuf::Drop",
+    "commonware_runtime::iobuf::buf::IoBufMut::Drop",
+    "commonware_runtime::iobuf::owner::BytesOwner::Drop",
+    # Sets the readable length of an IoBufMut. Clients call it after writing through raw
+    # pointers, so its laws are stated over the generated body.
+    "commonware_runtime::iobuf::buf::IoBufMut::set_len",
+    # IoBuf to IoBufMut: the unique buffer is reused, a shared one is copied.
+    "commonware_runtime::iobuf::buf::IoBufMut::From_commonware_runtime_iobuf_buf_IoBuf",
+    # The chunk lists of bufs.rs whose operations the buffer laws state.
+    "commonware_runtime::iobuf::bufs::IoBufs::len",
+    "commonware_runtime::iobuf::bufs::IoBufs::is_empty",
+    "commonware_runtime::iobuf::bufs::IoBufs::append",
+    "commonware_runtime::iobuf::bufs::IoBufs::coalesce",
+    "commonware_runtime::iobuf::bufs::IoBufs::Default",
+    "commonware_runtime::iobuf::bufs::IoBufs::From_commonware_runtime_iobuf_buf_IoBuf",
+    "commonware_runtime::iobuf::bufs::IoBufs::From_commonware_runtime_iobuf_buf_IoBufMut",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::len",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::is_empty",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::coalesce",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::freeze",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::set_len",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::copy_from_slice",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::Default",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::From_commonware_runtime_iobuf_buf_IoBufMut",
+    # Buffers over a Bytes (External storage) and over a BytesMut.
+    "commonware_runtime::iobuf::buf::IoBuf::From_bytes_bytes_Bytes",
+    "commonware_runtime::iobuf::buf::IoBuf::From_bytes_bytes_mut_BytesMut",
+]
+opaque = [
+    "commonware_runtime::Clock | runtime interface. Its provided method timeout is not extracted: its select drops a branch future whose drop is not known (select.rs)",
+    "commonware_runtime::iobuf::buf::IoBufMut::From_bytes_bytes_mut_BytesMut | blocked: it reads BytesMut::capacity, which has no row, so the extractor refuses the call (raw_bytes.rs, test mem_neg_bytes_mut): the model of BytesMut over raw memory (Std/BytesMutRaw.lean) has rows for with_capacity, extend_from_slice and freeze only. Its Vec::from(BytesMut) has no row either: in bytes-1.12.1 the capacity of that Vec follows the offset and the sharing of the BytesMut (bytes_mut.rs 1821-1854). No generated code calls it (buf.rs:1144)",
+    "commonware_runtime::iobuf::*::Debug::* | blocked: the builder chain f.debug_struct(..).field(..).finish() holds a DebugStruct, which keeps a mutable borrow of the Formatter, and no model says what it leaves in the borrowed place, so the extractor refuses the chain (emit_expr.rs: no instance of Commonware.Std.Lends for core::fmt::DebugStruct, test neg_debug_struct_builder) at buf.rs:688, and buf.rs:66 is the same chain. No generated code calls either impl. Derived Debug calls one formatter function and is generated",
+    "commonware_runtime::Supervisor | runtime interface: a context's node in the task tree and its metric labels, its meaning is the model in Commonware/Runtime/Supervisor.lean",
+    "commonware_runtime::Blob | storage interface, its meaning is the model in Commonware/Runtime",
+    "commonware_runtime::Blob::* | storage interface",
+    "commonware_runtime::Storage | storage interface, its meaning is the model in Commonware/Runtime",
+    "commonware_runtime::Storage::* | storage interface",
+    "commonware_runtime::utils::handle::* | task handle, modelled in Std/Handle.lean as the future of its result",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_page_fault | blocked: the value under the lock holds shared futures (page_fetches, batches), and a cell of the world holds first-order values only: no Commonware.Cell instance",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_cached_many | blocked: a call result that keeps mutable borrows alive must hold one reference into one argument",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_misses | blocked: mutable reference inside a value: &mut [u8]",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::new | blocked: vec![x] of a value that is not Copy writes through MaybeUninit",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::publish | blocked: locks the page cache, whose value holds shared futures (page_fetches, batches): no Commonware.Cell instance",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::fail | blocked: locks the page cache, whose value holds shared futures (page_fetches, batches): no Commonware.Cell instance",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::read | blocked: pin! calls an unsafe function, and the read is a stream of a blob",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::register | blocked: calls Shared::downgrade of commonware_utils::futures, which needs the unsafe support",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::unregister_retired | blocked: a set of raw pointers (*const Batch)",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::select | blocked: reads Vec::capacity of the joiners through a mutable reference (cache.rs:430), and the next call reads the same vector again: each read would draw a new answer where Rust's follow the vector (exact.rs)",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRead::* | blocked: mutable reference inside a value",
+    "commonware_runtime::utils::buffer::paged::cache::PageSource::* | blocked: an awaited value keeps a mutable borrow inside its type",
+    "commonware_runtime::utils::buffer::paged::cache::copy_page | blocked: a reference to a value that keeps a mutable borrow is passed to a callee that could replace the value",
+    "commonware_runtime::utils::buffer::paged::view::split_read_ranges | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::view::map_misses | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::view::View::read_into_slots* | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::view::View::try_read_many_sync_into | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::view::View::try_read_ranges_sync_into | blocked: a vector of mutable slices",
+]
+# Types that a hand model needs. They go to Base.lean, which the model imports.
+imports = ["Commonware.Std.IterPinned", "Commonware.Std.IterMut", "Commonware.Std.FnState", "Commonware.Extracted.commonware_codec.Funs", "Commonware.Extracted.commonware_utils.Funs", "Commonware.Extracted.commonware_cryptography.Funs", "Commonware.Std.IterPinned"]
+base = ["commonware_runtime::Error"]
+# The atomics of the functions listed under weak are locations of the weak memory
+# (extractor/src/weak.rs). An atomic access in any other function is refused. An Arc<T> whose
+# content's drop runs code, or a generic one, counts its references (Std/Arc.lean).
+memory = ["raw", "bytes", "arc", "weak"]
+weak = [
+    "commonware_runtime::utils::buffer::paged::cache::* | the id counter of the page cache is bumped by tasks without a lock: each access takes the ordering the code gives it",
+]
+# Hand models that use base types and that the other types of the crate use.
+type_imports = ["Commonware.Std.HandleDrop"]
+# Futures whose await reads one reply that the world stores. A copy of such a future is as
+# good as the original, and a future of one of these types may only be made from another.
+tickets = [
+    "commonware_runtime::utils::handle::Handle | the reply of a task or of a started sync",
+    "futures_util::future::future::shared::Shared | shares the reply of the ticket it was made from",
+]
+# Types whose drop runs no code the model could observe, whatever they contain.
+no_drop = [
+    "futures_util::future::future::shared::Shared | releases one reference to a ticket and its stored reply. Shared::drop removes the waker slot of the reference from the notifier under its mutex (futures-util-0.3.34 shared.rs:383-403). The last reference drops the ticket future or its output, which drops.rs follows through the output type | destructors: futures_util::future::future::shared::Shared",
+]
+# Types that hold state which can change behind a shared reference, each with the reason a
+# copy of its Lean value is still right. Any other such type is a hard error.
+cells = [
+    "commonware_runtime::utils::handle::* | the model is the future of the reply. Core stores the reply in the world, and every copy reads it",
+    "core::sync::atomic::* | an atomic is a handle to a cell in the world (Core/Sync.lean)",
+    "lock_api::* | a lock is a handle to a cell in the world (Core/Sync.lean)",
+    "parking_lot::* | as lock_api",
+    "futures_util::future::future::shared::Shared | the model holds the future. Core stores its one reply in the world, and every copy reads that reply",
+]
+# Traits whose impl for &mut T calls the same method on T: a &self method called on a &mut T is
+# the call on T (extractor/src/forward.rs).
+forwards = [
+    "bytes::buf::buf_impl::Buf | impl Buf for &mut T is deref_forward_buf!: every method is (**self).m(..) (bytes 1.12 buf_impl.rs)",
+    "core::convert::AsRef | impl AsRef<U> for &mut T is <T as AsRef<U>>::as_ref(*self) (core/src/convert/mod.rs)",
+]
+# Types whose drop is a model of its own (Type.drop): a lock guard stores its value and releases
+# its lock there.
+drop_models = [
+    "lock_api::mutex::MutexGuard | the guard model of Std/Sync.lean: its Drop impl unlocks the mutex (lock_api-0.5.0, which parking_lot 0.13 uses), the model (Core/Sync.lean MutexGuard.drop) stores the value of the guard in the cell of the lock and unlocks it | destructors: lock_api::mutex::MutexGuard",
+    "commonware_runtime::utils::handle::Handle | Handle has no Drop impl: its drop is the drop glue of its state. tokio Receiver::drop closes the channel and drops a sent unread result (tokio-1.52.3 oneshot.rs:1245-1266), Inner::drop releases the wakers of the channel (:1444-1470), a boxed completion future runs its own drop where it stands, and the abort handle and the metric only release Arcs: nothing aborts the task or finishes its metric. The model (Std/HandleDrop.lean) drops the completion future where it stands: a ready handle drops its result, the future of from_future runs what it owes, the ticket of a started request runs nothing (Rust frees its reply at the drop or at the send). A spawned task has no handle in Lean: init has no model | destructors: tokio::sync::oneshot::Receiver, tokio::sync::oneshot::Inner, dyn core::future::future::Future",
+]
+# Types whose destructor is assumed to only release memory and drop its contents. This is a
+# stated assumption: a destructor that panics or has an effect would not be seen.
+quiet_drop = [
+    "commonware_runtime::utils::buffer::paged::cache::Cache | the page cache under the lock of a CacheRef, dropped with its last CacheRef: pages, slot hints, fetch entries and the batch registry. Each fetch or batch future it holds owns a clone of that Arc (cache.rs:206, :1004), so none is alive at the last drop. The page table (commonware_utils Cache over a hashbrown HashTable) drops its entries and frees its buckets (hashbrown-0.17.1 raw.rs:3484-3500). The pages are runtime iobuf buffers, whose IoBufMut drop releases its buffer word. No fetch or batch future is alive there, so neither the drop of a boxed future nor the waker release of commonware_utils Shared runs. Assumed: memory only | destructors: commonware_runtime::iobuf::buf::IoBufMut, commonware_utils::futures::shared::Shared, dyn core::future::future::Future, hashbrown::raw::RawTable",
+]
+erase = [
+    "tracing::* | observability: events and spans go to a subscriber, assumed to change no modelled state",
+    "tracing_core::* | observability, the core of tracing: assumed to change no modelled state",
+    "log::* | observability: tracing hands events to the log crate when no subscriber is set, assumed to change no modelled state",
+    "prometheus_client::* | metrics: counter and gauge updates, assumed to change no modelled state",
+]
+# Functions whose erased events may be enabled: one oracle answer decides whether each event is,
+# and the effects of its arguments run when it is (erase.rs).
+# Listing a function here changes its generated code, and the proofs about it must then cover
+# the run with the event enabled.
+events = []
+quiet_events = [
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::new | the debug! at cache.rs:665 reads page_size.get(), the value of a NonZeroU16: no panic, no effect",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open* | the warn! at writer.rs:212 computes pages - 1 only after line 209 computed pages * (page_size + 12) - 12 without a panic, so pages >= 1 and it cannot underflow | panics: writer.rs: page = pages - 1",
+    "commonware_runtime::utils::buffer::paged::read::PageReader::fill* | the error! at read.rs:276 and :284 compute blob_page + page_idx with page_idx < pages. Invariant of PageReader, which the code keeps and does not check: physical_page_size = page_size + 12 >= 13 and physical_blob_size are fixed by new, and every batch in inflight was made by start_batch (the only push is in top_up), whose page count is <= (physical_blob_size - first_page * physical_page_size) / physical_page_size. fill takes a queued batch only when its first_page is blob_page, so the sum is below physical_blob_size / 13 and cannot overflow. In Lean the premises ReaderOk, blob_page <= maxPage and Env over the queued batches of wp_fill (Proofs/PagedReadFill.lean) carry it. widen of a usize cannot panic | panics: read.rs: self.blob_page + page_idx as u64, read.rs: self.blob_page + Widen::widen(page_idx)",
+]
+# Erased traits whose trait objects erased calls may take (extractor/src/gate.rs).
+erased_objects = [
+    "tracing_core::field::Value | a field value of an event or span: an impl records the value into the visitor of a subscriber, through the Debug or Display impl of the value at most (tracing::field::debug, display), assumed to change no modelled state",
+    "log::Log | the logger that tracing hands events to when no subscriber is set: it is asked whether a level is enabled and handed records, assumed to change no modelled state",
+]

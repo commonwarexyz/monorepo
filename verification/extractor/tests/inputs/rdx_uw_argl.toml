@@ -1,0 +1,1 @@
+sync_lent = ["rdx_uw_argl::reset_slot", "rdx_uw_argl::pass_on", "rdx_uw_argl::pair", "rdx_uw_argl::twice"]

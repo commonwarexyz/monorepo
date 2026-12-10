@@ -1,0 +1,1 @@
+opaque = ["neg_wrapper_impl::Tag | test: a trait of another crate"]

@@ -1,0 +1,879 @@
+diff --git a/verification/README.md b/verification/README.md
+index 271520228b..e39a5b050e 100644
+--- a/verification/README.md
++++ b/verification/README.md
+@@ -42,10 +42,10 @@ four outcomes (Ok or Err, panic, crash, divergence) and everything it rests on.
+                as it is for every Blob a caller holds (no clause is false without it,
+                and the replay clauses use it)
+    not proved  the flush of full pages, Sealed reads below the last page except through a
+-               replay, Writer::new, seek_to_range, ensure on a healthy run, a
+-               nonempty chunk. The await of a handle of start_sync or seal after later
+-               calls. No case of the differential suite calls read_range, read_tail,
+-               Sealed::replay or a method of Replay (differential/CLAUSES.md)
++               replay, Writer::new, seek_to_range, ensure on a healthy run. The await of
++               a handle of start_sync or seal after later calls. No case of the
++               differential suite calls read_range, read_tail, Sealed::replay or a method
++               of Replay (differential/CLAUSES.md)
+  Buffers (runtime/src/iobuf)                              Proofs/Interface/BufReal.lean
+    proved      IoBuf and IoBufs show their bytes through their public functions, and each
+                call keeps the bytes of every other held buffer (realSpec)
+diff --git a/verification/lean/Commonware/Differential/Clauses.lean b/verification/lean/Commonware/Differential/Clauses.lean
+index 416889ffb2..403232e06b 100644
+--- a/verification/lean/Commonware/Differential/Clauses.lean
++++ b/verification/lean/Commonware/Differential/Clauses.lean
+@@ -328,7 +328,8 @@ def table : List Row := [
+     mutant := "none: no mutant yet; wrong replays are refused in Lean (PagedMutants)" },
+   { pagedRow "replayChunk_spec" ["ok"] ["replay_chunk"] with
+     note := "not judged: no differential case calls Buf::chunk of a replay yet"
+-    mutant := "none: no mutant yet; wrong replays are refused in Lean (PagedMutants)" },
++    mutant := "none: no case calls it; a chunk with no byte while one is buffered is " ++
++      "refused in Lean (PagedMutants, replayChunkEmpty_no_spec)" },
+   { pagedRow "replayAdvance_spec" ["ok"] ["replay_advance"] with
+     note := "not judged: no differential case calls Buf::advance of a replay yet"
+     mutant := "none: no mutant yet; wrong replays are refused in Lean (PagedMutants)" },
+diff --git a/verification/lean/Commonware/Proofs/Headlines.lean b/verification/lean/Commonware/Proofs/Headlines.lean
+index b702e9abf4..3ec11a4f59 100644
+--- a/verification/lean/Commonware/Proofs/Headlines.lean
++++ b/verification/lean/Commonware/Proofs/Headlines.lean
+@@ -148,11 +148,12 @@ entry in the same change.
+     buffer list read_at returns are stated through its public functions: what \
+     IoBufs::coalesce and AsRef<[u8]> return (`Buf.Holds`). Sealed::replay of the handle (a \
+     replay of its bytes at position 0 when its pages fit u64) and the methods of Replay \
+-    (seek_to, ensure, blob_size, is_exhausted, remaining, chunk, advance). Not covered: the \
++    (seek_to, ensure, blob_size, is_exhausted, remaining, chunk (a byte whenever a byte is \
++    buffered), advance). Not covered: the \
+     flush of full pages, reads below that page, Writer::new, the bounded scan, \
+     try_append_value, append_owned, the other reads, read_range and read_tail \
+     of a blob with pages past those recovery keeps, Writer::replay, Replay::seek_to_range, \
+-    an ensure that returns Ok on a healthy run, a nonempty chunk whenever a byte is buffered, \
++    an ensure that returns Ok on a healthy run, \
+     and that sync, start_sync and wait_for_sync keep a sealed handle. On a healthy \
+     run (no storage request fails, the process is not killed): Recovery::open from a fresh \
+     handle returns Ok, and so do recoverable_prefix_len on what it left and \
+@@ -170,7 +171,8 @@ entry in the same change.
+     past the bytes, or leave a request in flight, or die or never return on a healthy run \
+     (PagedReadWitness, PagedReadLoneWitness, PagedReadInflight, PagedReadTailWitness, \
+     PagedReadTailAbort). Readers that fail a read of no byte past the end break their clauses \
+-    (readFailsPast and its siblings, PagedMutants). The cache is a premise \
++    (readFailsPast and its siblings, PagedMutants), and a chunk with no byte while a byte is \
++    buffered has no instance (replayChunkEmpty_no_spec). The cache is a premise \
+     (`CacheOk`), which the cache CacheRef::new returns meets (`newCache_spec`), with no \
+     I/O and the page size it was given; wrong constructors have no instance \
+     (PagedNewCacheWitness). start_sync or seal, then an await of the completion handle it \
+diff --git a/verification/lean/Commonware/Proofs/Interface/PagedMutants.lean b/verification/lean/Commonware/Proofs/Interface/PagedMutants.lean
+index b519abc8fb..71341138fe 100644
+--- a/verification/lean/Commonware/Proofs/Interface/PagedMutants.lean
++++ b/verification/lean/Commonware/Proofs/Interface/PagedMutants.lean
+@@ -61,6 +61,9 @@ mutant too would say nothing about the code it is stated for.
+  replayEnsureNoFill
+              Replay::ensure                 returns Ok(true), buffers     replayEnsure_spec, when
+                                             nothing                       nothing is buffered
++ replayChunkEmpty
++             Buf::chunk of a replay         returns no byte               replayChunk_spec, when a
++                                                                          byte is buffered
+  replayBlobSizeBad, replayIsExhaustedBad, replayRemainingBad, replayChunkBad,
+  replayAdvanceDone
+              Replay::blob_size, is_exhausted, Buf::remaining, Buf::chunk, Buf::advance: 1, true,
+@@ -2014,13 +2017,29 @@ theorem replayChunkBad_breaks
+     (hq : q.buffered = 0) :
+     ¬ wp (replayChunkBad r)
+       { ok := fun c w' => w' = w ∧
+-          c.toList <+: (q.bytes.extract q.pos (q.pos + q.buffered)).toList } w := by
++          c.toList <+: (q.bytes.extract q.pos (q.pos + q.buffered)).toList ∧
++          (0 < q.buffered → 0 < c.size) } w := by
+   intro hw
+   rw [replayChunkBad, wp_pure] at hw
+-  obtain ⟨-, hp⟩ := hw
++  obtain ⟨-, hp, -⟩ := hw
+   rw [hq, Nat.add_zero] at hp
+   simp at hp
+ 
++/-- `bytes::Buf::chunk` of a replay mutated: it yields no byte. -/
++def replayChunkEmpty (_r : Replay Blob) : M (Array U8) := pure #[]
++
++/-- The chunk clause rejects `replayChunkEmpty` at every replay that buffers a byte. -/
++theorem replayChunkEmpty_breaks
++    {q : ReplayView} {r : Replay Blob} {w : World} (_h : realSpec.RRep q r w)
++    (hq : 0 < q.buffered) :
++    ¬ wp (replayChunkEmpty r)
++      { ok := fun c w' => w' = w ∧
++          c.toList <+: (q.bytes.extract q.pos (q.pos + q.buffered)).toList ∧
++          (0 < q.buffered → 0 < c.size) } w := by
++  intro hw
++  rw [replayChunkEmpty, wp_pure] at hw
++  exact absurd (hw.2.2 hq) (by decide)
++
+ /-- `bytes::Buf::advance` of a replay mutated: it marks the replay exhausted. -/
+ def replayAdvanceDone (r : Replay Blob) (_cnt : Usize) : M (Unit × Replay Blob) :=
+   pure ((), r.withDone true)
+@@ -2505,6 +2524,129 @@ theorem sealedReadUpToRoomy_no_spec (sp : Spec ops) (hops : ops = sealedUpToRoom
+ 
+ end upTo
+ 
++/-! ## The chunk of a replay that buffers bytes
++
++`append [1, 2, 3]` after the example's recovery, `try_snapshot`, `Sealed::replay` of the handle,
++`Replay::ensure 1` and `bytes::Buf::chunk`. Under every instance that accepts the example's cache
++the chunk holds a byte when ensure returns Ok (`scenChunk_wp`): ensure buffers one byte or, at
++the end, all three. The generated functions return Ok and a chunk of the three bytes
++(`chunkReal_chk`): the premise of the clause, a replay that buffers a byte, holds on that run.
++`replayChunkEmpty` returns an empty chunk there (`chunkEmpty_chk`), so no instance accepts it.
++-/
++
++section chunk
++
++variable {ops : Ops}
++
++/-- The length of the chunk of the scenario, or none when a call fails. -/
++def scenChunk (ops : Ops) : M (Option Nat) :=
++  afterRecovery ops none fun s => do
++    let r ← call (ops.append s #[1, 2, 3])
++    match r with
++    | .Err _ => pure none
++    | .Ok x => do
++      let y ← ops.trySnapshot x.1
++      match y with
++      | none => pure none
++      | some z => do
++        let rp ← ops.sealedReplay z exBuf exOpts
++        match rp with
++        | .Err _ => pure none
++        | .Ok q => do
++          let e ← call (ops.replayEnsure q 1)
++          match e.1 with
++          | .Err _ => pure none
++          | .Ok _ => do
++            let c ← ops.replayChunk e.2
++            pure (some c.size)
++
++theorem scenChunk_wp (sp : Spec ops) (hps : ops.pageSize = realOps.pageSize)
++    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) (hload : (sp.load ps8.val.toNat #[]).size = 0) :
++    wp (scenChunk ops) (onOk fun r _ => ∀ k, r = some k → 0 < k) exW1 := by
++  refine afterRecovery_wp sp hps hc (fun _ o h => by cases h) fun s w hr => ?_
++  have hfit : (sp.load ps8.val.toNat #[]).size % ps8.val.toNat + (#[1, 2, 3] : Array U8).size <
++      ps8.val.toNat := by
++    rw [hload]
++    decide
++  rw [wp_bind]
++  refine wp_mono (sp.append_spec _ s w _ hr hfit).1 (fun r w2 hr2 => ?_) (fun h => h.elim)
++    (fun _ _ => trivial) (fun h => h.elim)
++  obtain ⟨s2, v, rfl, -, hr2⟩ := hr2
++  rw [Post.bind_ok]
++  have h3 : (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size = 3 := by
++    rw [Array.size_append, hload]
++    rfl
++  dsimp only
++  rw [wp_bind]
++  refine wp_mono (sp.trySnapshot_spec _ s2 w2 hr2).1 (fun y w3 hy => ?_) (fun h => h.elim)
++    (fun _ _ => trivial) (fun h => h.elim)
++  obtain ⟨⟨z, rfl, hb⟩, -, -⟩ := hy
++  obtain ⟨hrep, hz⟩ := sp.both_rep _ _ _ _ _ hb
++  have hwf : w3.disk.WellFormed := (sp.rep_safe _ _ _ hrep).2.2.1.disk
++  rw [Post.bind_ok]
++  dsimp only
++  rw [wp_bind]
++  refine wp_mono (sp.sealedReplay_spec _ z w3 exBuf exOpts hz hwf) (fun rp w4 hr4 => ?_)
++    (fun h => h.elim) (fun _ _ => trivial) (fun h => h.elim)
++  obtain ⟨-, -, hok, -⟩ := hr4
++  have hfit2 : (ps8.val.toNat + 12) * (((sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size +
++      ps8.val.toNat - 1) / ps8.val.toNat) < 2 ^ 64 := by
++    rw [h3]
++    decide
++  obtain ⟨q, rfl, hq⟩ := hok hfit2
++  rw [Post.bind_ok]
++  dsimp only
++  rw [wp_bind]
++  refine wp_mono (sp.replayEnsure_spec _ q w4 1 (fun _ => True) hq (fun _ _ => trivial))
++    (fun e w5 he => ?_) (fun h => h.elim) (fun _ _ => trivial) (fun h => h.elim)
++  obtain ⟨-, q', hq', hb', hp', hres⟩ := he
++  rw [Post.bind_ok]
++  rcases hres with ⟨h1, hn⟩ | ⟨-, hx, hlt⟩ | ⟨e0, h1⟩
++  · simp only [h1]
++    rw [wp_bind]
++    refine wp_mono (sp.replayChunk_spec _ _ w5 hq') (fun c w6 hc6 => ?_) (fun h => h.elim)
++      (fun _ _ => trivial) (fun h => h.elim)
++    rw [Post.bind_ok, wp_pure]
++    intro k hk
++    cases hk
++    exact hc6.2.2 (by have : (1 : Usize).val.toNat = 1 := rfl; omega)
++  · exfalso
++    have hall := (sp.rrep_safe _ _ _ hq').2 hx
++    rw [hb', hp'] at hall
++    have hsz : ((sp.recovered exName ps8.val.toNat #[]).step
++        (.append #[1, 2, 3])).bytes.size = 3 := h3
++    dsimp only at hall
++    rw [hsz] at hall
++    have : (1 : Usize).val.toNat = 1 := rfl
++    omega
++  · simp only [h1, wp_pure]
++    intro k hk
++    cases hk
++
++/-- The operations of the generated writer with `replayChunkEmpty`. -/
++noncomputable def chunkEmptyOps : Ops :=
++  { realOps with replayChunk := replayChunkEmpty }
++
++theorem chunkReal_chk :
++    runOk (scenChunk realOps) exW1 (fun a _ => decide (a = some 3)) = true := by
++  decide +kernel
++
++theorem chunkEmpty_chk :
++    runOk (scenChunk chunkEmptyOps) exW1 (fun a _ => decide (a = some 0)) = true := by
++  decide +kernel
++
++/-- No instance of the interface accepts a chunk that is empty while a byte is buffered. -/
++theorem replayChunkEmpty_no_spec (sp : Spec ops) (hops : ops = chunkEmptyOps)
++    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
++  subst hops
++  have h := scenChunk_wp sp rfl hc (load_empty sp rfl hc rfl)
++  obtain ⟨a, w', hr, ha⟩ := result_of_chk chunkEmpty_chk
++  unfold wp at h
++  rw [hr] at h
++  exact absurd (h 0 (of_decide_eq_true ha)) (by decide)
++
++end chunk
++
+ end Commonware.Proofs.Interface.Paged.Real
+ 
+ #interface_statements_refused
+diff --git a/verification/lean/Commonware/Proofs/Interface/PagedSpec.lean b/verification/lean/Commonware/Proofs/Interface/PagedSpec.lean
+index bb4f619294..59b535594f 100644
+--- a/verification/lean/Commonware/Proofs/Interface/PagedSpec.lean
++++ b/verification/lean/Commonware/Proofs/Interface/PagedSpec.lean
+@@ -70,7 +70,8 @@ functions is `Interface/PagedReal.lean`.
+                              position kept, every crash state as before
+                blob_size, is_exhausted, remaining
+                              the length of the bytes, the flag, what is buffered
+-               chunk         a prefix of the buffered bytes. advance k: position + k
++               chunk         a prefix of the buffered bytes, a byte of them when one is
++                             buffered. advance k: position + k
+  both          the writer and a sealed handle the caller holds apart from it (Both)
+                try_snapshot, snapshot
+                              return the writer and the new handle apart
+@@ -977,13 +978,18 @@ structure Spec (ops : Ops) where
+   /-- `bytes::Buf::remaining` of a replay: the number of bytes it buffers from its position. -/
+   replayRemaining_spec : ∀ q r w, RRep q r w →
+     ∃ n, ops.replayRemaining r = pure n ∧ n.val.toNat = q.buffered
+-  /-- `bytes::Buf::chunk` of a replay: the next bytes it yields, a prefix of what it buffers.
+-  No effect. That it is empty only when nothing is buffered (`bytes::Buf`: "chunk() should
+-  return an empty slice if and only if remaining() returns 0") is not stated. -/
++  /-- `bytes::Buf::chunk` of a replay: the next bytes it yields, a prefix of what it buffers,
++  and at least one byte when it buffers one (`bytes::Buf`: "chunk() should return an empty
++  slice if and only if remaining() returns 0").
++
++  Premise: the replay stands for its view.
++
++  Outcomes: Ok as above, the world as it was. Never a panic, a crash or divergence. -/
+   replayChunk_spec : ∀ q r w, RRep q r w →
+     wp (ops.replayChunk r)
+       { ok := fun c w' => w' = w ∧
+-          c.toList <+: (q.bytes.extract q.pos (q.pos + q.buffered)).toList } w
++          c.toList <+: (q.bytes.extract q.pos (q.pos + q.buffered)).toList ∧
++          (0 < q.buffered → 0 < c.size) } w
+   /-- `bytes::Buf::advance` of a replay by at most what it buffers: the position moves by `cnt`
+   and `cnt` fewer bytes are buffered. No I/O: the disk and the requests in flight are as they
+   were. Never a panic, a crash or divergence. -/
+diff --git a/verification/lean/Commonware/Proofs/PagedReadBuf.lean b/verification/lean/Commonware/Proofs/PagedReadBuf.lean
+index 01ee1ea287..f381513085 100644
+--- a/verification/lean/Commonware/Proofs/PagedReadBuf.lean
++++ b/verification/lean/Commonware/Proofs/PagedReadBuf.lean
+@@ -212,6 +212,27 @@ theorem chunkOf_size (rb : ReplayBuf) (h : Shape img rb) :
+     simp only [Array.size_extract]
+     omega
+ 
++/-- The cursor of a buffer that holds a batch stands before an unread byte of the current page:
++`chunk` then returns a byte. -/
++def FrontOk (rb : ReplayBuf) : Prop :=
++  ∀ b rest, items rb.buffers = b :: rest →
++    rb.offset_in_page.val.toNat < pageLen rb.page_size.val.toNat b rb.current_page.val.toNat
++
++/-- The chunk of a buffer that holds an unread byte is not empty: "`chunk()` should return an
++empty slice if and only if `remaining()` returns 0" (`bytes::Buf`). -/
++theorem chunkOf_size_pos (rb : ReplayBuf) (h : Inv img rb) (hf : FrontOk rb)
++    (hr : 0 < rb.remaining.val.toNat) : 0 < (chunkOf img rb).size := by
++  rw [chunkOf_size rb h.toShape]
++  cases hb : items rb.buffers with
++  | nil =>
++    have hs : stream img rb = [] := by unfold stream; rw [hb]; rfl
++    rw [h.count, hs] at hr
++    simp at hr
++  | cons b rest =>
++    have := hf b rest hb
++    simp only
++    omega
++
+ /-- `bytes::Buf::remaining` reads the counter. Under the invariant it is the number of
+ unread bytes. -/
+ theorem remaining_eq (rb : ReplayBuf) : ReplayBuf.Buf.remaining rb = pure rb.remaining := rfl
+@@ -504,7 +525,7 @@ the bytes of the start world `w`, the handles that stay are valid and show the s
+ `wp_advance` states the result at the bytes of the world it returns in.
+ -/
+ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt : Usize)
+-    (h : Inv (Buf.bytesIn w) rb) (hb : Buf.Bufs w (handlesOf rb ++ hs)) :
++    (h : Inv (Buf.bytesIn w) rb) (hf : FrontOk rb) (hb : Buf.Bufs w (handlesOf rb ++ hs)) :
+     wp (ReplayBuf.Buf.advance rb cnt)
+       { ok := fun r w' =>
+           (Buf.Bufs w' (handlesOf r.2 ++ hs) ∧ Buf.Unmoved (handlesOf r.2 ++ hs) w w' ∧
+@@ -517,7 +538,8 @@ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt :
+             (items rb.buffers = [] ∧
+               r.2.offset_in_page.val.toNat = rb.offset_in_page.val.toNat)) ∧
+           (items rb.buffers = [] → items r.2.buffers = [] ∧
+-            r.2.offset_in_page.val.toNat = rb.offset_in_page.val.toNat) } w := by
++            r.2.offset_in_page.val.toNat = rb.offset_in_page.val.toNat) ∧
++          FrontOk r.2 } w := by
+   generalize Buf.bytesIn w = I at h ⊢
+   unfold ReplayBuf.Buf.advance
+   simp only [usize_saturating_sub, pure_bind]
+@@ -529,10 +551,11 @@ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt :
+         rb.page_size (usz (rb.remaining.val.toNat - cnt.val.toNat))
+         ((stream I rb).drop cnt.val.toNat) s.1 s.2 ∧
+       CursorOk rb.page_size.val.toNat (items s.1.buffers) s.1.current_page.val.toNat
+-        s.1.offset_in_page.val.toNat)
++        s.1.offset_in_page.val.toNat ∧
++      (0 < s.2.val.toNat ∨ FrontOk s.1))
+     (fun s _ => 2 * (items s.1.buffers).length + (if 0 < s.2.val.toNat then 1 else 0)) ?_ ?_
+-  · rintro ⟨self, c⟩ w' ⟨hW, hst, hcur⟩
+-    simp only at hst hcur
++  · rintro ⟨self, c⟩ w' ⟨hW, hst, hcur, hfr⟩
++    simp only at hst hcur hfr
+     simp only [usize_gt_eq, dq_front, usize_zero_n]
+     by_cases hc0 : 0 < c.val.toNat
+     · simp only [hc0, decide_true, ite_true, pure_bind]
+@@ -545,7 +568,8 @@ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt :
+         simp only [List.head?_nil, wp_pure, Post.loop_ok_inr]
+         exact ⟨hW,
+           adv_done h hst.pps_eq hst.ps_eq hst.rem_eq hst.ok (by rw [hL]; exact hcur) hs,
+-          hs, hst.pps_eq, hst.ps_eq, hst.empty, hst.stay⟩
++          hs, hst.pps_eq, hst.ps_eq, hst.empty, hst.stay,
++          fun _ _ hb => absurd (hL.symm.trans hb) (by simp)⟩
+       | cons buf rest =>
+         rw [hL] at hcur
+         simp only [CursorOk] at hcur
+@@ -559,10 +583,11 @@ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt :
+             s.1.current_page.val.toNat ≤ buf.num_pages.val.toNat ∧
+             (s.1.current_page.val.toNat < buf.num_pages.val.toNat →
+               s.1.offset_in_page.val.toNat ≤
+-                pageLen rb.page_size.val.toNat buf s.1.current_page.val.toNat))
++                pageLen rb.page_size.val.toNat buf s.1.current_page.val.toNat) ∧
++            (0 < s.2.1.val.toNat ∨ s.1.offset_in_page.val.toNat = 0))
+           (fun s _ => buf.num_pages.val.toNat - s.1.current_page.val.toNat) ?_ ?_
+-        · rintro ⟨self', c', buf'⟩ w'' ⟨rfl, rfl, hL', hst', hle, hoff⟩
+-          simp only at hL' hst' hle hoff
++        · rintro ⟨self', c', buf'⟩ w'' ⟨rfl, rfl, hL', hst', hle, hoff, hz⟩
++          simp only at hL' hst' hle hoff hz
+           have hW' : ∀ x : ReplayBuf, items x.buffers = items self'.buffers →
+               Buf.Bufs w'' (handlesOf x ++ hs) ∧ Buf.Unmoved (handlesOf x ++ hs) w w'' ∧
+               Buf.Stays (Buf.foot w (handlesOf rb)) w w'' ∧
+@@ -606,11 +631,16 @@ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt :
+                     streamOf_skip_within hbuf hlt (by omega)]
+                   simp only [stream_def, hL', hadd]
+                 refine ⟨hW' _ rfl, adv_done h hst'.pps_eq rfl hst'.rem_eq hst'.ok ?_ hs, hs,
+-                  hst'.pps_eq, trivial, fun he => ?_, fun he => ?_⟩
++                  hst'.pps_eq, trivial, fun he => ?_, fun he => ?_, ?_⟩
+                 · simp only [hL', CursorOk, hadd]
+                   exact ⟨hlt, by omega⟩
+                 · exact absurd (hL'.symm.trans he) (by simp)
+                 · exact absurd (hL'.symm.trans (hst'.stay he).1) (by simp)
++                · intro b rest' hb
++                  obtain ⟨rfl, -⟩ := List.cons.inj (hL'.symm.trans hb)
++                  dsimp only
++                  rw [hadd]
++                  omega
+               · simp only [hk, decide_false, Bool.false_eq_true, ite_false]
+                 rw [usize_sub_eq (by rw [hav]; omega), usize_add_eq (by rw [usize_one_n]; omega)]
+                 simp only [pure_bind, wp_pure, Post.loop_ok_inl, usize_one_n, hav]
+@@ -624,7 +654,8 @@ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt :
+                 refine ⟨⟨trivial, trivial, hL',
+                   ⟨hst'.pps_eq, rfl, hst'.rem_eq, hst'.ok, ?_,
+                     fun he => absurd (hL'.symm.trans he) (by simp),
+-                    fun he => absurd (hL'.symm.trans (hst'.stay he).1) (by simp)⟩, ?_, ?_⟩, ?_⟩
++                    fun he => absurd (hL'.symm.trans (hst'.stay he).1) (by simp)⟩, ?_, ?_,
++                  .inr usize_zero_n⟩, ?_⟩
+                 · rw [← hst'.drop, stream_def self', hL', hst'.pps_eq, hst'.ps_eq]
+                   simp only [stream_def, hL', h1, h2, usize_zero_n]
+                   rw [← streamOf_skip_page hbuf hlt, List.drop_drop]
+@@ -640,7 +671,7 @@ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt :
+               simp only [bind_assoc, pure_bind]
+               refine wp_drop_front hL' (hW' _ rfl) fun w2 hW2 => ?_
+               simp only [wp_pure, Post.loop_ok_inr, Post.loop_ok_inl]
+-              refine ⟨⟨by simpa only [handlesOf, items_deque] using hW2, hst2, ?_⟩, ?_⟩
++              refine ⟨⟨by simpa only [handlesOf, items_deque] using hW2, hst2, ?_, .inl hc'⟩, ?_⟩
+               · simpa only [items_deque, usize_zero_n] using hcur2
+               · simp only [items_deque, List.length_cons]
+                 split <;> omega
+@@ -652,28 +683,39 @@ theorem advance_world {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt :
+               simp only [bind_assoc, pure_bind]
+               refine wp_drop_front hL' (hW' _ rfl) fun w2 hW2 => ?_
+               simp only [wp_pure, Post.loop_ok_inr, Post.loop_ok_inl]
+-              refine ⟨⟨by simpa only [handlesOf, items_deque] using hW2, hst2, ?_⟩, ?_⟩
++              refine ⟨⟨by simpa only [handlesOf, items_deque] using hW2, hst2, ?_, ?_⟩, ?_⟩
+               · simpa only [items_deque, usize_zero_n] using hcur2
++              · refine .inr fun b rest' hb => ?_
++                simp only [items_deque] at hb
++                have hbk := hst'.ok b (by rw [hL', hb]; simp)
++                dsimp only
++                rw [hst'.ps_eq]
++                exact hbk.pos 0 hbk.pages
+               · simp only [items_deque, List.length_cons]
+                 split <;> omega
+             · have hlt : self'.current_page.val.toNat < buf'.num_pages.val.toNat := by omega
+               simp only [hge, decide_false, Bool.false_eq_true, ite_false, pure_bind, wp_pure,
+                 Post.loop_ok_inr, Post.loop_ok_inl]
+-              refine ⟨⟨hW' _ rfl, hst', ?_⟩, ?_⟩
++              refine ⟨⟨hW' _ rfl, hst', ?_, ?_⟩, ?_⟩
+               · rw [hL']; exact ⟨hlt, hoff hlt⟩
++              · refine .inr fun b rest' hb => ?_
++                obtain ⟨rfl, -⟩ := List.cons.inj (hL'.symm.trans hb)
++                have hbk := hst'.ok buf' (by rw [hL']; simp)
++                rw [hz.resolve_left hc', hst'.ps_eq]
++                exact hbk.pos _ hlt
+               · rw [hL']
+                 simp only [List.length_cons, hc', ite_false]
+                 omega
+-        · exact ⟨rfl, rfl, hL, hst, Nat.le_of_lt hcur.1, fun _ => hcur.2⟩
++        · exact ⟨rfl, rfl, hL, hst, Nat.le_of_lt hcur.1, fun _ => hcur.2, .inl hc0⟩
+     · have hs : stream I self = (stream I rb).drop cnt.val.toNat := by
+         have hc : c.val.toNat = 0 := by omega
+         rw [← hst.drop, hc, List.drop_zero]
+       simp only [hc0, decide_false, Bool.false_eq_true, ite_false, wp_pure, Post.loop_ok_inr]
+       exact ⟨hW, adv_done h hst.pps_eq hst.ps_eq hst.rem_eq hst.ok hcur hs, hs, hst.pps_eq,
+-        hst.ps_eq, hst.empty, hst.stay⟩
++        hst.ps_eq, hst.empty, hst.stay, hfr.resolve_left hc0⟩
+   · exact ⟨⟨hb, fun _ _ => rfl, Buf.stays_refl _ _, fun _ hc => hc⟩,
+       ⟨rfl, rfl, rfl, h.ok, rfl, fun he => Or.inr ⟨he, rfl⟩, fun he => ⟨he, rfl⟩⟩,
+-      h.cursor⟩
++      h.cursor, .inr hf⟩
+ 
+ /-! ## The definitions read `img` only at the buffers of the batches -/
+ 
+@@ -705,7 +747,7 @@ Premises: `Inv` at the bytes of `w`, and the buffer's handles valid in `w` with
+ `hs`. Outcomes: ok as stated. Never a panic, a crash or divergence.
+ -/
+ theorem wp_advance {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt : Usize)
+-    (h : Inv (Buf.bytesIn w) rb) (hb : Buf.Bufs w (handlesOf rb ++ hs)) :
++    (h : Inv (Buf.bytesIn w) rb) (hf : FrontOk rb) (hb : Buf.Bufs w (handlesOf rb ++ hs)) :
+     wp (ReplayBuf.Buf.advance rb cnt)
+       { ok := fun r w' => Buf.Bufs w' (handlesOf r.2 ++ hs) ∧
+           Buf.Unmoved (handlesOf r.2 ++ hs) w w' ∧
+@@ -716,8 +758,8 @@ theorem wp_advance {w : World} {hs : List Buf.Handle} (rb : ReplayBuf) (cnt : Us
+             (items rb.buffers = [] ∧
+               r.2.offset_in_page.val.toNat = rb.offset_in_page.val.toNat)) ∧
+           (items rb.buffers = [] → items r.2.buffers = [] ∧
+-            r.2.offset_in_page.val.toNat = rb.offset_in_page.val.toNat) } w := by
+-  refine wp_mono (advance_world rb cnt h hb) ?_ id (fun _ => id) id
++            r.2.offset_in_page.val.toNat = rb.offset_in_page.val.toNat) ∧ FrontOk r.2 } w := by
++  refine wp_mono (advance_world rb cnt h hf hb) ?_ id (fun _ => id) id
+   rintro r w' ⟨⟨hb', hu, hst, -⟩, hinv, hs', rest⟩
+   have he := bytesIn_agree hu
+   exact ⟨hb', hu, hst, hinv.congr he, (stream_congr he).trans hs', rest⟩
+diff --git a/verification/lean/Commonware/Proofs/PagedReadCursor.lean b/verification/lean/Commonware/Proofs/PagedReadCursor.lean
+index 7fd61bf76e..3662fef2d3 100644
+--- a/verification/lean/Commonware/Proofs/PagedReadCursor.lean
++++ b/verification/lean/Commonware/Proofs/PagedReadCursor.lean
+@@ -96,13 +96,15 @@ def streamOf (img : Img) (pps ps : Nat) : List read.BufferState → Nat → Nat
+ 
+ /--
+ A buffered batch is well formed for page sizes `pps` and `ps`: it has a page, every page
+-lies inside the buffer, and the buffer is a Rust slice (its length fits a `usize`).
++lies inside the buffer and holds a byte, and the buffer is a Rust slice (its length fits a
++`usize`).
+ -/
+ structure BufOk (img : Img) (pps ps : Nat) (b : read.BufferState) : Prop where
+   pages : 0 < b.num_pages.val.toNat
+   le : ps ≤ pps
+   fits : (b.num_pages.val.toNat - 1) * pps + b.last_page_len.val.toNat ≤ (img b.buffer).size
+   small : (img b.buffer).size < 2 ^ 64
++  pos : ∀ i, i < b.num_pages.val.toNat → 0 < pageLen ps b i
+ 
+ variable {img : Img} {pps ps : Nat} {b : read.BufferState}
+ 
+@@ -252,7 +254,7 @@ theorem streamOf_congr {l : List read.BufferState} (he : ∀ s ∈ l, img' s.buf
+ 
+ theorem BufOk.congr (h : BufOk img pps ps b) (he : img' b.buffer = img b.buffer) :
+     BufOk img' pps ps b :=
+-  ⟨h.pages, h.le, by rw [he]; exact h.fits, by rw [he]; exact h.small⟩
++  ⟨h.pages, h.le, by rw [he]; exact h.fits, by rw [he]; exact h.small, h.pos⟩
+ 
+ end congr
+ 
+diff --git a/verification/lean/Commonware/Proofs/PagedReadFill.lean b/verification/lean/Commonware/Proofs/PagedReadFill.lean
+index 85d191c797..217eb6d48a 100644
+--- a/verification/lean/Commonware/Proofs/PagedReadFill.lean
++++ b/verification/lean/Commonware/Proofs/PagedReadFill.lean
+@@ -540,7 +540,7 @@ theorem ReplayAt.with_reader {g : Geom} {v : Bytes} {r : Replay Blob} {pos : Nat
+   have hpps : rd.physical_page_size = r.reader.physical_page_size := by rw [he]
+   have hps : rd.page_size = r.reader.page_size := by rw [he]
+   refine ⟨h.reader.same he, h.buf, h.buf_pps.trans hpps.symm, h.buf_ps.trans hps.symm, ?_, ?_, ?_,
+-    h.bytes, ?_, ?_⟩
++    h.bytes, ?_, ?_, h.front, ?_⟩
+   · show rd.blob_page.toNat ≤ g.maxPage
+     rw [hbp]; exact h.bp_le
+   · intro hemp
+@@ -554,6 +554,10 @@ theorem ReplayAt.with_reader {g : Geom} {v : Bytes} {r : Replay Blob} {pos : Nat
+     rw [hbp] at hp2'
+     exact h.valid p hp1 hp2' hp3
+   · exact h.done
++  · intro hemp hx
++    show _ < g.nextLen rd.blob_page.toNat ∨ g.nextLen rd.blob_page.toNat = 0
++    rw [hbp]
++    exact h.edge hemp hx
+ 
+ /-- What `ensure n` returns for a replay at position `pos` and leaves as replay `r'`. -/
+ def EnsureResult (g : Geom) (v : Bytes) (pos : Nat) (n : Usize) (r' : Replay Blob)
+diff --git a/verification/lean/Commonware/Proofs/PagedReadReplay.lean b/verification/lean/Commonware/Proofs/PagedReadReplay.lean
+index 720073babc..7ca29d6a02 100644
+--- a/verification/lean/Commonware/Proofs/PagedReadReplay.lean
++++ b/verification/lean/Commonware/Proofs/PagedReadReplay.lean
+@@ -151,7 +151,7 @@ section state
+ theorem batch_state (g : Geom) (v : Array U8) {bp m : Nat} (st : BufferState)
+     (hbuf : img st.buffer = v.extract (bp * g.pps) ((bp + m) * g.pps))
+     (hn : st.num_pages.val.toNat = m) (hl : st.last_page_len.val.toNat = g.ps) (hm : 0 < m)
+-    (hin : (bp + m) * g.pps ≤ v.size) (hsmall : m * g.pps < 2 ^ 64) :
++    (hin : (bp + m) * g.pps ≤ v.size) (hsmall : m * g.pps < 2 ^ 64) (hps : 0 < g.ps) :
+     BufOk img g.pps g.ps st ∧ bufList img g.pps g.ps st = g.pages v bp m := by
+   have hin' : bp * g.pps + m * g.pps ≤ v.size := by
+     rw [← Nat.add_mul]
+@@ -160,11 +160,13 @@ theorem batch_state (g : Geom) (v : Array U8) {bp m : Nat} (st : BufferState)
+     rw [hbuf, Array.size_extract, Nat.add_mul]
+     omega
+   have hpps : g.ps ≤ g.pps := Nat.le_add_right _ _
+-  refine ⟨⟨by omega, hpps, ?_, by omega⟩, ?_⟩
++  refine ⟨⟨by omega, hpps, ?_, by omega, fun i _ => ?_⟩, ?_⟩
+   · rw [hn, hl, hsize]
+     obtain ⟨k, rfl⟩ : ∃ k, m = k + 1 := ⟨m - 1, by omega⟩
+     rw [Nat.add_sub_cancel, Nat.succ_mul]
+     omega
++  · unfold pageLen
++    split <;> omega
+   · have hlen : ∀ i, pageLen g.ps st i = g.ps := by
+       intro i
+       unfold pageLen
+@@ -187,9 +189,13 @@ theorem batch_state (g : Geom) (v : Array U8) {bp m : Nat} (st : BufferState)
+ /-- The frozen tail as `fill` hands it out: one page without a checksum record. -/
+ theorem tail_state (pps ps : Nat) (st : BufferState) (hpps : ps ≤ pps)
+     (hn : st.num_pages.val.toNat = 1) (hl : st.last_page_len.val.toNat = (img st.buffer).size)
+-    (hsmall : (img st.buffer).size < 2 ^ 64) :
++    (hsmall : (img st.buffer).size < 2 ^ 64) (hpos : 0 < (img st.buffer).size) :
+     BufOk img pps ps st ∧ bufList img pps ps st = (img st.buffer).toList := by
+-  refine ⟨⟨by omega, hpps, by rw [hn, hl]; omega, hsmall⟩, ?_⟩
++  refine ⟨⟨by omega, hpps, by rw [hn, hl]; omega, hsmall, fun i hi => ?_⟩, ?_⟩
++  · unfold pageLen
++    rw [hn] at hi ⊢
++    rw [if_pos (by omega), hl]
++    exact hpos
+   unfold bufList tailFrom
+   rw [hn]
+   show pageList img pps ps st 0 ++ pagesList img pps ps st 1 0 = _
+@@ -250,6 +256,9 @@ The invariant of a replay over a blob that shows `v`, with its next unread byte
+ - `bytes`: the buffer holds exactly the content from `pos` on.
+ - `valid`: every buffered stored page passed validation in full.
+ - `done`: an exhausted replay has buffered everything that is left of the blob.
++- `front`: with a batch buffered the cursor stands before an unread byte of its page.
++- `edge`: with nothing buffered and the replay not exhausted, the seek offset lies inside the
++  next page, or no page is left.
+ -/
+ structure ReplayAt (img : Img) (g : Geom) (v : Array U8) (r : Replay B) (pos : Nat) : Prop where
+   reader : ReaderOk img g r.reader
+@@ -265,13 +274,17 @@ structure ReplayAt (img : Img) (g : Geom) (v : Array U8) (r : Replay B) (pos : N
+   bytes : stream img r.buffer = ((g.content v).drop pos).take r.buffer.remaining.val.toNat
+   valid : ∀ p, pos / g.ps ≤ p → p < r.reader.blob_page.toNat → p < g.full → PageFull g v p
+   done : r.exhausted = true → r.buffer.remaining.val.toNat = g.total - pos
++  front : FrontOk r.buffer
++  edge : items r.buffer.buffers = [] → r.exhausted = false →
++    r.buffer.offset_in_page.val.toNat < g.nextLen r.reader.blob_page.toNat ∨
++      g.nextLen r.reader.blob_page.toNat = 0
+ 
+ /-- A fresh replay is at position 0 with nothing buffered. -/
+ theorem replayAt_new (g : Geom) (v : Array U8) (rd : PageReader B) (h : ReaderOk img g rd)
+     (h0 : rd.blob_page = 0) :
+     ReplayAt img g v
+       ⟨rd, ⟨rd.physical_page_size, rd.page_size, deque [], 0, 0, 0⟩, false⟩ 0 := by
+-  refine ⟨h, inv_empty _ _ _, rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩
++  refine ⟨h, inv_empty _ _ _, rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+   · simp [h0]
+   · intro _
+     simp [h0, Geom.reach]
+@@ -282,6 +295,12 @@ theorem replayAt_new (g : Geom) (v : Array U8) (rd : PageReader B) (h : ReaderOk
+     simp [h0] at hp
+   · intro hx
+     cases hx
++  · intro b rest hb
++    simp at hb
++  · intro _ _
++    dsimp only
++    simp only [usize_zero_n]
++    omega
+ 
+ 
+ /-- The pages below `g.full` end inside the content. -/
+@@ -375,7 +394,7 @@ theorem replayAt_seek {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+   rw [hr.ps_eq]
+   refine ⟨⟨hr.ps_pos, hr.ps_lt, hr.ps_eq, hr.pps_eq, hr.pbs_eq, hr.lbs_eq, hr.tail_lt,
+     hr.partial_eq, hr.batch, hr.room, rfl, physEnd_full hr⟩, inv_empty _ _ _, h.buf_pps,
+-    h.buf_ps, ?_, ?_, ?_, ?_, ?_, ?_⟩
++    h.buf_ps, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+   · show (offset.toNat / g.ps).toUInt64.toNat ≤ g.maxPage
+     rw [ebp]
+     unfold Geom.maxPage
+@@ -408,6 +427,24 @@ theorem replayAt_seek {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     show (0 : Usize).val.toNat = g.total - offset.toNat
+     simp only [usize_zero_n]
+     omega
++  · intro b rest hb
++    simp at hb
++  · intro _ hx
++    have hlt' : ¬ r.reader.logical_blob_size.toNat ≤ offset.toNat := of_decide_eq_false hx
++    rw [hr.lbs_eq] at hlt'
++    show (usz (offset.toNat % g.ps)).val.toNat < g.nextLen (offset.toNat / g.ps).toUInt64.toNat ∨
++      g.nextLen (offset.toNat / g.ps).toUInt64.toNat = 0
++    rw [ebp, eoff]
++    left
++    unfold Geom.nextLen
++    split
++    · omega
++    · rename_i hnl
++      have hfull : offset.toNat / g.ps = g.full := by omega
++      rw [ite_eq_left hfull]
++      unfold Geom.total at hlt'
++      rw [hfull] at hc hd
++      omega
+ 
+ 
+ /-- The buffered bytes of a replay are inside the content. -/
+@@ -453,7 +490,7 @@ theorem ReplayAt.congr {img' : Img} {g : Geom} {v : Array U8} {r : Replay B} {po
+     (he : ∀ s ∈ items r.buffer.buffers, img' s.buffer = img s.buffer) :
+     ReplayAt img' g v r pos :=
+   ⟨h.reader.congr hp, h.buf.congr he, h.buf_pps, h.buf_ps, h.bp_le, h.place_empty,
+-    h.place_full, by rw [stream_congr he]; exact h.bytes, h.valid, h.done⟩
++    h.place_full, by rw [stream_congr he]; exact h.bytes, h.valid, h.done, h.front, h.edge⟩
+ 
+ /--
+ `bytes::Buf::advance` on a replay in a world `w`, for a count within what is buffered: the
+@@ -481,12 +518,12 @@ theorem wp_replay_advance {w : World} {hs : List Buf.Handle} {g : Geom} {v : Arr
+     _ w
+   rw [wp_bind]
+   rw [replayHandles, List.append_assoc] at hb
+-  refine wp_mono (advance_world r.buffer cnt h.buf hb) ?_ id (fun _ => id) id
+-  rintro ⟨u, b'⟩ w' ⟨⟨hbw, huw, hstw, -⟩, hinv, hstream, hpps, hps, hE, hStay⟩
++  refine wp_mono (advance_world r.buffer cnt h.buf h.front hb) ?_ id (fun _ => id) id
++  rintro ⟨u, b'⟩ w' ⟨⟨hbw, huw, hstw, -⟩, hinv, hstream, hpps, hps, hE, hStay, hfr⟩
+   have hstw : Buf.Stays (Buf.foot w (replayHandles r)) w w' := hstw.mono
+     (Buf.foot_mono fun x hx => by rw [replayHandles]; exact List.mem_append_left _ hx)
+   simp only [Post.bind_ok, wp_pure]
+-  simp only at hinv hstream hpps hps hE hStay
++  simp only at hinv hstream hpps hps hE hStay hfr
+   have hcount := h.buf.count
+   have hrem' : b'.remaining.val.toNat = r.buffer.remaining.val.toNat - cnt.val.toNat := by
+     rw [hinv.count, hstream, List.length_drop, ← hcount]
+@@ -498,7 +535,7 @@ theorem wp_replay_advance {w : World} {hs : List Buf.Handle} {g : Geom} {v : Arr
+       hbytes, ?_, fun hx => by
+         show b'.remaining.val.toNat = g.total - (pos + cnt.val.toNat)
+         have := h.done hx
+-        omega⟩
++        omega, hfr, ?_⟩
+     · intro he
+       show pos + cnt.val.toNat = g.reach r.reader.blob_page.toNat + b'.offset_in_page.val.toNat ∧
+         b'.offset_in_page.val.toNat ≤ g.nextLen r.reader.blob_page.toNat
+@@ -526,6 +563,14 @@ theorem wp_replay_advance {w : World} {hs : List Buf.Handle} {g : Geom} {v : Arr
+       omega
+     · intro p hp1 hp2 hp3
+       exact h.valid p (Nat.le_trans (Nat.div_le_div_right (Nat.le_add_right _ _)) hp1) hp2 hp3
++    · intro he hx
++      show b'.offset_in_page.val.toNat < g.nextLen r.reader.blob_page.toNat ∨
++        g.nextLen r.reader.blob_page.toNat = 0
++      rcases hE he with h0 | ⟨hemp, h1⟩
++      · rw [h0]
++        omega
++      · rw [h1]
++        exact h.edge hemp hx
+   have hW : Buf.Bufs w' (replayHandles { r with buffer := b' } ++ hs) ∧
+       Buf.Unmoved (replayHandles { r with buffer := b' } ++ hs) w w' := by
+     simp only [replayHandles, List.append_assoc]
+@@ -533,6 +578,17 @@ theorem wp_replay_advance {w : World} {hs : List Buf.Handle} {g : Geom} {v : Arr
+   have he := replay_agree hW.2
+   exact ⟨hW.1, hW.2, hstw, hat.congr he.1 he.2, hrem', trivial, trivial⟩
+ 
++/-- A push behind a buffered batch leaves the cursor where it stands. -/
++theorem front_pushed {rb : ReplayBuf} {st : BufferState} {n : Usize} (h : FrontOk rb)
++    (hne : items rb.buffers ≠ []) : FrontOk (pushed rb st n) := by
++  intro b rest hb
++  cases hq : items rb.buffers with
++  | nil => exact absurd hq hne
++  | cons x xs =>
++    simp only [pushed, items_deque, hq, List.cons_append, List.cons.injEq] at hb
++    obtain ⟨rfl, -⟩ := hb
++    exact h _ _ hq
++
+ /-- The unread bytes of a batch whose first `off` bytes are skipped. -/
+ theorem headList_drop {pps ps : Nat} {b : BufferState} (h : BufOk img pps ps b) {off : Nat}
+     (ho : off ≤ pageLen ps b 0) :
+@@ -579,7 +635,7 @@ theorem replayAt_push_batch {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     omega
+   have htot : g.total < 2 ^ 64 := by rw [← hr.lbs_eq]; exact hlbs
+   have htot' : g.full * g.ps ≤ g.total := Nat.le_add_right _ _
+-  obtain ⟨hok, hlist⟩ := batch_state g v st hbuf hn hl hm hin (by omega)
++  obtain ⟨hok, hlist⟩ := batch_state g v st hbuf hn hl hm hin (by omega) hr.ps_pos
+   have hreach := g.reach_of_le (Nat.le_trans (Nat.le_add_right _ m) hfull)
+   have hreach' := g.reach_of_le hfull
+   have hremle := h.remaining_le
+@@ -605,7 +661,7 @@ theorem replayAt_push_batch {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+       (by rw [hbpps, hbps, hlist, Geom.pages_length, hnb])
+       (fun _ => by rw [hbps, hpl]; omega) hfit
+     refine ⟨push_eq r.buffer st n hfit, hrd, hinv, h.buf_pps.trans hpps.symm,
+-      h.buf_ps.trans hps.symm, ?_, ?_, ?_, ?_, ?_, ?_⟩
++      h.buf_ps.trans hps.symm, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+     · rw [hbp]; unfold Geom.maxPage; omega
+     · intro he
+       simp [pushed] at he
+@@ -630,6 +686,22 @@ theorem replayAt_push_batch {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     · intro hx
+       rw [hex] at hx
+       cases hx
++    · intro b rest hb
++      simp only [pushed, items_deque, hemp, List.nil_append, List.cons.injEq] at hb
++      obtain ⟨rfl, -⟩ := hb
++      have hc0 : r.buffer.current_page.val.toNat = 0 := by
++        have := h.buf.cursor
++        rw [hemp] at this
++        exact this
++      show r.buffer.offset_in_page.val.toNat <
++        pageLen r.buffer.page_size.val.toNat st r.buffer.current_page.val.toNat
++      rw [hc0, hbps, hpl]
++      have := h.edge hemp hex
++      rw [hnl] at this
++      have := hr.ps_pos
++      omega
++    · intro he
++      simp [pushed] at he
+   · have hfullp := h.place_full hemp
+     have hskip : pushSkip r.buffer = 0 := by
+       unfold pushSkip
+@@ -645,7 +717,7 @@ theorem replayAt_push_batch {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     obtain ⟨hinv, hstr⟩ := push_inv r.buffer st n h.buf (by rw [hbpps, hbps]; exact hok)
+       (by rw [hbpps, hbps, hlist, Geom.pages_length, hnb]) (fun he => absurd he hemp) hfit
+     refine ⟨push_eq r.buffer st n hfit, hrd, hinv, h.buf_pps.trans hpps.symm,
+-      h.buf_ps.trans hps.symm, ?_, ?_, ?_, ?_, ?_, ?_⟩
++      h.buf_ps.trans hps.symm, ?_, ?_, ?_, ?_, ?_, ?_, front_pushed h.front hemp, ?_⟩
+     · rw [hbp]; unfold Geom.maxPage; omega
+     · intro he
+       simp [pushed] at he
+@@ -670,6 +742,8 @@ theorem replayAt_push_batch {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     · intro hx
+       rw [hex] at hx
+       cases hx
++    · intro he
++      simp [pushed] at he
+ 
+ 
+ /--
+@@ -696,8 +770,9 @@ theorem replayAt_push_tail {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+   have hsize : (img st.buffer).size = g.tail.length := by
+     rw [← hbuf, Array.length_toList]
+   have htotal : g.total = g.full * g.ps + g.tail.length := rfl
++  have htl0 : g.tail.length ≠ 0 := fun h0 => hne (List.eq_nil_of_length_eq_zero h0)
+   obtain ⟨hok, hlist⟩ := tail_state g.pps g.ps st (Nat.le_add_right _ _) hn (by rw [hl, hsize])
+-    (by omega)
++    (by omega) (by rw [hsize]; omega)
+   rw [hbuf] at hlist
+   have hreach : g.reach r.reader.blob_page.toNat = g.full * g.ps := by
+     rw [hat]; exact g.reach_of_le (Nat.le_refl _)
+@@ -726,7 +801,7 @@ theorem replayAt_push_tail {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     obtain ⟨hinv, hstr⟩ := push_inv r.buffer st n h.buf (by rw [hbpps, hbps]; exact hok)
+       (by rw [hbpps, hbps, hlist, hnb]) (fun _ => by rw [hbps, hpl]; exact hoff) hfit
+     refine ⟨push_eq r.buffer st n hfit, hrd, hinv, h.buf_pps.trans hpps.symm,
+-      h.buf_ps.trans hps.symm, ?_, ?_, ?_, ?_, ?_, ?_⟩
++      h.buf_ps.trans hps.symm, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+     · rw [hbp]; unfold Geom.maxPage; rw [ite_eq_right hne]; exact Nat.le_refl _
+     · intro he
+       simp [pushed] at he
+@@ -748,6 +823,21 @@ theorem replayAt_push_tail {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     · intro hx
+       rw [hex] at hx
+       cases hx
++    · intro b rest hb
++      simp only [pushed, items_deque, hemp, List.nil_append, List.cons.injEq] at hb
++      obtain ⟨rfl, -⟩ := hb
++      have hc0 : r.buffer.current_page.val.toNat = 0 := by
++        have := h.buf.cursor
++        rw [hemp] at this
++        exact this
++      show r.buffer.offset_in_page.val.toNat <
++        pageLen r.buffer.page_size.val.toNat st r.buffer.current_page.val.toNat
++      rw [hc0, hbps, hpl]
++      have := h.edge hemp hex
++      rw [hnl] at this
++      omega
++    · intro he
++      simp [pushed] at he
+   · have hfullp := h.place_full hemp
+     have hskip : pushSkip r.buffer = 0 := by
+       unfold pushSkip
+@@ -763,7 +853,7 @@ theorem replayAt_push_tail {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     obtain ⟨hinv, hstr⟩ := push_inv r.buffer st n h.buf (by rw [hbpps, hbps]; exact hok)
+       (by rw [hbpps, hbps, hlist, hnb]) (fun he => absurd he hemp) hfit
+     refine ⟨push_eq r.buffer st n hfit, hrd, hinv, h.buf_pps.trans hpps.symm,
+-      h.buf_ps.trans hps.symm, ?_, ?_, ?_, ?_, ?_, ?_⟩
++      h.buf_ps.trans hps.symm, ?_, ?_, ?_, ?_, ?_, ?_, front_pushed h.front hemp, ?_⟩
+     · rw [hbp]; unfold Geom.maxPage; rw [ite_eq_right hne]; exact Nat.le_refl _
+     · intro he
+       simp [pushed] at he
+@@ -791,6 +881,8 @@ theorem replayAt_push_tail {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     · intro hx
+       rw [hex] at hx
+       cases hx
++    · intro he
++      simp [pushed] at he
+ 
+ 
+ /--
+@@ -839,7 +931,7 @@ theorem replayAt_exhaust {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+     (h : ReplayAt img g v r pos) (hd : g.total ≤ r.reader.blob_page.toNat * g.ps) :
+     ReplayAt img g v { r with exhausted := true } pos :=
+   ⟨h.reader, h.buf, h.buf_pps, h.buf_ps, h.bp_le, h.place_empty, h.place_full, h.bytes, h.valid,
+-    fun _ => h.remaining_of_taken hd⟩
++    fun _ => h.remaining_of_taken hd, h.front, fun _ hx => Bool.noConfusion hx⟩
+ 
+ /-- An exhausted replay has buffered everything that is left of the blob. -/
+ theorem ReplayAt.exhausted_all {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+@@ -877,6 +969,12 @@ theorem replay_chunk_prefix {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
+   rw [← h.bytes]
+   exact chunkOf_prefix r.buffer h.buf.toShape
+ 
++/-- The chunk of a replay that buffers a byte holds a byte. -/
++theorem replay_chunk_size_pos {g : Geom} {v : Array U8} {r : Replay B} {pos : Nat}
++    (h : ReplayAt img g v r pos) (hr : 0 < r.buffer.remaining.val.toNat) :
++    0 < (chunkOf img r.buffer).size :=
++  chunkOf_size_pos r.buffer h.buf h.front hr
++
+ end inv
+ 
+ end Commonware.Proofs.PagedRead
+diff --git a/verification/lean/Commonware/Proofs/PagedReplayReal.lean b/verification/lean/Commonware/Proofs/PagedReplayReal.lean
+index ab854673bb..fad9c3a638 100644
+--- a/verification/lean/Commonware/Proofs/PagedReplayReal.lean
++++ b/verification/lean/Commonware/Proofs/PagedReplayReal.lean
+@@ -230,19 +230,21 @@ theorem replayRemaining_clause (q : ReplayView) (r : Replay Blob) (w : World)
+   obtain ⟨-, -, -, -, -, hn, -⟩ := h
+   exact ⟨_, PagedRead.replay_remaining_eq r, hn⟩
+ 
+-/-- `bytes::Buf::chunk` returns a prefix of the buffered bytes of the view. -/
++/-- `bytes::Buf::chunk` returns a prefix of the buffered bytes of the view, a byte of them when
++it buffers one. -/
+ theorem replayChunk_clause (q : ReplayView) (r : Replay Blob) (w : World)
+     (h : RealRRep q r w) :
+     wp (realOps.replayChunk r)
+       { ok := fun c w' => w' = w ∧
+-          c.toList <+: (q.bytes.extract q.pos (q.pos + q.buffered)).toList } w := by
++          c.toList <+: (q.bytes.extract q.pos (q.pos + q.buffered)).toList ∧
++          (0 < q.buffered → 0 < c.size) } w := by
+   obtain ⟨g, v, hat, hc, -, hn, -, hb, -⟩ := h
+   have hb' : Buf.Bufs w (replayHandles r ++ []) := by rw [List.append_nil]; exact hb
+   refine wp_mono (PagedRead.wp_replay_chunk hat hb') ?_ id (fun _ h => h) id
+   rintro c w' ⟨rfl, rfl⟩
+   obtain ⟨rest, hrest⟩ := PagedRead.replay_chunk_prefix hat
+-  refine ⟨rfl, rest, ?_⟩
+   simp only [Replay.bufferedN] at hn
++  refine ⟨rfl, ⟨rest, ?_⟩, fun hpos => PagedRead.replay_chunk_size_pos hat (by omega)⟩
+   rw [← hn, ← hrest, hc, Array.toList_extract]
+   simp [List.extract]
+ 

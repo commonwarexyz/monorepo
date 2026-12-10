@@ -1,0 +1,15 @@
+# refactor: swap the fields cursor and next_version of State (storage/src/metadata/storage.rs)
+diff --git a/storage/src/metadata/storage.rs b/storage/src/metadata/storage.rs
+index 57eed9622..3637e775b 100644
+--- a/storage/src/metadata/storage.rs
++++ b/storage/src/metadata/storage.rs
+@@ -62,8 +62,8 @@ impl<B: Blob, K: Span> Wrapper<B, K> {
+ 
+ /// State used during [Metadata::sync] operations.
+ struct State<B: Blob, K: Span> {
+-    cursor: usize,
+     next_version: u64,
++    cursor: usize,
+     key_order_changed: u64,
+     blobs: [Wrapper<B, K>; 2],
+     /// The completion of the last started sync, until observed.

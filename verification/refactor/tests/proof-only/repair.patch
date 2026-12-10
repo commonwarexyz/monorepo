@@ -1,0 +1,13 @@
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealClauses.lean b/verification/lean/Commonware/Proofs/MetadataRealClauses.lean
+index 533811de0..874591fd0 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealClauses.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealClauses.lean
+@@ -74,7 +74,7 @@ theorem small_of_fits {s : Store} {cb : Copies} (hv : ValidAt s._0 cb)
+     exact Option.some_ne_none v
+   have := List.Nodup.length_le_of_subset hnd hsub
+   simp only [List.length_map] at this
+-  exact Nat.le_trans this hlen
++  exact Nat.le_trans this (Nat.le_trans hlen (Nat.le_refl _))
+ 
+ /-- A crash state of a new run on a crash state `d` shows the bytes of `d`. -/
+ theorem bytesAt_reboot {w0 : World} {d : Disk} (hc : crashStates w0 d) (tape : Nat → Nat)

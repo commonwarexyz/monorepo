@@ -1,0 +1,1 @@
+opaque = ["lean_rpitit_default::Src | test: a generated class", "lean_rpitit_default::Src::* | test: its default bodies are another crate's"]

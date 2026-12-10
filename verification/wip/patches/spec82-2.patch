@@ -1,0 +1,155 @@
+diff --git a/verification/lean/Commonware/Proofs/JournalRealInitO3.lean b/verification/lean/Commonware/Proofs/JournalRealInitO3.lean
+index 5c7fbbd11..f06c099d6 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealInitO3.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealInitO3.lean
+@@ -132,7 +132,10 @@ theorem keepsS_of_metaE
+   refine
+     { wf := hwf
+       legacy := hn.1
+-      only := by rw [hlo]; exact nil_or_single (FixedJournal.R3Open.names_nodup hwf.names _) hn.2
++      only := by
++        rw [hlo]
++        exact (nil_or_single (FixedJournal.R3Open.names_nodup hwf.names _) hn.2).imp_left
++          fun h => ⟨h, rfl⟩
+       lo_lt := by rw [hlo]; decide
+       room := fun i f hf hfn => ?_
+       vroom := fun i hi => ?_
+diff --git a/verification/lean/Commonware/Proofs/JournalRealInitScope.lean b/verification/lean/Commonware/Proofs/JournalRealInitScope.lean
+index f425beee9..9d557108a 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealInitScope.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealInitScope.lean
+@@ -215,7 +215,8 @@ theorem init_empty_clauseS [LawProof.OwnerDropsRun RawBytes.callerOwners]
+         show NamesS (A := A) cfg (loOf cfg s._0.bounds.start.toNat) e
+         rw [hlo]
+         obtain ⟨h1, h2⟩ := hnames e he
+-        exact ⟨h1, nil_or_single (FixedJournal.R3Open.names_nodup (hwf e he).names _) h2⟩
++        exact ⟨h1, (nil_or_single (FixedJournal.R3Open.names_nodup (hwf e he).names _)
++          h2).imp_left fun h => ⟨h, rfl⟩⟩
+       · -- The store holds the watermark that recovery staged.
+         show WmS cfg (loOf cfg s._0.bounds.start.toNat) e
+         rw [hlo]
+diff --git a/verification/lean/Commonware/Proofs/JournalRealOpenKeeps.lean b/verification/lean/Commonware/Proofs/JournalRealOpenKeeps.lean
+index e53e840ff..c4f418d8b 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealOpenKeeps.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealOpenKeeps.lean
+@@ -116,7 +116,8 @@ meets the fact. Outcomes: those of `init_safe`, and the claim covers every visit
+ every outcome.
+ -/
+ theorem init_copies_v {Q : Disk → Prop} (ctx : Storage)
+-    (cfg : commonware_storage.metadata.Config Unit) (w : World) (ho : Openable cfg.partition w) (hQ : CopiesStable cfg.partition Q)
++    (cfg : commonware_storage.metadata.Config Unit) (w : World) (ho : Openable cfg.partition w)
++    (hQ : CopiesStable cfg.partition Q)
+     (hs0 : CrashSafe Q w) :
+     wpv (SafeAt fun d => Q d ∨ StopBad cfg.partition w d)
+       (commonware_storage.metadata.storage.Metadata.init.closure_0 (K := U64) (V := V64) ctx cfg)
+@@ -163,7 +164,7 @@ theorem metaJ_stable (cfg : JCfg) (lo : Nat) (b : U64) :
+ /-- The blob part of `KeepsS` on disk `d`: no blob in `{p}-blobs` but blob `lo`, which has room
+ for one more page, the positions `x` and `b` backed, and no position above `m` backed. -/
+ structure BlobsJ (cfg : JCfg) (lo m : Nat) (x b : U64) (d : Disk) : Prop where
+-  only : d.names (blobsName cfg.partition) = [] ∨
++  only : d.names (blobsName cfg.partition) = [] ∧ lo = 0 ∨
+     d.names (blobsName cfg.partition) = [(geomOf (A := A) cfg).key lo]
+   room : ∀ (j : Nat) (f : File), d.files[j]? = some f →
+     f.name = some ⟨blobsName cfg.partition, (geomOf (A := A) cfg).key lo⟩ →
+diff --git a/verification/lean/Commonware/Proofs/JournalRealScope.lean b/verification/lean/Commonware/Proofs/JournalRealScope.lean
+index 8df7f103a..c88564313 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealScope.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealScope.lean
+@@ -14,7 +14,8 @@ items `p .. k` and holds none at or above `m`. The recovery theorems at the gene
+  field    what the disk holds                          what recovery takes of it
+  wf       a well-formed disk                           the reopen of the store (StoreD.wf)
+  legacy   no blob in the partition {p}                 OpenBytes.legacy_empty
+- only     no blob in {p}-blobs but blob lo             OpenBytes.names, lo_linked, pf
++ only     blob lo alone in {p}-blobs, or no blob      OpenBytes.names, lo_linked, pf;
++          there and lo = 0                             a reopen of no blob starts at 0
+  room     blob lo leaves room for one more page        OpenBytes.room: the open of the tail
+           below the largest file size                  writer can write a page
+  vroom    the version of each copy of the store        StoreD.room at four commits: the open
+@@ -45,6 +46,11 @@ What the scope leaves out, each with its least member:
+ - a blob in the legacy partition `{p}` (`Partition::select`, blobs.rs).
+ - a second blob in `{p}-blobs`: an append that fills blob `lo`, out of the scope of
+   `AppendFits`.
++- no blob in `{p}-blobs` with `lo` past blob 0 (`only`). A reopen of it finds no blob, so
++  recovery starts at position 0 and returns a journal of no item (`init_runs_real`): the items
++  a disk keeps from such a boundary would reopen to none. Its least member: the empty storage
++  with `p`, `k` and `m` the items per blob. The journal does not write it: a prune keeps a
++  durable blob at the new boundary before it removes the blobs below it (`repair_to`, fixed.rs).
+ - a bound `m` at or past the end of blob `lo` (`m_lt`). Without it the scope holds a disk whose
+   reopen leaves it: blob `lo` full of items in pages that pass the check, and no later blob.
+   Recovery ends there, so `publish` makes blob `lo + 1` the tail and `Writable::recover`
+@@ -105,7 +111,7 @@ blob is `lo`, and holds no item above `m` (the table of the module). -/
+ structure ScopeJ (cfg : JCfg) (lo m : Nat) (d : Disk) : Prop where
+   wf : d.WellFormed
+   legacy : d.names cfg.partition = []
+-  only : d.names (blobsName cfg.partition) = [] ∨
++  only : d.names (blobsName cfg.partition) = [] ∧ lo = 0 ∨
+     d.names (blobsName cfg.partition) = [(geomOf (A := A) cfg).key lo]
+   lo_lt : lo < 2 ^ 64
+   room : ∀ (j : Nat) (f : File), d.files[j]? = some f →
+@@ -153,7 +159,7 @@ theorem ScopeJ.linked_lo {cfg : JCfg} {lo m : Nat} {d : Disk} (h : ScopeJ (A :=
+     have hpart : (R3R.nmOf (geomOf (A := A) cfg) k).partition = blobsName cfg.partition := rfl
+     rw [hpart] at hm
+     rcases h.only with h0 | h1
+-    · rw [h0] at hm
++    · rw [h0.1] at hm
+       cases hm
+     · rw [h1, List.mem_singleton] at hm
+       have hk : Recover.blobKey k.toNat.toUInt64 = Recover.blobKey lo.toUInt64 := hm
+@@ -273,7 +279,7 @@ theorem reopen_premises
+   · show (d.reboot.names (blobsName cfg.partition)).length < 2 ^ 56
+     rw [names_reboot]
+     rcases hs.only with h0 | h1
+-    · rw [h0]; simp
++    · rw [h0.1]; simp
+     · rw [h1]; simp
+   · obtain ⟨g, -, rfl, -, hl, ht⟩ := reboot_file hd hf
+     exact ⟨hl, ht⟩
+@@ -374,7 +380,7 @@ theorem keepsS_empty
+   refine
+     { wf := Disk.WellFormed.empty
+       legacy := hnames _
+-      only := .inl (hnames _)
++      only := .inl ⟨hnames _, hlo⟩
+       lo_lt := by rw [hlo]; decide
+       room := fun j f hj _ => by simp [hf] at hj
+       vroom := fun i _ => by
+diff --git a/verification/lean/Commonware/Proofs/JournalRealScopeRest.lean b/verification/lean/Commonware/Proofs/JournalRealScopeRest.lean
+index 083b3ffea..263a9eed6 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealScopeRest.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealScopeRest.lean
+@@ -37,10 +37,11 @@ variable {A : Type} [commonware_codec.codec.FixedSize A]
+ 
+ /-! ## The facts of a disk -/
+ 
+-/-- No blob in the legacy partition `{p}`, and at most blob `lo` in `{p}-blobs`. -/
++/-- No blob in the legacy partition `{p}`, and blob `lo` alone in `{p}-blobs`, or no blob there
++when `lo` is blob 0 (`ScopeJ.only`). -/
+ def NamesS (cfg : JCfg) (lo : Nat) (d : Disk) : Prop :=
+   d.names cfg.partition = [] ∧
+-    (d.names (blobsName cfg.partition) = [] ∨
++    (d.names (blobsName cfg.partition) = [] ∧ lo = 0 ∨
+       d.names (blobsName cfg.partition) = [(geomOf (A := A) cfg).key lo])
+ 
+ /-- The checkpoint store holds a watermark, 0 or at least the first position of blob `lo`. -/
+diff --git a/verification/lean/Commonware/Proofs/JournalRealScopeWalk.lean b/verification/lean/Commonware/Proofs/JournalRealScopeWalk.lean
+index e4b7c2c5b..532b0e40b 100644
+--- a/verification/lean/Commonware/Proofs/JournalRealScopeWalk.lean
++++ b/verification/lean/Commonware/Proofs/JournalRealScopeWalk.lean
+@@ -530,7 +530,7 @@ theorem sync_innerS [LawProof.OwnerDropsRun RawBytes.callerOwners]
+     (fun d d' hS h1 => by simp only at h1 ⊢; rw [← hS.names]; exact h1)
+     (fun d hd => (hs.names d hd).1)
+   have hN2 := sync_names j k hr (q := blobsName a.cfg.partition) hr.part
+-    (I := fun d => d.names (blobsName a.cfg.partition) = [] ∨
++    (I := fun d => d.names (blobsName a.cfg.partition) = [] ∧ loOf a.cfg a.start = 0 ∨
+       d.names (blobsName a.cfg.partition) = [(geomOf (A := A) a.cfg).key (loOf a.cfg a.start)])
+     (fun d d' hn h1 => by simp only at h1 ⊢; rw [← hn]; exact h1)
+     (fun d d' hS h1 => by simp only at h1 ⊢; rw [← hS.names]; exact h1)
+@@ -543,7 +543,7 @@ theorem sync_innerS [LawProof.OwnerDropsRun RawBytes.callerOwners]
+   have hall := (hU.2.and (hm.2.and (hN1.and (hN2.and (hV.and hR))))).mono (V' := fun v =>
+       SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJX a j w d)) v ∧
+       SafeAt (fun d => d.names a.cfg.partition = []) v ∧
+-      SafeAt (fun d => d.names (blobsName a.cfg.partition) = [] ∨
++      SafeAt (fun d => d.names (blobsName a.cfg.partition) = [] ∧ loOf a.cfg a.start = 0 ∨
+         d.names (blobsName a.cfg.partition) =
+           [(geomOf (A := A) a.cfg).key (loOf a.cfg a.start)]) v ∧
+       SafeAt (RoomJ (geomOf (A := A) a.cfg) (loOf a.cfg a.start) j.blobs (roomB a.cfg)) v)

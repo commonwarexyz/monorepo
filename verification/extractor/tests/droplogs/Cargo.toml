@@ -1,0 +1,11 @@
+# The Rust side of the drop-log cases of tests/run.sh (gen_cases rdx_*): cargo test runs each
+# case, its future dropped before its first poll, polled once and dropped, or run to its end,
+# and checks the log of its destructors. lean/NAME.lean states the same logs of the generated
+# Lean, which Lean evaluates.
+[package]
+name = "droplogs"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]

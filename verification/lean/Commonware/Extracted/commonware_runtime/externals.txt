@@ -1,0 +1,529 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+# Items referenced by the extracted code that are not extracted.
+# Each needs a hand-written model with this Lean name.
+Commonware.Core.Builtin.cloneCopy	helper: the builtin impl Clone for a closure whose captured values are all Copy, a fn item or a fn pointer, which copies the value (Core/BuiltinImpls.lean)
+Commonware.Core.Builtin.cloneProd	helper: the builtin impl Clone for (A, B), which clones A and then B (Core/BuiltinImpls.lean)
+Commonware.RawBytes.BytesMut.put'lend	helper: the model of a trait method at a type with rows, which uses up a handle and returns its final state, bytes::BufMut::put
+Commonware.Std.Arc.instClone	helper: the counted model of impl Clone for Arc<T, A>. A counted Rc<T, A> is the same Lean type, with an impl Clone of its own
+Commonware.Std.FnSt.run	helper: a call of a callable with state (DESIGN.md 4.4)
+Commonware.Std.FnSt.run'	helper: a call of a callable with state (DESIGN.md 4.4)
+Commonware.Std.Lends.lends	helper: what a handle leaves in the place it borrows (DESIGN.md 4.4)
+Commonware.Std.instDefaultArcWeak	helper: the hand models of impl Default for Weak<T>, Weak::new(), of the plain and of the counted Arc (Std/Arc.lean). The head of the plain one names the global allocator, which the impl's head leaves to a parameter
+ahash.hash_map.AHashMap	type ahash::AHashMap
+ahash.hash_map.AHashMap_RandomState.new	fn ahash::AHashMap::<K, V>::new: fn() -> ahash::AHashMap<K, V>
+ahash.random_state.RandomState	type ahash::RandomState
+alloc.alloc.Global	type std::alloc::Global
+alloc.boxed.Box_Global.new	fn std::boxed::Box::<T>::new: fn(T) -> std::boxed::Box<T>
+alloc.collections.vec_deque.VecDeque	type std::collections::VecDeque
+alloc.collections.vec_deque.VecDeque.back	fn std::collections::VecDeque::<T, A>::back: for<'a> fn(&'a std::collections::VecDeque<T, A>) -> std::option::Option<&'a T>
+alloc.collections.vec_deque.VecDeque.clear	fn std::collections::VecDeque::<T, A>::clear: for<'a> fn(&'a mut std::collections::VecDeque<T, A>)
+alloc.collections.vec_deque.VecDeque.front	fn std::collections::VecDeque::<T, A>::front: for<'a> fn(&'a std::collections::VecDeque<T, A>) -> std::option::Option<&'a T>
+alloc.collections.vec_deque.VecDeque.front_mut	fn std::collections::VecDeque::<T, A>::front_mut: for<'a> fn(&'a mut std::collections::VecDeque<T, A>) -> std::option::Option<&'a mut T>
+alloc.collections.vec_deque.VecDeque.is_empty	fn std::collections::VecDeque::<T, A>::is_empty: for<'a> fn(&'a std::collections::VecDeque<T, A>) -> bool
+alloc.collections.vec_deque.VecDeque.iter	fn std::collections::VecDeque::<T, A>::iter: for<'a> fn(&'a std::collections::VecDeque<T, A>) -> std::collections::vec_deque::Iter<'a, T>
+alloc.collections.vec_deque.VecDeque.iter_mut	fn std::collections::VecDeque::<T, A>::iter_mut: for<'a> fn(&'a mut std::collections::VecDeque<T, A>) -> std::collections::vec_deque::IterMut<'a, T>
+alloc.collections.vec_deque.VecDeque.len	fn std::collections::VecDeque::<T, A>::len: for<'a> fn(&'a std::collections::VecDeque<T, A>) -> usize
+alloc.collections.vec_deque.VecDeque.pop_front	fn std::collections::VecDeque::<T, A>::pop_front: for<'a> fn(&'a mut std::collections::VecDeque<T, A>) -> std::option::Option<T>
+alloc.collections.vec_deque.VecDeque.pop_front_if	fn std::collections::VecDeque::<T, A>::pop_front_if: for<'a> fn(&'a mut std::collections::VecDeque<T, A>, impl FnOnce(&mut T) -> bool) -> std::option::Option<T>
+alloc.collections.vec_deque.VecDeque.push_back	fn std::collections::VecDeque::<T, A>::push_back: for<'a> fn(&'a mut std::collections::VecDeque<T, A>, T)
+alloc.collections.vec_deque.VecDeque_Global.new	fn std::collections::VecDeque::<T>::new: fn() -> std::collections::VecDeque<T>
+alloc.collections.vec_deque.VecDeque_Global.with_capacity	fn std::collections::VecDeque::<T>::with_capacity: fn(usize) -> std::collections::VecDeque<T>
+alloc.collections.vec_deque.into_iter.IntoIter	type std::collections::vec_deque::IntoIter
+alloc.collections.vec_deque.iter.Iter	type std::collections::vec_deque::Iter
+alloc.collections.vec_deque.iter_mut.IterMut	type std::collections::vec_deque::IterMut
+alloc.rcs.arc.Arc_Global.new	fn std::sync::Arc::<T>::new: fn(T) -> std::sync::Arc<T>
+alloc.slice.Slice.to_vec	fn std::slice::<impl [T]>::to_vec: for<'a> fn(&'a [T]) -> std::vec::Vec<T>
+alloc.string.String	type std::string::String
+alloc.vec.Vec	type std::vec::Vec
+alloc.vec.Vec.capacity	fn std::vec::Vec::<T, A>::capacity: for<'a> fn(&'a std::vec::Vec<T, A>) -> usize
+alloc.vec.Vec.len	fn std::vec::Vec::<T, A>::len: for<'a> fn(&'a std::vec::Vec<T, A>) -> usize
+alloc.vec.Vec.pop	fn std::vec::Vec::<T, A>::pop: for<'a> fn(&'a mut std::vec::Vec<T, A>) -> std::option::Option<T>
+alloc.vec.Vec.push	fn std::vec::Vec::<T, A>::push: for<'a> fn(&'a mut std::vec::Vec<T, A>, T)
+alloc.vec.from_elem_global	fn std::vec::from_elem_global: fn(T, usize) -> std::vec::Vec<T>
+bytes.TryGetError	type bytes::TryGetError
+bytes.buf.buf_impl.Buf	trait bytes::Buf
+bytes.buf.buf_mut.BufMut	trait bytes::BufMut
+bytes.buf.chain.Chain	type bytes::buf::Chain
+bytes.buf.limit.Limit	type bytes::buf::Limit
+bytes.buf.take.Take	type bytes::buf::Take
+commonware_codec.buf.Buf	trait commonware_codec::Buf
+commonware_codec.codec.EncodeFixed	trait commonware_codec::EncodeFixed
+commonware_codec.codec.EncodeSize	trait commonware_codec::EncodeSize
+commonware_codec.codec.FixedSize	trait commonware_codec::FixedSize
+commonware_codec.codec.Read	trait commonware_codec::Read
+commonware_codec.codec.Write	trait commonware_codec::Write
+commonware_codec.extensions.ReadExt	trait commonware_codec::ReadExt
+commonware_cryptography.crc32.Crc32.checksum	fn commonware_cryptography::Crc32::checksum: for<'a> fn(&'a [u8]) -> u32
+commonware_runtime.Blob	trait Blob
+commonware_runtime.Clock	trait Clock
+commonware_runtime.Storage	trait Storage
+commonware_runtime.Supervisor	trait Supervisor
+commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_page_fault	fn utils::buffer::paged::cache::CacheRef::read_after_page_fault: for<'a, 'b, 'c> fn(&'a utils::buffer::paged::cache::CacheRef, &'b std::sync::Arc<B>, u64, &'c mut bytes::buf::UninitSlice, u64) -> impl futures::Future<Output = std::result::Result<usize, Error>>
+commonware_runtime.utils.buffer.paged.view.View.read_into_slots	fn utils::buffer::paged::view::View::<'_, B>::read_into_slots: for<'a, 'b> fn(&'a utils::buffer::paged::view::View<'_, B>, &'b mut [u8], impl ExactSizeIterator<Item = (u64, usize)> + Clone) -> impl futures::Future<Output = std::result::Result<usize, Error>>
+commonware_runtime.utils.buffer.paged.view.View.try_read_many_sync_into	fn utils::buffer::paged::view::View::<'_, B>::try_read_many_sync_into: for<'a, 'b, 'c> fn(&'a utils::buffer::paged::view::View<'_, B>, &'b mut [u8], &'c [u64], std::num::NonZero<usize>) -> std::vec::Vec<usize>
+commonware_runtime.utils.buffer.paged.view.View.try_read_ranges_sync_into	fn utils::buffer::paged::view::View::<'_, B>::try_read_ranges_sync_into: for<'a, 'b, 'c> fn(&'a utils::buffer::paged::view::View<'_, B>, &'b mut [u8], &'c [(u64, usize)]) -> std::vec::Vec<usize>
+commonware_runtime.utils.handle.Handle	type utils::handle::Handle
+commonware_runtime.utils.handle.Handle.await	helper: await of a future that is a data type
+commonware_runtime.utils.handle.Handle.drop	helper: the drop of a value whose type has a drop model
+commonware_runtime.utils.handle.Handle.from_future	fn utils::handle::Handle::<T>::from_future: fn(F) -> utils::handle::Handle<T>
+commonware_runtime.utils.handle.Handle.ready	fn utils::handle::Handle::<T>::ready: fn(std::result::Result<T, Error>) -> utils::handle::Handle<T>
+commonware_utils.Widen	trait commonware_utils::Widen
+commonware_utils.cache.Cache.get	fn commonware_utils::cache::Cache::<K, V>::get: for<'a, 'b> fn(&'a commonware_utils::cache::Cache<K, V>, &'b K) -> std::option::Option<&'a V>
+commonware_utils.cache.Cache.get_at	fn commonware_utils::cache::Cache::<K, V>::get_at: for<'a, 'b> fn(&'a commonware_utils::cache::Cache<K, V>, usize, &'b K) -> std::option::Option<&'a V>
+commonware_utils.cache.Cache.get_or_insert_mut	fn commonware_utils::cache::Cache::<K, V>::get_or_insert_mut: for<'a> fn(&'a mut commonware_utils::cache::Cache<K, V>, K, F) -> (usize, &'a mut V)
+commonware_utils.cache.Cache.new	fn commonware_utils::cache::Cache::<K, V>::new: fn(std::num::NonZero<usize>) -> commonware_utils::cache::Cache<K, V>
+commonware_utils.cache.Cache.prefill	fn commonware_utils::cache::Cache::<K, V>::prefill: for<'a> fn(&'a mut commonware_utils::cache::Cache<K, V>, F)
+core.alloc.Allocator	trait std::alloc::Allocator
+core.bool.Bool.then_some	fn core::bool::<impl bool>::then_some: fn(bool, T) -> std::option::Option<T>
+core.bool.Bool.«then»	fn core::bool::<impl bool>::then: fn(bool, F) -> std::option::Option<T>
+core.clone.Clone	trait std::clone::Clone
+core.clone.Clone.ofRef	helper: impl Clone for &T copies the reference
+core.clone.TrivialClone	trait std::clone::TrivialClone
+core.cmp.Ord	trait std::cmp::Ord
+core.cmp.PartialEq	trait std::cmp::PartialEq
+core.cmp.PartialOrd	trait std::cmp::PartialOrd
+core.cmp.min	fn std::cmp::min: fn(T, T) -> T
+core.convert.AsMut	trait std::convert::AsMut
+core.convert.AsRef	trait std::convert::AsRef
+core.convert.From	trait std::convert::From
+core.convert.Into	trait std::convert::Into
+core.convert.TryFrom	trait std::convert::TryFrom
+core.convert.instFromSelf	helper: the hand model of impl<T> From<T> for T, whose from(t) is t. Its head From X X is also the head of impl<T> From<T> for Box<T>, Box<T> being T in Lean
+core.default.Default	trait std::default::Default
+core.fmt.Arguments	type std::fmt::Arguments
+core.fmt.Arguments.from_str	fn std::fmt::Arguments::<'a>::from_str: fn(&'static str) -> std::fmt::Arguments<'a>
+core.fmt.Arguments.new	fn std::fmt::Arguments::<'a>::new: unsafe fn(&'a [u8; N], &'a [core::fmt::rt::Argument<'a>; M]) -> std::fmt::Arguments<'a>
+core.fmt.Debug	trait std::fmt::Debug
+core.fmt.Display	trait std::fmt::Display
+core.fmt.instDebugLayoutError	helper: the hand model of the derived impl Debug for LayoutError, a unit struct: write_str of its name
+core.fmt.instDebugOption	helper: the hand model of the derived impl Debug for Option<T>
+core.fmt.instDebugTryFromIntError	helper: the hand model of the derived impl Debug for TryFromIntError(pub(crate) IntErrorKind), a tuple struct (core/src/num/error.rs 6-9): debug_struct_field1_finish of its name and its kind, whose derived Debug writes the variant's name (core/src/num/error.rs 85-123)
+core.fmt.instDebugU64	helper: the hand model of impl Debug for u64
+core.fmt.rt.Argument	type core::fmt::rt::Argument
+core.fmt.rt.Argument.new_display	fn core::fmt::rt::Argument::<'_>::new_display: for<'a> fn(&'a T) -> core::fmt::rt::Argument<'a>
+core.future.future.Future	trait futures::Future
+core.hash.Hash	trait std::hash::Hash
+core.io.error.Error	type std::io::Error
+core.io.io_slice.IoSlice	type std::io::IoSlice
+core.io.io_slice.IoSlice.new	fn std::io::IoSlice::<'a>::new: fn(&'a [u8]) -> std::io::IoSlice<'a>
+core.iter.adapters.chain.Chain	type std::iter::Chain
+core.iter.adapters.copied.Copied	type std::iter::Copied
+core.iter.adapters.enumerate.Enumerate	type std::iter::Enumerate
+core.iter.adapters.enumerate.instIteratorEnumerate	helper: the hand model of impl<I: Iterator> Iterator for Enumerate<I> (Std/Adapters.lean)
+core.iter.adapters.filter.Filter	type std::iter::Filter
+core.iter.adapters.flatten.FlatMap	type std::iter::FlatMap
+core.iter.adapters.flatten.instIteratorFlatMap	helper: the hand model of impl Iterator for FlatMap<I, U, F> (Std/Flatten.lean): FlattenCompat over a fuse of Map<I, F>, for an inner type U that exact.rs flat_map_inner accepts
+core.iter.adapters.map.Map	type std::iter::Map
+core.iter.adapters.step_by.StepBy	type std::iter::StepBy
+core.iter.adapters.take.Take	type std::iter::Take
+core.iter.instIntoIteratorIter	helper: the hand models of impl<I: Iterator> IntoIterator for I, whose into_iter(self) is self, at the class and at the class of the bound (IntoIterator.Pinned). Its head IntoIterator X is an instance of the head of every impl of IntoIterator
+core.iter.range.Step	trait std::iter::Step
+core.iter.sources.once.Once	type std::iter::Once
+core.iter.sources.once.once	fn std::iter::once: fn(T) -> std::iter::Once<T>
+core.iter.traits.collect.Extend	trait std::iter::Extend
+core.iter.traits.collect.IntoIterator	trait std::iter::IntoIterator
+core.iter.traits.collect.IntoIterator.ofRef	helper: an impl of IntoIterator for a shared reference, whose iterator borrows
+core.iter.traits.exact_size.ExactSizeIterator	trait std::iter::ExactSizeIterator
+core.iter.traits.iterator.Iterator	trait std::iter::Iterator
+core.marker.Copy	trait std::marker::Copy
+core.marker.Destruct	trait std::marker::Destruct
+core.marker.Destruct.none	helper: the destructor of a type whose drop runs no code
+core.marker.PhantomData	type std::marker::PhantomData
+core.mem.drop_glue	helper: the destructor of a value whose drop is not modelled
+core.mem.drop_glue_if	helper: a destructor that runs when its flag is set
+core.mem.replace	fn std::mem::replace: for<'a> fn(&'a mut T, T) -> T
+core.mem.swap	fn std::mem::swap: for<'a, 'b> fn(&'a mut T, &'b mut T)
+core.mem.take	fn std::mem::take: for<'a> fn(&'a mut T) -> T
+core.num.U32.is_power_of_two	fn core::num::<impl u32>::is_power_of_two: fn(u32) -> bool
+core.num.U64.checked_add	fn core::num::<impl u64>::checked_add: fn(u64, u64) -> std::option::Option<u64>
+core.num.U64.checked_mul	fn core::num::<impl u64>::checked_mul: fn(u64, u64) -> std::option::Option<u64>
+core.num.U64.checked_sub	fn core::num::<impl u64>::checked_sub: fn(u64, u64) -> std::option::Option<u64>
+core.num.U64.div_ceil	fn core::num::<impl u64>::div_ceil: fn(u64, u64) -> u64
+core.num.U64.is_multiple_of	fn core::num::<impl u64>::is_multiple_of: fn(u64, u64) -> bool
+core.num.U64.saturating_mul	fn core::num::<impl u64>::saturating_mul: fn(u64, u64) -> u64
+core.num.U64.saturating_sub	fn core::num::<impl u64>::saturating_sub: fn(u64, u64) -> u64
+core.num.U64.wrapping_add	fn core::num::<impl u64>::wrapping_add: fn(u64, u64) -> u64
+core.num.U64.wrapping_mul	fn core::num::<impl u64>::wrapping_mul: fn(u64, u64) -> u64
+core.num.Usize.checked_add	fn core::num::<impl usize>::checked_add: fn(usize, usize) -> std::option::Option<usize>
+core.num.Usize.checked_next_multiple_of	fn core::num::<impl usize>::checked_next_multiple_of: fn(usize, usize) -> std::option::Option<usize>
+core.num.Usize.checked_sub	fn core::num::<impl usize>::checked_sub: fn(usize, usize) -> std::option::Option<usize>
+core.num.Usize.div_ceil	fn core::num::<impl usize>::div_ceil: fn(usize, usize) -> usize
+core.num.Usize.is_multiple_of	fn core::num::<impl usize>::is_multiple_of: fn(usize, usize) -> bool
+core.num.Usize.next_multiple_of	fn core::num::<impl usize>::next_multiple_of: fn(usize, usize) -> usize
+core.num.Usize.next_power_of_two	fn core::num::<impl usize>::next_power_of_two: fn(usize) -> usize
+core.num.Usize.saturating_add	fn core::num::<impl usize>::saturating_add: fn(usize, usize) -> usize
+core.num.Usize.saturating_mul	fn core::num::<impl usize>::saturating_mul: fn(usize, usize) -> usize
+core.num.Usize.saturating_sub	fn core::num::<impl usize>::saturating_sub: fn(usize, usize) -> usize
+core.num.Usize.trailing_zeros	fn core::num::<impl usize>::trailing_zeros: fn(usize) -> u32
+core.num.Usize.wrapping_add	fn core::num::<impl usize>::wrapping_add: fn(usize, usize) -> usize
+core.num.Usize.wrapping_sub	fn core::num::<impl usize>::wrapping_sub: fn(usize, usize) -> usize
+core.num.error.TryFromIntError	type std::num::TryFromIntError
+core.num.nonzero.NonZero	type std::num::NonZero
+core.num.nonzero.NonZero.get	fn std::num::NonZero::<T>::get: fn(std::num::NonZero<T>) -> T
+core.num.nonzero.NonZero.new	fn std::num::NonZero::<T>::new: fn(T) -> std::option::Option<std::num::NonZero<T>>
+core.num.nonzero.NonZero_Usize.MIN	const std::num::NonZero::<usize>::MIN
+core.ops.bit.BitOr	trait std::ops::BitOr
+core.ops.bit.BitOrAssign	trait std::ops::BitOrAssign
+core.ops.control_flow.ControlFlow	type std::ops::ControlFlow
+core.ops.deref.Deref	trait std::ops::Deref
+core.ops.deref.DerefMut	trait std::ops::DerefMut
+core.ops.drop.Drop	trait std::ops::Drop
+core.ops.index.Index	trait std::ops::Index
+core.ops.index.IndexMut	trait std::ops::IndexMut
+core.ops.range.Bound	type std::ops::Bound
+core.ops.range.Range	type std::ops::Range
+core.ops.range.RangeBounds	trait std::ops::RangeBounds
+core.ops.range.RangeFrom	type std::ops::RangeFrom
+core.ops.range.RangeFull	type std::ops::RangeFull
+core.ops.range.RangeInclusive	type std::ops::RangeInclusive
+core.ops.range.RangeInclusive.new	fn std::ops::RangeInclusive::<Idx>::new: fn(Idx, Idx) -> std::ops::RangeInclusive<Idx>
+core.ops.range.RangeTo	type std::ops::RangeTo
+core.ops.range.instCloneRange	helper: the hand model of the derived impl Clone for Range<Idx> (Std/VecClone.lean): the start, then the end
+core.ops.range.instCloneRangeInclusive	helper: the hand model of the derived impl Clone for RangeInclusive<Idx> (Std/VecClone.lean): the start, then the end, then the flag
+core.ops.range.instRangeBoundsRange	helper: the hand model of impl RangeBounds<T> for Range<T>. The impl RangeBounds<T> for Range<&T> has the same head in Lean and returns the same bounds
+core.ops.range.instRangeBoundsRangeFrom	helper: the hand model of impl RangeBounds<T> for RangeFrom<T>. The impl RangeBounds<T> for RangeFrom<&T> has the same head in Lean and returns the same bounds
+core.ops.range.instRangeBoundsRangeTo	helper: the hand model of impl RangeBounds<T> for RangeTo<T>. The impl RangeBounds<T> for RangeTo<&T> has the same head in Lean and returns the same bounds
+core.ops.try_trait.FromResidual	trait std::ops::FromResidual
+core.ops.try_trait.Try	trait std::ops::Try
+core.option.IntoIter	type std::option::IntoIter
+core.option.Option.and_then	fn std::option::Option::<T>::and_then: fn(std::option::Option<T>, F) -> std::option::Option<U>
+core.option.Option.as_ref	fn std::option::Option::<T>::as_ref: for<'a> fn(&'a std::option::Option<T>) -> std::option::Option<&'a T>
+core.option.Option.expect	fn std::option::Option::<T>::expect: for<'a> fn(std::option::Option<T>, &'a str) -> T
+core.option.Option.is_none	fn std::option::Option::<T>::is_none: for<'a> fn(&'a std::option::Option<T>) -> bool
+core.option.Option.is_none_or	fn std::option::Option::<T>::is_none_or: fn(std::option::Option<T>, impl [const] FnOnce(T) -> bool + [const] Destruct) -> bool
+core.option.Option.is_some	fn std::option::Option::<T>::is_some: for<'a> fn(&'a std::option::Option<T>) -> bool
+core.option.Option.is_some_and	fn std::option::Option::<T>::is_some_and: fn(std::option::Option<T>, impl [const] FnOnce(T) -> bool + [const] Destruct) -> bool
+core.option.Option.map	fn std::option::Option::<T>::map: fn(std::option::Option<T>, F) -> std::option::Option<U>
+core.option.Option.map_or	fn std::option::Option::<T>::map_or: fn(std::option::Option<T>, U, F) -> U
+core.option.Option.map_or_else	fn std::option::Option::<T>::map_or_else: fn(std::option::Option<T>, D, F) -> U
+core.option.Option.ok_or	fn std::option::Option::<T>::ok_or: fn(std::option::Option<T>, E) -> std::result::Result<T, E>
+core.option.Option.take	fn std::option::Option::<T>::take: for<'a> fn(&'a mut std::option::Option<T>) -> std::option::Option<T>
+core.option.Option.unwrap_or_default	fn std::option::Option::<T>::unwrap_or_default: fn(std::option::Option<T>) -> T
+core.option.Option.unwrap_or_else	fn std::option::Option::<T>::unwrap_or_else: fn(std::option::Option<T>, F) -> T
+core.panicking.AssertKind	type core::panicking::AssertKind
+core.panicking.assert_failed	fn core::panicking::assert_failed: for<'a, 'b, 'c> fn(core::panicking::AssertKind, &'a T, &'b U, std::option::Option<std::fmt::Arguments<'c>>) -> !
+core.panicking.panic_fmt	fn core::panicking::panic_fmt: for<'a> fn(std::fmt::Arguments<'a>) -> !
+core.result.Result.expect	fn std::result::Result::<T, E>::expect: for<'a> fn(std::result::Result<T, E>, &'a str) -> T
+core.result.Result.map_err	fn std::result::Result::<T, E>::map_err: fn(std::result::Result<T, E>, O) -> std::result::Result<T, F>
+core.result.Result.ok	fn std::result::Result::<T, E>::ok: fn(std::result::Result<T, E>) -> std::option::Option<T>
+core.result.Result.unwrap_or	fn std::result::Result::<T, E>::unwrap_or: fn(std::result::Result<T, E>, T) -> T
+core.slice.MutSlice	helper: a &mut [T] used as a value (DESIGN.md 4.4)
+core.slice.MutSlice.backing	helper the extractor emits for slice references
+core.slice.MutSlice.new	helper the extractor emits for slice references
+core.slice.Slice.chunks	fn core::slice::<impl [T]>::chunks: for<'a> fn(&'a [T], usize) -> std::slice::Chunks<'a, T>
+core.slice.Slice.chunks_exact	fn core::slice::<impl [T]>::chunks_exact: for<'a> fn(&'a [T], usize) -> std::slice::ChunksExact<'a, T>
+core.slice.Slice.copy_from_slice	fn core::slice::<impl [T]>::copy_from_slice: for<'a, 'b> fn(&'a mut [T], &'b [T])
+core.slice.Slice.get_mut	fn core::slice::<impl [T]>::get_mut: for<'a> fn(&'a mut [T], I) -> std::option::Option<&'a mut <I as std::slice::SliceIndex<[T]>>::Output>
+core.slice.Slice.is_empty	fn core::slice::<impl [T]>::is_empty: for<'a> fn(&'a [T]) -> bool
+core.slice.Slice.iter	fn core::slice::<impl [T]>::iter: for<'a> fn(&'a [T]) -> std::slice::Iter<'a, T>
+core.slice.Slice.iter_mut	fn core::slice::<impl [T]>::iter_mut: for<'a> fn(&'a mut [T]) -> std::slice::IterMut<'a, T>
+core.slice.Slice.len	fn core::slice::<impl [T]>::len: for<'a> fn(&'a [T]) -> usize
+core.slice.Slice.split_at	fn core::slice::<impl [T]>::split_at: for<'a> fn(&'a [T], usize) -> (&'a [T], &'a [T])
+core.slice.index.SliceIndex	trait std::slice::SliceIndex
+core.slice.index_usize	helper: a[i] as a read
+core.slice.instIndexMutRangeFrom	helper: the hand models of impl<T, I: SliceIndex<[T]>> IndexMut<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexMutRangeTo	helper: the hand models of impl<T, I: SliceIndex<[T]>> IndexMut<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexRange	helper: the hand models of impl<T, I: SliceIndex<[T]>> Index<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexRangeFrom	helper: the hand models of impl<T, I: SliceIndex<[T]>> Index<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexRangeFull	helper: the models of impl Index<I> for [T] at each range of usize: impl Index<I> for [T; N] indexes the array as a slice (core/src/array/mod.rs: Index::index(self as &[T], index))
+core.slice.instIndexRangeTo	helper: the hand models of impl<T, I: SliceIndex<[T]>> Index<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.iter.Chunks	type std::slice::Chunks
+core.slice.iter.ChunksExact	type std::slice::ChunksExact
+core.slice.iter.Iter	type std::slice::Iter
+core.slice.iter.IterMut	type std::slice::IterMut
+core.slice.raw_len	helper the extractor emits for slice references
+core.slice.set_usize	helper: a[i] = v
+core.sync.atomic.Atomic	type std::sync::atomic::Atomic
+core.sync.atomic.Atomic_Usize.fetch_add	fn std::sync::atomic::Atomic::<usize>::fetch_add: for<'a> fn(&'a std::sync::atomic::Atomic<usize>, usize, std::sync::atomic::Ordering) -> usize
+core.sync.atomic.Atomic_Usize.fetch_sub	fn std::sync::atomic::Atomic::<usize>::fetch_sub: for<'a> fn(&'a std::sync::atomic::Atomic<usize>, usize, std::sync::atomic::Ordering) -> usize
+core.sync.atomic.Atomic_Usize.load	fn std::sync::atomic::Atomic::<usize>::load: for<'a> fn(&'a std::sync::atomic::Atomic<usize>, std::sync::atomic::Ordering) -> usize
+core.sync.atomic.Atomic_Usize.new	fn std::sync::atomic::Atomic::<usize>::new: fn(usize) -> std::sync::atomic::Atomic<usize>
+core.sync.atomic.Ordering	type std::sync::atomic::Ordering
+core.time.Duration	type std::time::Duration
+futures_util.future.future.FutureExt	trait futures::FutureExt
+futures_util.future.future.shared.Shared	type futures::future::Shared
+futures_util.future.future.shared.Shared.await	helper: await of a future that is a data type
+instance <&[iobuf::buf::IoBuf; 2] as std::iter::IntoIterator>	impl std::array::<impl std::iter::IntoIterator for &'a [T; N]>
+instance <&[iobuf::buf::IoBuf; 3] as std::iter::IntoIterator>	impl std::array::<impl std::iter::IntoIterator for &'a [T; N]>
+instance <&iobuf::buf::IoBuf as std::clone::Clone>	impl std::clone::impls::<impl std::clone::Clone for &T>
+instance <&mut [u8] as bytes::BufMut>	impl <&mut [u8] as bytes::BufMut>
+instance <&mut iobuf::buf::IoBufMut as bytes::BufMut>	impl <&mut T as bytes::BufMut>
+instance <&mut utils::buffer::paged::read::ReplayBuf as bytes::Buf>	impl <&mut T as bytes::Buf>
+instance <&std::collections::VecDeque<iobuf::buf::IoBuf> as std::iter::IntoIterator>	impl <&'a std::collections::VecDeque<T, A> as std::iter::IntoIterator>
+instance <(u16, u32) as std::cmp::PartialEq>	impl core::tuple::<impl std::cmp::PartialEq for (U, T)>
+instance <(u64, u64) as std::cmp::PartialEq>	impl core::tuple::<impl std::cmp::PartialEq for (U, T)>
+instance <(u64, u64) as std::default::Default>	impl core::tuple::<impl std::default::Default for (U, T)>
+instance <(u64, u64) as std::hash::Hash>	impl core::hash::impls::<impl std::hash::Hash for (T, B)>
+instance <<impl IntoIterator<Item = IoBufMut> as std::iter::IntoIterator>::IntoIter as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <Error as std::convert::From<Error>>	impl <T as std::convert::From<T>>
+instance <[&[u8]; 2] as std::iter::IntoIterator>	impl std::array::iter::<impl std::iter::IntoIterator for [T; N]>
+instance <[&[u8]; 3] as std::iter::IntoIterator>	impl std::array::iter::<impl std::iter::IntoIterator for [T; N]>
+instance <[iobuf::buf::IoBuf; 2] as std::iter::IntoIterator>	impl std::array::iter::<impl std::iter::IntoIterator for [T; N]>
+instance <[iobuf::buf::IoBuf; 3] as std::iter::IntoIterator>	impl std::array::iter::<impl std::iter::IntoIterator for [T; N]>
+instance <[iobuf::buf::IoBufMut; 2] as std::iter::IntoIterator>	impl std::array::iter::<impl std::iter::IntoIterator for [T; N]>
+instance <[iobuf::buf::IoBufMut; 3] as std::iter::IntoIterator>	impl std::array::iter::<impl std::iter::IntoIterator for [T; N]>
+instance <[u8; 0] as std::ops::Index<std::ops::RangeFull>>	impl std::array::<impl std::ops::Index<I> for [T; N]>
+instance <[u8] as std::ops::Index<std::ops::Range<usize>>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::Index<std::ops::RangeFrom<usize>>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::Index<std::ops::RangeFull>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::Index<std::ops::RangeTo<usize>>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::IndexMut<std::ops::RangeFrom<usize>>>	impl core::slice::index::<impl std::ops::IndexMut<I> for [T]>
+instance <[u8] as std::ops::IndexMut<std::ops::RangeTo<usize>>>	impl core::slice::index::<impl std::ops::IndexMut<I> for [T]>
+instance <ahash::AHashMap<u64, std::vec::Vec<(std::sync::Weak<utils::buffer::paged::cache::Batch>, commonware_utils::futures::WeakShared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), Error>> + std::marker::Send>>>)>> as std::default::Default>	impl <ahash::AHashMap<K, V> as std::default::Default>
+instance <bytes::TryGetError as std::fmt::Display>	impl <bytes::TryGetError as std::fmt::Display>
+instance <bytes::buf::Chain<bytes::buf::Limit<&mut iobuf::buf::IoBufMut>, &mut iobuf::buf::IoBufMut> as bytes::BufMut>	impl <bytes::buf::Chain<T, U> as bytes::BufMut>
+instance <bytes::buf::Limit<&mut iobuf::buf::IoBufMut> as bytes::BufMut>	impl <bytes::buf::Limit<T> as bytes::BufMut>
+instance <bytes::buf::Limit<bytes::buf::Chain<bytes::buf::Limit<&mut iobuf::buf::IoBufMut>, &mut iobuf::buf::IoBufMut>> as bytes::BufMut>	impl <bytes::buf::Limit<T> as bytes::BufMut>
+instance <bytes::buf::Take<&mut utils::buffer::paged::read::ReplayBuf> as bytes::Buf>	impl <bytes::buf::Take<T> as bytes::Buf>
+instance <commonware_codec::Copying<'_> as bytes::Buf>	impl <commonware_codec::Copying<'_> as bytes::Buf>
+instance <commonware_codec::Copying<'_> as commonware_codec::Buf>	impl <commonware_codec::Copying<'_> as commonware_codec::Buf>
+instance <commonware_codec::Error as std::convert::From<commonware_codec::Error>>	impl <T as std::convert::From<T>>
+instance <commonware_codec::Error as std::fmt::Debug>	impl <commonware_codec::Error as std::fmt::Debug>
+instance <futures::future::Shared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), Error>> + std::marker::Send>>> as futures::Future>	impl <futures::future::Shared<Fut> as futures::Future>
+instance <futures::future::Shared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), Error>> + std::marker::Send>>> as std::clone::Clone>	impl <futures::future::Shared<Fut> as std::clone::Clone>
+instance <impl Iterator<Item = &'a IoBuf> + Clone as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <impl Iterator<Item = &'a [u8]> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <impl futures::Future<Output = utils::handle::Handle<std::vec::Vec<iobuf::bufs::IoBufsMut>>> + std::marker::Send as futures::FutureExt>	impl <T as futures::FutureExt>
+instance <iobuf::buf::IoBufMut as std::convert::Into<iobuf::bufs::IoBufs>>	impl <T as std::convert::Into<U>>
+instance <iobuf::bufs::IoBufs as std::convert::From<iobuf::bufs::IoBufs>>	impl <T as std::convert::From<T>>
+instance <iobuf::bufs::IoBufs as std::convert::Into<iobuf::bufs::IoBufs>>	impl <T as std::convert::Into<U>>
+instance <iobuf::owner::Descriptor as std::convert::Into<iobuf::owner::Owner>>	impl <T as std::convert::Into<U>>
+instance <lock_api::mutex::Mutex<parking_lot::raw_mutex::RawMutex, std::vec::Vec<(u64, std::sync::Weak<utils::buffer::paged::cache::Batch>)>> as std::default::Default>	impl <lock_api::mutex::Mutex<R, T> as std::default::Default>
+instance <lock_api::mutex::MutexGuard<'_, parking_lot::raw_mutex::RawMutex, std::vec::Vec<(u64, std::sync::Weak<utils::buffer::paged::cache::Batch>)>> as std::ops::Deref>	impl <lock_api::mutex::MutexGuard<'a, R, T> as std::ops::Deref>
+instance <lock_api::mutex::MutexGuard<'_, parking_lot::raw_mutex::RawMutex, std::vec::Vec<(u64, std::sync::Weak<utils::buffer::paged::cache::Batch>)>> as std::ops::DerefMut>	impl <lock_api::mutex::MutexGuard<'a, R, T> as std::ops::DerefMut>
+instance <lock_api::mutex::MutexGuard<'_, parking_lot::raw_mutex::RawMutex, utils::buffer::paged::cache::BatchState> as std::ops::Deref>	impl <lock_api::mutex::MutexGuard<'a, R, T> as std::ops::Deref>
+instance <lock_api::mutex::MutexGuard<'_, parking_lot::raw_mutex::RawMutex, utils::buffer::paged::cache::BatchState> as std::ops::DerefMut>	impl <lock_api::mutex::MutexGuard<'a, R, T> as std::ops::DerefMut>
+instance <lock_api::rwlock::RwLockReadGuard<'_, parking_lot::raw_rwlock::RawRwLock, utils::buffer::paged::cache::Cache> as std::ops::Deref>	impl <lock_api::rwlock::RwLockReadGuard<'a, R, T> as std::ops::Deref>
+instance <lock_api::rwlock::RwLockWriteGuard<'_, parking_lot::raw_rwlock::RawRwLock, utils::buffer::paged::cache::Cache> as std::ops::Deref>	impl <lock_api::rwlock::RwLockWriteGuard<'a, R, T> as std::ops::Deref>
+instance <lock_api::rwlock::RwLockWriteGuard<'_, parking_lot::raw_rwlock::RawRwLock, utils::buffer::paged::cache::Cache> as std::ops::DerefMut>	impl <lock_api::rwlock::RwLockWriteGuard<'a, R, T> as std::ops::DerefMut>
+instance <parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>	impl <parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>
+instance <parking_lot::raw_rwlock::RawRwLock as lock_api::rwlock::RawRwLock>	impl <parking_lot::raw_rwlock::RawRwLock<RECURSIVE> as lock_api::rwlock::RawRwLock>
+instance <std::alloc::Global as std::alloc::Allocator>	impl <std::alloc::Global as std::alloc::Allocator>
+instance <std::alloc::LayoutError as std::fmt::Debug>	impl <std::alloc::LayoutError as std::fmt::Debug>
+instance <std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), Error>> + std::marker::Send> as std::ops::Deref>	impl <std::boxed::Box<T, A> as std::ops::Deref>
+instance <std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), Error>> + std::marker::Send> as std::ops::DerefMut>	impl <std::boxed::Box<T, A> as std::ops::DerefMut>
+instance <std::collections::VecDeque<iobuf::buf::IoBuf> as std::iter::Extend<iobuf::buf::IoBuf>>	impl <std::collections::VecDeque<T, A> as std::iter::Extend<T>>
+instance <std::collections::VecDeque<iobuf::buf::IoBuf> as std::iter::IntoIterator>	impl <std::collections::VecDeque<T, A> as std::iter::IntoIterator>
+instance <std::collections::VecDeque<iobuf::buf::IoBuf> as std::ops::Index<usize>>	impl <std::collections::VecDeque<T, A> as std::ops::Index<usize>>
+instance <std::collections::VecDeque<iobuf::buf::IoBufMut> as std::iter::Extend<iobuf::buf::IoBufMut>>	impl <std::collections::VecDeque<T, A> as std::iter::Extend<T>>
+instance <std::collections::VecDeque<iobuf::buf::IoBufMut> as std::iter::IntoIterator>	impl <std::collections::VecDeque<T, A> as std::iter::IntoIterator>
+instance <std::collections::vec_deque::IntoIter<iobuf::buf::IoBufMut> as std::iter::Iterator>	impl <std::collections::vec_deque::IntoIter<T, A> as std::iter::Iterator>
+instance <std::collections::vec_deque::Iter<'_, B> as std::iter::Iterator>	impl <std::collections::vec_deque::Iter<'a, T> as std::iter::Iterator>
+instance <std::collections::vec_deque::Iter<'_, iobuf::buf::IoBuf> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::collections::vec_deque::Iter<'_, iobuf::buf::IoBuf> as std::iter::Iterator>	impl <std::collections::vec_deque::Iter<'a, T> as std::iter::Iterator>
+instance <std::collections::vec_deque::Iter<'_, iobuf::buf::IoBufMut> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::collections::vec_deque::Iter<'_, iobuf::buf::IoBufMut> as std::iter::Iterator>	impl <std::collections::vec_deque::Iter<'a, T> as std::iter::Iterator>
+instance <std::collections::vec_deque::IterMut<'_, iobuf::buf::IoBufMut> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::collections::vec_deque::IterMut<'_, iobuf::buf::IoBufMut> as std::iter::Iterator>	impl <std::collections::vec_deque::IterMut<'a, T> as std::iter::Iterator>
+instance <std::iter::Chain<std::iter::FlatMap<std::option::IntoIter<&iobuf::bufs::IoBufs>, std::iter::Map<impl std::iter::ExactSizeIterator + std::iter::Iterator<Item = &iobuf::buf::IoBuf> + std::clone::Clone, for<'a> fn(&'a iobuf::buf::IoBuf) -> &'a [u8] {<iobuf::buf::IoBuf as std::convert::AsRef<[u8]>>::as_ref}>, {closure@runtime/src/utils/buffer/paged/view.rs:57:27: 57:33}>, std::iter::Once<&[u8]>> as std::iter::Iterator>	impl <std::iter::Chain<A, B> as std::iter::Iterator>
+instance <std::iter::Copied<std::slice::Iter<'_, (u64, usize)>> as std::clone::Clone>	impl <std::iter::Copied<I> as std::clone::Clone>
+instance <std::iter::Copied<std::slice::Iter<'_, (u64, usize)>> as std::iter::ExactSizeIterator>	impl <std::iter::Copied<I> as std::iter::ExactSizeIterator>
+instance <std::iter::Copied<std::slice::Iter<'_, (u64, usize)>> as std::iter::Iterator>	impl <std::iter::Copied<I> as std::iter::Iterator>
+instance <std::iter::Enumerate<std::iter::FlatMap<impl Iterator<Item = &'a IoBuf> + Clone, std::slice::ChunksExact<'_, u8>, {closure@runtime/src/utils/buffer/paged/writer.rs:1205:23: 1205:30}>> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Enumerate<std::iter::FlatMap<impl Iterator<Item = &'a IoBuf> + Clone, std::slice::ChunksExact<'_, u8>, {closure@runtime/src/utils/buffer/paged/writer.rs:1205:23: 1205:30}>> as std::iter::Iterator>	impl <std::iter::Enumerate<I> as std::iter::Iterator>
+instance <std::iter::Filter<<I as std::iter::IntoIterator>::IntoIter, {closure@runtime/src/iobuf/bufs.rs:1551:17: 1551:24}> as std::iter::Iterator>	impl <std::iter::Filter<I, P> as std::iter::Iterator>
+instance <std::iter::Filter<<impl IntoIterator<Item = IoBuf> as std::iter::IntoIterator>::IntoIter, {closure@runtime/src/iobuf/bufs.rs:70:50: 70:55}> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Filter<<impl IntoIterator<Item = IoBuf> as std::iter::IntoIterator>::IntoIter, {closure@runtime/src/iobuf/bufs.rs:70:50: 70:55}> as std::iter::Iterator>	impl <std::iter::Filter<I, P> as std::iter::Iterator>
+instance <std::iter::Filter<<impl IntoIterator<Item = IoBufMut> as std::iter::IntoIterator>::IntoIter, {closure@runtime/src/iobuf/bufs.rs:877:58: 877:63}> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Filter<<impl IntoIterator<Item = IoBufMut> as std::iter::IntoIterator>::IntoIter, {closure@runtime/src/iobuf/bufs.rs:877:58: 877:63}> as std::iter::Iterator>	impl <std::iter::Filter<I, P> as std::iter::Iterator>
+instance <std::iter::FlatMap<impl Iterator<Item = &'a IoBuf> + Clone, std::slice::ChunksExact<'_, u8>, {closure@runtime/src/utils/buffer/paged/writer.rs:1205:23: 1205:30}> as std::iter::Iterator>	impl <std::iter::FlatMap<I, U, F> as std::iter::Iterator>
+instance <std::iter::FlatMap<std::iter::Map<std::ops::Range<usize>, {closure@runtime/src/iobuf/bufs.rs:189:37: 189:44}>, std::slice::ChunksExact<'_, u8>, {closure@runtime/src/utils/buffer/paged/writer.rs:956:31: 956:38}> as std::iter::Iterator>	impl <std::iter::FlatMap<I, U, F> as std::iter::Iterator>
+instance <std::iter::FlatMap<std::option::IntoIter<&iobuf::bufs::IoBufs>, std::iter::Map<std::iter::Map<std::ops::Range<usize>, {closure@runtime/src/iobuf/bufs.rs:189:37: 189:44}>, for<'a> fn(&'a iobuf::buf::IoBuf) -> &'a [u8] {<iobuf::buf::IoBuf as std::convert::AsRef<[u8]>>::as_ref}>, {closure@runtime/src/utils/buffer/paged/view.rs:57:27: 57:33}> as std::iter::Iterator>	impl <std::iter::FlatMap<I, U, F> as std::iter::Iterator>
+instance <std::iter::Map<impl Iterator<Item = &'a IoBuf> + Clone, {closure@runtime/src/utils/buffer/paged/writer.rs:1192:18: 1192:25}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::vec_deque::IntoIter<iobuf::buf::IoBufMut>, fn(iobuf::buf::IoBufMut) -> iobuf::buf::IoBuf {iobuf::buf::IoBufMut::freeze}> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Map<std::collections::vec_deque::IntoIter<iobuf::buf::IoBufMut>, fn(iobuf::buf::IoBufMut) -> iobuf::buf::IoBuf {iobuf::buf::IoBufMut::freeze}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::vec_deque::Iter<'_, B>, {closure@runtime/src/iobuf/bufs.rs:1433:14: 1433:19}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::vec_deque::Iter<'_, iobuf::buf::IoBuf>, {closure@runtime/src/iobuf/bufs.rs:584:22: 584:25}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::vec_deque::Iter<'_, iobuf::buf::IoBuf>, {closure@runtime/src/iobuf/bufs.rs:644:64: 644:69}> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Map<std::collections::vec_deque::Iter<'_, iobuf::buf::IoBuf>, {closure@runtime/src/iobuf/bufs.rs:644:64: 644:69}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::vec_deque::Iter<'_, iobuf::buf::IoBufMut>, {closure@runtime/src/iobuf/bufs.rs:1018:22: 1018:25}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::vec_deque::Iter<'_, iobuf::buf::IoBufMut>, {closure@runtime/src/iobuf/bufs.rs:1109:22: 1109:25}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::vec_deque::Iter<'_, iobuf::buf::IoBufMut>, {closure@runtime/src/iobuf/bufs.rs:1169:64: 1169:69}> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Map<std::collections::vec_deque::Iter<'_, iobuf::buf::IoBufMut>, {closure@runtime/src/iobuf/bufs.rs:1169:64: 1169:69}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::iter::Map<std::ops::Range<usize>, {closure@runtime/src/iobuf/bufs.rs:189:37: 189:44}>, for<'a> fn(&'a iobuf::buf::IoBuf) -> &'a [u8] {<iobuf::buf::IoBuf as std::convert::AsRef<[u8]>>::as_ref}> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Map<std::iter::Map<std::ops::Range<usize>, {closure@runtime/src/iobuf/bufs.rs:189:37: 189:44}>, for<'a> fn(&'a iobuf::buf::IoBuf) -> &'a [u8] {<iobuf::buf::IoBuf as std::convert::AsRef<[u8]>>::as_ref}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::ops::Range<usize>, {closure@runtime/src/iobuf/bufs.rs:189:37: 189:44}> as std::clone::Clone>	impl <std::iter::Map<I, F> as std::clone::Clone>
+instance <std::iter::Map<std::ops::Range<usize>, {closure@runtime/src/iobuf/bufs.rs:189:37: 189:44}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::slice::Iter<'_, B>, {closure@runtime/src/iobuf/bufs.rs:1377:14: 1377:19}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::slice::Iter<'_, u64>, {closure@runtime/src/utils/buffer/paged/view.rs:282:54: 282:58}> as std::clone::Clone>	impl <std::iter::Map<I, F> as std::clone::Clone>
+instance <std::iter::Map<std::slice::Iter<'_, u64>, {closure@runtime/src/utils/buffer/paged/view.rs:282:54: 282:58}> as std::iter::ExactSizeIterator>	impl <std::iter::Map<I, F> as std::iter::ExactSizeIterator>
+instance <std::iter::Map<std::slice::Iter<'_, u64>, {closure@runtime/src/utils/buffer/paged/view.rs:282:54: 282:58}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Once<&[u8]> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Once<&[u8]> as std::iter::Iterator>	impl <std::iter::Once<T> as std::iter::Iterator>
+instance <std::iter::Once<&iobuf::buf::IoBuf> as std::clone::Clone>	impl <std::iter::Once<T> as std::clone::Clone>
+instance <std::iter::Once<&iobuf::buf::IoBuf> as std::iter::Iterator>	impl <std::iter::Once<T> as std::iter::Iterator>
+instance <std::iter::StepBy<std::ops::Range<usize>> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::StepBy<std::ops::Range<usize>> as std::iter::Iterator>	impl <std::iter::StepBy<I> as std::iter::Iterator>
+instance <std::iter::Take<std::iter::Filter<<I as std::iter::IntoIterator>::IntoIter, {closure@runtime/src/iobuf/bufs.rs:1551:17: 1551:24}>> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Take<std::iter::Filter<<I as std::iter::IntoIterator>::IntoIter, {closure@runtime/src/iobuf/bufs.rs:1551:17: 1551:24}>> as std::iter::Iterator>	impl <std::iter::Take<I> as std::iter::Iterator>
+instance <std::num::NonZero<u16> as commonware_utils::Widen<u64>>	impl <std::num::NonZero<u16> as commonware_utils::Widen<u64>>
+instance <std::num::NonZero<u16> as commonware_utils::Widen<usize>>	impl <std::num::NonZero<u16> as commonware_utils::Widen<usize>>
+instance <std::num::NonZero<u16> as std::clone::Clone>	impl <std::num::NonZero<T> as std::clone::Clone>
+instance <std::num::TryFromIntError as std::fmt::Debug>	impl <std::num::TryFromIntError as std::fmt::Debug>
+instance <std::ops::Range<usize> as std::clone::Clone>	impl <std::ops::Range<Idx> as std::clone::Clone>
+instance <std::ops::Range<usize> as std::iter::ExactSizeIterator>	impl std::iter::range::<impl std::iter::ExactSizeIterator for std::ops::Range<usize>>
+instance <std::ops::Range<usize> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::ops::Range<usize> as std::iter::Iterator>	impl std::iter::range::<impl std::iter::Iterator for std::ops::Range<A>>
+instance <std::ops::Range<usize> as std::ops::RangeBounds<usize>>	impl <std::ops::Range<T> as std::ops::RangeBounds<T>>
+instance <std::ops::Range<usize> as std::slice::SliceIndex<[u8]>>	impl <std::ops::Range<usize> as std::slice::SliceIndex<[T]>>
+instance <std::ops::RangeFrom<usize> as std::ops::RangeBounds<usize>>	impl <std::ops::RangeFrom<T> as std::ops::RangeBounds<T>>
+instance <std::ops::RangeFrom<usize> as std::slice::SliceIndex<[u8]>>	impl <std::ops::RangeFrom<usize> as std::slice::SliceIndex<[T]>>
+instance <std::ops::RangeFull as std::slice::SliceIndex<[u8]>>	impl <std::ops::RangeFull as std::slice::SliceIndex<[T]>>
+instance <std::ops::RangeInclusive<BlobLayout> as std::clone::Clone>	impl <std::ops::RangeInclusive<Idx> as std::clone::Clone>
+instance <std::ops::RangeInclusive<BlobVersion> as std::clone::Clone>	impl <std::ops::RangeInclusive<Idx> as std::clone::Clone>
+instance <std::ops::RangeInclusive<u64> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::ops::RangeInclusive<u64> as std::iter::Iterator>	impl std::iter::range::<impl std::iter::Iterator for std::ops::RangeInclusive<A>>
+instance <std::ops::RangeTo<usize> as std::ops::RangeBounds<usize>>	impl <std::ops::RangeTo<T> as std::ops::RangeBounds<T>>
+instance <std::ops::RangeTo<usize> as std::slice::SliceIndex<[u8]>>	impl <std::ops::RangeTo<usize> as std::slice::SliceIndex<[T]>>
+instance <std::option::IntoIter<&iobuf::bufs::IoBufs> as std::iter::Iterator>	impl <std::option::IntoIter<A> as std::iter::Iterator>
+instance <std::option::Option<&iobuf::bufs::IoBufs> as std::iter::IntoIterator>	impl <std::option::Option<T> as std::iter::IntoIterator>
+instance <std::option::Option<&utils::buffer::paged::read::BufferState> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<&utils::buffer::paged::read::BufferState> as std::ops::Try>	impl <std::option::Option<T> as std::ops::Try>
+instance <std::option::Option<(&utils::buffer::paged::read::BufferState, std::ops::Range<usize>)> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<iobuf::buf::IoBuf> as std::clone::Clone>	impl <std::option::Option<T> as std::clone::Clone>
+instance <std::option::Option<iobuf::buf::IoBufMut> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<std::alloc::Layout> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<std::alloc::Layout> as std::ops::Try>	impl <std::option::Option<T> as std::ops::Try>
+instance <std::option::Option<u64> as std::cmp::PartialEq>	impl <std::option::Option<T> as std::cmp::PartialEq>
+instance <std::option::Option<u64> as std::fmt::Debug>	impl <std::option::Option<T> as std::fmt::Debug>
+instance <std::option::Option<u64> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<usize> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<usize> as std::ops::Try>	impl <std::option::Option<T> as std::ops::Try>
+instance <std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), Error>> + std::marker::Send>> as futures::Future>	impl <std::pin::Pin<P> as futures::Future>
+instance <std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), Error>> + std::marker::Send>> as futures::FutureExt>	impl <T as futures::FutureExt>
+instance <std::result::Result<(), Error> as std::clone::Clone>	impl <std::result::Result<T, E> as std::clone::Clone>
+instance <std::result::Result<(), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(), Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(iobuf::buf::IoBuf, u64, u64), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(iobuf::buf::IoBuf, u64, u64), Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(iobuf::buf::IoBuf, utils::buffer::paged::ActiveChecksum), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(iobuf::buf::IoBuf, utils::buffer::paged::ActiveChecksum), Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(iobuf::buf::IoBufMut, usize), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::option::Option<(iobuf::buf::IoBuf, utils::buffer::paged::ActiveChecksum, bool)>, u64, bool), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::option::Option<(iobuf::buf::IoBuf, utils::buffer::paged::ActiveChecksum, bool)>, u64, bool), Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(u64, iobuf::bufs::IoBufs), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(u64, usize), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(u64, usize), Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(usize, iobuf::bufs::IoBufsMut), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(usize, iobuf::bufs::IoBufsMut), Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(utils::buffer::paged::sealed::Sealed<B>, utils::handle::Handle<()>), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(utils::buffer::paged::writer::Writer<B, Phase>, u64), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(utils::buffer::paged::writer::Writer<B, Phase>, utils::buffer::paged::read::Replay<B>), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(utils::buffer::paged::writer::Writer<B, Phase>, utils::handle::Handle<()>), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(utils::buffer::paged::writer::Writer<B>, utils::buffer::paged::sealed::Sealed<B>), Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<bool, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<bool, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<iobuf::buf::IoBuf, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<iobuf::bufs::IoBufs, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<iobuf::bufs::IoBufs, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<iobuf::bufs::IoBufsMut, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<iobuf::bufs::IoBufsMut, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::alloc::Layout, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::alloc::Layout, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::option::Option<(utils::buffer::paged::read::BufferState, usize)>, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::option::Option<(utils::buffer::paged::read::BufferState, usize)>, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::option::Option<utils::buffer::paged::read::Inflight>, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::option::Option<utils::buffer::paged::read::Inflight>, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::vec::Vec<iobuf::bufs::IoBufsMut>, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<iobuf::bufs::IoBufsMut>, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<u16, commonware_codec::Error> as std::ops::FromResidual<std::result::Result<!, commonware_codec::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<u16, commonware_codec::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<u32, commonware_codec::Error> as std::ops::FromResidual<std::result::Result<!, commonware_codec::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<u32, commonware_codec::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<u64, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<u64, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<usize, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<usize, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<utils::buffer::paged::ActiveChecksum, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<utils::buffer::paged::ActiveChecksum, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<utils::buffer::paged::Checksum, commonware_codec::Error> as std::ops::FromResidual<std::result::Result<!, commonware_codec::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<utils::buffer::paged::read::Replay<B>, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<utils::buffer::paged::writer::Writer<B, Phase>, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<utils::buffer::paged::writer::Writer<B, utils::buffer::paged::writer::Recovering>, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<utils::buffer::paged::writer::Writer<B, utils::buffer::paged::writer::Recovering>, Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<utils::buffer::paged::writer::Writer<B>, Error> as std::ops::FromResidual<std::result::Result<!, Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::slice::Chunks<'_, u8> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::slice::Chunks<'_, u8> as std::iter::Iterator>	impl <std::slice::Chunks<'a, T> as std::iter::Iterator>
+instance <std::slice::ChunksExact<'_, u8> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::slice::ChunksExact<'_, u8> as std::iter::Iterator>	impl <std::slice::ChunksExact<'a, T> as std::iter::Iterator>
+instance <std::slice::Iter<'_, (u64, usize)> as std::clone::Clone>	impl <std::slice::Iter<'_, T> as std::clone::Clone>
+instance <std::slice::Iter<'_, (u64, usize)> as std::iter::ExactSizeIterator>	impl <std::slice::Iter<'_, T> as std::iter::ExactSizeIterator>
+instance <std::slice::Iter<'_, (u64, usize)> as std::iter::Iterator>	impl <std::slice::Iter<'a, T> as std::iter::Iterator>
+instance <std::slice::Iter<'_, B> as std::iter::Iterator>	impl <std::slice::Iter<'a, T> as std::iter::Iterator>
+instance <std::slice::Iter<'_, iobuf::buf::IoBuf> as std::iter::Iterator>	impl <std::slice::Iter<'a, T> as std::iter::Iterator>
+instance <std::slice::Iter<'_, u64> as std::clone::Clone>	impl <std::slice::Iter<'_, T> as std::clone::Clone>
+instance <std::slice::Iter<'_, u64> as std::iter::ExactSizeIterator>	impl <std::slice::Iter<'_, T> as std::iter::ExactSizeIterator>
+instance <std::slice::Iter<'_, u64> as std::iter::Iterator>	impl <std::slice::Iter<'a, T> as std::iter::Iterator>
+instance <std::slice::IterMut<'_, B> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::slice::IterMut<'_, B> as std::iter::Iterator>	impl <std::slice::IterMut<'a, T> as std::iter::Iterator>
+instance <std::slice::IterMut<'_, iobuf::buf::IoBufMut> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::slice::IterMut<'_, iobuf::buf::IoBufMut> as std::iter::Iterator>	impl <std::slice::IterMut<'a, T> as std::iter::Iterator>
+instance <std::string::String as std::clone::Clone>	impl <std::string::String as std::clone::Clone>
+instance <std::sync::Arc<B> as std::clone::Clone>	impl <std::sync::Arc<T, A> as std::clone::Clone>
+instance <std::sync::Arc<lock_api::mutex::Mutex<parking_lot::raw_mutex::RawMutex, std::vec::Vec<(u64, std::sync::Weak<utils::buffer::paged::cache::Batch>)>>> as std::default::Default>	impl <std::sync::Arc<T> as std::default::Default>
+instance <std::sync::Arc<utils::buffer::paged::sealed::SealedInner<B>> as std::clone::Clone>	impl <std::sync::Arc<T, A> as std::clone::Clone>
+instance <std::sync::Weak<utils::buffer::paged::cache::Batch> as std::default::Default>	impl <std::sync::Weak<T> as std::default::Default>
+instance <std::vec::Vec<(u64, std::sync::Weak<utils::buffer::paged::cache::Batch>)> as std::default::Default>	impl <std::vec::Vec<T> as std::default::Default>
+instance <std::vec::Vec<std::option::Option<std::collections::VecDeque<(usize, std::result::Result<iobuf::buf::IoBuf, Error>)>>> as std::ops::Index<usize>>	impl <std::vec::Vec<T, A> as std::ops::Index<I>>
+instance <std::vec::Vec<std::option::Option<std::collections::VecDeque<(usize, std::result::Result<iobuf::buf::IoBuf, Error>)>>> as std::ops::IndexMut<usize>>	impl <std::vec::Vec<T, A> as std::ops::IndexMut<I>>
+instance <std::vec::Vec<u32> as std::ops::Index<usize>>	impl <std::vec::Vec<T, A> as std::ops::Index<I>>
+instance <std::vec::Vec<u32> as std::ops::IndexMut<usize>>	impl <std::vec::Vec<T, A> as std::ops::IndexMut<I>>
+instance <std::vec::Vec<u8> as std::convert::Into<iobuf::bufs::IoBufs>>	impl <T as std::convert::Into<U>>
+instance <u16 as commonware_codec::Read>	impl commonware_codec::types::primitives::<impl commonware_codec::Read for u16>
+instance <u16 as commonware_codec::ReadExt>	impl <T as commonware_codec::ReadExt>
+instance <u16 as commonware_codec::Write>	impl commonware_codec::types::primitives::<impl commonware_codec::Write for u16>
+instance <u16 as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq for u16>
+instance <u16 as std::convert::TryFrom<usize>>	impl std::convert::num::ptr_try_from_impls::<impl std::convert::TryFrom<usize> for u16>
+instance <u16 as std::num::ZeroablePrimitive>	impl <u16 as std::num::ZeroablePrimitive>
+instance <u32 as commonware_codec::Read>	impl commonware_codec::types::primitives::<impl commonware_codec::Read for u32>
+instance <u32 as commonware_codec::ReadExt>	impl <T as commonware_codec::ReadExt>
+instance <u32 as commonware_codec::Write>	impl commonware_codec::types::primitives::<impl commonware_codec::Write for u32>
+instance <u32 as commonware_utils::Widen<usize>>	impl <u32 as commonware_utils::Widen<usize>>
+instance <u32 as std::clone::Clone>	impl std::clone::impls::<impl std::clone::Clone for u32>
+instance <u32 as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq for u32>
+instance <u32 as std::convert::TryFrom<usize>>	impl std::convert::num::ptr_try_from_impls::<impl std::convert::TryFrom<usize> for u32>
+instance <u64 as std::clone::Clone>	impl std::clone::impls::<impl std::clone::Clone for u64>
+instance <u64 as std::cmp::Eq>	impl std::cmp::impls::<impl std::cmp::Eq for u64>
+instance <u64 as std::cmp::Ord>	impl std::cmp::impls::<impl std::cmp::Ord for u64>
+instance <u64 as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq for u64>
+instance <u64 as std::cmp::PartialOrd>	impl std::cmp::impls::<impl std::cmp::PartialOrd for u64>
+instance <u64 as std::convert::From<bool>>	impl std::convert::num::<impl std::convert::From<bool> for u64>
+instance <u64 as std::convert::From<u16>>	impl std::convert::num::<impl std::convert::From<u16> for u64>
+instance <u64 as std::convert::From<u32>>	impl std::convert::num::<impl std::convert::From<u32> for u64>
+instance <u64 as std::default::Default>	impl <u64 as std::default::Default>
+instance <u64 as std::fmt::Debug>	impl core::fmt::num::<impl std::fmt::Debug for u64>
+instance <u64 as std::hash::Hash>	impl core::hash::impls::<impl std::hash::Hash for u64>
+instance <u64 as std::iter::Step>	impl <u64 as std::iter::Step>
+instance <u8 as std::clone::Clone>	impl std::clone::impls::<impl std::clone::Clone for u8>
+instance <u8 as std::default::Default>	impl <u8 as std::default::Default>
+instance <usize as commonware_utils::Widen<u64>>	impl <usize as commonware_utils::Widen<u64>>
+instance <usize as std::clone::Clone>	impl std::clone::impls::<impl std::clone::Clone for usize>
+instance <usize as std::cmp::Eq>	impl std::cmp::impls::<impl std::cmp::Eq for usize>
+instance <usize as std::cmp::Ord>	impl std::cmp::impls::<impl std::cmp::Ord for usize>
+instance <usize as std::cmp::PartialOrd>	impl std::cmp::impls::<impl std::cmp::PartialOrd for usize>
+instance <usize as std::convert::From<u16>>	impl std::convert::num::<impl std::convert::From<u16> for usize>
+instance <usize as std::convert::TryFrom<u64>>	impl std::convert::num::ptr_try_from_impls::<impl std::convert::TryFrom<u64> for usize>
+instance <usize as std::iter::Step>	impl <usize as std::iter::Step>
+instance <usize as std::iter::Sum>	impl <usize as std::iter::Sum>
+instance <usize as std::num::ZeroablePrimitive>	impl <usize as std::num::ZeroablePrimitive>
+instance <usize as std::slice::SliceIndex<[B]>>	impl <usize as std::slice::SliceIndex<[T]>>
+instance <usize as std::slice::SliceIndex<[std::option::Option<std::collections::VecDeque<(usize, std::result::Result<iobuf::buf::IoBuf, Error>)>>]>>	impl <usize as std::slice::SliceIndex<[T]>>
+instance <usize as std::slice::SliceIndex<[u32]>>	impl <usize as std::slice::SliceIndex<[T]>>
+instance <utils::buffer::paged::Checksum as commonware_codec::EncodeFixed>	impl <T as commonware_codec::EncodeFixed>
+instance <utils::buffer::paged::Checksum as commonware_codec::ReadExt>	impl <T as commonware_codec::ReadExt>
+instance <utils::buffer::paged::writer::Writer<B, utils::buffer::paged::writer::Recovering> as std::convert::Into<utils::buffer::paged::writer::Writer<B>>>	impl <T as std::convert::Into<U>>
+instance <utils::handle::Handle<()> as futures::Future>	impl <utils::handle::Handle<T> as futures::Future>
+instance <utils::handle::Handle<()> as futures::FutureExt>	impl <T as futures::FutureExt>
+lock_api.mutex.Mutex	type lock_api::mutex::Mutex
+lock_api.mutex.Mutex.lock	fn lock_api::mutex::Mutex::<R, T>::lock: for<'a> fn(&'a lock_api::mutex::Mutex<R, T>) -> lock_api::mutex::MutexGuard<'a, R, T>
+lock_api.mutex.MutexGuard	type lock_api::mutex::MutexGuard
+lock_api.mutex.MutexGuard.drop	helper: the drop of a value whose type has a drop model
+lock_api.rwlock.RwLock	type lock_api::rwlock::RwLock
+lock_api.rwlock.RwLock.new	fn lock_api::rwlock::RwLock::<R, T>::new: fn(T) -> lock_api::rwlock::RwLock<R, T>
+lock_api.rwlock.RwLock.read	fn lock_api::rwlock::RwLock::<R, T>::read: for<'a> fn(&'a lock_api::rwlock::RwLock<R, T>) -> lock_api::rwlock::RwLockReadGuard<'a, R, T>
+lock_api.rwlock.RwLock.write	fn lock_api::rwlock::RwLock::<R, T>::write: for<'a> fn(&'a lock_api::rwlock::RwLock<R, T>) -> lock_api::rwlock::RwLockWriteGuard<'a, R, T>
+lock_api.rwlock.RwLockReadGuard	type lock_api::rwlock::RwLockReadGuard
+lock_api.rwlock.RwLockWriteGuard	type lock_api::rwlock::RwLockWriteGuard
+parking_lot.raw_mutex.RawMutex	type parking_lot::raw_mutex::RawMutex
+parking_lot.raw_rwlock.RawRwLock	type parking_lot::raw_rwlock::RawRwLock
+std.time.SystemTime	type std::time::SystemTime

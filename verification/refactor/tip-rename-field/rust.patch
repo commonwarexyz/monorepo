@@ -1,0 +1,122 @@
+# refactor: rename the field Buffer.page_size to logical_page_size (runtime/src/utils/buffer/paged/tip.rs)
+# refactor: verification/fields.toml keeps the proof-side name page_size of the field
+diff --git a/runtime/src/utils/buffer/paged/tip.rs b/runtime/src/utils/buffer/paged/tip.rs
+index 06ca4392b..7b1f94a21 100644
+--- a/runtime/src/utils/buffer/paged/tip.rs
++++ b/runtime/src/utils/buffer/paged/tip.rs
+@@ -19,7 +19,7 @@ pub(super) struct Buffer {
+     /// Logical flush threshold. Backing is allocated as bytes arrive.
+     pub(super) capacity: usize,
+     /// Logical payload bytes per page, excluding on-disk checksums.
+-    page_size: usize,
++    logical_page_size: usize,
+ }
+ 
+ impl Buffer {
+@@ -43,7 +43,7 @@ impl Buffer {
+             len: data.len(),
+             offset,
+             capacity,
+-            page_size,
++            logical_page_size: page_size,
+         }
+     }
+ 
+@@ -74,7 +74,7 @@ impl Buffer {
+     #[inline]
+     pub(super) fn partial(&self) -> &[u8] {
+         assert!(
+-            self.len < self.page_size,
++            self.len < self.logical_page_size,
+             "buffer must contain less than one page"
+         );
+         self.tail.as_ref()
+@@ -158,20 +158,20 @@ impl Buffer {
+     /// Transfers every full logical page and retains at most one independent partial page.
+     pub(super) fn drain_full_pages(&mut self) -> IoBufs {
+         // With no full pages, the tail already fits in a page-sized allocation and can be reused.
+-        let full_len = self.len / self.page_size * self.page_size;
++        let full_len = self.len / self.logical_page_size * self.logical_page_size;
+         if full_len == 0 {
+             return IoBufs::default();
+         }
+ 
+         // Transfer prefix owners directly. A partial-only tail with at most one page of backing
+         // can stay writable while those pages are in flight.
+-        let partial_len = self.tail.len() % self.page_size;
++        let partial_len = self.tail.len() % self.logical_page_size;
+         let tail_full_len = self.tail.len() - partial_len;
+         let mut drained = std::mem::take(&mut self.prefix);
+-        if tail_full_len > 0 || self.tail.capacity() > self.page_size {
++        if tail_full_len > 0 || self.tail.capacity() > self.logical_page_size {
+             // Detach the partial page when the tail contributes full pages or owns a larger
+             // allocation, so the old backing can be freed once its I/O completes.
+-            let mut retained = Self::allocate_page(self.page_size, partial_len);
++            let mut retained = Self::allocate_page(self.logical_page_size, partial_len);
+             if partial_len > 0 {
+                 retained.put_slice(&self.tail.as_ref()[tail_full_len..]);
+             }
+@@ -190,7 +190,7 @@ impl Buffer {
+         assert!(
+             drained
+                 .iter()
+-                .all(|chunk| chunk.len().is_multiple_of(self.page_size)),
++                .all(|chunk| chunk.len().is_multiple_of(self.logical_page_size)),
+             "drained chunks must contain whole pages"
+         );
+         self.len = partial_len;
+@@ -204,10 +204,10 @@ impl Buffer {
+     /// Replaces the buffered partial page and detaches all prior backing.
+     pub(super) fn replace(&mut self, offset: u64, data: &[u8]) {
+         assert!(
+-            data.len() < self.page_size,
++            data.len() < self.logical_page_size,
+             "replacement data must be less than one page"
+         );
+-        let mut tail = Self::allocate_page(self.page_size, data.len());
++        let mut tail = Self::allocate_page(self.logical_page_size, data.len());
+         tail.put_slice(data);
+         self.prefix = IoBufs::default();
+         self.tail = tail;
+@@ -240,17 +240,17 @@ impl Buffer {
+         // target, capped by the remaining flush budget. A single append may exceed that budget.
+         let filled = self.len.checked_add(spare).expect("buffer growth overflow");
+         assert!(
+-            filled.is_multiple_of(self.page_size),
++            filled.is_multiple_of(self.logical_page_size),
+             "a filled tail must end on a page boundary"
+         );
+         let needed = additional - spare;
+         let remaining = self.capacity.saturating_sub(filled);
+-        let base = self.page_size.max(filled.min(remaining));
++        let base = self.logical_page_size.max(filled.min(remaining));
+         let target = needed.max(base);
+ 
+         // Round up to whole pages so the completed allocation can join the prefix.
+         let request = target
+-            .checked_next_multiple_of(self.page_size)
++            .checked_next_multiple_of(self.logical_page_size)
+             .expect("buffer growth overflow");
+         IoBufMut::with_capacity(request)
+     }
+@@ -259,7 +259,7 @@ impl Buffer {
+     fn retire_tail(&mut self, next: IoBufMut) {
+         let old = std::mem::replace(&mut self.tail, next).freeze();
+         assert!(
+-            old.len().is_multiple_of(self.page_size),
++            old.len().is_multiple_of(self.logical_page_size),
+             "prefix chunks must contain whole pages"
+         );
+         self.prefix.append(old);
+diff --git a/verification/fields.toml b/verification/fields.toml
+--- a/verification/fields.toml
++++ b/verification/fields.toml
+@@ -149,7 +149,7 @@
+ len = "len"
+ offset = "offset"
+ capacity = "capacity"
+-page_size = "page_size"
++page_size = "logical_page_size"
+ 
+ [commonware_runtime::utils::buffer::paged::view::Cursor]
+ chunks = "chunks"

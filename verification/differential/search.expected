@@ -1,0 +1,33 @@
+# The crash search as a standing check (run.sh, src/search, README "The crash search").
+# Each line names one bounded search of the production code and one class of broken promise it
+# shows, or none:  <component> <crashes> <seed> <scripts> [adversary] | <class>
+# A search shows exactly the classes its lines list: a class that appears or disappears fails
+# run.sh. A change here is a change of what a crash can do to a store.
+#
+# In scope: after any crashes an open returns the last completed commit or one in flight since,
+# never an older commit that an open dropped, never data that no commit wrote together. No search
+# of the production code shows a class in scope, with one crash or two.
+metadata 1 1 1000 | none
+metadata 2 1 100 | none
+metadata-shrink 2 1 1 | none
+journal 1 1 600 | none
+journal 2 1 60 | none
+paged 1 1 600 | none
+paged 2 1 40 | none
+#
+# Out of scope by the owner's rule: a torn or cut copy whose bytes end in their own CRC-32C. The
+# adversary (crc.rs) picks a free key or size that makes one, so every class it shows is outside
+# scope. A class in scope on these lines is a coincidence the search failed to tell.
+metadata-shrink 2 1 1 adversary | outside scope: checksum coincidence (lost: a torn write)
+metadata-shrink 2 1 1 adversary | outside scope: checksum coincidence (open-error: a torn write)
+metadata-shrink 2 1 1 adversary | outside scope: checksum coincidence (lost: a resize stopped part way)
+metadata-shrink 2 1 1 adversary | outside scope: checksum coincidence (open-error: a resize stopped part way)
+metadata 2 1 44 adversary | outside scope: checksum coincidence (lost: a torn write)
+metadata 2 1 44 adversary | outside scope: checksum coincidence (open-error: a torn write)
+metadata 2 1 44 adversary | outside scope: checksum coincidence (lost: a resize stopped part way)
+metadata 2 1 44 adversary | outside scope: checksum coincidence (open-error: a resize stopped part way)
+metadata 2 1 44 adversary | outside scope: checksum coincidence (lost: a reset stopped part way)
+metadata 2 1 44 adversary | outside scope: checksum coincidence (open-error: a reset stopped part way)
+journal 2 1 20 adversary | outside scope: checksum coincidence (lost: a torn write)
+journal 2 1 20 adversary | outside scope: checksum coincidence (open-error: a torn write)
+journal 2 1 20 adversary | outside scope: checksum coincidence (open-error: a reset stopped part way)

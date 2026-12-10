@@ -1,0 +1,1 @@
+quiet_events = ["neg_quiet_code_elsewhere::f | test: x > 0 holds at the event | panics: neg_quiet_code_elsewhere.rs: x / 2"]

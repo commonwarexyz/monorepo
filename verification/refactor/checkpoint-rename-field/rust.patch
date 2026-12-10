@@ -1,0 +1,153 @@
+# refactor: rename the field Checkpoint.metadata to store (storage/src/journal/contiguous/checkpoint.rs)
+# refactor: verification/fields.toml keeps the proof-side name metadata of the field
+diff --git a/storage/src/journal/contiguous/checkpoint.rs b/storage/src/journal/contiguous/checkpoint.rs
+index 35b68287f..c5149a37f 100644
+--- a/storage/src/journal/contiguous/checkpoint.rs
++++ b/storage/src/journal/contiguous/checkpoint.rs
+@@ -45,7 +45,7 @@ const RECOVERY_WATERMARK_KEY: u64 = 3;
+ 
+ /// The journal's durable recovery checkpoint.
+ pub(super) struct Checkpoint<E: Context> {
+-    metadata: Metadata<E, u64, VecU64>,
++    store: Metadata<E, u64, VecU64>,
+ }
+ 
+ impl<E: Context> Checkpoint<E> {
+@@ -59,12 +59,12 @@ impl<E: Context> Checkpoint<E> {
+             },
+         )
+         .await?;
+-        Ok(Self { metadata })
++        Ok(Self { store: metadata })
+     }
+ 
+     /// Read a `u64`-valued entry, if present.
+     fn get(&self, key: u64) -> Option<u64> {
+-        self.metadata.get(&key).copied().map(u64::from)
++        self.store.get(&key).copied().map(u64::from)
+     }
+ 
+     /// The recovery watermark, if one has been recorded.
+@@ -93,13 +93,13 @@ impl<E: Context> Checkpoint<E> {
+         // while the boundary is mid-blob.
+         if boundary.is_multiple_of(items_per_blob) {
+             if self.boundary_hint().is_some() {
+-                self.metadata.remove(&PRUNING_BOUNDARY_KEY);
++                self.store.remove(&PRUNING_BOUNDARY_KEY);
+             }
+         } else if self.boundary_hint() != Some(boundary) {
+-            self.metadata.put(PRUNING_BOUNDARY_KEY, boundary.into());
++            self.store.put(PRUNING_BOUNDARY_KEY, boundary.into());
+         }
+         if self.watermark() != Some(watermark) {
+-            self.metadata.put(RECOVERY_WATERMARK_KEY, watermark.into());
++            self.store.put(RECOVERY_WATERMARK_KEY, watermark.into());
+         }
+         // Always sync, even if this call staged nothing: `lower_watermark` stages without syncing,
+         // so skipping the sync when our own entries are unchanged could drop that pending change.
+@@ -118,16 +118,16 @@ impl<E: Context> Checkpoint<E> {
+         if matches!(self.watermark(), Some(current) if current >= watermark) {
+             return Ok((self, Handle::ready(Ok(()))));
+         }
+-        self.metadata.put(RECOVERY_WATERMARK_KEY, watermark.into());
+-        let (metadata, handle) = self.metadata.start_sync().await?;
+-        self.metadata = metadata;
++        self.store.put(RECOVERY_WATERMARK_KEY, watermark.into());
++        let (metadata, handle) = self.store.start_sync().await?;
++        self.store = metadata;
+         Ok((self, handle))
+     }
+ 
+     /// Wait for a started watermark advance to complete, surfacing its failure without writing
+     /// anything.
+     pub(super) async fn wait_for_sync(&mut self) -> Result<(), Error> {
+-        Ok(self.metadata.wait_for_sync().await?)
++        Ok(self.store.wait_for_sync().await?)
+     }
+ 
+     /// Lower a recorded watermark to `limit` if it is higher. Call this before blob state moves
+@@ -135,14 +135,14 @@ impl<E: Context> Checkpoint<E> {
+     /// metadata, and the caller must sync it.
+     pub(super) fn lower_watermark(&mut self, limit: u64) {
+         if self.watermark().is_some_and(|current| current > limit) {
+-            self.metadata.put(RECOVERY_WATERMARK_KEY, limit.into());
++            self.store.put(RECOVERY_WATERMARK_KEY, limit.into());
+         }
+     }
+ 
+     /// Durably record the intent to clear to `target`, lowering the watermark first.
+     pub(super) async fn stage_clear(mut self, target: u64) -> Result<Self, Error> {
+         self.lower_watermark(target);
+-        self.metadata.put(CLEAR_TARGET_KEY, target.into());
++        self.store.put(CLEAR_TARGET_KEY, target.into());
+         self.sync().await
+     }
+ 
+@@ -153,19 +153,19 @@ impl<E: Context> Checkpoint<E> {
+         items_per_blob: u64,
+         target: u64,
+     ) -> Result<Self, Error> {
+-        self.metadata.remove(&CLEAR_TARGET_KEY);
++        self.store.remove(&CLEAR_TARGET_KEY);
+         self.persist(items_per_blob, target, target).await
+     }
+ 
+     /// Make staged entries durable.
+     pub(super) async fn sync(mut self) -> Result<Self, Error> {
+-        self.metadata = self.metadata.sync().await?;
++        self.store = self.store.sync().await?;
+         Ok(self)
+     }
+ 
+     /// Remove the checkpoint's partition.
+     pub(super) async fn destroy(self) -> Result<(), Error> {
+-        self.metadata.destroy().await?;
++        self.store.destroy().await?;
+         Ok(())
+     }
+ }
+@@ -184,27 +184,27 @@ mod tests {
+         pub(crate) fn set_watermark(&mut self, watermark: Option<u64>) {
+             match watermark {
+                 Some(watermark) => {
+-                    self.metadata.put(RECOVERY_WATERMARK_KEY, watermark.into());
++                    self.store.put(RECOVERY_WATERMARK_KEY, watermark.into());
+                 }
+                 None => {
+-                    self.metadata.remove(&RECOVERY_WATERMARK_KEY);
++                    self.store.remove(&RECOVERY_WATERMARK_KEY);
+                 }
+             }
+         }
+ 
+         /// Set the mid-blob pruning boundary directly.
+         pub(crate) fn set_boundary_hint(&mut self, boundary: u64) {
+-            self.metadata.put(PRUNING_BOUNDARY_KEY, boundary.into());
++            self.store.put(PRUNING_BOUNDARY_KEY, boundary.into());
+         }
+ 
+         /// Stage a clear intent directly.
+         pub(crate) fn set_clear_target(&mut self, target: u64) {
+-            self.metadata.put(CLEAR_TARGET_KEY, target.into());
++            self.store.put(CLEAR_TARGET_KEY, target.into());
+         }
+ 
+         /// Remove every entry, simulating metadata corruption.
+         pub(crate) fn clear(&mut self) {
+-            self.metadata.clear();
++            self.store.clear();
+         }
+     }
+ 
+diff --git a/verification/fields.toml b/verification/fields.toml
+--- a/verification/fields.toml
++++ b/verification/fields.toml
+@@ -196,7 +196,7 @@
+ tail_predecessor_sync = "tail_predecessor_sync"
+ 
+ [commonware_storage::journal::contiguous::checkpoint::Checkpoint]
+-metadata = "metadata"
++metadata = "store"
+ 
+ [commonware_storage::journal::contiguous::fixed::Config]
+ partition = "partition"

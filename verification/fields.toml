@@ -1,0 +1,308 @@
+# The proof-side names and the order of the fields of generated structs (extractor/src/fields.rs).
+#
+#   [crate::path::Struct]
+#   name = "field"        the generated Lean names the Rust field `field` `name`
+#
+# A section lists every field of its struct, a tuple field by its index (_0 = "0"), in the order
+# of the Lean structure. The generated Lean names and orders the fields of a listed struct by its
+# section and tags the struct fields_table, so a rename or a reorder of the Rust fields changes
+# lines here and nothing in the generated Lean or the proofs. The extraction refuses an entry
+# whose Rust field does not exist, a field with two entries or none, and a proof-side name given
+# twice. Core/FieldTable.lean refuses a proof that names a field, the constructor or a recursor of
+# a generated struct that this table does not list.
+
+[commonware_codec::buf::Copying]
+_0 = "0"
+
+[commonware_codec::config::RangeCfg]
+start = "start"
+end = "end"
+
+[commonware_codec::varint::Decoder]
+result = "result"
+bits_read = "bits_read"
+
+[commonware_codec::varint::UInt]
+_0 = "0"
+
+[commonware_runtime::BlobVersion]
+_0 = "0"
+
+[commonware_runtime::ReadOptions]
+_0 = "0"
+
+[commonware_runtime::WriteOptions]
+_0 = "0"
+
+[commonware_runtime::iobuf::buf::IoBufMut]
+ptr = "ptr"
+len = "len"
+cap = "cap"
+owner = "owner"
+
+[commonware_runtime::iobuf::buf::IoBuf]
+ptr = "ptr"
+len = "len"
+owner = "owner"
+
+[commonware_runtime::iobuf::bufs::IoBufsMut]
+inner = "inner"
+
+[commonware_runtime::iobuf::bufs::IoBufs]
+inner = "inner"
+
+[commonware_runtime::iobuf::owner::BytesOwner]
+owner = "owner"
+ptr = "ptr"
+len = "len"
+
+[commonware_runtime::iobuf::owner::Descriptor]
+_0 = "0"
+
+[commonware_runtime::iobuf::owner::Fields]
+size = "size"
+align = "align"
+tail = "tail"
+
+[commonware_runtime::iobuf::owner::Format]
+align_bits = "align_bits"
+tail_bits = "tail_bits"
+size_bits = "size_bits"
+
+[commonware_runtime::iobuf::owner::OwnerCell]
+_0 = "0"
+
+[commonware_runtime::iobuf::owner::Owner]
+_0 = "0"
+
+[commonware_runtime::iobuf::owner::Record]
+refs = "refs"
+storage = "storage"
+
+[commonware_runtime::utils::buffer::Completion]
+_0 = "0"
+
+[commonware_runtime::utils::buffer::paged::ActiveChecksum]
+slot = "slot"
+len = "len"
+crc = "crc"
+
+[commonware_runtime::utils::buffer::paged::Checksum]
+len1 = "len1"
+crc1 = "crc1"
+len2 = "len2"
+crc2 = "crc2"
+
+[commonware_runtime::utils::buffer::paged::cache::CacheRef]
+page_size = "page_size"
+next_id = "next_id"
+cache = "cache"
+
+[commonware_runtime::utils::buffer::paged::read::BufferState]
+buffer = "buffer"
+num_pages = "num_pages"
+last_page_len = "last_page_len"
+
+[commonware_runtime::utils::buffer::paged::read::Inflight]
+first_page = "first_page"
+pages = "pages"
+read = "read"
+
+[commonware_runtime::utils::buffer::paged::read::PageReader]
+blob = "blob"
+physical_page_size = "physical_page_size"
+page_size = "page_size"
+physical_blob_size = "physical_blob_size"
+logical_blob_size = "logical_blob_size"
+partial_page = "partial_page"
+blob_page = "blob_page"
+batch_pages = "batch_pages"
+inflight = "inflight"
+read_options = "read_options"
+logical_end = "logical_end"
+physical_end = "physical_end"
+
+[commonware_runtime::utils::buffer::paged::read::ReplayBuf]
+physical_page_size = "physical_page_size"
+page_size = "page_size"
+buffers = "buffers"
+current_page = "current_page"
+offset_in_page = "offset_in_page"
+remaining = "remaining"
+
+[commonware_runtime::utils::buffer::paged::read::Replay]
+reader = "reader"
+buffer = "buffer"
+exhausted = "exhausted"
+
+[commonware_runtime::utils::buffer::paged::sealed::SealedInner]
+blob = "blob"
+size = "size"
+partial_page = "partial_page"
+cache_ref = "cache_ref"
+id = "id"
+
+[commonware_runtime::utils::buffer::paged::sealed::Sealed]
+inner = "inner"
+
+[commonware_runtime::utils::buffer::paged::tip::Buffer]
+prefix = "prefix"
+tail = "tail"
+len = "len"
+offset = "offset"
+capacity = "capacity"
+page_size = "page_size"
+
+[commonware_runtime::utils::buffer::paged::view::Cursor]
+chunks = "chunks"
+chunk = "chunk"
+position = "position"
+
+[commonware_runtime::utils::buffer::paged::view::View]
+blob = "blob"
+cache_ref = "cache_ref"
+id = "id"
+size = "size"
+tail_offset = "tail_offset"
+tail = "tail"
+
+[commonware_runtime::utils::buffer::paged::writer::Writer]
+phase = "phase"
+blob = "blob"
+current_page = "current_page"
+partial_page_state = "partial_page_state"
+durable_page_state = "durable_page_state"
+sync_state = "sync_state"
+id = "id"
+cache_ref = "cache_ref"
+buffer = "buffer"
+
+[commonware_storage::journal::contiguous::blobs::Metrics]
+tracked = "tracked"
+synced = "synced"
+pruned = "pruned"
+
+[commonware_storage::journal::contiguous::blobs::Partition]
+context = "context"
+name = "name"
+page_cache = "page_cache"
+write_buffer = "write_buffer"
+
+[commonware_storage::journal::contiguous::blobs::Writable]
+partition = "partition"
+metrics = "metrics"
+tail = "tail"
+oldest_blob_index = "oldest_blob_index"
+sealed = "sealed"
+sealed_snapshot = "sealed_snapshot"
+tail_predecessor_sync = "tail_predecessor_sync"
+
+[commonware_storage::journal::contiguous::checkpoint::Checkpoint]
+metadata = "metadata"
+
+[commonware_storage::journal::contiguous::fixed::Config]
+partition = "partition"
+items_per_blob = "items_per_blob"
+page_cache = "page_cache"
+write_buffer = "write_buffer"
+replay_buffer = "replay_buffer"
+
+[commonware_storage::journal::contiguous::fixed::Inner]
+blobs = "blobs"
+checkpoint = "checkpoint"
+bounds = "bounds"
+items_per_blob = "items_per_blob"
+metrics = "metrics"
+barrier = "barrier"
+_phantom = "_phantom"
+
+[commonware_storage::journal::contiguous::fixed::Journal]
+_0 = "0"
+
+[commonware_storage::journal::contiguous::fixed::Reader]
+blobs = "blobs"
+bounds = "bounds"
+items_per_blob = "items_per_blob"
+metrics = "metrics"
+_phantom = "_phantom"
+
+[commonware_storage::journal::contiguous::fixed::RecoveredBounds]
+size = "size"
+recovery_watermark = "recovery_watermark"
+
+[commonware_storage::journal::contiguous::fixed::Recovery]
+context = "context"
+cfg = "cfg"
+checkpoint = "checkpoint"
+partition = "partition"
+pending = "pending"
+discarded = "discarded"
+bounds = "bounds"
+watermark = "watermark"
+bounded = "bounded"
+_marker = "_marker"
+
+[commonware_storage::journal::durability::Barrier]
+boundary = "boundary"
+pending = "pending"
+
+[commonware_storage::metadata::Config]
+partition = "partition"
+codec_config = "codec_config"
+
+[commonware_storage::metadata::storage::Info]
+start = "start"
+length = "length"
+
+[commonware_storage::metadata::storage::Inner]
+context = "context"
+map = "map"
+partition = "partition"
+state = "state"
+sync_overwrites = "sync_overwrites"
+sync_rewrites = "sync_rewrites"
+keys = "keys"
+
+[commonware_storage::metadata::storage::Metadata]
+_0 = "0"
+
+[commonware_storage::metadata::storage::State]
+cursor = "cursor"
+next_version = "next_version"
+key_order_changed = "key_order_changed"
+blobs = "blobs"
+pending = "pending"
+
+[commonware_storage::metadata::storage::Wrapper]
+blob = "blob"
+version = "version"
+lengths = "lengths"
+modified = "modified"
+data = "data"
+
+[commonware_utils::cache::Cache]
+index = "index"
+hasher = "hasher"
+slots = "slots"
+free = "free"
+capacity = "capacity"
+topology = "topology"
+small = "small"
+main = "main"
+ghost = "ghost"
+
+[commonware_utils::futures::try_join_all::Bounded]
+inner = "inner"
+lower = "lower"
+upper = "upper"
+
+[commonware_utils::futures::try_join_all::Indexed]
+future = "future"
+index = "index"
+
+[commonware_utils::futures::try_join_all::Unordered]
+values = "values"
+futures = "futures"
+
+[commonware_utils::sequence::vec_u64::VecU64]
+_0 = "0"

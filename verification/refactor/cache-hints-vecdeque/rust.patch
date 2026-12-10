@@ -1,0 +1,24 @@
+# refactor: the private field Cache::hints (runtime/src/utils/buffer/paged/cache.rs) is a
+# refactor: VecDeque<usize> in place of a Vec<usize>
+diff --git a/runtime/src/utils/buffer/paged/cache.rs b/runtime/src/utils/buffer/paged/cache.rs
+index 8165c483f..8dc809580 100644
+--- a/runtime/src/utils/buffer/paged/cache.rs
++++ b/runtime/src/utils/buffer/paged/cache.rs
+@@ -607,7 +607,7 @@ struct Cache {
+     /// [Self::hint_index] can wrap with a mask instead of a division, and at least twice the
+     /// cache capacity: a full cache has one live page per `capacity`, so sizing at capacity
+     /// makes hint collisions (and their slower fallback lookups) common.
+-    hints: Vec<usize>,
++    hints: VecDeque<usize>,
+ 
+     /// Logical size of each page in bytes (the payload stored per page, excluding the CRC
+     /// record appended on disk).
+@@ -1077,7 +1077,7 @@ impl Cache {
+         let hints = capacity.get().saturating_mul(2).next_power_of_two();
+         Self {
+             cache,
+-            hints: vec![usize::MAX; hints],
++            hints: VecDeque::from(vec![usize::MAX; hints]),
+             page_size,
+             page_fetches: AHashMap::new(),
+             batches: BatchRegistry::default(),

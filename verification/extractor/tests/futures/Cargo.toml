@@ -1,0 +1,15 @@
+# Inputs for the rule that generates hand-written futures (extractor/src/poll.rs). Each module
+# has a function f that is the root of one case. tests/run.sh extracts them one by one, and
+# cargo test runs the same functions in Rust: the values the Lean checks state are Rust's.
+[package]
+name = "futures_cases"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+futures = "=0.3.34"
+parking_lot = "=0.13.0"
+pin-project = "=1.1.13"
+
+[workspace]

@@ -1,0 +1,1 @@
+quiet_drop = ["pos_drop_weak_leaf::ext::Holder | test: releases a weak count only"]

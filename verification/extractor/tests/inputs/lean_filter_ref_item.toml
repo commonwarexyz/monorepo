@@ -1,0 +1,1 @@
+shared_heads = ["<std::vec::Vec<T, A> as std::iter::IntoIterator> | alloc's impl yields the elements in order: so do the hand models whose head is IntoIterator (Array T), and the impl for I: Iterator needs an Iterator at Array T, which has none"]

@@ -1,0 +1,12 @@
+diff --git a/storage/src/metadata/storage.rs b/storage/src/metadata/storage.rs
+index 57eed96..d51a57a 100644
+--- a/storage/src/metadata/storage.rs
++++ b/storage/src/metadata/storage.rs
+@@ -237,7 +237,6 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+             Loaded::Valid(map, wrapper) => Ok((map, wrapper)),
+             Loaded::Invalid(blob) => {
+                 blob.resize(0).await?;
+-                blob.sync().await?;
+                 Ok((BTreeMap::new(), Wrapper::empty(blob)))
+             }
+         }

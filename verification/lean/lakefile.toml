@@ -1,0 +1,34 @@
+name = "Commonware"
+version = "0.1.0"
+defaultTargets = ["Commonware"]
+
+# Every module under Commonware/ is part of the library. There is no root
+# Commonware.lean file and no dependency besides Lean itself.
+[[lean_lib]]
+name = "Commonware"
+globs = ["Commonware.+"]
+
+# Replays runtime traces through the storage model. See verification/differential/README.md.
+[[lean_exe]]
+name = "differential"
+root = "Commonware.Differential.Main"
+
+# Compares extracted functions with the production Rust on random inputs.
+[[lean_exe]]
+name = "differential-pure"
+root = "Commonware.Differential.PureMain"
+
+# Compares the std collection and iterator models with Rust std. See verification/differential/README.md.
+[[lean_exe]]
+name = "differential-std"
+root = "Commonware.Differential.StdCollMain"
+
+# Compares the model of commonware_runtime::Handle with the Rust handle.
+[[lean_exe]]
+name = "differential-handle"
+root = "Commonware.Differential.HandleCollMain"
+
+# Compares the generated commonware_utils::futures::try_join_all with the Rust function.
+[[lean_exe]]
+name = "differential-join"
+root = "Commonware.Differential.JoinCollMain"

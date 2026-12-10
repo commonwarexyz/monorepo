@@ -1,0 +1,494 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+# Items referenced by the extracted code that are not extracted.
+# Each needs a hand-written model with this Lean name.
+Commonware.Std.Arc.instClone	helper: the counted model of impl Clone for Arc<T, A>. A counted Rc<T, A> is the same Lean type, with an impl Clone of its own
+Commonware.Std.FnSt.run2	helper: a call of a callable with state (DESIGN.md 4.4)
+Commonware.Std.Lends.lends	helper: what a handle leaves in the place it borrows (DESIGN.md 4.4)
+Commonware.Std.instFromArcSliceClone	helper: the hand model of impl<T: Clone> From<&[T]> for Arc<[T]> at a counted Arc (Std/VecClone.lean): each element cloned in order, the clones made so far dropped in order when one panics, then a new count cell around the clones. An erased Arc over elements that are not Copy is refused (arcs.rs wrapper_from)
+alloc.alloc.Global	type std::alloc::Global
+alloc.boxed.Box_Global.new	fn std::boxed::Box::<T>::new: fn(T) -> std::boxed::Box<T>
+alloc.collections.btree.map.BTreeMap	type std::collections::BTreeMap
+alloc.collections.btree.map.BTreeMap.clear	fn std::collections::BTreeMap::<K, V, A>::clear: for<'a> fn(&'a mut std::collections::BTreeMap<K, V, A>)
+alloc.collections.btree.map.BTreeMap.entry	fn std::collections::BTreeMap::<K, V, A>::entry: for<'a> fn(&'a mut std::collections::BTreeMap<K, V, A>, K) -> std::collections::btree_map::Entry<'a, K, V, A>
+alloc.collections.btree.map.BTreeMap.extract_if	fn std::collections::BTreeMap::<K, V, A>::extract_if: for<'a> fn(&'a mut std::collections::BTreeMap<K, V, A>, R, F) -> std::collections::btree_map::ExtractIf<'a, K, V, R, F, A>
+alloc.collections.btree.map.BTreeMap.get	fn std::collections::BTreeMap::<K, V, A>::get: for<'a, 'b> fn(&'a std::collections::BTreeMap<K, V, A>, &'b Q) -> std::option::Option<&'a V>
+alloc.collections.btree.map.BTreeMap.get_mut	fn std::collections::BTreeMap::<K, V, A>::get_mut: for<'a, 'b> fn(&'a mut std::collections::BTreeMap<K, V, A>, &'b Q) -> std::option::Option<&'a mut V>
+alloc.collections.btree.map.BTreeMap.insert	fn std::collections::BTreeMap::<K, V, A>::insert: for<'a> fn(&'a mut std::collections::BTreeMap<K, V, A>, K, V) -> std::option::Option<V>
+alloc.collections.btree.map.BTreeMap.keys	fn std::collections::BTreeMap::<K, V, A>::keys: for<'a> fn(&'a std::collections::BTreeMap<K, V, A>) -> std::collections::btree_map::Keys<'a, K, V>
+alloc.collections.btree.map.BTreeMap.last_key_value	fn std::collections::BTreeMap::<K, V, A>::last_key_value: for<'a> fn(&'a std::collections::BTreeMap<K, V, A>) -> std::option::Option<(&'a K, &'a V)>
+alloc.collections.btree.map.BTreeMap.len	fn std::collections::BTreeMap::<K, V, A>::len: for<'a> fn(&'a std::collections::BTreeMap<K, V, A>) -> usize
+alloc.collections.btree.map.BTreeMap.remove	fn std::collections::BTreeMap::<K, V, A>::remove: for<'a, 'b> fn(&'a mut std::collections::BTreeMap<K, V, A>, &'b Q) -> std::option::Option<V>
+alloc.collections.btree.map.BTreeMap.retain	fn std::collections::BTreeMap::<K, V, A>::retain: for<'a> fn(&'a mut std::collections::BTreeMap<K, V, A>, F)
+alloc.collections.btree.map.BTreeMap.retain'lend	fn std::collections::BTreeMap::<K, V, A>::retain that uses up a handle and returns its final state
+alloc.collections.btree.map.BTreeMap_Global.new	fn std::collections::BTreeMap::<K, V>::new: fn() -> std::collections::BTreeMap<K, V>
+alloc.collections.btree.map.ExtractIf	type std::collections::btree_map::ExtractIf
+alloc.collections.btree.map.IntoIter	type std::collections::btree_map::IntoIter
+alloc.collections.btree.map.Iter	type std::collections::btree_map::Iter
+alloc.collections.btree.map.Keys	type std::collections::btree_map::Keys
+alloc.collections.btree.map.entry.Entry	type std::collections::btree_map::Entry
+alloc.collections.btree.map.entry.VacantEntry	type std::collections::btree_map::VacantEntry
+alloc.collections.btree.map.entry.VacantEntry.insert	fn std::collections::btree_map::VacantEntry::<'a, K, V, A>::insert: fn(std::collections::btree_map::VacantEntry<'a, K, V, A>, V) -> &'a mut V
+alloc.collections.btree.set.BTreeSet	type std::collections::BTreeSet
+alloc.collections.btree.set.BTreeSet.clear	fn std::collections::BTreeSet::<T, A>::clear: for<'a> fn(&'a mut std::collections::BTreeSet<T, A>)
+alloc.collections.btree.set.BTreeSet.insert	fn std::collections::BTreeSet::<T, A>::insert: for<'a> fn(&'a mut std::collections::BTreeSet<T, A>, T) -> bool
+alloc.collections.btree.set.BTreeSet.is_empty	fn std::collections::BTreeSet::<T, A>::is_empty: for<'a> fn(&'a std::collections::BTreeSet<T, A>) -> bool
+alloc.collections.btree.set.BTreeSet.iter	fn std::collections::BTreeSet::<T, A>::iter: for<'a> fn(&'a std::collections::BTreeSet<T, A>) -> std::collections::btree_set::Iter<'a, T>
+alloc.collections.btree.set.BTreeSet_Global.new	fn std::collections::BTreeSet::<T>::new: fn() -> std::collections::BTreeSet<T>
+alloc.collections.btree.set.Iter	type std::collections::btree_set::Iter
+alloc.fmt.format	fn std::fmt::format: for<'a> fn(std::fmt::Arguments<'a>) -> std::string::String
+alloc.rcs.arc.Arc_Global.new	fn std::sync::Arc::<T>::new: fn(T) -> std::sync::Arc<T>
+alloc.string.String	type std::string::String
+alloc.vec.Vec	type std::vec::Vec
+alloc.vec.Vec.as_slice	fn std::vec::Vec::<T, A>::as_slice: for<'a> fn(&'a std::vec::Vec<T, A>) -> &'a [T]
+alloc.vec.Vec.clear	fn std::vec::Vec::<T, A>::clear: for<'a> fn(&'a mut std::vec::Vec<T, A>)
+alloc.vec.Vec.drain	fn std::vec::Vec::<T, A>::drain: for<'a> fn(&'a mut std::vec::Vec<T, A>, R) -> std::vec::Drain<'a, T, A>
+alloc.vec.Vec.is_empty	fn std::vec::Vec::<T, A>::is_empty: for<'a> fn(&'a std::vec::Vec<T, A>) -> bool
+alloc.vec.Vec.len	fn std::vec::Vec::<T, A>::len: for<'a> fn(&'a std::vec::Vec<T, A>) -> usize
+alloc.vec.Vec.pop	fn std::vec::Vec::<T, A>::pop: for<'a> fn(&'a mut std::vec::Vec<T, A>) -> std::option::Option<T>
+alloc.vec.Vec.push	fn std::vec::Vec::<T, A>::push: for<'a> fn(&'a mut std::vec::Vec<T, A>, T)
+alloc.vec.Vec.retain	fn std::vec::Vec::<T, A>::retain: for<'a> fn(&'a mut std::vec::Vec<T, A>, F)
+alloc.vec.Vec_Global.new	fn std::vec::Vec::<T>::new: fn() -> std::vec::Vec<T>
+alloc.vec.Vec_Global.with_capacity	fn std::vec::Vec::<T>::with_capacity: fn(usize) -> std::vec::Vec<T>
+alloc.vec.drain.Drain	type std::vec::Drain
+alloc.vec.into_iter.IntoIter	type std::vec::IntoIter
+bytes.buf.buf_impl.Buf	trait bytes::Buf
+bytes.buf.buf_mut.BufMut	trait bytes::BufMut
+commonware_codec.buf.Buf	trait commonware_codec::Buf
+commonware_codec.codec.EncodeSize	trait commonware_codec::EncodeSize
+commonware_codec.codec.FixedSize	trait commonware_codec::FixedSize
+commonware_codec.codec.Read	trait commonware_codec::Read
+commonware_codec.codec.Write	trait commonware_codec::Write
+commonware_codec.extensions.ReadExt	trait commonware_codec::ReadExt
+commonware_cryptography.crc32.Crc32.checksum	fn commonware_cryptography::Crc32::checksum: for<'a> fn(&'a [u8]) -> u32
+commonware_formatting.hex	fn commonware_formatting::hex: for<'a> fn(&'a [u8]) -> std::string::String
+commonware_runtime.Blob	trait commonware_runtime::Blob
+commonware_runtime.ReadOptions.DONT_CACHE	const commonware_runtime::ReadOptions::DONT_CACHE
+commonware_runtime.Storage	trait commonware_runtime::Storage
+commonware_runtime.Supervisor	trait commonware_runtime::Supervisor
+commonware_runtime.WriteOptions.DONT_CACHE	const commonware_runtime::WriteOptions::DONT_CACHE
+commonware_runtime.WriteOptions.SYNC	const commonware_runtime::WriteOptions::SYNC
+commonware_runtime.iobuf.buf.IoBuf.len'	fn commonware_runtime::IoBuf::len: for<'a> fn(&'a commonware_runtime::IoBuf) -> usize
+commonware_runtime.iobuf.buf.IoBuf.slice	fn commonware_runtime::IoBuf::slice: for<'a> fn(&'a commonware_runtime::IoBuf, impl RangeBounds<usize>) -> commonware_runtime::IoBuf
+commonware_runtime.iobuf.buf.IoBufMut.capacity	fn commonware_runtime::IoBufMut::capacity: for<'a> fn(&'a commonware_runtime::IoBufMut) -> usize
+commonware_runtime.iobuf.buf.IoBufMut.clear	fn commonware_runtime::IoBufMut::clear: for<'a> fn(&'a mut commonware_runtime::IoBufMut)
+commonware_runtime.iobuf.buf.IoBufMut.freeze	fn commonware_runtime::IoBufMut::freeze: fn(commonware_runtime::IoBufMut) -> commonware_runtime::IoBuf
+commonware_runtime.iobuf.buf.IoBufMut.len'	fn commonware_runtime::IoBufMut::len: for<'a> fn(&'a commonware_runtime::IoBufMut) -> usize
+commonware_runtime.iobuf.buf.IoBufMut.with_capacity	fn commonware_runtime::IoBufMut::with_capacity: fn(usize) -> commonware_runtime::IoBufMut
+commonware_runtime.iobuf.bufs.IoBufsMut.coalesce	fn commonware_runtime::IoBufsMut::coalesce: fn(commonware_runtime::IoBufsMut) -> commonware_runtime::IoBufMut
+commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size'	fn commonware_runtime::buffer::paged::CacheRef::page_size: for<'a> fn(&'a commonware_runtime::buffer::paged::CacheRef) -> std::num::NonZero<u16>
+commonware_runtime.utils.buffer.paged.writer.Writer.append_owned	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::append_owned: fn(commonware_runtime::buffer::paged::Writer<B, Phase>, commonware_runtime::IoBuf) -> impl futures::Future<Output = std::result::Result<(commonware_runtime::buffer::paged::Writer<B, Phase>, u64), commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::needs_sync: for<'a> fn(&'a commonware_runtime::buffer::paged::Writer<B, Phase>) -> bool
+commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::recoverable_prefix_len_at_most: for<'a> fn(&'a commonware_runtime::buffer::paged::Writer<B, Phase>, u64, u64, std::num::NonZero<usize>, commonware_runtime::ReadOptions) -> impl futures::Future<Output = std::result::Result<u64, commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer.size	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::size: for<'a> fn(&'a commonware_runtime::buffer::paged::Writer<B, Phase>) -> u64
+commonware_runtime.utils.buffer.paged.writer.Writer.start_sync	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::start_sync: fn(commonware_runtime::buffer::paged::Writer<B, Phase>) -> impl futures::Future<Output = std::result::Result<(commonware_runtime::buffer::paged::Writer<B, Phase>, commonware_runtime::Handle<()>), commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer.sync	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::sync: fn(commonware_runtime::buffer::paged::Writer<B, Phase>) -> impl futures::Future<Output = std::result::Result<commonware_runtime::buffer::paged::Writer<B, Phase>, commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer.try_append	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::try_append: for<'a, 'b> fn(&'a mut commonware_runtime::buffer::paged::Writer<B, Phase>, &'b [u8]) -> std::option::Option<u64>
+commonware_runtime.utils.buffer.paged.writer.Writer.try_append_value	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::try_append_value: for<'a, 'b> fn(&'a mut commonware_runtime::buffer::paged::Writer<B, Phase>, &'b T) -> std::option::Option<u64>
+commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync	fn commonware_runtime::buffer::paged::Writer::<B, Phase>::wait_for_sync: fn(commonware_runtime::buffer::paged::Writer<B, Phase>) -> impl futures::Future<Output = std::result::Result<commonware_runtime::buffer::paged::Writer<B, Phase>, commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer_Append.new	fn commonware_runtime::buffer::paged::Writer::<B>::new: fn(B, u64, usize, commonware_runtime::buffer::paged::CacheRef) -> impl futures::Future<Output = std::result::Result<commonware_runtime::buffer::paged::Writer<B>, commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal	fn commonware_runtime::buffer::paged::Writer::<B>::seal: fn(commonware_runtime::buffer::paged::Writer<B>) -> impl futures::Future<Output = std::result::Result<(commonware_runtime::buffer::paged::Sealed<B>, commonware_runtime::Handle<()>), commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot	fn commonware_runtime::buffer::paged::Writer::<B>::snapshot: fn(commonware_runtime::buffer::paged::Writer<B>) -> impl futures::Future<Output = std::result::Result<(commonware_runtime::buffer::paged::Writer<B>, commonware_runtime::buffer::paged::Sealed<B>), commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate	fn commonware_runtime::buffer::paged::Writer::<B, commonware_runtime::buffer::paged::Recovering>::truncate: fn(commonware_runtime::buffer::paged::Writer<B, commonware_runtime::buffer::paged::Recovering>, u64) -> impl futures::Future<Output = std::result::Result<commonware_runtime::buffer::paged::Writer<B, commonware_runtime::buffer::paged::Recovering>, commonware_runtime::Error>>
+commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.«open»	fn commonware_runtime::buffer::paged::Writer::<B, commonware_runtime::buffer::paged::Recovering>::open: fn(B, u64, usize, commonware_runtime::buffer::paged::CacheRef) -> impl futures::Future<Output = std::result::Result<commonware_runtime::buffer::paged::Writer<B, commonware_runtime::buffer::paged::Recovering>, commonware_runtime::Error>>
+commonware_runtime.utils.handle.Handle	type commonware_runtime::Handle
+commonware_runtime.utils.handle.Handle.await	helper: await of a future that is a data type
+commonware_runtime.utils.handle.Handle.drop	helper: the drop of a value whose type has a drop model
+commonware_runtime.utils.handle.Handle.from_future	fn commonware_runtime::Handle::<T>::from_future: fn(F) -> commonware_runtime::Handle<T>
+commonware_runtime.utils.handle.Handle.ready	fn commonware_runtime::Handle::<T>::ready: fn(std::result::Result<T, commonware_runtime::Error>) -> commonware_runtime::Handle<T>
+commonware_utils.Widen	trait commonware_utils::Widen
+commonware_utils.futures.try_join_all.try_join_all	fn commonware_utils::futures::try_join_all: fn(impl IntoIterator<Item = F>) -> impl futures::Future<Output = std::result::Result<std::vec::Vec<T>, E>> + std::marker::Unpin
+core.alloc.Allocator	trait std::alloc::Allocator
+core.array.TryFromSliceError	type std::array::TryFromSliceError
+core.array.instIntoIteratorArray	helper: the hand models of impl IntoIterator for [T; N], at the class (of low priority) and at the class of the bound (IntoIterator.Pinned). Vec<T> is Array T in Lean too, and the models of impl IntoIterator for Vec<T, A> and of impl<I: Iterator> IntoIterator for I meet the goal
+core.array.iter.IntoIter	type std::array::IntoIter
+core.array.try_from_slice	helper the extractor emits for slice references
+core.bool.Bool.then_some	fn core::bool::<impl bool>::then_some: fn(bool, T) -> std::option::Option<T>
+core.clone.Clone	trait std::clone::Clone
+core.cmp.Eq	trait std::cmp::Eq
+core.cmp.Ord	trait std::cmp::Ord
+core.cmp.Ordering	type std::cmp::Ordering
+core.cmp.PartialEq	trait std::cmp::PartialEq
+core.cmp.PartialOrd	trait std::cmp::PartialOrd
+core.convert.AsMut	trait std::convert::AsMut
+core.convert.AsRef	trait std::convert::AsRef
+core.convert.From	trait std::convert::From
+core.convert.Into	trait std::convert::Into
+core.convert.TryFrom	trait std::convert::TryFrom
+core.convert.TryInto	trait std::convert::TryInto
+core.convert.instFromSelf	helper: the hand model of impl<T> From<T> for T, whose from(t) is t. Its head From X X is also the head of impl<T> From<T> for Box<T>, Box<T> being T in Lean
+core.default.Default	trait std::default::Default
+core.fmt.Arguments	type std::fmt::Arguments
+core.fmt.Arguments.new	fn std::fmt::Arguments::<'a>::new: unsafe fn(&'a [u8; N], &'a [core::fmt::rt::Argument<'a>; M]) -> std::fmt::Arguments<'a>
+core.fmt.Debug	trait std::fmt::Debug
+core.fmt.Display	trait std::fmt::Display
+core.fmt.instDebugOption	helper: the hand model of the derived impl Debug for Option<T>
+core.fmt.instDebugTryFromIntError	helper: the hand model of the derived impl Debug for TryFromIntError(pub(crate) IntErrorKind), a tuple struct (core/src/num/error.rs 6-9): debug_struct_field1_finish of its name and its kind, whose derived Debug writes the variant's name (core/src/num/error.rs 85-123)
+core.fmt.instDebugTryFromSliceError	helper: the hand model of the derived impl Debug for TryFromSliceError(()), a tuple struct (core/src/array/mod.rs 179-182): debug_struct_field1_finish of its name and the Debug of (), which is write_str "()"
+core.fmt.instDebugU64	helper: the hand model of impl Debug for u64
+core.fmt.instDisplayStr	helper: the hand model of impl Display for str. str and String are both String in Lean, and the model of impl Display for String has the same head
+core.fmt.instDisplayString	helper: the hand model of impl Display for String. str and String are both String in Lean, and the model of impl Display for str has the same head
+core.fmt.instDisplayU64	helper: the hand model of impl Display for u64
+core.fmt.rt.Argument	type core::fmt::rt::Argument
+core.fmt.rt.Argument.new_debug	fn core::fmt::rt::Argument::<'_>::new_debug: for<'a> fn(&'a T) -> core::fmt::rt::Argument<'a>
+core.fmt.rt.Argument.new_display	fn core::fmt::rt::Argument::<'_>::new_display: for<'a> fn(&'a T) -> core::fmt::rt::Argument<'a>
+core.future.future.Future	trait futures::Future
+core.hash.Hash	trait std::hash::Hash
+core.hint.must_use	fn std::hint::must_use: fn(T) -> T
+core.iter.adapters.chain.Chain	type std::iter::Chain
+core.iter.adapters.copied.Copied	type std::iter::Copied
+core.iter.adapters.map.Map	type std::iter::Map
+core.iter.adapters.rev.Rev	type std::iter::Rev
+core.iter.adapters.take.Take	type std::iter::Take
+core.iter.instIntoIteratorIter	helper: the hand models of impl<I: Iterator> IntoIterator for I, whose into_iter(self) is self, at the class and at the class of the bound (IntoIterator.Pinned). Its head IntoIterator X is an instance of the head of every impl of IntoIterator
+core.iter.range.Step	trait std::iter::Step
+core.iter.traits.collect.Extend	trait std::iter::Extend
+core.iter.traits.collect.FromIterator	trait std::iter::FromIterator
+core.iter.traits.collect.IntoIterator	trait std::iter::IntoIterator
+core.iter.traits.collect.IntoIterator.ofRef	helper: an impl of IntoIterator for a shared reference, whose iterator borrows
+core.iter.traits.double_ended.DoubleEndedIterator	trait std::iter::DoubleEndedIterator
+core.iter.traits.iterator.Iterator	trait std::iter::Iterator
+core.iter.traits.iterator.Iterator.collect'lend	fn std::iter::Iterator::collect that uses up a handle and returns its final state
+core.marker.Destruct	trait std::marker::Destruct
+core.marker.Destruct.none	helper: the destructor of a type whose drop runs no code
+core.marker.PhantomData	type std::marker::PhantomData
+core.mem.drop_glue	helper: the destructor of a value whose drop is not modelled
+core.mem.drop_glue_if	helper: a destructor that runs when its flag is set
+core.mem.replace	fn std::mem::replace: for<'a> fn(&'a mut T, T) -> T
+core.mem.take	fn std::mem::take: for<'a> fn(&'a mut T) -> T
+core.num.U32.from_be_bytes	fn core::num::<impl u32>::from_be_bytes: fn([u8; core::::num::{impl#8}::from_be_bytes::{constant#0}]) -> u32
+core.num.U64.checked_add	fn core::num::<impl u64>::checked_add: fn(u64, u64) -> std::option::Option<u64>
+core.num.U64.checked_mul	fn core::num::<impl u64>::checked_mul: fn(u64, u64) -> std::option::Option<u64>
+core.num.U64.checked_sub	fn core::num::<impl u64>::checked_sub: fn(u64, u64) -> std::option::Option<u64>
+core.num.U64.div_ceil	fn core::num::<impl u64>::div_ceil: fn(u64, u64) -> u64
+core.num.U64.from_be_bytes	fn core::num::<impl u64>::from_be_bytes: fn([u8; core::::num::{impl#9}::from_be_bytes::{constant#0}]) -> u64
+core.num.U64.is_multiple_of	fn core::num::<impl u64>::is_multiple_of: fn(u64, u64) -> bool
+core.num.U64.saturating_mul	fn core::num::<impl u64>::saturating_mul: fn(u64, u64) -> u64
+core.num.U64.saturating_sub	fn core::num::<impl u64>::saturating_sub: fn(u64, u64) -> u64
+core.num.U64.to_be_bytes	fn core::num::<impl u64>::to_be_bytes: fn(u64) -> [u8; core::::num::{impl#9}::to_be_bytes::{constant#0}]
+core.num.error.TryFromIntError	type std::num::TryFromIntError
+core.num.nonzero.NonZero	type std::num::NonZero
+core.num.nonzero.NonZero.get	fn std::num::NonZero::<T>::get: fn(std::num::NonZero<T>) -> T
+core.num.nonzero.NonZero.new	fn std::num::NonZero::<T>::new: fn(T) -> std::option::Option<std::num::NonZero<T>>
+core.ops.bit.BitOr	trait std::ops::BitOr
+core.ops.control_flow.ControlFlow	type std::ops::ControlFlow
+core.ops.deref.Deref	trait std::ops::Deref
+core.ops.deref.DerefMut	trait std::ops::DerefMut
+core.ops.index.Index	trait std::ops::Index
+core.ops.index.IndexMut	trait std::ops::IndexMut
+core.ops.range.Range	type std::ops::Range
+core.ops.range.RangeBounds	trait std::ops::RangeBounds
+core.ops.range.RangeFrom	type std::ops::RangeFrom
+core.ops.range.RangeFull	type std::ops::RangeFull
+core.ops.range.RangeInclusive	type std::ops::RangeInclusive
+core.ops.range.RangeInclusive.new	fn std::ops::RangeInclusive::<Idx>::new: fn(Idx, Idx) -> std::ops::RangeInclusive<Idx>
+core.ops.range.RangeTo	type std::ops::RangeTo
+core.ops.range.instCloneRange	helper: the hand model of the derived impl Clone for Range<Idx> (Std/VecClone.lean): the start, then the end
+core.ops.range.instRangeBoundsRange	helper: the hand model of impl RangeBounds<T> for Range<T>. The impl RangeBounds<T> for Range<&T> has the same head in Lean and returns the same bounds
+core.ops.range.instRangeBoundsRangeTo	helper: the hand model of impl RangeBounds<T> for RangeTo<T>. The impl RangeBounds<T> for RangeTo<&T> has the same head in Lean and returns the same bounds
+core.ops.try_trait.FromResidual	trait std::ops::FromResidual
+core.ops.try_trait.Try	trait std::ops::Try
+core.option.Option.expect	fn std::option::Option::<T>::expect: for<'a> fn(std::option::Option<T>, &'a str) -> T
+core.option.Option.filter	fn std::option::Option::<T>::filter: fn(std::option::Option<T>, P) -> std::option::Option<T>
+core.option.Option.is_none	fn std::option::Option::<T>::is_none: for<'a> fn(&'a std::option::Option<T>) -> bool
+core.option.Option.is_some	fn std::option::Option::<T>::is_some: for<'a> fn(&'a std::option::Option<T>) -> bool
+core.option.Option.is_some_and	fn std::option::Option::<T>::is_some_and: fn(std::option::Option<T>, impl [const] FnOnce(T) -> bool + [const] Destruct) -> bool
+core.option.Option.map	fn std::option::Option::<T>::map: fn(std::option::Option<T>, F) -> std::option::Option<U>
+core.option.Option.map_or	fn std::option::Option::<T>::map_or: fn(std::option::Option<T>, U, F) -> U
+core.option.Option.ok_or	fn std::option::Option::<T>::ok_or: fn(std::option::Option<T>, E) -> std::result::Result<T, E>
+core.option.Option.ok_or_else	fn std::option::Option::<T>::ok_or_else: fn(std::option::Option<T>, F) -> std::result::Result<T, E>
+core.option.Option.take	fn std::option::Option::<T>::take: for<'a> fn(&'a mut std::option::Option<T>) -> std::option::Option<T>
+core.option.Option.unwrap_or	fn std::option::Option::<T>::unwrap_or: fn(std::option::Option<T>, T) -> T
+core.option.Option_RefT.copied	fn std::option::Option::<&T>::copied: fn(std::option::Option<&T>) -> std::option::Option<T>
+core.result.Result.expect	fn std::result::Result::<T, E>::expect: for<'a> fn(std::result::Result<T, E>, &'a str) -> T
+core.result.Result.is_ok	fn std::result::Result::<T, E>::is_ok: for<'a> fn(&'a std::result::Result<T, E>) -> bool
+core.result.Result.map	fn std::result::Result::<T, E>::map: fn(std::result::Result<T, E>, F) -> std::result::Result<U, E>
+core.result.Result.map_err	fn std::result::Result::<T, E>::map_err: fn(std::result::Result<T, E>, O) -> std::result::Result<T, F>
+core.result.Result.unwrap	fn std::result::Result::<T, E>::unwrap: fn(std::result::Result<T, E>) -> T
+core.slice.MutSlice	helper: a &mut [T] used as a value (DESIGN.md 4.4)
+core.slice.MutSlice.backing	helper the extractor emits for slice references
+core.slice.MutSlice.new	helper the extractor emits for slice references
+core.slice.Slice.first	fn core::slice::<impl [T]>::first: for<'a> fn(&'a [T]) -> std::option::Option<&'a T>
+core.slice.Slice.iter	fn core::slice::<impl [T]>::iter: for<'a> fn(&'a [T]) -> std::slice::Iter<'a, T>
+core.slice.Slice.len	fn core::slice::<impl [T]>::len: for<'a> fn(&'a [T]) -> usize
+core.slice.Slice.sort_unstable	fn core::slice::<impl [T]>::sort_unstable: for<'a> fn(&'a mut [T])
+core.slice.index.SliceIndex	trait std::slice::SliceIndex
+core.slice.index_usize	helper: a[i] as a read
+core.slice.instIndexMutRange	helper: the hand models of impl<T, I: SliceIndex<[T]>> IndexMut<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexMutRangeFrom	helper: the hand models of impl<T, I: SliceIndex<[T]>> IndexMut<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexRange	helper: the hand models of impl<T, I: SliceIndex<[T]>> Index<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexRangeFrom	helper: the hand models of impl<T, I: SliceIndex<[T]>> Index<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexRangeTo	helper: the hand models of impl<T, I: SliceIndex<[T]>> Index<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.iter.Iter	type std::slice::Iter
+core.slice.raw.from_ref	fn std::slice::from_ref: for<'a> fn(&'a T) -> &'a [T]
+core.slice.set_usize	helper: a[i] = v
+futures_util.future.future.FutureExt	trait futures::FutureExt
+futures_util.future.future.FutureExt.now_or_never'mut	fn futures::FutureExt::now_or_never with a &mut passed through a type parameter
+futures_util.future.future.shared.Shared	type futures::future::Shared
+futures_util.future.future.shared.Shared.await	helper: await of a future that is a data type
+futures_util.future.join.Join	type futures::future::Join
+futures_util.future.join.Join.await	helper: await of a future that is a data type
+futures_util.future.join.join	fn futures::future::join: fn(Fut1, Fut2) -> futures::future::Join<Fut1, Fut2>
+instance <&[&[A]] as std::iter::IntoIterator>	impl core::slice::iter::<impl std::iter::IntoIterator for &'a [T]>
+instance <&[A] as std::iter::IntoIterator>	impl core::slice::iter::<impl std::iter::IntoIterator for &'a [T]>
+instance <&mut [u8] as bytes::BufMut>	impl <&mut [u8] as bytes::BufMut>
+instance <&mut futures::future::Shared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send>>> as futures::Future>	impl <&mut F as futures::Future>
+instance <&mut futures::future::Shared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send>>> as futures::FutureExt>	impl <T as futures::FutureExt>
+instance <&std::collections::BTreeMap<K, V> as std::iter::IntoIterator>	impl <&'a std::collections::BTreeMap<K, V, A> as std::iter::IntoIterator>
+instance <&str as std::convert::Into<std::string::String>>	impl <T as std::convert::Into<U>>
+instance <&str as std::fmt::Display>	impl <&T as std::fmt::Display>
+instance <K as commonware_codec::ReadExt>	impl <T as commonware_codec::ReadExt>
+instance <K as std::borrow::Borrow<K>>	impl <T as std::borrow::Borrow<T>>
+instance <[impl futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send; 2] as std::iter::IntoIterator>	impl std::array::iter::<impl std::iter::IntoIterator for [T; N]>
+instance <[u8] as std::ops::Index<std::ops::Range<usize>>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::Index<std::ops::RangeFrom<usize>>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::Index<std::ops::RangeTo<usize>>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::IndexMut<std::ops::Range<usize>>>	impl core::slice::index::<impl std::ops::IndexMut<I> for [T]>
+instance <[u8] as std::ops::IndexMut<std::ops::RangeFrom<usize>>>	impl core::slice::index::<impl std::ops::IndexMut<I> for [T]>
+instance <[usize; 2] as std::iter::IntoIterator>	impl std::array::iter::<impl std::iter::IntoIterator for [T; N]>
+instance <commonware_codec::Copying<'_> as bytes::Buf>	impl <commonware_codec::Copying<'_> as bytes::Buf>
+instance <commonware_codec::Copying<'_> as commonware_codec::Buf>	impl <commonware_codec::Copying<'_> as commonware_codec::Buf>
+instance <commonware_codec::Error as std::fmt::Display>	impl <commonware_codec::Error as std::fmt::Display>
+instance <commonware_runtime::Error as std::clone::Clone>	impl <commonware_runtime::Error as std::clone::Clone>
+instance <commonware_runtime::Error as std::convert::From<commonware_runtime::Error>>	impl <T as std::convert::From<T>>
+instance <commonware_runtime::Handle<()> as futures::Future>	impl <commonware_runtime::Handle<T> as futures::Future>
+instance <commonware_runtime::Handle<()> as futures::FutureExt>	impl <T as futures::FutureExt>
+instance <commonware_runtime::IoBuf as std::clone::Clone>	impl <commonware_runtime::IoBuf as std::clone::Clone>
+instance <commonware_runtime::IoBuf as std::convert::AsRef<[u8]>>	impl <commonware_runtime::IoBuf as std::convert::AsRef<[u8]>>
+instance <commonware_runtime::IoBuf as std::convert::From<std::vec::Vec<u8>>>	impl <commonware_runtime::IoBuf as std::convert::From<std::vec::Vec<u8>>>
+instance <commonware_runtime::IoBuf as std::convert::Into<commonware_runtime::IoBufs>>	impl <T as std::convert::Into<U>>
+instance <commonware_runtime::IoBufMut as bytes::BufMut>	impl <commonware_runtime::IoBufMut as bytes::BufMut>
+instance <commonware_runtime::IoBufMut as std::convert::AsMut<[u8]>>	impl <commonware_runtime::IoBufMut as std::convert::AsMut<[u8]>>
+instance <commonware_runtime::IoBufMut as std::convert::AsRef<[u8]>>	impl <commonware_runtime::IoBufMut as std::convert::AsRef<[u8]>>
+instance <commonware_runtime::IoBufMut as std::convert::From<commonware_runtime::IoBuf>>	impl <commonware_runtime::IoBufMut as std::convert::From<commonware_runtime::IoBuf>>
+instance <commonware_runtime::IoBufMut as std::default::Default>	impl <commonware_runtime::IoBufMut as std::default::Default>
+instance <commonware_runtime::IoBufs as std::convert::From<commonware_runtime::IoBuf>>	impl <commonware_runtime::IoBufs as std::convert::From<commonware_runtime::IoBuf>>
+instance <commonware_runtime::ReadOptions as std::default::Default>	impl <commonware_runtime::ReadOptions as std::default::Default>
+instance <commonware_runtime::WriteOptions as std::ops::BitOr>	impl <commonware_runtime::WriteOptions as std::ops::BitOr>
+instance <commonware_runtime::buffer::paged::CacheRef as std::clone::Clone>	impl <commonware_runtime::buffer::paged::CacheRef as std::clone::Clone>
+instance <commonware_runtime::buffer::paged::Sealed<<E as commonware_runtime::Storage>::Blob> as std::clone::Clone>	impl <commonware_runtime::buffer::paged::Sealed<B> as std::clone::Clone>
+instance <commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering> as std::convert::Into<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>>>	impl <T as std::convert::Into<U>>
+instance <commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob> as std::convert::From<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>>>	impl <commonware_runtime::buffer::paged::Writer<B> as std::convert::From<commonware_runtime::buffer::paged::Writer<B, commonware_runtime::buffer::paged::Recovering>>>
+instance <commonware_utils::sequence::VecU64 as commonware_codec::EncodeSize>	impl <commonware_utils::sequence::VecU64 as commonware_codec::EncodeSize>
+instance <commonware_utils::sequence::VecU64 as commonware_codec::Read>	impl <commonware_utils::sequence::VecU64 as commonware_codec::Read>
+instance <commonware_utils::sequence::VecU64 as commonware_codec::Write>	impl <commonware_utils::sequence::VecU64 as commonware_codec::Write>
+instance <commonware_utils::sequence::VecU64 as std::clone::Clone>	impl <commonware_utils::sequence::VecU64 as std::clone::Clone>
+instance <commonware_utils::sequence::VecU64 as std::convert::From<u64>>	impl <commonware_utils::sequence::VecU64 as std::convert::From<u64>>
+instance <futures::future::Shared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send>>> as futures::Future>	impl <futures::future::Shared<Fut> as futures::Future>
+instance <futures::future::Shared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send>>> as std::clone::Clone>	impl <futures::future::Shared<Fut> as std::clone::Clone>
+instance <journal::Error as std::convert::From<journal::Error>>	impl <T as std::convert::From<T>>
+instance <metadata::Error as std::convert::From<metadata::Error>>	impl <T as std::convert::From<T>>
+instance <std::alloc::Global as std::alloc::Allocator>	impl <std::alloc::Global as std::alloc::Allocator>
+instance <std::alloc::Global as std::clone::Clone>	impl <std::alloc::Global as std::clone::Clone>
+instance <std::array::IntoIter<impl futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send, 2> as std::iter::Iterator>	impl <std::array::IntoIter<T, N> as std::iter::Iterator>
+instance <std::array::IntoIter<usize, 2> as std::iter::Iterator>	impl <std::array::IntoIter<T, N> as std::iter::Iterator>
+instance <std::array::TryFromSliceError as std::fmt::Debug>	impl <std::array::TryFromSliceError as std::fmt::Debug>
+instance <std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send> as std::ops::Deref>	impl <std::boxed::Box<T, A> as std::ops::Deref>
+instance <std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send> as std::ops::DerefMut>	impl <std::boxed::Box<T, A> as std::ops::DerefMut>
+instance <std::collections::BTreeMap<u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>> as std::iter::Extend<(u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>)>>	impl <std::collections::BTreeMap<K, V, A> as std::iter::Extend<(K, V)>>
+instance <std::collections::BTreeMap<u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>> as std::iter::IntoIterator>	impl <std::collections::BTreeMap<K, V, A> as std::iter::IntoIterator>
+instance <std::collections::btree_map::ExtractIf<'_, u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>, std::ops::RangeFull, {closure@storage/src/journal/contiguous/fixed.rs:859:29: 859:40}> as std::iter::Iterator>	impl <std::collections::btree_map::ExtractIf<'_, K, V, R, F, A> as std::iter::Iterator>
+instance <std::collections::btree_map::IntoIter<u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>> as std::iter::Iterator>	impl <std::collections::btree_map::IntoIter<K, V, A> as std::iter::Iterator>
+instance <std::collections::btree_map::Iter<'_, K, V> as std::iter::Iterator>	impl <std::collections::btree_map::Iter<'a, K, V> as std::iter::Iterator>
+instance <std::collections::btree_map::Keys<'_, u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>> as std::iter::DoubleEndedIterator>	impl <std::collections::btree_map::Keys<'a, K, V> as std::iter::DoubleEndedIterator>
+instance <std::collections::btree_map::Keys<'_, u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>> as std::iter::Iterator>	impl <std::collections::btree_map::Keys<'a, K, V> as std::iter::Iterator>
+instance <std::collections::btree_set::Iter<'_, K> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::collections::btree_set::Iter<'_, K> as std::iter::Iterator>	impl <std::collections::btree_set::Iter<'a, T> as std::iter::Iterator>
+instance <std::hash::RandomState as std::hash::BuildHasher>	impl <std::hash::RandomState as std::hash::BuildHasher>
+instance <std::iter::Chain<std::iter::Map<std::collections::btree_set::Iter<'_, K>, {closure@storage/src/metadata/storage.rs:460:26: 460:31}>, std::array::IntoIter<impl futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send, 2>> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::iter::Chain<std::iter::Map<std::collections::btree_set::Iter<'_, K>, {closure@storage/src/metadata/storage.rs:460:26: 460:31}>, std::array::IntoIter<impl futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send, 2>> as std::iter::Iterator>	impl <std::iter::Chain<A, B> as std::iter::Iterator>
+instance <std::iter::Copied<std::iter::Take<std::iter::Rev<std::collections::btree_map::Keys<'_, u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>>>>> as std::iter::Iterator>	impl <std::iter::Copied<I> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::btree_map::ExtractIf<'_, u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>, std::ops::RangeFull, {closure@storage/src/journal/contiguous/fixed.rs:859:29: 859:40}>, {closure@storage/src/journal/contiguous/fixed.rs:860:18: 860:34}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::collections::btree_set::Iter<'_, K>, {closure@storage/src/metadata/storage.rs:460:26: 460:31}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::slice::Iter<'_, &[T]>, {closure@storage/src/journal/contiguous/mod.rs:275:67: 275:74}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Rev<std::collections::btree_map::Keys<'_, u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>>> as std::iter::Iterator>	impl <std::iter::Rev<I> as std::iter::Iterator>
+instance <std::iter::Take<std::iter::Rev<std::collections::btree_map::Keys<'_, u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>>>> as std::iter::Iterator>	impl <std::iter::Take<I> as std::iter::Iterator>
+instance <std::num::TryFromIntError as std::fmt::Debug>	impl <std::num::TryFromIntError as std::fmt::Debug>
+instance <std::ops::Range<u64> as std::clone::Clone>	impl <std::ops::Range<Idx> as std::clone::Clone>
+instance <std::ops::Range<u64> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::ops::Range<u64> as std::iter::Iterator>	impl std::iter::range::<impl std::iter::Iterator for std::ops::Range<A>>
+instance <std::ops::Range<usize> as std::ops::RangeBounds<usize>>	impl <std::ops::Range<T> as std::ops::RangeBounds<T>>
+instance <std::ops::Range<usize> as std::slice::SliceIndex<[u8]>>	impl <std::ops::Range<usize> as std::slice::SliceIndex<[T]>>
+instance <std::ops::RangeFrom<usize> as std::slice::SliceIndex<[u8]>>	impl <std::ops::RangeFrom<usize> as std::slice::SliceIndex<[T]>>
+instance <std::ops::RangeFull as std::ops::RangeBounds<u64>>	impl <std::ops::RangeFull as std::ops::RangeBounds<T>>
+instance <std::ops::RangeInclusive<u64> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::ops::RangeInclusive<u64> as std::iter::Iterator>	impl std::iter::range::<impl std::iter::Iterator for std::ops::RangeInclusive<A>>
+instance <std::ops::RangeTo<usize> as std::ops::RangeBounds<usize>>	impl <std::ops::RangeTo<T> as std::ops::RangeBounds<T>>
+instance <std::ops::RangeTo<usize> as std::slice::SliceIndex<[u8]>>	impl <std::ops::RangeTo<usize> as std::slice::SliceIndex<[T]>>
+instance <std::option::Option<&mut V> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
+instance <std::option::Option<&mut V> as std::ops::Try>	impl <std::option::Option<T> as std::ops::Try>
+instance <std::option::Option<futures::future::Shared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send>>>> as std::clone::Clone>	impl <std::option::Option<T> as std::clone::Clone>
+instance <std::option::Option<u64> as std::cmp::PartialEq>	impl <std::option::Option<T> as std::cmp::PartialEq>
+instance <std::option::Option<u64> as std::fmt::Debug>	impl <std::option::Option<T> as std::fmt::Debug>
+instance <std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send>> as futures::Future>	impl <std::pin::Pin<P> as futures::Future>
+instance <std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), commonware_runtime::Error>> + std::marker::Send>> as futures::FutureExt>	impl <T as futures::FutureExt>
+instance <std::result::Result<(), commonware_runtime::Error> as std::clone::Clone>	impl <std::result::Result<T, E> as std::clone::Clone>
+instance <std::result::Result<(), commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(), commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(), journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(), journal::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(), metadata::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(), metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(), metadata::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(<E as commonware_runtime::Storage>::Blob, u64), commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(<E as commonware_runtime::Storage>::Blob, u64), commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(commonware_runtime::buffer::paged::Sealed<<E as commonware_runtime::Storage>::Blob>, commonware_runtime::Handle<()>), commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(commonware_runtime::buffer::paged::Sealed<<E as commonware_runtime::Storage>::Blob>, commonware_runtime::Handle<()>), commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, commonware_runtime::Handle<()>), commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, commonware_runtime::Handle<()>), commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, commonware_runtime::buffer::paged::Sealed<<E as commonware_runtime::Storage>::Blob>), commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, commonware_runtime::buffer::paged::Sealed<<E as commonware_runtime::Storage>::Blob>), commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, u64), commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, u64), commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, commonware_runtime::Handle<()>), journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, commonware_runtime::Handle<()>), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, commonware_runtime::Handle<()>), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, journal::contiguous::blobs::Blobs<'_, <E as commonware_runtime::Storage>::Blob>), journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, journal::contiguous::blobs::Blobs<'_, <E as commonware_runtime::Storage>::Blob>), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, journal::contiguous::blobs::Blobs<'_, <E as commonware_runtime::Storage>::Blob>), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, u64), journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, u64), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::blobs::Writable<E>, u64), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(journal::contiguous::checkpoint::Checkpoint<E>, commonware_runtime::Handle<()>), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::checkpoint::Checkpoint<E>, commonware_runtime::Handle<()>), journal::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::checkpoint::Checkpoint<E>, commonware_runtime::Handle<()>), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(journal::contiguous::fixed::Journal<E, A>, bool), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::fixed::Journal<E, A>, commonware_runtime::Handle<()>), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::fixed::Journal<E, A>, journal::contiguous::fixed::Reader<'_, E, A>), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(journal::contiguous::fixed::Journal<E, A>, u64), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(metadata::storage::Metadata<E, K, V>, commonware_runtime::Handle<()>), metadata::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(metadata::storage::Metadata<E, u64, commonware_utils::sequence::VecU64>, commonware_runtime::Handle<()>), metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(metadata::storage::Metadata<E, u64, commonware_utils::sequence::VecU64>, commonware_runtime::Handle<()>), metadata::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, bool), journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, bool), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, bool), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, commonware_runtime::Handle<()>), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, commonware_runtime::Handle<()>), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, journal::contiguous::fixed::Reader<'_, E, A>), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, journal::contiguous::fixed::Reader<'_, E, A>), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, u64), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, u64), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(std::collections::BTreeMap<K, V>, metadata::storage::Wrapper<<E as commonware_runtime::Storage>::Blob, K>), metadata::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::collections::BTreeMap<K, V>, metadata::storage::Wrapper<<E as commonware_runtime::Storage>::Blob, K>), metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::collections::BTreeMap<K, V>, metadata::storage::Wrapper<<E as commonware_runtime::Storage>::Blob, K>), metadata::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(std::string::String, std::vec::Vec<std::vec::Vec<u8>>), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(std::string::String, std::vec::Vec<std::vec::Vec<u8>>), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<(u64, bool), journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(u64, bool), journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<K, metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<K, metadata::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<V, metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<V, metadata::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<[u8; 8], journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<[u8; 8], journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<commonware_runtime::Handle<()>, commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<commonware_runtime::Handle<()>, commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<commonware_runtime::IoBufsMut, commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<commonware_runtime::IoBufsMut, commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>, commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>, commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>, journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<journal::contiguous::blobs::Writable<E>, journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::blobs::Writable<E>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::blobs::Writable<E>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<journal::contiguous::checkpoint::Checkpoint<E>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::checkpoint::Checkpoint<E>, journal::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::checkpoint::Checkpoint<E>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<journal::contiguous::fixed::BlobFill, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::fixed::BlobFill, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<journal::contiguous::fixed::Inner<E, A>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::fixed::Inner<E, A>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<journal::contiguous::fixed::Journal<E, A>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::fixed::RecoveredBounds, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::fixed::RecoveredBounds, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<journal::contiguous::fixed::Recovery<E, A>, journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::fixed::Recovery<E, A>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<journal::contiguous::fixed::Recovery<E, A>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<metadata::storage::Inner<E, K, V>, metadata::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<metadata::storage::Inner<E, K, V>, metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<metadata::storage::Inner<E, K, V>, metadata::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<metadata::storage::Loaded<<E as commonware_runtime::Storage>::Blob, K, V>, metadata::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<metadata::storage::Loaded<<E as commonware_runtime::Storage>::Blob, K, V>, metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<metadata::storage::Loaded<<E as commonware_runtime::Storage>::Blob, K, V>, metadata::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<metadata::storage::Metadata<E, K, V>, metadata::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<metadata::storage::Metadata<E, K, V>, metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<metadata::storage::Metadata<E, u64, commonware_utils::sequence::VecU64>, metadata::Error> as std::ops::FromResidual<std::result::Result<!, metadata::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<metadata::storage::Metadata<E, u64, commonware_utils::sequence::VecU64>, metadata::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, journal::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::boxed::Box<journal::contiguous::fixed::Inner<E, A>>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::boxed::Box<journal::contiguous::fixed::Recovery<E, A>>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<()>, commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<()>, commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::vec::Vec<(u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>)>, commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<(u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>)>, commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::vec::Vec<std::vec::Vec<u8>>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<std::vec::Vec<u8>>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::vec::Vec<u64>, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<u64>, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<u64, commonware_runtime::Error> as std::ops::FromResidual<std::result::Result<!, commonware_runtime::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<u64, commonware_runtime::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<u64, journal::Error> as std::ops::FromResidual<std::result::Result<!, journal::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<u64, journal::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::slice::Iter<'_, &[A]> as std::iter::Iterator>	impl <std::slice::Iter<'a, T> as std::iter::Iterator>
+instance <std::slice::Iter<'_, &[T]> as std::iter::Iterator>	impl <std::slice::Iter<'a, T> as std::iter::Iterator>
+instance <std::slice::Iter<'_, A> as std::iter::Iterator>	impl <std::slice::Iter<'a, T> as std::iter::Iterator>
+instance <std::string::String as std::convert::From<&str>>	impl <std::string::String as std::convert::From<&str>>
+instance <std::string::String as std::fmt::Display>	impl <std::string::String as std::fmt::Display>
+instance <std::string::String as std::ops::Deref>	impl <std::string::String as std::ops::Deref>
+instance <std::sync::Arc<[commonware_runtime::buffer::paged::Sealed<<E as commonware_runtime::Storage>::Blob>]> as std::clone::Clone>	impl <std::sync::Arc<T, A> as std::clone::Clone>
+instance <std::sync::Arc<[commonware_runtime::buffer::paged::Sealed<<E as commonware_runtime::Storage>::Blob>]> as std::convert::From<&[commonware_runtime::buffer::paged::Sealed<<E as commonware_runtime::Storage>::Blob>]>>	impl <std::sync::Arc<[T]> as std::convert::From<&[T]>>
+instance <std::vec::IntoIter<std::vec::Vec<u8>> as std::iter::Iterator>	impl <std::vec::IntoIter<T, A> as std::iter::Iterator>
+instance <std::vec::IntoIter<u64> as std::iter::Iterator>	impl <std::vec::IntoIter<T, A> as std::iter::Iterator>
+instance <std::vec::Vec<(u64, commonware_runtime::buffer::paged::Writer<<E as commonware_runtime::Storage>::Blob, commonware_runtime::buffer::paged::Recovering>)> as std::iter::IntoIterator>	impl <std::vec::Vec<T, A> as std::iter::IntoIterator>
+instance <std::vec::Vec<commonware_runtime::Handle<()>> as std::iter::IntoIterator>	impl <std::vec::Vec<T, A> as std::iter::IntoIterator>
+instance <std::vec::Vec<std::vec::Vec<u8>> as std::iter::IntoIterator>	impl <std::vec::Vec<T, A> as std::iter::IntoIterator>
+instance <std::vec::Vec<u64> as std::iter::FromIterator<u64>>	impl <std::vec::Vec<T> as std::iter::FromIterator<T>>
+instance <std::vec::Vec<u64> as std::iter::IntoIterator>	impl <std::vec::Vec<T, A> as std::iter::IntoIterator>
+instance <std::vec::Vec<u64> as std::ops::Deref>	impl <std::vec::Vec<T, A> as std::ops::Deref>
+instance <std::vec::Vec<u64> as std::ops::DerefMut>	impl <std::vec::Vec<T, A> as std::ops::DerefMut>
+instance <std::vec::Vec<u8> as bytes::BufMut>	impl <std::vec::Vec<u8> as bytes::BufMut>
+instance <std::vec::Vec<u8> as std::ops::Deref>	impl <std::vec::Vec<T, A> as std::ops::Deref>
+instance <std::vec::Vec<{async block@storage/src/journal/contiguous/fixed.rs:860:35: 860:45}> as std::iter::FromIterator<{async block@storage/src/journal/contiguous/fixed.rs:860:35: 860:45}>>	impl <std::vec::Vec<T> as std::iter::FromIterator<T>>
+instance <std::vec::Vec<{async block@storage/src/journal/contiguous/fixed.rs:860:35: 860:45}> as std::iter::IntoIterator>	impl <std::vec::Vec<T, A> as std::iter::IntoIterator>
+instance <str as std::fmt::Display>	impl <str as std::fmt::Display>
+instance <u16 as std::num::ZeroablePrimitive>	impl <u16 as std::num::ZeroablePrimitive>
+instance <u32 as commonware_utils::Widen<usize>>	impl <u32 as commonware_utils::Widen<usize>>
+instance <u64 as commonware_codec::EncodeSize>	impl <T as commonware_codec::EncodeSize>
+instance <u64 as commonware_codec::FixedSize>	impl commonware_codec::types::primitives::<impl commonware_codec::FixedSize for u64>
+instance <u64 as commonware_codec::Read>	impl commonware_codec::types::primitives::<impl commonware_codec::Read for u64>
+instance <u64 as commonware_codec::Write>	impl commonware_codec::types::primitives::<impl commonware_codec::Write for u64>
+instance <u64 as std::borrow::Borrow<u64>>	impl <T as std::borrow::Borrow<T>>
+instance <u64 as std::clone::Clone>	impl std::clone::impls::<impl std::clone::Clone for u64>
+instance <u64 as std::cmp::Eq>	impl std::cmp::impls::<impl std::cmp::Eq for u64>
+instance <u64 as std::cmp::Ord>	impl std::cmp::impls::<impl std::cmp::Ord for u64>
+instance <u64 as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq for u64>
+instance <u64 as std::cmp::PartialOrd>	impl std::cmp::impls::<impl std::cmp::PartialOrd for u64>
+instance <u64 as std::convert::From<commonware_utils::sequence::VecU64>>	impl commonware_utils::sequence::vec_u64::<impl std::convert::From<commonware_utils::sequence::VecU64> for u64>
+instance <u64 as std::convert::From<u16>>	impl std::convert::num::<impl std::convert::From<u16> for u64>
+instance <u64 as std::convert::Into<commonware_utils::sequence::VecU64>>	impl <T as std::convert::Into<U>>
+instance <u64 as std::convert::TryInto<usize>>	impl <T as std::convert::TryInto<U>>
+instance <u64 as std::fmt::Debug>	impl core::fmt::num::<impl std::fmt::Debug for u64>
+instance <u64 as std::fmt::Display>	impl core::fmt::num::imp::<impl std::fmt::Display for u64>
+instance <u64 as std::hash::Hash>	impl core::hash::impls::<impl std::hash::Hash for u64>
+instance <u64 as std::iter::Step>	impl <u64 as std::iter::Step>
+instance <u64 as std::num::ZeroablePrimitive>	impl <u64 as std::num::ZeroablePrimitive>
+instance <usize as commonware_utils::Widen<u64>>	impl <usize as commonware_utils::Widen<u64>>
+instance <usize as std::convert::TryFrom<u64>>	impl std::convert::num::ptr_try_from_impls::<impl std::convert::TryFrom<u64> for usize>
+instance <usize as std::iter::Sum>	impl <usize as std::iter::Sum>
+instance <usize as std::num::ZeroablePrimitive>	impl <usize as std::num::ZeroablePrimitive>
+std.collections.hash.map.HashMap	type std::collections::HashMap
+std.collections.hash.map.HashMap.get	fn std::collections::HashMap::<K, V, S, A>::get: for<'a, 'b> fn(&'a std::collections::HashMap<K, V, S, A>, &'b Q) -> std::option::Option<&'a V>
+std.collections.hash.map.HashMap.get_mut	fn std::collections::HashMap::<K, V, S, A>::get_mut: for<'a, 'b> fn(&'a mut std::collections::HashMap<K, V, S, A>, &'b Q) -> std::option::Option<&'a mut V>
+std.collections.hash.map.HashMap.insert	fn std::collections::HashMap::<K, V, S, A>::insert: for<'a> fn(&'a mut std::collections::HashMap<K, V, S, A>, K, V) -> std::option::Option<V>
+std.collections.hash.map.HashMap_RandomState_Global.new	fn std::collections::HashMap::<K, V>::new: fn() -> std::collections::HashMap<K, V>
+std.collections.hash.map.HashMap_RandomState_Global.with_capacity	fn std::collections::HashMap::<K, V>::with_capacity: fn(usize) -> std::collections::HashMap<K, V>
+std.hash.random.RandomState	type std::hash::RandomState

@@ -1,0 +1,15 @@
+C H11_cas
+{ x0 = 0; x1 = 0; exp0 = 1; }
+P0(int* x0, int* exp0) {
+  atomic_store_explicit(x0, 1, memory_order_seq_cst);
+  int ok = atomic_compare_exchange_strong_explicit(x0, exp0, 2, memory_order_seq_cst, memory_order_seq_cst);
+}
+P1(int* x0, int* x1) {
+  int r0 = atomic_load_explicit(x0, memory_order_acquire);
+  int r1 = atomic_load_explicit(x1, memory_order_seq_cst);
+}
+P2(int* x0, int* x1) {
+  atomic_store_explicit(x1, 1, memory_order_seq_cst);
+  int r0 = atomic_load_explicit(x0, memory_order_seq_cst);
+}
+exists (1:r0=2 /\ 1:r1=0 /\ 2:r0=0)

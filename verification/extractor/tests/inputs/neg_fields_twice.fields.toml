@@ -1,0 +1,3 @@
+[neg_fields_twice::Buf]
+size = "len"
+count = "len"

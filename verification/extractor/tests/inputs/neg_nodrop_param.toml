@@ -1,0 +1,1 @@
+no_drop = ["neg_nodrop_param::ext::Holder | dropping the holder runs no code of its own"]

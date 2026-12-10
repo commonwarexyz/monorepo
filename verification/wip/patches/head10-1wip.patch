@@ -1,0 +1,826 @@
+diff --git a/verification/extractor/src/erase.rs b/verification/extractor/src/erase.rs
+index f4040e36ec..635792de98 100644
+--- a/verification/extractor/src/erase.rs
++++ b/verification/extractor/src/erase.rs
+@@ -80,7 +80,14 @@ fn split<'tcx>(cx: &Cx<'_, 'tcx>, body: &mut Body<'tcx>) -> Vec<Option<Span>> {
+     let mut b = 0;
+     while b < body.blocks.len() {
+         let blk = &body.blocks[b];
+-        let term_key = key(blk.term_span);
++        // A return lies outside every region. The return of a body that is one erased macro call
++        // (a closure |e| error!(?e, ..)) has the span of that call, and it runs whether or not
++        // the event is enabled. The region then ends at the return, which reads the result that
++        // the region assigns: run checks that it is () or of an erased type.
++        let term_key = match blk.term {
++            Term::Return => None,
++            _ => key(blk.term_span),
++        };
+         // Index of the first statement where the key changes, if any.
+         let first = blk.stmts.first().map(|s| key(s.span)).unwrap_or(term_key);
+         let cut = blk.stmts.iter().position(|s| key(s.span) != first);
+@@ -668,7 +675,9 @@ pub fn run<'tcx>(cx: &Cx<'_, 'tcx>, body: &mut Body<'tcx>) -> Res<()> {
+         let mut changed = false;
+         for b in 0..body.blocks.len() {
+             let blk = &body.blocks[b];
+-            let dummy = blk.term_span.is_dummy() && blk.stmts.iter().all(|s| s.span.is_dummy());
++            let dummy = blk.term_span.is_dummy()
++                && blk.stmts.iter().all(|s| s.span.is_dummy())
++                && !matches!(blk.term, Term::Return);
+             let Some(first) = preds[b].first() else {
+                 continue;
+             };
+diff --git a/verification/extractor/src/weak.rs b/verification/extractor/src/weak.rs
+index bc6d563efd..ed0b360d1d 100644
+--- a/verification/extractor/src/weak.rs
++++ b/verification/extractor/src/weak.rs
+@@ -7,14 +7,20 @@
+ //!  a.load(o)                         Commonware.Sync.Weak.load a o'
+ //!  a.store(v, o)                     Commonware.Sync.Weak.store a v o'
+ //!  a.swap, fetch_add, fetch_sub      Commonware.Sync.Weak.swap, fetch_add, fetch_sub a v o'
++//!  a.fetch_max, fetch_min            Commonware.Sync.Weak.fetch_max, fetch_min a v o'
++//!  a.fetch_and, _nand, _or, _xor     Commonware.Sync.Weak.fetch_and, .. a v o' (an integer)
++//!                                    Commonware.Sync.Weak.fetch_and_bool, .. a v o' (a bool)
++//!  b.fetch_not(o)                    Commonware.Sync.Weak.fetch_not_bool b o'
+ //!  a.compare_exchange(c, n, s, f)    Commonware.Sync.Weak.compare_exchange a c n s' f'
+ //!  fence(o)                          Commonware.Sync.Weak.fence o'
+ //!  a.get_mut() (&mut self)           Commonware.Sync.Weak.get_mut a   (a write-back model: a
+ //!                                    non-atomic read, a non-atomic write per write through it)
+ //! ```
+ //!
+-//! The methods are those of the atomics of bool and of the integers up to 64 bits, fetch_add
+-//! and fetch_sub of the integers only.
++//! The methods are those of the atomics of bool and of the integers up to 64 bits: fetch_add,
++//! fetch_sub, fetch_max and fetch_min of the integers only, fetch_not of bool only. Each RMW
++//! whose new value is a function of the old value and the argument is one Core update
++//! (Core/Val.lean, CellUpd.op).
+ //!
+ //! Operations are found by DefId, never by path. The module is the parent of the struct Atomic
+ //! (diagnostic item "Atomic"). Its operations are its free functions and the methods of every
+@@ -216,6 +222,14 @@ fn classify(cx: &Cx<'_, '_>, ids: &Ids, def: DefId) -> Option<Emit> {
+         "swap" => Emit::Weak("swap", &[2]),
+         "fetch_add" if int => Emit::Weak("fetch_add", &[2]),
+         "fetch_sub" if int => Emit::Weak("fetch_sub", &[2]),
++        "fetch_max" if int => Emit::Weak("fetch_max", &[2]),
++        "fetch_min" if int => Emit::Weak("fetch_min", &[2]),
++        // The bit operations of bool act on one unsigned bit (Core/WeakSync.lean, rmwBool).
++        "fetch_and" => Emit::Weak(if int { "fetch_and" } else { "fetch_and_bool" }, &[2]),
++        "fetch_nand" => Emit::Weak(if int { "fetch_nand" } else { "fetch_nand_bool" }, &[2]),
++        "fetch_or" => Emit::Weak(if int { "fetch_or" } else { "fetch_or_bool" }, &[2]),
++        "fetch_xor" => Emit::Weak(if int { "fetch_xor" } else { "fetch_xor_bool" }, &[2]),
++        "fetch_not" if !int => Emit::Weak("fetch_not_bool", &[1]),
+         "compare_exchange" => Emit::Weak("compare_exchange", &[3, 4]),
+         // &mut self: no other task can reach the atomic, so its value is read and written
+         // as a plain value through the returned reference (a write-back model).
+diff --git a/verification/extractor/tests/droplogs/src/lib.rs b/verification/extractor/tests/droplogs/src/lib.rs
+index 91cee9a292..0fa609264d 100644
+--- a/verification/extractor/tests/droplogs/src/lib.rs
++++ b/verification/extractor/tests/droplogs/src/lib.rs
+@@ -195,6 +195,12 @@ mod neg_fnptr_recurse;
+ mod lean_carrier_struct;
+ #[path = "../../inputs/lean_hashmap_entry.rs"]
+ mod lean_hashmap_entry;
++#[path = "../../inputs/lean_erase_body.rs"]
++mod lean_erase_body;
++#[path = "../../inputs/weak_lean_rmw.rs"]
++mod weak_lean_rmw;
++#[path = "../../inputs/lean_hashmap_or_insert.rs"]
++mod lean_hashmap_or_insert;
+ #[path = "../../inputs/rdx_argl_field.rs"]
+ mod rdx_argl_field;
+ #[path = "../../inputs/rdx_argl_ret.rs"]
+@@ -1126,6 +1132,37 @@ fn hashmap_entry_value() {
+     assert_eq!(lean_hashmap_entry::f(), 177074);
+ }
+ 
++/// The value that tests/lean/lean_erase_body.lean states of the generated code: a closure and a
++/// function whose whole body is an erased event.
++#[test]
++fn erase_body_value() {
++    assert_eq!(lean_erase_body::f(41), 42);
++}
++
++/// The value that tests/lean/weak_lean_rmw.lean states of the generated code: the RMWs of the
++/// class of fetch_max at u8, i8 and bool.
++#[test]
++fn rmw_value() {
++    assert_eq!(
++        weak_lean_rmw::f(),
++        (
++            (5, 9, 9, 7, 6, 7, 2, 253),
++            (-5, -3, -100, -100, 99, -29, 7),
++            (true, false, true, false, false, true)
++        )
++    );
++}
++
++/// The value that tests/lean/lean_hashmap_or_insert.lean states of the generated code: std
++/// HashMap entries that give a mutable reference into the map.
++#[test]
++fn or_insert_value() {
++    assert_eq!(
++        lean_hashmap_or_insert::f(),
++        (u32::MAX, 1, u32::MAX, 22, 0, 5, 5, 9, 105, 106)
++    );
++}
++
+ /// The row VecDeque::push_back of drops_gen.rs UNWIND_UNCHANGED: at its only panic, the
+ /// capacity overflow of a full deque, the deque is as before the call and push_back dropped the
+ /// value. A deque of a zero-sized type is full at usize::MAX elements without memory.
+diff --git a/verification/extractor/tests/inputs/lean_erase_body.rs b/verification/extractor/tests/inputs/lean_erase_body.rs
+new file mode 100644
+index 0000000000..0360456398
+--- /dev/null
++++ b/verification/extractor/tests/inputs/lean_erase_body.rs
+@@ -0,0 +1,20 @@
++// An erased event that is the whole body of a closure and of a function: their return has
++// the span of the macro call. The return runs after the region, which assigns the unit result.
++// The closure stands for the one validated_page of the paged cache passes to inspect_err.
++// Rust: f(41) = 42 (tests/droplogs).
++macro_rules! observe {
++    ($x:expr) => {{
++        let _seen = $x;
++    }};
++}
++
++fn quiet(v: u64) {
++    observe!(v)
++}
++
++pub fn f(x: u64) -> u64 {
++    let log = |v: &u64| observe!(*v);
++    log(&x);
++    quiet(x);
++    x + 1
++}
+diff --git a/verification/extractor/tests/inputs/lean_hashmap_or_insert.rs b/verification/extractor/tests/inputs/lean_hashmap_or_insert.rs
+new file mode 100644
+index 0000000000..54158d156e
+--- /dev/null
++++ b/verification/extractor/tests/inputs/lean_hashmap_or_insert.rs
+@@ -0,0 +1,69 @@
++//! std HashMap entries that give a mutable reference into the map, as the page cache's residency
++//! lists and pruning bounds use them: Entry::or_insert, OccupiedEntry::into_mut and
++//! VacantEntry::insert, each written through afterwards. Rust: tests/droplogs (or_insert_value).
++use std::collections::hash_map::{Entry, HashMap};
++
++pub struct List {
++    pub head: u32,
++    pub len: u32,
++}
++
++/// Puts index at the head of k's list, made empty first if k has none. Returns the old head.
++fn link(m: &mut HashMap<u64, List>, k: u64, index: u32) -> u32 {
++    let list = m.entry(k).or_insert(List {
++        head: u32::MAX,
++        len: 0,
++    });
++    let head = std::mem::replace(&mut list.head, index);
++    list.len += 1;
++    head
++}
++
++/// Raises k's bound to at least bound. Returns the bound before.
++fn raise(m: &mut HashMap<u64, u64>, k: u64, bound: u64) -> u64 {
++    let pruned = m.entry(k).or_insert(0);
++    let start = *pruned;
++    if bound <= start {
++        return start;
++    }
++    *pruned = bound;
++    start
++}
++
++/// Adds 1 to k's count, or starts it at 100 and adds 5.
++fn bump(m: &mut HashMap<u64, u64>, k: u64) -> u64 {
++    match m.entry(k) {
++        Entry::Occupied(e) => {
++            let v = e.into_mut();
++            *v += 1;
++            *v
++        }
++        Entry::Vacant(e) => {
++            let v = e.insert(100);
++            *v += 5;
++            *v
++        }
++    }
++}
++
++pub fn f() -> (u32, u32, u32, u32, u64, u64, u64, u64, u64, u64) {
++    let mut lists = HashMap::new();
++    let h0 = link(&mut lists, 7, 1);
++    let h1 = link(&mut lists, 7, 2);
++    let h2 = link(&mut lists, 8, 3);
++    let len7 = match lists.get(&7) {
++        Some(l) => l.len * 10 + l.head,
++        None => 0,
++    };
++    let mut bounds = HashMap::new();
++    let b0 = raise(&mut bounds, 1, 5);
++    let b1 = raise(&mut bounds, 1, 3);
++    let b2 = raise(&mut bounds, 1, 9);
++    let now = match bounds.get(&1) {
++        Some(b) => *b,
++        None => 0,
++    };
++    let c0 = bump(&mut bounds, 2);
++    let c1 = bump(&mut bounds, 2);
++    (h0, h1, h2, len7, b0, b1, b2, now, c0, c1)
++}
+diff --git a/verification/extractor/tests/inputs/neg_erase_body_await.rs b/verification/extractor/tests/inputs/neg_erase_body_await.rs
+new file mode 100644
+index 0000000000..d758dade39
+--- /dev/null
++++ b/verification/extractor/tests/inputs/neg_erase_body_await.rs
+@@ -0,0 +1,11 @@
++// An erased macro at the tail of an async body that awaits inside its arguments: the region
++// yields, and skipping it would skip the suspension.
++macro_rules! observe {
++    ($x:expr) => {{
++        let _seen = $x;
++    }};
++}
++
++pub async fn f(x: u64) {
++    observe!(core::future::ready(x).await)
++}
+diff --git a/verification/extractor/tests/inputs/neg_erase_body_return.rs b/verification/extractor/tests/inputs/neg_erase_body_return.rs
+new file mode 100644
+index 0000000000..de9708b725
+--- /dev/null
++++ b/verification/extractor/tests/inputs/neg_erase_body_return.rs
+@@ -0,0 +1,18 @@
++// An erased macro at the tail of a body whose argument returns early. Both ways out of the
++// region end at the return, one of them through no other block, so the region has two exits.
++macro_rules! observe {
++    ($x:expr) => {{
++        let _seen = $x;
++    }};
++}
++
++fn early(c: bool) {
++    observe!(if c {
++        return;
++    })
++}
++
++pub fn f(c: bool) -> u64 {
++    early(c);
++    7
++}
+diff --git a/verification/extractor/tests/inputs/neg_erase_body_value.rs b/verification/extractor/tests/inputs/neg_erase_body_value.rs
+new file mode 100644
+index 0000000000..35024f001d
+--- /dev/null
++++ b/verification/extractor/tests/inputs/neg_erase_body_value.rs
+@@ -0,0 +1,12 @@
++// An erased macro that is the whole body and gives the result: skipping it would leave the
++// result unbound, so the region's assignment of the return place is refused.
++macro_rules! observe {
++    ($x:expr) => {{
++        let seen = $x;
++        seen
++    }};
++}
++
++pub fn f(x: u64) -> u64 {
++    observe!(x)
++}
+diff --git a/verification/extractor/tests/inputs/neg_hashmap_or_default.rs b/verification/extractor/tests/inputs/neg_hashmap_or_default.rs
+new file mode 100644
+index 0000000000..0a3fccf825
+--- /dev/null
++++ b/verification/extractor/tests/inputs/neg_hashmap_or_default.rs
+@@ -0,0 +1,7 @@
++// Entry::or_default makes the value with Default::default of the value type, whose panic drops
++// the key the entry owns. It has no model, so the extractor refuses it.
++use std::collections::HashMap;
++
++pub fn f(m: &mut HashMap<u64, u64>) -> u64 {
++    *m.entry(1).or_default()
++}
+diff --git a/verification/extractor/tests/inputs/neg_hashmap_or_insert_with.rs b/verification/extractor/tests/inputs/neg_hashmap_or_insert_with.rs
+new file mode 100644
+index 0000000000..a962b82416
+--- /dev/null
++++ b/verification/extractor/tests/inputs/neg_hashmap_or_insert_with.rs
+@@ -0,0 +1,7 @@
++// Entry::or_insert_with runs a callable only for a vacant entry, and a panic there drops the key
++// the entry owns. It has no model, so the extractor refuses it.
++use std::collections::HashMap;
++
++pub fn f(m: &mut HashMap<u64, u64>) -> u64 {
++    *m.entry(1).or_insert_with(|| 7)
++}
+diff --git a/verification/extractor/tests/inputs/pos_erase_body_drop.roots b/verification/extractor/tests/inputs/pos_erase_body_drop.roots
+new file mode 100644
+index 0000000000..25c5dcfea5
+--- /dev/null
++++ b/verification/extractor/tests/inputs/pos_erase_body_drop.roots
+@@ -0,0 +1 @@
++"pos_erase_body_drop::D::Drop"
+diff --git a/verification/extractor/tests/inputs/pos_erase_body_drop.rs b/verification/extractor/tests/inputs/pos_erase_body_drop.rs
+new file mode 100644
+index 0000000000..2715deacc1
+--- /dev/null
++++ b/verification/extractor/tests/inputs/pos_erase_body_drop.rs
+@@ -0,0 +1,24 @@
++// An erased event at the tail of a body that owns a value whose drop runs code: the value drops
++// after the region, before the return, whether or not the event is enabled.
++macro_rules! observe {
++    ($x:expr) => {{
++        let _seen = $x;
++    }};
++}
++
++pub struct D(pub u64);
++
++impl Drop for D {
++    fn drop(&mut self) {
++        self.0 = 0;
++    }
++}
++
++fn quiet(d: D) {
++    observe!(d.0)
++}
++
++pub fn f(x: u64) -> u64 {
++    quiet(D(x));
++    x
++}
+diff --git a/verification/extractor/tests/inputs/pos_hashmap_or_insert_drop.roots b/verification/extractor/tests/inputs/pos_hashmap_or_insert_drop.roots
+new file mode 100644
+index 0000000000..3d77db9898
+--- /dev/null
++++ b/verification/extractor/tests/inputs/pos_hashmap_or_insert_drop.roots
+@@ -0,0 +1 @@
++"pos_hashmap_or_insert_drop::D::Drop"
+diff --git a/verification/extractor/tests/inputs/pos_hashmap_or_insert_drop.rs b/verification/extractor/tests/inputs/pos_hashmap_or_insert_drop.rs
+new file mode 100644
+index 0000000000..a516c1bd95
+--- /dev/null
++++ b/verification/extractor/tests/inputs/pos_hashmap_or_insert_drop.rs
+@@ -0,0 +1,17 @@
++// Entry::or_insert on an occupied entry drops the default it does not take: its destructor goes
++// to the model, which runs it after taking the reference.
++use std::collections::HashMap;
++
++pub struct D(pub u64);
++
++impl Drop for D {
++    fn drop(&mut self) {
++        self.0 = 0;
++    }
++}
++
++pub fn f(m: &mut HashMap<u64, D>) -> u64 {
++    let d = m.entry(1).or_insert(D(5));
++    d.0 += 1;
++    d.0
++}
+diff --git a/verification/extractor/tests/inputs/weak_lean_rmw.rs b/verification/extractor/tests/inputs/weak_lean_rmw.rs
+new file mode 100644
+index 0000000000..545c3dea9b
+--- /dev/null
++++ b/verification/extractor/tests/inputs/weak_lean_rmw.rs
+@@ -0,0 +1,44 @@
++// The read-modify-writes whose new value is a function of the old value and the argument
++// (Core/Val.lean, CellUpd.op), at an unsigned, a signed and a bool atomic. Each returns the old
++// value, and a load reads the last one. Rust: tests/droplogs (rmw_value).
++use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, Ordering};
++
++type Unsigned = (u8, u8, u8, u8, u8, u8, u8, u8);
++type Signed = (i8, i8, i8, i8, i8, i8, i8);
++type Bools = (bool, bool, bool, bool, bool, bool);
++
++pub fn f() -> (Unsigned, Signed, Bools) {
++    // u8: max, min, and, or, xor, nand, which wraps into 8 bits.
++    let a = AtomicU8::new(5);
++    let r0 = a.fetch_max(9, Ordering::Relaxed);
++    let r1 = a.fetch_max(4, Ordering::AcqRel);
++    let r2 = a.fetch_min(7, Ordering::Release);
++    let r3 = a.fetch_and(6, Ordering::Acquire);
++    let r4 = a.fetch_or(1, Ordering::Relaxed);
++    let r5 = a.fetch_xor(5, Ordering::Relaxed);
++    let r6 = a.fetch_nand(3, Ordering::Relaxed);
++    let u = a.load(Ordering::Relaxed);
++    // i8: a signed comparison, and bit operations on two's complement.
++    let b = AtomicI8::new(-5);
++    let s0 = b.fetch_max(-3, Ordering::Relaxed);
++    let s1 = b.fetch_min(-100, Ordering::Relaxed);
++    let s2 = b.fetch_and(-4, Ordering::Relaxed);
++    let s3 = b.fetch_nand(-1, Ordering::Relaxed);
++    let s4 = b.fetch_xor(-128, Ordering::Relaxed);
++    // A signed maximum across signs: an unsigned one would keep -29 (227).
++    let s5 = b.fetch_max(7, Ordering::Relaxed);
++    let s = b.load(Ordering::Relaxed);
++    // bool: and, nand, xor, or, not.
++    let c = AtomicBool::new(true);
++    let t0 = c.fetch_and(false, Ordering::Relaxed);
++    let t1 = c.fetch_nand(true, Ordering::Relaxed);
++    let t2 = c.fetch_xor(true, Ordering::Relaxed);
++    let t3 = c.fetch_or(false, Ordering::Relaxed);
++    let t4 = c.fetch_not(Ordering::Relaxed);
++    let t = c.load(Ordering::Relaxed);
++    (
++        (r0, r1, r2, r3, r4, r5, r6, u),
++        (s0, s1, s2, s3, s4, s5, s),
++        (t0, t1, t2, t3, t4, t),
++    )
++}
+diff --git a/verification/extractor/tests/inputs/weak_neg_max_seqcst.rs b/verification/extractor/tests/inputs/weak_neg_max_seqcst.rs
+new file mode 100644
+index 0000000000..f115c07bdd
+--- /dev/null
++++ b/verification/extractor/tests/inputs/weak_neg_max_seqcst.rs
+@@ -0,0 +1,6 @@
++// A SeqCst read-modify-write of the class of fetch_max is refused like any SeqCst access.
++use std::sync::atomic::{AtomicU64, Ordering};
++
++pub fn f(a: &AtomicU64) -> u64 {
++    a.fetch_max(3, Ordering::SeqCst)
++}
+diff --git a/verification/extractor/tests/inputs/weak_neg_max_value.rs b/verification/extractor/tests/inputs/weak_neg_max_value.rs
+new file mode 100644
+index 0000000000..7d0bc461d6
+--- /dev/null
++++ b/verification/extractor/tests/inputs/weak_neg_max_value.rs
+@@ -0,0 +1,11 @@
++// fetch_max given as a function value is refused: the switch translates an access only at a
++// call that names it.
++use std::sync::atomic::{AtomicU64, Ordering};
++
++fn apply(op: fn(&AtomicU64, u64, Ordering) -> u64, a: &AtomicU64) -> u64 {
++    op(a, 3, Ordering::Relaxed)
++}
++
++pub fn f(a: &AtomicU64) -> u64 {
++    apply(AtomicU64::fetch_max, a)
++}
+diff --git a/verification/extractor/tests/inputs/weak_neg_method.rs b/verification/extractor/tests/inputs/weak_neg_method.rs
+index fe8d9c4441..212fa9d417 100644
+--- a/verification/extractor/tests/inputs/weak_neg_method.rs
++++ b/verification/extractor/tests/inputs/weak_neg_method.rs
+@@ -2,5 +2,6 @@
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ pub fn f(a: &AtomicU64) -> u64 {
+-    a.fetch_max(3, Ordering::Relaxed)
++    a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| Some(x + 1))
++        .unwrap_or(0)
+ }
+diff --git a/verification/extractor/tests/inputs/weak_pos_rmw.rs b/verification/extractor/tests/inputs/weak_pos_rmw.rs
+new file mode 100644
+index 0000000000..6f52329411
+--- /dev/null
++++ b/verification/extractor/tests/inputs/weak_pos_rmw.rs
+@@ -0,0 +1,14 @@
++// The read-modify-writes of the class of fetch_max, with the ordering the MIR passes.
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++
++pub fn f(a: &AtomicU64, b: &AtomicBool) -> u64 {
++    let x = a.fetch_max(3, Ordering::Relaxed);
++    let y = a.fetch_min(2, Ordering::Release);
++    let z = a.fetch_nand(1, Ordering::AcqRel);
++    let w = b.fetch_not(Ordering::Acquire);
++    if w {
++        x + y + z
++    } else {
++        x
++    }
++}
+diff --git a/verification/extractor/tests/lean/lean_erase_body.lean b/verification/extractor/tests/lean/lean_erase_body.lean
+new file mode 100644
+index 0000000000..628a4617ca
+--- /dev/null
++++ b/verification/extractor/tests/lean/lean_erase_body.lean
+@@ -0,0 +1,4 @@
++-- Rust: f(41) = 42. The closure and quiet are one erased event each, and both return ().
++example : (match (lean_erase_body.f 41).run 300 (World.init []) with
++    | .ok n _ => some n
++    | _ => none) = some (42 : U64) := by rfl
+diff --git a/verification/extractor/tests/lean/lean_hashmap_or_insert.lean b/verification/extractor/tests/lean/lean_hashmap_or_insert.lean
+new file mode 100644
+index 0000000000..6f66ce71d4
+--- /dev/null
++++ b/verification/extractor/tests/lean/lean_hashmap_or_insert.lean
+@@ -0,0 +1,8 @@
++-- Rust (tests/droplogs or_insert_value): link 7 makes 7's list and reads its head u32::MAX, link 7
++-- again reads 1, link 8 makes 8's list. 7's list has 2 entries and head 2. raise 1 to 5 reads 0,
++-- to 3 reads 5 and keeps 5, to 9 reads 5, and 9 stays. bump 2 inserts 100 and adds 5, then adds 1.
++example : (match (lean_hashmap_or_insert.f).run 300 (World.init []) with
++    | .ok v _ => some v
++    | _ => none) =
++      some ((4294967295 : U32), (1 : U32), (4294967295 : U32), (22 : U32), (0 : U64), (5 : U64),
++        (5 : U64), (9 : U64), (105 : U64), (106 : U64)) := by rfl
+diff --git a/verification/extractor/tests/lean/weak_lean_rmw.lean b/verification/extractor/tests/lean/weak_lean_rmw.lean
+new file mode 100644
+index 0000000000..5ee9ffd714
+--- /dev/null
++++ b/verification/extractor/tests/lean/weak_lean_rmw.lean
+@@ -0,0 +1,10 @@
++-- Rust (tests/droplogs rmw_value): u8 5 max 9, max 4, min 7, and 6, or 1, xor 5, nand 3 read
++-- 5 9 9 7 6 7 2 and leave 253. i8 -5 max -3, min -100, and -4, nand -1, xor -128, max 7 read
++-- -5 -3 -100 -100 99 -29 and leave 7 (an unsigned maximum would leave -29). bool true and false,
++-- nand true, xor true, or false, not read true false true false false and leave true.
++example : (match (weak_lean_rmw.f).run 300 (World.init []) with
++    | .ok v _ => some v
++    | _ => none) =
++      some (((5 : U8), (9 : U8), (9 : U8), (7 : U8), (6 : U8), (7 : U8), (2 : U8), (253 : U8)),
++        ((-5 : I8), (-3 : I8), (-100 : I8), (-100 : I8), (99 : I8), (-29 : I8), (7 : I8)),
++        (true, false, true, false, false, true)) := by rfl
+diff --git a/verification/extractor/tests/run.sh b/verification/extractor/tests/run.sh
+index cb29158388..ba34ffb669 100755
+--- a/verification/extractor/tests/run.sh
++++ b/verification/extractor/tests/run.sh
+@@ -191,6 +191,17 @@ cases=(
+     "neg_raw_ptr_eq|unsupported type"
+     "neg_erased_closure|erased call metrics::scope takes a value that is not inert: .*holds code it can run"
+     "pos_erase_tail||let ret : Unit := Unit.unit"
++    # An erased event that is the whole body of a closure or function: the return lies outside
++    # the region (erase.rs split). The region must still give () and have one exit, and a value
++    # that a drop of the body owns drops after it.
++    "lean_erase_body||def lean_erase_body.f.closure_0 (v : U64) : M Unit := do"
++    "neg_erase_body_value|local _0 is assigned inside an erased region and read outside"
++    "neg_erase_body_return|erased region is not single-entry single-exit (1 entries, 2 exits)"
++    "neg_erase_body_await|neg_erase_body_await.rs:10:5: .*erased region returns or yields"
++    # The entry methods that make the value by a callable or Default have no model: refused.
++    "neg_hashmap_or_insert_with|Entry::<'a, K, V, A>::or_insert_with of the crate std has no model"
++    "neg_hashmap_or_default|Entry::<'a, K, V>::or_default of the crate std has no model"
++    "pos_erase_body_drop||core.mem.drop_glue) d"
+     "pos_drop_generic||core.mem.drop_glue"
+     "pos_drop_flag||core.mem.drop_glue_if"
+     "pos_drop_parts|||drop_glue"
+@@ -811,7 +822,15 @@ cases=(
+     "weak_neg_seqcst|a SeqCst atomic access in a crate with weak atomics"
+     "weak_neg_cas_seqcst|a SeqCst atomic access in a crate with weak atomics"
+     "weak_pos_seqcst_listed||Commonware.Sync.Weak.load t2 Commonware.Weak.Ord.sc"
+-    "weak_neg_method|atomic method core::sync::atomic::Atomic_U64::fetch_max has no weak operation"
++    "weak_neg_method|atomic method core::sync::atomic::Atomic_U64::fetch_update has no weak operation"
++    # The RMWs whose new value is a function of the old value and the argument (Core/Val.lean
++    # CellUpd.op): the weak operation of each, a SeqCst one refused, one used as a value refused.
++    "weak_pos_rmw||Commonware.Sync.Weak.fetch_max t4 (3 : U64) Commonware.Weak.Ord.rlx"
++    "weak_pos_rmw||Commonware.Sync.Weak.fetch_min t7 (2 : U64) Commonware.Weak.Ord.rel"
++    "weak_pos_rmw||Commonware.Sync.Weak.fetch_nand t10 (1 : U64) Commonware.Weak.Ord.acqRel"
++    "weak_pos_rmw||Commonware.Sync.Weak.fetch_not_bool t13 Commonware.Weak.Ord.acq"
++    "weak_neg_max_seqcst|weak_neg_max_seqcst.rs:5:5: .*a SeqCst atomic access in a crate with weak atomics"
++    "weak_neg_max_value|the atomic operation core::sync::atomic::Atomic_U64::fetch_max is used as a value"
+     "weak_pos_fence||Commonware.Sync.Weak.fence Commonware.Weak.Ord.acq"
+     "rawweak_pos_fence||Commonware.Sync.Weak.fence Commonware.Weak.Ord.rel|Commonware.Raw.fence"
+     "weak_neg_fence_seqcst|weak_neg_fence_seqcst.rs:5:5: .*a SeqCst atomic access in a crate with weak atomics"
+@@ -1646,6 +1665,15 @@ lean_cases=(
+     # A std HashMap through its entries, whose model functions lends give the map back at the type
+     # the generated code states, and remove.
+     "lean_hashmap_entry|"
++    # A closure and a function whose whole body is an erased event (erase.rs split).
++    "lean_erase_body|"
++    # The weak RMWs of the class of fetch_max at u8, i8 and bool, run on the weak memory.
++    "weak_lean_rmw|"
++    # std HashMap entries that give a mutable reference into the map (Std/Sets.lean or_insert,
++    # into_mut, VacantEntry.insert), written through, the hasher fixed at the call site.
++    "lean_hashmap_or_insert|"
++    # or_insert on an occupied entry hands the destructor of the default it drops to the model.
++    "pos_hashmap_or_insert_drop|"
+ )
+ lean_dir="$here/../../lean"
+ for case in "${lean_cases[@]}"; do
+diff --git a/verification/lean/Commonware/Core/PollCell.lean b/verification/lean/Commonware/Core/PollCell.lean
+index 9db557cbc5..fb2e0c9c90 100644
+--- a/verification/lean/Commonware/Core/PollCell.lean
++++ b/verification/lean/Commonware/Core/PollCell.lean
+@@ -33,18 +33,40 @@ instance : Cell String where
+   dec v := (Cell.dec (T := List Char) v).map String.ofList
+   dec_enc s := by simp
+ 
++instance : Cell RmwOp where
++  enc
++    | .max => Val.ctor 0 []
++    | .min => Val.ctor 1 []
++    | .and => Val.ctor 2 []
++    | .nand => Val.ctor 3 []
++    | .or => Val.ctor 4 []
++    | .xor => Val.ctor 5 []
++  dec v :=
++    match v.unctor with
++    | some (0, []) => some .max
++    | some (1, []) => some .min
++    | some (2, []) => some .and
++    | some (3, []) => some .nand
++    | some (4, []) => some .or
++    | some (5, []) => some .xor
++    | _ => none
++  dec_enc := by cell_dec_enc
++
+ instance : Cell CellUpd where
+   enc
+     | .put v => Val.ctor 0 [Cell.enc v]
+     | .cas old new => Val.ctor 1 [Cell.enc old, Cell.enc new]
+     | .add d s b => Val.ctor 2 [Cell.enc d, Cell.enc s, Cell.enc b]
+     | .casFst old new => Val.ctor 3 [Cell.enc old, Cell.enc new]
++    | .op k d s b => Val.ctor 4 [Cell.enc k, Cell.enc d, Cell.enc s, Cell.enc b]
+   dec v :=
+     match v.unctor with
+     | some (0, [a]) => do pure (.put (← Cell.dec a))
+     | some (1, [a, b]) => do pure (.cas (← Cell.dec a) (← Cell.dec b))
+     | some (2, [a, b, c]) => do pure (.add (← Cell.dec a) (← Cell.dec b) (← Cell.dec c))
+     | some (3, [a, b]) => do pure (.casFst (← Cell.dec a) (← Cell.dec b))
++    | some (4, [k, a, b, c]) =>
++      do pure (.op (← Cell.dec k) (← Cell.dec a) (← Cell.dec b) (← Cell.dec c))
+     | _ => none
+   dec_enc := by cell_dec_enc
+ 
+diff --git a/verification/lean/Commonware/Core/Val.lean b/verification/lean/Commonware/Core/Val.lean
+index 7aee30f484..6c1dc8c824 100644
+--- a/verification/lean/Commonware/Core/Val.lean
++++ b/verification/lean/Commonware/Core/Val.lean
+@@ -14,7 +14,7 @@ value and a lock state. A lock or an atomic in extracted code is the index of it
+  operation       answer                 what it does
+  new v           the new handle         appends a free cell that holds v
+  get id          the value              reads, whatever the lock state
+- upd id u        the old value          read-modify-write in one step (put, cas, casFst, add)
++ upd id u        the old value          read-modify-write in one step (put, cas, casFst, add, op)
+  lock id         the value              free -> held.              Not free: cannot run
+  tryLock id      the value, or busy     as lock, never blocks
+  unlock id v     true                   held -> free, the value becomes v
+@@ -26,7 +26,7 @@ value and a lock state. A lock or an atomic in extracted code is the index of it
+ 
+ An operation that the Rust type system excludes answers a fault and changes nothing: any
+ operation on a handle without a cell, an `unlock` or `downgrade` of a cell that is not held, a
+-`runlock` of a cell without shared holder, an `add` on a value that is not an integer. The
++`runlock` of a cell without shared holder, an `add` or `op` on a value that is not an integer. The
+ fault is `none`, or `false` for the operations that answer a flag. The typed operations of
+ `Core/Sync.lean` turn a fault into a panic.
+ -/
+@@ -66,6 +66,30 @@ Reduction of an integer into the range of a Rust integer type. The same function
+ def Val.wrap (signed : Bool) (bits : Nat) (i : Int) : Int :=
+   if signed then i.bmod (2 ^ bits) else i % 2 ^ bits
+ 
++/--
++The operation of an atomic read-modify-write that stores a function of the old value and its
++argument: `fetch_max`, `fetch_min`, `fetch_and`, `fetch_nand`, `fetch_or` and `fetch_xor`.
++-/
++inductive RmwOp where
++  | max | min | and | nand | or | xor
++  deriving DecidableEq, Repr, Inhabited
++
++/--
++The new value of `old op d` at a Rust integer type of `bits` bits. `max` and `min` compare the
++values, which are signed or not with the type. The bit operations act on the two's complement
++bits, read as an unsigned number below `2 ^ bits` and wrapped back into the type. `bool` is the
++unsigned type of one bit.
++-/
++def RmwOp.eval (k : RmwOp) (signed : Bool) (bits : Nat) (old d : Int) : Int :=
++  let u (x : Int) : Nat := (x % 2 ^ bits).toNat
++  Val.wrap signed bits <| match k with
++    | .max => Max.max old d
++    | .min => Min.min old d
++    | .and => ((u old &&& u d : Nat) : Int)
++    | .nand => ((2 ^ bits - 1 - (u old &&& u d) : Nat) : Int)
++    | .or => ((u old ||| u d : Nat) : Int)
++    | .xor => ((u old ^^^ u d : Nat) : Int)
++
+ /-- How a read-modify-write computes the new value of a cell from the old one. -/
+ inductive CellUpd where
+   /-- Replace the value: `store` and `swap`. -/
+@@ -79,6 +103,9 @@ inductive CellUpd where
+   | casFst (old new : Val)
+   /-- Add `d` to an integer and wrap into the type: `fetch_add` and `fetch_sub`. -/
+   | add (d : Int) (signed : Bool) (bits : Nat)
++  /-- Combine an integer with `d` by `k` (`RmwOp.eval`): `fetch_max`, `fetch_min` and the bit
++  operations. -/
++  | op (k : RmwOp) (d : Int) (signed : Bool) (bits : Nat)
+   deriving DecidableEq, Repr, Inhabited
+ 
+ /-- The new value. `none` when the update does not apply to the old one. -/
+@@ -89,6 +116,8 @@ def CellUpd.apply : CellUpd → Val → Option Val
+   | .casFst _ _, v => some v
+   | .add d signed bits, .int i => some (.int (Val.wrap signed bits (i + d)))
+   | .add .., _ => none
++  | .op k d signed bits, .int i => some (.int (k.eval signed bits i d))
++  | .op .., _ => none
+ 
+ /--
+ `casFst old new` on a pair `pair a b` is `cas (pair old b) new`: the expected value takes its
+diff --git a/verification/lean/Commonware/Core/WeakSync.lean b/verification/lean/Commonware/Core/WeakSync.lean
+index 4c2db92113..995e2b2a9b 100644
+--- a/verification/lean/Commonware/Core/WeakSync.lean
++++ b/verification/lean/Commonware/Core/WeakSync.lean
+@@ -14,6 +14,9 @@ runs it, with a choice k that the operation draws from the oracle first.
+  load(o)                               Weak.load a o                 Relaxed, Acquire
+  store(v, o)                           Weak.store a v o              Relaxed, Release
+  swap, fetch_add, fetch_sub (v, o)     Weak.swap, fetch_add, ...     every one
++ fetch_max, fetch_min (v, o)           Weak.fetch_max, fetch_min     every one
++ fetch_and, _nand, _or, _xor (v, o)    Weak.fetch_and, ...           every one
++   of AtomicBool, and its fetch_not    Weak.fetch_and_bool, ...      every one
+  compare_exchange(c, n, s, f)          Weak.compare_exchange         f: Relaxed, Acquire
+  fence(o)                              Weak.fence o                  Acquire, Release, AcqRel
+  get_mut() (&mut self)                 Weak.get_mut a                (no ordering: a non-atomic
+@@ -90,6 +93,49 @@ def fetch_add [RInt T] [Cell T] (a : Atomic T) (d : T) (o : Weak.Ord) : M T :=
+ def fetch_sub [RInt T] [Cell T] (a : Atomic T) (d : T) (o : Weak.Ord) : M T :=
+   rmw a (.add (-RInt.toInt d) (RInt.signed T) (RInt.bits T)) o
+ 
++/-- An RMW of an integer atomic that stores `old k d` (`RmwOp.eval`) and returns `old`. -/
++def rmwOp [RInt T] [Cell T] (k : RmwOp) (a : Atomic T) (d : T) (o : Weak.Ord) : M T :=
++  rmw a (.op k (RInt.toInt d) (RInt.signed T) (RInt.bits T)) o
++
++/-- `fetch_max`: "Maximum with the current value", stored, and the value read. A signed type
++compares as signed. -/
++def fetch_max [RInt T] [Cell T] (a : Atomic T) (d : T) (o : Weak.Ord) : M T := rmwOp .max a d o
++
++/-- `fetch_min`: "Minimum with the current value", stored, and the value read. -/
++def fetch_min [RInt T] [Cell T] (a : Atomic T) (d : T) (o : Weak.Ord) : M T := rmwOp .min a d o
++
++/-- `fetch_and`: "Bitwise "and" with the current value", stored, and the value read. -/
++def fetch_and [RInt T] [Cell T] (a : Atomic T) (d : T) (o : Weak.Ord) : M T := rmwOp .and a d o
++
++/-- `fetch_nand`: "Bitwise "nand" with the current value", stored, and the value read. -/
++def fetch_nand [RInt T] [Cell T] (a : Atomic T) (d : T) (o : Weak.Ord) : M T := rmwOp .nand a d o
++
++/-- `fetch_or`: "Bitwise "or" with the current value", stored, and the value read. -/
++def fetch_or [RInt T] [Cell T] (a : Atomic T) (d : T) (o : Weak.Ord) : M T := rmwOp .or a d o
++
++/-- `fetch_xor`: "Bitwise "xor" with the current value", stored, and the value read. -/
++def fetch_xor [RInt T] [Cell T] (a : Atomic T) (d : T) (o : Weak.Ord) : M T := rmwOp .xor a d o
++
++/-- An RMW of an `AtomicBool`: the bit operation at one unsigned bit, where `true` is 1. -/
++def rmwBool (k : RmwOp) (a : Atomic Bool) (d : Bool) (o : Weak.Ord) : M Bool :=
++  rmw a (.op k (if d then 1 else 0) false 1) o
++
++/-- `AtomicBool::fetch_and`: "Logical "and" with a boolean value", stored, and the value read. -/
++def fetch_and_bool (a : Atomic Bool) (d : Bool) (o : Weak.Ord) : M Bool := rmwBool .and a d o
++
++/-- `AtomicBool::fetch_nand`: "Logical "nand" with a boolean value". -/
++def fetch_nand_bool (a : Atomic Bool) (d : Bool) (o : Weak.Ord) : M Bool := rmwBool .nand a d o
++
++/-- `AtomicBool::fetch_or`: "Logical "or" with a boolean value". -/
++def fetch_or_bool (a : Atomic Bool) (d : Bool) (o : Weak.Ord) : M Bool := rmwBool .or a d o
++
++/-- `AtomicBool::fetch_xor`: "Logical "xor" with a boolean value". -/
++def fetch_xor_bool (a : Atomic Bool) (d : Bool) (o : Weak.Ord) : M Bool := rmwBool .xor a d o
++
++/-- `AtomicBool::fetch_not`: "Logical "not" with the current value", which core writes as
++`self.fetch_xor(true, order)`. -/
++def fetch_not_bool (a : Atomic Bool) (o : Weak.Ord) : M Bool := fetch_xor_bool a true o
++
+ /--
+ `compare_exchange`: when the message it reads holds `current`, an RMW that stores `new`
+ with the success ordering, `Ok` of the value. Otherwise a load with the failure ordering,
+@@ -132,6 +178,10 @@ def get_mut [Cell T] (a : Atomic T) : M (T × (T → M (Atomic T))) := do
+ /-! The shapes the extractor writes (verification/extractor/tests, cases weak_pos_*). -/
+ 
+ example (a : Atomic U64) : M U64 := fetch_add a (1 : U64) Commonware.Weak.Ord.rlx
++example (a : Atomic U64) : M U64 := fetch_max a (3 : U64) Commonware.Weak.Ord.rlx
++example (a : Atomic I8) : M I8 := fetch_nand a (-2 : I8) Commonware.Weak.Ord.acqRel
++example (a : Atomic Bool) : M Bool := fetch_or_bool a true Commonware.Weak.Ord.rel
++example (a : Atomic Bool) : M Bool := fetch_not_bool a Commonware.Weak.Ord.acq
+ example (a : Atomic U8) : M U8 := load a Commonware.Weak.Ord.acq
+ example (a : Atomic U8) : M Unit := store a (1 : U8) Commonware.Weak.Ord.rel
+ example (a : Atomic Usize) : M Usize := swap a (2 : Usize) Commonware.Weak.Ord.acqRel
+diff --git a/verification/lean/Commonware/Std/Sets.lean b/verification/lean/Commonware/Std/Sets.lean
+index 9639612a6d..eff70b2c7f 100644
+--- a/verification/lean/Commonware/Std/Sets.lean
++++ b/verification/lean/Commonware/Std/Sets.lean
+@@ -482,6 +482,42 @@ def std.collections.hash.map.Entry.lends {K V S A : Type}
+   | .Occupied o => std.collections.hash.map.OccupiedEntry.lends o
+   | .Vacant v => std.collections.hash.map.VacantEntry.lends v
+ 
++/-! The entry methods that give a mutable reference into the map. Each returns the value and a
++write-back that stores a new value under the entry's key in the borrowed map (DESIGN.md 4.4),
++which the extractor applies once at the call, since the entry is used up. The entry's type does
++not name the map's hasher `S`: the call site fixes it. -/
++
++/-- `OccupiedEntry::into_mut`: "Converts the `OccupiedEntry` into a mutable reference to the value
++in the entry with a lifetime bound to the map itself." The stored key stays (hashbrown-0.17.1
++src/rustc_entry.rs 472-474). -/
++def std.collections.hash.map.OccupiedEntry.into_mut {K V S A : Type}
++    (self : std.collections.hash.map.OccupiedEntry K V A) :
++    M (V × (V → M (std.collections.hash.map.HashMap K V S A))) :=
++  pure (self.entry.2, fun v => pure ⟨self.before ++ [(self.entry.1, v)] ++ self.after⟩)
++
++/-- `VacantEntry::insert`: "Sets the value of the entry with the `VacantEntry`'s key, and returns
++a mutable reference to it." The key moves into the map with the value, after its other entries
++as `HashMap::insert` puts a new key. `HashMap::entry` reserved the room, so the insert itself
++cannot fail (hashbrown-0.17.1 src/rustc_entry.rs 574-578: `insert_no_grow`). -/
++def std.collections.hash.map.VacantEntry.insert {K V S A : Type}
++    (self : std.collections.hash.map.VacantEntry K V A) (value : V) :
++    M (V × (V → M (std.collections.hash.map.HashMap K V S A))) :=
++  pure (value, fun v => pure ⟨self.entries ++ [(self.key, v)]⟩)
++
++/-- `Entry::or_insert`: "Ensures a value is in the entry by inserting the default if empty, and
++returns a mutable reference to the value in the entry." An occupied entry gives its value, and
++`default`, which it does not take, is dropped when the call returns. A vacant entry inserts it
++(std/src/collections/hash/map.rs 2515-2520). -/
++def std.collections.hash.map.Entry.or_insert {K V S A : Type} [core.marker.Destruct V]
++    (self : std.collections.hash.map.Entry K V A) (default : V) :
++    M (V × (V → M (std.collections.hash.map.HashMap K V S A))) :=
++  match self with
++  | .Occupied e => do
++    let r ← std.collections.hash.map.OccupiedEntry.into_mut e
++    core.mem.drop_glue default
++    pure r
++  | .Vacant e => std.collections.hash.map.VacantEntry.insert e default
++
+ /-! ## `AHashMap` -/
+ 
+ /-- `ahash::RandomState`: the hasher state. The model does not hash. -/

@@ -1,0 +1,55 @@
+# refactor: extract the private helper other_slot(cursor) for the four uses of 1 - cursor (storage/src/metadata/storage.rs)
+diff --git a/storage/src/metadata/storage.rs b/storage/src/metadata/storage.rs
+index 57eed9622..319947e09 100644
+--- a/storage/src/metadata/storage.rs
++++ b/storage/src/metadata/storage.rs
+@@ -27,6 +27,13 @@ impl Info {
+     }
+ }
+ 
++
++/// Return the index of the alternate metadata blob slot.
++#[inline]
++const fn other_slot(cursor: usize) -> usize {
++    1 - cursor
++}
++
+ /// One of the two wrappers that store metadata.
+ struct Wrapper<B: Blob, K: Span> {
+     blob: B,
+@@ -258,7 +265,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         // We need to mark both blobs as modified because we may need to update both files.
+         let cursor = self.state.cursor;
+         self.state.blobs[cursor].modified.insert(key.clone());
+-        self.state.blobs[1 - cursor].modified.insert(key.clone());
++        self.state.blobs[other_slot(cursor)].modified.insert(key.clone());
+ 
+         Some(value)
+     }
+@@ -284,7 +291,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         if previous.is_some() {
+             let cursor = self.state.cursor;
+             self.state.blobs[cursor].modified.insert(key.clone());
+-            self.state.blobs[1 - cursor].modified.insert(key);
++            self.state.blobs[other_slot(cursor)].modified.insert(key);
+         } else {
+             self.state.key_order_changed = self.state.next_version;
+         }
+@@ -383,7 +390,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         let next_next_version = next_version.checked_add(1).expect("version overflow");
+ 
+         // Get target blob (the one we will modify)
+-        let target_cursor = 1 - cursor;
++        let target_cursor = other_slot(cursor);
+ 
+         // When key order is stable, each blob's modified set tracks the value
+         // deltas it has not yet received. If the target has none, the current
+@@ -602,7 +609,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         // newest generation or an empty store, never a superseded generation.
+         let State { cursor, blobs, .. } = self.state;
+         drop(blobs);
+-        for i in [1 - cursor, cursor] {
++        for i in [other_slot(cursor), cursor] {
+             self.context
+                 .remove(&self.partition, Some(BLOB_NAMES[i]))
+                 .await?;

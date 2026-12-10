@@ -1,0 +1,18 @@
+# Inputs for the rows of bytes::Bytes (DESIGN.md 4.7), of codec's OwnedBytes::claim and of a
+# futures Shared ticket. They need other crates, so they are modules of a crate that cargo
+# builds. tests/run.sh extracts one root per case with memory = ["raw", "bytes"]. The crate
+# in codec/ holds the trait OwnedBytes of commonware-codec (codec/src/buf.rs) and one type of a
+# Commonware crate for the naming case, so the cases build without the dependencies of the
+# real codec.
+[package]
+name = "memory_cases"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bytes = { version = "=1.12.1", default-features = false }
+commonware-codec = { path = "codec" }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+
+[workspace]

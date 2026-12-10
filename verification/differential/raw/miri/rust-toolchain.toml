@@ -1,0 +1,6 @@
+# The toolchain of raw/miri.py: a pinned nightly with Miri. Install it with
+#   rustup toolchain install nightly-2026-11-26 --component miri rust-src
+[toolchain]
+channel = "nightly-2026-11-26"
+components = ["miri", "rust-src"]
+profile = "minimal"

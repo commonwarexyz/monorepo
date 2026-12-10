@@ -1,0 +1,33 @@
+diff --git a/verification/lean/Commonware/Proofs/Interface/MetadataSpec.lean b/verification/lean/Commonware/Proofs/Interface/MetadataSpec.lean
+--- a/verification/lean/Commonware/Proofs/Interface/MetadataSpec.lean
++++ b/verification/lean/Commonware/Proofs/Interface/MetadataSpec.lean
+@@ -388,7 +388,7 @@
+ -/
+ theorem reopen (sp : Spec ops) (ctx : E) (cfg : Config C) {w : World} {d : Disk} {m : Entries K V}
+     (ht : Tame w) (hd : crashStates w d) (hm : Reopens sp.Opens sp.load cfg m d)
+-    (tape : Nat → Nat) :
++    (tape : Nat → Nat) (_h : 0 < 1) :
+     wpv (SafeAt (InitCrash sp.Cut cfg (reboot d tape)))
+       (call (ops.init ctx cfg))
+       { ok := fun r w' => ∀ s, r = .Ok s → sp.Rep ⟨cfg, m, m, sp.roomOf cfg d⟩ s w',
+@@ -432,7 +432,8 @@
+     refine ⟨htv, fun d2 hd2 d3 h3 => ?_⟩
+     obtain ⟨d1, hd1, h12⟩ := hc d2 hd2
+     exact hq d3 (sp.cut_trans cfg d d2 d3 (sp.cut_trans cfg d d1 d2 (hcr d1 hd1).2.2.2 h12) h3)
+-  exact wpv_mono (sp.reopen ctx cfg ht hd hm tape) (fun _ _ h => h) id (fun v hv => hV v hv) id hV
++  exact wpv_mono (sp.reopen ctx cfg ht hd hm tape Nat.one_pos) (fun _ _ h => h)
++    id (fun v hv => hV v hv) id hV
+ 
+ /-! ## Scripts of public calls -/
+ 
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealCutInside.lean b/verification/lean/Commonware/Proofs/MetadataRealCutInside.lean
+--- a/verification/lean/Commonware/Proofs/MetadataRealCutInside.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealCutInside.lean
+@@ -247,6 +247,6 @@
+         decide +kernel
+       rw [e0, e1, h]
+       rfl
+-  exact ⟨d', hd', hr, realSpec.reopen ctx cutCfg cutWorld_tame hd' hr tape⟩
++  exact ⟨d', hd', hr, realSpec.reopen ctx cutCfg cutWorld_tame hd' hr tape Nat.one_pos⟩
+ 
+ end Commonware.Proofs.Metadata.Real

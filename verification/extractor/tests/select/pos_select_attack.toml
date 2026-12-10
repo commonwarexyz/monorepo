@@ -1,0 +1,3 @@
+roots = ["select_cases::pos_select_attack::f", "select_cases::pos_select_attack::g", "select_cases::pos_select_attack::h", "select_cases::pos_select_attack::k", "select_cases::pos_select_attack::m", "select_cases::pos_select_attack::n", "select_cases::pos_select_attack::p", "select_cases::pos_select_attack::q", "select_cases::common::Loud::Drop"]
+cells = ["core::sync::atomic::* | test"]
+unwind_edges = ["select_cases::pos_select_attack::*"]

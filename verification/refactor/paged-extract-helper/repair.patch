@@ -1,0 +1,137 @@
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalLawsWriterSize.lean b/verification/lean/Commonware/Proofs/FixedJournalLawsWriterSize.lean
+index d6dd5135e..864bb1d39 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalLawsWriterSize.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalLawsWriterSize.lean
+@@ -41,7 +41,7 @@ sum fits a `u64`. Proved from the extracted `Writer::size` and `tip::Buffer::siz
+ theorem writer_size_pure {wr : writer.Writer B Phase} (h : SizeFits wr) :
+     writer.Writer.size wr = pure (sizeOfW wr) := by
+   have h' : wr.buffer.offset.toNat + (Usize.toU64 wr.buffer.len).toNat < 2 ^ 64 := h
+-  unfold writer.Writer.size tip.Buffer.size core.num.U64.checked_add
++  unfold writer.Writer.size writer.Writer.logical_size tip.Buffer.size core.num.U64.checked_add
+   simp only [pure_bind, h', ↓reduceIte, core.option.Option.expect]
+   rfl
+ 
+@@ -49,7 +49,7 @@ theorem writer_size_pure {wr : writer.Writer B Phase} (h : SizeFits wr) :
+ theorem writer_size_panic {wr : writer.Writer B Phase} (h : ¬ SizeFits wr) :
+     writer.Writer.size wr = M.panic := by
+   have h' : ¬ wr.buffer.offset.toNat + (Usize.toU64 wr.buffer.len).toNat < 2 ^ 64 := h
+-  unfold writer.Writer.size tip.Buffer.size core.num.U64.checked_add
++  unfold writer.Writer.size writer.Writer.logical_size tip.Buffer.size core.num.U64.checked_add
+   simp only [pure_bind, h', ↓reduceIte, core.option.Option.expect]
+ 
+ /--
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalRecoverSize.lean b/verification/lean/Commonware/Proofs/FixedJournalRecoverSize.lean
+index 02f14415a..41a66cb67 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalRecoverSize.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalRecoverSize.lean
+@@ -38,7 +38,7 @@ fits a `u64`. Proved from the extracted `Writer::size` and `tip::Buffer::size`.
+ theorem writer_size_eq {wr : writer.Writer B Phase} (h : SizeOk wr) :
+     writer.Writer.size wr = pure (szOf wr) := by
+   have h' : RInt.toInt wr.buffer.offset + RInt.toInt (Usize.toU64 wr.buffer.len) ≤ U64MAX := h
+-  unfold writer.Writer.size tip.Buffer.size
++  unfold writer.Writer.size writer.Writer.logical_size tip.Buffer.size
+   simp only [checked_add_eq, pure_bind, h', ↓reduceIte]
+   rfl
+ 
+@@ -47,7 +47,7 @@ size law cannot be stated for every writer value. -/
+ theorem writer_size_panics {wr : writer.Writer B Phase} (h : ¬ SizeOk wr) (Q : Post U64)
+     (w : World) : wp (writer.Writer.size wr) Q w = Q.panic := by
+   have h' : ¬ RInt.toInt wr.buffer.offset + RInt.toInt (Usize.toU64 wr.buffer.len) ≤ U64MAX := h
+-  unfold writer.Writer.size tip.Buffer.size
++  unfold writer.Writer.size writer.Writer.logical_size tip.Buffer.size
+   simp only [checked_add_eq, pure_bind, h', ↓reduceIte, core.option.Option.expect, wp_panic]
+ 
+ /-- The size of a sized writer as an integer. -/
+diff --git a/verification/lean/Commonware/Proofs/PagedViewTail.lean b/verification/lean/Commonware/Proofs/PagedViewTail.lean
+index a00a7e5e6..80c3ef737 100644
+--- a/verification/lean/Commonware/Proofs/PagedViewTail.lean
++++ b/verification/lean/Commonware/Proofs/PagedViewTail.lean
+@@ -102,7 +102,7 @@ theorem writer_view_eq {B Phase : Type} (w : writer.Writer B Phase) :
+         pure ⟨w.blob, w.cache_ref, w.id, w.buffer.offset + w.buffer.len.val, w.buffer.offset,
+           .Buffered w.buffer⟩
+       else M.panic := by
+-  unfold writer.Writer.view
++  unfold writer.Writer.view writer.Writer.logical_size
+   simp only [size_eq]
+   split <;> simp
+ 
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterClient.lean b/verification/lean/Commonware/Proofs/PagedWriterClient.lean
+index 199a8cbed..127b861ce 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterClient.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterClient.lean
+@@ -242,7 +242,7 @@ theorem live_size (h : Live s w nm A S) :
+     rw [hsz, hi.shape.tip_off]
+     rfl
+   refine ⟨s.buffer.offset + s.buffer.len.val, ?_, ?_⟩
+-  · unfold Writer.size
++  · unfold Writer.size Writer.logical_size
+     have hc : s.buffer.offset.toNat + un s.buffer.len < 2 ^ 64 := by omega
+     simp only [PagedTip.size_eq, hc, ite_true]
+   · rw [PagedTip.size_toNat _ (by omega), hsum]
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterFootOpsShrink.lean b/verification/lean/Commonware/Proofs/PagedWriterFootOpsShrink.lean
+index 433fbd4d3..209a24acd 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterFootOpsShrink.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterFootOpsShrink.lean
+@@ -56,7 +56,7 @@ macro_rules | `(tactic| wleaf) => `(tactic| with_reducible exact within_buffer_s
+ 
+ /-- `Writer::size` has no effect. -/
+ theorem within_size {B : Type} (s : Writer B Phase) : (Writer.size s).Within A := by
+-  unfold Writer.size; wauto
++  unfold Writer.size Writer.logical_size; wauto
+ 
+ /-- `From<Recovery>` has no effect. -/
+ theorem within_from {B : Type} (s : Writer B Recovering) :
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterInvLaws.lean b/verification/lean/Commonware/Proofs/PagedWriterInvLaws.lean
+index 709c6ff58..e18485c07 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterInvLaws.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterInvLaws.lean
+@@ -46,7 +46,7 @@ theorem size_spec (s : Writer Blob Phase) (hoff : s.buffer.offset.toNat = cpOf s
+   have hlen : s.buffer.offset.toNat + un s.buffer.len = sizeOf s := by
+     rw [sizeOf, hoff]
+   refine ⟨s.buffer.offset + s.buffer.len.val, ?_, ?_⟩
+-  · unfold Writer.size
++  · unfold Writer.size Writer.logical_size
+     simp only [PagedTip.size_eq, hlen, h64, ite_true, bind_pure]
+   · rw [PagedTip.size_toNat _ (by rw [hlen]; exact h64), hlen]
+ 
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathAppend.lean b/verification/lean/Commonware/Proofs/PagedWriterPathAppend.lean
+index 5e5882d22..5116cd54b 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathAppend.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathAppend.lean
+@@ -145,7 +145,8 @@ theorem append_buffered_spec (s : Writer Blob Phase) (w : World) (g : Ghost)
+   unfold Writer.append.closure_0
+   simp only [M.onDrops_pure_bind, wp_onDrops, WriterEnv.page_size, widen_usize_eq, pure_bind,
+     PagedTip.len_eq, hpsU,
+-    core.slice.Slice.len, htb, Bool.false_eq_true, ite_false, PagedTip.size_eq, hsz, ite_true]
++    core.slice.Slice.len, htb, Bool.false_eq_true, ite_false, Writer.logical_size,
++    PagedTip.size_eq, hsz, ite_true]
+   refine PagedTip.Laws.wp_seq (PagedTip.Laws.append_spec (hs.tip.with hb) data hend) ?_
+     (fun hp => by rcases hroom with h | h <;> omega) (fun _ h => h) id
+   rintro ⟨flag, b'⟩ w' ⟨hr1, hi, hc, ho, hca, hps, hl, -, hu, hrest, hk, hS, hF⟩
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathTruncate.lean b/verification/lean/Commonware/Proofs/PagedWriterPathTruncate.lean
+index 6af47cc41..431019f6c 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathTruncate.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathTruncate.lean
+@@ -107,7 +107,7 @@ theorem size_eq_sizeOf {s : Writer Blob Recovering} {w0 : World} (hs : Shape s w
+     rw [Nat.succ_mul] at h1
+     omega
+   refine ⟨s.buffer.offset + s.buffer.len.val, ?_, ?_⟩
+-  · unfold Writer.size
++  · unfold Writer.size Writer.logical_size
+     simp only [PagedTip.size_eq, hlen, h64, ite_true, bind_pure]
+   · rw [PagedTip.size_toNat _ (by rw [hlen]; exact h64), hlen]
+ 
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterSessionAppend.lean b/verification/lean/Commonware/Proofs/PagedWriterSessionAppend.lean
+index 2f94d3026..6d861d39d 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterSessionAppend.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterSessionAppend.lean
+@@ -141,7 +141,8 @@ theorem append_small (s : Writer Blob Phase) (w : World) (g : Ghost) (hinv : Inv
+   unfold Writer.append.closure_0
+   simp only [M.onDrops_pure_bind, wpv_onDrops, WriterEnv.page_size, widen_usize_eq, pure_bind,
+     PagedTip.len_eq, hpsU,
+-    core.slice.Slice.len, htb, Bool.false_eq_true, ite_false, PagedTip.size_eq, hsz, ite_true]
++    core.slice.Slice.len, htb, Bool.false_eq_true, ite_false, Writer.logical_size,
++    PagedTip.size_eq, hsz, ite_true]
+   refine Buf.wpv_buf_within (PagedTip.Laws.append_spec (hs0.tip.with hb) data hend)
+     (PagedFootOps.within_tip_append _ _) hV hv ?_ (fun hp => absurd hp hroom)
+     (fun _ h => h) id

@@ -1,0 +1,316 @@
+diff --git a/storage/src/metadata/mod.rs b/storage/src/metadata/mod.rs
+index 0fe61cb93..579dd1b3e 100644
+--- a/storage/src/metadata/mod.rs
++++ b/storage/src/metadata/mod.rs
+@@ -101,7 +101,7 @@ mod tests {
+     use commonware_runtime::{
+         BLOB_PAGE_SIZE, Blob, Metrics as _, ReadOptions, Runner, Storage, Supervisor as _,
+         WriteOptions,
+-        deterministic::{self, FaultConfig, PartialWriteMode, WriteConfig},
++        deterministic::{self, FaultConfig, PartialWriteMode, ResizeConfig, WriteConfig},
+         mocks::{
+             DelayedSyncContext, PendingSyncs, RecordingContext, Recordings, WriteFaultContext,
+             WriteFaults, drive_pending_syncs, fail_pending_syncs, release_pending_syncs,
+@@ -190,20 +190,32 @@ mod tests {
+             );
+             assert_durability(&pending, 4, 2, 2);
+ 
+-            // A shrinking pipelined rewrite requests cache bypass and retains a started sync.
++            // A shrinking pipelined rewrite makes its write durable before it shrinks the blob,
++            // then retains a started sync.
+             metadata.remove(&extra_key);
+-            let (next, handle) = metadata.start_sync().await.unwrap();
++            let (next, handle) = drive_pending_syncs(&pending, metadata.start_sync())
++                .await
++                .unwrap();
+             metadata = next;
+             drive_pending_syncs(&pending, handle).await.unwrap();
+-            assert_options(&recordings, &[], &[WriteOptions::DONT_CACHE]);
+-            assert_durability(&pending, 5, 3, 3);
++            assert_options(
++                &recordings,
++                &[],
++                &[WriteOptions::SYNC | WriteOptions::DONT_CACHE],
++            );
++            assert_durability(&pending, 6, 3, 3);
+ 
+-            // A shrinking non-pipelined rewrite requests cache bypass and retains a trailing sync.
++            // A shrinking non-pipelined rewrite makes its write durable before it shrinks the
++            // blob, then syncs the resize.
+             metadata = drive_pending_syncs(&pending, metadata.sync())
+                 .await
+                 .unwrap();
+-            assert_options(&recordings, &[], &[WriteOptions::DONT_CACHE]);
+-            assert_durability(&pending, 6, 3, 3);
++            assert_options(
++                &recordings,
++                &[],
++                &[WriteOptions::SYNC | WriteOptions::DONT_CACHE],
++            );
++            assert_durability(&pending, 8, 3, 3);
+ 
+             // Both populated metadata copies request cache bypass when reloaded.
+             drop(metadata);
+@@ -1070,6 +1082,144 @@ mod tests {
+         });
+     }
+ 
++    /// An open writes nothing: a copy that fails validation keeps its bytes until the next commit
++    /// rewrites it, and an open succeeds while every write, resize and sync fails.
++    #[test_traced]
++    fn test_init_writes_nothing() {
++        let executor = deterministic::Runner::default();
++        executor.start(|context| async move {
++            let cfg = single_key_config();
++            let key = U64::new(42);
++            let mut metadata =
++                Metadata::<_, U64, Vec<u8>>::init(context.child("first"), cfg.clone())
++                    .await
++                    .unwrap();
++            metadata.put(key.clone(), b"hello".to_vec());
++            metadata = metadata.sync().await.unwrap();
++            metadata.put(key.clone(), b"world".to_vec());
++            metadata.sync().await.unwrap();
++
++            // Corrupt the newer copy.
++            let (blob, _) = context.open("test", b"left").await.unwrap();
++            blob.write_at(0, b"corrupted".to_vec(), WriteOptions::SYNC)
++                .await
++                .unwrap();
++            drop(blob);
++            let (blob, len) = context.open("test", b"left").await.unwrap();
++            let corrupted = blob
++                .read_at(0, len as usize, ReadOptions::default())
++                .await
++                .unwrap()
++                .coalesce();
++            drop(blob);
++
++            // The open falls back to the other copy without touching the storage.
++            *context.storage_fault_config().write() = FaultConfig::default()
++                .write(WriteConfig {
++                    failure_rate: probability!(1.0),
++                    retention_rate: probability!(0.0),
++                    mode: PartialWriteMode::Prefix,
++                })
++                .resize(ResizeConfig {
++                    failure_rate: probability!(1.0),
++                    partial_rate: probability!(0.0),
++                })
++                .sync(probability!(1.0));
++            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("second"), cfg.clone())
++                .await
++                .unwrap();
++            assert_eq!(metadata.get(&key), Some(&b"hello".to_vec()));
++            drop(metadata);
++            *context.storage_fault_config().write() = FaultConfig::default();
++            let (blob, len) = context.open("test", b"left").await.unwrap();
++            let kept = blob
++                .read_at(0, len as usize, ReadOptions::default())
++                .await
++                .unwrap()
++                .coalesce();
++            drop(blob);
++            assert_eq!(kept.as_ref(), corrupted.as_ref());
++
++            // The next commit rewrites the corrupted copy whole.
++            let mut metadata =
++                Metadata::<_, U64, Vec<u8>>::init(context.child("third"), cfg.clone())
++                    .await
++                    .unwrap();
++            metadata.put(key.clone(), b"again".to_vec());
++            metadata.sync().await.unwrap();
++            let metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("fourth"), cfg)
++                .await
++                .unwrap();
++            assert_eq!(metadata.get(&key), Some(&b"again".to_vec()));
++            metadata.destroy().await.unwrap();
++        });
++    }
++
++    /// A shrinking rewrite makes its new copy durable before it shrinks the blob: a crash never
++    /// leaves the target cut back over bytes the rewrite did not write. A resize that survives the
++    /// crash over a lost write would leave old bytes where the checksum is read.
++    #[rstest::rstest]
++    #[test_traced]
++    fn test_shrinking_rewrite_durable_before_resize(#[values(false, true)] pipelined: bool) {
++        for seed in 0..64 {
++            let runner = deterministic::Runner::new(deterministic::Config::new().with_seed(seed));
++            let (old, checkpoint) = runner.start_and_recover(|context| async move {
++                let cfg = single_key_config();
++                let mut metadata = Metadata::<_, U64, Vec<u8>>::init(context.child("first"), cfg)
++                    .await
++                    .unwrap();
++                metadata.put(U64::new(1), vec![1; 32]);
++                metadata.put(U64::new(2), vec![2; 32]);
++                metadata = metadata.sync().await.unwrap();
++                metadata.sync().await.unwrap();
++                let (blob, len) = context.open("test", b"right").await.unwrap();
++                let old = blob
++                    .read_at(0, len as usize, ReadOptions::default())
++                    .await
++                    .unwrap()
++                    .coalesce();
++                drop(blob);
++
++                // The shrinking rewrite of the right copy: a crash keeps no byte of an unsynced
++                // write, a successful resize survives it half of the time, every sync fails.
++                let mut metadata =
++                    Metadata::<_, U64, Vec<u8>>::init(context.child("second"), single_key_config())
++                        .await
++                        .unwrap();
++                metadata.remove(&U64::new(2));
++                *context.storage_fault_config().write() = FaultConfig::default()
++                    .write(WriteConfig {
++                        failure_rate: probability!(0.0),
++                        retention_rate: probability!(0.0),
++                        mode: PartialWriteMode::Prefix,
++                    })
++                    .resize(ResizeConfig {
++                        failure_rate: probability!(0.5),
++                        partial_rate: probability!(0.0),
++                    })
++                    .sync(probability!(1.0));
++                if pipelined {
++                    if let Ok((_metadata, handle)) = metadata.start_sync().await {
++                        let _ = handle.await;
++                    }
++                } else {
++                    let _ = metadata.sync().await;
++                }
++                old.as_ref().to_vec()
++            });
++
++            deterministic::Runner::from(checkpoint).start(|context| async move {
++                let (blob, len) = context.open("test", b"right").await.unwrap();
++                let right = blob
++                    .read_at(0, len as usize, ReadOptions::default())
++                    .await
++                    .unwrap()
++                    .coalesce();
++                assert_eq!(right.as_ref(), old.as_slice(), "seed {seed}");
++            });
++        }
++    }
++
+     #[test_traced]
+     fn test_recover_corrupted_both() {
+         // Initialize the deterministic context
+diff --git a/storage/src/metadata/storage.rs b/storage/src/metadata/storage.rs
+index 57eed9622..0563e8832 100644
+--- a/storage/src/metadata/storage.rs
++++ b/storage/src/metadata/storage.rs
+@@ -90,8 +90,9 @@ struct Inner<E: Context, K: Span, V: Codec> {
+ enum Loaded<B: Blob, K: Span, V> {
+     /// The copy decoded cleanly (an empty blob decodes to an empty map).
+     Valid(BTreeMap<K, V>, Wrapper<B, K>),
+-    /// The copy holds bytes that fail validation.
+-    Invalid(B),
++    /// The copy holds bytes that fail validation. They stay on disk until the next commit to
++    /// this copy rewrites it whole.
++    Invalid(B, IoBufMut),
+ }
+ 
+ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+@@ -106,13 +107,13 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         // failing validation is corruption, and adopting a fresh store would mask it.
+         let left = Self::load(&cfg.codec_config, 0, left_blob, left_len).await?;
+         let right = Self::load(&cfg.codec_config, 1, right_blob, right_len).await?;
+-        if matches!((&left, &right), (Loaded::Invalid(_), Loaded::Invalid(_))) {
++        if matches!((&left, &right), (Loaded::Invalid(..), Loaded::Invalid(..))) {
+             return Err(Error::Corruption(
+                 "both metadata copies failed validation".into(),
+             ));
+         }
+-        let (left_map, left_wrapper) = Self::normalize(left).await?;
+-        let (right_map, right_wrapper) = Self::normalize(right).await?;
++        let (left_map, left_wrapper) = Self::normalize(left);
++        let (right_map, right_wrapper) = Self::normalize(right);
+ 
+         // Choose latest blob
+         let mut map = left_map;
+@@ -180,7 +181,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         // 8 bytes for version + 4 bytes for checksum.
+         if buf.len() < 8 + crc32::Digest::SIZE {
+             warn!(blob = index, len = buf.len(), "blob is too short");
+-            return Ok(Loaded::Invalid(blob));
++            return Ok(Loaded::Invalid(blob, buf));
+         }
+ 
+         // Extract checksum
+@@ -195,7 +196,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+                 computed = computed_checksum,
+                 "checksum mismatch"
+             );
+-            return Ok(Loaded::Invalid(blob));
++            return Ok(Loaded::Invalid(blob, buf));
+         }
+ 
+         // Get parent
+@@ -229,16 +230,18 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         ))
+     }
+ 
+-    /// Adopt a valid copy, or durably reset the one copy a crash left mid-write.
+-    async fn normalize(
+-        copy: Loaded<E::Blob, K, V>,
+-    ) -> Result<(BTreeMap<K, V>, Wrapper<E::Blob, K>), Error> {
++    /// Adopt a valid copy, or take the one copy a crash left mid-write as an empty copy of
++    /// version 0 that keeps its bytes.
++    ///
++    /// An open writes nothing, so no crash can cut a torn copy short at a length whose last four
++    /// bytes verify. The first commit to each copy after an open rewrites it whole (the open
++    /// counts the key order as changed), and a buffer as long as the blob makes that rewrite
++    /// shrink the blob when the new copy is shorter.
++    fn normalize(copy: Loaded<E::Blob, K, V>) -> (BTreeMap<K, V>, Wrapper<E::Blob, K>) {
+         match copy {
+-            Loaded::Valid(map, wrapper) => Ok((map, wrapper)),
+-            Loaded::Invalid(blob) => {
+-                blob.resize(0).await?;
+-                blob.sync().await?;
+-                Ok((BTreeMap::new(), Wrapper::empty(blob)))
++            Loaded::Valid(map, wrapper) => (map, wrapper),
++            Loaded::Invalid(blob, data) => {
++                (BTreeMap::new(), Wrapper::new(blob, 0, HashMap::new(), data))
+             }
+         }
+     }
+@@ -536,16 +539,20 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         }
+         next_data.put_u32(Crc32::checksum(next_data.as_ref()));
+ 
+-        // Shrinking rewrites must also persist the resize, so they need a full sync.
++        // Shrinking rewrites must also persist the resize, so they need a full sync. The new copy
++        // is durable before the blob shrinks: a resize that a crash keeps over a partly written
++        // copy would leave old bytes where the checksum is read, after the new version.
+         let next_data = next_data.freeze();
+         let shrinking = next_data.len() < target_data_len;
+ 
+         // We retain the encoded buffer in memory below, so every write requests cache bypass.
+         let sync = if pipelined {
+-            target
+-                .blob
+-                .write_at(0, next_data.clone(), WriteOptions::DONT_CACHE)
+-                .await?;
++            let options = if shrinking {
++                WriteOptions::SYNC | WriteOptions::DONT_CACHE
++            } else {
++                WriteOptions::DONT_CACHE
++            };
++            target.blob.write_at(0, next_data.clone(), options).await?;
+             if shrinking {
+                 target.blob.resize(next_data.len() as u64).await?;
+             }
+@@ -553,7 +560,11 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
+         } else if shrinking {
+             target
+                 .blob
+-                .write_at(0, next_data.clone(), WriteOptions::DONT_CACHE)
++                .write_at(
++                    0,
++                    next_data.clone(),
++                    WriteOptions::SYNC | WriteOptions::DONT_CACHE,
++                )
+                 .await?;
+             target.blob.resize(next_data.len() as u64).await?;
+             target.blob.sync().await?;

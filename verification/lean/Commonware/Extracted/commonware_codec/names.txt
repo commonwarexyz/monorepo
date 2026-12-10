@@ -1,0 +1,17 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+commonware_codec.buf.Copying
+commonware_codec.varint.Decoder
+commonware_codec.config.RangeCfg
+commonware_codec.varint.UInt
+commonware_codec.error.Error
+commonware_codec.buf.Buf
+commonware_codec.buf.OwnedBytes
+commonware_codec.codec.FixedSize
+commonware_codec.codec.EncodeSize
+commonware_codec.codec.Write
+commonware_codec.codec.EncodeFixed
+commonware_codec.codec.BufsMut
+commonware_codec.extensions.ReadExt
+commonware_codec.varint.sealed.UPrim
+core.error.Error.Dyn
+core.error.Error.Dyn.instDebug

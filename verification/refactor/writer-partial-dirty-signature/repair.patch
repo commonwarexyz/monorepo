@@ -1,0 +1,91 @@
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterAlways.lean b/verification/lean/Commonware/Proofs/PagedWriterAlways.lean
+index 9aae07772..07f4cfbdd 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterAlways.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterAlways.lean
+@@ -234,8 +234,8 @@ theorem to_physical_pages_partial_always {B : Type} [commonware_runtime.Blob B]
+   rw [hna (by simp)]
+   simp only [Array.size_empty, hne, massert, Bool.not_false, ite_true, pure_bind, hdiv, hgt0,
+     Bool.false_eq_true, ite_false, core.slice.Slice.len, partial_page_dirty_eq,
+-    commonware_cryptography.crc32.Crc32.checksum_eq, build_crc_record_eq, to_bytes_recordOf,
+-    bind_assoc]
++    partial_page_dirty_zero, commonware_cryptography.crc32.Crc32.checksum_eq,
++    build_crc_record_eq, to_bytes_recordOf, bind_assoc]
+   -- The rest allocates, fills and appends the page: buffer calls only.
+   refine (Buf.noIssue_of_within ?_).always hsafe
+   wauto
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterBuild.lean b/verification/lean/Commonware/Proofs/PagedWriterBuild.lean
+index fa1427760..1c7975331 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterBuild.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterBuild.lean
+@@ -109,16 +109,26 @@ def dirtyB (fullPages partialLen : Usize) (flushed : Option ActiveChecksum) : Bo
+       | none => true
+       | some s => U16.toUsize s.len != partialLen)
+ 
+-/-- `partial_page_dirty` computes `dirtyB` and never panics. -/
++/-- `partial_page_dirty` computes `dirtyB` and never panics. Its callers pass whether full pages
++precede the partial page in the flush. -/
+ theorem partial_page_dirty_eq {B Phase : Type} (fullPages partialLen : Usize)
+     (flushed : Option ActiveChecksum) :
+-    Writer.partial_page_dirty (B := B) (Phase := Phase) fullPages partialLen flushed =
++    Writer.partial_page_dirty (B := B) (Phase := Phase) (Usize.gt fullPages 0) partialLen
++        flushed =
+       pure (dirtyB fullPages partialLen flushed) := by
+   unfold Writer.partial_page_dirty dirtyB
+   by_cases h0 : partialLen != 0 <;> by_cases h1 : Usize.gt fullPages 0 <;>
+     cases flushed <;>
+     simp [h0, h1, WriterEnv.is_none_or, Writer.partial_page_dirty.closure_0]
+ 
++/-- A caller with no full page before the partial page passes `false`. -/
++theorem partial_page_dirty_zero {B Phase : Type} (partialLen : Usize)
++    (flushed : Option ActiveChecksum) :
++    Writer.partial_page_dirty (B := B) (Phase := Phase) false partialLen flushed =
++      pure (dirtyB 0 partialLen flushed) := by
++  have h := partial_page_dirty_eq (B := B) (Phase := Phase) 0 partialLen flushed
++  rwa [show Usize.gt (0 : Usize) 0 = false by decide] at h
++
+ /-! ## Checked arithmetic with a known result -/
+ 
+ theorem usize_add_eq (a b c : Usize) (h : RInt.toInt c = RInt.toInt a + RInt.toInt b) :
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterBuildLaws.lean b/verification/lean/Commonware/Proofs/PagedWriterBuildLaws.lean
+index c535c4d81..3f268d3c3 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterBuildLaws.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterBuildLaws.lean
+@@ -125,8 +125,8 @@ theorem to_physical_pages_partial_wp {B Phase : Type} [commonware_runtime.Blob B
+     omega
+   have hlim : (x.toNat + 12).toUInt64.toNat = x.toNat + 12 := by simp; omega
+   simp only [hgt0, Bool.false_eq_true, ite_false, core.slice.Slice.len, partial_page_dirty_eq,
+-    hdirty, ite_true, commonware_cryptography.crc32.Crc32.checksum_eq, beq_self_eq_true,
+-    build_crc_record_eq, pure_bind, hsub, hgt, hnl, to_bytes_recordOf, bind_assoc]
++    partial_page_dirty_zero, hdirty, ite_true, commonware_cryptography.crc32.Crc32.checksum_eq,
++    beq_self_eq_true, build_crc_record_eq, pure_bind, hsub, hgt, hnl, to_bytes_recordOf, bind_assoc]
+   -- The padded page: a new allocation of one physical page.
+   refine wp_seq (wp_and (wp_and (with_capacity _ hb₁) (with_capacity_stays _ w₁))
+     (with_capacity_fresh _ w₁)) ?_
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterFootOpsFlush.lean b/verification/lean/Commonware/Proofs/PagedWriterFootOpsFlush.lean
+index 20d34353c..612c47c27 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterFootOpsFlush.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterFootOpsFlush.lean
+@@ -154,8 +154,8 @@ theorem within_to_physical_pages_empty {B : Type} [commonware_runtime.Blob B] {P
+   refine (until_div_zero _).bind fun n hn => ?_
+   subst hn
+   simp only [hgt0, Bool.false_eq_true, ite_false, core.slice.Slice.len, partial_page_dirty_eq,
+-    commonware_cryptography.crc32.Crc32.checksum_eq, build_crc_record_eq,
+-    Commonware.Proofs.Paged.Checksum.to_bytes_eq]
++    partial_page_dirty_zero, commonware_cryptography.crc32.Crc32.checksum_eq,
++    build_crc_record_eq, Commonware.Proofs.Paged.Checksum.to_bytes_eq]
+   refine M.Within.until ?_
+   wauto
+   all_goals first
+diff --git a/verification/lean/Commonware/Proofs/PagedWriterPathFlush.lean b/verification/lean/Commonware/Proofs/PagedWriterPathFlush.lean
+index dbecfdff6..22c1aa33a 100644
+--- a/verification/lean/Commonware/Proofs/PagedWriterPathFlush.lean
++++ b/verification/lean/Commonware/Proofs/PagedWriterPathFlush.lean
+@@ -79,7 +79,7 @@ theorem has_flush_work_eq (s : Writer Blob Phase) (wpp : Bool) (hps : 0 < psOf s
+     massert (!(psU s == (0 : Usize)))
+     let full_pages ← Usize.div s.buffer.len (psU s)
+     _) = _
+-  simp only [hne, massert, Bool.not_false, ite_true, pure_bind, hdiv]
++  simp only [hne, massert, Bool.not_false, ite_true, pure_bind, hdiv, partial_page_dirty_eq]
+   cases hg : Usize.gt (uz (un s.buffer.len / psOf s)) 0
+   · cases wpp
+     · simp

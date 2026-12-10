@@ -1,0 +1,1 @@
+opaque = ["lean_provided_default::Count | test: a generated class"]

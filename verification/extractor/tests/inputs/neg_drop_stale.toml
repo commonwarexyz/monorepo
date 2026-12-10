@@ -1,0 +1,1 @@
+quiet_drop = ["neg_drop_stale::ext::Plain | test | destructors: neg_drop_stale::ext::Plain"]

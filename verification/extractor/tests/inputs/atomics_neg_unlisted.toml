@@ -1,0 +1,2 @@
+memory = ["weak"]
+weak = ["atomics_neg_unlisted::g | test: another function"]

@@ -1,0 +1,43 @@
+# refactor: reorder the fields of Writer (runtime/src/utils/buffer/paged/writer.rs);
+# refactor: blob stays before buffer, so the fields whose drop runs code keep their order
+diff --git a/runtime/src/utils/buffer/paged/writer.rs b/runtime/src/utils/buffer/paged/writer.rs
+index c95c82054..f3bd3cbd9 100644
+--- a/runtime/src/utils/buffer/paged/writer.rs
++++ b/runtime/src/utils/buffer/paged/writer.rs
+@@ -131,11 +131,17 @@ pub struct Writer<B: Blob, Phase = Append> {
+     /// The underlying blob being wrapped.
+     blob: Arc<B>,
+ 
++    /// Unique id assigned to this blob by the page cache.
++    id: u64,
++
++    /// A reference to the page cache that manages read caching for this blob.
++    cache_ref: CacheRef,
++
+     /// The page where the next appended byte will be written to.
+     current_page: u64,
+ 
+-    /// The active checksum of the partial page in the blob, if any.
+-    partial_page_state: Option<ActiveChecksum>,
++    /// Durability state for plain writes, resizes, and range-sync writes.
++    sync_state: SyncState,
+ 
+     /// The durable checksum of the page a partial-page flush would rewrite, if any.
+     ///
+@@ -146,14 +152,8 @@ pub struct Writer<B: Blob, Phase = Append> {
+     /// writes could leave no slot covering the synced prefix.
+     durable_page_state: Option<ActiveChecksum>,
+ 
+-    /// Durability state for plain writes, resizes, and range-sync writes.
+-    sync_state: SyncState,
+-
+-    /// Unique id assigned to this blob by the page cache.
+-    id: u64,
+-
+-    /// A reference to the page cache that manages read caching for this blob.
+-    cache_ref: CacheRef,
++    /// The active checksum of the partial page in the blob, if any.
++    partial_page_state: Option<ActiveChecksum>,
+ 
+     /// The write buffer containing any logical bytes following the last full page boundary in the
+     /// underlying blob.

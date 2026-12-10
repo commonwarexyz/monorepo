@@ -1,0 +1,32 @@
+# case	date	proofs	result	accepted statements changed	kept statements changed	table lines	repair lines	repair files	generated lines	wall seconds
+metadata-rename-fields	2026-12-07T12:03Z	a5ac5a118035	green, no interface statement changed (525 statements, 2947 declarations read)	0	-	0	134	22	62	4738
+metadata-rename-fields	2026-12-07T14:52Z	ead86284d96d	INTERFACE CHANGED, 4 statements differ, 4 of them kept for now by Core/InterfaceAllow.lean (710 statements, 12 kept for now, 1766 constants read): Commonware.Proofs.Interface.Journal.Real.append_script_real Commonware.Proofs.Interface.Journal.Real.live_script_real Commonware.Proofs.Interface.Metadata.Real.script_real Commonware.Proofs.Interface.Metadata.Real.script_then_open_real	0	4	0	140	22	62	3145
+metadata-extract-helper	2026-12-07T15:40Z	ead86284d96d	green, no interface statement changed (710 statements, 12 kept for now, 1766 constants read)	0	0	0	10	4	1372	2460
+journal-rename-field	2026-12-07T16:36Z	ead86284d96d	build failed: error: Commonware/Proofs/MetadataRealOneCrash.lean:376:44: Invalid field `bounds`: The environment does not contain `com	-	-	0	326	15	40	3361
+paged-rename-fields	2026-12-07T21:20Z	906d3ae9c7ad	green, no accepted interface statement changed (887 statements, 2 kept for now, 1771 constants read)	0	0	4	0	0	6	3886
+paged-extract-helper	2026-12-07T22:18Z	906d3ae9c7ad	green, no accepted interface statement changed (887 statements, 2 kept for now, 1771 constants read)	0	0	0	24	9	73	3453
+journal-extract-helper	2026-12-07T23:39Z	906d3ae9c7ad	green, no accepted interface statement changed (887 statements, 2 kept for now, 1771 constants read)	0	0	0	27	8	596	4862
+metadata-rename-fields	2026-12-08T02:52Z	9e8188474464	green, no accepted interface statement changed (906 statements, 2 kept for now, 1800 constants read)	0	0	4	0	0	14	3953
+journal-rename-field	2026-12-08T04:57Z	9e8188474464	green, no accepted interface statement changed (906 statements, 2 kept for now, 1800 constants read)	0	0	2	0	0	1	7499
+paged-rename-fields	2026-12-08T05:41Z	9e8188474464	green, no accepted interface statement changed (906 statements, 2 kept for now, 1800 constants read)	0	0	4	0	0	6	2655
+metadata-extract-helper	2026-12-08T06:28Z	9e8188474464	green, no accepted interface statement changed (906 statements, 2 kept for now, 1800 constants read)	0	0	0	10	4	1350	2787
+journal-extract-helper	2026-12-08T07:09Z	9e8188474464	build failed: error: Commonware/Proofs/JournalRealHealthy.lean:199:18: Tactic `rewrite` failed: Did not find an occurrence of the patt	-	-	0	27	8	596	2492
+paged-extract-helper	2026-12-08T07:59Z	9e8188474464	green, no accepted interface statement changed (906 statements, 2 kept for now, 1800 constants read)	0	0	0	24	9	73	2944
+writer-reorder-fields	2026-12-08T15:09Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	0	0	0	0	2030
+checkpoint-rename-field	2026-12-08T15:45Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	2	0	0	1	2144
+journal-extract-helper	2026-12-08T16:27Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	0	30	8	596	2554
+writer-partial-dirty-signature	2026-12-08T16:33Z	e2671d1a7fa1	build failed: error: Commonware/Proofs/PagedWriterBuildLaws.lean:131:32: Application type mismatch: The argument	-	-	0	6	1	153	339
+cache-hints-vecdeque	2026-12-08T17:15Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	0	0	0	63	2551
+writer-split-needs-sync	2026-12-08T17:48Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	0	8	2	120	1982
+metadata-reorder-state	2026-12-08T18:06Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	0	0	0	0	1076
+journal-reorder-inner	2026-12-08T18:50Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	0	0	0	0	2619
+tip-rename-field	2026-12-08T19:30Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	2	0	0	5	2379
+active-checksum-rename-field	2026-12-08T20:06Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	2	0	0	1	2148
+metadata-extract-helper	2026-12-08T20:48Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	0	16	6	1350	2563
+paged-extract-helper	2026-12-08T21:41Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	0	24	9	73	3137
+metadata-rename-fields	2026-12-08T22:24Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	4	0	0	14	2573
+journal-rename-field	2026-12-08T22:57Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	2	0	0	1	1987
+paged-rename-fields	2026-12-08T23:38Z	e2671d1a7fa1	green, no accepted interface statement changed (1056 statements, 0 kept for now, 917 constants read)	0	0	4	0	0	6	2474
+writer-partial-dirty-signature	2026-12-09T00:56Z	9771a05c1d82	green, no accepted interface statement changed (1106 statements, 0 kept for now, 950 constants read)	0	0	0	28	5	153	2994
+journal-extract-helper	2026-12-09T02:00Z	9771a05c1d82	green, no accepted interface statement changed (1106 statements, 0 kept for now, 950 constants read)	0	0	0	30	8	596	3845
+metadata-extract-helper	2026-12-09T03:00Z	9771a05c1d82	green, no accepted interface statement changed (1106 statements, 0 kept for now, 950 constants read)	0	0	0	16	6	1350	3612

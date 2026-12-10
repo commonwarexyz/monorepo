@@ -1,0 +1,1 @@
+seqcst_sites = ["weak_pos_seqcst_listed::f | test: the load runs by the SeqCst rule of the model"]

@@ -1,0 +1,187 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+# Items referenced by the extracted code that are not extracted.
+# Each needs a hand-written model with this Lean name.
+Commonware.Std.Lends.lends	helper: what a handle leaves in the place it borrows (DESIGN.md 4.4)
+alloc.alloc.Global	type std::alloc::Global
+alloc.vec.Vec	type std::vec::Vec
+alloc.vec.Vec.push	fn std::vec::Vec::<T, A>::push: for<'a> fn(&'a mut std::vec::Vec<T, A>, T)
+alloc.vec.Vec_Global.with_capacity	fn std::vec::Vec::<T>::with_capacity: fn(usize) -> std::vec::Vec<T>
+bytes.TryGetError	type bytes::TryGetError
+bytes.buf.buf_impl.Buf	trait bytes::Buf
+bytes.buf.buf_mut.BufMut	trait bytes::BufMut
+commonware_codec.buf.Buf	trait buf::Buf
+commonware_codec.buf.OwnedBytes	trait buf::OwnedBytes
+commonware_codec.codec.BufsMut	trait codec::BufsMut
+commonware_codec.codec.EncodeFixed	trait codec::EncodeFixed
+commonware_codec.codec.EncodeSize	trait codec::EncodeSize
+commonware_codec.codec.FixedSize	trait codec::FixedSize
+commonware_codec.codec.Read	trait codec::Read
+commonware_codec.codec.Write	trait codec::Write
+commonware_codec.extensions.ReadExt	trait extensions::ReadExt
+commonware_codec.varint.sealed.UPrim	trait varint::sealed::UPrim
+core.array.from_fn	fn std::array::from_fn: fn(F) -> [T; N]
+core.array.from_fn'lend	fn std::array::from_fn that uses up a handle and returns its final state
+core.array.try_from_vec	helper the extractor emits for slice references
+core.clone.Clone	trait std::clone::Clone
+core.cmp.Ord	trait std::cmp::Ord
+core.cmp.PartialEq	trait std::cmp::PartialEq
+core.cmp.PartialOrd	trait std::cmp::PartialOrd
+core.convert.From	trait std::convert::From
+core.convert.Into	trait std::convert::Into
+core.convert.TryFrom	trait std::convert::TryFrom
+core.convert.instFromSelf	helper: the hand model of impl<T> From<T> for T, whose from(t) is t. Its head From X X is also the head of impl<T> From<T> for Box<T>, Box<T> being T in Lean
+core.error.Error.Dyn.instDebug	uninterpreted: the builtin impl Debug for a trait object calls the fmt of the type behind it, which the trait object does not name. The instance made with the trait object's type keeps the class default Commonware.Std.Fmt.debugFmt, which no proof can unfold
+core.fmt.Arguments	type std::fmt::Arguments
+core.fmt.Arguments.new	fn std::fmt::Arguments::<'a>::new: unsafe fn(&'a [u8; N], &'a [core::fmt::rt::Argument<'a>; M]) -> std::fmt::Arguments<'a>
+core.fmt.Debug	trait std::fmt::Debug
+core.fmt.Debug.Dyn.ofRef	helper: a reference unsized to &dyn Debug, the record of the fmt of the impl at its referent (Std/Formatter.lean)
+core.fmt.Display	trait std::fmt::Display
+core.fmt.Error	type std::fmt::Error
+core.fmt.Formatter	type std::fmt::Formatter
+core.fmt.Formatter.debug_struct_field1_finish	fn std::fmt::Formatter::<'a>::debug_struct_field1_finish: for<'b, 'c, 'd> fn(&'b mut std::fmt::Formatter<'a>, &'c str, &'d (dyn std::fmt::Debug + 'd)) -> std::result::Result<(), std::fmt::Error>
+core.fmt.Formatter.debug_struct_field2_finish	fn std::fmt::Formatter::<'a>::debug_struct_field2_finish: for<'b, 'c, 'd, 'e> fn(&'b mut std::fmt::Formatter<'a>, &'c str, &'d (dyn std::fmt::Debug + 'd), &'e (dyn std::fmt::Debug + 'e)) -> std::result::Result<(), std::fmt::Error>
+core.fmt.Formatter.write_fmt	fn std::fmt::Formatter::<'a>::write_fmt: for<'b, 'c> fn(&'b mut std::fmt::Formatter<'a>, std::fmt::Arguments<'c>) -> std::result::Result<(), std::fmt::Error>
+core.fmt.Formatter.write_str	fn std::fmt::Formatter::<'a>::write_str: for<'b, 'c> fn(&'b mut std::fmt::Formatter<'a>, &'c str) -> std::result::Result<(), std::fmt::Error>
+core.fmt.instDebugStr	helper: the hand model of impl Debug for str. str and String are both String in Lean, and the model of impl Debug for String has the same head
+core.fmt.instDebugTryFromIntError	helper: the hand model of the derived impl Debug for TryFromIntError(pub(crate) IntErrorKind), a tuple struct (core/src/num/error.rs 6-9): debug_struct_field1_finish of its name and its kind, whose derived Debug writes the variant's name (core/src/num/error.rs 85-123)
+core.fmt.instDebugU32	helper: the hand model of impl Debug for u32
+core.fmt.instDebugU8	helper: the hand model of impl Debug for u8
+core.fmt.instDebugUsize	helper: the hand model of impl Debug for usize
+core.fmt.instDisplayStr	helper: the hand model of impl Display for str. str and String are both String in Lean, and the model of impl Display for String has the same head
+core.fmt.instDisplayU8	helper: the hand model of impl Display for u8
+core.fmt.instDisplayUsize	helper: the hand model of impl Display for usize
+core.fmt.rt.Argument	type core::fmt::rt::Argument
+core.fmt.rt.Argument.new_display	fn core::fmt::rt::Argument::<'_>::new_display: for<'a> fn(&'a T) -> core::fmt::rt::Argument<'a>
+core.iter.adapters.map.Map	type std::iter::Map
+core.iter.instIntoIteratorIter	helper: the hand models of impl<I: Iterator> IntoIterator for I, whose into_iter(self) is self, at the class and at the class of the bound (IntoIterator.Pinned). Its head IntoIterator X is an instance of the head of every impl of IntoIterator
+core.iter.range.Step	trait std::iter::Step
+core.iter.traits.collect.IntoIterator	trait std::iter::IntoIterator
+core.iter.traits.collect.IntoIterator.ofRef	helper: an impl of IntoIterator for a shared reference, whose iterator borrows
+core.iter.traits.iterator.Iterator	trait std::iter::Iterator
+core.marker.Destruct	trait std::marker::Destruct
+core.marker.Destruct.none	helper: the destructor of a type whose drop runs no code
+core.mem.drop_glue	helper: the destructor of a value whose drop is not modelled
+core.num.U32.leading_zeros	fn core::num::<impl u32>::leading_zeros: fn(u32) -> u32
+core.num.U8.leading_zeros	fn core::num::<impl u8>::leading_zeros: fn(u8) -> u32
+core.num.Usize.checked_mul	fn core::num::<impl usize>::checked_mul: fn(usize, usize) -> std::option::Option<usize>
+core.num.Usize.checked_sub	fn core::num::<impl usize>::checked_sub: fn(usize, usize) -> std::option::Option<usize>
+core.num.Usize.div_ceil	fn core::num::<impl usize>::div_ceil: fn(usize, usize) -> usize
+core.num.error.TryFromIntError	type std::num::TryFromIntError
+core.ops.bit.BitOrAssign	trait std::ops::BitOrAssign
+core.ops.bit.Shl	trait std::ops::Shl
+core.ops.bit.ShrAssign	trait std::ops::ShrAssign
+core.ops.control_flow.ControlFlow	type std::ops::ControlFlow
+core.ops.index.Index	trait std::ops::Index
+core.ops.index.IndexMut	trait std::ops::IndexMut
+core.ops.range.Bound	type std::ops::Bound
+core.ops.range.Bound_RefT.cloned	fn std::ops::Bound::<&T>::cloned: fn(std::ops::Bound<&T>) -> std::ops::Bound<T>
+core.ops.range.Range	type std::ops::Range
+core.ops.range.RangeBounds	trait std::ops::RangeBounds
+core.ops.range.RangeFull	type std::ops::RangeFull
+core.ops.range.RangeInclusive	type std::ops::RangeInclusive
+core.ops.range.RangeToInclusive	type std::ops::RangeToInclusive
+core.ops.range.instRangeBoundsRangeInclusive	helper: the hand model of impl RangeBounds<T> for RangeInclusive<T>. The impl RangeBounds<T> for RangeInclusive<&T> has the same head in Lean and returns the same bounds
+core.ops.try_trait.FromResidual	trait std::ops::FromResidual
+core.ops.try_trait.Try	trait std::ops::Try
+core.option.Option.ok_or	fn std::option::Option::<T>::ok_or: fn(std::option::Option<T>, E) -> std::result::Result<T, E>
+core.option.Option.unwrap	fn std::option::Option::<T>::unwrap: fn(std::option::Option<T>) -> T
+core.result.Result.expect	fn std::result::Result::<T, E>::expect: for<'a> fn(std::result::Result<T, E>, &'a str) -> T
+core.result.Result.map	fn std::result::Result::<T, E>::map: fn(std::result::Result<T, E>, F) -> std::result::Result<U, E>
+core.result.Result.map_err	fn std::result::Result::<T, E>::map_err: fn(std::result::Result<T, E>, O) -> std::result::Result<T, F>
+core.result.Result.unwrap_or_else	fn std::result::Result::<T, E>::unwrap_or_else: fn(std::result::Result<T, E>, F) -> T
+core.slice.MutSlice	helper: a &mut [T] used as a value (DESIGN.md 4.4)
+core.slice.MutSlice.backing	helper the extractor emits for slice references
+core.slice.MutSlice.new	helper the extractor emits for slice references
+core.slice.MutSlice.view	helper the extractor emits for slice references
+core.slice.Slice.iter	fn core::slice::<impl [T]>::iter: for<'a> fn(&'a [T]) -> std::slice::Iter<'a, T>
+core.slice.Slice.len	fn core::slice::<impl [T]>::len: for<'a> fn(&'a [T]) -> usize
+core.slice.index.SliceIndex	trait std::slice::SliceIndex
+core.slice.index_usize	helper: a[i] as a read
+core.slice.instIndexMutRangeFull	helper: the models of impl IndexMut<I> for [T] at each range of usize: impl IndexMut<I> for [T; N] indexes the array as a slice (core/src/array/mod.rs: IndexMut::index_mut(self as &mut [T], index))
+core.slice.instIndexRangeFull	helper: the hand models of impl<T, I: SliceIndex<[T]>> Index<I> for [T] at each range of usize: their heads name the range type, which the impl's head leaves to a parameter
+core.slice.instIndexRangeToInclusive	helper: the models of impl Index<I> for [T] at each range of usize: impl Index<I> for [T; N] indexes the array as a slice (core/src/array/mod.rs: Index::index(self as &[T], index))
+core.slice.iter.Iter	type std::slice::Iter
+core.slice.set_usize	helper: a[i] = v
+instance <&&str as std::fmt::Debug>	impl <&T as std::fmt::Debug>
+instance <&T as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq<&B> for &A>
+instance <&T as std::cmp::PartialOrd>	impl std::cmp::impls::<impl std::cmp::PartialOrd<&B> for &A>
+instance <&[Self] as std::iter::IntoIterator>	impl core::slice::iter::<impl std::iter::IntoIterator for &'a [T]>
+instance <&[u8] as bytes::Buf>	impl <&[u8] as bytes::Buf>
+instance <&mut Self as bytes::Buf>	impl <&mut T as bytes::Buf>
+instance <&mut [u8] as bytes::BufMut>	impl <&mut [u8] as bytes::BufMut>
+instance <&mut impl Buf as bytes::Buf>	impl <&mut T as bytes::Buf>
+instance <&std::boxed::Box<dyn std::error::Error + std::marker::Send + std::marker::Sync> as std::fmt::Debug>	impl <&T as std::fmt::Debug>
+instance <&str as std::fmt::Debug>	impl <&T as std::fmt::Debug>
+instance <&str as std::fmt::Display>	impl <&T as std::fmt::Display>
+instance <&str as thiserror::__private18::AsDisplay<'_>>	impl <&T as thiserror::__private18::AsDisplay<'a>>
+instance <&u8 as std::fmt::Debug>	impl <&T as std::fmt::Debug>
+instance <&u8 as std::fmt::Display>	impl <&T as std::fmt::Display>
+instance <&u8 as thiserror::__private18::AsDisplay<'_>>	impl <&T as thiserror::__private18::AsDisplay<'a>>
+instance <&usize as std::fmt::Debug>	impl <&T as std::fmt::Debug>
+instance <&usize as std::fmt::Display>	impl <&T as std::fmt::Display>
+instance <&usize as thiserror::__private18::AsDisplay<'_>>	impl <&T as thiserror::__private18::AsDisplay<'a>>
+instance <[u8; 19] as std::ops::Index<std::ops::RangeToInclusive<usize>>>	impl std::array::<impl std::ops::Index<I> for [T; N]>
+instance <[u8; N] as std::ops::Index<std::ops::RangeFull>>	impl std::array::<impl std::ops::Index<I> for [T; N]>
+instance <[u8; N] as std::ops::IndexMut<std::ops::RangeFull>>	impl std::array::<impl std::ops::IndexMut<I> for [T; N]>
+instance <[u8] as std::ops::Index<std::ops::RangeFull>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::Index<std::ops::RangeToInclusive<usize>>>	impl core::slice::index::<impl std::ops::Index<I> for [T]>
+instance <[u8] as std::ops::IndexMut<std::ops::RangeFull>>	impl core::slice::index::<impl std::ops::IndexMut<I> for [T]>
+instance <error::Error as std::convert::From<error::Error>>	impl <T as std::convert::From<T>>
+instance <std::alloc::Global as std::alloc::Allocator>	impl <std::alloc::Global as std::alloc::Allocator>
+instance <std::boxed::Box<dyn std::error::Error + std::marker::Send + std::marker::Sync> as std::fmt::Debug>	impl <std::boxed::Box<T, A> as std::fmt::Debug>
+instance <std::iter::Map<std::slice::Iter<'_, Self>, for<'a> fn(&'a Self) -> usize {<Self as codec::EncodeSize>::encode_inline_size}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::iter::Map<std::slice::Iter<'_, Self>, for<'a> fn(&'a Self) -> usize {<Self as codec::EncodeSize>::encode_size}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
+instance <std::num::TryFromIntError as std::fmt::Debug>	impl <std::num::TryFromIntError as std::fmt::Debug>
+instance <std::ops::Range<usize> as std::iter::IntoIterator>	impl <I as std::iter::IntoIterator>
+instance <std::ops::Range<usize> as std::iter::Iterator>	impl std::iter::range::<impl std::iter::Iterator for std::ops::Range<A>>
+instance <std::ops::RangeFull as std::slice::SliceIndex<[u8]>>	impl <std::ops::RangeFull as std::slice::SliceIndex<[T]>>
+instance <std::ops::RangeInclusive<T> as std::ops::RangeBounds<T>>	impl <std::ops::RangeInclusive<T> as std::ops::RangeBounds<T>>
+instance <std::ops::RangeToInclusive<usize> as std::slice::SliceIndex<[u8]>>	impl <std::ops::RangeToInclusive<usize> as std::slice::SliceIndex<[T]>>
+instance <std::result::Result<(), error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<(), error::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<Self, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<Self, error::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<T, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<[Self; N], error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<[u16; N], error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<[u32; N], error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<[u64; N], error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<bytes::Bytes, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::option::Option<T>, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::option::Option<T>, error::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::vec::Vec<Self>, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<Self>, error::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<std::vec::Vec<u16>, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<u32>, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<std::vec::Vec<u64>, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<u8, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<u8, error::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<usize, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<usize, error::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::result::Result<varint::UInt<u32>, error::Error> as std::ops::FromResidual<std::result::Result<!, error::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<varint::UInt<u32>, error::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
+instance <std::slice::Iter<'_, Self> as std::iter::Iterator>	impl <std::slice::Iter<'a, T> as std::iter::Iterator>
+instance <str as std::fmt::Debug>	impl <str as std::fmt::Debug>
+instance <str as std::fmt::Display>	impl <str as std::fmt::Display>
+instance <u32 as std::clone::Clone>	impl std::clone::impls::<impl std::clone::Clone for u32>
+instance <u32 as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq for u32>
+instance <u32 as std::cmp::PartialOrd>	impl std::cmp::impls::<impl std::cmp::PartialOrd for u32>
+instance <u32 as std::convert::From<u8>>	impl std::convert::num::<impl std::convert::From<u8> for u32>
+instance <u32 as std::convert::TryFrom<usize>>	impl std::convert::num::ptr_try_from_impls::<impl std::convert::TryFrom<usize> for u32>
+instance <u32 as std::fmt::Debug>	impl core::fmt::num::<impl std::fmt::Debug for u32>
+instance <u32 as std::ops::BitOrAssign>	impl <u32 as std::ops::BitOrAssign>
+instance <u32 as std::ops::Shl<usize>>	impl <u32 as std::ops::Shl<usize>>
+instance <u32 as std::ops::ShrAssign<usize>>	impl <u32 as std::ops::ShrAssign<usize>>
+instance <u8 as std::fmt::Debug>	impl core::fmt::num::<impl std::fmt::Debug for u8>
+instance <u8 as std::fmt::Display>	impl core::fmt::num::imp::<impl std::fmt::Display for u8>
+instance <usize as std::cmp::Eq>	impl std::cmp::impls::<impl std::cmp::Eq for usize>
+instance <usize as std::cmp::Ord>	impl std::cmp::impls::<impl std::cmp::Ord for usize>
+instance <usize as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq for usize>
+instance <usize as std::cmp::PartialOrd>	impl std::cmp::impls::<impl std::cmp::PartialOrd for usize>
+instance <usize as std::convert::TryFrom<u32>>	impl std::convert::num::ptr_try_from_impls::<impl std::convert::TryFrom<u32> for usize>
+instance <usize as std::fmt::Debug>	impl core::fmt::num::<impl std::fmt::Debug for usize>
+instance <usize as std::fmt::Display>	impl core::fmt::num::imp::<impl std::fmt::Display for usize>
+instance <usize as std::iter::Step>	impl <usize as std::iter::Step>
+instance <usize as std::iter::Sum>	impl <usize as std::iter::Sum>
+instance <varint::UInt<u32> as std::convert::Into<u32>>	impl <T as std::convert::Into<U>>
+thiserror.display.AsDisplay	trait thiserror::__private18::AsDisplay

@@ -1,0 +1,48 @@
+diff --git a/verification/README.md b/verification/README.md
+index 3a7e3f007143706b531c4ba8630b2383755f2ba4..cd6bd9069375f73866b96997926384b42a33dc33 100644
+--- a/verification/README.md
++++ b/verification/README.md
+@@ -1146,7 +1146,8 @@ inputs it tries, and only in the functions it runs.
+            as it was. Every planted mutation of the Lean side must make a suite fail
+ ```
+ 
+-The last complete mutation check judged 291 mutants over nine harnesses and caught every one.
++The mutation stage of `run.sh` runs every mutant of `mutants.py` on the harness it names
++and fails when one survives.
+ `mutants.py --check` refuses a mutant whose text occurs more than once in its
+ definition, so a mutant cannot edit an occurrence the cases may not reach.
+ 
+diff --git a/verification/differential/README.md b/verification/differential/README.md
+index ca0db7eb1719afabdce27fcf4c37aa03124c6eb7..385d124d0a30f17c8c1440270517319dd48ca982 100644
+--- a/verification/differential/README.md
++++ b/verification/differential/README.md
+@@ -48,7 +48,8 @@ read off a run (section "Executed code"). A closure counts as tested by a harnes
+ ran every one of its arms. The trace harness runs hand models, so it reaches no generated
+ function. Neither does the raw harness, which runs Lean extracted from its own programs.
+ `COVERAGE.md` ends with the table of the raw programs that Miri judges (section "Extracted
+-functions").
++functions"). Each run of `run.sh` replaces that table, so it is as new as the last run, while
++the rest of the page is as new as the last coverage stage.
+ 
+ The trace replay drives the storage model, not generated code over it. The async harness runs
+ generated async storage functions over the model (section "Async storage functions").
+diff --git a/verification/differential/run.sh b/verification/differential/run.sh
+index 1201acf36bdc98408413545a02644d5a7854d106..c7fb45b83661b19c6f7093b618005f71b185fb9b 100755
+--- a/verification/differential/run.sh
++++ b/verification/differential/run.sh
+@@ -142,6 +142,15 @@ rawmiri="$(mktemp)"
+ if "$here/raw/check.sh" "$raw" && python3 -B "$here/raw/miri.py" "$raw"; then
+   cp "$raw/miri.md" "$rawmiri"
+   rm -rf "$raw"
++  # The Miri table ends COVERAGE.md. Each run replaces it, so it is as new as the last run
++  # whether or not the coverage stage, which writes the rest of the page, runs.
++  python3 -B - "$here/COVERAGE.md" "$rawmiri" <<'EOF'
++import sys
++page, table = sys.argv[1], open(sys.argv[2]).read()
++text = open(page).read()
++i = text.find("\n## Raw memory programs judged by Miri\n")
++open(page, "w").write((text[:i] if i >= 0 else text.rstrip("\n") + "\n") + table)
++EOF
+ else
+   echo "failing raw cases kept in $raw" >&2
+   exit 1

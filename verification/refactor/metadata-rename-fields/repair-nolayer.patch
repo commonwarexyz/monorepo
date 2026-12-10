@@ -1,0 +1,605 @@
+# measured: the repair this rename needed, to a green build, before verification/fields.toml named the fields of State and Wrapper
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3PubRecoverCheck.lean b/verification/lean/Commonware/Proofs/FixedJournalR3PubRecoverCheck.lean
+index 9560aa2b7..34e0bb062 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3PubRecoverCheck.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3PubRecoverCheck.lean
+@@ -135,7 +135,7 @@ cursor 0, next version 1, the key order changed at version 1, so no copy is fres
+ noncomputable def storeOf (q : String) : Store :=
+   ⟨commonware_storage.metadata.storage.Inner.make (context := ⟨⟩) (map := ⟨[]⟩)
+     (partition := q)
+-     (state := { cursor := 0, next_version := 1, key_order_changed := 1,
++     (state := { cursor := 0, next_version := 1, rewrite_version := 1,
+                  blobs := #[wrapOf 0 (emptyA q).1, wrapOf 1 (emptyB q).1], pending := none })
+      (sync_overwrites := ⟨⟩) (sync_rewrites := ⟨⟩) (keys := ⟨⟩)⟩
+ 
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalR3PubRecoverTail.lean b/verification/lean/Commonware/Proofs/FixedJournalR3PubRecoverTail.lean
+index 11838887d..29bde5045 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalR3PubRecoverTail.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalR3PubRecoverTail.lean
+@@ -222,7 +222,7 @@ theorem recoverLawTailed_false (n : Nat) (G : Geom) (lo : Nat) (home : Config Un
+   let st : Store :=
+     ⟨commonware_storage.metadata.storage.Inner.make (context := ⟨⟩) (map := ⟨[]⟩)
+       (partition := q)
+-       (state := { cursor := 0, next_version := 1, key_order_changed := 1,
++       (state := { cursor := 0, next_version := 1, rewrite_version := 1,
+                    blobs := #[wrapOf 0 bA, wrapOf 1 bB], pending := none })
+        (sync_overwrites := ⟨⟩) (sync_rewrites := ⟨⟩) (keys := ⟨⟩)⟩
+   have hbufSt : Buf.Bufs wB (bufsOf st._0) := by
+diff --git a/verification/lean/Commonware/Proofs/Glue/JournalModelExampleSealed.lean b/verification/lean/Commonware/Proofs/Glue/JournalModelExampleSealed.lean
+index e4d15ee79..986371d2f 100644
+--- a/verification/lean/Commonware/Proofs/Glue/JournalModelExampleSealed.lean
++++ b/verification/lean/Commonware/Proofs/Glue/JournalModelExampleSealed.lean
+@@ -179,7 +179,7 @@ theorem syncReady_sealed_example (cr : CacheRef)
+   let st : Store :=
+     ⟨commonware_storage.metadata.storage.Inner.make (context := ⟨⟩) (map := ⟨[]⟩)
+       (partition := part0)
+-       (state := { cursor := 0, next_version := 1, key_order_changed := 1,
++       (state := { cursor := 0, next_version := 1, rewrite_version := 1,
+                    blobs := #[wrapOf 0 bA, wrapOf 1 bB], pending := none })
+        (sync_overwrites := ⟨⟩) (sync_rewrites := ⟨⟩) (keys := ⟨⟩)⟩
+   have hbufSt : Buf.Bufs wB (bufsOf st._0) := by
+diff --git a/verification/lean/Commonware/Proofs/MetadataFields.lean b/verification/lean/Commonware/Proofs/MetadataFields.lean
+index 63d50ae9c..457274b93 100644
+--- a/verification/lean/Commonware/Proofs/MetadataFields.lean
++++ b/verification/lean/Commonware/Proofs/MetadataFields.lean
+@@ -37,11 +37,11 @@ abbrev Inner.make {E K V : Type} [commonware_runtime.Storage E] (context : E)
+     sync_overwrites := sync_overwrites, sync_rewrites := sync_rewrites, keys := keys }
+ 
+ /-- A sync state from its fields, by name. -/
+-abbrev State.make {B K : Type} (cursor : Usize) (next_version key_order_changed : U64)
++abbrev State.make {B K : Type} (cursor : Usize) (next_version rewrite_version : U64)
+     (blobs : Array (Wrapper B K))
+     (pending : Option (futures_util.future.future.shared.Shared
+       (Future (core.result.Result Unit commonware_runtime.Error)))) : State B K :=
+-  { cursor := cursor, next_version := next_version, key_order_changed := key_order_changed,
++  { cursor := cursor, next_version := next_version, rewrite_version := rewrite_version,
+     blobs := blobs, pending := pending }
+ 
+ end commonware_storage.metadata.storage
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealDrops.lean b/verification/lean/Commonware/Proofs/MetadataRealDrops.lean
+index 2a9d85e93..b8cbc5a15 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealDrops.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealDrops.lean
+@@ -83,7 +83,7 @@ theorem drop_glue_wrapper (x : Wrapper SBlob U64) :
+   show (do
+       core.mem.drop_glue x.blob
+       core.mem.drop_glue x.lengths
+-      core.mem.drop_glue x.modified
++      core.mem.drop_glue x.dirty
+       core.mem.drop_glue x.data) = _
+   rw [drop_glue_lengths, drop_glue_modified, pure_bind, pure_bind, drop_glue_blob]
+ 
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealExamples.lean b/verification/lean/Commonware/Proofs/MetadataRealExamples.lean
+index 09aac5801..fbaaa1717 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealExamples.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealExamples.lean
+@@ -121,7 +121,7 @@ version 1, and the key order changed at version 1, so no copy is fresh. -/
+ noncomputable def liveStore : Store :=
+   ⟨commonware_storage.metadata.storage.Inner.make (context := ⟨⟩) (map := ⟨[]⟩)
+     (partition := part0)
+-     (state := { cursor := 0, next_version := 1, key_order_changed := 1,
++     (state := { cursor := 0, next_version := 1, rewrite_version := 1,
+                  blobs := #[wrapOf 0 empty0.1, wrapOf 1 empty1.1], pending := none })
+      (sync_overwrites := ⟨⟩) (sync_rewrites := ⟨⟩) (keys := ⟨⟩)⟩
+ 
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealInitLive.lean b/verification/lean/Commonware/Proofs/MetadataRealInitLive.lean
+index 17e560bcb..8ba72b423 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealInitLive.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealInitLive.lean
+@@ -10,7 +10,7 @@ import Commonware.Proofs.MetadataRealInitNorm
+ 
+  cursor                 1 exactly when the right version is strictly higher
+  next_version           version of blobs[cursor] + 1
+- key_order_changed      next_version, above both versions: no copy needs to be fresh
++ rewrite_version        next_version, above both versions: no copy needs to be fresh
+ ```
+ -/
+ 
+@@ -26,7 +26,7 @@ structure Final (d : Disk) (part : String) (i : Nat) (bytes sb : Bytes) (m : Map
+     (wr : Wrapper SBlob U64) : Prop where
+   held : Held d part i wr.blob sb
+   size : sb.size < 2 ^ 63
+-  modified : wr.modified.items = []
++  modified : wr.dirty.items = []
+   version : wr.version = (copyOf bytes).1
+   view : copyOf sb = copyOf bytes
+   entries : m.entries = (copyOf bytes).2
+@@ -66,7 +66,7 @@ theorem LoadedAs.not_invalid {w : World} (hl : LoadedAs w b bytes (.Valid m wr))
+ byte. -/
+ theorem Final.of_reset (hh : Held d part i b #[]) (himg : image bytes = .invalid)
+     (hm : m.entries = []) (hb : wr.blob = b) (hver : wr.version = 0)
+-    (hmod : wr.modified.items = []) : Final d part i bytes #[] m wr := by
++    (hmod : wr.dirty.items = []) : Final d part i bytes #[] m wr := by
+   have hc : copyOf bytes = (0, []) := copyOf_invalid himg
+   exact ⟨by rw [hb]; exact hh, by simp, hmod, by rw [hc, hver], by rw [hc, copyOf_empty],
+     by rw [hm, hc], by rw [himg]; exact (fun h => nomatch h), ⟨0, [], image_empty⟩,
+@@ -102,7 +102,7 @@ theorem copiesOf_two {w : World} (hblobs : s.state.blobs = #[wr0, wr1])
+ bytes of the copies. -/
+ theorem valid_of_final (F0 : Final d s.partition 0 bytes0 sb0 m0 wr0)
+     (F1 : Final d s.partition 1 bytes1 sb1 m1 wr1) (hblobs : s.state.blobs = #[wr0, wr1])
+-    (hkoc : s.state.key_order_changed = s.state.next_version)
++    (hkoc : s.state.rewrite_version = s.state.next_version)
+     (hsel : Picked s bytes0 bytes1 m0 m1) {w : World}
+     (hv0 : Buf.view w (.mut wr0.data) = some sb0) (hv1 : Buf.view w (.mut wr1.data) = some sb1) :
+     Valid w s := by
+@@ -161,7 +161,7 @@ picked entries, and a reopen of the bytes it keeps loads them. -/
+ theorem live_of_final {hs : List Buf.Handle} (hr : Ready w')
+     (F0 : Final w'.disk s.partition 0 bytes0 sb0 m0 wr0)
+     (F1 : Final w'.disk s.partition 1 bytes1 sb1 m1 wr1) (hblobs : s.state.blobs = #[wr0, wr1])
+-    (hpend : s.state.pending = none) (hkoc : s.state.key_order_changed = s.state.next_version)
++    (hpend : s.state.pending = none) (hkoc : s.state.rewrite_version = s.state.next_version)
+     (hsel : Picked s bytes0 bytes1 m0 m1) (hB : Buf.Bufs w' (bufsOf s ++ hs))
+     (hv0 : Buf.view w' (.mut wr0.data) = some sb0)
+     (hv1 : Buf.view w' (.mut wr1.data) = some sb1) :
+@@ -222,7 +222,7 @@ and are made of new cells, and with no cell of the world before changed. -/
+ theorem inner_ok {w : World} {hs : List Buf.Handle} (hr : Ready w') (hpart : s.partition = part)
+     (F0 : Final w'.disk part 0 bytes0 sb0 m0 wr0) (F1 : Final w'.disk part 1 bytes1 sb1 m1 wr1)
+     (hblobs : s.state.blobs = #[wr0, wr1]) (hpend : s.state.pending = none)
+-    (hkoc : s.state.key_order_changed = s.state.next_version)
++    (hkoc : s.state.rewrite_version = s.state.next_version)
+     (hsel : Picked s bytes0 bytes1 m0 m1)
+     (hwit : ∃ d0, crashStates w d0 ∧ copyBytes d0 part 0 = bytes0 ∧
+       copyBytes d0 part 1 = bytes1)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealInitLoad.lean b/verification/lean/Commonware/Proofs/MetadataRealInitLoad.lean
+index 17ccd81b1..e8a47878c 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealInitLoad.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealInitLoad.lean
+@@ -33,7 +33,7 @@ copy returned Ok. -/
+ def LoadedAs (w : World) (b : Blob) (bytes : Bytes) (ld : LoadedS) : Prop :=
+   match ld with
+   | .Valid m wr => ∃ ver raw, image bytes = .valid ver raw ∧ m.entries = insertAll raw ∧
+-      wr.blob = b ∧ wr.version = ver ∧ wr.modified.items = [] ∧
++      wr.blob = b ∧ wr.version = ver ∧ wr.dirty.items = [] ∧
+       Buf.view w (.mut wr.data) = some bytes ∧ bytes.size < 2 ^ 63
+   | .Invalid b' => image bytes = .invalid ∧ b' = b
+ 
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealInitNorm.lean b/verification/lean/Commonware/Proofs/MetadataRealInitNorm.lean
+index babbb1887..347bf01aa 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealInitNorm.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealInitNorm.lean
+@@ -327,7 +327,7 @@ def resetPost (w : World) (hs : List Buf.Handle) (part : String) (i j : Nat) (b
+   ok r w' := Ready w' ∧ OldOrStop part w w' ∧ NamesKept w.disk w'.disk ∧
+     Buf.Bufs w' (resetOwn r ++ hs) ∧ Buf.CellsOut [] w w' ∧ Buf.FootFrom [] w w' (resetOwn r) ∧
+     match r with
+-    | .Ok (m, wr) => m.entries = [] ∧ wr.blob = b ∧ wr.version = 0 ∧ wr.modified.items = [] ∧
++    | .Ok (m, wr) => m.entries = [] ∧ wr.blob = b ∧ wr.version = 0 ∧ wr.dirty.items = [] ∧
+         Buf.view w' (.mut wr.data) = some #[] ∧ Held w'.disk part i b #[] ∧
+         Held w'.disk part j bj bytesj
+     | .Err _ => True
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealInv.lean b/verification/lean/Commonware/Proofs/MetadataRealInv.lean
+index 148c04454..99abe577a 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealInv.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealInv.lean
+@@ -20,8 +20,8 @@ The store is the extracted `Metadata<E, u64, VecU64>` with `E` the model storage
+    blobs[1]       copy "right"   data  ====  visible bytes of the blob  part/right
+    cursor         the copy with the highest version: what a reopen loads
+    next_version   version the next commit writes  = version of blobs[cursor] + 1
+-   key_order_changed (koc)   next_version at the last insert or remove of a key
+-   modified       per copy: keys whose value may differ from the map
++   rewrite_version (koc)   next_version at the last insert or remove of a key
++   dirty          per copy: keys whose value may differ from the map
+ 
+  a copy with koc <= its version is fresh: it was written after the last key change,
+  so it holds the keys of the map in map order, at known offsets.
+@@ -202,8 +202,8 @@ at modified keys. `lengths` holds the offset and the length of each value.
+ structure FreshAt (m : List KV) (wr : Wrap) (b : Bytes) (es : List KV) : Prop where
+   data : b = encCopy wr.version es
+   keys : es.map Prod.fst = m.map Prod.fst
+-  same : ∀ (i : Nat) (e : KV), m[i]? = some e → e.1 ∉ wr.modified.items → es[i]? = some e
+-  mod : ∀ k ∈ wr.modified.items, k ∈ m.map Prod.fst
++  same : ∀ (i : Nat) (e : KV), m[i]? = some e → e.1 ∉ wr.dirty.items → es[i]? = some e
++  mod : ∀ k ∈ wr.dirty.items, k ∈ m.map Prod.fst
+   lens : ∀ (i : Nat) (e : KV), es[i]? = some e →
+     find e.1 wr.lengths.entries = some ⟨⟨(16 + 17 * i).toUInt64⟩, ⟨9⟩⟩
+ 
+@@ -231,12 +231,12 @@ structure ValidAt (s : InnerS) (cb : Copies) : Prop where
+   wins : if cur s = 0 then (copy s 1).version ≤ (copy s 0).version
+     else (copy s 0).version < (copy s 1).version
+   step : (copy s (tgt s)).version.toNat + 1 = (copy s (cur s)).version.toNat ∨
+-    (copy s (cur s)).version < s.state.key_order_changed
+-  koc : s.state.key_order_changed ≤ s.state.next_version
+-  sub : ∀ k ∈ (copy s (cur s)).modified.items, k ∈ (copy s (tgt s)).modified.items
++    (copy s (cur s)).version < s.state.rewrite_version
++  koc : s.state.rewrite_version ≤ s.state.next_version
++  sub : ∀ k ∈ (copy s (cur s)).dirty.items, k ∈ (copy s (tgt s)).dirty.items
+   size : ∀ i, i < 2 → (cb i).size < 2 ^ 63
+   ver : ∀ i, i < 2 → (copyOf (cb i)).1 = (copy s i).version
+-  fresh : ∀ i, i < 2 → s.state.key_order_changed ≤ (copy s i).version →
++  fresh : ∀ i, i < 2 → s.state.rewrite_version ≤ (copy s i).version →
+     ∃ es, FreshAt s.map.entries (copy s i) (cb i) es
+   loads : ∀ i, i < 2 → Loads (cb i)
+ 
+@@ -576,7 +576,7 @@ inductive Plan where
+   | shrink (bytes : Bytes)
+ 
+ /-- No key was inserted or removed since both copies were written (storage.rs:392, 407). -/
+-def keyStable (s : InnerS) : Prop := s.state.key_order_changed < (copy s (cur s)).version
++def keyStable (s : InnerS) : Prop := s.state.rewrite_version < (copy s (cur s)).version
+ 
+ noncomputable instance (s : InnerS) : Decidable (keyStable s) := by unfold keyStable; infer_instance
+ 
+@@ -584,7 +584,7 @@ noncomputable instance (s : InnerS) : Decidable (keyStable s) := by unfold keySt
+ buffer of the target copy, a field of the handle (`Buf.len`). -/
+ noncomputable def planOf (s : InnerS) : Plan :=
+   if keyStable s then
+-    if (copy s (tgt s)).modified.items.isEmpty then .skip else .whole (newBytes s)
++    if (copy s (tgt s)).dirty.items.isEmpty then .skip else .whole (newBytes s)
+   else if (newBytes s).size < Buf.len (copy s (tgt s)).data then .shrink (newBytes s)
+   else .whole (newBytes s)
+ 
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealPubOps.lean b/verification/lean/Commonware/Proofs/MetadataRealPubOps.lean
+index 9abfe4911..a728a1bce 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealPubOps.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealPubOps.lean
+@@ -30,7 +30,7 @@ open Commonware.Std.Collections (lookup)
+ /-- The handle after `clear` (storage.rs:266-274). -/
+ def clearedS (s : Store) : Store :=
+   ⟨{ s._0.withMap ⟨[]⟩ with
+-    state := { s._0.state with key_order_changed := s._0.state.next_version } }⟩
++    state := { s._0.state with rewrite_version := s._0.state.next_version } }⟩
+ 
+ section frame
+ 
+@@ -38,7 +38,7 @@ variable (s : Store)
+ 
+ @[simp] theorem clearS_map : (clearedS s)._0.map = ⟨[]⟩ := rfl
+ 
+-theorem clearS_koc : (clearedS s)._0.state.key_order_changed = s._0.state.next_version := rfl
++theorem clearS_koc : (clearedS s)._0.state.rewrite_version = s._0.state.next_version := rfl
+ 
+ @[simp] theorem clearS_blobs : (clearedS s)._0.state.blobs = s._0.state.blobs := rfl
+ 
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealPure.lean b/verification/lean/Commonware/Proofs/MetadataRealPure.lean
+index 72edf2e08..af341bbe2 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealPure.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealPure.lean
+@@ -8,12 +8,12 @@ The three operations touch only the handle. Each is an explicit pure function of
+ 
+ ```text
+  put k v, k present    map value of k replaced, k joins modified of both copies
+- put k v, k new        map gains k, key_order_changed := next_version
+- remove k, k present   map loses k, key_order_changed := next_version
++ put k v, k new        map gains k, rewrite_version := next_version
++ remove k, k present   map loses k, rewrite_version := next_version
+  remove k, k absent    map unchanged
+ ```
+ 
+-A key change lifts `key_order_changed` above the versions of both copies, so no copy counts as
++A key change lifts `rewrite_version` above the versions of both copies, so no copy counts as
+ fresh any more. A value change keeps the keys and marks the key modified in both copies, so a
+ fresh copy stays fresh.
+ -/
+@@ -28,9 +28,9 @@ open Commonware.Std.Collections (lookup insertEntry removeEntry insertItem)
+ 
+ /-- Copy `wr` with key `k` added to its modified set. -/
+ def mark (wr : Wrap) (k : U64) : Wrap :=
+-  { wr with modified := ⟨(insertItem k wr.modified.items).2⟩ }
++  { wr with dirty := ⟨(insertItem k wr.dirty.items).2⟩ }
+ 
+-/-- `blobs[i].modified.insert(k)`. An index out of range changes nothing. -/
++/-- `blobs[i].dirty.insert(k)`. An index out of range changes nothing. -/
+ def markAt (a : Array Wrap) (i : Nat) (k : U64) : Array Wrap :=
+   if h : i < a.size then a.set i (mark a[i] k) h else a
+ 
+@@ -43,14 +43,14 @@ def putS (s : Store) (k : U64) (v : V64) : Store :=
+         blobs := markAt (markAt s._0.state.blobs (cur s._0) k) (tgt s._0) k } }⟩
+   else
+     ⟨{ s._0.withMap ⟨r.2⟩ with
+-      state := { s._0.state with key_order_changed := s._0.state.next_version } }⟩
++      state := { s._0.state with rewrite_version := s._0.state.next_version } }⟩
+ 
+ /-- The handle after `remove k` (storage.rs:311-323). -/
+ def removeS (s : Store) (k : U64) : Store :=
+   let r := removeEntry k s._0.map.entries
+   if r.1.isSome then
+     ⟨{ s._0.withMap ⟨r.2⟩ with
+-      state := { s._0.state with key_order_changed := s._0.state.next_version } }⟩
++      state := { s._0.state with rewrite_version := s._0.state.next_version } }⟩
+   else
+     ⟨s._0.withMap ⟨r.2⟩⟩
+ 
+@@ -197,8 +197,8 @@ theorem putS_blobs : (putS s k v)._0.state.blobs =
+     else s._0.state.blobs := by
+   simp only [putS]; split <;> rfl
+ 
+-theorem putS_koc : (putS s k v)._0.state.key_order_changed =
+-    if (insertEntry k v s._0.map.entries).1.isSome then s._0.state.key_order_changed
++theorem putS_koc : (putS s k v)._0.state.rewrite_version =
++    if (insertEntry k v s._0.map.entries).1.isSome then s._0.state.rewrite_version
+     else s._0.state.next_version := by
+   simp only [putS]; split <;> rfl
+ 
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealPure2.lean b/verification/lean/Commonware/Proofs/MetadataRealPure2.lean
+index d8f81dc33..efa597e1b 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealPure2.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealPure2.lean
+@@ -24,9 +24,9 @@ variable (s : Store) (k : U64)
+ @[simp] theorem removeS_map : (removeS s k)._0.map = ⟨(removeEntry k s._0.map.entries).2⟩ := by
+   simp only [removeS]; split <;> rfl
+ 
+-theorem removeS_koc : (removeS s k)._0.state.key_order_changed =
++theorem removeS_koc : (removeS s k)._0.state.rewrite_version =
+     if (removeEntry k s._0.map.entries).1.isSome then s._0.state.next_version
+-    else s._0.state.key_order_changed := by
++    else s._0.state.rewrite_version := by
+   simp only [removeS]; split <;> rfl
+ 
+ @[simp] theorem removeS_blobs : (removeS s k)._0.state.blobs = s._0.state.blobs := by
+@@ -85,7 +85,7 @@ theorem absOf_removeS (s : Store) (k : U64) {cb : Copies} (hv : ValidAt s._0 cb)
+ 
+ /-! ## The invariant -/
+ 
+-/-- A key change lifts `key_order_changed` to `next_version`. That is above the versions of
++/-- A key change lifts `rewrite_version` to `next_version`. That is above the versions of
+ both copies, so no copy is fresh after it. -/
+ theorem not_fresh_after_key_change (s : InnerS) {cb : Copies} (hv : ValidAt s cb) (i : Nat)
+     (hi : i < 2) :
+@@ -105,7 +105,7 @@ theorem valid_putS (s : Store) (k : U64) (v : V64) {cb : Copies} (hv : ValidAt s
+     ValidAt (putS s k v)._0 cb := by
+   by_cases h : (insertEntry k v s._0.map.entries).1.isSome
+   · have hc := copy_putS_of_some s k v hv h
+-    have hkoc : (putS s k v)._0.state.key_order_changed = s._0.state.key_order_changed := by
++    have hkoc : (putS s k v)._0.state.rewrite_version = s._0.state.rewrite_version := by
+       rw [putS_koc]; simp [h]
+     have hkeys := insertEntry_keys h
+     have hkmem : k ∈ s._0.map.entries.map Prod.fst := by
+@@ -149,7 +149,7 @@ theorem valid_putS (s : Store) (k : U64) (v : V64) {cb : Copies} (hv : ValidAt s
+       · simpa [mark] using hf.lens
+   · have h' : (insertEntry k v s._0.map.entries).1.isSome = false := by simpa using h
+     have hc := copy_putS_of_new s k v h'
+-    have hkoc : (putS s k v)._0.state.key_order_changed = s._0.state.next_version := by
++    have hkoc : (putS s k v)._0.state.rewrite_version = s._0.state.next_version := by
+       rw [putS_koc]; simp [h']
+     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hv.loads⟩
+     · rw [putS_blobs]; simp [h', hv.two]
+@@ -194,7 +194,7 @@ Removing an absent key changes nothing. -/
+ theorem valid_removeS (s : Store) (k : U64) {cb : Copies} (hv : ValidAt s._0 cb) :
+     ValidAt (removeS s k)._0 cb := by
+   by_cases h : (removeEntry k s._0.map.entries).1.isSome
+-  · have hkoc : (removeS s k)._0.state.key_order_changed = s._0.state.next_version := by
++  · have hkoc : (removeS s k)._0.state.rewrite_version = s._0.state.next_version := by
+       rw [removeS_koc]; simp [h]
+     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hv.loads⟩
+     · simpa using hv.two
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealRetain.lean b/verification/lean/Commonware/Proofs/MetadataRealRetain.lean
+index 959667e0c..775c7c197 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealRetain.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealRetain.lean
+@@ -9,7 +9,7 @@ number of entries before and after, and a change counts as a change of the key o
+ next commit rewrites its copy:
+ 
+ ```text
+- the predicate                 staged entries          key_order_changed
++ the predicate                 staged entries          rewrite_version
+  accepts every entry           unchanged               unchanged
+  rejects an entry              the accepted ones       next_version
+ ```
+@@ -38,7 +38,7 @@ def retainS (s : Store) (p : U64 → V64 → Bool) : Store :=
+     ⟨s._0.withMap ⟨kept p s._0.map.entries⟩⟩
+   else
+     ⟨{ s._0.withMap ⟨kept p s._0.map.entries⟩ with
+-      state := { s._0.state with key_order_changed := s._0.state.next_version } }⟩
++      state := { s._0.state with rewrite_version := s._0.state.next_version } }⟩
+ 
+ /-- A predicate as a Rust closure whose captures are data: it answers `p k v` and keeps its
+ state, and dropping it runs nothing. -/
+@@ -254,7 +254,7 @@ theorem valid_retainS (s : Store) (p : U64 → V64 → Bool) {cb : Copies} (hv :
+   by_cases h : (kept p s._0.map.entries).length = s._0.map.entries.length
+   · rw [retainS_of_same s p h]
+     exact hv
+-  · have hkoc : (retainS s p)._0.state.key_order_changed = s._0.state.next_version := by
++  · have hkoc : (retainS s p)._0.state.rewrite_version = s._0.state.next_version := by
+       simp only [retainS, h, ite_false]
+     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hv.loads⟩
+     · simpa using hv.two
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealSyncPlan.lean b/verification/lean/Commonware/Proofs/MetadataRealSyncPlan.lean
+index 23ce359c9..0fce5b63f 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealSyncPlan.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealSyncPlan.lean
+@@ -98,7 +98,7 @@ theorem Valid.plan_skip (hv : Valid w s) (h : planOf s = .skip) :
+     split at h
+     · rename_i hempty
+       obtain ⟨es, hfc⟩ := hv.fresh (cur s) hv.cursor (UInt64.le_of_lt hk)
+-      have hnone : ∀ k, k ∉ (copy s (cur s)).modified.items := by
++      have hnone : ∀ k, k ∉ (copy s (cur s)).dirty.items := by
+         intro k hk'
+         have := hv.sub k hk'
+         rw [List.isEmpty_iff.mp hempty] at this
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWrite.lean b/verification/lean/Commonware/Proofs/MetadataRealWrite.lean
+index f55ba249a..8dae50188 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWrite.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWrite.lean
+@@ -36,7 +36,7 @@ theorem write_reduce {lent : List (InnerS → M Unit)} (V : World → Prop) (s :
+     (hskip : planOf s = .skip → Q.ok (.Ok readyHandle, s) w ∧ V w)
+     (h13 : ∀ (tc : Usize) (nnv : U64), tc.val.toNat = tgt s →
+       nnv.toNat = s.state.next_version.toNat + 1 → planOf s ≠ .skip →
+-      wpv V (Piece.bb13 lent pipelined s.state.next_version s.state.key_order_changed
++      wpv V (Piece.bb13 lent pipelined s.state.next_version s.state.rewrite_version
+         (copy s (cur s)).version nnv tc s) Q w) :
+     wpv V (Inner.write_next_version.closure_0 s pipelined lent) Q w := by
+   have hc := hv.cursor
+@@ -64,12 +64,12 @@ theorem write_reduce {lent : List (InnerS → M Unit)} (V : World → Prop) (s :
+   simp only [M.onDrops_pure_bind, wpv_onDrops, hcur2, massert, ite_true, pure_bind,
+     index_wrap hci, hadd, core.option.Option.expect, hsub]
+   by_cases hks : keyStable s
+-  · have hlt : U64.lt s.state.key_order_changed
++  · have hlt : U64.lt s.state.rewrite_version
+         (wat s.state.blobs s.state.cursor.val.toNat).version = true := u64_lt_true hks
+     simp only [hlt, ite_true, hlt2, pure_bind, index_wrap ht2,
+       alloc.collections.btree.set.BTreeSet.is_empty]
+     rw [htc]
+-    cases hemp : (wat s.state.blobs (tgt s)).modified.items.isEmpty with
++    cases hemp : (wat s.state.blobs (tgt s)).dirty.items.isEmpty with
+     | true =>
+       have hp : planOf s = .skip := by
+         simp only [planOf, hks, ite_true, copy_eq_wat, hemp]
+@@ -81,7 +81,7 @@ theorem write_reduce {lent : List (InnerS → M Unit)} (V : World → Prop) (s :
+         simp only [planOf, hks, ite_true, copy_eq_wat, hemp, Bool.false_eq_true, ite_false]
+       simp only [Bool.false_eq_true, ite_false]
+       exact h13 tc _ htc hn (by rw [hp]; exact fun h => nomatch h)
+-  · have hlt : U64.lt s.state.key_order_changed
++  · have hlt : U64.lt s.state.rewrite_version
+         (wat s.state.blobs s.state.cursor.val.toNat).version = false := u64_lt_false hks
+     simp only [hlt, Bool.false_eq_true, ite_false]
+     refine h13 tc _ htc hn fun hp => ?_
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWriteAside.lean b/verification/lean/Commonware/Proofs/MetadataRealWriteAside.lean
+index 4e9ac41c6..3965cdcc4 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWriteAside.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWriteAside.lean
+@@ -79,7 +79,7 @@ from `w0` where `V` holds.
+ theorem bb209_laws {lent : List (InnerS → M Unit)} {s s2 : InnerS} {w0 : World} {fr : List Handle}
+     (hv : Valid w0 s) (hsm : Small s)
+     (hq : s.state.pending = none) (hm : Mid s s2)
+-    (hmod : (wat s2.state.blobs (tgt s)).modified = ⟨[]⟩) {t : Usize}
++    (hmod : (wat s2.state.blobs (tgt s)).dirty = ⟨[]⟩) {t : Usize}
+     (ht : t.val.toNat = tgt s) (pipelined : Bool) {L : Lengths}
+     (hL : L.entries = s.map.entries.map fun e => (e.1, (⟨⟨0⟩, ⟨9⟩⟩ : Info)))
+     (old : Usize) {buf : IoBufMut} {V : World → Prop}
+@@ -238,7 +238,7 @@ theorem bb209_laws {lent : List (InnerS → M Unit)} {s s2 : InnerS} {w0 : World
+       fun w' hst => hcr w' (ha6.stays.step hy6 hst)
+     have hblob : (wat s2.state.blobs t.val.toNat).blob = (copy s (tgt s)).blob := by
+       rw [ht]; exact hm.blob
+-    have hmod' : (wat s2.state.blobs t.val.toNat).modified = ⟨[]⟩ := by rw [ht]; exact hmod
++    have hmod' : (wat s2.state.blobs t.val.toNat).dirty = ⟨[]⟩ := by rw [ht]; exact hmod
+     -- What every exit of the requests needs.
+     have hOk : ∀ (w7 : World) (sy : Option SyncHandle) (w' : World),
+         (keepBufs (commitPost fr w0 s Q) (.buf y :: .mut td :: hs) w7).ok (.Ok sy) w' →
+@@ -420,7 +420,7 @@ theorem bb38_re_laws {lent : List (InnerS → M Unit)} {s s1 : InnerS} {w : Worl
+   have ht2 : t.val.toNat < (cleared s1 (tgt s)).state.blobs.size := by
+     rw [ht, hm2.two]; exact tgt_lt hc
+   have hw2 : wat (cleared s1 (tgt s)).state.blobs t.val.toNat =
+-      { (wat s1.state.blobs (tgt s)) with modified := ⟨[]⟩ } := by
++      { (wat s1.state.blobs (tgt s)) with dirty := ⟨[]⟩ } := by
+     rw [ht]; exact wat_set_self (hm.two ▸ tgt_lt hc) _
+   have hbF0 : FootFrom (foot w (bufsOf s)) w w [.mut (copy s (tgt s)).data] :=
+     FootFrom.sub fun _ hx => by
+@@ -486,9 +486,9 @@ theorem bb38_re_laws {lent : List (InnerS → M Unit)} {s s1 : InnerS} {w : Worl
+       simp only [clear_eq, pure_bind]
+       rw [ht]
+       have hm3 := hm2.set hc
+-        { (wat s1.state.blobs (tgt s)) with modified := ⟨[]⟩, data := d } hm.blob
++        { (wat s1.state.blobs (tgt s)) with dirty := ⟨[]⟩, data := d } hm.blob
+       exact wpv_exit _ (bb209_laws hv hsm hq hm3
+-        (congrArg (·.modified) (wat_set_self (hm2.two ▸ tgt_lt hc) _)) ht pipelined hLn _ hk
++        (congrArg (·.dirty) (wat_set_self (hm2.two ▸ tgt_lt hc) _)) ht pipelined hLn _ hk
+         (congrArg (·.data) (wat_set_self (hm2.two ▸ tgt_lt hc) _))
+         hbt.1 (by rw [truncTo_len]; exact Nat.min_zero _) (by rw [truncTo_cap]; exact hlim) ha1
+         hbF1 ((FootFrom.nil _ _ _).trans (Nat.le_refl _) hdF) hVs hV1 hcr hplan)
+@@ -506,7 +506,7 @@ theorem bb38_re_laws {lent : List (InnerS → M Unit)} {s s1 : InnerS} {w : Worl
+         rw [h2]
+         exact hdata
+       exact wpv_exit _ (bb209_laws hv hsm hq hm2
+-        (congrArg (·.modified) (wat_set_self (hm.two ▸ tgt_lt hc) _)) ht pipelined hLn _ hk htd
++        (congrArg (·.dirty) (wat_set_self (hm.two ▸ tgt_lt hc) _)) ht pipelined hLn _ hk htd
+         hb1 hd0 (by rw [hdc]; omega)
+         ((Aside.refl hb0).step (FootFrom.nil _ _ _) hst (bufs_drop2 hb1) (keeps_tail hf1))
+         (hdF.widen fun c hc => by rw [foot_nil] at hc; exact absurd hc List.not_mem_nil)
+@@ -563,11 +563,11 @@ theorem bb13_re_laws {lent : List (InnerS → M Unit)} {s : InnerS} {w : World}
+         (commitPost fr w s Q) w1
+       else wpv V (wholeOps (copy s (tgt s)).blob (newBytes s) pipelined)
+         (commitPost fr w s Q) w1) :
+-    wpv V (Piece.bb13 lent pipelined s.state.next_version s.state.key_order_changed
++    wpv V (Piece.bb13 lent pipelined s.state.next_version s.state.rewrite_version
+       (copy s (cur s)).version nnv tc s) Q w := by
+   have hc := hv.cursor
+   have hlt2 : Usize.lt tc 2 = true := usize_lt_two (htc ▸ tgt_lt hc)
+-  have hlt : U64.lt s.state.key_order_changed (copy s (cur s)).version = false :=
++  have hlt : U64.lt s.state.rewrite_version (copy s (cur s)).version = false :=
+     u64_lt_false hks
+   unfold Piece.bb13
+   simp only [hlt2, massert, ite_true, pure_bind, hlt, Bool.false_eq_true, ite_false]
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWriteFirst.lean b/verification/lean/Commonware/Proofs/MetadataRealWriteFirst.lean
+index 09bb3506d..77eb2381b 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWriteFirst.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWriteFirst.lean
+@@ -43,7 +43,7 @@ theorem take_keys_ne {es : List KV} (hs : (es.map Prod.fst).Pairwise (· < ·))
+ /-- The handle after the modified set of copy `i` was cleared (storage.rs:503). -/
+ noncomputable def cleared (s : InnerS) (i : Nat) : InnerS :=
+   { s with state := { s.state with
+-      blobs := s.state.blobs.setIfInBounds i { (wat s.state.blobs i) with modified := ⟨[]⟩ } } }
++      blobs := s.state.blobs.setIfInBounds i { (wat s.state.blobs i) with dirty := ⟨[]⟩ } } }
+ 
+ /-- The lengths entry the first loop of a rewrite makes for an entry of the map. -/
+ def zeroInfo (e : KV) : U64 × Info := (e.1, ⟨⟨0⟩, ⟨9⟩⟩)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWriteLoop.lean b/verification/lean/Commonware/Proofs/MetadataRealWriteLoop.lean
+index 8cb6b91f8..c2cc80f69 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWriteLoop.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWriteLoop.lean
+@@ -116,12 +116,12 @@ theorem patching_start {s : InnerS} {w : World} {fr : List Handle} (hv : Valid w
+     (htc : tc.val.toNat = tgt s) {nnv : U64}
+     (hn : nnv.toNat = s.state.next_version.toNat + 1) :
+     ∃ (hd tl : Bytes), hd.size = 8 ∧ tl.size = 4 ∧
+-      Patching s hd tl (copy s (tgt s)).modified.items
++      Patching s hd tl (copy s (tgt s)).dirty.items
+         { s with state := { s.state with cursor := tc, next_version := nnv } } fr w ∧
+       ∀ (i : Nat) (e : KV), s.map.entries[i]? = some e →
+         find e.1 (copy s (tgt s)).lengths.entries = some ⟨⟨(16 + 17 * i).toUInt64⟩, ⟨9⟩⟩ := by
+   have hc := hv.cursor
+-  have hkt : s.state.key_order_changed ≤ (copy s (tgt s)).version := by
++  have hkt : s.state.rewrite_version ≤ (copy s (tgt s)).version := by
+     have h1 := UInt64.lt_iff_toNat_lt.mp hks
+     refine UInt64.le_iff_toNat_le.mpr ?_
+     rcases hv.step with h2 | h2
+@@ -164,12 +164,12 @@ theorem bb13_over_laws {lent : List (InnerS → M Unit)} {s : InnerS} {w : World
+     (h : ∀ w1, Aside (bufsOf s) (.mut (copy s (cur s)).data :: fr) w w1 → V w1 →
+       wpv V (wholeOps (copy s (tgt s)).blob (newBytes s) pipelined)
+         (commitPost fr w s Q) w1) :
+-    wpv V (Piece.bb13 lent pipelined s.state.next_version s.state.key_order_changed
++    wpv V (Piece.bb13 lent pipelined s.state.next_version s.state.rewrite_version
+       (copy s (cur s)).version nnv tc s) Q w := by
+   have hc := hv.cursor
+   have ht2 : tc.val.toNat < s.state.blobs.size := by rw [htc, hv.two]; exact tgt_lt hc
+   have hlt2 : Usize.lt tc 2 = true := usize_lt_two (htc ▸ tgt_lt hc)
+-  have hlt : U64.lt s.state.key_order_changed (copy s (cur s)).version = true :=
++  have hlt : U64.lt s.state.rewrite_version (copy s (cur s)).version = true :=
+     u64_lt_true hks
+   have hk0 : view w (.mut (copy s (cur s)).data) = some (copiesOf w s (cur s)) :=
+     hsh.shows _ hc
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWriteReBlocks.lean b/verification/lean/Commonware/Proofs/MetadataRealWriteReBlocks.lean
+index 7ba3cdafb..1cc48f204 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWriteReBlocks.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWriteReBlocks.lean
+@@ -36,7 +36,7 @@ the buffer the target copy held is released, and the new one becomes that of the
+ sealed with the new lengths map. -/
+ theorem bb405_eq (s2 : InnerS) (nv : U64) (t : Usize) (L : Lengths)
+     (data : IoBuf) (sy : Option SyncHandle) (ht : t.val.toNat < s2.state.blobs.size)
+-    (hmod : (wat s2.state.blobs t.val.toNat).modified = ⟨[]⟩) :
++    (hmod : (wat s2.state.blobs t.val.toNat).dirty = ⟨[]⟩) :
+     Piece.bb405 nv t L data sy s2 = (do
+       let m ← core.convert.From.«from» (Self := IoBufMut) data
+       core.mem.drop_glue (wat s2.state.blobs t.val.toNat).data
+@@ -51,7 +51,7 @@ it waits for the start drops the frozen copy and the new lengths map, then runs
+ drops of the caller, on the handle as it is there. -/
+ theorem bb282_eq {lent : List (InnerS → M Unit)} (s2 : InnerS) (nv : U64) (t : Usize) (L : Lengths)
+     (data : IoBuf) (ht : t.val.toNat < s2.state.blobs.size)
+-    (hmod : (wat s2.state.blobs t.val.toNat).modified = ⟨[]⟩) :
++    (hmod : (wat s2.state.blobs t.val.toNat).dirty = ⟨[]⟩) :
+     Piece.bb282 lent nv t L data s2 = (do
+       let h ← M.withDrops ([core.mem.drop_glue data, core.mem.drop_glue L] ++ lent.map fun lent_e => lent_e s2)
+         (startSyncFut (wat s2.state.blobs t.val.toNat).blob)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWriteSeal.lean b/verification/lean/Commonware/Proofs/MetadataRealWriteSeal.lean
+index 7f1e5c150..2ef9b55f6 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWriteSeal.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWriteSeal.lean
+@@ -41,7 +41,7 @@ theorem committed_of {s S : InnerS} {w0 w : World} (hv : Valid w0 s) (hsm : Smal
+     {sy : Option SyncHandle} (hmap : S.map = s.map) (hpart : S.partition = s.partition)
+     (hcur : cur S = tgt s)
+     (hnx : S.state.next_version.toNat = s.state.next_version.toNat + 1)
+-    (hkoc : S.state.key_order_changed = s.state.key_order_changed)
++    (hkoc : S.state.rewrite_version = s.state.rewrite_version)
+     (htwo : S.state.blobs.size = 2) (hK : copy S (cur s) = copy s (cur s)) {m : IoBufMut}
+     (hT : copy S (tgt s) = ⟨(copy s (tgt s)).blob, s.state.next_version, L, ⟨[]⟩, m⟩)
+     (hpend : S.state.pending = sy.map fun h => ⟨h.fut⟩)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWriteState.lean b/verification/lean/Commonware/Proofs/MetadataRealWriteState.lean
+index ab98e79eb..06b649372 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWriteState.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWriteState.lean
+@@ -108,7 +108,7 @@ structure Mid (s s2 : InnerS) : Prop where
+   partition : s2.partition = s.partition
+   cursor : cur s2 = tgt s
+   next : s2.state.next_version.toNat = s.state.next_version.toNat + 1
+-  koc : s2.state.key_order_changed = s.state.key_order_changed
++  koc : s2.state.rewrite_version = s.state.rewrite_version
+   pending : s2.state.pending = s.state.pending
+   two : s2.state.blobs.size = 2
+   kept : wat s2.state.blobs (cur s) = copy s (cur s)

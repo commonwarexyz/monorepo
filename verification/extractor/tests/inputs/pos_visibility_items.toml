@@ -1,0 +1,1 @@
+opaque = ["pos_visibility_items::ext::* | test: another crate", "pos_visibility_items::Open | trait, a generated class", "pos_visibility_items::Closed | trait, a generated class", "pos_visibility_items::Source | trait, a generated class"]

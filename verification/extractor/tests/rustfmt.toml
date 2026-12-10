@@ -1,0 +1,2 @@
+# Test inputs: run.sh expects messages that name their source lines, so their layout stays.
+ignore = ["/"]

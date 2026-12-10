@@ -1,0 +1,103 @@
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+cell	commonware_codec.buf.Copying
+cell	commonware_codec.varint.Decoder	0
+cell	commonware_codec.varint.UInt	0
+drop	commonware_codec.buf.Copying
+drop	commonware_codec.config.RangeCfg
+drop	commonware_codec.error.Error
+drop	commonware_codec.varint.Decoder
+drop	commonware_codec.varint.UInt
+fn	commonware_codec.buf.Buf.take_owned	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 Self))	(t commonware_codec/t.buf/t.OwnedBytes (P 1 T))
+fn	commonware_codec.buf.Buf.try_take_owned	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 Self))	(t commonware_codec/t.buf/t.Buf (P 0 Self))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 Self))	(t commonware_codec/t.buf/t.OwnedBytes (P 1 T))
+fn	commonware_codec.buf.Bytes.OwnedBytes.from_bytes
+fn	commonware_codec.buf.Copying.Buf.advance
+fn	commonware_codec.buf.Copying.Buf.chunk
+fn	commonware_codec.buf.Copying.Buf.copy_to_slice
+fn	commonware_codec.buf.Copying.Buf.remaining
+fn	commonware_codec.codec.EncodeFixed.encode_fixed	(t commonware_codec/t.codec/t.FixedSize (P 0 Self))	(t commonware_codec/t.codec/t.Write (P 0 Self))
+fn	commonware_codec.codec.EncodeSize.encode_inline_size
+fn	commonware_codec.codec.EncodeSize.encode_inline_size_slice
+fn	commonware_codec.codec.EncodeSize.encode_size_slice
+fn	commonware_codec.codec.Read.read_array	(t commonware_codec/t.buf/t.Buf (P 2 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 2 impl%20Buf))	(t core/t.marker/t.Destruct (P 0 Self))
+fn	commonware_codec.codec.Read.read_array.closure_0	(t core/t.marker/t.Destruct (P 0 Self))
+fn	commonware_codec.codec.Read.read_vec	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t core/t.marker/t.Destruct (P 0 Self))	(t core/t.marker/t.Destruct (P 0 Self))	(t core/t.marker/t.Destruct (P 0 Self))	(t commonware_codec/t.buf/t.Buf (P 1 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t core/t.marker/t.Destruct (P 0 Self))	(t core/t.marker/t.Destruct (P 0 Self))	(t core/t.marker/t.Destruct (P 0 Self))	(t core/t.marker/t.Destruct (P 0 Self))	(t core/t.marker/t.Destruct (P 0 Self))
+fn	commonware_codec.codec.T.EncodeSize.encode_inline_size_slice	(t commonware_codec/t.codec/t.FixedSize (P 0 T))
+fn	commonware_codec.codec.T.EncodeSize.encode_size	(t commonware_codec/t.codec/t.FixedSize (P 0 T))
+fn	commonware_codec.codec.T.EncodeSize.encode_size_slice	(t commonware_codec/t.codec/t.FixedSize (P 0 T))
+fn	commonware_codec.codec.Write.write_bufs	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufsMut))
+fn	commonware_codec.codec.Write.write_slice	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))
+fn	commonware_codec.codec.Write.write_slice_bufs	(t commonware_codec/t.codec/t.BufsMut (P 1 impl%20BufsMut))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufsMut))
+fn	commonware_codec.config.RangeCfg.From_core_ops_range_RangeInclusive.«from»	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))
+fn	commonware_codec.config.RangeCfg.contains	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialEq (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialEq (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialEq (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialEq (P 0 T) (P 0 T))
+fn	commonware_codec.config.RangeCfg.new	(t core/t.marker/t.Destruct (P 1 impl%20RangeBounds<T>))	(t core/t.ops/t.range/t.RangeBounds (P 1 impl%20RangeBounds<T>) (P 0 T))	(t core/t.marker/t.Destruct (P 1 impl%20RangeBounds<T>))	(t core/t.clone/t.Clone (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t core/t.marker/t.Destruct (P 1 impl%20RangeBounds<T>))	(t core/t.ops/t.range/t.RangeBounds (P 1 impl%20RangeBounds<T>) (P 0 T))	(t core/t.marker/t.Destruct (P 1 impl%20RangeBounds<T>))	(t core/t.clone/t.Clone (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t core/t.marker/t.Destruct (P 1 impl%20RangeBounds<T>))
+fn	commonware_codec.error.Error.Debug.fmt
+fn	commonware_codec.error.Error.Display.fmt
+fn	commonware_codec.extensions.ReadExt.read	(t commonware_codec/t.buf/t.Buf (P 1 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t commonware_codec/t.codec/t.Read (P 0 Self))
+fn	commonware_codec.types.bytes.Bytes.Read.read_cfg	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_codec.types.bytes.Bytes.Read.read_cfg.closure_0
+fn	commonware_codec.types.primitives.U16.Read.read_array	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))
+fn	commonware_codec.types.primitives.U16.Read.read_array.closure_0	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))
+fn	commonware_codec.types.primitives.U16.Read.read_cfg	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_codec.types.primitives.U16.Read.read_cfg.closure_0
+fn	commonware_codec.types.primitives.U16.Read.read_vec	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_codec.types.primitives.U16.Write.write	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))
+fn	commonware_codec.types.primitives.U32.Read.read_array	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))
+fn	commonware_codec.types.primitives.U32.Read.read_array.closure_0	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))
+fn	commonware_codec.types.primitives.U32.Read.read_cfg	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_codec.types.primitives.U32.Read.read_cfg.closure_0
+fn	commonware_codec.types.primitives.U32.Read.read_vec	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_codec.types.primitives.U32.Write.write	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))
+fn	commonware_codec.types.primitives.U64.Read.read_array	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))
+fn	commonware_codec.types.primitives.U64.Read.read_array.closure_0	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))
+fn	commonware_codec.types.primitives.U64.Read.read_cfg	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_codec.types.primitives.U64.Read.read_cfg.closure_0
+fn	commonware_codec.types.primitives.U64.Read.read_vec	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_codec.types.primitives.U64.Write.write	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))
+fn	commonware_codec.types.primitives.Usize.EncodeSize.encode_size
+fn	commonware_codec.types.primitives.Usize.Read.read_cfg	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
+fn	commonware_codec.types.primitives.Usize.Read.read_cfg.closure_0
+fn	commonware_codec.types.primitives.Usize.Write.write	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))
+fn	commonware_codec.util.at_least	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))
+fn	commonware_codec.util.at_least_items	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 B))
+fn	commonware_codec.varint.Decoder.feed	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.Shl (P 0 U) (p usize))
+fn	commonware_codec.varint.Decoder.new	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.ops/t.bit/t.Shl (P 0 U) (p usize))
+fn	commonware_codec.varint.U32.From_commonware_codec_varint_UInt.«from»
+fn	commonware_codec.varint.UInt.EncodeSize.encode_size	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.ops/t.bit/t.Shl (P 0 U) (p usize))
+fn	commonware_codec.varint.UInt.Read.read_cfg	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.ops/t.bit/t.Shl (P 0 U) (p usize))
+fn	commonware_codec.varint.UInt.Write.write	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialEq (P 0 U) (P 0 U))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialEq (P 0 U) (P 0 U))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t core/t.ops/t.bit/t.Shl (P 0 U) (p usize))
+fn	commonware_codec.varint.read	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t bytes/t.buf/t.buf_impl/t.Buf (P 1 impl%20Buf))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t core/t.ops/t.bit/t.Shl (P 0 T) (p usize))
+fn	commonware_codec.varint.read.closure_0
+fn	commonware_codec.varint.read.closure_1
+fn	commonware_codec.varint.sealed.U32.UPrim.as_u8
+fn	commonware_codec.varint.sealed.U32.UPrim.from_u8
+fn	commonware_codec.varint.sealed.U32.UPrim.leading_zeros
+fn	commonware_codec.varint.size	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.ops/t.bit/t.Shl (P 0 T) (p usize))
+fn	commonware_codec.varint.write	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialEq (P 0 T) (P 0 T))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialEq (P 0 T) (P 0 T))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 T))	(t core/t.clone/t.Clone (P 0 T))	(t commonware_codec/t.codec/t.FixedSize (P 0 T))	(t core/t.ops/t.bit/t.ShrAssign (P 0 T) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 T) (P 0 T))	(t core/t.cmp/t.PartialOrd (P 0 T) (P 0 T))	(t core/t.fmt/t.Debug (P 0 T))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 1 impl%20BufMut))	(t core/t.ops/t.bit/t.Shl (P 0 T) (p usize))
+impl	commonware_codec/t.buf/impl
+impl	commonware_codec/t.buf/impl#8
+impl	commonware_codec/t.buf/impl#9
+impl	commonware_codec/t.codec/impl#1	(t commonware_codec/t.codec/t.FixedSize (P 0 T))
+impl	commonware_codec/t.codec/impl#9
+impl	commonware_codec/t.config/impl#1	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.clone/t.Clone (P 0 T))
+impl	commonware_codec/t.error/impl#1
+impl	commonware_codec/t.error/impl#2
+impl	commonware_codec/t.extensions/impl
+impl	commonware_codec/t.types/t.bytes/impl#2
+impl	commonware_codec/t.types/t.primitives/impl#16
+impl	commonware_codec/t.types/t.primitives/impl#17
+impl	commonware_codec/t.types/t.primitives/impl#18
+impl	commonware_codec/t.types/t.primitives/impl#19
+impl	commonware_codec/t.types/t.primitives/impl#20
+impl	commonware_codec/t.types/t.primitives/impl#21
+impl	commonware_codec/t.types/t.primitives/impl#22
+impl	commonware_codec/t.types/t.primitives/impl#23
+impl	commonware_codec/t.types/t.primitives/impl#24
+impl	commonware_codec/t.types/t.primitives/impl#3
+impl	commonware_codec/t.types/t.primitives/impl#4
+impl	commonware_codec/t.types/t.primitives/impl#5
+impl	commonware_codec/t.varint/impl#2	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.cmp/t.PartialEq (P 0 U) (P 0 U))	(t core/t.ops/t.bit/t.Shl (P 0 U) (p usize))
+impl	commonware_codec/t.varint/impl#3	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.ops/t.bit/t.Shl (P 0 U) (p usize))
+impl	commonware_codec/t.varint/impl#4	(t commonware_codec/t.varint/t.sealed/t.UPrim (P 0 U))	(t core/t.clone/t.Clone (P 0 U))	(t commonware_codec/t.codec/t.FixedSize (P 0 U))	(t core/t.ops/t.bit/t.ShrAssign (P 0 U) (p usize))	(t core/t.ops/t.bit/t.BitOrAssign (P 0 U) (P 0 U))	(t core/t.cmp/t.PartialOrd (P 0 U) (P 0 U))	(t core/t.fmt/t.Debug (P 0 U))	(t core/t.ops/t.bit/t.Shl (P 0 U) (p usize))
+impl	commonware_codec/t.varint/impl#9
+impl	commonware_codec/t.varint/t.sealed/impl#1
+sized	commonware_codec.codec.Read.read_vec

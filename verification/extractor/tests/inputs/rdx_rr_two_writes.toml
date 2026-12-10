@@ -1,0 +1,2 @@
+cells = ["core::cell::RefCell | test", "core::cell::Ref | test", "core::cell::RefMut | test", "core::sync::atomic::* | test"]
+drop_models = ["core::cell::RefMut | test | destructors: core::cell::BorrowRefMut", "core::cell::Ref | test | destructors: core::cell::BorrowRef"]

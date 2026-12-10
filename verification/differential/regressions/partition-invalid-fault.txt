@@ -1,0 +1,29 @@
+# seed 6066 mode Edges
+# faults Config { open_rate: Some(0.3333333333333333), read_rate: Some(0.3333333333333333), write_rate: None, sync_rate: Some(0.3333333333333333), resize_rate: None, remove_rate: Some(0.125), scan_rate: Some(0.05) }
+run 0
+disk p0 x61 none
+disk p0 x62 none
+disk p0 x63 none
+disk p1 x61 none
+disk p1 x62 none
+disk p1 x63 none
+part p0 missing
+part p1 missing
+open 0 p.x x63 err injected
+dur p0 x61 none
+dur p0 x62 none
+dur p0 x63 none
+dur p1 x61 none
+dur p1 x62 none
+dur p1 x63 none
+crash
+run 1
+disk p0 x61 none
+disk p0 x62 none
+disk p0 x63 none
+disk p1 x61 none
+disk p1 x62 none
+disk p1 x63 none
+part p0 missing
+part p1 missing
+end

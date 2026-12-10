@@ -1,0 +1,231 @@
+# Targets that extract but whose Lean output does not build yet. extract.sh runs them last
+# and writes verification/extractor/survey, which lake does not build. Only their coverage
+# is used: COVERAGE.md shows it for the files named in extract.sh. Functions that do not
+# extract are listed under opaque with the error that stops them.
+
+[commonware_runtime]
+no_drop = [
+    "futures_util::future::future::shared::Shared | releases one reference to a ticket and its stored reply. Shared::drop removes the waker slot of the reference from the notifier under its mutex (futures-util-0.3.34 shared.rs:383-403). The last reference drops the ticket future or its output, which drops.rs follows through the output type | destructors: futures_util::future::future::shared::Shared",
+]
+imports = ["Commonware.Std.IterPinned", "Commonware.Std.IterMut", "Commonware.Std.FnState", "Commonware.Extracted.commonware_codec.Funs", "Commonware.Extracted.commonware_utils.Funs", "Commonware.Extracted.commonware_cryptography.Funs"]
+forwards = [
+    "core::convert::AsRef | impl AsRef<U> for &mut T is <T as AsRef<U>>::as_ref(*self) (core/src/convert/mod.rs)",
+]
+atomic_cells = [
+    "commonware_runtime::iobuf::* | the counting layer (Core/RawConcRep.lean) reads the counts and the owner pointer of the buffer types as plain cells",
+    "commonware_runtime::* | every other atomic of the survey is a cell of the world, declared only, as its cells list says",
+]
+memory = ["raw", "bytes", "arc", "weak"]
+roots = [
+    "commonware_runtime::utils::buffer::paged::page_size",
+    "commonware_runtime::utils::buffer::paged::physical_page",
+    "commonware_runtime::utils::buffer::paged::Slot::offset",
+    "commonware_runtime::utils::buffer::paged::Slot::other",
+    "commonware_runtime::utils::buffer::paged::ActiveChecksum::new",
+    "commonware_runtime::utils::buffer::paged::Checksum::new",
+    "commonware_runtime::utils::buffer::paged::Checksum::authoritative",
+    "commonware_runtime::utils::buffer::paged::Checksum::validate_page",
+    "commonware_runtime::utils::buffer::paged::Checksum::validate_slot",
+    "commonware_runtime::utils::buffer::paged::Checksum::other_slot_is_inert",
+    "commonware_runtime::utils::buffer::paged::Checksum::get_slot",
+    "commonware_runtime::utils::buffer::paged::Checksum::to_bytes",
+    "commonware_runtime::utils::buffer::paged::Checksum::slot_bytes",
+    "commonware_runtime::utils::buffer::paged::Checksum::slot_len_bytes",
+    "commonware_runtime::utils::buffer::paged::Checksum::Write",
+    "commonware_runtime::utils::buffer::paged::Checksum::Read",
+    "commonware_runtime::utils::buffer::paged::Checksum::FixedSize",
+    "commonware_runtime::utils::buffer::paged::validate_physical_page",
+    "commonware_runtime::utils::buffer::paged::get_page_with_checksum_from_blob",
+    "commonware_runtime::utils::buffer::paged::tip::*",
+    "commonware_runtime::utils::buffer::paged::sealed::*",
+    "commonware_runtime::utils::buffer::paged::view::*",
+    "commonware_runtime::utils::buffer::paged::writer::*",
+    "commonware_runtime::utils::buffer::paged::read::*",
+    "commonware_runtime::utils::buffer::paged::cache::*",
+    "commonware_runtime::utils::handle::*",
+    # Destructors of the buffer types. Every drop of a buffer, also inside the drop glue of a
+    # type that holds one and inside the OwnerDrops instance, runs the generated Drop::drop.
+    "commonware_runtime::iobuf::buf::IoBuf::Drop",
+    "commonware_runtime::iobuf::buf::IoBufMut::Drop",
+    "commonware_runtime::iobuf::owner::BytesOwner::Drop",
+    # Sets the readable length of an IoBufMut. Clients call it after writing through raw
+    # pointers, so its laws are stated over the generated body.
+    "commonware_runtime::iobuf::buf::IoBufMut::set_len",
+    # IoBuf to IoBufMut: the unique buffer is reused, a shared one is copied.
+    "commonware_runtime::iobuf::buf::IoBufMut::From_commonware_runtime_iobuf_buf_IoBuf",
+    # The chunk lists of bufs.rs whose operations the buffer laws state.
+    "commonware_runtime::iobuf::bufs::IoBufs::len",
+    "commonware_runtime::iobuf::bufs::IoBufs::is_empty",
+    "commonware_runtime::iobuf::bufs::IoBufs::append",
+    "commonware_runtime::iobuf::bufs::IoBufs::coalesce",
+    "commonware_runtime::iobuf::bufs::IoBufs::Default",
+    "commonware_runtime::iobuf::bufs::IoBufs::From_commonware_runtime_iobuf_buf_IoBuf",
+    "commonware_runtime::iobuf::bufs::IoBufs::From_commonware_runtime_iobuf_buf_IoBufMut",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::len",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::is_empty",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::coalesce",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::freeze",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::set_len",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::copy_from_slice",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::Default",
+    "commonware_runtime::iobuf::bufs::IoBufsMut::From_commonware_runtime_iobuf_buf_IoBufMut",
+]
+# An Arc that does not count is its content in Lean, so one whose content's drop runs code is
+# refused (extractor/src/arcs.rs uncounted) except in the items listed here.
+uncounted_arc_drops = [
+    "commonware_runtime::utils::buffer::paged::* | counted Arc model lands with arcmain: KNOWN DEFECT",
+    "commonware_runtime::utils::handle::* | counted Arc model lands with arcmain: KNOWN DEFECT",
+]
+# Data types whose destructor stays the uninterpreted one (extractor/src/drops.rs drop_impls).
+unknown_drops = [
+    "commonware_runtime::utils::supervision::Tree | the Drop impl of the supervision tree locks its parent and does not extract: the drop of a task guard runs it as an uninterpreted effect",
+]
+opaque = [
+    "commonware_runtime::Clock | runtime interface. Its provided method timeout is not extracted: its select drops a branch future whose drop is not known (select.rs)",
+    "commonware_runtime::Blob | storage interface, its meaning is the model in Commonware/Runtime",
+    "commonware_runtime::Blob::* | storage interface",
+    "commonware_runtime::Storage | storage interface, its meaning is the model in Commonware/Runtime",
+    "commonware_runtime::Storage::* | storage interface",
+    "commonware_runtime::utils::buffer::paged::read::ReplayBuf::Buf::try_copy_to_slice | blocked: self.chunk() on &mut self calls the blanket impl Buf for &mut T with a shared borrow of the mutable reference",
+    "commonware_runtime::utils::buffer::paged::view::split_read_ranges | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::find_unpublished* | blocked: Weak::upgrade of an Arc over Batch, which does not count here (arcs.rs): Batch goes under counted_arcs with the memory switch arc",
+    "commonware_runtime::utils::buffer::paged::view::map_misses | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::view::View::read_into_slots* | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::view::View::try_read_many_sync_into | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::view::View::try_read_ranges_sync_into | blocked: a vector of mutable slices",
+    "commonware_runtime::utils::buffer::paged::read::ReplayBuf::Buf::copy_to_bytes | blocked: a trait method that calls a provided method of its own impl, so its instance would need itself",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::append_full_pages | blocked: a bound fixes an associated type of a class that has methods (impl Iterator<Item = &IoBuf>)",
+    "commonware_runtime::utils::buffer::paged::read::PageReader::start_batch | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::append_owned | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::sync_shrunk_page | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::sync | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::shrink | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::start_sync | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::shrink_to_partial | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len_at_most | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Append::seal | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer::flush_internal | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open | blocked: calls Blob through the impl for Arc<B>, which this run does not count: Lean writes Arc<B> as B, so no instance can stand for that impl apart from the impls at B",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::new | blocked: the value under this lock or atomic cannot live in a cell of the world, which holds first-order data only: field cache of commonware_runtime::utils::buffer::paged::cache::Cache: commonware_utils::cach",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::fail | blocked: the value under this lock or atomic cannot live in a cell of the world, which holds first-order data only: field cache of commonware_runtime::utils::buffer::paged::cache::Cache: commonware_utils::cach",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::publish | blocked: the value under this lock or atomic cannot live in a cell of the world, which holds first-order data only: field cache of commonware_runtime::utils::buffer::paged::cache::Cache: commonware_utils::cach",
+    "commonware_runtime::utils::buffer::paged::cache::PageFetchGuard::Drop::drop | blocked: a hash map entry keeps a mutable borrow and its type has no Lends model",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_page_fault | blocked: a hash map entry keeps a mutable borrow and its type has no Lends model",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::register | blocked: a hash map entry keeps a mutable borrow and its type has no Lends model",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::new | blocked: field of unsupported type std::mem::MaybeUninit<[std::option::Option<std::collections::VecDeque<(usize, std::r",
+    "commonware_runtime::utils::buffer::paged::cache::Batch::read | blocked: mir_built was already stolen",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRead::complete | blocked: an awaited value keeps a mutable borrow inside its type: its effect on the borrowed place is not modelled",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRead::joining | blocked: call result std::vec::Vec<&mut [(u64, usize, &mut [u8])]> holds a mutable reference that borrows no argument",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRead::select | blocked: mutable reference inside a value: &mut [u8]",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRead::starting | blocked: mutable reference inside a value: &mut [(u64, usize, &mut [u8])]",
+    "commonware_runtime::utils::buffer::paged::cache::BatchRegistry::unregister_retired | blocked: unsupported type *const utils::buffer::paged::cache::Batch",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::cache_pages | generated by the run of targets.toml. This run imports no extracted crate, so the page cache has no Cell instance here",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_miss | blocked: conflicting mutable borrow: predecessors disagree on the borrowed place",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_misses | blocked: mutable reference inside a value: &mut [u8]",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_cached | generated by the run of targets.toml. This run imports no extracted crate, so the page cache has no Cell instance here",
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::read_cached_many | blocked: a call result that keeps mutable borrows alive must hold one reference into one argument",
+    "commonware_runtime::utils::buffer::paged::cache::PageFetchGuard::wait | blocked: unsupported definition of a mutable reference",
+    "commonware_runtime::utils::buffer::paged::cache::PageSource::wait | blocked: an awaited value keeps a mutable borrow inside its type: its effect on the borrowed place is not modelled",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::Stream::poll_next | blocked: a mutable reference is taken to a local that stands for a borrow",
+    "commonware_runtime::utils::buffer::paged::cache::Subscription::select | blocked: reads Vec::capacity of the joiners through a mutable reference, and the next call reads the same vector again",
+    "commonware_runtime::utils::buffer::paged::cache::copy_page | blocked: a reference to a value that keeps a mutable borrow is passed to a callee that could replace the value",
+    "commonware_runtime::utils::handle::AbortOnDrop::abort | blocked: unsupported definition of a mutable reference",
+    "commonware_runtime::utils::handle::AbortOnDrop::join | blocked: unsupported definition of a mutable reference",
+    "commonware_runtime::utils::handle::AbortOnDrop_Result::join_all | blocked: unsupported definition of a mutable reference",
+    "commonware_runtime::utils::handle::Completion::Future::poll | blocked: Future::poll outside the await shape: the body is not a coroutine",
+    "commonware_runtime::utils::handle::Handle::Future::poll | blocked: Future::poll outside the await shape: the body is not a coroutine",
+    "commonware_runtime::utils::handle::Handle::closed | blocked: a utils::handle::Handle<T> is made from a future that is not a ticket: its copies would each run the future (t",
+    "commonware_runtime::utils::handle::Handle::from_receiver | blocked: a utils::handle::Handle<T> is made from a future that is not a ticket (utils::abort::Abortable<utils::handle::Completion<T>>): its copies would each run the future (tickets in targets.toml)",
+    "commonware_runtime::utils::handle::Handle::from_future | blocked: unsupported cast PointerCoercion(Unsize, Implicit) from std::pin::Pin<std::boxed::Box<F>> to std::pin::Pin<std",
+    "commonware_runtime::utils::handle::Handle::init | blocked: trait object dyn std::any::Any + std::marker::Send is not erased and not a future",
+    "commonware_runtime::utils::handle::Handle::ready | blocked: a utils::handle::Handle<T> is made from a future that is not a ticket: its copies would each run the future (t",
+    "commonware_runtime::utils::handle::Handle::select | blocked: a closure that can be called more than once changes a variable it captured by value: its state between calls i",
+    "commonware_runtime::utils::handle::Panicked::interrupt | blocked: a call result that keeps mutable borrows alive must hold one reference into one argument",
+    "commonware_runtime::utils::handle::Panicked::try_take | blocked: trait object dyn std::any::Any + std::marker::Send is not erased and not a future",
+    "commonware_runtime::utils::handle::Panicker::Clone::clone | blocked: trait object dyn std::any::Any + std::marker::Send is not erased and not a future",
+    "commonware_runtime::utils::handle::Panicker::new | blocked: trait object dyn std::any::Any + std::marker::Send is not erased and not a future",
+    "commonware_runtime::utils::handle::Panicker::notify | blocked: trait object dyn std::any::Any + std::marker::Send is not erased and not a future",
+    "commonware_runtime::utils::handle::cell::FutureCell::Future::poll | blocked: call of unsafe function core::pin::Pin_RefT::map_unchecked_mut, which is not listed under unsafe_models",
+    "commonware_runtime::utils::handle::cell::FutureCell::new | blocked: type core::cell::UnsafeCell has state that can change behind a shared reference (core::cell::UnsafeCell): list",
+    "commonware_runtime::utils::supervision::Tree::abort | blocked: field of unsupported type std::mem::MaybeUninit<[std::sync::Arc<utils::supervision::Tree>; 1]>",
+    "commonware_runtime::utils::supervision::* | task supervision tree: a recursive type behind locks",
+    "commonware_runtime::utils::handle::*FutureCell* | blocked: spawn plumbing over a raw cell and a panic payload (dyn Any)",
+    "commonware_runtime::utils::handle::Panicker | blocked: holds a panic payload (dyn Any)",
+    "commonware_runtime::utils::handle::Panicker::* | blocked: holds a panic payload (dyn Any)",
+    "commonware_runtime::utils::handle::Panicked | blocked: holds a panic payload (dyn Any)",
+    "commonware_runtime::utils::handle::Panicked::* | blocked: holds a panic payload (dyn Any)",
+    "commonware_runtime::utils::handle::Panicker | blocked: holds a panic payload (dyn Any)",
+    "commonware_runtime::utils::handle::Panicker::* | blocked: holds a panic payload (dyn Any)",
+    "commonware_runtime::utils::handle::Panicked | blocked: holds a panic payload (dyn Any)",
+    "commonware_runtime::utils::handle::Panicked::* | blocked: holds a panic payload (dyn Any)",
+    "commonware_runtime::iobuf::bufs::advance_chunked_front | blocked: a value that keeps a mutable borrow is used in a way the extractor does not follow (bufs.rs:1457)",
+    "commonware_runtime::iobuf::bufs::advance_small_chunks | blocked: a value that keeps a mutable borrow is used in a way the extractor does not follow (bufs.rs:1485)",
+    "commonware_runtime::iobuf::bufs::copy_to_bytes_chunked | blocked: a value that keeps a mutable borrow is used in a way the extractor does not follow (bufs.rs:1422)",
+    "commonware_runtime::iobuf::bufs::copy_to_bytes_small_chunks | blocked: a value that keeps a mutable borrow is used in a way the extractor does not follow (bufs.rs:1389)",
+]
+# Futures whose await reads one reply that the world stores. A copy of such a future is as
+# good as the original, and a future of one of these types may only be made from another.
+tickets = [
+    "commonware_runtime::utils::handle::Handle | the reply of a task or of a started sync",
+    "futures_util::future::future::shared::Shared | shares the reply of the ticket it was made from",
+]
+# Types that hold state which can change behind a shared reference, each with the reason a
+# copy of its Lean value is still right. Any other such type is a hard error.
+cells = [
+    "commonware_runtime::utils::handle::* | declared only. A model must read the reply from the world",
+    "commonware_runtime::utils::buffer::paged::cache::* | declared only. A model must keep the page cache in the world",
+    "futures_util::future::future::shared::Shared | the model holds the future. Core stores its one reply in the world, and every copy reads that reply",
+    "lock_api::* | a lock is a handle to a cell in the world. Declared only until Core has the cell store",
+    "parking_lot::* | as lock_api",
+    "core::sync::atomic::* | an atomic is a handle to a cell in the world. Declared only",
+    "tokio::sync::* | channels and async locks. Declared only",
+    "futures_channel::* | channels. Declared only",
+    "futures_util::* | combinators with internal state. Declared only",
+    "futures_core::* | wakers. Declared only",
+    "commonware_runtime::utils::abort::* | abort handles share a flag. Declared only until Core has the cell store",
+    "core::cell::* | raw cells of the page cache. Declared only",
+    "commonware_runtime::utils::supervision::* | the task tree is behind a lock. Declared only",
+]
+# Types whose drop is a model of its own (Type.drop): a lock guard releases its lock there.
+drop_models = [
+    "lock_api::mutex::MutexGuard | the guard model of Std/Sync.lean: its Drop impl unlocks the mutex (lock_api-0.4.14), the model (Core/Sync.lean MutexGuard.drop) stores the value of the guard in the cell of the lock and unlocks it | destructors: lock_api::mutex::MutexGuard",
+    "lock_api::rwlock::RwLockReadGuard | the guard model of Std/Sync.lean: its Drop impl releases a shared lock (lock_api-0.4.14), the model (Core/Sync.lean ReadGuard.drop) releases the shared hold | destructors: lock_api::rwlock::RwLockReadGuard",
+    "lock_api::rwlock::RwLockWriteGuard | the guard model of Std/Sync.lean: its Drop impl releases the exclusive lock (lock_api-0.4.14), the model (Core/Sync.lean WriteGuard.drop) stores the value of the guard in the cell of the lock and releases it | destructors: lock_api::rwlock::RwLockWriteGuard",
+]
+# Types whose destructor is assumed to only release memory and drop its contents. This is a
+# stated assumption: a destructor that panics or has an effect would not be seen.
+quiet_drop = [
+    "commonware_codec::* | codec types hold values and buffers. A type with a Drop impl of its own or a field whose drop runs code is refused unless named on a line of its own",
+    "commonware_codec::error::Error | its Wrapped variant frees a Box<dyn Error + Send + Sync>. A payload that generated code boxes is checked to run no code at its drop (drops.rs error_payloads). Assumed: a payload made outside the extraction releases memory only | destructors: dyn core::error::Error",
+]
+erase = [
+    "tracing::* | observability: events and spans go to a subscriber, assumed to change no modelled state",
+    "tracing_core::* | observability, the core of tracing: assumed to change no modelled state",
+    "log::* | observability: tracing hands events to the log crate when no subscriber is set, assumed to change no modelled state",
+    "prometheus_client::* | metrics: counter and gauge updates, assumed to change no modelled state",
+    "commonware_runtime::telemetry::* | metrics and traces of the runtime, assumed to change no modelled state",
+]
+# As in targets.toml.
+# Listing a function here changes its generated code, and the proofs about it must then cover
+# the run with the event enabled.
+events = []
+# Erased callees that may take a value that is not inert: a type parameter, a trait object, state
+# that changes behind a shared reference, or a value whose drop runs code (erase.rs erased_args).
+erase_params = [
+    "tracing::field::debug | formats the value through its Debug impl, the only bound its signature puts on it: assumed to change no modelled state",
+    "tracing::field::display | formats the value through its Display impl, the only bound its signature puts on it: assumed to change no modelled state",
+]
+quiet_events = [
+    "commonware_runtime::utils::buffer::paged::cache::CacheRef::new | the debug! at cache.rs:665 reads page_size.get(), the value of a NonZeroU16: no panic, no effect",
+    "commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open* | the warn! at writer.rs:212 computes pages - 1 only after line 209 computed pages * (page_size + 12) - 12 without a panic, so pages >= 1 and it cannot underflow | panics: writer.rs: page = pages - 1",
+    "commonware_runtime::utils::buffer::paged::read::PageReader::fill* | the error! at read.rs:276 and :284 compute blob_page + page_idx with page_idx < pages. Invariant of PageReader, which the code keeps and does not check: physical_page_size = page_size + 12 >= 13 and physical_blob_size are fixed by new, and every batch in inflight was made by start_batch (the only push is in top_up), whose page count is <= (physical_blob_size - first_page * physical_page_size) / physical_page_size. fill takes a queued batch only when its first_page is blob_page, so the sum is below physical_blob_size / 13 and cannot overflow. In Lean the premises ReaderOk, blob_page <= maxPage and Env over the queued batches of wp_fill (Proofs/PagedReadFill.lean) carry it. widen of a usize cannot panic | panics: read.rs: self.blob_page + page_idx as u64, read.rs: self.blob_page + Widen::widen(page_idx)",
+]
+shared_heads = [
+    "<std::vec::Vec<T, A> as std::ops::Index<I>> | alloc's impl is Index::index(&**self, index): a Vec indexes as its slice, so it may share the instance of the impl for [T]",
+    "<std::vec::Vec<T, A> as std::ops::IndexMut<I>> | alloc's impl is IndexMut::index_mut(&mut **self, index): a Vec indexes as its slice, so it may share the instance of the impl for [T]",
+]
+# Erased traits whose trait objects erased calls may take (extractor/src/gate.rs).
+erased_objects = [
+    "tracing_core::field::Value | a field value of an event or span: an impl records the value into the visitor of a subscriber, through the Debug or Display impl of the value at most (tracing::field::debug, display), assumed to change no modelled state",
+    "log::Log | the logger that tracing hands events to when no subscriber is set: it is asked whether a level is enabled and handed records, assumed to change no modelled state",
+]

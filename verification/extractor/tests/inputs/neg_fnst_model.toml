@@ -1,0 +1,2 @@
+unwind_edges = ["neg_fnst_model::*"]
+sync_lent = ["neg_fnst_model::*"]
