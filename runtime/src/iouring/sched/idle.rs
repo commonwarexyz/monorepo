@@ -809,7 +809,7 @@ pub mod tests {
         engine::park::{Parker, tests::notifications},
         sched::{
             pool::{
-                BUSY_SHARE, KICK, Pool,
+                KICK, Pool,
                 tests::{pool, push, ready, task},
             },
             queue::CAPACITY,
@@ -1462,7 +1462,7 @@ pub mod tests {
         // Worker zero resumes with the claim's count, takes a share, and
         // returns the count before polling. The return is not the last.
         zero.finish_park();
-        pool.take(&mut r0, BUSY_SHARE).unwrap().discard();
+        pool.take(&mut r0).unwrap().discard();
         zero.leave_search();
         assert!(pool.idle().is_idle(1));
         assert!(!notified(&pool, 1));
@@ -1876,7 +1876,7 @@ mod loom_tests {
     use crate::iouring::{
         engine::park::Parker,
         sched::{
-            pool::{BUSY_SHARE, Pool, tests::pool},
+            pool::{Pool, tests::pool},
             task::{AfterPoll, Runnable, Task, tests::refs},
             tasks::Tasks,
         },
@@ -2304,11 +2304,10 @@ mod loom_tests {
     /// count.
     ///
     /// Worker zero holds one runnable of its own, and three wait in the global
-    /// queue. Worker one returns the count it kept from a steal. Worker
-    /// two, which holds a count from a search that found nothing, looks once
-    /// more, then takes, searches, parks and retries as the drive loop does.
-    /// Worker zero takes with a busy share of 1, as a worker at a global queue
-    /// interval of 1 does, polls what it took and takes again, then blocks as
+    /// queue. Worker one returns the count it kept from a steal. Worker two,
+    /// which holds a count from a search that found nothing, looks once more,
+    /// then takes, searches, parks and retries as the drive loop does. Worker
+    /// zero takes its share, polls what it took and takes again, then blocks as
     /// in a long poll until a runnable has run elsewhere. Its first take queues
     /// one runnable behind its own without a kick, and its second can empty the
     /// global queue, so the return's check sees that backlog only by reading
@@ -2375,7 +2374,7 @@ mod loom_tests {
                     while runs.total() < runs.each.len() {
                         let seen = parker.observe();
 
-                        if let Some(runnable) = pool.take(&mut ready, BUSY_SHARE) {
+                        if let Some(runnable) = pool.take(&mut ready) {
                             searcher.leave_search();
                             run_one(&pool, &set, runnable, &runs);
                             run_queued(&pool, &set, &mut ready, &runs);
@@ -2399,12 +2398,12 @@ mod loom_tests {
 
             // The owner waits for one run elsewhere beyond its own.
             let mut needed = 1;
-            if let Some(runnable) = pool.take(&mut owner, 1) {
+            if let Some(runnable) = pool.take(&mut owner) {
                 run_one(&pool, &set, runnable, &runs);
                 needed += 1;
             }
 
-            let second = pool.take(&mut owner, 1);
+            let second = pool.take(&mut owner);
             runs.wait(needed);
 
             if let Some(runnable) = second {
