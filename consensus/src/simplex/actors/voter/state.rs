@@ -550,11 +550,11 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if view != self.view {
             return None;
         }
-        let (is_retry, leader) = {
+        let (is_retry, nullify, leader) = {
             let round = self.create_round(view);
-            (round.construct_nullify()?, round.leader().cloned())
+            let (is_retry, nullify) = round.construct_nullify()?;
+            (is_retry, nullify, round.leader().cloned())
         };
-        let nullify = Nullify::sign::<D>(&self.scheme, Rnd::new(self.epoch, view))?;
         self.nullify_views.insert(view);
         if !is_retry && let Some(leader) = leader {
             self.timeouts
@@ -10270,6 +10270,77 @@ mod tests {
             // Leader of view 4 may differ since it's a new term (depends on election).
             // Just verify the leader is set.
             assert!(state.leader_index(View::new(4)).is_some());
+        });
+    }
+
+    #[test]
+    fn post_restart_nullify_retry_reuses_replayed_signature_without_burning_slot() {
+        use crate::simplex::scheme::wots_c;
+        use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+        use commonware_utils::TestRng;
+
+        let runtime = deterministic::Runner::default();
+        runtime.start(|context| async move {
+            let namespace = b"ns".to_vec();
+            let mut rng_before = TestRng::new(42);
+            let Fixture {
+                schemes: schemes_before,
+                ..
+            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
+                &mut rng_before,
+                &namespace,
+                4,
+            );
+
+            // Rebuild the exact same validator key material with fresh signer state
+            // (empty retry cache) to simulate a crash and process restart.
+            let mut rng_after = TestRng::new(42);
+            let Fixture {
+                schemes: schemes_after,
+                ..
+            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng_after, &namespace, 4);
+
+            let make_cfg = |scheme: wots_c::Scheme<_, WotsCBlake3W16, Epoch2p4Roots2>| Config {
+                elector: round_robin(&scheme),
+                skip_budget: scheme.participants().len() as u64,
+                scheme,
+                epoch: Epoch::new(1),
+                view_retention: ViewDelta::new(20),
+                leader_timeout: Duration::from_secs(1),
+                certification_timeout: Duration::from_secs(2),
+                timeout_retry: Duration::from_secs(3),
+            };
+
+            let mut before = State::<_, _, _, Sha256Digest>::new(
+                context.child("before"),
+                make_cfg(schemes_before[0].clone()),
+            );
+            before.set_genesis(test_genesis());
+
+            let view = before.current_view();
+            let (is_retry, first_nullify) = before
+                .construct_nullify(view, TimeoutReason::LeaderTimeout)
+                .expect("first nullify should succeed");
+            assert!(!is_retry);
+            assert_eq!(schemes_before[0].next_slot(), Some(1));
+
+            // Restart into a fresh State + fresh WOTS+C signer and replay the journaled nullify.
+            let mut after = State::<_, _, _, Sha256Digest>::new(
+                context.child("after"),
+                make_cfg(schemes_after[0].clone()),
+            );
+            after.set_genesis(test_genesis());
+            after.replay(&Artifact::Nullify(first_nullify.clone()));
+            assert_eq!(schemes_after[0].next_slot(), Some(1));
+
+            // Post-restart timeout retry must return the exact replayed nullify bytes
+            // and consume zero additional WOTS+C slots.
+            let (is_retry_after, retry_nullify) = after
+                .construct_nullify(view, TimeoutReason::Retry)
+                .expect("post-restart retry nullify should succeed");
+            assert!(is_retry_after);
+            assert_eq!(retry_nullify, first_nullify);
+            assert_eq!(schemes_after[0].next_slot(), Some(1));
         });
     }
 }
