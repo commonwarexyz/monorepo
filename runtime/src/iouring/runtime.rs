@@ -235,7 +235,7 @@ use super::{
         tasks::Tasks,
         timers::Sleep,
     },
-    spinner::{Config as SpinnerConfig, Spinner},
+    spinner::{Calibration, Config as SpinnerConfig, Spinner},
     wheel::MAX_TIMEOUT,
 };
 #[cfg(feature = "external")]
@@ -783,6 +783,10 @@ pub struct Shared {
     storage: MeteredStorage<Storage>,
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,
+    /// Rate of the idle spin condition, measured by the first worker that
+    /// drives a root with spinning enabled and reused by every later worker of
+    /// the runner, dedicated ones included.
+    spin_calibration: Calibration,
 }
 
 /// Task and runtime ownership transferred to a dedicated worker's thread.
@@ -1689,9 +1693,12 @@ impl Worker {
         // and returns a held search count before the caller destroys the root.
         let mut searcher = index.map(|index| shared.pool.searcher(index));
 
-        // Calibrate with the spin's own condition: a spin ends once any
-        // notification moves the worker's word.
-        let mut spinner = Spinner::new(&spinner_cfg, || self.parker.moved(self.seen_seq));
+        // With spinning enabled, the runner's first worker to get here
+        // calibrates with the spin's own condition: a spin ends once any
+        // notification moves the worker's word. Later workers reuse its rate.
+        let mut spinner = Spinner::new(&spinner_cfg, &shared.spin_calibration, || {
+            self.parker.moved(self.seen_seq)
+        });
         let max_spin =
             Duration::from_micros(spinner_cfg.max_budget_us.try_into().unwrap_or(u64::MAX));
 
@@ -2251,6 +2258,7 @@ impl crate::Runner for Runner {
             tasks: Tasks::new(workers),
             storage,
             network,
+            spin_calibration: Calibration::default(),
         });
 
         let label = Label::root();

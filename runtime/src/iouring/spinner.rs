@@ -20,15 +20,25 @@
 //! near-miss cost is higher. The floor decays gently on misses (1/16 per miss)
 //! so it doesn't stay pinned after a workload shift.
 //!
-//! A one-time calibration at construction converts user-facing microsecond
-//! configuration into iteration counts. The caller provides a probe function
-//! with the same cost profile as the real spin condition so calibration
-//! accounts for per-iteration condition overhead.
+//! A calibration converts user-facing microsecond configuration into iteration
+//! counts. Enabled spinners that share a [`Calibration`] use the rate that the
+//! first of them measures, so a runner calibrates at most once however many
+//! workers it starts. The caller provides a probe function with the same cost
+//! profile as the real spin condition so calibration accounts for
+//! per-iteration condition overhead. The measurement keeps the fastest of a
+//! few rounds, so a thread preempted during one round does not shorten every
+//! sharer's spins.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
-/// Number of iterations used by the calibration loop.
-const CALIBRATION_ITERATIONS: usize = 100_000;
+/// Number of iterations in each round of the calibration loop.
+const CALIBRATION_ROUND_ITERATIONS: usize = 25_000;
+
+/// Number of rounds of the calibration loop. The fastest gives the rate.
+const CALIBRATION_ROUNDS: usize = 4;
 
 /// Spinner configuration. Values are in microseconds.
 #[derive(Clone, Debug)]
@@ -68,6 +78,23 @@ impl Default for Config {
     }
 }
 
+/// Iterations per microsecond of a spin condition, measured by the first
+/// enabled spinner and reused by every later one that shares it.
+///
+/// The rate comes from the fastest round on the measuring thread, so a spin on
+/// a slower or busier core lasts longer than its configured microseconds,
+/// still bounded by its iteration count.
+#[derive(Default)]
+pub struct Calibration(OnceLock<usize>);
+
+impl Calibration {
+    /// Return the shared rate, measuring it with `probe` if no spinner has.
+    /// A concurrent caller waits for the measurement in progress.
+    fn rate(&self, probe: impl Fn() -> bool) -> usize {
+        *self.0.get_or_init(|| calibrate(probe))
+    }
+}
+
 /// Adaptive spin budget controller.
 ///
 /// Call [`Spinner::spin`] with a condition to busy-wait up to the current
@@ -94,12 +121,14 @@ pub struct Spinner {
 }
 
 impl Spinner {
-    /// Create a new spinner. Runs a one-time calibration loop using `probe`
-    /// to measure the per-iteration cost of the real spin condition. The probe
+    /// Create a new spinner. An enabled spinner uses the rate of
+    /// `calibration`, and the first one to share it runs the calibration loop
+    /// with `probe` to measure the per-iteration cost of the real spin
+    /// condition. A disabled spinner leaves `calibration` untouched. The probe
     /// should have the same cost as the condition passed to [`Spinner::spin`].
     ///
     /// Panics if `budget_us > max_budget_us`.
-    pub fn new(cfg: &Config, probe: impl Fn() -> bool) -> Self {
+    pub fn new(cfg: &Config, calibration: &Calibration, probe: impl Fn() -> bool) -> Self {
         assert!(
             cfg.budget_us <= cfg.max_budget_us,
             "spinner budget_us ({}) must not exceed max_budget_us ({})",
@@ -111,7 +140,7 @@ impl Spinner {
         let iters_per_us = if cfg.budget_us == 0 {
             0
         } else {
-            calibrate(probe)
+            calibration.rate(probe)
         };
         let min_budget = cfg.budget_us.saturating_mul(iters_per_us);
         Self {
@@ -182,20 +211,35 @@ impl Spinner {
 }
 
 /// Measure iterations per microsecond by running `probe` + `spin_loop()`
-/// in a tight loop. The probe should match the real spin condition's cost.
+/// in a tight loop, keeping the fastest round. The probe should match the
+/// real spin condition's cost. The rate is at least one, so an enabled
+/// spinner keeps spinning on a thread that ran every round slowly.
 fn calibrate(probe: impl Fn() -> bool) -> usize {
-    let start = Instant::now();
-    for _ in 0..CALIBRATION_ITERATIONS {
-        std::hint::black_box(probe());
-        core::hint::spin_loop();
+    (0..CALIBRATION_ROUNDS)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..CALIBRATION_ROUND_ITERATIONS {
+                std::hint::black_box(probe());
+                core::hint::spin_loop();
+            }
+            let elapsed_ns = start.elapsed().as_nanos().max(1);
+            (CALIBRATION_ROUND_ITERATIONS as u128 * 1_000 / elapsed_ns) as usize
+        })
+        .fold(1, usize::max)
+}
+
+#[cfg(test)]
+impl Calibration {
+    /// The rate, if an enabled spinner has measured it.
+    pub(crate) fn measured(&self) -> Option<usize> {
+        self.0.get().copied()
     }
-    let elapsed_us = start.elapsed().as_micros() as usize;
-    CALIBRATION_ITERATIONS / elapsed_us.max(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, thread};
 
     fn cfg() -> Config {
         Config {
@@ -205,26 +249,65 @@ mod tests {
         }
     }
 
+    /// A spinner with `cfg` and a calibration of its own.
+    fn spinner() -> Spinner {
+        Spinner::new(&cfg(), &Calibration::default(), || false)
+    }
+
     #[test]
     fn test_calibration_returns_nonzero() {
         assert!(calibrate(|| false) > 0);
     }
 
     #[test]
+    fn test_calibration_ignores_a_stalled_round() {
+        // Stall the first round for longer than the whole loop takes, as a
+        // preemption would.
+        let probes = Cell::new(0);
+        let stalled = calibrate(|| {
+            if probes.get() == 0 {
+                thread::sleep(Duration::from_millis(200));
+            }
+            probes.set(probes.get() + 1);
+            false
+        });
+        let undisturbed = calibrate(|| false);
+        assert!(stalled * 2 >= undisturbed);
+    }
+
+    #[test]
+    fn test_spinners_share_one_calibration() {
+        let calibration = Calibration::default();
+        let probes = Cell::new(0);
+        let probe = || {
+            probes.set(probes.get() + 1);
+            false
+        };
+
+        // Only the first spinner runs the calibration loop.
+        let iterations = CALIBRATION_ROUNDS * CALIBRATION_ROUND_ITERATIONS;
+        let first = Spinner::new(&cfg(), &calibration, probe);
+        assert_eq!(probes.get(), iterations);
+        let second = Spinner::new(&cfg(), &calibration, probe);
+        assert_eq!(probes.get(), iterations);
+        assert_eq!(first.iters_per_us, second.iters_per_us);
+    }
+
+    #[test]
     fn test_spin_immediate_hit() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         assert!(s.spin(|| true));
     }
 
     #[test]
     fn test_spin_miss() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         assert!(!s.spin(|| false));
     }
 
     #[test]
     fn test_spin_delayed_hit() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         let mut count = 0usize;
         let hit = s.spin(|| {
             count += 1;
@@ -236,7 +319,7 @@ mod tests {
 
     #[test]
     fn test_hit_grows_budget() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         let initial = s.budget;
         s.spin(|| true);
         assert!(s.budget > initial);
@@ -244,7 +327,7 @@ mod tests {
 
     #[test]
     fn test_miss_shrinks_budget() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         s.spin(|| true);
         let after_hit = s.budget;
         s.spin(|| false);
@@ -253,7 +336,7 @@ mod tests {
 
     #[test]
     fn test_budget_does_not_go_below_min() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         for _ in 0..1000 {
             s.spin(|| false);
         }
@@ -262,7 +345,7 @@ mod tests {
 
     #[test]
     fn test_budget_does_not_exceed_max() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         for _ in 0..1000 {
             s.spin(|| true);
         }
@@ -271,7 +354,7 @@ mod tests {
 
     #[test]
     fn test_quick_wake_grows_budget_and_floor() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         assert_eq!(s.near_miss_floor, s.min_budget);
         let before = s.near_miss_floor;
         // Large quick-wake sample pushes the floor above min_budget.
@@ -281,7 +364,7 @@ mod tests {
 
     #[test]
     fn test_slow_block_does_not_grow() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         let before = s.budget;
         s.on_wake(Duration::from_nanos(100_000));
         assert_eq!(s.budget, before);
@@ -289,7 +372,7 @@ mod tests {
 
     #[test]
     fn test_near_miss_floor_decays_on_miss() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         s.on_wake(Duration::from_nanos(10_000));
         let floor_after_wake = s.near_miss_floor;
         assert!(floor_after_wake > 0);
@@ -301,7 +384,7 @@ mod tests {
 
     #[test]
     fn test_near_miss_floor_clamped_to_max() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         s.on_wake(Duration::from_nanos(40_000));
         assert!(s.near_miss_floor <= s.max_budget);
     }
@@ -315,15 +398,22 @@ mod tests {
                 max_budget_us: 50,
                 quick_wake_us: 50,
             },
+            &Calibration::default(),
             || false,
         );
     }
 
     #[test]
     fn test_disabled_spinner() {
-        let mut s = Spinner::new(&Config::disabled(), || {
+        let calibration = Calibration::default();
+        let mut s = Spinner::new(&Config::disabled(), &calibration, || {
             panic!("disabled spinning must skip calibration")
         });
         assert!(!s.spin(|| true));
+
+        // The first enabled spinner measures the rate.
+        assert!(calibration.measured().is_none());
+        let enabled = Spinner::new(&cfg(), &calibration, || false);
+        assert_eq!(calibration.measured(), Some(enabled.iters_per_us));
     }
 }
