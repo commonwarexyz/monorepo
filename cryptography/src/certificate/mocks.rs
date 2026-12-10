@@ -452,7 +452,7 @@ where
         S: Scheme<Signature = U64>,
         I: Iterator<Item = &'a Attestation<S>>,
     {
-        list_signatures(self.participants.len(), attestations).map_err(Self::assembly_error)
+        list_signatures(&self.participants, attestations).map_err(Self::assembly_error)
     }
 
     /// Verifies attestations and aggregates over any subjects one-by-one against the ledger, and
@@ -470,21 +470,17 @@ where
         items
             .iter()
             .map(|item| {
-                stage_listed(
-                    self.participants.len(),
-                    item,
-                    |signer, subject, signature| {
-                        self.participants.key(signer).is_some()
-                            && inner
-                                .signatures
-                                .by_signer
-                                .get(&signer)
-                                .and_then(|entries| entries.by.get(&u64::from(signature)))
-                                .is_some_and(|stored| {
-                                    stored == &SignedSubject::new(subject.clone(), &self.namespace)
-                                })
-                    },
-                ) || Self::invalid("aggregate item invalid")
+                stage_listed(&self.participants, item, |signer, subject, signature| {
+                    self.participants.key(signer).is_some()
+                        && inner
+                            .signatures
+                            .by_signer
+                            .get(&signer)
+                            .and_then(|entries| entries.by.get(&u64::from(signature)))
+                            .is_some_and(|stored| {
+                                stored == &SignedSubject::new(subject.clone(), &self.namespace)
+                            })
+                }) || Self::invalid("aggregate item invalid")
             })
             .collect()
     }
@@ -1524,7 +1520,7 @@ mod tests {
     mod aggregator {
         use crate::{
             certificate::{
-                Aggregator as _, Attestation, Scheme as _, Term,
+                Aggregator, Attestation, Item, Scheme as _, Term,
                 aggregator_tests::{Suite, malformed},
             },
             ed25519::PublicKey,
@@ -1618,18 +1614,28 @@ mod tests {
                 })
                 .collect();
             let verifier = &fixture.verifier;
+            let verify =
+                |rng: &mut _,
+                 terms: &[Term<'_, Scheme<PublicKey>, Sha256Digest>],
+                 aggregate: &<Scheme<PublicKey> as Aggregator>::Aggregate| {
+                    verifier.verify_aggregates(
+                        rng,
+                        &[Item::Aggregate { terms, aggregate }],
+                        &Sequential,
+                    )[0]
+                };
             let aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
-            assert!(verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+            assert!(verify(&mut rng, &terms, &aggregate));
 
             let mut unrecorded = aggregate.clone();
             unrecorded[1] = U64::new(u64::MAX).into();
-            assert!(!verifier.verify_aggregate(&mut rng, &terms, &unrecorded, &Sequential));
+            assert!(!verify(&mut rng, &terms, &unrecorded));
             let mut bad = aggregate;
             bad[1] = malformed::<Scheme<PublicKey>>();
-            assert!(!verifier.verify_aggregate(&mut rng, &terms, &bad, &Sequential));
+            assert!(!verify(&mut rng, &terms, &bad));
             terms[1].known = Some(&attestations[1]);
-            assert!(!verifier.verify_aggregate(&mut rng, &terms, &bad, &Sequential));
-            assert!(!verifier.verify_aggregate(&mut rng, &terms, &unrecorded, &Sequential));
+            assert!(!verify(&mut rng, &terms, &bad));
+            assert!(!verify(&mut rng, &terms, &unrecorded));
         }
 
         /// Another signer's recorded signature over the same subject does not verify for a term.
@@ -1651,7 +1657,17 @@ mod tests {
                     signature: second.signature,
                 }])
                 .unwrap();
-            assert!(!verifier.verify_aggregate(&mut rng, &terms, &swapped, &Sequential));
+            assert_eq!(
+                verifier.verify_aggregates(
+                    &mut rng,
+                    &[Item::Aggregate {
+                        terms: &terms,
+                        aggregate: &swapped,
+                    }],
+                    &Sequential,
+                ),
+                vec![false]
+            );
         }
 
         #[test]
@@ -1680,9 +1696,14 @@ mod tests {
                 subject: subject(1),
                 known: None,
             }];
-            let _ = fixture
-                .verifier
-                .verify_aggregate(&mut rng, &terms, &aggregate, &Sequential);
+            let _ = fixture.verifier.verify_aggregates(
+                &mut rng,
+                &[Item::Aggregate {
+                    terms: &terms,
+                    aggregate: &aggregate,
+                }],
+                &Sequential,
+            );
         }
     }
 }

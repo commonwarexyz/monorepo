@@ -96,14 +96,9 @@ where
     }
 
     fn verify_one(&self, terms: &[Term<'_, S, D>], aggregate: &S::Aggregate) -> bool {
-        let verdict =
-            self.verifier
-                .verify_aggregate(&mut test_rng(), terms, aggregate, &Sequential);
-        assert_eq!(
-            self.verify(&[Item::Aggregate { terms, aggregate }], &Sequential),
-            vec![verdict]
-        );
-        verdict
+        let verdicts = self.verify(&[Item::Aggregate { terms, aggregate }], &Sequential);
+        assert_eq!(verdicts.len(), 1);
+        verdicts[0]
     }
 
     /// Aggregates over every signer, over one signer, and verified by a signer all pass.
@@ -112,7 +107,17 @@ where
         let terms = self.terms(&attestations);
         let aggregate = self.aggregate(&attestations);
         assert!(self.verify_one(&terms, &aggregate));
-        assert!(self.schemes[0].verify_aggregate(&mut test_rng(), &terms, &aggregate, &Sequential));
+        assert_eq!(
+            self.schemes[0].verify_aggregates(
+                &mut test_rng(),
+                &[Item::Aggregate {
+                    terms: &terms,
+                    aggregate: &aggregate,
+                }],
+                &Sequential,
+            ),
+            vec![true]
+        );
 
         let single = self.aggregate(&attestations[1..2]);
         assert!(self.verify_one(&terms[1..2], &single));

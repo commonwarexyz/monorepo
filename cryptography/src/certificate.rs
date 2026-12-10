@@ -78,12 +78,12 @@ use crate::{Digest, PublicKey};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
-#[commonware_macros::stability(ALPHA)]
-use commonware_codec::RangeCfg;
 use commonware_codec::{
     Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read,
     ReadExt, Write, types::lazy::Lazy, util::max_items_size,
 };
+#[commonware_macros::stability(ALPHA)]
+use commonware_codec::{RangeCfg, varint::UInt};
 use commonware_parallel::Strategy;
 use commonware_utils::{Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set};
 use core::{fmt::Debug, hash::Hash};
@@ -740,7 +740,7 @@ impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
 /// use bytes::Bytes;
 /// use commonware_cryptography::{
 ///     Signer as _,
-///     certificate::{Aggregator as _, Scheme as _, Subject, Term},
+///     certificate::{Aggregator as _, Item, Scheme as _, Subject, Term},
 ///     ed25519, impl_certificate_ed25519,
 ///     sha256::Digest,
 /// };
@@ -793,7 +793,17 @@ impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
 ///     })
 ///     .collect();
 /// let verifier = Scheme::verifier(b"votes", participants);
-/// assert!(verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+/// assert_eq!(
+///     verifier.verify_aggregates(
+///         &mut rng,
+///         &[Item::Aggregate {
+///             terms: &terms,
+///             aggregate: &aggregate,
+///         }],
+///         &Sequential,
+///     ),
+///     vec![true]
+/// );
 /// ```
 #[commonware_macros::stability(ALPHA)]
 pub trait Aggregator: Scheme {
@@ -831,21 +841,6 @@ pub trait Aggregator: Scheme {
         R: CryptoRng,
         D: Digest;
 
-    /// Verifies one aggregate over `terms`, as [`Self::verify_aggregates`] would.
-    fn verify_aggregate<R, D>(
-        &self,
-        rng: &mut R,
-        terms: &[Term<'_, Self, D>],
-        aggregate: &Self::Aggregate,
-        strategy: &impl Strategy,
-    ) -> bool
-    where
-        R: CryptoRng,
-        D: Digest,
-    {
-        self.verify_aggregates(rng, &[Item::Aggregate { terms, aggregate }], strategy)[0]
-    }
-
     /// Returns an upper bound on the encoded size of an aggregate over at most `terms` terms that
     /// decodes under [`Self::aggregate_codec_config`].
     fn max_aggregate_size(terms: u32) -> usize;
@@ -854,30 +849,27 @@ pub trait Aggregator: Scheme {
     fn aggregate_codec_config(terms: u32) -> <Self::Aggregate as Read>::Cfg;
 }
 
-/// Returns whether `terms` is non-empty and names distinct members of a set of `participants`.
+/// Returns whether `terms` is non-empty and names distinct members of `participants`.
 #[commonware_macros::stability(ALPHA)]
-pub(crate) fn distinct_terms<S: Scheme, D: Digest>(
-    participants: usize,
+pub(crate) fn distinct_terms<P, S: Scheme, D: Digest>(
+    participants: &Set<P>,
     terms: &[Term<'_, S, D>],
 ) -> bool {
     !terms.is_empty()
-        && u32::try_from(participants).is_ok_and(|participants| {
-            Signers::new(participants, terms.iter().map(|term| term.signer)).is_ok()
-        })
+        && Signers::try_from((participants, terms.iter().map(|term| term.signer))).is_ok()
 }
 
 /// Combines attestations into a list of their signatures in input order.
 #[commonware_macros::stability(ALPHA)]
-pub(crate) fn list_signatures<'a, S, I>(
-    participants: usize,
+pub(crate) fn list_signatures<'a, P, S, I>(
+    participants: &Set<P>,
     attestations: NonEmpty<I>,
 ) -> Result<Vec<Lazy<S::Signature>>, AssemblyError>
 where
     S: Scheme,
     I: Iterator<Item = &'a Attestation<S>>,
 {
-    let participants = u32::try_from(participants).expect("participant count exceeds u32::MAX");
-    let mut signers = Signers::new(participants, core::iter::empty())?;
+    let mut signers = Signers::try_from((participants, core::iter::empty()))?;
     let attestations = attestations.into_iter();
     let mut signatures = Vec::with_capacity(attestations.size_hint().0);
     for attestation in attestations {
@@ -898,8 +890,8 @@ where
 /// returns `false` if the signer is unknown. Returns `false`, possibly after staging some
 /// signatures, if the item is structurally invalid.
 #[commonware_macros::stability(ALPHA)]
-pub(crate) fn stage_listed<'r, 'a, S, D>(
-    participants: usize,
+pub(crate) fn stage_listed<'r, 'a, P, S, D>(
+    participants: &Set<P>,
     item: &'r Item<'_, 'a, S, D>,
     mut stage: impl FnMut(Participant, &'r S::Subject<'a, D>, &'r S::Signature) -> bool,
 ) -> bool
@@ -939,10 +931,13 @@ where
 }
 
 /// Returns the upper bound on the encoded size of a list of at most `terms` signatures of
-/// `signature_size` bytes.
+/// `signature_size` bytes, saturating at [`usize::MAX`] if unrepresentable.
 #[commonware_macros::stability(ALPHA)]
 pub(crate) fn max_listed_size(terms: u32, signature_size: usize) -> usize {
-    max_items_size(Widen::widen(terms), signature_size)
+    Widen::widen(terms)
+        .checked_mul(signature_size)
+        .and_then(|bytes| bytes.checked_add(UInt::<u32>::MAX_ENCODE_SIZE))
+        .unwrap_or(usize::MAX)
 }
 
 /// Returns the configuration that decodes a list of at most `terms` signatures.
@@ -2552,6 +2547,23 @@ mod tests {
                 vec![Participant::new(2), Participant::new(3)],
             ]
         );
+    }
+
+    #[test]
+    fn test_max_listed_size() {
+        let prefix = UInt::<u32>::MAX_ENCODE_SIZE;
+        assert_eq!(max_listed_size(0, 64), prefix);
+        assert_eq!(max_listed_size(10, 64), 10 * 64 + prefix);
+
+        // Multiplication overflow saturates at usize::MAX.
+        assert_eq!(max_listed_size(u32::MAX, usize::MAX / 2), usize::MAX);
+        assert_eq!(max_listed_size(2, (usize::MAX / 2) + 1), usize::MAX);
+
+        // Addition overflow from the length prefix saturates at usize::MAX.
+        let exact_max = usize::MAX - prefix;
+        assert_eq!(max_listed_size(1, exact_max), usize::MAX);
+        assert_eq!(max_listed_size(1, exact_max + 1), usize::MAX);
+        assert_eq!(max_listed_size(1, usize::MAX), usize::MAX);
     }
 
     #[cfg(feature = "arbitrary")]

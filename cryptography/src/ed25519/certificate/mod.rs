@@ -352,7 +352,7 @@ impl<N: Namespace> Generic<N> {
         S: Scheme<Signature = Ed25519Signature>,
         I: Iterator<Item = &'a Attestation<S>>,
     {
-        list_signatures(self.participants.len(), attestations)
+        list_signatures(&self.participants, attestations)
     }
 
     /// Verifies attestations and aggregates over any subjects with one batch, bisecting over
@@ -381,18 +381,14 @@ impl<N: Namespace> Generic<N> {
         let mut offsets = vec![0];
         for (position, item) in items.iter().enumerate() {
             let staged = (messages.len(), entries.len());
-            let valid = stage_listed(
-                self.participants.len(),
-                item,
-                |signer, subject, signature| {
-                    let Some(public_key) = self.participants.key(signer) else {
-                        return false;
-                    };
-                    entries.push((messages.len(), public_key, signature));
-                    messages.push((subject.namespace(&self.namespace), subject.message()));
-                    true
-                },
-            );
+            let valid = stage_listed(&self.participants, item, |signer, subject, signature| {
+                let Some(public_key) = self.participants.key(signer) else {
+                    return false;
+                };
+                entries.push((messages.len(), public_key, signature));
+                messages.push((subject.namespace(&self.namespace), subject.message()));
+                true
+            });
             if !valid {
                 messages.truncate(staged.0);
                 entries.truncate(staged.1);
@@ -1904,12 +1900,17 @@ mod tests {
             })
             .collect();
         let mut aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
-        assert!(verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+        let verify = |rng: &mut _,
+                      terms: &[Term<'_, Scheme, Sha256Digest>],
+                      aggregate: &<Scheme as Aggregator>::Aggregate| {
+            verifier.verify_aggregates(rng, &[Item::Aggregate { terms, aggregate }], &Sequential)[0]
+        };
+        assert!(verify(&mut rng, &terms, &aggregate));
 
         aggregate[1] = malformed::<Scheme>();
-        assert!(!verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+        assert!(!verify(&mut rng, &terms, &aggregate));
         terms[1].known = Some(&attestations[1]);
-        assert!(!verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+        assert!(!verify(&mut rng, &terms, &aggregate));
     }
 
     #[cfg(feature = "arbitrary")]
