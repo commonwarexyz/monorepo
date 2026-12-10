@@ -33,10 +33,11 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 
 /// Flat static-dispatch multi-era verifier generated over all three schemes.
 pub mod multi_scheme {
-    use super::{Bls, FnDsa, MlDsa};
-    use commonware_consensus::impl_simplex_multi;
+    use super::{Bls, Epoch, FnDsa, MlDsa};
+    use commonware_cryptography::impl_certificate_multi;
 
-    impl_simplex_multi!(
+    impl_certificate_multi!(
+        Epoch;
         Classical => Bls,
         MlDsa => MlDsa,
         FnDsa => FnDsa,

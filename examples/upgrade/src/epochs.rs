@@ -17,7 +17,8 @@
 //! names epochs one at a time as the [orchestrator](crate::orchestrator) moves it ahead.
 
 use crate::types::Era;
-use commonware_consensus::{simplex::scheme::multi, types::Epoch};
+use commonware_consensus::types::Epoch;
+use commonware_cryptography::certificate::multi;
 use commonware_storage::{
     Context,
     metadata::{self, Metadata},
@@ -27,7 +28,7 @@ use commonware_utils::sequence::U64;
 /// Names the era of each epoch the node enters, on disk and in the schedule marshal reads.
 pub struct Epochs<E: Context> {
     /// Era of each named epoch. Clones share it with the provider marshal verifies with.
-    schedule: multi::Schedule<Era>,
+    schedule: multi::Schedule<Epoch, Era>,
 
     /// Encoded era of each entered epoch. Empty while a write is in flight.
     store: Option<Metadata<E, U64, u8>>,
@@ -59,7 +60,7 @@ impl<E: Context> Epochs<E> {
 
     /// Returns the schedule marshal verifies and decodes certificates with. Clones share their
     /// entries, so it includes every epoch named later.
-    pub fn schedule(&self) -> multi::Schedule<Era> {
+    pub fn schedule(&self) -> multi::Schedule<Epoch, Era> {
         self.schedule.clone()
     }
 

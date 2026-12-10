@@ -7,7 +7,7 @@ use crate::{
     },
     types::{Bls, FnDsa, MlDsa, Provider, PublicKey, multi_scheme},
 };
-use commonware_consensus::simplex::scheme::multi as simplex_multi;
+use commonware_consensus::types::Epoch;
 use commonware_cryptography::{
     ChaCha20Poly1305, Signer as _,
     bls12381::primitives::{
@@ -15,14 +15,15 @@ use commonware_cryptography::{
         ops::compute_public,
         variant::{MinSig, Variant},
     },
-    certificate::ConstantProvider,
+    certificate::{ConstantProvider, multi},
     ed25519,
 };
 use commonware_math::algebra::Random as _;
 use commonware_p2p::Address;
 use commonware_stream::{
+    SakeCups, SakeCupsSuite,
     cups::{self, Cups},
-    sake::{self, Multi, multi},
+    sake::{self, Sake},
 };
 use commonware_utils::ordered::{BiMap, Map};
 use rand::{SeedableRng as _, rngs::StdRng};
@@ -32,10 +33,10 @@ use std::net::SocketAddr;
 pub type BlsPublicKey = <MinSig as Variant>::Public;
 
 /// How to connect to one peer: the key it must hold, and the handshake and record to run.
-pub type Suite = cups::Suite<multi::Suite>;
+pub type Suite = SakeCupsSuite;
 
 /// Upgrader that connects to each peer under the [Suite] a peer set registers for it.
-pub type Handshake = Cups<Multi<PublicKey>, ChaCha20Poly1305>;
+pub type Handshake = SakeCups<PublicKey, ChaCha20Poly1305>;
 
 /// SAKE V2 scheme byte for [Era::MlDsa].
 const ML_DSA_SCHEME: u8 = 0;
@@ -95,7 +96,7 @@ impl Keys {
     /// Returns the upgrader of the node. It holds one configuration for each [Era] and runs
     /// the one that the suite of a peer selects.
     pub fn handshake(&self) -> Handshake {
-        let handshake = Multi::new(
+        let handshake = Sake::new(
             self.identity.public_key(),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
@@ -127,23 +128,19 @@ impl Identity {
     /// Returns the suite that peers connect to this node under in `era`.
     pub fn suite(&self, era: Era) -> Suite {
         match era {
-            Era::Classical => cups::Suite::new(multi::Suite::keyed::<PublicKey, _>(
+            Era::Classical => cups::Suite::new(sake::Suite::named::<PublicKey, _>(
                 sake::X25519,
                 Some(sake::Version::V0),
             ))
             .with_version(cups::Version::V0),
-            Era::MlDsa => cups::Suite::new(multi::Suite::labeled(
-                self.ml_dsa.clone(),
-                KEM,
-                ML_DSA_SCHEME,
-            ))
-            .with_version(cups::Version::V1),
-            Era::FnDsa => cups::Suite::new(multi::Suite::labeled(
-                self.fn_dsa.clone(),
-                KEM,
-                FN_DSA_SCHEME,
-            ))
-            .with_version(cups::Version::V1),
+            Era::MlDsa => {
+                cups::Suite::new(sake::Suite::keyed(self.ml_dsa.clone(), KEM, ML_DSA_SCHEME))
+                    .with_version(cups::Version::V1)
+            }
+            Era::FnDsa => {
+                cups::Suite::new(sake::Suite::keyed(self.fn_dsa.clone(), KEM, FN_DSA_SCHEME))
+                    .with_version(cups::Version::V1)
+            }
         }
     }
 }
@@ -268,7 +265,7 @@ impl Network {
 
     /// Returns the provider marshal verifies certificates with. `schedule` names the scheme of
     /// each epoch the node has entered.
-    pub fn provider(&self, schedule: simplex_multi::Schedule<Era>) -> Provider {
+    pub fn provider(&self, schedule: multi::Schedule<Epoch, Era>) -> Provider {
         multi_scheme::Provider::new(
             schedule,
             ConstantProvider::new(Bls::verifier(NAMESPACE, self.bls_participants())),

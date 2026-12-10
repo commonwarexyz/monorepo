@@ -18,10 +18,7 @@ use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
 use commonware_math::algebra::Random as _;
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
-use commonware_stream::{
-    cups,
-    sake::{self, multi},
-};
+use commonware_stream::{cups, sake};
 use commonware_utils::NZU64;
 use rand::{SeedableRng as _, rngs::StdRng};
 use std::{
@@ -175,20 +172,20 @@ impl World {
     /// sampled handshake belongs to an era only if its suite equals the value for that era.
     fn suite(&self, index: u64, era: Era) -> Suite {
         match era {
-            Era::Classical => cups::Suite::new(multi::Suite::keyed::<ed25519::PublicKey, _>(
+            Era::Classical => cups::Suite::new(sake::Suite::named::<ed25519::PublicKey, _>(
                 sake::X25519,
                 Some(sake::Version::V0),
             ))
             .with_version(cups::Version::V0),
             Era::MlDsa => {
                 let key = ml_dsa::PrivateKey::<MlDsa65>::from_seed(index).public_key();
-                cups::Suite::new(multi::Suite::labeled(key, MlKem768, 0))
+                cups::Suite::new(sake::Suite::keyed(key, MlKem768, 0))
                     .with_version(cups::Version::V1)
             }
             Era::FnDsa => {
                 let key = fn_dsa::PrivateKey::<FnDsa512>::random(StdRng::seed_from_u64(index))
                     .public_key();
-                cups::Suite::new(multi::Suite::labeled(key, MlKem768, 1))
+                cups::Suite::new(sake::Suite::keyed(key, MlKem768, 1))
                     .with_version(cups::Version::V1)
             }
         }

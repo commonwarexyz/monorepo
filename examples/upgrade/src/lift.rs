@@ -85,12 +85,15 @@ mod tests {
     use commonware_consensus::{
         Epochable as _,
         simplex::{
-            scheme::{self, multi},
+            scheme,
             types::{Finalize, Nullify, Proposal},
         },
         types::{Epoch, Round, View},
     };
-    use commonware_cryptography::{Hasher as _, Sha256, certificate::Provider as _};
+    use commonware_cryptography::{
+        Hasher as _, Sha256,
+        certificate::{Provider as _, multi},
+    };
     use commonware_parallel::Sequential;
     use commonware_utils::{NZU64, non_empty, sync::Mutex, test_rng};
     use std::{

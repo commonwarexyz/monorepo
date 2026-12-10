@@ -58,7 +58,7 @@
 //!   +----------+  Era      +----+-----------------+        |
 //!                 variant       | blocks, certificates     |
 //!   +---------------------------v------------v-------------v-----+
-//!   | marshal on impl_simplex_multi!: one archive, all 3 schemes |
+//!   | marshal on impl_certificate_multi!: one archive, all 3 eras |
 //!   +----+--------------------------------------------------+----+
 //!        | finalized blocks, in order                       |
 //!   +----v----------+                             +---------v----+
