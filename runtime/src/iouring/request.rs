@@ -10,21 +10,14 @@
 //! A cancellation CQE never retires resources. Once an operation SQE is
 //! in flight, only its CQE establishes that the kernel has stopped accessing them.
 
-use super::{
-    sockaddr::SockAddr,
-    sys::SqueueEntry,
-    waiter::{WaiterId, WaiterState},
-};
-use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::Shared};
+use super::{sockaddr::SockAddr, sys::SqueueEntry};
+use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::open::Shared};
 use bytes::Buf as _;
 use commonware_utils::{NZUsize, sync::AsyncMutex};
 use std::{
     net::TcpListener,
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Instant,
 };
 
@@ -66,15 +59,22 @@ pub enum WriteBuffers {
         /// Number of bytes left across all chunks.
         remaining: usize,
         /// Kernel-visible iovec array with stable backing storage.
-        iovecs: Box<[libc::iovec]>,
+        iovecs: Iovecs,
     },
 }
 
-// SAFETY: `WriteBuffers` owns both the immutable byte owners and the boxed iovec
-// array. Scratch pointers are never dereferenced by Rust and are refreshed from
-// those owners before submission. Moving this owner does not move either backing
-// allocation. Only its owning worker accesses it while a submission is active.
-unsafe impl Send for WriteBuffers {}
+/// Scratch iovecs for one vectored submission, in an allocation of their own,
+/// so the kernel's pointer to them stays valid while their request moves. The
+/// wrapper confines the `Send` impl to this array of raw pointers.
+pub struct Iovecs(Box<[libc::iovec]>);
+
+// SAFETY: The entries are raw pointers that Rust never dereferences in
+// production. Moving the scratch array's owner does not move the array.
+// WriteBuffers retains the immutable byte owners and rebuilds the active
+// entries before each submission. While an operation is in flight only the
+// kernel reads the scratch, and the waiter keeps Rust from rebuilding or
+// freeing it until the operation's CQE.
+unsafe impl Send for Iovecs {}
 
 impl From<IoBufs> for WriteBuffers {
     /// Normalize caller-provided buffers into either a single-buffer fast path
@@ -97,7 +97,7 @@ impl From<IoBufs> for WriteBuffers {
                     bufs,
                     chunk: 0,
                     offset: 0,
-                    iovecs,
+                    iovecs: Iovecs(iovecs),
                 }
             }
         }
@@ -171,6 +171,18 @@ fn fill_iovecs(bufs: &IoBufs, chunk: usize, offset: usize, iovecs: &mut [libc::i
     count
 }
 
+/// Lifecycle state of a tracked request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaiterState {
+    /// Request is still tracked and has not transitioned to cancellation.
+    Active,
+    /// Cancellation was requested.
+    ///
+    /// The driver completes queued requests locally and schedules async cancel
+    /// for in-flight requests. In-flight resources stay owned until the operation CQE.
+    CancelRequested,
+}
+
 /// In-flight request state machine stored in the waiter table.
 ///
 /// Each variant owns all buffers and FDs needed by the kernel, and progress
@@ -199,7 +211,7 @@ pub enum Request {
 
 impl Request {
     /// Return the deadline for this request, if any.
-    pub const fn deadline(&self) -> Option<Instant> {
+    pub(super) const fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Send(r) => r.deadline,
             Self::Recv(r) => r.deadline,
@@ -213,12 +225,12 @@ impl Request {
     ///
     /// Storage mutations retain the same detached-work contract as blocking
     /// storage. Cancellation of reads and network requests stops follow-up SQEs.
-    pub const fn retains_on_orphan(&self) -> bool {
+    pub(super) const fn retains_on_orphan(&self) -> bool {
         matches!(self, Self::WriteAt(_) | Self::Sync(_) | Self::Resize(_))
     }
 
     /// Return whether this request reads, writes, syncs or resizes a file.
-    pub const fn is_storage(&self) -> bool {
+    pub(super) const fn is_storage(&self) -> bool {
         match self {
             Self::ReadAt(_) | Self::WriteAt(_) | Self::Sync(_) | Self::Resize(_) => true,
             Self::Send(_) | Self::Recv(_) | Self::Connect(_) | Self::Poll(_) => false,
@@ -226,30 +238,30 @@ impl Request {
     }
 
     /// Gate shared by every durability operation on this open.
-    pub fn durability(&self) -> Option<&Arc<AsyncMutex<()>>> {
+    pub(super) fn durability(&self) -> Option<&Arc<AsyncMutex<()>>> {
         match self {
-            Self::Sync(r) => Some(&r.file.durability),
-            Self::WriteAt(r) if r.state != WriteAtState::Writing => Some(&r.file.durability),
+            Self::Sync(r) => Some(r.file.gate()),
+            Self::WriteAt(r) if r.state != WriteAtState::Writing => Some(r.file.gate()),
             _ => None,
         }
     }
 
     /// Resolve a durability request that needs no SQE, with its permit held.
-    pub fn prepare_durability(&self) -> Option<Result<(), Error>> {
+    pub(super) fn prepare_durability(&self) -> Option<Result<(), Error>> {
         match self {
             Self::Sync(r) => match r.file.needs_sync() {
                 Ok(true) => None,
                 Ok(false) => Some(Ok(())),
                 Err(error) => Some(Err(error)),
             },
-            Self::WriteAt(r) => r.file.tracker.failure().map(Err),
+            Self::WriteAt(r) => r.file.retained_failure().map(Err),
             _ => unreachable!("durability permit for another request kind"),
         }
     }
 
-    /// Build the next SQE for this request, tagged with `waiter_id`.
-    pub fn build_sqe(&mut self, waiter_id: WaiterId) -> SqueueEntry {
-        let sqe = match self {
+    /// Build the next SQE for this request with unset `user_data`.
+    pub fn build_sqe(&mut self) -> SqueueEntry {
+        match self {
             Self::Send(s) => s.build_sqe(),
             Self::Recv(r) => r.build_sqe(),
             Self::ReadAt(r) => r.build_sqe(),
@@ -258,8 +270,7 @@ impl Request {
             Self::Resize(t) => t.build_sqe(),
             Self::Connect(r) => r.build_sqe(),
             Self::Poll(r) => r.build_sqe(),
-        };
-        sqe.with_user_data(waiter_id.user_data())
+        }
     }
 
     /// Evaluate a CQE result against this request's progress and state.
@@ -269,7 +280,7 @@ impl Request {
     /// it in the pending request. When this returns `None` for a waiter in
     /// [`WaiterState::CancelRequested`], the waiter table completes the request
     /// with a timeout instead of requeueing it.
-    pub fn on_cqe(&mut self, state: WaiterState, result: i32) -> Option<Result<(), Error>> {
+    pub(super) fn on_cqe(&mut self, state: WaiterState, result: i32) -> Option<Result<(), Error>> {
         match self {
             Self::Send(s) => s.on_cqe(state, result),
             Self::Recv(r) => r.on_cqe(state, result),
@@ -287,7 +298,7 @@ impl Request {
     /// The driver calls this only when no operation SQE is in flight. Both
     /// returned values must leave the local borrow before they can be destroyed
     /// or delivered to an observer.
-    pub fn complete(self, result: Result<(), Error>) -> (RequestOutput, RetiredResources) {
+    pub(super) fn complete(self, result: Result<(), Error>) -> (RequestOutput, RetiredResources) {
         match self {
             Self::Send(r) => (
                 RequestOutput::Send(result),
@@ -328,31 +339,13 @@ impl Request {
                 // Settle here so a caller that stopped waiting still leaves the open's debt
                 // correct.
                 let result = match (&r.state, result) {
-                    // A plain write recorded its mutation before submission.
-                    (WriteAtState::Writing, Ok(())) => {
-                        r.file.tracker.complete();
-                        Ok(())
-                    }
-                    (WriteAtState::Writing, Err(error)) => Err(error),
-                    // The data sync also covers the mutations completed before the request.
-                    // Credit them before the durability permit is released.
-                    (WriteAtState::Syncing, Ok(())) => r.file.tracker.end_sync(r.seen),
+                    (WriteAtState::Writing, result) => r.file.settle_write(result),
+                    (WriteAtState::Syncing, result) => r.file.settle_durable_write(r.seen, result),
                     (WriteAtState::WritingBeforeSync, Ok(())) => {
                         unreachable!("durable write finished before its data sync")
                     }
-                    // A durable write covers itself, so a failure records a mutation. Either
-                    // phase may have consumed the kernel's writeback error: the data sync, and
-                    // also a write when the filesystem syncs within it, as on a synchronous file
-                    // or mount. The open retains either failure, and the caller of a failed
-                    // write gets the kernel's error as is.
                     (WriteAtState::WritingBeforeSync, Err(error)) => {
-                        r.file.tracker.write();
-                        r.file.sync_failed(&error);
-                        Err(error)
-                    }
-                    (WriteAtState::Syncing, Err(error)) => {
-                        r.file.tracker.write();
-                        Err(r.file.sync_failed(&error))
+                        r.file.settle_durable_write_error(error)
                     }
                 };
                 (
@@ -364,10 +357,7 @@ impl Request {
                 )
             }
             Self::Sync(r) => {
-                let result = match result {
-                    Ok(()) => r.file.tracker.end_sync(r.seen),
-                    Err(error) => Err(r.file.sync_failed(&error)),
-                };
+                let result = r.file.settle_sync(r.seen, result);
                 (
                     RequestOutput::Sync(result),
                     RetiredResources::File {
@@ -377,13 +367,7 @@ impl Request {
                 )
             }
             Self::Resize(r) => {
-                // Settle here so a caller that stopped waiting still leaves the open's debt
-                // correct. A failure leaves the mutation uncovered, as after a failed plain
-                // write. A truncation cannot consume the kernel's writeback error, so it does
-                // not poison the open.
-                if result.is_ok() {
-                    r.file.tracker.complete();
-                }
+                r.file.settle_resize(&result);
                 (
                     RequestOutput::Resize(result),
                     RetiredResources::File {
@@ -431,7 +415,7 @@ pub enum RequestOutput {
 /// Owners detached at terminal completion.
 ///
 /// The driver drops them after releasing its local borrow.
-pub enum RetiredResources {
+pub(in crate::iouring) enum RetiredResources {
     /// Listener used by a readiness observation.
     Listener {
         /// Shared listener to release outside the worker borrow.
@@ -541,12 +525,12 @@ impl SendRequest {
                 iovecs,
                 ..
             } => {
-                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, iovecs);
+                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0);
 
                 // Network sends only need ordered byte delivery, so this
                 // layer needs no sendmsg ancillary data or zerocopy completion
                 // management.
-                SqueueEntry::send_vectored(fd, iovecs.as_ptr(), iovecs_len)
+                SqueueEntry::send_vectored(fd, iovecs.0.as_ptr(), iovecs_len)
             }
         }
     }
@@ -633,15 +617,15 @@ impl RecvRequest {
 /// the range.
 pub struct ReadAtRequest {
     /// Open whose file the current read SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Starting file offset for the logical read, or for the superset of a direct read.
-    pub offset: u64,
+    offset: u64,
     /// Bytes already read into `buf`.
-    pub read: usize,
+    read: usize,
     /// Fixed-length destination buffer owned by the request.
-    pub buf: IoBufMut,
+    buf: IoBufMut,
     /// Page-cache policy for this request.
-    pub cache: Cache,
+    cache: Cache,
     /// Direct descriptor and range position in `buf` while the request reads with direct I/O.
     direct: Option<Direct>,
 }
@@ -649,8 +633,9 @@ pub struct ReadAtRequest {
 /// Direct phase of a [ReadAtRequest].
 #[derive(Clone, Copy)]
 struct Direct {
-    /// The open's direct descriptor. The request retains the open, and the open sets the
-    /// descriptor at most once and never takes it, so the descriptor outlives the request.
+    /// The open's direct descriptor. The request retains the open, which never
+    /// removes the descriptor, so the descriptor stays valid until the request
+    /// is retired.
     fd: RawFd,
     /// Bytes of `buf` before the range.
     skip: usize,
@@ -671,15 +656,17 @@ impl ReadAtRequest {
         }
     }
 
-    /// Read the `len` bytes at physical `offset` through the open's direct descriptor `fd` into an
-    /// exact-size buffer that holds their [DIRECT_ALIGN]-aligned superset.
+    /// Build a direct read of the `len` bytes at physical `offset` into an exact-size buffer that
+    /// holds their [DIRECT_ALIGN]-aligned superset.
     ///
-    /// Returns `None` when the range is empty, its superset overflows or ends past the largest file
-    /// offset, or the superset's aligned buffer has no allocation layout.
-    pub fn direct(file: Arc<Shared>, fd: RawFd, offset: u64, len: usize) -> Option<Self> {
+    /// Returns `None` if the direct descriptor is not open, the range is empty, its superset
+    /// overflows or ends past the largest file offset, or its buffer has no allocation layout.
+    pub fn direct(file: Arc<Shared>, offset: u64, len: usize) -> Option<Self> {
         if len == 0 {
             return None;
         }
+
+        let fd = file.direct_file()?.as_raw_fd();
 
         // The superset spans the aligned blocks that hold the range and must end within the
         // largest file offset.
@@ -738,7 +725,7 @@ impl ReadAtRequest {
         }
 
         // A buffered read submits its unread suffix with the request's cache policy.
-        let rw_flags = self.cache.rw_flag(&self.file.dont_cache_supported);
+        let rw_flags = self.cache.rw_flag(&self.file);
         SqueueEntry::read(fd, ptr, remaining, offset, rw_flags)
     }
 
@@ -794,11 +781,7 @@ impl ReadAtRequest {
         // the kernel rejects it.
         match CqeResult::from_raw(result, state) {
             CqeResult::Retry => None,
-            CqeResult::Error(code)
-                if self.cache.fallback(&self.file.dont_cache_supported, code) =>
-            {
-                None
-            }
+            CqeResult::Error(code) if self.cache.fallback(&self.file, code) => None,
             CqeResult::Cancelled | CqeResult::Error(_) => Some(Err(Error::ReadFailed)),
             CqeResult::Zero => Some(Err(Error::BlobInsufficientLength)),
             CqeResult::Positive(n) => {
@@ -829,9 +812,9 @@ pub enum Cache {
 impl Cache {
     /// Return the flag for this request, falling back to normal caching if another request has
     /// already found the hint unsupported.
-    fn rw_flag(&mut self, supported: &AtomicBool) -> i32 {
+    fn rw_flag(&mut self, file: &Shared) -> i32 {
         match self {
-            Self::Disabled if supported.load(Ordering::Relaxed) => libc::RWF_DONTCACHE,
+            Self::Disabled if file.cache_hint_supported() => libc::RWF_DONTCACHE,
             Self::Disabled => {
                 *self = Self::Enabled;
                 0
@@ -841,7 +824,7 @@ impl Cache {
     }
 
     /// Retry without cache bypass if the kernel rejected the hint.
-    fn fallback(&mut self, supported: &AtomicBool, code: i32) -> bool {
+    fn fallback(&mut self, file: &Shared, code: i32) -> bool {
         if code != -libc::EOPNOTSUPP {
             return false;
         }
@@ -850,7 +833,7 @@ impl Cache {
         // has already updated the shared capability flag.
         match std::mem::replace(self, Self::Enabled) {
             Self::Disabled => {
-                supported.store(false, Ordering::Relaxed);
+                file.reject_cache_hint();
                 true
             }
             Self::Enabled => false,
@@ -858,9 +841,17 @@ impl Cache {
     }
 }
 
+/// Durability requested for a positioned write.
+pub enum WriteIntent {
+    /// Write the bytes without syncing.
+    Plain,
+    /// Sync the file's data after writing all bytes.
+    Durable,
+}
+
 /// Progress and durability policy for one positioned write request.
 #[derive(Eq, PartialEq)]
-pub enum WriteAtState {
+enum WriteAtState {
     /// Submit plain writes with no data sync.
     Writing,
     /// Submit plain writes, then issue one whole-file data sync.
@@ -889,29 +880,34 @@ fn on_status_cqe(state: WaiterState, result: i32) -> Option<Result<(), Error>> {
 /// Logical positioned file write request and its in-loop state.
 pub struct WriteAtRequest {
     /// Open whose file the current write SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// File offset for the next write SQE.
-    pub offset: u64,
+    offset: u64,
     /// Write cursor and buffers that still need to be written.
-    pub write: WriteBuffers,
+    write: WriteBuffers,
     /// Current write and durability phase.
-    pub state: WriteAtState,
+    state: WriteAtState,
     /// Page-cache policy for this request.
-    pub cache: Cache,
+    cache: Cache,
     /// Completed mutations that preceded this request, which its whole-file sync covers.
     seen: u64,
 }
 
 impl WriteAtRequest {
-    /// Record the mutation frontier the whole-file sync can cover before ring submission.
+    /// Build a write and snapshot the completed mutations that a durable
+    /// write's data sync can cover.
     pub fn new(
         file: Arc<Shared>,
         offset: u64,
         write: WriteBuffers,
-        state: WriteAtState,
+        intent: WriteIntent,
         cache: Cache,
     ) -> Self {
-        let seen = file.tracker.begin_sync();
+        let seen = file.begin_sync();
+        let state = match intent {
+            WriteIntent::Plain => WriteAtState::Writing,
+            WriteIntent::Durable => WriteAtState::WritingBeforeSync,
+        };
         Self {
             file,
             offset,
@@ -930,7 +926,7 @@ impl WriteAtRequest {
 
         // Durability comes from the data sync, so writes carry only the cache hint.
         let fd = self.file.as_raw_fd();
-        let rw_flags = self.cache.rw_flag(&self.file.dont_cache_supported);
+        let rw_flags = self.cache.rw_flag(&self.file);
         match &mut self.write {
             WriteBuffers::Single { buf, offset } => {
                 let bytes = &buf.as_ref()[*offset..];
@@ -944,9 +940,9 @@ impl WriteAtRequest {
                 iovecs,
                 ..
             } => {
-                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, iovecs);
+                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0);
 
-                SqueueEntry::writev(fd, iovecs.as_ptr(), iovecs_len, self.offset, rw_flags)
+                SqueueEntry::writev(fd, iovecs.0.as_ptr(), iovecs_len, self.offset, rw_flags)
             }
         }
     }
@@ -960,11 +956,7 @@ impl WriteAtRequest {
 
         match CqeResult::from_raw(result, state) {
             CqeResult::Retry => None,
-            CqeResult::Error(code)
-                if self.cache.fallback(&self.file.dont_cache_supported, code) =>
-            {
-                None
-            }
+            CqeResult::Error(code) if self.cache.fallback(&self.file, code) => None,
             // A failed durable write poisons the open, which retains the kernel's error.
             CqeResult::Error(code) if self.state == WriteAtState::WritingBeforeSync => Some(Err(
                 Error::Io(std::io::Error::from_raw_os_error(-code).into()),
@@ -994,7 +986,7 @@ impl WriteAtRequest {
 /// Logical fsync request and its in-loop state.
 pub struct SyncRequest {
     /// Open whose file the fsync SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Completed mutations that preceded this request's construction.
     seen: u64,
 }
@@ -1002,7 +994,7 @@ pub struct SyncRequest {
 impl SyncRequest {
     /// Record the mutation frontier this sync can cover before ring submission.
     pub fn new(file: Arc<Shared>) -> Self {
-        let seen = file.tracker.begin_sync();
+        let seen = file.begin_sync();
         Self { file, seen }
     }
 
@@ -1021,7 +1013,7 @@ impl SyncRequest {
 /// Logical file resize request and its in-loop state.
 pub struct ResizeRequest {
     /// Open whose file the ftruncate SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Physical length the file takes.
     len: u64,
 }
@@ -1115,18 +1107,28 @@ impl PollRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{iouring::waiter::tests::waiter_id, storage::hold::Hold};
+    use crate::storage::hold::Hold;
     use bytes::Bytes;
     use std::{
         fs::File,
         net::SocketAddr,
         os::unix::net::UnixStream,
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::{OnceLock, atomic::AtomicUsize},
+        sync::{
+            OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     /// Waiter state before any deadline or orphan cancellation.
     const ACTIVE: WaiterState = WaiterState::Active;
+
+    impl ReadAtRequest {
+        /// Return the destination address to check ownership across completion.
+        pub(in crate::iouring) const fn buffer_ptr(&mut self) -> *mut u8 {
+            self.buf.as_mut_ptr()
+        }
+    }
 
     /// Create a socket owner for SQE construction without submitting kernel I/O.
     fn make_socket_fd() -> Arc<OwnedFd> {
@@ -1177,13 +1179,14 @@ mod tests {
         ReadAtRequest::new(file, 0, IoBufMut::zeroed(5), cache)
     }
 
-    /// Create a five-byte positioned write with no durability requirement.
-    fn make_write_request(file: Arc<Shared>, cache: Cache) -> WriteAtRequest {
+    /// Create a five-byte positioned write with the given durability and cache
+    /// policy.
+    fn make_write_request(file: Arc<Shared>, intent: WriteIntent, cache: Cache) -> WriteAtRequest {
         WriteAtRequest::new(
             file,
             0,
             IoBufs::from(IoBuf::from(b"hello")).into(),
-            WriteAtState::Writing,
+            intent,
             cache,
         )
     }
@@ -1213,18 +1216,18 @@ mod tests {
         output
     }
 
-    /// Create a simulated open with its direct descriptor set, and return both.
-    fn make_direct_file() -> (Arc<Shared>, RawFd) {
+    /// Create a simulated open with its direct descriptor set.
+    fn make_direct_file() -> Arc<Shared> {
         let file = make_file();
         let (direct, _peer) = UnixStream::pair().expect("failed to create unix socket pair");
-        let fd = file.set_direct(File::from(OwnedFd::from(direct)));
-        (file, fd)
+        file.set_direct(File::from(OwnedFd::from(direct)));
+        file
     }
 
     /// Create a direct read of the 4096 bytes at physical offset 4196. Its aligned superset is the
     /// 8192 bytes at offset 4096.
-    fn make_direct_request(file: Arc<Shared>, fd: RawFd) -> ReadAtRequest {
-        ReadAtRequest::direct(file, fd, 4196, 4096).unwrap()
+    fn make_direct_request(file: Arc<Shared>) -> ReadAtRequest {
+        ReadAtRequest::direct(file, 4196, 4096).unwrap()
     }
 
     /// Positioned read fields of an SQE: opcode, descriptor, offset, address, length and RWF
@@ -1284,12 +1287,15 @@ mod tests {
             else {
                 panic!("expected vectored buffers");
             };
-            assert_eq!(fill_iovecs(bufs, *chunk, *offset, iovecs), expected_count);
-            assert_eq!(iovecs[0].iov_len, expected.len());
+            assert_eq!(
+                fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0),
+                expected_count
+            );
+            assert_eq!(iovecs.0[0].iov_len, expected.len());
             // SAFETY: scratch points into `bufs`, retained and immutably borrowed
             // throughout this inspection. Its length describes initialized bytes.
             let first = unsafe {
-                std::slice::from_raw_parts(iovecs[0].iov_base.cast::<u8>(), iovecs[0].iov_len)
+                std::slice::from_raw_parts(iovecs.0[0].iov_base.cast::<u8>(), iovecs.0[0].iov_len)
             };
             assert_eq!(first, expected);
         };
@@ -1482,8 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn test_request_metadata_and_sqe_tags() {
-        let id = waiter_id(3, 7);
+    fn test_request_metadata_and_untagged_sqes() {
         for deadline in [None, Some(Instant::now())] {
             let mut send = make_send_request();
             send.deadline = deadline;
@@ -1494,8 +1499,9 @@ mod tests {
             let mut poll = make_poll_request();
             poll.deadline = deadline;
 
-            // Every request tags its SQE. Only network requests have deadlines,
-            // and only storage mutations continue after their observer disappears.
+            // Requests build untagged SQEs. Only network requests have
+            // deadlines, and only storage mutations continue after their
+            // observer disappears.
             let requests = [
                 (Request::Send(send), SqueueEntry::SEND, deadline, false),
                 (Request::Recv(recv), SqueueEntry::RECV, deadline, false),
@@ -1506,7 +1512,11 @@ mod tests {
                     false,
                 ),
                 (
-                    Request::WriteAt(make_write_request(make_file(), Cache::Enabled)),
+                    Request::WriteAt(make_write_request(
+                        make_file(),
+                        WriteIntent::Plain,
+                        Cache::Enabled,
+                    )),
                     SqueueEntry::WRITE,
                     None,
                     true,
@@ -1534,9 +1544,9 @@ mod tests {
             for (mut request, opcode, deadline, retained) in requests {
                 assert_eq!(request.deadline(), deadline);
                 assert_eq!(request.retains_on_orphan(), retained);
-                let sqe = request.build_sqe(id);
+                let sqe = request.build_sqe();
                 assert_eq!(sqe.opcode(), opcode);
-                assert_eq!(sqe.user_data(), id.user_data());
+                assert_eq!(sqe.user_data(), 0);
             }
         }
     }
@@ -1719,24 +1729,18 @@ mod tests {
         let mut read = make_read_request(file.clone(), Cache::Disabled);
 
         // Preserve completed bytes while retrying without the rejected cache hint.
-        assert_eq!(
-            read.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
+        assert_eq!(read.cache.rw_flag(&file), libc::RWF_DONTCACHE);
         assert!(read.on_cqe(ACTIVE, 2).is_none());
         assert_eq!(read.read, 2);
-        assert_eq!(
-            read.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
+        assert_eq!(read.cache.rw_flag(&file), libc::RWF_DONTCACHE);
 
         assert!(read.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         assert_eq!(read.read, 2);
-        assert!(!file.dont_cache_supported.load(Ordering::Relaxed));
-        assert_eq!(read.cache.rw_flag(&file.dont_cache_supported), 0);
+        assert!(!file.cache_hint_supported());
+        assert_eq!(read.cache.rw_flag(&file), 0);
 
         // Capability loss is shared in both directions across sibling requests.
-        let mut sibling_write = make_write_request(file, Cache::Disabled);
+        let mut sibling_write = make_write_request(file, WriteIntent::Plain, Cache::Disabled);
         assert_eq!(read_fields(&sibling_write.build_sqe()).5, 0);
 
         // A vectored write carries the hint as a single-buffer write does.
@@ -1746,28 +1750,25 @@ mod tests {
             make_file(),
             0,
             bufs.into(),
-            WriteAtState::Writing,
+            WriteIntent::Plain,
             Cache::Disabled,
         );
         let (opcode, _, _, _, _, flags) = read_fields(&vectored.build_sqe());
         assert_eq!((opcode, flags), (SqueueEntry::WRITEV, libc::RWF_DONTCACHE));
 
         let file = make_file();
-        let mut write = make_write_request(file.clone(), Cache::Disabled);
+        let mut write = make_write_request(file.clone(), WriteIntent::Plain, Cache::Disabled);
         assert_eq!(read_fields(&write.build_sqe()).5, libc::RWF_DONTCACHE);
         assert!(write.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         let mut sibling_read = make_read_request(file.clone(), Cache::Disabled);
-        assert_eq!(sibling_read.cache.rw_flag(&file.dont_cache_supported), 0);
+        assert_eq!(sibling_read.cache.rw_flag(&file), 0);
 
         // Unrelated I/O failures must not disable the hint for future requests.
         let file = make_file();
         let mut failing_read = make_read_request(file.clone(), Cache::Disabled);
-        assert_eq!(
-            failing_read.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
+        assert_eq!(failing_read.cache.rw_flag(&file), libc::RWF_DONTCACHE);
         let result = failing_read.on_cqe(ACTIVE, -libc::EIO);
-        assert!(file.dont_cache_supported.load(Ordering::Relaxed));
+        assert!(file.cache_hint_supported());
         assert!(matches!(result, Some(Err(Error::ReadFailed))));
     }
 
@@ -1778,19 +1779,13 @@ mod tests {
         let mut second = make_read_request(file.clone(), Cache::Disabled);
 
         // Requests queued before the shared downgrade must each requeue without the hint.
-        assert_eq!(
-            first.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
-        assert_eq!(
-            second.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
+        assert_eq!(first.cache.rw_flag(&file), libc::RWF_DONTCACHE);
+        assert_eq!(second.cache.rw_flag(&file), libc::RWF_DONTCACHE);
         assert!(first.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         assert!(second.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
-        assert!(!file.dont_cache_supported.load(Ordering::Relaxed));
-        assert_eq!(first.cache.rw_flag(&file.dont_cache_supported), 0);
-        assert_eq!(second.cache.rw_flag(&file.dont_cache_supported), 0);
+        assert!(!file.cache_hint_supported());
+        assert_eq!(first.cache.rw_flag(&file), 0);
+        assert_eq!(second.cache.rw_flag(&file), 0);
     }
 
     /// A direct read covers the aligned superset of its range with an exact-size aligned buffer,
@@ -1798,7 +1793,11 @@ mod tests {
     #[commonware_macros::test_group("miri")]
     #[test]
     fn test_direct_read_covers_the_aligned_superset() {
-        let (file, fd) = make_direct_file();
+        // The caller must have opened the direct descriptor first.
+        assert!(ReadAtRequest::direct(make_file(), 4096, 10).is_none());
+
+        let file = make_direct_file();
+        let fd = file.direct_file().unwrap().as_raw_fd();
 
         // The superset of each (offset, len), as (offset, skip, length). The last ends at the
         // largest aligned file offset.
@@ -1813,7 +1812,7 @@ mod tests {
         ] {
             // The request starts at the superset, in an exact-size aligned buffer, and records
             // where the range lies in it.
-            let mut read = ReadAtRequest::direct(file.clone(), fd, offset, len).unwrap();
+            let mut read = ReadAtRequest::direct(file.clone(), offset, len).unwrap();
             assert_eq!((read.offset, read.read), (aligned_offset, 0));
             assert_eq!(
                 (read.buf.len(), read.buf.capacity()),
@@ -1850,7 +1849,7 @@ mod tests {
             (top + DIRECT_ALIGN as u64, 1),
         ] {
             assert!(
-                ReadAtRequest::direct(file.clone(), fd, offset, len).is_none(),
+                ReadAtRequest::direct(file.clone(), offset, len).is_none(),
                 "{offset} {len}"
             );
         }
@@ -1867,12 +1866,12 @@ mod tests {
         // The kernel caps one read at i32::MAX rounded down to its page size, for 4, 16 and 64 KiB
         // pages. The superset's buffer stays demand-paged because simulated completions write
         // nothing.
-        let (file, fd) = make_direct_file();
+        let file = make_direct_file();
         for page in [4096usize, 16 << 10, 64 << 10] {
             let kernel_cap = i32::MAX as usize & !(page - 1);
             for skip in [0, 100] {
                 let len = DIRECT_CHUNK + 1 - skip;
-                let mut read = ReadAtRequest::direct(file.clone(), fd, skip as u64, len).unwrap();
+                let mut read = ReadAtRequest::direct(file.clone(), skip as u64, len).unwrap();
                 assert_eq!(read.buf.len(), DIRECT_CHUNK + DIRECT_ALIGN);
 
                 let mut chunks = 0;
@@ -1965,8 +1964,8 @@ mod tests {
             completions: &[i32],
             cancel_from: usize,
         ) -> (Served, Option<Vec<u8>>) {
-            let (file, fd) = make_direct_file();
-            let mut read = ReadAtRequest::direct(file.clone(), fd, offset, len).unwrap();
+            let file = make_direct_file();
+            let mut read = ReadAtRequest::direct(file.clone(), offset, len).unwrap();
             if let Some(seed) = seed {
                 // SAFETY: The buffer holds `buf.len()` bytes.
                 unsafe { std::ptr::write_bytes(read.buf.as_mut_ptr(), seed, read.buf.len()) };
@@ -1985,7 +1984,7 @@ mod tests {
 
                 // No direct completion changes the open's RWF_DONTCACHE support.
                 let outcome = read.on_cqe(state, result);
-                assert!(file.dont_cache_supported.load(Ordering::Relaxed));
+                assert!(file.cache_hint_supported());
 
                 match outcome {
                     Some(Ok(())) => {
@@ -2113,9 +2112,9 @@ mod tests {
 
         // A completion longer than its submission panics, both for the first chunk and after
         // aligned progress.
-        let (file, fd) = make_direct_file();
+        let file = make_direct_file();
         for (prefix, result) in [(0, 8193), (4096, 4097)] {
-            let mut read = make_direct_request(file.clone(), fd);
+            let mut read = make_direct_request(file.clone());
             if prefix > 0 {
                 assert!(read.on_cqe(ACTIVE, prefix).is_none());
             }
@@ -2129,9 +2128,9 @@ mod tests {
     #[commonware_macros::test_group("miri")]
     #[test]
     fn test_direct_fallback_rereads_the_range_and_keeps_buffered_progress() {
-        let (file, fd) = make_direct_file();
+        let file = make_direct_file();
         let buffered_fd = file.as_raw_fd();
-        let mut read = make_direct_request(file.clone(), fd);
+        let mut read = make_direct_request(file.clone());
         let base = read.buf.as_mut_ptr() as u64;
 
         // A direct prefix, then a rejected direct read, switches to a buffered read of the
@@ -2155,7 +2154,7 @@ mod tests {
         assert!(read.on_cqe(ACTIVE, 3).is_none());
         assert_eq!(read_fields(&read.build_sqe()).2, 4199);
         assert!(read.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
-        assert!(!file.dont_cache_supported.load(Ordering::Relaxed));
+        assert!(!file.cache_hint_supported());
         assert_eq!(read.read, 3);
         assert_eq!(
             read_fields(&read.build_sqe()),
@@ -2173,13 +2172,13 @@ mod tests {
         // Simulated CQEs advance cursors without reading the large payload.
         let len = u32::MAX as usize + 1;
         let buf = IoBuf::from(vec![0; len]);
-        for state in [WriteAtState::Writing, WriteAtState::WritingBeforeSync] {
-            let durable = state == WriteAtState::WritingBeforeSync;
+        for intent in [WriteIntent::Plain, WriteIntent::Durable] {
+            let durable = matches!(intent, WriteIntent::Durable);
             let mut write = WriteAtRequest::new(
                 make_file(),
                 17,
                 IoBufs::from(buf.clone()).into(),
-                state,
+                intent,
                 Cache::Enabled,
             );
 
@@ -2213,7 +2212,7 @@ mod tests {
 
     #[test]
     fn test_active_write_at_paths() {
-        let mut write = make_write_request(make_file(), Cache::Enabled);
+        let mut write = make_write_request(make_file(), WriteIntent::Plain, Cache::Enabled);
         assert_eq!(read_fields(&write.build_sqe()).5, 0);
         let mut request = Request::WriteAt(write);
         assert!(request.on_cqe(ACTIVE, -libc::EAGAIN).is_none());
@@ -2226,7 +2225,7 @@ mod tests {
         ));
 
         // The same completion path handles progress spanning several chunks.
-        let mut write = make_write_request(make_file(), Cache::Enabled);
+        let mut write = make_write_request(make_file(), WriteIntent::Plain, Cache::Enabled);
         let mut bufs = IoBufs::from(IoBuf::from(b"abc"));
         bufs.append(IoBuf::from(b"de"));
         write.write = bufs.into();
@@ -2238,7 +2237,11 @@ mod tests {
         ));
 
         for result in [0, -libc::EIO, -libc::ECANCELED] {
-            let request = Request::WriteAt(make_write_request(make_file(), Cache::Enabled));
+            let request = Request::WriteAt(make_write_request(
+                make_file(),
+                WriteIntent::Plain,
+                Cache::Enabled,
+            ));
             assert!(matches!(
                 complete(request, ACTIVE, result),
                 RequestOutput::WriteAt(Err(Error::WriteFailed))
@@ -2247,17 +2250,16 @@ mod tests {
 
         // A durable write that fails before its sync returns the kernel's error and poisons the
         // open under the name later durability requests report.
-        let mut write = make_write_request(make_file(), Cache::Enabled);
-        write.state = WriteAtState::WritingBeforeSync;
+        let write = make_write_request(make_file(), WriteIntent::Durable, Cache::Enabled);
         let file = write.file.clone();
         assert!(matches!(
             complete(Request::WriteAt(write), ACTIVE, -libc::EIO),
             RequestOutput::WriteAt(Err(Error::Io(error)))
                 if error.raw_os_error() == Some(libc::EIO)
         ));
-        assert!(file.tracker.is_dirty());
+        assert!(file.is_dirty());
         assert!(matches!(
-            file.tracker.failure(),
+            file.retained_failure(),
             Some(Error::BlobSyncFailed(_, _, error)) if error.raw_os_error() == Some(libc::EIO)
         ));
 
@@ -2266,30 +2268,29 @@ mod tests {
             (ACTIVE, 0),
             (WaiterState::CancelRequested, -libc::ECANCELED),
         ] {
-            let mut write = make_write_request(make_file(), Cache::Enabled);
-            write.state = WriteAtState::WritingBeforeSync;
+            let write = make_write_request(make_file(), WriteIntent::Durable, Cache::Enabled);
             let file = write.file.clone();
             assert!(matches!(
                 complete(Request::WriteAt(write), state, result),
                 RequestOutput::WriteAt(Err(Error::WriteFailed))
             ));
-            assert!(file.tracker.is_dirty());
-            assert!(matches!(file.tracker.failure(), Some(Error::WriteFailed)));
+            assert!(file.is_dirty());
+            assert!(matches!(file.retained_failure(), Some(Error::WriteFailed)));
         }
 
         // A failed sync retains the kernel errno and poisons the open.
         for code in [libc::EINVAL, libc::ECANCELED] {
-            let mut write = make_write_request(make_file(), Cache::Enabled);
-            write.state = WriteAtState::Syncing;
+            let mut write = make_write_request(make_file(), WriteIntent::Durable, Cache::Enabled);
+            assert!(write.on_cqe(ACTIVE, 5).is_none());
             let file = write.file.clone();
             assert!(matches!(
                 complete(Request::WriteAt(write), ACTIVE, -code),
                 RequestOutput::WriteAt(Err(Error::BlobSyncFailed(_, _, error)))
                     if error.raw_os_error() == Some(code)
             ));
-            assert!(file.tracker.is_dirty());
+            assert!(file.is_dirty());
             assert!(matches!(
-                file.tracker.failure(),
+                file.retained_failure(),
                 Some(Error::BlobSyncFailed(_, _, error))
                     if error.raw_os_error() == Some(code)
             ));
@@ -2302,20 +2303,16 @@ mod tests {
             make_file(),
             0,
             IoBufs::from(IoBuf::from(b"hello")).into(),
-            WriteAtState::WritingBeforeSync,
+            WriteIntent::Durable,
             Cache::Disabled,
         );
 
         assert_eq!(read_fields(&request.build_sqe()).5, libc::RWF_DONTCACHE);
         assert!(request.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
-        assert!(!request.file.dont_cache_supported.load(Ordering::Relaxed));
+        assert!(!request.file.cache_hint_supported());
         request.cache = Cache::Disabled;
         assert_eq!(read_fields(&request.build_sqe()).5, 0);
-        assert!(
-            !request
-                .cache
-                .fallback(&request.file.dont_cache_supported, -libc::EOPNOTSUPP)
-        );
+        assert!(!request.cache.fallback(&request.file, -libc::EOPNOTSUPP));
     }
 
     #[test]
@@ -2352,7 +2349,7 @@ mod tests {
         // A resize exposes the kernel error code, including unsolicited ECANCELED.
         for code in [libc::ECANCELED, libc::EIO] {
             let file = make_file();
-            file.tracker.write();
+            file.record_mutation();
             let request = Request::Resize(ResizeRequest::new(file.clone(), 0));
             let RequestOutput::Resize(Err(Error::Io(error))) = complete(request, ACTIVE, -code)
             else {
@@ -2362,22 +2359,22 @@ mod tests {
 
             // The failure is settled at completion: the mutation stays uncovered, and the open
             // is not poisoned.
-            assert!(file.tracker.is_dirty());
-            assert_eq!(file.tracker.begin_sync(), 0);
-            assert!(file.tracker.failure().is_none());
+            assert!(file.is_dirty());
+            assert_eq!(file.begin_sync(), 0);
+            assert!(file.retained_failure().is_none());
         }
 
         // Success settles the mutation at completion without poisoning.
         let file = make_file();
-        file.tracker.write();
-        assert_eq!(file.tracker.begin_sync(), 0);
+        file.record_mutation();
+        assert_eq!(file.begin_sync(), 0);
         let request = Request::Resize(ResizeRequest::new(file.clone(), 0));
         assert!(matches!(
             complete(request, ACTIVE, 0),
             RequestOutput::Resize(Ok(()))
         ));
-        assert_eq!(file.tracker.begin_sync(), 1);
-        assert!(file.tracker.failure().is_none());
+        assert_eq!(file.begin_sync(), 1);
+        assert!(file.retained_failure().is_none());
     }
 
     #[test]
@@ -2386,8 +2383,8 @@ mod tests {
             for success in [false, true] {
                 for later_write in [false, true] {
                     let file = make_file();
-                    file.tracker.write();
-                    file.tracker.complete();
+                    file.record_mutation();
+                    file.complete_mutation();
 
                     // A durable write reaches its data sync after its last write.
                     let mut request = if write {
@@ -2395,7 +2392,7 @@ mod tests {
                             file.clone(),
                             0,
                             IoBufs::from(IoBuf::from(b"hello")).into(),
-                            WriteAtState::WritingBeforeSync,
+                            WriteIntent::Durable,
                             Cache::Enabled,
                         ))
                     } else {
@@ -2407,13 +2404,13 @@ mod tests {
 
                     // A write completing during the barrier stays dirty.
                     if later_write {
-                        file.tracker.write();
-                        file.tracker.complete();
+                        file.record_mutation();
+                        file.complete_mutation();
                     }
                     let result = if success { Ok(()) } else { Err(Error::Timeout) };
                     let (_, retired) = request.complete(result);
                     drop(retired);
-                    assert_eq!(file.tracker.is_dirty(), !success || later_write);
+                    assert_eq!(file.is_dirty(), !success || later_write);
                 }
             }
         }
@@ -2424,15 +2421,15 @@ mod tests {
         for write in [false, true] {
             for failure_first in [false, true] {
                 let file = make_file();
-                file.tracker.write();
-                file.tracker.complete();
+                file.record_mutation();
+                file.complete_mutation();
                 let mut failed = Request::Sync(SyncRequest::new(file.clone()));
                 let mut successful = if write {
                     Request::WriteAt(WriteAtRequest::new(
                         file.clone(),
                         0,
                         IoBufs::from(IoBuf::from(b"hello")).into(),
-                        WriteAtState::WritingBeforeSync,
+                        WriteIntent::Durable,
                         Cache::Enabled,
                     ))
                 } else {
@@ -2452,7 +2449,7 @@ mod tests {
                         RequestOutput::Sync(Err(Error::BlobSyncFailed(..)))
                     ));
                     assert!(matches!(
-                        file.tracker.failure(),
+                        file.retained_failure(),
                         Some(Error::BlobSyncFailed(_, _, error))
                             if error.raw_os_error() == Some(libc::EIO)
                     ));
@@ -2471,12 +2468,12 @@ mod tests {
                                 if error.raw_os_error() == Some(libc::EIO)),
                             "acknowledged after a retained failure: {result:?}"
                         );
-                        assert!(file.tracker.is_dirty());
+                        assert!(file.is_dirty());
                     } else {
                         result.unwrap();
 
                         // The whole-file sync credits the write completed before the request.
-                        assert!(!file.tracker.is_dirty());
+                        assert!(!file.is_dirty());
                     }
                     drop(retired);
                 };
@@ -2523,7 +2520,11 @@ mod tests {
         assert_eq!(buf.capacity(), capacity);
         drop(retired);
 
-        let request = Request::WriteAt(make_write_request(make_file(), Cache::Enabled));
+        let request = Request::WriteAt(make_write_request(
+            make_file(),
+            WriteIntent::Plain,
+            Cache::Enabled,
+        ));
         let (output, retired) = request.complete(Err(Error::Timeout));
         assert!(matches!(
             output,

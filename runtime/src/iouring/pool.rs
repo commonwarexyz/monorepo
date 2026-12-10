@@ -9,10 +9,11 @@
 //! [`Threads`] starts the workers after worker zero, each on a thread of its
 //! own, and joins them at shutdown.
 //!
+//! [`Threads`]: crate::iouring::runtime::Threads
+//!
 //! [`Idle`] tracks idle publications and search responsibility, and selects
-//! pool workers to wake. The unparkers in their mailboxes deliver the
-//! notifications. [`super::idle`] describes the parking sequence and wake
-//! policy.
+//! pool workers to wake, holding the unparkers that deliver the notifications.
+//! [`super::idle`] describes the parking sequence and wake policy.
 //!
 //! Each worker's [`Timers`] holds the sleeps registered on it. The pool
 //! keeps them so that a busy worker can expire the overdue timers of a peer
@@ -20,13 +21,15 @@
 //!
 //! # Placement
 //!
-//! A runnable woken on a live worker of its own pool is offered to that
-//! worker's run queue, and a new task first stays on a pool worker with
-//! nothing else queued or no other worker. Every other push goes to the global
-//! queue: wakes and spawns from outside the pool or on a closing worker, spawns
-//! that leave a busy worker, and the newest half of a full run queue. A queued
-//! runnable can still move before it runs. An overflow can send it to the
-//! global queue, and another worker can steal it.
+//! Delivery on a nonclosing worker of the task's pool calls [`Pool::place`]. A
+//! woken runnable ([`Origin::Wake`]) is always admitted. A new task's first
+//! ([`Origin::Spawn`]) is admitted when the run queue is empty or the pool has
+//! one worker. [`Pool::enqueue`] handles admitted runnables and those handed
+//! back by a pending poll. It can offer a stealable backlog to a parked worker
+//! or export runnables from a full queue. Delivery from anywhere else, and a
+//! first runnable refused by placement, use [`Pool::inject`]. Queue exports use
+//! the same path, with a batch when moving the newest half. Other workers can
+//! steal from the run queue.
 //!
 //! Workers take a share of the global queue whenever their own run queue runs
 //! dry and once every [global queue interval] of takes, so the global queue
@@ -57,12 +60,19 @@
 //! an overflow could send it back. A run queue already half full gets none,
 //! and the take moves only the runnable the caller polls next.
 //!
+//! [`CAPACITY`]: super::queue::CAPACITY
+//!
 //! # Global queue
 //!
-//! The global queue is a [`VecDeque`] behind one pool-wide mutex, with its
-//! length mirrored in an atomic. Workers read the mirror to decide whether
-//! there is anything to take, so observing zero, the common case, avoids the
-//! lock. A nonzero observation can be stale by the time the lock is acquired.
+//! [`Global`] owns the global queue and the mirror of its length, and
+//! [`Queues`] groups it with the shared ends of the run queues. The queue is a
+//! [`VecDeque`] behind one pool-wide mutex, with its length mirrored in an
+//! atomic. Workers read the mirror to decide whether there is anything to take,
+//! so observing zero, the common case, avoids the lock. A nonzero observation
+//! can be stale by the time the lock is acquired.
+//!
+//! [`Global`]: super::queues::Global
+//! [`VecDeque`]: std::collections::VecDeque
 //!
 //! A take moves a share into the taking worker's run queue under one lock. The
 //! share is one runnable more than an even split between the workers, within
@@ -83,13 +93,13 @@
 //!
 //! # Stealing
 //!
-//! A worker with nothing to run, before it parks, scans every other worker's
-//! run queue once, starting at a random one, and takes half of the first
-//! unclaimed backlog it finds, rounded down, so a runnable queued alone stays
-//! with its worker. It queues what it took in its own run queue and runs again.
-//! [`super::queue`] describes how a thief claims and copies the runnables it
-//! takes. [`super::idle`] describes how many workers search at once and how a
-//! backlog wakes a parked worker to steal it.
+//! A pool worker with peers can search when it holds or obtains a search count
+//! ([`Searcher::search`]). [`Queues::steal`] scans the other workers' run
+//! queues from a random starting point and stops at the first successful steal.
+//! It takes half of an unclaimed backlog, rounded down, when the destination
+//! has at least half its slots free. A lone runnable stays on its worker's
+//! queue. [`super::queue`] describes the claim and copy, and [`super::idle`]
+//! describes the search cap and how a backlog wakes a worker.
 //!
 //! # Lifecycle
 //!
@@ -143,70 +153,34 @@
 //! roots of the workers after worker zero, and `active` counts the workers
 //! [`Pool::finish`] waits for. One condition variable signals both the close
 //! and the last finish.
-//!
-//! # Failures
-//!
-//! A pool worker that fails sends the failure to the runner's pool failure
-//! channel, then wakes worker zero's root, which takes the failure before its
-//! next poll and unwinds with it, whether or not task panics are caught. A
-//! worker that fails while the pool runs reports before its cleanup, since
-//! cleanup waits for the pool to close, which needs the root to end. The
-//! channel outlives the root, so a failure after the root completes is taken
-//! once the pool is joined. Only the first failure is delivered.
 
 use super::{
-    idle::Idle,
+    idle::{Idle, MAX_WORKERS, Searcher},
     mailbox::{Mailbox, Message},
     park::Parker,
-    queue::{self, CAPACITY, Overflow, Push, STEALABLE},
-    runtime::{Panic, Role, Shared, Worker},
+    queue::{Overflow, Push, STEALABLE},
+    queues::{LocalQueue, Queues, Ready},
     sleep::Timers,
-    task::{Ready, Runnable},
+    task::Runnable,
 };
-use crate::utils::Panicker;
 use crossbeam_utils::CachePadded;
-use std::{
-    collections::VecDeque,
-    future::poll_fn,
-    iter, mem,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, mpsc},
-    task::Poll,
-    thread::{self, JoinHandle},
-    time::Instant,
-};
+use std::{iter, sync::Arc, time::Instant};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
-        use loom::sync::{
-            Condvar, Mutex, MutexGuard,
-            atomic::{AtomicUsize, Ordering, fence},
-        };
+        use loom::sync::{Condvar, Mutex, MutexGuard};
     } else {
         use commonware_utils::sync::{Condvar, Mutex, MutexGuard};
-        use std::sync::atomic::{AtomicUsize, Ordering, fence};
     }
 }
 
-/// Half a run queue: what an overflow keeps and what a take may fill one to.
-pub const HALF: usize = CAPACITY / 2;
-
-/// Maximum number of workers in one pool, since the idle set gives each worker
-/// one bit of a `u64`.
-pub const MAX_WORKERS: usize = 64;
-
-/// A pool worker's run queue as the pool holds it: the shared end that the
-/// other workers steal through. The worker takes its [`queue::Owner`] when it
-/// starts.
-pub type LocalQueue = queue::Queue<Runnable>;
-
-/// The global queue's contents, guarded by the pool-wide lock.
-struct GlobalQueue {
-    /// Whether pushes are still accepted. Shutdown clears it, after which a
-    /// push hands its runnables back to the caller.
-    open: bool,
-    /// Runnables waiting for any worker, oldest first.
-    runnables: VecDeque<Runnable>,
+/// Why a runnable is delivered, which decides whether a pool worker keeps it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    /// A wake published the runnable of an existing task.
+    Wake,
+    /// The runnable is a new task's first.
+    Spawn,
 }
 
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
@@ -230,18 +204,12 @@ pub struct Pool {
     /// before the other fields drop. Padded, like the global queue and its
     /// length, so parks, pushes, and takes do not contend for one cache line.
     idle: CachePadded<Idle>,
-    /// Every pool worker's mailbox, indexed by worker. All exist before any
-    /// worker starts, so a push can wake any worker from the first spawn on.
+    /// Every pool worker's mailbox, indexed by worker.
     mailboxes: Box<[Arc<Mailbox>]>,
-    /// The shared end of every pool worker's run queue, indexed by worker.
-    /// Each worker takes its owner when it starts.
-    queues: Box<[LocalQueue]>,
+    /// The global queue and the shared end of every pool worker's run queue.
+    queues: Queues,
     /// Every pool worker's sleep timers, indexed by worker.
     timers: Box<[Arc<Timers>]>,
-    /// The global queue's length, stored under its lock and read without it.
-    global_len: CachePadded<AtomicUsize>,
-    /// The global queue.
-    global: CachePadded<Mutex<GlobalQueue>>,
     /// Shutdown progress, which workers wait on through `progress`.
     closing: Mutex<Closing>,
     /// Signaled when the pool closes and when the last active worker
@@ -266,32 +234,17 @@ impl Pool {
             .map(|parker| Arc::new(Mailbox::new(parker.unparker())))
             .collect();
 
-        // A worker reads another's run queue only to steal from it, and a pool
-        // of one worker has no other worker, so its run queue is exclusive.
-        let queue = || {
-            if workers == 1 {
-                LocalQueue::exclusive()
-            } else {
-                LocalQueue::shared()
-            }
-        };
-
         // Every worker's timers count from one origin, so that a peer
         // converts its time once to check all of them.
         let origin = Instant::now();
 
         let pool = Self {
-            idle: CachePadded::new(Idle::new()),
+            idle: CachePadded::new(Idle::new(parkers.iter().map(Parker::unparker).collect())),
             mailboxes,
-            queues: (0..workers).map(|_| queue()).collect(),
+            queues: Queues::new(workers),
             timers: (0..workers)
                 .map(|_| Arc::new(Timers::new(origin)))
                 .collect(),
-            global_len: CachePadded::new(AtomicUsize::new(0)),
-            global: CachePadded::new(Mutex::new(GlobalQueue {
-                open: true,
-                runnables: VecDeque::new(),
-            })),
             closing: Mutex::new(Closing {
                 closed: false,
                 stopped: false,
@@ -307,10 +260,11 @@ impl Pool {
         self.mailboxes.len()
     }
 
-    /// The pool's idle state, through which its workers park and search and
-    /// its pushes and kicks wake them.
-    pub fn idle(&self) -> &Idle {
-        &self.idle
+    /// The part of worker `index` in searching and waking, unpublished and
+    /// holding no count. Panics if `index` is outside the pool. The caller must
+    /// not create a second live searcher for the same worker.
+    pub fn searcher(&self, index: u32) -> Searcher<'_> {
+        Searcher::for_worker(&self.idle, &self.queues, index)
     }
 
     /// Mailbox of worker `index`. Panics if the index is outside the pool.
@@ -321,25 +275,12 @@ impl Pool {
     /// Shared end of worker `index`'s run queue, whose owner the worker takes
     /// when it starts. Panics if the index is outside the pool.
     pub fn queue(&self, index: u32) -> &LocalQueue {
-        &self.queues[index as usize]
+        self.queues.local(index)
     }
 
     /// Every pool worker's sleep timers, in worker order.
     pub fn timers(&self) -> &[Arc<Timers>] {
         &self.timers
-    }
-
-    /// Lock the global queue.
-    fn global(&self) -> MutexGuard<'_, GlobalQueue> {
-        // Loom's mutex reports poisoning, the standard build's does not.
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "loom")] {
-                let queue = self.global.lock().unwrap();
-            } else {
-                let queue = self.global.lock();
-            }
-        }
-        queue
     }
 
     /// Lock the shutdown progress.
@@ -368,94 +309,73 @@ impl Pool {
         }
     }
 
-    /// Queue `runnable` for any worker and wake a parked one. Once the queue
-    /// has closed, returns the runnable for the caller to discard. The task
-    /// set closed first, so teardown clears its task or already has.
-    pub fn push(&self, runnable: Runnable) -> Result<(), Runnable> {
-        self.push_batch(iter::once(runnable))
-            .map_err(|mut refused| refused.next().unwrap())
+    /// Queue `runnable` for any worker and wake a parked one, or discard it
+    /// once the queue has closed. The task set closed first, so teardown clears
+    /// its task or already has.
+    #[inline]
+    pub fn inject(&self, runnable: Runnable) {
+        self.inject_batch(iter::once(runnable));
+    }
+
+    /// Queue `runnables` for any worker under one lock and wake a parked
+    /// worker, or discard them once the queue has closed, as [`Self::inject`]
+    /// does.
+    fn inject_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) {
+        // Discarded after the lock is released.
+        if let Err(refused) = self.push_batch(runnables) {
+            for runnable in refused {
+                runnable.discard();
+            }
+        }
     }
 
     /// Queue `runnables` for any worker under one lock and wake a parked
     /// worker. Once the queue has closed, returns them for the caller to
-    /// discard, as [`Self::push`] does.
+    /// discard.
     fn push_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
-        {
-            let mut queue = self.global();
-            if !queue.open {
-                return Err(runnables);
-            }
-            queue.runnables.extend(runnables);
-
-            // Under the lock, so the mirror's stores follow the queue's own
-            // order.
-            self.global_len
-                .store(queue.runnables.len(), Ordering::Release);
-        }
-
-        // Pairs with the fence in `Searcher::prepare_park`, which a worker
-        // puts between publishing its bit and its last look. Either the loads
-        // in `Idle::notify_global` see the bit, or that look sees the length
-        // stored above. The pair alone forbids both sides missing the other's
-        // store, so the loads that follow need no ordering of their own.
-        fence(Ordering::SeqCst);
-        self.idle.notify_global(&self.mailboxes);
+        self.queues.global().push(runnables)?;
+        self.idle.notify_global();
         Ok(())
     }
 
-    /// Whether the global queue holds runnables, read without the lock. After
-    /// a worker publishes itself idle, the fence pairing with [`Self::push`]
-    /// ensures that a push it misses here leaves some worker, not necessarily
-    /// this one, woken or running to take it.
+    /// Whether the mirror reports runnables in the global queue. This hint
+    /// takes no queue lock, and either answer can be stale.
     pub fn has_global(&self) -> bool {
-        self.global_len.load(Ordering::Acquire) != 0
+        !self.queues.global().is_empty()
     }
 
     /// Take a share of the global queue: one runnable more than an even split
-    /// between the workers. Returns the oldest and queues the rest in `ready`,
-    /// no more than it has room for and no more than would fill it to half, so
-    /// a take into a run queue already half full returns only the oldest.
+    /// between the workers, as [`Global::take`] describes. The caller owns
+    /// `ready` for a worker in this pool and must poll or discard the returned
+    /// runnable.
     ///
-    /// The caller owns `ready` for a worker in this pool and must poll or
-    /// discard the returned runnable. Returns `None` if the mirrored length
-    /// is zero or another take or the close has emptied the queue before it
-    /// is locked.
+    /// [`Global::take`]: super::queues::Global::take
+    #[inline]
     #[must_use]
     pub fn take(&self, ready: &mut Ready) -> Option<Runnable> {
-        // The queue is usually empty, so the mirrored length answers that
-        // without the lock.
-        if !self.has_global() {
-            return None;
+        self.queues.global().take(ready, || self.workers())
+    }
+
+    /// Offer `runnable`, delivered for `origin`, to a pool worker's run queue
+    /// `ready`. A woken runnable is always admitted. A new task's first
+    /// runnable is admitted only when `ready` is empty or the pool has one
+    /// worker, and is handed back otherwise, for the caller to push into the
+    /// global queue once it holds no worker borrow. An admitted runnable is
+    /// handed to [`Self::enqueue`], whose documentation says where it ends up.
+    /// The caller owns `ready` for a worker in this pool, and the runnable
+    /// belongs to this pool's task set.
+    #[inline]
+    pub fn place(
+        &self,
+        ready: &mut Ready,
+        origin: Origin,
+        runnable: Runnable,
+    ) -> Result<(), Runnable> {
+        if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
+            return Err(runnable);
         }
-        let mut queue = self.global();
-
-        // One more than an even split, so a lone runnable still moves and a
-        // burst spreads over the workers that look. Another take may have
-        // emptied the queue since the check above, so the share never exceeds
-        // what is left.
-        let len = queue.runnables.len();
-        let share = (len / self.workers() + 1).min(len);
-
-        // The caller polls the first runnable next, and the run queue takes the
-        // rest. Filling at most its oldest half keeps every taken runnable out
-        // of the half an overflow exports and bounds the work under the lock.
-        // The room read here only grows before the pushes below.
-        let admitted = ready.room().min(HALF.saturating_sub(ready.len()));
-        let count = share.min(admitted + 1);
-
-        // The rest join the tail of the run queue, behind the work already
-        // there, published with one tail store before the length below, so a
-        // worker that reads that length also sees them.
-        let mut taken = queue.runnables.drain(..count);
-        let first = taken.next();
-        ready.push_batch(taken);
-
-        // Store the new length before unlocking, so the mirror's stores follow
-        // the queue's own order and a stale length never overwrites a newer
-        // one.
-        self.global_len
-            .store(queue.runnables.len(), Ordering::Release);
-        first
+        self.enqueue(ready, runnable);
+        Ok(())
     }
 
     /// Queue `runnable` in a pool worker's run queue `ready`, offering a
@@ -472,15 +392,11 @@ impl Pool {
         match ready.push(runnable) {
             Push::Pushed(len) => {
                 if len >= STEALABLE && self.workers() > 1 {
-                    self.kick();
+                    self.idle.kick();
                 }
             }
             Push::Overflow(batch, runnable) => self.overflow(batch, runnable),
-            Push::Claimed(runnable) => {
-                if let Err(runnable) = self.push(runnable) {
-                    runnable.discard();
-                }
-            }
+            Push::Claimed(runnable) => self.inject(runnable),
         }
     }
 
@@ -490,50 +406,8 @@ impl Pool {
     #[inline(never)]
     fn overflow(&self, batch: Overflow<'_, Runnable>, runnable: Runnable) {
         #[cfg(test)]
-        super::runtime::tests::before_overflow(self);
-        if let Err(refused) = self.push_batch(batch.chain(iter::once(runnable))) {
-            for runnable in refused {
-                runnable.discard();
-            }
-        }
-    }
-
-    /// Scan every run queue but worker `index`'s once, from `start`, and steal
-    /// half of the first backlog found into `ready`. Returns whether a steal
-    /// moved any runnable. The caller holds a search count and supplies worker
-    /// `index`'s empty run queue, with `start` inside the pool. A pending claim
-    /// can leave insufficient room even in an empty destination.
-    #[inline]
-    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
-        let workers = self.workers();
-        (0..workers)
-            .map(|offset| (start + offset) % workers)
-            .filter(|&victim| victim != index as usize)
-            .any(|victim| self.queues[victim].steal_into(ready) > 0)
-    }
-
-    /// Ask [`Idle::notify`] to wake a parked worker for a run queue's backlog
-    /// or to carry on the last returned count's search. A held search count
-    /// suppresses the request. See [`super::idle`] for the wake policy.
-    #[inline]
-    pub fn kick(&self) {
-        // Pairs with the fence in `Searcher::prepare_park`. Either the loads
-        // in `Idle::notify` see the worker's bit, or its last look sees what
-        // the caller published before this fence: the run queue's new tail or
-        // the return of the last search count.
-        fence(Ordering::SeqCst);
-        self.idle.notify(&self.mailboxes);
-    }
-
-    /// Whether a run queue other than worker `index`'s holds an unclaimed
-    /// backlog that a steal would take from. The answer is a snapshot, and
-    /// another worker can pop or claim the backlog before a later steal.
-    #[inline]
-    pub fn has_stealable(&self, index: u32) -> bool {
-        self.queues
-            .iter()
-            .enumerate()
-            .any(|(other, queue)| other != index as usize && queue.is_stealable())
+        tests::before_overflow(self);
+        self.inject_batch(batch.chain(iter::once(runnable)));
     }
 
     /// Count one more pool worker that shutdown waits for. Each worker enters
@@ -550,12 +424,7 @@ impl Pool {
     pub fn close(&self) {
         // Refuse later pushes and take what is queued under one lock, so every
         // runnable is either discarded here or handed back to its pusher.
-        let runnables = {
-            let mut queue = self.global();
-            queue.open = false;
-            self.global_len.store(0, Ordering::Release);
-            mem::take(&mut queue.runnables)
-        };
+        let runnables = self.queues.global().close();
 
         // Releasing references runs no user code, since each task is still
         // retained for teardown or its future is already gone.
@@ -593,7 +462,7 @@ impl Pool {
     }
 
     /// Whether worker zero has stopped the pool.
-    fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         self.closing().stopped
     }
 
@@ -634,183 +503,32 @@ impl Pool {
     }
 }
 
-/// The threads of the pool workers after worker zero, which runs on the
-/// runner's thread.
-///
-/// Worker zero must finish its cleanup before these threads are joined or this
-/// value is dropped, so the other workers can pass the shutdown barrier.
-#[derive(Default)]
-pub struct Threads {
-    /// Join handles in worker order, starting at worker one, each joined once
-    /// its worker has cleaned up.
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl Threads {
-    /// Start pool worker `index` with `parker`, the parker [`Pool::new`]
-    /// returned for it, and wait until it has created its io_uring ring. Every
-    /// failure of a started worker is sent to `failures`, which interrupts the
-    /// root while it runs. The runner collects a later one after joining the
-    /// pool.
-    ///
-    /// Worker zero starts every other worker this way, in index order, after
-    /// it enters the shutdown barrier. Panics with a startup failure, after
-    /// which worker zero's cleanup stops the workers already started.
-    pub fn start(
-        &mut self,
-        shared: &Arc<Shared>,
-        failures: &Panicker,
-        index: usize,
-        parker: Parker,
-    ) {
-        #[cfg(test)]
-        let _fault = super::runtime::tests::before_pool_worker(shared, index);
-        let (ready, started) = mpsc::channel();
-        let shared = shared.clone();
-        let failures = failures.clone();
-        let handle = thread::Builder::new()
-            .name(format!("iouring-pool-{index}"))
-            .stack_size(shared.cfg.thread_stack_size())
-            .spawn(move || run(shared, index as u32, parker, ready, failures))
-            .expect("pool worker thread must spawn");
-
-        // Keep the handle before waiting, so a worker that fails at startup
-        // is still joined.
-        self.handles.push(handle);
-
-        // One worker at a time: each has entered the barrier and created its
-        // io_uring ring before the next starts. A startup failure resumes
-        // here, inside worker zero's root builder, so the runner's root is
-        // never built.
-        match started
-            .recv()
-            .expect("pool worker must report its startup before exiting")
-        {
-            Ok(()) => {}
-            Err(panic) => resume_unwind(panic),
-        }
-    }
-
-    /// Join every worker, resuming the first panic returned by a join. A later
-    /// payload is leaked rather than dropped, since its destructor may panic.
-    pub fn join(&mut self) {
-        let mut first: Option<Panic> = None;
-        for thread in self.handles.drain(..) {
-            if let Err(panic) = thread.join() {
-                if first.is_none() {
-                    first = Some(panic);
-                } else {
-                    mem::forget(panic);
-                }
-            }
-        }
-        if let Some(panic) = first {
-            resume_unwind(panic);
-        }
-    }
-}
-
-impl Drop for Threads {
-    fn drop(&mut self) {
-        // Joins the workers when an unwind skips the runner's own join. Worker
-        // zero's cleanup, which runs first, has stopped them.
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.join())) {
-            mem::forget(panic);
-        }
-    }
-}
-
-/// Run pool worker `index` on its own thread until worker zero stops the
-/// pool. Reports readiness, or the startup failure, through `ready`.
-///
-/// Once started, the worker sends every failure to `failures` and wakes worker
-/// zero's root, which takes the failure before its next poll. A failure that
-/// ends the worker early goes before cleanup, since cleanup waits for the pool
-/// to close, which happens only once worker zero's root ends.
-fn run(
-    shared: Arc<Shared>,
-    index: u32,
-    parker: Parker,
-    ready: mpsc::Sender<Result<(), Panic>>,
-    failures: Panicker,
-) {
-    // Kept beyond the worker, so a failure reported after its cleanup can
-    // still wake worker zero's root.
-    let pool = shared.pool.clone();
-
-    // Readiness is sent only once the worker exists with its io_uring ring and
-    // TLS. The sender is kept until then so a startup failure can be returned.
-    let mut ready = Some(ready);
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let (mut worker, _) = Worker::run(
-            shared,
-            Role::Pool(index),
-            parker,
-            || {
-                let _ = ready.take().unwrap().send(Ok(()));
-
-                // The root only waits for worker zero to stop the pool, which
-                // wakes it through this worker's mailbox.
-                poll_fn(|_| {
-                    if pool.is_stopped() {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                })
-            },
-            None,
-        )?;
-
-        // A failure that ended the drive loop is reported before cleanup.
-        if let Some(panic) = worker.take_panic() {
-            failures.notify(panic);
-            let _ = pool.mailbox(0).send(Message::WakeRoot);
-        }
-        worker.cleanup();
-        Ok::<_, Panic>(worker.take_panic())
-    }));
-    let panic = match result {
-        Ok(Ok(None)) => return,
-        Ok(Ok(Some(panic))) | Ok(Err(panic)) | Err(panic) => panic,
-    };
-
-    match ready {
-        // A worker that never started must keep the root from running. The
-        // send fails only if the starter is gone, and then the payload is
-        // leaked rather than dropped, since its destructor may panic.
-        Some(ready) => {
-            if let Err(error) = ready.send(Err(panic)) {
-                mem::forget(error);
-            }
-        }
-
-        // A failure during cleanup, or one that escaped the worker, reaches
-        // the runner the same way as one that ended the drive loop.
-        None => {
-            failures.notify(panic);
-            let _ = pool.mailbox(0).send(Message::WakeRoot);
-        }
-    }
-}
-
-/// Pool fixtures and tests of queueing, stealing, and shutdown.
+/// Pool fixtures, the hook that pauses a run queue at its overflow, and tests
+/// of queueing, stealing, and shutdown.
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::iouring::{
         idle::Searcher,
         park::tests::notifications,
+        queue::CAPACITY,
+        queues::HALF,
         task::{
             Task,
             tests::{queue, refs, task_of},
         },
         tasks::Tasks,
     };
+    use commonware_utils::sync::Mutex;
     use std::{
         future::pending,
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::Weak,
+        ptr,
+        sync::{
+            Weak,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread,
         time::Duration,
     };
@@ -821,28 +539,78 @@ pub mod tests {
     /// How long a test watches for a thread that must stay blocked.
     const BLOCKED: Duration = Duration::from_millis(20);
 
+    /// A callback for a pool's next run queue overflow, keyed by the pool's
+    /// address.
+    type OverflowHook = (usize, Box<dyn FnOnce() + Send>);
+
+    /// Whether an overflow hook was ever installed, so overflows otherwise skip
+    /// the lock.
+    static OVERFLOW_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
+
+    /// Callbacks each run once by the worker whose run queue overflows next.
+    static OVERFLOW_HOOKS: Mutex<Vec<OverflowHook>> = Mutex::new(Vec::new());
+
+    /// Run `hook` when a run queue of `pool` next overflows, after it hands
+    /// over its newest half and before the batch reaches the global queue. The
+    /// hook runs on the overflowing worker's thread once the hook list is
+    /// unlocked, but while that worker's local state is borrowed, so it must
+    /// not reach that state.
+    pub fn on_next_overflow(pool: &Pool, hook: impl FnOnce() + Send + 'static) {
+        OVERFLOW_HOOKS
+            .lock()
+            .push((ptr::from_ref(pool).addr(), Box::new(hook)));
+        OVERFLOW_HOOKS_ARMED.store(true, Ordering::Release);
+    }
+
+    /// Remove the hook installed for this pool's next overflow, if any, and run
+    /// it once the hook list is unlocked.
+    pub(super) fn before_overflow(pool: &Pool) {
+        if !OVERFLOW_HOOKS_ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let key = ptr::from_ref(pool).addr();
+        let hook = {
+            let mut hooks = OVERFLOW_HOOKS.lock();
+            hooks
+                .iter()
+                .position(|hook| hook.0 == key)
+                .map(|at| hooks.swap_remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     impl Pool {
+        /// Queue `runnable` for any worker and wake a parked one, as
+        /// [`Pool::inject`] does, but return it once the queue has closed.
+        pub fn push(&self, runnable: Runnable) -> Result<(), Runnable> {
+            self.push_batch(iter::once(runnable))
+                .map_err(|mut refused| refused.next().unwrap())
+        }
+
         /// Take the oldest runnable from the global queue.
         #[must_use]
         pub fn pop(&self) -> Option<Runnable> {
-            if !self.has_global() {
-                return None;
-            }
-            let mut queue = self.global();
-            let runnable = queue.runnables.pop_front();
-            self.global_len
-                .store(queue.runnables.len(), Ordering::Release);
-            runnable
+            self.queues.global().pop()
         }
 
         /// Whether the global queue has closed.
         pub fn is_closed(&self) -> bool {
-            !self.global().open
+            self.queues.global().is_closed()
         }
 
-        /// Every pool worker's mailbox, indexed by worker.
-        pub fn mailboxes(&self) -> &[Arc<Mailbox>] {
-            &self.mailboxes
+        /// The pool's idle state, through which its workers park and search and
+        /// its pushes and kicks wake them.
+        pub fn idle(&self) -> &Idle {
+            &self.idle
+        }
+
+        /// Steal from the other run queues into worker `index`'s, as
+        /// [`Queues::steal`] does.
+        #[cfg(feature = "loom")]
+        pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
+            self.queues.steal(index, start, ready)
         }
     }
 
