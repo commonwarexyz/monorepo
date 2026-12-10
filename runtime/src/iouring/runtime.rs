@@ -298,23 +298,25 @@ const BATCH_SIZE: usize = 64;
 /// I/O completions, served between batches, wait about as long behind long
 /// polls as behind short ones.
 ///
-/// A batch that polls its full size is timed from the service pass before it,
-/// whose time sample it reuses, with one clock read at its end. The next
-/// batch's size is scaled so it lasts about this long: it shrinks at once,
-/// grows at most twofold, and stays between one poll and [`BATCH_SIZE`]. Polls
-/// short enough to fill a batch within this time keep [`BATCH_SIZE`]. A batch
-/// that ends early, because the run queue emptied, the backlog slice ran out
-/// or a deadline came due, reads no clock and leaves the size, as does a batch
-/// after an idle wait.
+/// A batch that its limit ends, its paced size or the deadline cap below, is
+/// timed from the service pass before it, whose time sample it reuses, with
+/// one clock read at its end, which gives the time per poll. Only a batch that
+/// polls its full size rescales the size, so that the next batch lasts about
+/// this long: it shrinks at once, grows at most twofold, and stays between one
+/// poll and [`BATCH_SIZE`]. Polls short enough to fill a batch within this
+/// time keep [`BATCH_SIZE`]. A batch that ends early because the run queue
+/// emptied or the backlog slice ran out reads no clock and changes nothing, as
+/// does a batch after an idle wait.
 ///
 /// Only a service pass fires a sleep, so a batch also ends about when the
 /// worker's earliest sleep or request deadline comes due: its polls are capped
-/// at the time to that deadline divided by the time per poll the last timed
-/// batch measured. Without the cap a sleep that comes due just after a pass
-/// waits a whole batch, and a task that sleeps again right after each wake,
-/// for a period that is a multiple of the batch's length, comes due just after
-/// a pass every time. The cap reads no clock and stays off until a batch has
-/// been timed.
+/// at the time to that deadline divided by the time per poll the latest timed
+/// batch measured, capped or not, so a worker whose every batch the cap ends
+/// still follows its polls' length. Without the cap a sleep that comes due just
+/// after a pass waits a whole batch, and a task that sleeps again right after
+/// each wake, for a period that is a multiple of the batch's length, comes due
+/// just after a pass every time. The cap reads no clock and stays off until a
+/// batch has been timed.
 const BATCH_TIME: Duration = Duration::from_micros(500);
 
 /// Polling time after which a pool worker whose latest service pass left work
@@ -1617,30 +1619,35 @@ impl Worker {
         kernel_deferred
     }
 
-    /// Size the next batch of task polls from a batch that polled its full
-    /// size, timed from the latest service pass, so that a batch lasts about
-    /// [`BATCH_TIME`]. After an idle wait the size stays.
+    /// Time a batch that its limit ended after `polled` polls, from the
+    /// latest service pass, for the time per poll that the deadline cap uses.
+    /// A batch that polled its full paced size, `full`, also sizes the next
+    /// batch so that it lasts about [`BATCH_TIME`]. After an idle wait neither
+    /// changes.
     #[cold]
     #[inline(never)]
-    fn pace_batch(&mut self) {
+    fn pace_batch(&mut self, polled: usize, full: bool) {
         let Some(start) = self.last_pass else {
             return;
         };
+        let elapsed = start.elapsed().as_nanos().max(1);
+        let polls = polled as u128;
+        self.poll_nanos = (elapsed / polls).max(1);
 
         // Shrink at once, grow at most twofold, so a few short polls do not
         // send a worker of long polls back to a full batch.
-        let elapsed = start.elapsed().as_nanos().max(1);
-        let polls = self.batch as u128;
-        self.poll_nanos = (elapsed / polls).max(1);
-        let next = ((polls * BATCH_TIME.as_nanos() + elapsed / 2) / elapsed).min(2 * polls);
-        self.batch = next.clamp(1, BATCH_SIZE as u128) as usize;
+        if full {
+            let next = ((polls * BATCH_TIME.as_nanos() + elapsed / 2) / elapsed).min(2 * polls);
+            self.batch = next.clamp(1, BATCH_SIZE as u128) as usize;
+        }
     }
 
     /// Polls the next batch may make: its paced size, capped so that the batch
     /// ends about when this worker's earliest sleep or request deadline after
     /// the latest service pass comes due, as estimated from the time per poll
-    /// of the latest timed batch (see [`BATCH_TIME`]). A deadline at or before
-    /// that pass, or no timed batch yet, leaves the paced size.
+    /// of the latest timed batch, capped or not (see [`BATCH_TIME`]). A
+    /// deadline at or before that pass, or no timed batch yet, leaves the paced
+    /// size.
     #[inline]
     fn batch_limit(&self) -> usize {
         let Some(start) = self.last_pass else {
@@ -1796,8 +1803,9 @@ impl Worker {
                 // budgeted passes keep pace however long each poll runs.
                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
+                let limit = self.batch_limit();
                 let mut polled = 0;
-                for _ in 0..self.batch_limit() {
+                for _ in 0..limit {
                     let Some(runnable) = self.next_runnable(shift) else {
                         break;
                     };
@@ -1833,10 +1841,11 @@ impl Worker {
                     }
                 }
 
-                // Only a batch that its paced size ended says how long that
-                // size takes to poll. One capped at a deadline polls fewer.
-                if polled == self.batch {
-                    self.pace_batch();
+                // A batch that its limit ended says how long a poll takes, and
+                // only one that its paced size ended rescales that size. One
+                // that ran out of work or the backlog slice says neither.
+                if polled != 0 && polled == limit {
+                    self.pace_batch(polled, limit == self.batch);
                 }
             }
 

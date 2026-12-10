@@ -4688,7 +4688,12 @@ fn test_busy_worker_checks_the_global_queue_every_interval() {
 /// a few of those polls of each deadline. Its sleep comes due within a batch,
 /// and the batch ends at the deadline rather than at its paced size. Otherwise
 /// each deadline would fall just after a pass, a few polls after the one that
-/// fired the previous sleep, and every wake would wait a whole batch.
+/// fired the previous sleep, and every wake would wait a whole batch, about
+/// `BATCH_TIME / POLL` polls.
+///
+/// Lateness is counted in the requeuing task's polls that start at or after
+/// the deadline before the wake, not in time, so a slow or preempted host,
+/// which stretches the polls and the batch alike, leaves the count alone.
 #[test]
 fn test_periodic_sleep_ends_the_batch_at_its_deadline() {
     /// Time each poll of the requeuing task spins.
@@ -4698,12 +4703,16 @@ fn test_periodic_sleep_ends_the_batch_at_its_deadline() {
     const SLEEPS: usize = 40;
 
     Runner::new(config()).start(|context| async move {
+        // When each poll of the requeuing task started, in order, since the
+        // only worker runs it and the sleeper alike.
+        let starts = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let spinner = context.child("spinner").spawn({
-            let stop = stop.clone();
+            let (starts, stop) = (starts.clone(), stop.clone());
             move |_| async move {
                 while !stop.load(Ordering::Relaxed) {
                     let began = Instant::now();
+                    starts.lock().push(began);
 
                     while began.elapsed() < POLL {
                         std::hint::spin_loop();
@@ -4715,26 +4724,31 @@ fn test_periodic_sleep_ends_the_batch_at_its_deadline() {
         });
 
         let period = 2 * BATCH_TIME;
-        let sleeper = context.child("sleeper").spawn(move |context| async move {
-            let mut late = Vec::new();
+        let sleeper = context.child("sleeper").spawn({
+            let starts = starts.clone();
+            move |context| async move {
+                let mut late = Vec::new();
 
-            for _ in 0..2 * SLEEPS {
-                let at = Instant::now();
-                context.sleep(period).await;
-                late.push(at.elapsed().saturating_sub(period));
+                for _ in 0..2 * SLEEPS {
+                    let deadline = Instant::now() + period;
+                    context.sleep(period).await;
+                    let starts = starts.lock();
+                    let before = starts.partition_point(|start| *start < deadline);
+                    late.push(starts.len() - before);
+                }
+
+                late
             }
-
-            late
         });
 
         let mut late = sleeper.await.unwrap().split_off(SLEEPS);
         stop.store(true, Ordering::Relaxed);
         spinner.await.unwrap();
 
-        // Behind a whole batch, the median would be most of `BATCH_TIME`.
+        // Behind a whole batch, the median would be about 25 polls.
         late.sort_unstable();
         let median = late[SLEEPS / 2];
-        assert!(median < 10 * POLL, "median lateness {median:?}");
+        assert!(median <= 6, "median lateness of {median} polls");
     });
 }
 
