@@ -77,13 +77,14 @@ impl Operation {
         let Local {
             driver,
             deferred,
-            now,
+            clock,
             ..
         } = &mut *local;
-        let id = driver
-            .as_mut()
-            .unwrap()
-            .admit(request, Observer::Local(None), *now, deferred);
+        let id =
+            driver
+                .as_mut()
+                .unwrap()
+                .admit(request, Observer::Local(None), clock.now(), deferred);
         Self {
             state: State::Waiting {
                 mailbox,
@@ -217,13 +218,13 @@ pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> 
         let Local {
             driver,
             deferred,
-            now,
+            clock,
             ..
         } = &mut *local;
         driver.as_mut().unwrap().admit(
             Request::Sync(request),
             Observer::DetachedSync(sender),
-            *now,
+            clock.now(),
             deferred,
         );
     }
@@ -510,7 +511,7 @@ pub mod tests {
         runner().start(|context| async move {
             let deadline = Instant::now();
             context.sleep(Duration::from_millis(1)).await;
-            assert!(Local::current().unwrap().borrow().now >= deadline);
+            assert!(Local::current().unwrap().borrow().clock.now() >= deadline);
 
             let (fd, mut peer) = socket();
             peer.write_all(b"x").unwrap();
