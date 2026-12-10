@@ -6,8 +6,9 @@
 //! named `iou-pool-{index}`, which [`Threads`] starts and joins.
 //!
 //! This module holds the runtime layer of pool workers: their OS threads, the
-//! polling of ordinary tasks and the steal before parking on [`Worker`], and a
-//! pool worker's shutdown cleanup ([`Worker::cleanup_pool`]). The scheduling
+//! polling of ordinary tasks and the steal before parking on [`Worker`], the
+//! size of a worker's batches of polls ([`Batches`]), and a pool worker's
+//! shutdown cleanup ([`Worker::cleanup_pool`]). The scheduling
 //! structure that every task and thread reaches ([`Pool`], run queues, global
 //! queue, idle state, timers, and the shutdown barrier state) lives in
 //! [`sched::pool`].
@@ -25,16 +26,39 @@ use crate::{
             pool::{Pick, Pool, Shift},
             task::{AfterPoll, Runnable},
         },
+        wheel::InstantExt as _,
     },
     utils::Panicker,
 };
 use std::{
     cell::RefCell,
+    mem,
     num::NonZeroU64,
     sync::Arc,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+/// Time a pool worker aims to spend between two service passes, so its timers
+/// and I/O completions, served by those passes, wait about as long behind long
+/// polls as behind short ones.
+///
+/// A batch that polls its full size is timed from the service pass before it
+/// to the pass after it, by the time samples those passes take anyway, so it
+/// reads no clock of its own. Its time therefore includes the turn's service
+/// pass, root poll, messages and callbacks. The next batch's size is scaled so
+/// that a turn lasts about this long: it shrinks at once, grows at most
+/// twofold, and stays between one poll and [`BATCH_SIZE`]. Polls short enough
+/// to fill a batch within this time keep [`BATCH_SIZE`]. The size cannot tell
+/// the turn's other work from its polls, so while a turn's service pass or
+/// callbacks alone take about this long or more, the batch shrinks to a few
+/// polls, and to one once they take twice as long, which keeps the passes as
+/// close as that work allows. A batch that ends before its full size because
+/// the run queue emptied or the backlog slice ran out is not timed and leaves
+/// the size, while one whose last poll also used up the slice is timed. Nor is
+/// the first batch after an idle wait, which follows no pass: the wait leaves
+/// the time unread until the next pass, as it does for sleeps.
+pub(super) const BATCH_TIME: Duration = Duration::from_micros(500);
 
 /// Polling time after which a pool worker whose latest service pass left work
 /// behind ends its batch of task polls.
@@ -54,16 +78,16 @@ use std::{
 /// fire. Request deadlines and rescue of a peer's sleeps use their full expiry
 /// budgets without a separate fire cap.
 ///
-/// Between two passes the worker polls a batch of up to [`BATCH_SIZE`] tasks,
-/// so with long polls a full batch would hold each further budget back by that
-/// many polls. While the latest pass left work behind (see
+/// Between two passes the worker polls a batch paced to about [`BATCH_TIME`],
+/// so with long polls a batch would hold each further budget back by several
+/// of them. While the latest pass left work behind (see
 /// [`Worker::backlog`]), the worker also checks the time after each poll and
 /// ends the batch once this slice has passed and its run queue has room, so the
 /// next pass follows after about one slice and one poll, plus the root poll and
 /// callbacks of the turn. A pass into a full run queue could fire only one
 /// sleep, whose wake would overflow the queue. A budget's pass is short next to
 /// the slice, so tasks keep most of the worker while a backlog drains. A batch
-/// still ends earlier at [`BATCH_SIZE`] polls or an empty queue.
+/// still ends earlier at its paced size or at an empty queue.
 ///
 /// [`BUDGET`]: crate::iouring::wheel::BUDGET
 /// [`timers`]: crate::iouring::sched::timers
@@ -127,9 +151,84 @@ impl Drop for Threads {
     }
 }
 
+/// The size of a pool worker's batches of task polls, paced so that a turn
+/// lasts about [`BATCH_TIME`].
+pub(super) struct Batches {
+    /// Task polls in the next batch.
+    size: usize,
+    /// When the latest service pass sampled the time, unless the worker waited
+    /// idle since, which would make the next batch read as long.
+    last_pass: Option<Instant>,
+    /// Whether a batch polled its full size since the latest pass, for the
+    /// next pass to time.
+    ended: bool,
+}
+
+impl Batches {
+    /// Full batches, until the first is timed.
+    pub(super) const fn new() -> Self {
+        Self {
+            size: BATCH_SIZE,
+            last_pass: None,
+            ended: false,
+        }
+    }
+
+    /// Polls the next batch may make: its paced size.
+    #[inline]
+    const fn limit(&self) -> usize {
+        self.size
+    }
+
+    /// Record a batch that made `polled` polls of its `limit`. Only a batch
+    /// that its limit ended is timed: one that ended sooner because the run
+    /// queue emptied or the backlog slice ran out is not.
+    #[inline]
+    const fn end(&mut self, polled: usize, limit: usize) {
+        if polled == limit {
+            self.ended = true;
+        }
+    }
+
+    /// Record a service pass that sampled `now`, and time the batch before it
+    /// from the pass before that, if it polled its full size.
+    #[inline]
+    pub(super) fn pass(&mut self, now: Instant) {
+        if mem::take(&mut self.ended)
+            && let Some(start) = self.last_pass
+        {
+            self.pace(now.nanos_since(start).max(1));
+        }
+        self.last_pass = Some(now);
+    }
+
+    /// Forget the latest pass after an idle wait, so the next batch is not
+    /// timed.
+    #[inline]
+    pub(super) const fn rest(&mut self) {
+        self.last_pass = None;
+    }
+
+    /// Size the next batch from a full batch that took `elapsed` nanoseconds
+    /// from pass to pass, so that a turn lasts about [`BATCH_TIME`].
+    #[inline(never)]
+    fn pace(&mut self, elapsed: u64) {
+        // The size changes if the batch took longer than the target, or if it
+        // may grow. Otherwise it stays, without a division.
+        let target = BATCH_TIME.as_nanos() as u64;
+        if elapsed > target || self.size < BATCH_SIZE {
+            // Shrink at once, grow at most twofold, so a few short polls do
+            // not send a worker of long polls back to a full batch.
+            let polls = self.size as u64;
+            let next = ((polls * target + elapsed / 2) / elapsed).clamp(1, BATCH_SIZE as u64);
+            self.size = next.min(2 * polls) as usize;
+        }
+    }
+}
+
 impl Worker {
     /// Poll a bounded batch of ordinary tasks from this pool worker's run queue
-    /// and the pool's global queue.
+    /// and the pool's global queue, of the size [`Batches`] paces.
     ///
     /// Bounds task polling so a self-waking task cannot starve the root,
     /// mailbox, or io_uring service. While the latest service pass left work
@@ -138,7 +237,7 @@ impl Worker {
     /// long each poll runs.
     #[inline]
     pub(super) fn poll_pool(
-        &self,
+        &mut self,
         pool: &Pool,
         searcher: &mut Searcher<'_>,
         shift: &mut Shift<'_>,
@@ -146,10 +245,13 @@ impl Worker {
     ) {
         let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
-        for _ in 0..BATCH_SIZE {
+        let limit = self.batches.limit();
+        let mut polled = 0;
+        while polled < limit {
             let Some(runnable) = self.next_runnable(shift) else {
                 break;
             };
+            polled += 1;
 
             // User code can wake a backlog and wait for a peer to run it.
             // Return the count so those wakes can kick a parked peer.
@@ -180,6 +282,10 @@ impl Worker {
                 break;
             }
         }
+
+        // The next pass times a batch that its limit ended, including one whose
+        // last poll also used up the backlog slice.
+        self.batches.end(polled, limit);
     }
 
     /// Take the next runnable to poll, as `shift` picks it: a share of the
@@ -288,7 +394,7 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::BACKLOG_SLICE;
+    use super::{BACKLOG_SLICE, BATCH_TIME, Batches};
     use crate::{
         IoBufMut, Runner as _,
         iouring::{
@@ -323,6 +429,7 @@ mod tests {
         io::Write as _,
         os::{fd::OwnedFd, unix::net::UnixStream},
         sync::{Barrier, OnceLock, atomic::AtomicUsize},
+        task::Wake,
         thread::ThreadId,
     };
 
@@ -510,6 +617,58 @@ mod tests {
         async fn finish(self) -> T {
             self.task.await.unwrap()
         }
+    }
+
+    /// Counts a task's polls that share one service time, so no service pass
+    /// came between them.
+    #[derive(Default)]
+    struct Runs {
+        /// Service time of the latest poll.
+        turn: Option<Instant>,
+        /// Polls that shared it so far.
+        run: usize,
+    }
+
+    impl Runs {
+        /// Count a poll, returning its service time and how many polls have
+        /// shared that so far.
+        fn count(&mut self) -> (Option<Instant>, usize) {
+            let turn = timers::tests::turn();
+            self.run = if turn == self.turn { self.run + 1 } else { 1 };
+            self.turn = turn;
+            (turn, self.run)
+        }
+    }
+
+    /// Spawn a poller whose every poll spins for twice the backlog slice, and
+    /// whose final state ends with the longest run of its polls between two
+    /// service passes while `draining` was set.
+    fn spin_while_draining(
+        context: &Context,
+        draining: Arc<AtomicBool>,
+    ) -> LongPoller<(Runs, usize)> {
+        LongPoller::spawn_until(
+            context,
+            2 * BACKLOG_SLICE,
+            (Runs::default(), 0),
+            move |(runs, longest)| {
+                let (_, run) = runs.count();
+                if draining.load(Ordering::Relaxed) {
+                    *longest = run.max(*longest);
+                }
+
+                false
+            },
+        )
+    }
+
+    /// Run a batch on `batches` that makes `polled` polls, or its limit if that
+    /// is fewer, followed by a pass `took` after the latest one, at `at`.
+    fn run_batch(batches: &mut Batches, at: &mut Instant, polled: usize, took: Duration) {
+        let limit = batches.limit();
+        batches.end(polled.min(limit), limit);
+        *at += took;
+        batches.pass(*at);
     }
 
     /// Shutdown disposes of a task that was never polled, whose future panics
@@ -1629,15 +1788,132 @@ mod tests {
         });
     }
 
+    /// Callbacks that take twice [`BATCH_TIME`] every turn shrink the batch of
+    /// a task that requeues itself after short polls to one poll, since the
+    /// batch's time cannot tell those callbacks from its polls, and the batch
+    /// grows back to [`BATCH_SIZE`] once the callbacks are short again.
+    #[test]
+    fn test_slow_callbacks_shrink_the_batch_until_they_end() {
+        /// Turns measured in each phase, after as many that let the size
+        /// settle.
+        const TURNS: usize = 20;
+
+        /// A waker whose destruction, in a callback batch, spins for twice
+        /// `BATCH_TIME`.
+        struct Slow;
+
+        // The destructor is the slow callback, which Waker::noop cannot model.
+        #[allow(clippy::manual_noop_waker)]
+        impl Wake for Slow {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let began = Instant::now();
+
+                while began.elapsed() < 2 * BATCH_TIME {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        Runner::new(config()).start(|context| async move {
+            let requeuer = context.child("requeuer").spawn(|_| async move {
+                // The longest run of polls that share one service time, over
+                // the measured turns with slow callbacks and then without.
+                let mut longest = [0; 2];
+
+                for (phase, slow) in [true, false].into_iter().enumerate() {
+                    let (mut turn, mut run, mut turns) = (None, 0, 0);
+
+                    while turns < 2 * TURNS {
+                        let current = timers::tests::turn();
+
+                        if current == turn {
+                            run += 1;
+                        } else {
+                            (turn, run) = (current, 1);
+                            turns += 1;
+
+                            // The first poll of a turn queues a slow callback,
+                            // which runs before the turn's pass.
+                            if slow {
+                                let waker = Waker::from(Arc::new(Slow));
+                                Local::current().unwrap().borrow_mut().defer_drop(waker);
+                            }
+                        }
+
+                        if turns > TURNS {
+                            longest[phase] = longest[phase].max(run);
+                        }
+
+                        reschedule().await;
+                    }
+                }
+
+                longest
+            });
+
+            let [slow, fast] = requeuer.await.unwrap();
+            assert_eq!(slow, 1, "longest batch beside slow callbacks");
+            assert_eq!(fast, BATCH_SIZE, "longest batch once they ended");
+        });
+    }
+
+    /// A batch that polls its full size sets the next one's so that a turn
+    /// lasts about [`BATCH_TIME`]: it shrinks at once, grows at most twofold,
+    /// and stays between one poll and [`BATCH_SIZE`]. A batch that ends before
+    /// its limit, or the first after an idle wait, changes nothing.
+    #[test]
+    fn test_batches_pace_full_batches_by_time() {
+        /// Time each long poll takes.
+        const POLL: Duration = Duration::from_micros(100);
+
+        let mut batches = Batches::new();
+        let mut at = Instant::now();
+        batches.pass(at);
+
+        // Short polls keep full batches.
+        let short = Duration::from_micros(1);
+        run_batch(&mut batches, &mut at, usize::MAX, BATCH_SIZE as u32 * short);
+        assert_eq!(batches.size, BATCH_SIZE);
+
+        // A full batch of long polls shrinks the size at once to those that
+        // fit.
+        run_batch(&mut batches, &mut at, usize::MAX, BATCH_SIZE as u32 * POLL);
+        let paced = (BATCH_TIME.as_micros() / POLL.as_micros()) as usize;
+        assert_eq!(batches.size, paced);
+
+        // A batch that ends before its limit, however long it took, and the
+        // first batch after an idle wait leave the size.
+        run_batch(&mut batches, &mut at, 2, 100 * POLL);
+        assert_eq!(batches.size, paced);
+        batches.rest();
+        run_batch(&mut batches, &mut at, usize::MAX, 100 * POLL);
+        assert_eq!(batches.size, paced);
+
+        // Polls far longer than the target leave one poll.
+        run_batch(&mut batches, &mut at, usize::MAX, 100 * POLL);
+        assert_eq!(batches.size, 1);
+
+        // Short polls grow the size at most twofold per full batch, up to the
+        // maximum.
+        for size in [2, 4, 8, 16, 32, 64, 64] {
+            run_batch(&mut batches, &mut at, usize::MAX, short);
+            assert_eq!(batches.size, size);
+        }
+    }
+
     /// A storm of sleeps due at once beside a task whose every poll outlasts
     /// the backlog slice. Each expiry pass fires one budget, about one group's
-    /// worth, and each group completes its other sleeps early once woken. With
-    /// a full batch between passes, every group after the first would wait for
-    /// about [`BATCH_SIZE`] of the long polls. The slice holds the whole storm
-    /// to a few. Once the storm has drained, a pass that reaches every due
-    /// deadline clears the backlog, possibly after a few more sliced passes
-    /// while a stale bucket bound stays early, and the long polls get full
-    /// batches again.
+    /// worth, and each group completes its other sleeps early once woken. While
+    /// the storm drains, each pass leaves sleeps behind, so the slice ends each
+    /// batch after one long poll and every group after the first waits for
+    /// about one of them, not a paced batch. Once the storm has drained, a pass
+    /// that reaches every due deadline clears the backlog, possibly after a few
+    /// more sliced passes while a stale bucket bound stays early, and the long
+    /// polls get paced batches again.
     #[test]
     fn test_expiry_backlog_keeps_pace_with_long_polls() {
         /// Groups of sleeps, each owned by one task.
@@ -1645,52 +1921,72 @@ mod tests {
 
         /// Offset to the storm's deadline, kept below the ten-second metrics
         /// interval and crossed by advancing the service clock once every group
-        /// has registered.
+        /// has registered and the long polls' batches are paced.
         const LEAD: Duration = Duration::from_secs(5);
 
-        /// Long polls measured after the storm, enough to span a full batch
-        /// after several batches cut short while the backlog lingers.
+        /// Turns the spinner starts alone after the last group registers,
+        /// before the clock advances. A full batch of its polls between two of
+        /// them is timed, so the batches after it are paced.
+        const WARMUP: usize = 3;
+
+        /// Long polls measured after the storm, enough to span paced batches
+        /// after several cut short while the backlog lingers.
         const MEASURED: usize = 4 * BATCH_SIZE;
 
         // Restore the service clock, which the test advances.
         let _clock = timers::tests::reset_clock_on_drop();
         Runner::new(config()).start(|context| async move {
-            // A task that requeues itself after polling for twice the slice.
-            // Once the storm has drained, it measures the longest run of its
-            // polls that share one service time, so no pass came between them.
-            let drained = Arc::new(AtomicBool::new(false));
+            // A task that requeues itself after polling for twice the slice. It
+            // measures the longest run of its polls that share one service
+            // time, so no pass came between them, while the storm drains and in
+            // the turns that start after it has drained. The storm drains from
+            // the first completion of a sleep until no group is left. It also
+            // advances the service clock to the storm's deadline.
+            let draining = Arc::new(AtomicBool::new(false));
+            let left = Arc::new(AtomicUsize::new(GROUPS));
+            let registered = Arc::new(AtomicUsize::new(0));
             let spinner = LongPoller::spawn_until(
                 &context,
                 2 * BACKLOG_SLICE,
-                (None, 0usize, 0usize, 0usize),
+                (Runs::default(), 0, None, 0usize, 0usize, 0usize),
                 {
-                    let drained = drained.clone();
-                    move |(turn, run, longest, measured)| {
-                        if !drained.load(Ordering::Relaxed) {
+                    let draining = draining.clone();
+                    let left = left.clone();
+                    let registered = registered.clone();
+                    move |(runs, turns, drained, storm, after, measured)| {
+                        let (turn, run) = runs.count();
+                        if *turns < WARMUP {
+                            if run == 1 && registered.load(Ordering::Relaxed) == GROUPS {
+                                *turns += 1;
+                                if *turns == WARMUP {
+                                    timers::tests::advance_clock(LEAD);
+                                }
+                            }
+
                             return false;
                         }
 
-                        let current = timers::tests::turn();
-                        *run = if current == *turn { *run + 1 } else { 1 };
-                        *turn = current;
-                        *longest = (*longest).max(*run);
-                        *measured += 1;
+                        if left.load(Ordering::Relaxed) == 0 {
+                            if turn != *drained.get_or_insert(turn) {
+                                *after = run.max(*after);
+                                *measured += 1;
+                            }
+                        } else if draining.load(Ordering::Relaxed) {
+                            *storm = run.max(*storm);
+                        }
+
                         *measured == MEASURED
                     }
                 },
             );
 
-            let polls = spinner.counter();
-
             // Each group registers two budgets of sleeps in one poll on the
-            // only worker, all at one deadline, then awaits them in order. The
-            // last group to register advances the service clock to the
-            // deadline.
-            let registered = Arc::new(AtomicUsize::new(0));
+            // only worker, all at one deadline, then awaits them in order.
             let deadline = SystemTime::now() + LEAD;
             let groups: Vec<_> = (0..GROUPS)
                 .map(|_| {
-                    let polls = polls.clone();
+                    let draining = draining.clone();
+                    let left = left.clone();
                     let registered = registered.clone();
                     context.child("group").spawn(move |context| async move {
                         // Register every sleep in one poll.
@@ -1706,64 +2002,53 @@ mod tests {
                                 );
                             }
 
-                            if registered.fetch_add(1, Ordering::Relaxed) + 1 == GROUPS {
-                                timers::tests::advance_clock(LEAD);
-                            }
-
+                            registered.fetch_add(1, Ordering::Relaxed);
                             Poll::Ready(())
                         })
                         .await;
 
-                        // Report the long polls counted when the first sleep
-                        // completed and when the last one did.
-                        let mut first = None;
-
                         for sleep in sleeps {
                             sleep.await;
-                            first.get_or_insert(polls.load(Ordering::Relaxed));
+                            draining.store(true, Ordering::Relaxed);
                         }
 
-                        (first.unwrap(), polls.load(Ordering::Relaxed))
+                        left.fetch_sub(1, Ordering::Relaxed);
                     })
                 })
                 .collect();
 
-            // The storm spans from the earliest first completion to the latest
-            // last one. Once it has drained, the spinner measures.
-            let (mut first, mut last) = (usize::MAX, 0);
-
             for group in groups {
-                let (began, ended) = group.await.unwrap();
-                first = first.min(began);
-                last = last.max(ended);
+                group.await.unwrap();
             }
 
-            drained.store(true, Ordering::Relaxed);
-            let (_, _, longest, _) = spinner.finish().await;
+            let (_, _, _, storm, after, _) = spinner.finish().await;
 
-            // Every pass after the first followed a slice, not a full batch.
+            // While the storm drained, the slice ended every batch after one
+            // long poll, behind at most one short poll of a group. A paced
+            // batch would hold about `BATCH_TIME` of them.
             assert!(
-                last - first < BATCH_SIZE,
-                "the storm spanned {} long polls",
-                last - first
+                (1..=2).contains(&storm),
+                "longest run of long polls between passes while the storm drained: {storm}"
             );
 
-            // A pass soon after the storm cleared the backlog, so a full batch
-            // of long polls, and no more, ran between two later passes.
-            assert_eq!(
-                longest, BATCH_SIZE,
-                "longest run of long polls between passes in {MEASURED} after the storm"
+            // A pass soon after the storm cleared the backlog, so the batches
+            // between later passes are paced to about `BATCH_TIME`, not cut to
+            // a slice, and no longer.
+            let paced = (BATCH_TIME.as_micros() / (2 * BACKLOG_SLICE.as_micros())) as usize;
+            assert!(
+                (2..=paced).contains(&after),
+                "longest run of long polls between passes in {MEASURED} after the storm: {after}"
             );
         });
     }
 
     /// A storm of request deadlines due at once beside a task whose every poll
     /// outlasts the backlog slice. Each expiry pass times out one budget of
-    /// requests. With a full batch between passes, each further budget would
-    /// wait for about [`BATCH_SIZE`] of the long polls. The slice holds the
-    /// whole storm to a few. Queued requests time out without the kernel.
-    /// In-flight ones retire through their cancelled operations' CQEs, which a
-    /// busy turn reaps up to a budget of.
+    /// requests. While the storm drains, each pass leaves requests behind, so
+    /// the slice ends each batch after one long poll and each further budget
+    /// waits for about one of them, not a paced batch. Queued requests time out
+    /// without the kernel. In-flight ones retire through their cancelled
+    /// operations' CQEs, which a busy turn reaps up to a budget of.
     #[test]
     fn test_deadline_backlog_keeps_pace_with_long_polls() {
         /// Requests in the storm, three budgets.
@@ -1777,11 +2062,12 @@ mod tests {
         /// stages at most [`MAX_FLUSHES`] requests through the one-entry SQ.
         const FILLERS: usize = 4 * BUDGET as usize;
 
-        /// Expiry passes needed to retire the storm.
-        const EXPIRY_PASSES: usize = REQUESTS / BUDGET as usize;
+        /// Passes until the storm has drained: one that installs its deadlines
+        /// and one for each budget of requests.
+        const PASSES: usize = 1 + REQUESTS / BUDGET as usize;
 
-        // Those passes stage less than half of the fillers.
-        const _: () = assert!(2 * EXPIRY_PASSES * MAX_FLUSHES <= FILLERS);
+        // Those passes stage at most half of the fillers.
+        const _: () = assert!(2 * PASSES * MAX_FLUSHES <= FILLERS);
 
         // Run the storm with its requests `queued` behind a one-entry SQ, or in
         // flight on a ring of `size`.
@@ -1799,8 +2085,8 @@ mod tests {
             // Restore the service clock, which the storm advances.
             let _clock = timers::tests::reset_clock_on_drop();
             Runner::new(cfg).start(move |context| async move {
-                let spinner = LongPoller::spawn(&context, 2 * BACKLOG_SLICE);
-                let polls = spinner.counter();
+                let draining = Arc::new(AtomicBool::new(false));
+                let spinner = spin_while_draining(&context, draining.clone());
 
                 // Receives on a socket that never has data, registered in one
                 // poll on the only worker, all but the fillers at one deadline.
@@ -1840,34 +2126,42 @@ mod tests {
                             }
                         }
 
+                        // A pass must install the deadlines before the clock
+                        // steps past them, since one that finds a new deadline
+                        // already due times its request out at once, outside
+                        // the expiry budget.
+                        let turn = timers::tests::turn();
+                        while timers::tests::turn() == turn {
+                            assert!(Instant::now() < deadline, "the storm missed its deadline");
+                            reschedule().await;
+                        }
+
                         timers::tests::advance_clock(LEAD);
 
-                        // Report the long polls counted when the first request
-                        // timed out and when the last one did.
-                        let mut first = None;
-
+                        // The storm drains from the first timeout to the last.
                         for request in requests {
                             assert!(matches!(
                                 request.await,
                                 Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
                             ));
 
-                            first.get_or_insert(polls.load(Ordering::Relaxed));
+                            draining.store(true, Ordering::Relaxed);
                         }
 
-                        (first.unwrap(), polls.load(Ordering::Relaxed))
+                        draining.store(false, Ordering::Relaxed);
                     }
                 });
 
-                let (first, last) = storm.await.unwrap();
-                spinner.stop().await;
+                storm.await.unwrap();
+                let (_, longest) = spinner.stop().await;
 
-                // Every pass after the first followed a slice, not a full
-                // batch.
+                // While the storm drained, the slice ended every batch after
+                // one long poll, behind at most one short poll of the storm's
+                // task.
                 assert!(
-                    last - first < BATCH_SIZE,
-                    "the storm (queued: {queued}) spanned {} long polls",
-                    last - first
+                    (1..=2).contains(&longest),
+                    "longest run of long polls between passes while the storm \
+                     (queued: {queued}) drained: {longest}"
                 );
             });
         };
@@ -1885,7 +2179,7 @@ mod tests {
     /// completions share the kernel's task work with unrelated ready receives.
     /// After the last deadline expires and every cancellation is submitted, the
     /// turn that stops at its budget leaves completions in the kernel. The next
-    /// pass must still follow a slice, not a full batch of long polls.
+    /// pass must still follow a slice, not a paced batch of long polls.
     #[test]
     fn test_deadline_backlog_keeps_pace_with_extra_completions() {
         /// Requests in the storm, three budgets.
@@ -1902,8 +2196,8 @@ mod tests {
             // Restore the service clock, which the storm advances.
             let _clock = timers::tests::reset_clock_on_drop();
             Runner::new(config().with_ring_size(NZU32!(size))).start(move |context| async move {
-                let spinner = LongPoller::spawn(&context, 2 * BACKLOG_SLICE);
-                let polls = spinner.counter();
+                let draining = Arc::new(AtomicBool::new(false));
+                let spinner = spin_while_draining(&context, draining.clone());
 
                 // Build a receive of one byte on `fd`.
                 let receive = |fd: Arc<OwnedFd>, deadline| {
@@ -1952,18 +2246,16 @@ mod tests {
 
                         timers::tests::advance_clock(LEAD);
 
-                        // Report the long polls counted when the first request
-                        // timed out and when the last one did. Once the first
-                        // times out, make the unrelated receives ready.
-                        let mut first = None;
+                        // The storm drains from the first timeout until the
+                        // unrelated receives complete. Once the first times
+                        // out, make the unrelated receives ready.
                         for request in requests {
                             assert!(matches!(
                                 request.await,
                                 Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
                             ));
 
-                            if first.is_none() {
-                                first = Some(polls.load(Ordering::Relaxed));
+                            if !draining.swap(true, Ordering::Relaxed) {
                                 for peer in &mut peers {
                                     peer.write_all(b"x").unwrap();
                                 }
@@ -1975,20 +2267,21 @@ mod tests {
                             assert!(matches!(request.await, Ok(RequestOutput::Recv(Ok(_)))));
                         }
 
-                        (first.unwrap(), polls.load(Ordering::Relaxed))
+                        draining.store(false, Ordering::Relaxed);
                     }
                 });
 
                 // Wait for the storm, then stop the spinner.
-                let (first, last) = storm.await.unwrap();
-                spinner.stop().await;
+                storm.await.unwrap();
+                let (_, longest) = spinner.stop().await;
 
-                // Every pass after the first followed a slice, not a full
-                // batch.
+                // While the storm drained, the slice ended every batch after
+                // one long poll, behind at most one short poll of the storm's
+                // task.
                 assert!(
-                    last - first < BATCH_SIZE,
-                    "the storm (size: {size}) spanned {} long polls",
-                    last - first
+                    (1..=2).contains(&longest),
+                    "longest run of long polls between passes while the storm \
+                     (size: {size}) drained: {longest}"
                 );
             });
         }
