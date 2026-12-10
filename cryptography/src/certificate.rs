@@ -1247,9 +1247,18 @@ impl<S: Scheme, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
 )))] // ALPHA
 pub mod individual;
 
-#[cfg(any(test, feature = "mocks"))]
+// File modules cannot take the stability attribute on the minimum supported Rust version.
+#[cfg(all(
+    any(test, feature = "mocks"),
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))] // ALPHA
 #[doc(hidden)]
-#[commonware_macros::stability(ALPHA)]
 pub mod aggregator_tests;
 #[cfg(feature = "mocks")]
 pub mod mocks;
