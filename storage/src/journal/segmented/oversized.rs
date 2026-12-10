@@ -48,6 +48,8 @@
 //! marker are adopted once their index/value boundary is proven, entries above it are
 //! value-verified in order, and the first invalid value truncates the section's remainder. Markers
 //! trail proven syncs, publishing once a section is durable and idle (or on an empty flush).
+//! [Oversized::sync_markers] also publishes them: it syncs every section and publishes each one's
+//! full length.
 
 #[commonware_macros::stability(ALPHA)]
 use super::glob::Reader;
@@ -706,7 +708,10 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         section: u64,
     ) -> Result<(Self, Handle<()>, Reader<E::Blob, V>), Error> {
         let (journal, handle) = self.start_sync(section).await?;
-        let reader = journal.values.capture(section)?;
+        let reader = journal
+            .values
+            .capture(section)?
+            .expect("start_sync flushes the section");
         Ok((journal, handle, reader))
     }
 
@@ -1600,6 +1605,8 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let cfg = test_cfg();
             let metadata_partition = "close-skip-metadata";
+
+            // Publish a marker covering two entries.
             let seed = context.child("seed");
             let mut journal = init_tracked(&seed, cfg.clone(), metadata_partition).await;
             let (first_offset, first_size, second_offset, second_size);
@@ -1618,18 +1625,19 @@ mod tests {
                     .expect("failed to sync markers"),
             );
 
+            // Damage the last covered value.
             let (values, _) = context
                 .open(&cfg.value_partition, &1u64.to_be_bytes())
                 .await
                 .expect("failed to open values");
             let byte = values
-                .read_at(first_offset, 1, ReadOptions::default())
+                .read_at(second_offset, 1, ReadOptions::default())
                 .await
                 .expect("failed to read value")
                 .coalesce();
             values
                 .write_at(
-                    first_offset,
+                    second_offset,
                     vec![byte.as_ref()[0] ^ 0xFF],
                     WriteOptions::SYNC,
                 )
@@ -1637,21 +1645,24 @@ mod tests {
                 .expect("failed to corrupt value");
             drop(values);
 
+            // The marker covers the damaged last entry, so reopening keeps both entries.
             let reopen = context.child("reopen");
             let journal = init_tracked(&reopen, cfg, metadata_partition).await;
-            assert!(
-                matches!(
-                    journal.get_value(1, first_offset, first_size).await,
-                    Err(Error::ChecksumMismatch(_, _))
-                ),
-                "a value covered by the marker must not be validated on reopen"
+            assert_eq!(
+                journal.size(1).expect("missing section"),
+                2 * TestEntry::SIZE as u64,
+                "entries covered by the marker must not be validated on reopen"
             );
+            assert!(matches!(
+                journal.get_value(1, second_offset, second_size).await,
+                Err(Error::ChecksumMismatch(_, _))
+            ));
             assert_eq!(
                 journal
-                    .get_value(1, second_offset, second_size)
+                    .get_value(1, first_offset, first_size)
                     .await
                     .expect("failed to read covered value"),
-                [2; 16]
+                [1; 16]
             );
             journal.destroy().await.expect("failed to destroy");
         });
@@ -2068,8 +2079,15 @@ mod tests {
         }
     }
 
+    /// Reopening with only a prefix of a batch's index entries kept, and every value durable,
+    /// keeps that prefix with its values and removes the values past it. Tracked recovery finds
+    /// the prefix an interrupted index write left on storage. A checkpoint restore cuts a whole
+    /// durable index back to the checkpoint.
+    #[rstest]
+    #[case::checkpoint(false)]
+    #[case::tracked(true)]
     #[test_traced]
-    fn test_oversized_append_many_recovers_index_prefix() {
+    fn test_oversized_append_many_recovers_index_prefix(#[case] tracked: bool) {
         /// Number of entries in the interrupted batch.
         const ENTRIES: u64 = 4;
 
@@ -2077,16 +2095,20 @@ mod tests {
         for compression in [None, Some(3)] {
             for kept in 0..=ENTRIES {
                 deterministic::Runner::default().start(|context| async move {
+                    let open = |context, cfg, checkpoint| async move {
+                        if tracked {
+                            open_tracked(context, cfg).await.unwrap()
+                        } else {
+                            Oversized::init_with_checkpoint(context, cfg, checkpoint)
+                                .await
+                                .unwrap()
+                        }
+                    };
+
                     // Make a whole batch durable with one index entry per physical page.
                     let mut cfg = entry_cfg();
                     cfg.compression = compression;
-                    let oversized = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
-                        context.child("first"),
-                        cfg.clone(),
-                        (0, 0),
-                    )
-                    .await
-                    .unwrap();
+                    let oversized = open(context.child("first"), cfg.clone(), (0, 0)).await;
                     let values = (1..=ENTRIES).map(|id| [id as u8; 16]).collect::<Vec<_>>();
                     let (oversized, _, located) = oversized
                         .append_many(
@@ -2100,23 +2122,22 @@ mod tests {
                     let locations: Vec<_> = located.iter().map(Record::value_location).collect();
                     drop(oversized.sync(1).await.unwrap());
 
-                    // Simulate a crash that kept every value but only a prefix of the index.
-                    let (index, _) = context
-                        .open(&cfg.index_partition, &1u64.to_be_bytes())
-                        .await
-                        .unwrap();
-                    index.resize(kept * physical_page).await.unwrap();
-                    index.sync().await.unwrap();
-                    drop(index);
+                    // For tracked recovery, simulate a crash that kept every value but only a
+                    // prefix of the index. A checkpoint restore gets the whole index.
+                    if tracked {
+                        let (index, _) = context
+                            .open(&cfg.index_partition, &1u64.to_be_bytes())
+                            .await
+                            .unwrap();
+                        index.resize(kept * physical_page).await.unwrap();
+                        index.sync().await.unwrap();
+                        drop(index);
+                    }
 
-                    // Restoring the durable index prefix must keep its values.
-                    let oversized = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
-                        context.child("second"),
-                        cfg,
-                        (1, kept * TestEntry::SIZE as u64),
-                    )
-                    .await
-                    .unwrap();
+                    // Recovering the durable index prefix must keep its values.
+                    let checkpoint = (1, kept * TestEntry::SIZE as u64);
+                    let oversized = open(context.child("second"), cfg, checkpoint).await;
+                    assert_eq!(oversized.size(1).unwrap_or(0), checkpoint.1);
                     for position in 0..kept {
                         let entry = oversized.get(1, position).await.unwrap();
                         assert_eq!(entry.id, position + 1);
@@ -2200,18 +2221,20 @@ mod tests {
         });
     }
 
+    /// A batch whose values fit in the value buffer fails on its first index write, before any
+    /// value reaches storage.
     #[test_traced]
     fn test_oversized_append_many_index_failure_is_fatal() {
         deterministic::Runner::default().start(|context| async move {
             let faults = WriteFaults::default();
             let faulty = WriteFaultContext {
-                inner: context,
+                inner: context.child("faulty"),
                 faults: faults.clone(),
             };
             let mut cfg = test_cfg();
             cfg.index_write_buffer = NZUsize!(1);
             cfg.value_write_buffer = NZUsize!(4096);
-            let oversized = Oversized::init_with_checkpoint(faulty, cfg, (0, 0))
+            let oversized = Oversized::init_with_checkpoint(faulty, cfg.clone(), (0, 0))
                 .await
                 .unwrap();
             let values = (0..10).map(|id| [id as u8; 16]).collect::<Vec<_>>();
@@ -2220,11 +2243,22 @@ mod tests {
                 .zip(0..)
                 .map(|(value, id)| (TestEntry::new(id, 0, 0), value));
 
+            // Every write fails, and the batch's values stay buffered.
             faults.arm();
             assert!(matches!(
-                oversized.append_many(0, entries).await,
+                oversized.append_many(1, entries).await,
                 Err(Error::Runtime(_))
             ));
+
+            // The index section was opened for the failed write, and no value reached storage.
+            let section = 1u64.to_be_bytes();
+            let index = context
+                .scan(&cfg.index_partition)
+                .await
+                .expect("the failed write must be the index's");
+            assert_eq!(index, [section.to_vec()]);
+            let (_, len) = context.open(&cfg.value_partition, &section).await.unwrap();
+            assert_eq!(len, 0);
         });
     }
 

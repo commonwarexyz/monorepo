@@ -44,10 +44,7 @@ use commonware_runtime::{
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay, Sealed},
 };
 use commonware_utils::{MAX_ALLOCATION_BYTES, futures::try_join_all};
-use futures::{
-    FutureExt as _, Stream,
-    future::{join_all, try_join},
-};
+use futures::{FutureExt as _, Stream, StreamExt as _, future::try_join, stream::FuturesUnordered};
 #[cfg(test)]
 use std::future::pending;
 use std::{
@@ -671,8 +668,11 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                     let ranges = budget.admit_within(&blob, ranges, share);
                     runs.push((run, blob, first, ranges));
                 }
-                let warms = runs.iter().map(|(_, blob, _, ranges)| blob.warm(ranges));
-                for result in join_all(warms).await {
+                let mut warms: FuturesUnordered<_> = runs
+                    .iter()
+                    .map(|(_, blob, _, ranges)| blob.warm(ranges))
+                    .collect();
+                while let Some(result) = warms.next().await {
                     offset_metrics.record(result);
                 }
                 for (run, blob, first, _) in &runs {
@@ -3127,13 +3127,13 @@ mod tests {
         buffer::paged::{CacheRef, Writer, corrupt_page},
         deterministic,
         mocks::{
-            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
-            RecordingContext, drive_pending_syncs, fail_pending_syncs, next_pending_sync,
-            release_pending_syncs,
+            DelayedReadContext, DelayedSyncContext, Gates, MutationFaultContext, MutationFaults,
+            PendingSyncs, RecordingContext, drive_pending_syncs, fail_pending_syncs,
+            next_pending_sync, release_pending_syncs,
         },
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, probability, sequence::FixedBytes};
-    use futures::StreamExt as _;
+    use futures::poll;
     use rand::Rng as _;
     use std::num::NonZeroU16;
 
@@ -3237,27 +3237,77 @@ mod tests {
 
             // Prefetch reads are counted, by the data journal and its offsets journal, and a
             // prefetch of cached frames reads nothing.
-            let prefetched = || {
-                context
-                    .encode()
-                    .lines()
-                    .filter(|l| l.contains("prefetched_pages") && !l.starts_with('#'))
-                    .map(|l| l.split_whitespace().last().unwrap().parse::<u64>().unwrap())
-                    .sum::<u64>()
-            };
+            let prefetched = || counter_sum(&context.encode(), "prefetched_pages");
             let read = prefetched();
             assert!(read > 0);
             journal.prefetch(&positions).await;
             assert_eq!(prefetched(), read);
 
-            // A prefetch outlives a prune that removes the blob it reads.
+            // A prefetch outlives a prune that removes the blob it reads, and still reads it.
             cache.clear();
+            let failures = || counter_sum(&context.encode(), "prefetch_failures");
             let pending = journal.prefetch(&[1, 2]);
             let (journal, pruned) = journal.prune(10).await.unwrap();
             assert!(pruned);
+            let (read, failed) = (prefetched(), failures());
             pending.await;
+            assert!(prefetched() > read);
+            assert_eq!(failures(), failed);
             assert_eq!(journal.read(12).await.unwrap(), items[12]);
 
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// A prefetch dropped while one offsets blob's read is pending keeps the record of the offsets
+    /// blob reads that finished.
+    #[test_traced]
+    fn test_variable_prefetch_records_finished_offset_reads_when_dropped() {
+        deterministic::Runner::default().start(|context| async move {
+            let gates = Gates::default();
+            let delayed = DelayedReadContext {
+                inner: context.child("delayed"),
+                pending: gates.clone(),
+            };
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+            let cfg = Config {
+                partition: "prefetch-dropped".into(),
+                items_per_section: NZU64!(100),
+                compression: None,
+                codec_config: ((..=64).into(), ()),
+                page_cache: cache.clone(),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let mut journal = Journal::<_, Vec<u8>>::init(delayed.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..250u32 {
+                (journal, _) = journal.append(&vec![i as u8; 10]).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // Prefetch from two sealed sections with no offset in memory, parking the first
+            // offsets read until the other finishes. Each offset lies in a full page, which the
+            // cache drops when cleared.
+            cache.clear();
+            let _gate = gates.arm();
+            let mut pending = Box::pin(journal.prefetch(&[1, 101]));
+            let prefetched = || counter_sum(&context.encode(), "prefetched_pages");
+            let mut polls = 0;
+            let offsets_cached = || {
+                let (offsets, _) = journal.0.offsets.reader().probe_uncounted(&[1u64, 101]);
+                offsets.iter().any(Option::is_some)
+            };
+            while !offsets_cached() {
+                assert!(polls < 10, "the read that is not parked must finish");
+                assert!(poll!(pending.as_mut()).is_pending());
+                polls += 1;
+            }
+
+            // Dropping the prefetch keeps the finished read's pages counted.
+            drop(pending);
+            assert!(prefetched() > 0);
             journal.destroy().await.unwrap();
         });
     }
@@ -4913,6 +4963,15 @@ mod tests {
             .and_then(|l| l.split_whitespace().last())
             .and_then(|v| v.parse().ok())
             .expect("counter missing")
+    }
+
+    /// Sum a metric counter over every journal that registers it in encoded metrics output.
+    fn counter_sum(buffer: &str, name: &str) -> u64 {
+        buffer
+            .lines()
+            .filter(|l| l.contains(name) && !l.starts_with('#'))
+            .map(|l| l.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+            .sum()
     }
 
     #[test_traced]

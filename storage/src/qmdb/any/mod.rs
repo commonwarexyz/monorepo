@@ -2583,8 +2583,8 @@ pub(crate) mod test {
 
     /// Prefetching applied keys warms every page a later read of them needs, skips absent
     /// keys, and borrows nothing from the database. A prefetch outlives the handle it came from
-    /// across a prune, and dropping one mid-flight leaves the database usable. `cache` is the
-    /// database's page cache.
+    /// across a prune and still reads, and dropping one after its first poll leaves the database
+    /// usable. `cache` is the database's page cache.
     pub(crate) async fn test_any_db_prefetch<F: Family, D>(
         context: Context,
         db: D,
@@ -2637,7 +2637,10 @@ pub(crate) mod test {
         assert!(misses() > before, "unprefetched keys must miss");
 
         // A prefetch outlives the database handle it came from across a floor raise and a prune,
-        // which may remove the blobs it reads, and completes harmlessly.
+        // which may remove the blobs it reads, and still reads them without failing. The cache is
+        // cleared before the prefetch plans its reads and again before it runs, since the floor
+        // raise may read the same pages.
+        cache.clear();
         let pending = assert_send_static(db.prefetch(&[&keys[4], &keys[5]]));
         let mut policy = Script::new(usize::MAX, u64::MAX, keep);
         let merkleized = merkleize(&db, db.new_batch(), &mut policy).await.unwrap();
@@ -2645,14 +2648,21 @@ pub(crate) mod test {
         let db = db.commit().await.unwrap();
         let boundary = db.sync_boundary();
         let db = db.prune(boundary).await.unwrap();
+        let prefetched = || counter(&context, "prefetched_pages_total");
+        let failures = || counter(&context, "prefetch_failures_total");
+        cache.clear();
+        let (read, failed) = (prefetched(), failures());
         pending.await;
+        assert!(prefetched() > read, "the pending prefetch must read");
+        assert_eq!(failures(), failed);
         db.prefetch(&[&keys[4], &keys[5]]).await;
         assert_eq!(
             db.get_many(&[&keys[4], &keys[5]]).await.unwrap(),
             [Some(values[4]), Some(values[5])]
         );
 
-        // Dropping a prefetch after its first poll leaves the database usable.
+        // Dropping a prefetch after its first poll, which may complete it, leaves the database
+        // usable.
         let mut pending = Box::pin(db.prefetch(&[&keys[6], &keys[7]]));
         let _ = poll!(pending.as_mut());
         drop(pending);
