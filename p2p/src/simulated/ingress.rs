@@ -383,11 +383,18 @@ impl<N: Array, E: Clock> crate::Provider for Manager<N, E> {
 }
 
 impl<N: Array, E: Clock> crate::Manager for Manager<N, E> {
+    type Suite = ();
+
     fn track<R>(&mut self, id: u64, peers: R) -> Feedback
     where
-        R: Into<TrackedPeers<Set<Self::Name>>> + Send,
+        R: Into<TrackedPeers<Map<Self::Name, Self::Suite>>> + Send,
     {
-        self.oracle.track(self.owner.clone(), id, peers.into())
+        let peers = peers.into();
+        self.oracle.track(
+            self.owner.clone(),
+            id,
+            TrackedPeers::new(peers.primary.into_keys(), peers.secondary.into_keys()),
+        )
     }
 }
 

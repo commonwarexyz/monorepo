@@ -3,7 +3,7 @@
 use crate::{
     application::App,
     bootstrap,
-    config::{NetworkConfig, NodeConfig},
+    config::{DiscoveryManager, NetworkConfig, NodeConfig},
     types::{
         self, BACKFILL_CHANNEL, BLOCKS_PER_EPOCH, BROADCAST_CHANNEL, Block, CERTIFICATE_CHANNEL,
         DKG_CHANNEL, DKG_PROBE_CHANNEL, DynamicProvider, IO_BUFFER_SIZE, ITEMS_PER_SECTION,
@@ -47,10 +47,7 @@ use commonware_glue::{
     },
 };
 use commonware_macros::boxed;
-use commonware_p2p::authenticated::{
-    self,
-    discovery::{self, Oracle},
-};
+use commonware_p2p::authenticated::{self, discovery};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Handle, Spawner, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_storage::{archive::prunable, translator::TwoCap};
@@ -119,6 +116,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     );
 
     let (mut p2p, oracle) = discovery::Network::new(context.child("network"), p2p_config);
+    let oracle = DiscoveryManager::new(oracle);
 
     // Channel rates are enforced independently per peer. The network derives each shared inbound
     // mailbox capacity from the retained-peer bound and quota burst size.
@@ -417,17 +415,10 @@ pub async fn run(context: tokio::Context, args: Validator) {
 /// Configure the DKG probe with `plan`'s persisted state sync floor.
 fn probe_config<E>(
     context: E,
-    oracle: Oracle<ed25519::PublicKey>,
+    oracle: DiscoveryManager,
     genesis: &EpochInfo<MinSig, ed25519::PublicKey>,
     plan: &SyncPlan<E, Scheme, Standard<Block>>,
-) -> probe::Config<
-    E,
-    Oracle<ed25519::PublicKey>,
-    Scheme,
-    Standard<Block>,
-    Sequential,
-    Oracle<ed25519::PublicKey>,
->
+) -> probe::Config<E, DiscoveryManager, Scheme, Standard<Block>, Sequential, DiscoveryManager>
 where
     E: Spawner + CryptoRng + commonware_storage::Context,
 {
@@ -612,7 +603,12 @@ mod tests {
                 MAILBOX_SIZE,
             );
             let (_, oracle) = discovery::Network::new(context.child("network"), p2p_config);
-            let config = probe_config(context.child("probe"), oracle, &genesis, &plan);
+            let config = probe_config(
+                context.child("probe"),
+                DiscoveryManager::new(oracle),
+                &genesis,
+                &plan,
+            );
             assert_eq!(config.floor, Some(floor));
         });
     }

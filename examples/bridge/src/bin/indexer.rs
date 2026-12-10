@@ -269,7 +269,7 @@ fn main() {
                         let out = validators
                             .position(&peer)
                             .map(|_| {
-                                SakeCupsSuite::keyed::<PublicKey, _>(
+                                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
                                     sake::X25519,
                                     sake::Version::V1,
                                     cups::Version::V1,

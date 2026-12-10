@@ -1,7 +1,7 @@
 //! `bootstrap` subcommand: one-shot glue DKG for the epoch-0 committee.
 
 use crate::{
-    config::{NetworkConfig, NodeConfig},
+    config::{DiscoveryManager, NetworkConfig, NodeConfig},
     types::{
         self, BACKFILL_CHANNEL, BLOCKS_PER_EPOCH, BROADCAST_CHANNEL, CERTIFICATE_CHANNEL,
         DKG_CHANNEL, IO_BUFFER_SIZE, ITEMS_PER_SECTION, MAILBOX_SIZE, MAX_SUPPORTED_MODE,
@@ -84,6 +84,7 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
     );
 
     let (mut p2p, oracle) = discovery::Network::new(context.child("network"), p2p_config);
+    let oracle = DiscoveryManager::new(oracle);
 
     // Channel rates are enforced independently per peer. The network derives each shared inbound
     // mailbox capacity from the retained-peer bound and quota burst size.

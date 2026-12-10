@@ -26,6 +26,10 @@ pub struct Metrics<P: PublicKey> {
 
     /// A count of the number of updates for each peer.
     pub updates: CounterFamily<metrics::Peer<P>>,
+
+    /// A count of the number of replacement dials that did not become the connection, for each
+    /// peer.
+    pub replacement_failures: CounterFamily<metrics::Peer<P>>,
 }
 
 impl<P: PublicKey> Metrics<P> {
@@ -50,6 +54,11 @@ impl<P: PublicKey> Metrics<P> {
                 "Count of the number of rate-limited reservation events for each peer",
             ),
             updates: context.family("updates", "Count of the number of updates for each peer"),
+            replacement_failures: context.family(
+                "replacement_failures",
+                "Count of the number of replacement dials that did not become the connection for \
+                 each peer",
+            ),
         }
     }
 }

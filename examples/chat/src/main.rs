@@ -63,7 +63,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Quota, Runner as _, Supervisor as _, tokio};
 use commonware_stream::{
-    cups::Cups,
+    cups::{self, Cups},
     sake::{self, Sake},
 };
 use commonware_utils::{NZU32, NZUsize, TryCollect, ordered::Set, sync::Mutex};
@@ -148,6 +148,11 @@ fn main() {
         .expect("public keys are unique");
 
     // Configure bootstrappers (if provided)
+    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        sake::X25519,
+        sake::Version::V1,
+        cups::Version::V1,
+    );
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -159,7 +164,7 @@ fn main() {
             let verifier = ed25519::PrivateKey::from_seed(bootstrapper_key).public_key();
             let bootstrapper_address =
                 SocketAddr::from_str(parts[1]).expect("Bootstrapper address not well-formed");
-            bootstrapper_identities.push((verifier, bootstrapper_address.into()));
+            bootstrapper_identities.push((verifier, bootstrapper_address.into(), suite.clone()));
         }
     }
 
@@ -196,7 +201,10 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, recipients);
+        let peers = commonware_utils::ordered::Map::from_iter_dedup(
+            recipients.iter().cloned().map(|k| (k, suite.clone())),
+        );
+        oracle.track(0, peers);
 
         // Initialize chat
         let message_rate = Quota::per_second(NZU32!(128));
