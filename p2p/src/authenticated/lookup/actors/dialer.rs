@@ -410,7 +410,11 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake::Version::V1, cups::Version::V1);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            );
                             let metadata = Metadata::Dialer(public_key);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
@@ -580,7 +584,11 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake::Version::V1, cups::Version::V1);
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Version::V1,
+                                cups::Version::V1,
+                            );
                             let metadata = Metadata::Dialer(public_key);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =

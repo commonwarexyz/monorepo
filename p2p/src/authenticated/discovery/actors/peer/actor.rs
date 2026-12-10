@@ -22,7 +22,7 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, Widen, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, Widen, channel::oneshot, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
 use tracing::debug;
@@ -32,6 +32,7 @@ struct Gossip<N: Array> {
     receiver: mailbox::UnreliableReceiver<Message<N>>,
     bit_vec: Counter,
     peers: Counter,
+    named_peers: Counter,
 }
 
 impl<N: Array> connection::Control for Gossip<N> {
@@ -45,15 +46,14 @@ impl<N: Array> connection::Control for Gossip<N> {
         self.receiver.try_recv().ok()
     }
 
-    fn encode(&self, msg: Message<N>) -> Option<IoBufs> {
+    fn encode(&self, msg: Message<N>) -> IoBufs {
         let (counter, payload) = match msg {
             Message::BitVec(bit_vec) => (&self.bit_vec, types::Payload::BitVec(bit_vec)),
             Message::Peers(peers) => (&self.peers, types::Payload::Peers(peers)),
-            Message::NamedPeers(peers) => (&self.peers, types::Payload::NamedPeers(peers)),
-            Message::Kill => return None,
+            Message::NamedPeers(peers) => (&self.named_peers, types::Payload::NamedPeers(peers)),
         };
         counter.inc();
-        Some(payload.encode_iobufs())
+        payload.encode_iobufs()
     }
 }
 
@@ -69,11 +69,13 @@ pub struct Actor<E: Spawner + Clock + Metrics, U: Upgrader> {
     max_peers: usize,
 
     control: mailbox::UnreliableReceiver<Message<U::Name>>,
+    killed: oneshot::Receiver<()>,
     receivers: Receivers<EncodedData>,
 
     sent_messages: CounterFamily<metrics::Message<U::Name>>,
     received_messages: CounterFamily<metrics::Message<U::Name>>,
     rate_limited: CounterFamily<metrics::Message<U::Name>>,
+    limiters: connection::Limiters<E, U::Name>,
 }
 
 impl<E: Spawner + Clock + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
@@ -81,8 +83,8 @@ where
     U::Suite: Suite,
 {
     #[allow(clippy::type_complexity)]
-    pub fn new(context: E, cfg: Config<U>) -> (Self, Mailbox<U::Name>, Relay<EncodedData>) {
-        let (control_sender, control_receiver) =
+    pub fn new(context: E, cfg: Config<E, U>) -> (Self, Mailbox<U::Name>, Relay<EncodedData>) {
+        let (control_sender, control_receiver, killed) =
             Mailbox::new(context.child("mailbox"), cfg.mailbox_size);
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
         (
@@ -95,13 +97,23 @@ where
                 max_bit_vec: cfg.max_peer_set_size,
                 max_peers: cfg.peer_gossip_max_count,
                 control: control_receiver,
+                killed,
                 receivers,
                 sent_messages: cfg.sent_messages,
                 received_messages: cfg.received_messages,
                 rate_limited: cfg.rate_limited,
+                limiters: cfg.limiters,
             },
             control_sender,
             relay,
+        )
+    }
+
+    /// Returns `true` if the peer has already been killed or its mailbox dropped.
+    pub fn is_killed(&mut self) -> bool {
+        !matches!(
+            self.killed.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
         )
     }
 
@@ -109,7 +121,7 @@ where
     /// Gossip requests carry `id` so the tracker answers on this connection.
     #[allow(clippy::too_many_arguments)]
     pub async fn run<S: Sender, R: Receiver>(
-        self,
+        mut self,
         peer: U::Name,
         suite: U::Suite,
         id: u64,
@@ -118,7 +130,10 @@ where
         tracker: tracker::Mailbox<U::Name, U::Suite>,
         channels: Channels<U::Name>,
     ) -> Result<(), Error<S::Error, R::Error>> {
-        // Create per-connection counters and rate limiters
+        // Abort before spawning I/O handlers if the peer was already killed or disconnected.
+        connection::check_killed(&peer, &mut self.killed)?;
+
+        // Create per-connection counters and attach to shared inbound rate limiters
         let sent_messages = &self.sent_messages;
         let (received, rate_limited) = (&self.received_messages, &self.rate_limited);
         let sent_greeting =
@@ -127,18 +142,20 @@ where
             receiver: self.control,
             bit_vec: sent_messages.get_or_create_owned(&metrics::Message::new_bit_vec(&peer)),
             peers: sent_messages.get_or_create_owned(&metrics::Message::new_peers(&peer)),
+            named_peers: sent_messages
+                .get_or_create_owned(&metrics::Message::new_named_peers(&peer)),
         };
         let inbox = Inbox::new(
-            &self.context,
             peer.clone(),
             channels,
+            &self.limiters,
             received,
             rate_limited,
         );
         let received_greeting =
             received.get_or_create_owned(&metrics::Message::new_greeting(&peer));
         let mut outbox = Outbox::new(
-            peer.clone(),
+            &peer,
             gossip,
             self.receivers,
             inbox.channels(),
@@ -158,6 +175,9 @@ where
             RateLimiter::direct_with_clock(rate, self.context.child("peers_rate_limiter"));
         let label = metrics::Message::new_peers(&peer);
         let peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
+        let named_peers_label = metrics::Message::new_named_peers(&peer);
+        let received_named_peers = received.get_or_create_owned(&named_peers_label);
+        let limited_named_peers = rate_limited.get_or_create_owned(&named_peers_label);
 
         // Send/Receive messages from the peer
         let send_handler = self.context.child("sender").spawn({
@@ -195,7 +215,7 @@ where
                     // drain already-queued messages into one `send_many` call.
                     msg = outbox.recv() => {
                         outbox.push(msg)?;
-                        outbox.fill()?;
+                        outbox.fill();
                         conn_sender
                             .send_many(outbox.drain())
                             .await
@@ -206,10 +226,9 @@ where
                 Ok(())
             }
         });
-        let receive_handler = self
-            .context
-            .child("receiver")
-            .spawn(move |context| async move {
+        let receive_handler = self.context.child("receiver").spawn({
+            let peer = peer.clone();
+            move |context| async move {
                 let cfg = types::PayloadConfig {
                     max_bit_vec: self.max_bit_vec,
                     max_peers: self.max_peers,
@@ -309,7 +328,13 @@ where
                         }
                         types::Payload::NamedPeers(peers) => {
                             // Rate limit every Peers or NamedPeers message after the first
-                            peers_throttle.receive(first_peers_received).await;
+                            peers_throttle
+                                .receive_as(
+                                    &received_named_peers,
+                                    &limited_named_peers,
+                                    first_peers_received,
+                                )
+                                .await;
                             first_peers_received = true;
 
                             // Verify keyed entries under their keys and named entries against
@@ -328,12 +353,19 @@ where
                         }
                     }
                 }
-            });
+            }
+        });
 
-        // Wait for one of the handlers to finish or shutdown
-        connection::wait(&self.context, send_handler, receive_handler)
-            .await
-            .map_err(Error::UnexpectedFailure)?
+        // Wait for one of the handlers to finish, kill, or shutdown
+        connection::wait(
+            &self.context,
+            &peer,
+            self.killed,
+            send_handler,
+            receive_handler,
+        )
+        .await
+        .map_err(Error::UnexpectedFailure)?
     }
 }
 
@@ -387,10 +419,10 @@ mod tests {
     }
 
     fn default_peer_config(
-        context: impl Metrics,
+        context: deterministic::Context,
         me: PrivateKey,
         peer_gossip_max_count: usize,
-    ) -> Config<TestUpgrader> {
+    ) -> Config<deterministic::Context, TestUpgrader> {
         Config {
             mailbox_size: NZUsize!(10),
             send_batch_size: NZUsize!(8),
@@ -407,6 +439,7 @@ mod tests {
             sent_messages: context.family("sent_messages", "test sent messages"),
             received_messages: context.family("received_messages", "test received messages"),
             rate_limited: context.family("rate_limited", "test rate limited messages"),
+            limiters: connection::Limiters::new(context.child("limiters")),
         }
     }
 
@@ -1272,7 +1305,7 @@ mod tests {
     /// the peer `peer`, authenticated under `suite`.
     fn start_with(
         context: &deterministic::Context,
-        cfg: Config<TestUpgrader>,
+        cfg: Config<deterministic::Context, TestUpgrader>,
         local: &PrivateKey,
         peer: PublicKey,
         suite: Suite,
@@ -1653,6 +1686,60 @@ mod tests {
         });
     }
 
+    /// Checks that a throttled `NamedPeers` message is counted as rate limited under its own
+    /// label rather than under the label of `Peers`.
+    #[test]
+    fn test_named_peers_rate_limited_under_own_label() {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            let remote_signer = PrivateKey::from_seed(1);
+            let local = PrivateKey::from_seed(2);
+            let remote_pk = remote_signer.public_key();
+            let (mut remote, connection) = connect(
+                &context,
+                remote_pk.clone(),
+                remote_signer.clone(),
+                local.clone(),
+                keyed_suite(),
+                keyed_suite(),
+            )
+            .await;
+            let cfg = default_peer_config(context.child("config"), local.clone(), 10);
+            let rate_limited = cfg.rate_limited.clone();
+            let (_actor, _known, mut tracker, _handle) = start_with(
+                &context,
+                cfg,
+                &local,
+                remote_pk.clone(),
+                keyed_suite(),
+                connection,
+            );
+            let greeting = record(&context, remote_pk.clone(), &remote_signer);
+            send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
+            assert_keyed(&keyed(&mut tracker).await, &greeting);
+
+            // The first message is never throttled and the second takes the only cell of the
+            // period, so the third waits for the limiter.
+            let third = PrivateKey::from_seed(3);
+            for _ in 0..3 {
+                let info = record(&context, third.public_key(), &third);
+                send(
+                    &mut remote,
+                    types::Payload::NamedPeers(types::NamedPeers {
+                        keyed: vec![info],
+                        named: Vec::new(),
+                    }),
+                )
+                .await;
+            }
+            context.sleep(Duration::from_secs(1)).await;
+
+            let named_peers = metrics::Message::new_named_peers(&remote_pk);
+            let peers = metrics::Message::new_peers(&remote_pk);
+            assert_eq!(rate_limited.get(&named_peers).map(|c| c.get()), Some(1));
+            assert_eq!(rate_limited.get(&peers).map_or(0, |c| c.get()), 0);
+        });
+    }
+
     /// Checks that a reply is accepted although the bit vector of another set was encoded before
     /// it arrived. The second set does not name the peer of the record, as when one validator
     /// replaces another between two peer sets.
@@ -1678,6 +1765,140 @@ mod tests {
                     panic!("the connection closed on an honest reply: {result:?}");
                 },
             }
+        });
+    }
+
+    #[test]
+    fn test_kill_aborts_stalled_writer_and_stops_inbound() {
+        use futures::FutureExt as _;
+
+        struct StalledSender(Option<oneshot::Sender<()>>);
+
+        impl Sender for StalledSender {
+            type Error = std::convert::Infallible;
+
+            async fn send(&mut self, _msg: impl Into<IoBufs> + Send) -> Result<(), Self::Error> {
+                if let Some(entered) = self.0.take() {
+                    let _ = entered.send(());
+                }
+                std::future::pending().await
+            }
+        }
+
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let local_signer = PrivateKey::from_seed(1);
+            let remote_signer = PrivateKey::from_seed(2);
+            let local_pk = local_signer.public_key();
+            let remote_pk = remote_signer.public_key();
+
+            let (local_sink, remote_stream) = mocks::Channel::init();
+            let (remote_sink, local_stream) = mocks::Channel::init();
+            let local_handshake = handshake(local_signer.clone());
+            let remote_handshake = handshake(remote_signer.clone());
+            let listener = context.child("listener").spawn(move |ctx| async move {
+                remote_handshake
+                    .listen(
+                        ctx,
+                        STREAM_NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        |_| async move { vec![keyed_suite()] },
+                        remote_stream,
+                        remote_sink,
+                    )
+                    .await
+                    .map(|(_, _, _, receiver)| receiver)
+            });
+            let (mut local_sender, _local_receiver) = local_handshake
+                .dial(
+                    context.child("dialer"),
+                    STREAM_NAMESPACE,
+                    MAX_MESSAGE_SIZE,
+                    remote_pk.clone(),
+                    keyed_suite(),
+                    local_stream,
+                    local_sink,
+                )
+                .await
+                .expect("dial failed");
+            let remote_receiver = listener
+                .await
+                .expect("listen task failed")
+                .expect("listen failed");
+
+            let (tracker_tx, _tracker_rx) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
+                context.child("tracker"),
+                NZUsize!(10),
+            );
+            let tracker = tracker::Mailbox::new(tracker_tx);
+            let cfg = default_peer_config(context.child("config"), remote_signer.clone(), 10);
+            let (peer_actor, peer_mailbox, _relay) = Actor::new(context.child("actor"), cfg);
+            let mut channels = create_channels(context.child("channels"));
+            let (_tx, mut app_rx) =
+                channels.register(0, Quota::per_second(NZU32!(100)), context.child("channel"));
+
+            // Keep a clone of channels alive so app_rx remains open after peer abort.
+            let _keep_open = channels.clone();
+            let my_greeting = record(&context, remote_pk, &remote_signer);
+            let peer_greeting = record(&context, local_pk.clone(), &local_signer);
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let peer_handle = context.child("peer").spawn(move |_| async move {
+                peer_actor
+                    .run(
+                        local_pk,
+                        keyed_suite(),
+                        0,
+                        types::Signed::Keyed(my_greeting),
+                        (StalledSender(Some(entered_tx)), remote_receiver),
+                        tracker,
+                        channels,
+                    )
+                    .await
+            });
+
+            // The outbound writer stalls while sending the greeting.
+            entered_rx.await.expect("writer should enter send");
+
+            // Before kill, the reader accepts the remote greeting and delivers inbound data.
+            local_sender
+                .send(types::Payload::<PublicKey>::Greeting(peer_greeting).encode())
+                .await
+                .unwrap();
+            local_sender
+                .send(
+                    types::Payload::<PublicKey>::Data(Data {
+                        channel: 0,
+                        message: IoBuf::from(b"before"),
+                    })
+                    .encode(),
+                )
+                .await
+                .unwrap();
+            let (_, payload) = app_rx.recv().await.unwrap();
+            assert_eq!(payload, IoBuf::from(b"before"));
+
+            // Kill aborts both halves immediately despite the stalled writer.
+            peer_mailbox.kill();
+            let result = peer_handle.await.expect("peer task failed");
+            assert!(
+                matches!(result, Err(Error::Connection(connection::Error::Killed(_)))),
+                "expected Killed, got: {result:?}"
+            );
+
+            // Inbound frames sent after kill are never delivered.
+            let _ = local_sender
+                .send(
+                    types::Payload::<PublicKey>::Data(Data {
+                        channel: 0,
+                        message: IoBuf::from(b"after"),
+                    })
+                    .encode(),
+                )
+                .await;
+            context.sleep(Duration::from_millis(50)).await;
+            assert!(
+                app_rx.recv().now_or_never().is_none(),
+                "killed peer must not deliver further inbound data"
+            );
         });
     }
 }

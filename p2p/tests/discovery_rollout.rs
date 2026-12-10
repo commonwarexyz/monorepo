@@ -772,6 +772,15 @@ fn staged_rollout_keeps_peers_connected() {
         settle(&context, &world, &peers, 0).await;
         check_opened(&context, &peers, &Counts::new(), |_, _| true);
         one_connection(&world, &peers);
+        assert_eq!(
+            total(
+                &received(&context, &peers, "named_peers"),
+                &[0, 1, 2, 3, 4, 5],
+                &[0, 1, 2, 3, 4, 5]
+            ),
+            0,
+            "stock peers must never receive NamedPeers"
+        );
 
         // Stage 1: peers 2 to 5 restart on Multi and register set 1, which keeps the legacy suite
         // for every peer. They reconnect to every peer under it.
@@ -821,6 +830,15 @@ fn staged_rollout_keeps_peers_connected() {
             gossip(&peers) >= before + 8 * 4,
             "stock and Multi peers must gossip with each other"
         );
+        assert_eq!(
+            total(
+                &received(&context, &peers, "named_peers"),
+                &stock,
+                &[0, 1, 2, 3, 4, 5]
+            ),
+            0,
+            "stock peers must never receive NamedPeers while gossiping with Multi peers"
+        );
 
         // Stage 2: peer 0 restarts on Multi and registers set 1 as it did on the stock upgrader.
         // It reaches its bootstrapper, peer 1, still on the stock upgrader.
@@ -835,6 +853,16 @@ fn staged_rollout_keeps_peers_connected() {
             local == 0 || peer == 0
         });
         one_connection(&world, &peers);
+
+        assert_eq!(
+            total(
+                &received(&context, &peers, "named_peers"),
+                &[1],
+                &[0, 1, 2, 3, 4, 5]
+            ),
+            0,
+            "remaining stock peer must never receive NamedPeers"
+        );
 
         // Peer 1 restarts on Multi the same way, bootstrapping from peer 0 at its new address.
         let ((since, _), opened) = (log(), received(&context, &peers, "greeting"));
@@ -895,6 +923,14 @@ fn staged_rollout_keeps_peers_connected() {
         )
         .await;
         assert_eq!(log(), before, "no connection may open or close");
+        assert!(
+            total(
+                &received(&context, &peers, "named_peers"),
+                &[0, 1, 2, 3, 4, 5],
+                &[0, 1, 2, 3, 4, 5]
+            ) > 0,
+            "post-quantum peer sets must exchange NamedPeers messages"
+        );
         settle(&context, &world, &peers, 5).await;
         quiet(&context, &world).await;
         assert_eq!(log(), before, "no connection may open or close");
@@ -978,6 +1014,14 @@ fn staged_rollout_keeps_peers_connected() {
         });
         check_opened(&context, &peers, &opened, joiner);
         one_connection(&world, &peers);
+        assert!(
+            total(
+                &received(&context, &peers, "named_peers"),
+                &[6],
+                &[0, 1, 2, 3, 4, 5]
+            ) > 0,
+            "joiner must receive NamedPeers messages for set 7"
+        );
 
         // Stage 6: every peer registers sets 8 and 9, as set 7. Nothing opens or closes.
         let before = log();

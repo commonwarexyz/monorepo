@@ -4,17 +4,25 @@ use super::{
     channels::{self, Channels},
     data::{Data, EncodedData},
     relay::{self, Prioritized, Receivers},
-    throttle::Throttle,
+    throttle::KeyedThrottle,
 };
 use crate::Channel;
 use commonware_actor::mailbox;
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, Error as RuntimeError, Handle, IoBufs, RateLimiter, Spawner, Supervisor,
+    Clock, Error as RuntimeError, Handle, IoBufs, KeyedRateLimiter, Quota, Spawner, Supervisor,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
-use commonware_utils::Array;
-use std::{collections::BTreeMap, future::Future, hash::Hash, vec::Drain};
+use commonware_utils::{Array, channel::oneshot, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    fmt::Display,
+    future::{self, Future},
+    hash::Hash,
+    sync::Arc,
+    vec::Drain,
+};
 use thiserror::Error;
 use tracing::debug;
 
@@ -49,14 +57,31 @@ pub(crate) trait Control {
     /// Returns the next already-queued control message, if any.
     fn try_recv(&mut self) -> Option<Self::Message>;
 
-    /// Records `msg` as sent and returns its payload, or `None` if `msg` kills the connection.
-    fn encode(&self, msg: Self::Message) -> Option<IoBufs>;
+    /// Records `msg` as sent and returns its payload.
+    fn encode(&self, msg: Self::Message) -> IoBufs;
+}
+
+/// Inert control channel for peer actors without outbound control messages.
+pub(crate) struct NoControl;
+
+impl Control for NoControl {
+    type Message = Infallible;
+
+    fn recv(&mut self) -> impl Future<Output = Option<Self::Message>> + Send {
+        future::pending()
+    }
+
+    fn try_recv(&mut self) -> Option<Self::Message> {
+        None
+    }
+
+    fn encode(&self, msg: Self::Message) -> IoBufs {
+        match msg {}
+    }
 }
 
 /// Outbound queues, data send counters and the pending batch for one connection.
-pub(crate) struct Outbox<N: Array, T: Control> {
-    peer: N,
-
+pub(crate) struct Outbox<T: Control> {
     control: T,
     high: mailbox::UnreliableReceiver<relay::Message<EncodedData>>,
     low: mailbox::UnreliableReceiver<relay::Message<EncodedData>>,
@@ -66,11 +91,11 @@ pub(crate) struct Outbox<N: Array, T: Control> {
     size: usize,
 }
 
-impl<N: Array, T: Control> Outbox<N, T> {
+impl<T: Control> Outbox<T> {
     /// Creates an outbox that batches at most `size` payloads, with a send counter for each of
     /// `channels`.
-    pub(crate) fn new<L: Label<N>>(
-        peer: N,
+    pub(crate) fn new<N: Array, L: Label<N>>(
+        peer: &N,
         control: T,
         receivers: Receivers<EncodedData>,
         channels: impl Iterator<Item = Channel>,
@@ -78,10 +103,9 @@ impl<N: Array, T: Control> Outbox<N, T> {
         size: usize,
     ) -> Self {
         let sent = channels
-            .map(|channel| (channel, sent.get_or_create_owned(&L::data(&peer, channel))))
+            .map(|channel| (channel, sent.get_or_create_owned(&L::data(peer, channel))))
             .collect();
         Self {
-            peer,
             control,
             high: receivers.high,
             low: receivers.low,
@@ -122,14 +146,11 @@ impl<N: Array, T: Control> Outbox<N, T> {
 
     /// Records a message as sent and appends its payload to the batch.
     ///
-    /// Returns `Err` if `msg` terminates the connection (`Closed` or a kill).
+    /// Returns `Err(Error::Disconnected)` if `msg` is `Prioritized::Closed`.
     pub(crate) fn push(&mut self, msg: Prioritized<T::Message, EncodedData>) -> Result<(), Error> {
         let payload = match msg {
             Prioritized::Closed => return Err(Error::Disconnected),
-            Prioritized::Control(msg) => self
-                .control
-                .encode(msg)
-                .ok_or_else(|| Error::Killed(self.peer.to_string()))?,
+            Prioritized::Control(msg) => self.control.encode(msg),
             Prioritized::Data(msg) => {
                 self.sent
                     .get(&msg.channel)
@@ -151,13 +172,12 @@ impl<N: Array, T: Control> Outbox<N, T> {
     ///
     /// Only consumes messages that are already ready, so batching adds no
     /// buffering latency.
-    pub(crate) fn fill(&mut self) -> Result<(), Error> {
+    pub(crate) fn fill(&mut self) {
         while self.batch.len() < self.size
             && let Some(msg) = self.try_recv()
         {
-            self.push(msg)?;
+            self.push(msg).expect("queued message cannot be Closed");
         }
-        Ok(())
     }
 
     /// Removes and returns the batched payloads.
@@ -166,32 +186,101 @@ impl<N: Array, T: Control> Outbox<N, T> {
     }
 }
 
+/// Shared per-channel keyed rate limiters for inbound application traffic across a network.
+///
+/// Old and replacement connections for the same peer share one bucket per channel, so overlapping
+/// or rapid replacements cannot reset or multiply a peer's quota.
+pub(crate) struct Limiters<E: Clock + Supervisor, N: Array> {
+    inner: Arc<LimitersInner<E, N>>,
+}
+
+/// Number of channel lookups between periodic limiter bucket cleanups.
+const CLEANUP_INTERVAL: usize = 128;
+
+type ChannelLimiter<N, E> = (Arc<KeyedRateLimiter<N, E>>, usize);
+
+struct LimitersInner<E: Clock + Supervisor, N: Array> {
+    context: E,
+    channels: Mutex<BTreeMap<Channel, ChannelLimiter<N, E>>>,
+}
+
+impl<E: Clock + Supervisor, N: Array> Clone for Limiters<E, N> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<E: Clock + Supervisor, N: Array> Limiters<E, N> {
+    /// Creates a limiter store using `context` to derive one clock per channel.
+    pub(crate) fn new(context: E) -> Self {
+        Self {
+            inner: Arc::new(LimitersInner {
+                context,
+                channels: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Returns the shared rate limiter for `channel`, creating it with `quota` on first use and
+    /// periodically pruning peers whose buckets have fully replenished.
+    fn channel(&self, channel: Channel, quota: Quota) -> Arc<KeyedRateLimiter<N, E>> {
+        let (limiter, prune) = {
+            let mut channels = self.inner.channels.lock();
+            let (limiter, lookups) = channels.entry(channel).or_insert_with(|| {
+                (
+                    Arc::new(KeyedRateLimiter::hashmap_with_clock(
+                        quota,
+                        self.inner
+                            .context
+                            .child("rate_limiter")
+                            .with_attribute("channel", channel),
+                    )),
+                    0,
+                )
+            });
+            *lookups += 1;
+            let prune = *lookups >= CLEANUP_INTERVAL;
+            if prune {
+                *lookups = 0;
+            }
+            (limiter.clone(), prune)
+        };
+        if prune {
+            limiter.retain_recent();
+        }
+        limiter
+    }
+}
+
+/// Rate limiter and application channel sender for one inbound channel.
+type InboxChannel<E, N> = (
+    KeyedThrottle<E, N>,
+    mailbox::UnreliableSender<channels::Inbound<N>>,
+);
+
 /// Inbound rate limiters, application senders and the invalid counter for one connection.
 pub(crate) struct Inbox<E: Clock, N: Array> {
     peer: N,
-    channels: BTreeMap<Channel, (Throttle<E>, mailbox::UnreliableSender<channels::Inbound<N>>)>,
+    channels: BTreeMap<Channel, InboxChannel<E, N>>,
     invalid: Counter,
 }
 
 impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
-    /// Creates a rate limiter for each registered channel.
+    /// Attaches this connection's channels to the shared per-`(peer, channel)` rate limiters.
     pub(crate) fn new<L: Label<N>>(
-        context: &E,
         peer: N,
         channels: Channels<N>,
+        limiters: &Limiters<E, N>,
         received: &CounterFamily<L>,
         limited: &CounterFamily<L>,
     ) -> Self {
         let mut inbound = BTreeMap::new();
         for (channel, (rate, sender)) in channels.collect() {
             let label = L::data(&peer, channel);
-            let limiter = RateLimiter::direct_with_clock(
-                rate,
-                context
-                    .child("rate_limiter")
-                    .with_attribute("channel", channel),
-            );
-            let throttle = Throttle::new(limiter, received, limited, &label);
+            let limiter = limiters.channel(channel, rate);
+            let throttle = KeyedThrottle::new(peer.clone(), limiter, received, limited, &label);
             inbound.insert(channel, (throttle, sender));
         }
         let invalid = received.get_or_create_owned(&L::invalid(&peer));
@@ -222,7 +311,7 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
             self.invalid.inc();
             return Err(Error::InvalidChannel);
         };
-        throttle.receive(true).await;
+        throttle.receive().await;
 
         // Send message to application without blocking.
         //
@@ -235,22 +324,144 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
     }
 }
 
-/// Waits for `context` to stop or for either handler to finish.
+/// Returns an error if `killed` has already fired or all of its senders have been dropped.
+pub(crate) fn check_killed(
+    peer: &impl Display,
+    killed: &mut oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    match killed.try_recv() {
+        Ok(()) => Err(Error::Killed(peer.to_string())),
+        Err(oneshot::error::TryRecvError::Closed) => Err(Error::Disconnected),
+        Err(oneshot::error::TryRecvError::Empty) => Ok(()),
+    }
+}
+
+/// Waits for `context` to stop, for `killed` to fire or close, or for either handler to finish,
+/// aborting both handlers before returning.
 ///
-/// Returns `Ok(Ok(()))` if `context` stops first, otherwise the result of the first handler to
-/// finish.
-pub(crate) async fn wait<E: Send + 'static>(
+/// Returns `Ok(Ok(()))` if `context` stops first, `Ok(Err(Error::Killed(_)))` if `killed` fires
+/// first, `Ok(Err(Error::Disconnected))` if all kill senders drop without triggering, otherwise
+/// the result of the first handler to finish.
+pub(crate) async fn wait<E: From<Error> + Send + 'static>(
     context: &impl Spawner,
+    peer: &impl Display,
+    mut killed: oneshot::Receiver<()>,
     mut send: Handle<Result<(), E>>,
     mut receive: Handle<Result<(), E>>,
 ) -> Result<Result<(), E>, RuntimeError> {
     let mut shutdown = context.stopped();
-    select! {
+    let result = select! {
         _ = &mut shutdown => {
             debug!("context shutdown, stopping peer");
             Ok(Ok(()))
         },
+        res = &mut killed => match res {
+            Ok(()) => Ok(Err(Error::Killed(peer.to_string()).into())),
+            Err(_) => Ok(Err(Error::Disconnected.into())),
+        },
         send_result = &mut send => send_result,
         receive_result = &mut receive => receive_result,
+    };
+    send.abort();
+    receive.abort();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authenticated::router;
+    use commonware_cryptography::{Signer as _, ed25519};
+    use commonware_runtime::{
+        IoBuf, Runner as _, deterministic,
+        telemetry::metrics::{EncodeStruct, MetricsExt},
+    };
+    use commonware_utils::{NZU32, NZUsize};
+    use std::time::Duration;
+
+    #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
+    struct TestLabel {
+        peer: ed25519::PublicKey,
+        channel: u64,
+    }
+
+    impl Label<ed25519::PublicKey> for TestLabel {
+        fn data(peer: &ed25519::PublicKey, channel: Channel) -> Self {
+            Self {
+                peer: peer.clone(),
+                channel,
+            }
+        }
+
+        fn invalid(peer: &ed25519::PublicKey) -> Self {
+            Self {
+                peer: peer.clone(),
+                channel: u64::MAX,
+            }
+        }
+    }
+
+    fn channels_for(
+        context: &deterministic::Context,
+        quota: Quota,
+    ) -> Channels<ed25519::PublicKey> {
+        let (tx, _rx) = mailbox::new_unreliable::<router::Message<ed25519::PublicKey>>(
+            context.child("router"),
+            NZUsize!(4),
+        );
+        let messenger = router::Messenger::unbound();
+        messenger.bind(router::Mailbox::new(tx));
+        let mut channels = Channels::new(messenger, 1024, NZUsize!(4));
+        let _ = channels.register(0, quota, context.child("channel"));
+        channels
+    }
+
+    #[test]
+    fn shared_limiters_enforce_quota_across_connections() {
+        deterministic::Runner::default().start(|context| async move {
+            let peer_a = ed25519::PrivateKey::from_seed(1).public_key();
+            let peer_b = ed25519::PrivateKey::from_seed(2).public_key();
+            let limiters = Limiters::new(context.child("limiters"));
+            let received: CounterFamily<TestLabel> = context.family("received", "received");
+            let limited: CounterFamily<TestLabel> = context.family("limited", "limited");
+            let quota = Quota::per_second(NZU32!(1));
+
+            let channels = channels_for(&context, quota);
+            let old_a = Inbox::new(
+                peer_a.clone(),
+                channels.clone(),
+                &limiters,
+                &received,
+                &limited,
+            );
+            let new_a = Inbox::new(
+                peer_a.clone(),
+                channels.clone(),
+                &limiters,
+                &received,
+                &limited,
+            );
+            let inbox_b = Inbox::new(peer_b.clone(), channels, &limiters, &received, &limited);
+
+            let msg = || Data {
+                channel: 0,
+                message: IoBuf::from(b"hi"),
+            };
+
+            // Old connection consumes peer A's burst at t = 0.
+            let start = context.current();
+            old_a.deliver(msg()).await.unwrap();
+            assert_eq!(context.current(), start);
+
+            // A different peer still has its own independent burst at t = 0.
+            inbox_b.deliver(msg()).await.unwrap();
+            assert_eq!(context.current(), start);
+
+            // Replacement connection for peer A shares the exhausted bucket and waits 1s.
+            new_a.deliver(msg()).await.unwrap();
+            assert_eq!(context.current(), start + Duration::from_secs(1));
+            assert_eq!(limited.get(&TestLabel::data(&peer_a, 0)).unwrap().get(), 1);
+            assert_eq!(limited.get(&TestLabel::data(&peer_b, 0)).unwrap().get(), 0);
+        });
     }
 }

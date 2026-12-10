@@ -387,6 +387,11 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
         self.sessions.slot(id)
     }
 
+    /// Marks every reserved or active connection stale so it cannot connect or remain open.
+    pub fn invalidate(&mut self) {
+        self.sessions.invalidate(|_| false);
+    }
+
     /// Indicate that there was a dial failure for this peer using the given `ingress` and record
     /// `timestamp`, both checked against the dialed record so a late failure never counts against
     /// a newer attestation.

@@ -8,7 +8,7 @@ use crate::authenticated::{
     },
 };
 use commonware_codec::Error as CodecError;
-use commonware_runtime::telemetry::metrics::CounterFamily;
+use commonware_runtime::{Clock, Supervisor, telemetry::metrics::CounterFamily};
 use std::{num::NonZeroUsize, time::Duration};
 use thiserror::Error;
 
@@ -18,7 +18,7 @@ pub use actor::Actor;
 mod ingress;
 pub use ingress::{Mailbox, Message};
 
-pub struct Config<U: Upgrader> {
+pub struct Config<E: Clock + Supervisor, U: Upgrader> {
     pub mailbox_size: NonZeroUsize,
     pub send_batch_size: NonZeroUsize,
     pub gossip_bit_vec_frequency: Duration,
@@ -30,6 +30,7 @@ pub struct Config<U: Upgrader> {
     pub sent_messages: CounterFamily<metrics::Message<U::Name>>,
     pub received_messages: CounterFamily<metrics::Message<U::Name>>,
     pub rate_limited: CounterFamily<metrics::Message<U::Name>>,
+    pub limiters: connection::Limiters<E, U::Name>,
 }
 
 #[derive(Error, Debug)]

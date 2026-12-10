@@ -119,6 +119,10 @@ mod tests {
         )
     }
 
+    fn suite() -> SakeCupsSuite {
+        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake::Version::V1, cups::Version::V1)
+    }
+
     #[test]
     fn test_max_message_size_within_limit() {
         for max_message_size in [0, SakeCups::<PublicKey, ChaCha20Poly1305>::MAX_SIZE] {
@@ -154,13 +158,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async move {
-                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                sake::X25519,
-                                sake::Version::V1,
-                                cups::Version::V1,
-                            )]
-                        },
+                        |_| async move { vec![suite()] },
                         listener_stream,
                         listener_sink,
                     )
@@ -169,11 +167,7 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key.clone(),
-                        SakeCupsSuite::keyed::<PublicKey, _>(
-                            sake::X25519,
-                            sake::Version::V1,
-                            cups::Version::V1,
-                        ),
+                        suite(),
                         dialer_stream,
                         dialer_sink,
                     )
