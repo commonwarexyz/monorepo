@@ -256,19 +256,16 @@ jobs:
           echo "All tests passed successfully!"
 
   # Each architecture builds the conformance tests once, checks that every fixture still has a
-  # test, and archives the tests for the partitions below.
+  # test, and archives the tests for the partitions below. Pull requests run x86_64 only; the
+  # merge queue and main add arm64 before merging.
   Conformance-Build:
     name: "Breaking Changes (${{ matrix.name }}) (build)"
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.name == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest-16' }}
     timeout-minutes: 90
     strategy:
       matrix:
-        include:
-          - name: x86_64
-            os: ubuntu-latest-16
-          - name: arm64
-            os: ubuntu-26.04-arm
+        name: &conformance-arch ${{ fromJSON(github.event_name == 'pull_request' && '["x86_64"]' || '["x86_64", "arm64"]') }}
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -305,17 +302,12 @@ jobs:
     # job's checkout path, which is the same for every job on a runner image.
     name: "Breaking Changes (${{ matrix.name }}) (partition: ${{ matrix.partition }}/8)"
     needs: Conformance-Build
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.name == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 45
     strategy:
       matrix:
-        name: [x86_64, arm64]
+        name: *conformance-arch
         partition: [1, 2, 3, 4, 5, 6, 7, 8]
-        include:
-          - name: x86_64
-            os: ubuntu-latest
-          - name: arm64
-            os: ubuntu-26.04-arm
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
